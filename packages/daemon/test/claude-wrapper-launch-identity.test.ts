@@ -67,6 +67,26 @@ it("a Claude started with --no-chrome still names its conversation to ordinary d
     .toMatchObject({ state: "verified" });
 });
 
+// #4549: a launch wrapper that execs the binary with its own flags followed by the original command tokens, so the
+// live argv carries the no-value switch --allow-dangerously-skip-permissions and the duplicated argv[0] as a positional.
+const reExec = (ids: string) => `claude --allow-dangerously-skip-permissions --dangerously-skip-permissions ${binary}`
+  + ` --dangerously-skip-permissions --settings {"a":1} --model opus ${ids} --name seat@rig`;
+
+it("proves a Claude a launch wrapper exec'd with its own switches and the original command tokens", async () => {
+  const list = () => rows({ command: reExec(`--session-id ${token}`) });
+  expect((await verifyClaudePaneProcess(input(list)))?.process.pid).toBe(12);
+  expect(await observeClaudeDelivery(input(list))).toMatchObject({ state: "verified" });
+});
+
+it.each([
+  ["no session token", ""],
+  ["two different tokens", `--session-id ${token} --resume other`],
+  ["an unknown flag", `--session-id ${token} --unknown-flag`],
+  ["an unknown positional", `--session-id ${token} /usr/bin/node`],
+])("keeps refusing a wrapper-exec'd argv with %s", async (_name, ids) => {
+  expect(await verifyClaudePaneProcess(input(() => rows({ command: reExec(ids) })))).toBeNull();
+});
+
 it("puts the OS executable path in the fingerprint, so a later check can match it", async () => {
   const first = await observeClaudePaneProcess(input(() => rows()));
   const same = await observeClaudePaneProcess(input(() => rows()));

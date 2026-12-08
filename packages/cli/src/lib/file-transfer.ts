@@ -137,8 +137,9 @@ export function checkLocalPath(raw: string): PathCheck {
       error: `refused: '${raw}' resolves into the active OPENRIG_HOME (${activeOpenRigHome}) — live OpenRig state is not a copy source/target in v0 (crash-safety). This is the FR-4 default-deny wall (a short closed list; extension requires a ruling).`,
     };
   }
-  // rsync distinguishes a directory from its contents by the source's trailing separator.
-  const normalizedPath = raw.endsWith(path.sep) && !resolved.endsWith(path.sep)
+  // Both dir/ and dir/. ask rsync to copy the contents of the directory.
+  const contentsOnly = raw.endsWith(path.sep) || path.basename(raw) === ".";
+  const normalizedPath = contentsOnly && !resolved.endsWith(path.sep)
     ? resolved + path.sep : resolved;
   return { ok: true, normalizedPath };
 }
@@ -168,7 +169,7 @@ export function checkRemotePath(raw: string, hostId: string): PathCheck {
   if (raw.split("/").includes("..")) {
     return { ok: false, error: `refused: remote path '${raw}' contains a '..' traversal segment (FR-4). Remote paths are absolute-only — write the final path without '..'.` };
   }
-  const normalized = path.posix.normalize(raw);
+  const normalized = path.posix.normalize(raw.endsWith("/.") ? raw + "/" : raw);
   for (const part of normalized.split("/")) {
     if ((DENIED_SEGMENTS as readonly string[]).includes(part)) {
       return {
@@ -315,8 +316,8 @@ const CONNECTION_FAILURE_PATTERNS = [
 ];
 
 function parseStats(stdout: string): { bytesTransferred?: number; filesTransferred?: number } {
-  const bytes = stdout.match(/Total transferred file size:\s*([\d,.]+)\s*(?:bytes|B)\b/i);
-  const files = stdout.match(/Number of (?:regular )?files transferred:\s*([\d,.]+)/i);
+  const bytes = stdout.match(/(?:^|\n)Total transferred file size:\s*([\d,.]+)\s*(?:bytes|B)\b/i);
+  const files = stdout.match(/(?:^|\n)Number of (?:regular )?files transferred:\s*([\d,.]+)/i);
   const num = (m: RegExpMatchArray | null) => (m ? Number(m[1]!.replace(/[,.](?=\d{3})/g, "").replace(/,/g, "")) : undefined);
   return { bytesTransferred: num(bytes), filesTransferred: num(files) };
 }

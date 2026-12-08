@@ -39,6 +39,14 @@ describe("statusIndicator", () => {
 });
 
 describe("addProgressRow", () => {
+  it("adds under an existing heading with closing hashes", () => {
+    const original = "## Acceptance ###\n\n- [ ] First\n\n## Next\n";
+    const opts = { section: "Acceptance", text: "Second", status: "done" } as const;
+    const expected = original.replace("First\n", "First\n- [x] Second\n");
+    expect(addProgressRow(original, opts).content).toBe(expected);
+    expect(addProgressRow(expected, opts).changed).toBe(false);
+  });
+
   it("appends a row under an existing section in UI-valid shape", () => {
     const { content, changed } = addProgressRow(SCAFFOLD, {
       section: "Acceptance",
@@ -51,6 +59,19 @@ describe("addProgressRow", () => {
     // Frontmatter + H1 untouched.
     expect(content.startsWith("---\nid: OPR.0.4.0.1\n")).toBe(true);
     expect(content).toContain("# Progress — Example Slice");
+  });
+
+  it.each(["Acceptance", "Rail"])("keeps CRLF when adding to %s", (section) => {
+    const opts = { section, text: "Reviewed", status: "done" } as const;
+    const crlf = SCAFFOLD.replaceAll("\n", "\r\n");
+    const expected = addProgressRow(SCAFFOLD, opts).content.replaceAll("\n", "\r\n");
+    expect(addProgressRow(crlf, opts).content).toBe(expected);
+  });
+
+  it("leaves existing mixed line endings in place", () => {
+    const source = "# Progress\r\n## Rail\n- [ ] Existing\n\n## Notes\r\n";
+    const { content } = addProgressRow(source, { section: "Rail", text: "Reviewed", status: "done" });
+    expect(content).toBe(source.replace("Existing\n", "Existing\n- [x] Reviewed\n"));
   });
 
   it("writes the done/blocked indicators from --status", () => {
@@ -129,6 +150,27 @@ it("does not mistake a deeper subsection for the requested H2 section", () => {
 });
 
 
+describe("progress edits preserve HTML comments", () => {
+  const comment = "<!--\n## Rail\n- [ ] Ship it\n```md\n-->";
+
+  it("sets the visible row without treating a commented duplicate as ambiguous", () => {
+    const content = `# Progress\n${comment}\n## Rail\n- [ ] Ship it\n`;
+    expect(setProgressRow(content, { text: "Ship it", status: "done" }).content)
+      .toBe(`# Progress\n${comment}\n## Rail\n- [x] Ship it\n`);
+  });
+
+  it("adds under the visible heading and outside a trailing comment", () => {
+    const content = `# Progress\n${comment}\n## Rail\n<!--\n- [x] Ship it\n-->\n`;
+    expect(addProgressRow(content, { section: "Rail", text: "Ship it", status: "active" }).content)
+      .toBe(`# Progress\n${comment}\n## Rail\n- [ ] Ship it\n<!--\n- [x] Ship it\n-->\n`);
+  });
+
+  it("does not update a row inside an unclosed comment", () => {
+    expect(() => setProgressRow("# Progress\n<!--\n- [ ] Hidden\n", { text: "Hidden", status: "done" }))
+      .toThrow(/No progress row/);
+  });
+});
+
 describe("progress edits preserve fenced examples", () => {
   it.each(["```md", "~~~md", "````md", "   ```md"])("sets only the real row after %s", (opening) => {
     const marker = opening.trimStart().startsWith("~") ? "~" : "`";
@@ -139,8 +181,8 @@ describe("progress edits preserve fenced examples", () => {
     expect(result.content).toBe(`# Progress\n${example}\n## Rail\n- [x] Ship it\n`);
   });
 
-  it("does not update a row that exists only in a code block", () => {
-    const content = "# Progress\n## Rail\n```md\n- [ ] Example\n```\n";
+  it.each(["\n", "\r\n"])("does not update a row that exists only in a code block (%j)", (newline) => {
+    const content = ["# Progress", "## Rail", "```md", "- [ ] Example", "```", ""].join(newline);
     expect(() => setProgressRow(content, { text: "Example", status: "done" })).toThrow(/No progress row/);
   });
 

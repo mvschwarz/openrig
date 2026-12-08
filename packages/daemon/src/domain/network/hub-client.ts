@@ -1,7 +1,9 @@
 // The connector's view of a remote hub: the queue tools an external grant offers its participant (list its own items,
-// claim, show, update), reached over MCP's Streamable HTTP with that participant's bearer. Nothing here decides what to
-// do with an item; it only says what the hub answered, and sorts a failure into what the caller must do about it.
+// claim, show, update, create, and the team it may address), reached over MCP's Streamable HTTP with that participant's
+// bearer. Nothing here decides what to do with an item; it only says what the hub answered, and sorts a failure into
+// what the caller must do about it.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 export interface HubItem {
@@ -13,25 +15,52 @@ export interface HubItem {
   summary?: string | null;
   resolution?: string | null;
   closureReason?: string | null;
+  /** Only exposed by the hub when this participant can read the referenced item. */
+  blockedOn?: string | null;
+  requesterOf?: string | null;
+  /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
+  successor?: string | null;
 }
+
+/** The hub's own answer to rig_team, passed through: the seats and members this participant may address. */
+export type HubTeam = Record<string, unknown>;
 
 /** `revoked`: the hub refused the credential (401), so the binding ends. `unavailable`: the hub or its grant authority
  *  couldn't answer, or the connection failed, so try later. `refused`: the hub answered this one call with an error. */
 export type HubErrorKind = "revoked" | "unavailable" | "refused";
 
 export class HubError extends Error {
-  constructor(readonly kind: HubErrorKind, message: string) {
+  /** `code`: the hub's own error code, when this client read one: a refused call's (destination_not_found, out_of_scope,
+   *  qitem_id_reuse), or `grant_authority_unavailable` (a 503), which means the hub was reached; a network answers it on
+   *  purpose while it's still setting up a new connection's participant. */
+  /** `detail`: the hub's own answer to a refused call, as it came, for diagnosis. `message` is the explanation to show. */
+  constructor(readonly kind: HubErrorKind, message: string, readonly code?: string, readonly detail?: string) {
     super(message);
   }
 }
 
+/** The hub's 503 body for a grant authority that can't answer (`packages/cli/src/mcp-http.ts`), as the SDK quotes it. */
+const GRANT_UNAVAILABLE_BODY = /"error"\s*:\s*"grant_authority_unavailable"/;
+
 export interface HubSession {
-  listOwned(state: "pending" | "in-progress", limit: number): Promise<HubItem[]>;
+  listOwned(state: "pending" | "in-progress" | "blocked", limit: number): Promise<HubItem[]>;
   claim(qitemId: string): Promise<void>;
   show(qitemId: string): Promise<HubItem>;
   note(qitemId: string, note: string): Promise<void>;
-  /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed. */
-  close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string }): Promise<void>;
+  /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
+   *  `note` is the close's own transition note, when it has one. */
+  close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string; note?: string }): Promise<void>;
+  /** The team this participant may address. A member grant names its rig; an external grant may omit it. */
+  team(rigId?: string): Promise<HubTeam>;
+  /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
+   *  item, and `createWarning` when the retry's body wasn't saved. */
+  create(input: { qitemId: string; body: string; summary?: string | null } &
+    ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string }>;
+  /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
+  block(qitemId: string, blockedOn: string): Promise<void>;
+  /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
+   *  object/action pairs name; one it doesn't name isn't served at all. */
+  offers(tool: string, inputProperty?: string): Promise<boolean>;
   end(): Promise<void>;
 }
 
@@ -49,13 +78,44 @@ export function hubFailure(error: unknown): HubError {
     return new HubError("unavailable", `The hub redirected the connection somewhere else, and the participant's token isn't sent there (${error.message.slice(0, 300)}). Connect the binding to the hub's own URL.`);
   }
   const message = error instanceof Error ? error.message : String(error);
-  return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`);
+  const grantUnavailable = error instanceof StreamableHTTPError && error.code === 503 && GRANT_UNAVAILABLE_BODY.test(error.message);
+  return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined);
 }
 
-function parsed(result: { isError?: boolean; content?: unknown }): unknown {
+/** The hub's codes for a request it couldn't make to its own daemon (unreachable, timed out, or failed in flight): try
+ *  again later, as for a connection that failed here. */
+const HUB_TRANSIENT_CODES = new Set(["daemon_unreachable", "daemon_timeout", "request_failed"]);
+
+/** The explanation in a refused call's text: a sentence as it is, or a JSON body's `message` (and its `error` as the code,
+ *  when the call carried none). Anything else that looks like JSON gets a plain sentence; its raw text stays on the
+ *  error's `detail`, never as the explanation. */
+function refusedText(text: string): { message: string; code?: string } {
+  const trimmed = text.trim();
+  if (!trimmed) return { message: "The hub refused this call." };
+  if (!/^[[{]/.test(trimmed)) return { message: trimmed.slice(0, 500) };
+  try {
+    const body = JSON.parse(trimmed) as { error?: unknown; message?: unknown } | null;
+    if (body && typeof body === "object" && !Array.isArray(body) && typeof body.message === "string" && body.message.trim()) {
+      return { message: body.message.trim().slice(0, 500), ...(typeof body.error === "string" && body.error ? { code: body.error } : {}) };
+    }
+  } catch { /* not JSON after all */ }
+  return { message: "The hub refused this call, and its explanation couldn't be read." };
+}
+
+/** A tool result as the connector reads it: the JSON it carries, or a HubError. Exported for its own cells. */
+export function parseHubToolResult(result: { isError?: boolean; content?: unknown; structuredContent?: unknown }): unknown {
   const content = Array.isArray(result.content) ? result.content as Array<{ type?: string; text?: string }> : [];
   const text = content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n");
-  if (result.isError) throw new HubError("refused", text.slice(0, 500) || "The hub refused this call.");
+  if (result.isError) {
+    const detail = (result.structuredContent ?? {}) as { code?: unknown; outcome?: unknown; retryable?: unknown };
+    const shown = refusedText(text);
+    const code = typeof detail.code === "string" ? detail.code : shown.code;
+    // A create whose outcome the hub couldn't tell, new work its fair-use limit holds back, or a request the hub couldn't
+    // make to its own daemon is to be tried again (a create with the same id); none is a refusal.
+    const kind = detail.outcome === "unknown" || detail.retryable === true || (code !== undefined && HUB_TRANSIENT_CODES.has(code))
+      ? "unavailable" : "refused";
+    throw new HubError(kind, shown.message, code, text ? text.slice(0, 2000) : undefined);
+  }
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
@@ -71,7 +131,16 @@ const item = (value: unknown): HubItem => {
     summary: typeof row.summary === "string" ? row.summary : null,
     resolution: typeof row.resolution === "string" ? row.resolution : null,
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
+    blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
+    requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
   };
+};
+
+/** A handed-on item's successor as rig_queue_show names it: readable on the hub itself, or not followed. One on another
+ *  host, or one the hub couldn't name, isn't readable through this participant. */
+const successorId = (value: unknown): string | null => {
+  const next = (value ?? null) as { qitemId?: unknown; host?: unknown; unknown?: unknown } | null;
+  return next && typeof next.qitemId === "string" && next.host === undefined && next.unknown === undefined ? next.qitemId : null;
 };
 
 /** Connect to a hub as one participant. The bearer goes only in this transport's Authorization header. The SDK's
@@ -82,7 +151,11 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
     redirectPolicy: "same-origin",
   });
-  const client = new Client({ name: "openrig-network-connector", version: "1" });
+  // Reuse one advertised catalog in this session; MCP's list-changed notification invalidates it.
+  let catalog: Array<Promise<{ tools: Tool[]; nextCursor?: string }>> | null = null;
+  const client = new Client({ name: "openrig-network-connector", version: "1" }, {
+    listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: () => { catalog = null; } } },
+  });
   const close = () => { void client.close().catch(() => {}); };
   if (signal?.aborted) throw new HubError("unavailable", "The pass ended before it reached the hub.");
   signal?.addEventListener("abort", close, { once: true });
@@ -95,7 +168,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
   }
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
-      return parsed(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown });
+      return parseHubToolResult(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
     } catch (error) {
       throw hubFailure(error);
     }
@@ -109,11 +182,44 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
     show: async (qitemId) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
-      return item(shown?.item ?? shown);
+      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor) };
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
+    block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
     close: async (qitemId, input) => {
-      await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution });
+      await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
+        ...(input.note ? { note: input.note } : {}) });
+    },
+    team: async (rigId) => {
+      const team = await call("rig_team", rigId ? { rigId } : {});
+      if (!team || typeof team !== "object" || Array.isArray(team)) throw new HubError("refused", "The hub's team wasn't an object.");
+      return team as HubTeam;
+    },
+    create: async (input) => {
+      const created = await call("rig_queue_create", { qitemId: input.qitemId,
+        ...(input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }), body: input.body,
+        ...(input.summary ? { summary: input.summary } : {}) }) as Record<string, unknown>;
+      const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
+      return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
+    },
+    offers: async (tool, inputProperty) => {
+      const pages = catalog ??= [];
+      try {
+        let cursor: string | undefined;
+        for (let index = 0; ; index++) {
+          pages[index] ??= client.listTools(cursor === undefined ? undefined : { cursor });
+          const page = await pages[index]!;
+          // A list-changed notification during the read withdraws this catalog, including positive matches.
+          if (catalog !== pages) return false;
+          const listed = page.tools.find(entry => entry.name === tool);
+          if (listed) return inputProperty === undefined || Object.hasOwn(listed.inputSchema.properties ?? {}, inputProperty);
+          if (!page.nextCursor) return false;
+          cursor = page.nextCursor;
+        }
+      } catch (error) {
+        if (catalog === pages) catalog = null;
+        throw hubFailure(error);
+      }
     },
     end: async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
   };

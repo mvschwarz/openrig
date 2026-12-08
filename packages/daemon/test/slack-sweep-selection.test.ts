@@ -3,8 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeQueuePorts, seedBacklogAsHistory } from "../src/domain/gateway/slack/queue-access.js";
@@ -12,6 +10,7 @@ import { SlackOutboundDriver } from "../src/domain/gateway/slack/outbound-driver
 import { buildOutboundMessage } from "../src/domain/gateway/slack/message.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const registry = { ok: true as const, entities: [{ entityId: "human-owner", class: "human" as const,
   displayName: "Owner", address: "human-owner@external",
@@ -25,7 +24,7 @@ describe("Slack sweep selection", () => {
   let serial: number;
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "slack-selection-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
     serial = 0;
   });
@@ -77,11 +76,12 @@ describe("Slack sweep selection", () => {
   it("builds full views only after exact episode receipts and absent notifications are excluded", async () => {
     row("ordinary"); row("posted"); receipt("posted", notify("posted"));
     row("fresh"); const old = notify("fresh"); receipt("fresh", old); const current = notify("fresh");
-    const full = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getById");
+    const waiting = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getById");
     const selected = await ports().listHumanAlerts({});
     expect(selected.map(q => q.notificationKey)).toEqual([current]);
-    expect(full.mock.calls.map(([id]) => id)).toEqual(["fresh"]);
-    expect(get.mock.calls.map(([id]) => id)).toEqual(["fresh"]);
+    // One full row read, for the fresh episode only. It skips the waiting projection, which an alert doesn't use.
+    expect(get.mock.calls).toEqual([["fresh", { waiting: false }]]);
+    expect(waiting).not.toHaveBeenCalled();
   });
 
   it("honors archived owner transitions and exact receipts without hiding a newer episode", async () => {

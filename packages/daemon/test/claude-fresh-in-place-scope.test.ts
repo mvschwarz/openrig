@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -25,7 +27,7 @@ function fixture() {
   return { adapter, capturePaneScreen, capturePaneContent, getPaneCommand, getPanePid, listProcesses };
 }
 const launch = (adapter: ClaudeCodeAdapter, opts: Partial<Parameters<RuntimeAdapter["launchHarness"]>[1]> = {}) =>
-  adapter.launchHarness(binding, { name: "seat", freshInPlace: true, ...opts });
+  adapter.launchHarness(binding, { name: "seat", inPlace: true, ...opts });
 
 function ownProcess(pid = 101): NativeProcessRow[] {
   const startedAt = "Mon Oct 19 21:30:00 2026";
@@ -54,7 +56,7 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     const f = fixture();
     if (mode === "ordinary-fresh") await f.adapter.launchHarness(binding, { name: "seat" });
     if (mode === "resume") await launch(f.adapter, { resumeToken: token });
-    if (mode === "fork") await launch(f.adapter, { forkSource: { kind: "native_id", value: token } });
+    if (mode === "fork") await f.adapter.launchHarness(binding, { name: "seat", forkSource: { kind: "native_id", value: token } });
     expect(await f.adapter.checkReady(binding)).toEqual({ ready: true });
     expect(f.capturePaneScreen).not.toHaveBeenCalled();
   });
@@ -65,6 +67,110 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     const changed = { ...binding, [field]: field === "launchGeneration" ? 8 : "changed" };
     expect(await f.adapter.checkReady(changed)).toEqual({ ready: true });
     expect(f.capturePaneScreen).not.toHaveBeenCalled();
+  });
+
+  it("waits for the configured classic fork to draw its own frame", async () => {
+    const f = fixture();
+    const executable = "/opt/fixture/renamed-agent";
+    const forkBinding = { ...binding, claudeExecutable: executable };
+    const parent = "11111111-1111-4111-8111-111111111111";
+    const startedAt = "Mon Oct 19 21:30:00 2026";
+    f.listProcesses.mockReturnValue([
+      { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
+      { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "renamed-agent",
+        command: `${executable} --resume ${parent} --fork-session --session-id ${token} --name seat`, startedAt },
+    ]);
+    expect(await f.adapter.launchHarness(forkBinding, {
+      name: "seat", inPlace: true, forkSource: { kind: "native_id", value: parent },
+    })).toMatchObject({ ok: true, resumeToken: token });
+    expect(await f.adapter.checkReady(forkBinding)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    f.capturePaneScreen.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+    expect(await f.adapter.checkReady(forkBinding)).toEqual({ ready: true });
+  });
+
+  // The continuation's other launches run the seat's configured executable too, so their records name it, as #3751's fork does.
+  const renamed = "/opt/fixture/renamed-agent";
+  const renamedProcess = (args: string): NativeProcessRow[] => {
+    const startedAt = "Mon Oct 19 21:30:00 2026";
+    return [
+      { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
+      { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "renamed-agent", command: `${renamed} ${args}`, startedAt },
+    ];
+  };
+
+  it("waits for a configured classic in-place launch to draw its own frame", async () => {
+    const f = fixture();
+    const configured = { ...binding, claudeExecutable: renamed };
+    f.listProcesses.mockReturnValue(renamedProcess(`--session-id ${token} --name seat`));
+    expect(await f.adapter.launchHarness(configured, { name: "seat", inPlace: true })).toMatchObject({ ok: true, resumeToken: token });
+    expect(await f.adapter.checkReady(configured)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    f.capturePaneScreen.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+    expect(await f.adapter.checkReady(configured)).toEqual({ ready: true });
+  });
+
+  it("resumes a configured classic continuation at its headerless prompt", async () => {
+    const f = fixture();
+    const configured = { ...binding, claudeExecutable: renamed };
+    f.getPaneCommand.mockResolvedValue("renamed-agent");
+    f.capturePaneContent.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+    f.listProcesses.mockReturnValue(renamedProcess(`--resume ${token} --name seat`));
+    expect(await f.adapter.launchHarness(configured, { name: "seat", inPlace: true, resumeToken: token }))
+      .toMatchObject({ ok: true, resumeToken: token, launchedProcess: { pid: 101 } });
+  });
+
+  it.each(["fresh", "resume", "fork"] as const)("a %s launch returns the configured executable it ran, and none without one", async mode => {
+    const opts = { name: "seat", inPlace: true, ...(mode === "resume" ? { resumeToken: token } : {}),
+      ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "11111111-1111-4111-8111-111111111111" } } : {}) };
+    expect(await fixture().adapter.launchHarness(binding, opts)).not.toHaveProperty("launchedExecutable");
+    const kept = await fixture().adapter.launchHarness({ ...binding, claudeExecutable: renamed }, opts);
+    expect(kept).toMatchObject({ ok: true, launchedExecutable: { path: renamed, isScript: false } });
+    // #3766: the kept pane's resolved file is no launcher; one carried forward with it is passed on, as given.
+    expect((kept as { launchedExecutable?: Record<string, unknown> }).launchedExecutable).not.toHaveProperty("launcher");
+    expect(await fixture().adapter.launchHarness({ ...binding, claudeExecutable: renamed,
+      claudeLauncher: { path: "/home/u/.local/bin/claude", how: "reconstructed when the pane was kept", reconstructed: true } }, opts))
+      .toMatchObject({ ok: true, launchedExecutable: { path: renamed, launcher: "/home/u/.local/bin/claude",
+        launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true } });
+  });
+
+  // The configured executable is the path the running Claude was started from, so it can be a `#!` wrapper that keeps
+  // argv[0] (as Nix's wrapProgram does). A wrapper is recorded as a script and its Claude proved as a managed script
+  // launch's is; a wrapper never makes readiness worse than recording nothing did.
+  const nixWrapper = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-claude-code-2.1.300/bin/claude";
+  const configuredKinds = () => {
+    const dir = mkdtempSync(join(tmpdir(), "configured-claude-"));
+    const write = (name: string, text: string) => { const file = join(dir, name); writeFileSync(file, text, { mode: 0o755 }); return file; };
+    const keepsArgv0 = write("claude", "#!/bin/sh\nexec -a \"$0\" /fixture/.local/share/claude/versions/2.1.300 \"$@\"\n");
+    const absoluteExec = write("claude-wrap", "#!/bin/sh\nexec /opt/fixture/bin/claude \"$@\"\n");
+    const bareExec = write("claude-bare", "#!/bin/sh\nexec claude \"$@\"\n");
+    const binary = write("renamed-agent", "\u007fELF fixture");
+    return [
+      { kind: "a wrapper that keeps argv[0] and execs a native version", executable: keepsArgv0, script: true,
+        argv0: keepsArgv0, osName: "2.1.300", osPath: "/fixture/.local/share/claude/versions/2.1.300" },
+      { kind: "a wrapper that execs Claude by absolute path", executable: absoluteExec, script: true,
+        argv0: "/opt/fixture/bin/claude", osName: "claude", osPath: "/opt/fixture/bin/claude" },
+      { kind: "a wrapper that execs a bare claude", executable: bareExec, script: true,
+        argv0: "claude", osName: "claude", osPath: "/opt/fixture/bin/claude" },
+      { kind: "a directly configured binary", executable: binary, script: false,
+        argv0: binary, osName: "renamed-agent", osPath: binary },
+      { kind: "the Nix wrapper and its wrapped sibling", executable: nixWrapper, script: false,
+        argv0: nixWrapper, osName: ".claude-wrapped", osPath: nixWrapper.replace(/claude$/, ".claude-wrapped") },
+    ];
+  };
+
+  it.each(configuredKinds().map(c => [c.kind, c] as const))("a configured in-place launch through %s reads ready on its own frame", async (_kind, c) => {
+    const f = fixture();
+    const configured = { ...binding, claudeExecutable: c.executable };
+    const startedAt = "Mon Oct 19 21:30:00 2026";
+    f.listProcesses.mockReturnValue([
+      { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
+      { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: c.osName, executablePath: c.osPath,
+        command: `${c.argv0} --session-id ${token} --name seat`, startedAt },
+    ]);
+    const launched = await f.adapter.launchHarness(configured, { name: "seat", inPlace: true });
+    expect(await f.adapter.checkReady(configured)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    f.capturePaneScreen.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+    expect(await f.adapter.checkReady(configured)).toEqual({ ready: true });
+    expect(launched).toMatchObject({ ok: true, launchedExecutable: { path: c.executable, isScript: c.script } });
   });
 
   it.each([null, "", "  "])("waits for a current frame even when its own process is running (%s)", async screen => {

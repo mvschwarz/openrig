@@ -18,6 +18,7 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS, parseSeatEnvKeys } from "../domain/seat-env.js";
 /** Run-local managed channel input, shared wire only; native execution remains in each runner. */
 export interface PiManagedRequest {
   version: 1; runId: string; requestId: string; sequence: number; kind: "input" | "wake" | "cancel";
@@ -207,8 +208,16 @@ export const OMP_PROVIDER_EXTRA_ENV_VARS: Record<string, readonly string[]> = {
 
 // Baseline process needs. No host credential families or shell customization.
 // SSH_AUTH_SOCK lets Pi's shell tools run git over SSH (#1159): the path isn't key material, but the socket lets the
-// agent use the keys loaded in ssh-agent.
-export const PI_ENV_BASELINE_VARS = ["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TERM", "LANG", "LC_ALL", "SHELL", "TMPDIR"] as const;
+// agent use the keys loaded in ssh-agent. Proxy and CA variables let agents behind private CAs or proxies reach their
+// providers and tools.
+export const PI_ENV_BASELINE_VARS = [
+  "PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TERM", "LANG", "LC_ALL", "SHELL", "TMPDIR",
+  ...SEAT_PROXY_CA_ENV_VARS,
+] as const;
+
+const PI_FIXED_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
+]);
 
 // NodeLauncher supplies identity and instance routing on both fresh and resumed
 // seats. Pi's shell tools inherit this child env: dropping these values makes
@@ -230,13 +239,19 @@ export function providerFromModel(model: string | undefined): string | null {
 }
 
 /** Build the deny-by-default env for the pi child process (BR-3). `source` is
- *  the runner's own env; only allowlisted names cross the boundary. */
+ *  the runner's own env; only allowlisted names and seat-declared `env:` names
+ *  listed in OPENRIG_SEAT_ENV_KEYS cross the boundary. */
 export function buildPiChildEnv(
   source: Record<string, string | undefined>,
   opts: { agentDir: string; sessionsDir: string; model?: string; runtime?: RunnerRuntime | string; sessionName?: string; nodeId?: string; openrigHome?: string; openrigUrl?: string },
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS]) {
+    const value = source[name];
+    if (value !== undefined) env[name] = value;
+  }
+  for (const name of parseSeatEnvKeys(source[SEAT_ENV_KEYS_VAR])) {
+    if (PI_FIXED_ENV_KEYS.has(name) || (opts.runtime === "omp" && name === "HOME")) continue;
     const value = source[name];
     if (value !== undefined) env[name] = value;
   }
@@ -273,6 +288,11 @@ export function buildPiChildEnv(
 
 // ── Command construction ─────────────────────────────────────────────────────
 
+/** Carries the daemon's PATH to the runner. A pane's login shell can reorder PATH (macOS path_helper puts
+ *  /etc/paths.d first), so without it the runner could start a different binary from the one the daemon checked.
+ *  Not in the child allowlist: the runtime's own tools keep the pane's PATH. */
+export const PI_RUNNER_LAUNCH_PATH_ENV = "OPENRIG_LAUNCH_PATH";
+
 export interface PiRunnerLaunchOpts {
   /** Explicit prepared account, never inferred from the shell environment. */
   accountHome?: string;
@@ -292,7 +312,7 @@ export interface PiRunnerLaunchOpts {
   model?: string;
   /** Explicit posture; OMP maps it to --approval-mode, Pi to resource trust. */
   trust: "approve" | "no-approve";
-  /** Pi only: the seat's resolved effort, sent as Pi's own `--thinking <level>` (wins over a model `:level` suffix). */
+  /** The seat's resolved effort, sent as `--thinking <level>` (wins over a model `:level` suffix). */
   thinking?: string;
   /** Exact session file to resume (FR-6). Mutually exclusive with forkRef. */
   sessionFile?: string;
@@ -306,6 +326,8 @@ export interface PiRunnerLaunchOpts {
   launchId: string;
   /** Pi only: resolved launch_wrapper argv (wrapper[0] resolved to an absolute path by the daemon). */
   launchWrapper?: readonly string[];
+  /** The daemon's PATH, which its `<runtime> --version` probe used. The runner looks the runtime up there first. */
+  launchPath?: string;
 }
 
 /** The shape `rig seat set-effort` accepts for an effort level. */
@@ -322,6 +344,8 @@ export function piThinkingValue(thinking: string | null | undefined): string | u
  *  past this boundary (pi spawn, env allowlist, RPC, mirror, sidecar). */
 export function buildPiRunnerCommand(opts: PiRunnerLaunchOpts): string {
   const parts = [
+    // env execs node, so the runner's process line still starts with "node <entry>" (the identity checks read it).
+    ...(opts.launchPath ? ["env", shellQuote(`${PI_RUNNER_LAUNCH_PATH_ENV}=${opts.launchPath}`)] : []),
     "node",
     shellQuote(opts.runnerEntryPath),
     "--session-name", shellQuote(opts.sessionName),
@@ -340,7 +364,7 @@ export function buildPiRunnerCommand(opts: PiRunnerLaunchOpts): string {
   if (opts.model?.trim()) {
     parts.push("--model", shellQuote(opts.model.trim()));
   }
-  const thinking = opts.runtime === "omp" ? undefined : piThinkingValue(opts.thinking);
+  const thinking = piThinkingValue(opts.thinking);
   if (thinking) {
     parts.push("--thinking", shellQuote(thinking));
   }
@@ -370,7 +394,7 @@ export function buildPiChildArgs(opts: {
   sessionsDir: string;
   sessionName: string;
   model?: string;
-  /** Pi only: forwarded as `--thinking` when it has set-effort's shape; Pi warns on a level it does not know. */
+  /** Forwarded as `--thinking` when it has set-effort's shape; Pi warns on a level it does not know. */
   thinking?: string;
   trust: "approve" | "no-approve";
   sessionFile?: string;
@@ -387,7 +411,7 @@ export function buildPiChildArgs(opts: {
   if (opts.model?.trim()) {
     args.push("--model", opts.model.trim());
   }
-  const thinking = opts.runtime === "omp" ? undefined : piThinkingValue(opts.thinking);
+  const thinking = piThinkingValue(opts.thinking);
   if (thinking) {
     args.push("--thinking", thinking);
   }

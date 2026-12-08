@@ -4,8 +4,6 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readSliceReadiness } from "../src/domain/proof/judgments.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -17,6 +15,7 @@ import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { queueRecoveryOwnsWake, runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { makeParkedOwnerConsumerPolicy } from "../src/domain/policies/parked-owner-consumer.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("quiet waits and bounded recovery on existing domain seams", () => {
   let db: Database.Database, bus: EventBus, queue: QueueRepository, jobs: WatchdogJobsRepository;
@@ -31,7 +30,7 @@ describe("quiet waits and bounded recovery on existing domain seams", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime("2026-09-08T00:00:00Z");
     vi.stubEnv("OPENRIG_QUEUE_PICKUP_STALL_THRESHOLD_MINUTES", "3");
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id,name) VALUES ('r','rig')").run();
     sends = []; occurrences = []; worker = "working"; owner = "working"; failed = false; duringDelivery = undefined;
     bus = new EventBus(db);
@@ -147,7 +146,11 @@ describe("quiet waits and bounded recovery on existing domain seams", () => {
     expect(notices[0]!.body).toContain("delivery=failed");
     const count = sends.length, transitions = queue.listTransitions(notices[0]!.qitemId).length;
     advance(2400); await scheduler.runTickNow(); await sweep();
-    expect(sends).toHaveLength(count);
+    // #331: the blocker's own stall finding went to its owner first and, unanswered past the bound, moved once to its
+    // parent route. That's the one new send; the waiter's notice doesn't re-send on reminders.
+    const blockerFinding = queue.list({ tag: recoveryTag(blocker), limit: 100 }).filter((r) => r.state === "pending");
+    expect(blockerFinding).toEqual([expect.objectContaining({ destinationSession: "orch@rig" })]);
+    expect(sends.slice(count)).toEqual([expect.objectContaining({ target: "orch@rig" })]);
     expect(queue.listTransitions(notices[0]!.qitemId)).toHaveLength(transitions);
     // A real response, not an observer refresh, clears the diagnostic.
     advance(1); await queue.update({ qitemId: waiter, actorSession: "owner@rig", transitionNote: `Inspected ${blocker}; continuing the recorded wait` });

@@ -19,7 +19,7 @@ last-updated: 2026-10-08
 # Adapters and Runtimes
 
 How OpenRig drives the agent harnesses. Pod-aware launches go through a
-`RuntimeAdapter`: five adapter classes implement one contract of five required
+`RuntimeAdapter`: six adapter classes implement one contract of five required
 methods. Legacy (non-pod-aware) restore resumes through separate resume
 adapters (`ClaudeResumeAdapter`, `CodexResumeAdapter`, `PiResumeAdapter` and
 `OmpResumeAdapter` in `packages/daemon/src/adapters/*-resume.ts`), which are not
@@ -124,14 +124,14 @@ login-refusal UI, and its scenario runner does not bind the restore action.
 
 ## 2. The runtime adapters
 
-**5** classes implement `RuntimeAdapter`
+**6** classes implement `RuntimeAdapter`
 (`git grep -l 'implements RuntimeAdapter' packages/daemon/src | wc -l`):
 `ClaudeCodeAdapter`, `CodexRuntimeAdapter`, `PiRuntimeAdapter`,
-`StubRuntimeAdapter` and `TerminalAdapter`. All live under
+`OmpTuiRuntimeAdapter`, `StubRuntimeAdapter` and `TerminalAdapter`. All live under
 `packages/daemon/src/adapters/` (Architecture Rule 1: **0** files there import
 Hono, `git grep -l 'from "hono' -- packages/daemon/src/adapters | wc -l`).
 `OmpRuntimeAdapter` (Oh My Pi) extends `PiRuntimeAdapter`, so the daemon wires
-**6** runtime keys — `claude-code`, `codex`, `pi`, `omp`, `stub`, `terminal`
+**7** runtime keys — `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `stub`, `terminal`
 (`startup.ts:989`, and the same map at `:1259`;
 `grep 'adapters: {' packages/daemon/src/startup.ts | grep -o -E '"[a-z-]+": ' | wc -l`).
 
@@ -211,20 +211,25 @@ permission mode keeps `--permission-mode acceptEdits` and gets
 `--settings` (`kernel-authority.ts:64–66`):
 `TEAM_CLAUDE_ALLOW` (`:33`) is `Skill`, `Read(./**)`, `Glob`, `Grep`,
 `Bash(rig:*)`, eight read-only shell commands and 17 test-runner commands, and
-`TEAM_CLAUDE_ASK` (`:40`) asks before 29 `rig` commands: the 23 that start, stop or
+`TEAM_CLAUDE_ASK` (`:40`) asks before 30 `rig` commands: the 23 that start, stop or
 remove teams or agents (such as `up`, `down`, `seat stop`, `seat restart` and `bundle install`),
-and six kept for a person: `import` (its `--instantiate` mode launches nodes), `seat
-set-permissions` and `policy apply` under both spellings (an explicit permission choice),
+and seven kept for a person: `import` (its `--instantiate` mode launches nodes), `seat
+set-permissions`, `seat decide-permission` (it answers a seat's permission prompt, its own included)
+and `policy apply` under both spellings (an explicit permission choice),
 `setup` (kept for its `--policy` path, which records one; a prefix rule can't tell that path
 from ordinary setup, so ordinary setup prompts too), and `compact` (it replaces a peer's
-working context). Other `rig` commands fall under the `Bash(rig:*)` allowance. The list was
+working context). Other `rig` commands fall under the `Bash(rig:*)` allowance. One seat skips
+the `seat decide-permission` ask (`RECEIVING_AGENT_NO_ASK`): the host's receiving agent, `agents.operator_session`,
+which settles the permission requests a person answered. When a command names `decide-permission`, the hook reads
+that setting through the seat's own `rig` and compares it with `OPENRIG_SESSION_NAME`; a setting it can't read keeps
+the ask. The list was
 42 before: 15 commands were removed and 2 added (`seat restart` and `policy permissions
 apply`), 13 fewer prompts. The settings carry the allow list and a
 `PreToolUse` Bash hook, `packages/daemon/assets/claude-team-permissions.cjs`, that applies
 both lists (`kernel-authority.ts:43–53`): it asks before a lifecycle command unless the
 command only asks for `--help` or `-h`, allows a simple literal command that matches an
-allow rule, and otherwise leaves the decision to Claude (`claude-team-permissions.cjs:234`,
-`:240`). Without the hook file, the settings carry both lists as plain `allow` and `ask`
+allow rule, and otherwise leaves the decision to Claude (`claude-team-permissions.cjs:235`,
+`:241`). Without the hook file, the settings carry both lists as plain `allow` and `ask`
 rules (`kernel-authority.ts:46`). A Codex seat launching at
 `-s workspace-write` gets `--add-dir` for the workspace root (`workspace.root`)
 and its pod's state directory, each created first and skipped with a warning if
@@ -270,9 +275,16 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
   and forwarded keys).
 - **Managed bootstrap.** Before delivery the adapter marks the seat's working
   directory as trusted and onboarding as completed in Claude's state file,
-  writing only when a flag is missing (`provisionManagedBootstrap`, `:697`).
-  It writes no permission settings. The Codex adapter does the same for
-  project trust in its `config.toml` (`codex-runtime-adapter.ts:736`).
+  writing only when a flag is missing (`provisionManagedBootstrap`, `:1364`).
+  It writes no permission settings. The Codex adapter also trusts the
+  workspace, but not only when a flag is missing: every Codex
+  `deliverStartup` with a working directory (`codex-runtime-adapter.ts:983`,
+  through `ensureManagedBootstrap`, `:1618`) rewrites `config.toml` with
+  `trust_level = "trusted"` under `[projects."<path>"]` for the workspace
+  path and its real path (`provisionWorkspaceTrust`, `:1908`). An existing
+  `trust_level` there is replaced (`upsertCodexProjectTrust`, `:2307`); a
+  project the file already defines another way (an inline table or dotted
+  keys) is left as it is.
 - **Readiness** (`checkReady`, `:356`): verifies tmux session alive (`:361`),
   captures the pane command and 40 pane lines, and assesses them with
   `assessNativeResumeProbe` (§3) through `assessManagedProbe` (called `:368`,
@@ -335,7 +347,13 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
   applied launch but no token (`:466`). Every Codex launch, fresh, fork or resume,
   also carries `-c check_for_update_on_startup=false`, so a managed seat leaves Codex
   upgrades to the operator (`kernel-authority.ts:60`, added to the posture at
-  `codex-runtime-adapter.ts:363`).
+  `codex-runtime-adapter.ts:363`). When a config file Codex loads for the seat (its home's, the
+  selected profile's, a project's or the managed one) names the person's conversation plugin, the posture also carries
+  `-c plugins.openrig@openrig-app.enabled=false` (`conversationPluginOff`; restore's resume
+  reaches it through `CodexResumeOptions.conversationPluginOff`), so the seat neither loads it
+  nor stops at its hook review. Which files it reads (`visibleConfigLayers`) and what it reports
+  (`codexConversationPluginPlan`: an unread file, a managed config that outranks the flag, an
+  unknown or older Codex) travel in the launch's, restart's and restore's warnings.
 - **Network default.** On the plain `-s workspace-write` floor,
   `domain/codex-network-default.ts` asks a one-shot `codex app-server` for the
   effective configuration; when it allows it, the launch adds
@@ -360,6 +378,7 @@ resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`).
 - `PiRuntimeAdapter` (`pi-runtime-adapter.ts:64`), `runtime` `"pi"` (`:65`).
 - `OmpRuntimeAdapter` (`omp-runtime-adapter.ts:7`) extends it with
   `runtime = "omp"` (`:8`).
+- `OmpTuiRuntimeAdapter` (`omp-tui-runtime-adapter.ts`) launches the stock OMP terminal UI for members declaring `runtime: omp-tui`.
 - `StubRuntimeAdapter` (`stub-runtime-adapter.ts:69`), `runtime` defaulting to
   `"stub"` (`:81`).
 
@@ -401,7 +420,10 @@ After the check, the local seats whose tiles opened go to `RexAgentStatusRelay`
 client attached to the seat whose `client_termtype` (its XTVERSION reply) names
 Rex. Later activity changes (the same hook-or-pane resolution that recovers
 prompt wakes in `startup.ts`) are written to each Rex client that doesn't already
-have that report; an unknown activity is written as `state=clear`. A client the
+have that report; an unknown activity is written as `state=clear`. Every report,
+a clear included, carries `id=openrig`, so it replaces and clears only OpenRig's
+own record and leaves the agent's own report (the record without an id) and its
+other records alone. A client the
 relay has no record for (after a daemon restart, or one that moved from another
 seat) gets the current report too, a clear included. After a partial write, the
 next write to that terminal starts with ST to close the unfinished OSC. The relay

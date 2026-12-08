@@ -2,7 +2,7 @@ import { exec, execFile, spawn, type ChildProcessWithoutNullStreams } from "node
 import { accessSync, constants, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
+import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import type { ArgvExecFn, ExecFn } from "./tmux.js";
 import { mayStartTmuxServer, reportTmuxServerLimit, startsServerOnly, TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS,
   tmuxServerStartCommand } from "../tmux-server-start.js";
@@ -12,20 +12,22 @@ const execFileAsync = promisify(execFile);
 // exec's 1 MiB default holds about a dozen 1000-line panes; a batched capture chains 24 (#161). A bound, not an allocation.
 export const TMUX_MAX_BUFFER = 64 * 1024 * 1024;
 export const TMUX_EXEC_TIMEOUT_MS = 30_000;
+// Read at each call, so a test can end a stalled client in a fraction of a second instead of waiting out the real deadline.
+let execTimeoutMs = TMUX_EXEC_TIMEOUT_MS;
+/** Test seam: replace the execution deadline, or restore the default with no argument. */
+export function setTmuxExecTimeoutMs(ms: number = TMUX_EXEC_TIMEOUT_MS): void { execTimeoutMs = ms; }
 
 // The first client seeds tmux's global environment. Seat credentials still arrive through
 // the explicit per-session config channel, never through the daemon's ambient credentials.
 function tmuxClientEnvironment(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) if (isTmuxCredentialEnvKey(key)) delete env[key];
-  return env;
+  return withoutTmuxCredentialEnv(process.env);
 }
 
-const tmuxExecOptions = { windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: TMUX_EXEC_TIMEOUT_MS, killSignal: "SIGKILL" as const };
+const tmuxExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: execTimeoutMs, killSignal: "SIGKILL" as const });
 
 function warnTmuxDeadline(err: unknown, started: number, argv: string[]): void {
   const failure = err as { killed?: boolean; signal?: string } | null;
-  if (!failure?.killed || failure.signal !== "SIGKILL" || performance.now() - started < TMUX_EXEC_TIMEOUT_MS) return;
+  if (!failure?.killed || failure.signal !== "SIGKILL" || performance.now() - started < execTimeoutMs) return;
   let command = 1;
   while (argv[command]?.startsWith("-")) command += ["-L", "-S", "-f", "-c", "-T"].includes(argv[command]!) ? 2 : 1;
   const paneTarget = argv.indexOf("-t", command + 1);
@@ -33,9 +35,9 @@ function warnTmuxDeadline(err: unknown, started: number, argv: string[]): void {
   const target = paneTarget >= 0 ? paneTarget : sessionTarget;
   // Name the operation and target, never payloads, environment values or whole command lines.
   console.warn("[tmux] execution deadline exceeded; client killed", {
-    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: TMUX_EXEC_TIMEOUT_MS,
+    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: execTimeoutMs,
   });
-  if (err instanceof Error) err.message = "tmux did not answer within 30 s and its client was ended; the write may still have happened. Check with rig capture before resending.\n" + err.message;
+  if (err instanceof Error) err.message = `tmux did not answer within ${execTimeoutMs / 1000} s and its client was ended; the write may still have happened. Check with rig capture before resending.\n` + err.message;
 }
 
 /**
@@ -117,7 +119,7 @@ function tmuxStartShell(cmd: string, replaceShell = false): string {
 export const execTmuxCommand: ExecFn = async (cmd: string): Promise<string> => {
   const started = performance.now();
   try {
-    const result = await execFileAsync("/bin/sh", ["-c", tmuxStartShell(cmd, true)], { ...tmuxExecOptions, env: tmuxClientEnvironment() });
+    const result = await execFileAsync("/bin/sh", ["-c", tmuxStartShell(cmd, true)], { ...tmuxExecOptions(), env: tmuxClientEnvironment() });
     reportTmuxServerLimit(result.stderr);
     return result.stdout;
   } catch (err) {
@@ -142,7 +144,7 @@ export const execArgvCommand: ArgvExecFn = async (argv: string[]): Promise<strin
   const started = performance.now();
   // Nothing ran when no file was found: a shell also finds tmux through an entry the lookup skips, such as a literal
   // `~/bin`, and reports a missing one as the shell transport does.
-  const opts = { ...tmuxExecOptions, env: tmuxClientEnvironment() };
+  const opts = { ...tmuxExecOptions(), env: tmuxClientEnvironment() };
   const run = async (file: string | null) => {
     const command = tmuxServerStartCommand(mayStartTmuxServer(args) ? bin : file ?? bin, args);
     const result = command.file !== "/bin/sh" && !file

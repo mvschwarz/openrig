@@ -111,9 +111,10 @@ Before POST, durably save a random opaque answer ID (8–128 ASCII letters, digi
 ```
 
 For text use `answer:{"kind":"typed-reply","text":"Ship after correcting the title"}`.
-Its `questionId` must identify the first unanswered question at that revision:
-text keeps the existing whole-thread reply semantics, rather than inventing
-arbitrary per-question text placement. Text is trimmed, nonblank, NUL-free and at
+Its `questionId` must identify the first unanswered question at that revision,
+and the text answers that question only. On a request with several questions the
+request stays open until every question has an answer, and the answer that
+completes the set returns them all in one reply (#3556). Text is trimmed, nonblank, NUL-free and at
 most 16 KiB UTF-8. Options cannot include text; text cannot include an option ID.
 Unknown write fields and unsupported jobs/forms/assurance are rejected.
 
@@ -122,7 +123,7 @@ normalized submitted `answer`, `replayed`, actor-scoped links, and `submission`:
 `state:committed`, immutable `actionId`, `recordedAt`, `outcome:recorded|answered`,
 `decisionRevisionAfter`, `unanswered`, optional original-owner `message`, and actual
 `replyQitemId` (null for partial/in-row permission answers). `recorded` means a
-partial choice; `answered` means the existing answer owner accepted the whole answer:
+partial answer (a choice or text on a request that stays open); `answered` means the existing answer owner accepted the whole answer:
 it returned the answer, handed a permission request to its receiving agent, **or kept
 the answer on a request that is still waiting** because no agent could read it or the
 handoff could not complete. `replyQitemId` tells them apart first. A returned answer

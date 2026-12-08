@@ -2,12 +2,11 @@
 // that owner. A seat with no single destination stays in the report with its routing fact, and nothing is sent for it.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { noticeHarnessNotStarted } from "../src/domain/harness-not-started-notice.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("the grouped notice for seats left as bare shells", () => {
   let db: Database.Database;
@@ -15,8 +14,7 @@ describe("the grouped notice for seats left as bare shells", () => {
   let queue: QueueRepository;
   let seq: number;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;
@@ -171,6 +169,64 @@ describe("the grouped notice for seats left as bare shells", () => {
     expect(await noticeHarnessNotStarted(db, queue, input)).toEqual(first);
     expect(notices()).toHaveLength(1);
     expect(notices()[0]!.body).toBe(body);
+  });
+
+  const summaryOf = (qitemId: string) => (db.prepare("SELECT summary FROM queue_items WHERE qitem_id = ?").get(qitemId) as { summary: string }).summary;
+
+  it("tells a rolled-back seat's owner from its node when it has no session left, with that cause's own lines", async () => {
+    const lead = seat("crew", "lead", "lead@crew");
+    // A recreated seat whose failed resume rolled back the only session it had: no sessions row at all.
+    const a = rigs.addNode(lead.rig.id, "a", { runtime: "claude-code" });
+    rigs.addEdge(lead.rig.id, lead.node.id, a.id, "delegates_to");
+    const cause = "Original session unresumable: resume attempted but failed. The blank session was rolled back; no session is running.";
+    const report = await noticeHarnessNotStarted(db, queue, { rigId: lead.rig.id, attempt: "restore attempt 11",
+      seats: [{ nodeId: a.id, logicalId: "a", cause, rolledBack: true }] });
+
+    expect(report.unrouted).toEqual([]);
+    expect(report.notices).toEqual([expect.objectContaining({ owner: "lead@crew", seats: ["a@crew"] })]);
+    const notice = notices()[0]!;
+    expect(notice.body).toContain(`- a@crew: ${cause}`);
+    expect(notice.body).toContain("couldn't start these seats' harnesses");
+    expect(notice.body).not.toContain("left these seats as a bare shell");
+    expect(summaryOf(notice.qitem_id)).toBe("1 seat with no agent running: launch rolled back (restore attempt 11)");
+    expect(report.warnings).toEqual([]);
+  });
+
+  it("lists a bare shell and a rolled-back seat for one owner in one notice, each under its own lines", async () => {
+    const lead = seat("crew", "lead", "lead@crew");
+    const a = seat("crew", "a", "a@crew");
+    const b = seat("crew", "b", "b@crew");
+    rigs.addEdge(lead.rig.id, lead.node.id, a.node.id, "delegates_to");
+    rigs.addEdge(lead.rig.id, lead.node.id, b.node.id, "delegates_to");
+    await noticeHarnessNotStarted(db, queue, { rigId: lead.rig.id, attempt: "restore attempt 12", seats: [
+      { nodeId: a.node.id, logicalId: "a", cause: "Harness not started: no startup context for a." },
+      { nodeId: b.node.id, logicalId: "b", cause: "Original session unresumable: resume attempted but failed.", rolledBack: true },
+    ] });
+
+    expect(notices()).toHaveLength(1);
+    const { body, qitem_id } = notices()[0]!;
+    // The bare shell under the shell lines, then the rolled-back seat under its own.
+    expect(body.indexOf("- a@crew")).toBeLessThan(body.indexOf("couldn't start these seats' harnesses"));
+    expect(body.indexOf("couldn't start these seats' harnesses")).toBeLessThan(body.indexOf("- b@crew"));
+    expect(summaryOf(qitem_id)).toBe("2 seats with no agent running: 1 bare shell, 1 launch rolled back (restore attempt 12)");
+  });
+
+  it("promises a rolled-back seat only the steps its cause offers: no fresh start for a seat with no saved startup context", async () => {
+    const lead = seat("crew", "lead", "lead@crew");
+    const a = seat("crew", "a", "a@crew");
+    rigs.addEdge(lead.rig.id, lead.node.id, a.node.id, "delegates_to");
+    // The pod-aware rollback's cause for a seat with no saved startup context, which offers no fresh launch.
+    const cause = "Original session unresumable: resume attempted but the runtime reported fresh continuity. The blank session was rolled back; no session is running. This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here.";
+    await noticeHarnessNotStarted(db, queue, { rigId: lead.rig.id, attempt: "restore attempt 13",
+      seats: [{ nodeId: a.node.id, logicalId: "a", cause, rolledBack: true }] });
+
+    const { body } = notices()[0]!;
+    expect(body).toContain(`- a@crew: ${cause}`);
+    expect(body).toContain("Each line gives the seat's own cause and the steps it offers:");
+    expect(body).toContain("Restore the original conversation if you know where it is");
+    expect(body).toContain("Where a line offers a fresh launch, that starts the seat without its original conversation.");
+    expect(body).not.toContain("how to start it");
+    expect(body).not.toContain("Otherwise the fresh launch in its line");
   });
 
 });

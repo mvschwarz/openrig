@@ -1,0 +1,144 @@
+name: macOS package tests
+# The PR number also identifies fork runs whose REST metadata omits pull_requests.
+run-name: >-
+  ${{ (github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('macOS package tests PR #{0}', github.event.pull_request.number) || format('macOS manual run {0}', github.run_id) }}
+
+# Runs the macOS package suites (daemon, cli) for a head a maintainer approved, not for every push. Both are
+# required checks, so a pull request's head merges only after an approval of that exact head starts this workflow
+# and both suites pass on it. A push after the approval leaves the new head without these checks until it is
+# approved again. A manual dispatch runs the same suites under names that aren't required checks. scripts/ci-macos-ready-plan.mjs makes the decision, and scripts/ci-macos-ready-plan.test.mjs
+# tests it. The Linux suites stay in tests.yml and run on every push.
+# A first-time contributor's review run is held by GitHub and can't be approved through its API, so this workflow also
+# runs on the pull request's own events. That run (held for a first-time contributor until a maintainer approves it)
+# tests the head only when a maintainer's approval was given on that head, as the approval's own review run records
+# (GitHub keeps the head there even while it holds that run): approve the head, then approve the held run. Without that
+# approval it reports only the placeholder.
+# An eligible current-head approval cancels this PR's older-head review runs; other PRs and manuals are isolated.
+# GitHub's required checks read only the latest run of this workflow on a commit. So every later review run on an
+# approved head (a comment, a repeat approval) tests both suites again instead of reporting the placeholder, which would
+# erase the pass; before any approval of the head there is no required result to erase. An explicit retry runs both
+# suites again. API reconciliation errors fall back to the plain suite plan for an approval, and to the placeholder otherwise.
+# No provider credentials or operator configuration are supplied; the suites deny external networking.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancellation does not change the two required suite names.
+# Every review run and pull_request run of a head waits in that head's group without replacing pending coverage, so a
+# comment after an approval tests after the approval's run, not beside it. Manuals are isolated.
+# A per-PR cancel-in-progress group would let delayed or irrelevant events cancel the useful newer head.
+concurrency:
+  group: >-
+    macos-package-tests-${{ (github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('run-{0}', github.run_id) }}
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    # Only the Linux planner may cancel obsolete runs; test jobs retain contents:read alone.
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      head: ${{ steps.plan.outputs.head }}
+    steps:
+      # The plan decides which required check names this run reports, so it runs the BASE branch's copy
+      # of the script, never the pull request's: the branch as it is now, so every new event, an approval
+      # included, gets the current planner. (`pull_request.base.sha` is the base commit stored on the pull
+      # request, and a push doesn't always refresh it.) A dispatch (which needs write access to start) uses
+      # the branch it was dispatched from.
+      # Without this, a pull request that edits scripts/ci-macos-ready-plan.mjs would be graded by its
+      # own copy, which can name the two required checks with `package: "none"` and skip every step.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.ref || github.ref_name }}
+          sparse-checkout: scripts/ci-macos-ready-plan.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-macos-ready-plan.mjs
+
+  package-tests:
+    needs: plan
+    # Each entry's check name comes from the plan: `package-tests (daemon)` and `package-tests (cli)` only for an
+    # approval of the current head; a manual run and every other event use names that aren't required checks. No entry
+    # is skipped by a job-level condition, because a skipped job reports success.
+    name: ${{ matrix.check }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.package == 'daemon' && 90 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - if: matrix.package == 'none'
+        name: Nothing to test for this event
+        run: echo "The macOS package suites run for an approval of the pull request's current head; the plan job's summary says why this event didn't."
+      - if: matrix.package != 'none'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: matrix.package != 'none' && needs.plan.outputs.head != ''
+        name: Check that the checkout is the approved head merged into main
+        env:
+          APPROVED_HEAD: ${{ needs.plan.outputs.head }}
+        run: |
+          set -euo pipefail
+          tested=$(git rev-parse HEAD^2)
+          if [ "$tested" != "$APPROVED_HEAD" ]; then
+            echo "::error::This run checked out $tested, not the approved head $APPROVED_HEAD. Approve the current head to test it."
+            exit 1
+          fi
+      - if: matrix.package != 'none'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - if: matrix.package != 'none'
+        run: brew install tmux
+      - if: matrix.package != 'none'
+        run: npm ci
+      - if: matrix.package != 'none'
+        name: Build the packages the tests import
+        run: npm run build
+      - if: matrix.package != 'none'
+        name: Run the suite without ambient credentials or external network
+        run: |
+          suite_root=$(mktemp -d "$RUNNER_TEMP/opr-test.XXXXXX")
+          suite_root=$(cd "$suite_root" && pwd -P)
+          mkdir -p "$suite_root/home" "$suite_root/bin"
+          # Same system bytes, nonprivileged mode; no system file is changed.
+          /usr/bin/install -m 0755 /bin/ps "$suite_root/bin/ps"
+          # Only this job's temporary sockets (including tmux) are reachable.
+          # The daemon suite runs with three Vitest workers (Vitest reads VITEST_MAX_WORKERS over its config); the cli
+          # suite keeps Vitest's default.
+          env -i HOME="$suite_root/home" PATH="$PATH" TMPDIR="$suite_root" TMUX_TMPDIR="$suite_root" \
+            CI=true TERM=xterm-256color ${{ matrix.package == 'daemon' && 'VITEST_MAX_WORKERS=3' || '' }} \
+            sandbox-exec -D IPC_ROOT="$suite_root" -p '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))(allow network-outbound (subpath (param "IPC_ROOT")))' \
+            /bin/bash -s "${{ matrix.package }}" <<'SUITE'
+          set -euo pipefail
+          node scripts/ci-macos-process-probe.mjs
+          # The production readers use bare ps. Select real system bytes only after
+          # self/owned-child observation and network/IPC confinement are proved.
+          export PATH="$TMPDIR/bin:$PATH"
+          test "$(command -v ps)" = "$TMPDIR/bin/ps"
+          exec npm run test -w "packages/$1"
+          SUITE

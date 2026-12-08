@@ -2,7 +2,7 @@ import { helpScreen } from "./commands/help.js";
 import { replaceControlCharacters, stripTerminalEscapes, terminalSafeText } from "./terminal-safe-text.js";
 import { commandFocusVisible } from "./motion.js";
 import { attentionLines } from "./attention/attention-model.js";
-import { fileLines, externalLines, fileTargetForPath, referenceLines, referenceAction } from "./reading.js";
+import { fileLines, externalLines, fileTargetForPath, referenceLines } from "./reading.js";
 import { DEFAULT_TIME_ZONE, displayTime } from "./time.js";
 import { startupLines, type StartupState } from "./startup.js";
 import { configLines } from "./config/config-model.js";
@@ -32,7 +32,7 @@ import { buildLedgerExplorer } from "./crash-cart/ledger-explorer.js";
 import type { CrashCartModel } from "./crash-cart/crash-cart-model.js";
 import type { DaemonState, DaemonUnverifiedEvidence } from "./crash-cart/contract.js";
 import { runtimeMarkSegs } from "./topology/runtime-marks.js";
-import { hostLabel, hostReachabilityLabel } from "./topology/host-label.js";
+import { hostLabel, hostNavigationLabel, hostReachabilityLabel } from "./topology/host-label.js";
 import { connectedAssistantLines } from "./connected-assistants.js";
 import { barCells, flashActive, reducedMotion, spinnerFrame } from "./motion.js";
 import { columnIndex, columns, explorerWidth, MOTION_FRAME_MS } from "./visual-layout.js";
@@ -70,6 +70,36 @@ function pad(text: string | number | null | undefined, width: number): string {
 
 function padLeft(text: string | number | null | undefined, width: number): string {
   return fit(text, width, "right");
+}
+
+const commandGraphemes = new Intl.Segmenter();
+
+function commandViewport(draft: string, cols: number, caret = draft.length): string {
+  const prefix = "cmd ▸ ";
+  if (!draft) return `${prefix}▊`;
+  const budget = cols - columns(prefix) - 1;
+  if (budget <= 0) return `${prefix.slice(0, Math.max(0, cols - 1))}▊`;
+
+  const segments = commandGraphemes.segment(draft);
+  const point = segments.containing(caret)?.index ?? draft.length;
+  const after = draft.slice(point);
+  const afterWidth = columns(after);
+  const beforeWidth = columns(draft.slice(0, point));
+  const rightContext = Math.min(afterWidth, Math.floor(budget / 2));
+  let left = budget - rightContext - 1;
+  let start = point;
+  if (beforeWidth <= budget) {
+    start = 0;
+  } else {
+    for (let part = segments.containing(start - 1); part; part = segments.containing(start - 1)) {
+      left -= columns(part.segment);
+      if (left < 0) break;
+      start = part.index;
+    }
+  }
+  const before = (start > 0 ? "…" : "") + draft.slice(start, point);
+  const right = budget - columns(before);
+  return `${prefix}${before}▊${right > 0 ? pad(after, right) : ""}`;
 }
 
 type Align = "left" | "right";
@@ -268,6 +298,7 @@ function operationalState(status: string, motion: MotionCtx): { mark: string; wo
   if (key === "failed" || key === "down") return { mark: "✕", word: "failed" };
   if (key === "idle") return { mark: "·", word: "idle" };
   if (key === "detached" || key === "stopped") return { mark: "○", word: "detached" };
+  if (key === "kept-down") return { mark: "○", word: "kept down" };
   return { mark: "?", word: "unknown" };
 }
 
@@ -295,7 +326,7 @@ function queueFacts(snap: FleetSnapshot, session: string | null | undefined): { 
 }
 
 function queueIncomplete(snap: FleetSnapshot): boolean {
-  return snap.queueCoverage === "partial" || snap.queueCoverage === "unavailable";
+  return snap.queueCoverage === "partial" || snap.queueCoverage === "unavailable" || snap.queueCoverage === "pending";
 }
 
 function queueCount(snap: FleetSnapshot, count: number): string | number {
@@ -304,7 +335,8 @@ function queueCount(snap: FleetSnapshot, count: number): string | number {
 
 function queueSampleLines(snap: FleetSnapshot, width: number): ContentLine[] {
   return queueIncomplete(snap) ? wrapDetailLines([
-    { text: snap.queueCoverage === "unavailable" ? "Queue sample incomplete: a list read failed." : "Queue sample may be incomplete: a list reached its cap." },
+    { text: snap.queueCoverage === "pending" ? "Queue lists pending: read after the rigs and seats."
+      : snap.queueCoverage === "unavailable" ? "Queue sample incomplete: a list read failed." : "Queue sample may be incomplete: a list reached its cap." },
     { text: "Counts are lower bounds; unlisted work is unknown." },
   ], width) : [];
 }
@@ -420,6 +452,8 @@ function agentDetailLines(
           fieldLine({ label: "meter", value: context == null ? "— (not yet known)" : `${context}% used  ${barCells(context / 100, meterWidth)}` }),
           fieldLine({ label: "tokens", value: `${number(agent.totalInputTokens)} input · ${number(agent.totalOutputTokens)} output · ${number(agent.contextWindowSize)} window` }),
           runtimeLine,
+          // #4443: a ready pane is the runtime; the conversation it was asked to resume is a separate fact, shown beside it.
+          ...(agent.conversationUnverified ? wrapDetailValue("conversation", `unverified since ${displayTime(agent.conversationUnverified.since, timeZone)}: the runtime is ready, but the conversation it was asked to resume isn't proven${agent.conversationUnverified.detail ? `. Startup said: ${agent.conversationUnverified.detail}` : ""}`, contentWidth) : []),
           // #1347 — four values stay distinguishable on one wrapped row. "applied"
           // appears only for outcome `accepted`; unknowns stay unknown. The
           // effort report is this host's read — a remote seat has none here.
@@ -512,6 +546,10 @@ function pendingTag(state: ViewState): string {
   return pending ? `  ▸ resolving ${pending.resource} "${pending.name}"…` : "";
 }
 
+function drillPathLabel(state: ViewState, separator = " → "): string {
+  return state.drill.map(({ kind, name }) => kind === "host" ? hostNavigationLabel(name) : name).join(separator);
+}
+
 function tabsLine(state: ViewState, suffix: string): ContentLine[] {
   // Each topology tab is its own click zone (the first zone starts at
   // content col 0, preserving the focus-marker floor); `tab graph` = the
@@ -538,9 +576,11 @@ function queueRows(snap: FleetSnapshot): FleetSnapshot["attention"] {
 }
 
 function recentWorkText(snap: FleetSnapshot, row: RecentTransitionSnap): string {
+  const recorded = row.summary?.trim() || row.bodyPreview?.trim();
+  if (recorded) return recorded;
   const qitem = queueRows(snap).find((candidate) => candidate.qitemId === row.qitemId);
   const work = qitem?.summary?.trim() || qitem?.body.split("\n").find((line) => line.trim())?.trim();
-  return row.summary?.trim() || row.bodyPreview?.trim() || work || "no work served";
+  return work || "no work served";
 }
 
 function agentDrillForSession(snap: FleetSnapshot, session: string): Action | undefined {
@@ -674,13 +714,7 @@ function specSourceLines(spec: FleetSnapshot["specs"][number], snap: FleetSnapsh
   const lines = [fieldLine({ label: "source", value: `${displayPath(spec.sourcePath, 56)} · ${sourceProvenance(spec)}` }), listItem("View current source", { type: "file-open", target })];
   if (!target.root) lines.push({ text: "Source is not mapped to a configured readable root." });
   if (target.root) {
-    lines.push({ text: `Readable root: ${target.root}` }, ...referenceLines(spec.description ?? "", target));
-    const markdownLinks = new Set([...((spec.description ?? "").matchAll(/\[[^\]\n]+\]\(<?([^\s)>]+)/g))].map((match) => match[1]));
-    // Prose paths stay relative to the named source, not an inferred checkout.
-    for (const match of (spec.description ?? "").matchAll(/(?:[\w.-]+\/)+[\w.-]+\.(?:md|txt|ya?ml)(?:#[\w-]+)?/g)) {
-      if (markdownLinks.has(match[0])) continue;
-      lines.push(listItem(`Reference: ${match[0]} · relative to source`, referenceAction(target, match[0])));
-    }
+    lines.push({ text: `Readable root: ${target.root}` }, ...referenceLines(spec.description ?? "", target, { prosePaths: true }));
   }
   return lines;
 }
@@ -688,7 +722,7 @@ function specSourceLines(spec: FleetSnapshot["specs"][number], snap: FleetSnapsh
 function displayPath(path: string, max = 68): string {
   if (path.length <= max) return path;
   const parts = path.split("/").filter(Boolean);
-  const kept: string[] = [];
+  const kept = parts.splice(-1);
   while (parts.length > 0) {
     const candidate = [parts.at(-1)!, ...kept];
     if (`…/${candidate.join("/")}`.length > max) break;
@@ -817,6 +851,10 @@ function instanceContentLines(
   contentWidth: number,
   motion: MotionCtx,
 ): ContentLine[] {
+  if (host.pullReceiver) return wrapDetailLines([
+    { text: `${hostLabel(host)} · pull receiver` },
+    { text: "Queue items wait here for this receiver to pull." },
+  ], contentWidth);
   const lines = tabsLine(state, `instance ${hostLabel(host)}`);
   const scope = { kind: "instance", local: host === snap.hosts[0] } as const;
   if (state.viewTab === "health") return [...lines, { text: "" }, ...healthListLines(snap, scope, contentWidth)];
@@ -958,7 +996,7 @@ function instanceContentLines(
       });
     }
   }
-  lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, null, state.filter, contentWidth, state.timeZone));
+  lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, null, state.filter, contentWidth, state.timeZone, host.connectedAssistantsPending));
   lines.push({ text: "" }, { text: host.rigs.some(r => r.inventoryUnavailable) ? `${host.rigs.length} rigs · inventory incomplete · ${seatCount} seats read` : `${host.rigs.length} rigs · ${seatCount} seats · ${workingCount} working · ${attentionCount} need attention${attentionUnknown ? ` · ${attentionUnknown} attention unknown` : ""} · ${openCount}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
   lines.push(...recentLines(snap, scope, contentWidth, false, state.timeZone));
   return lines;
@@ -1039,8 +1077,8 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
       }
       // A drilled host this snapshot doesn't list proves nothing about its rigs.
       if (hostName && !host) return [{ text: snap.readErrors.some((e) => e.startsWith("hosts:"))
-        ? `✕ host ${hostName} not listed: the hosts read failed — named in the status line`
-        : `host ${hostName} is not a registered host here · rig host list` }];
+        ? `✕ host ${hostNavigationLabel(hostName)} not listed: the hosts read failed — named in the status line`
+        : `host ${hostNavigationLabel(hostName)} is not a registered host here · rig host list` }];
       return [{ text: "(no rigs served — proven empty, not fabricated)" }];
     }
     if (rig.remoteHost && (snap.topologyRemoteSeats !== true || state.viewTab !== "table")) {
@@ -1060,7 +1098,7 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
     if (rig.inventoryUnavailable) return [
       { text: `Inventory unavailable for ${rig.name}${rig.remoteHost ? ` on ${rig.remoteHost}` : ""} · refresh to Retry` },
       ...(rig.remoteHost || leaf?.kind === "pod" ? [] : connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable,
-        rig.name, state.filter, contentWidth, state.timeZone)),
+        rig.name, state.filter, contentWidth, state.timeZone, host.connectedAssistantsPending)),
     ];
     if (rig.remoteHost) return remoteRigSeatLines(state, rig, contentWidth, motion);
     const podFilter = leaf?.kind === "pod" ? leaf.name : null;
@@ -1213,11 +1251,13 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
         zones,
       });
     }
-    if (!podFilter) lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, rig.name, state.filter, contentWidth, state.timeZone));
+    if (!podFilter) lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, rig.name, state.filter, contentWidth, state.timeZone, host.connectedAssistantsPending));
     lines.push({ text: "" });
     const working = rows.filter((agent) => ["active", "working", "running"].includes(agent.status)).length;
     const attention = rows.filter((agent) => /attention|needs|blocked|unknown|failed/.test(agent.status)).length;
     lines.push({ text: `${rows.length} seats · ${working} working · ${attention} need attention · ${rows.reduce((n, agent) => n + queueFacts(snap, agent.session).count, 0)}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
+    // #3395: what restore keeps down, and why, in the words restore and its plan use.
+    lines.push(...wrapDetailLines(rows.filter((agent) => agent.keptDown).map((agent) => ({ text: `  ${seatName(agent.pod, agent.name)} kept down: ${agent.keptDown}` })), contentWidth));
     if (!podFilter) lines.push(...recentLines(snap, { kind: "rig", rig: rig.name }, contentWidth, false, state.timeZone));
     return lines;
   }
@@ -1507,6 +1547,8 @@ export interface RenderOptions {
   /** I5 — the live command context (from the C3 detector); default "standard". */
   commandContext?: string;
   completion?: { candidates: string[]; message: string } | null;
+  /** Display-only UTF-16 insertion offset; the terminal editor defaults to the end. */
+  readonly commandCaret?: number;
   cols?: number;
   rows?: number;
   /** wall-clock ms for time-driven motion (spinner frames, flash windows);
@@ -1680,7 +1722,7 @@ function renderPulseScreen(state: ViewState, snap: FleetSnapshot, options: Rende
   const flashRows: number[] = [];
   let flashAck = false;
 
-  lines.push(pad(`cmd ▸ ${inputLine}▊${inputLine ? "" : "  " + readStatus(load, state.timeZone)}`, cols));
+  lines.push(pad(commandViewport(inputLine, cols, options.commandCaret) + (inputLine ? "" : "  " + readStatus(load, state.timeZone)), cols));
   if (load.stale && !inputLine) hitMap.push({ y: 1, x1: 9, x2: cols, action: { type: "noop" } });
   if (options.completion) {
     lines.push(pad(options.completion.message, cols));
@@ -1777,7 +1819,7 @@ function renderPulseScreen(state: ViewState, snap: FleetSnapshot, options: Rende
 
   lines.push(paneRule(cols, explW, "bottom"));
   lines.push(pad(keybindHints(state), cols));
-  const drillPath = state.drill.map((d) => d.name).join(" → ");
+  const drillPath = drillPathLabel(state);
   const readWarn = snap.readErrors.length > 0 ? `  ⚠ ${snap.readErrors.length} read(s) failed: ${snap.readErrors[0]}` : "";
   // Honest first-load lifecycle: while the refresh owner's FIRST hydrate is in
   // flight (!settled) show a spinner-tagged "loading" — distinguishing "still
@@ -1854,14 +1896,14 @@ function crashCartShell(
   contentTitle: string,
   cols: number,
   rows: number,
-  inputLine: string,
+  commandLine: string,
   opts?: { wrap?: boolean; scroll?: number },
 ): Screen {
   const explW = explorerWidth(cols);
   const lines: string[] = [];
   const segRows: NonNullable<Screen["segRows"]> = {};
   const hitMap: Screen["hitMap"] = [];
-  lines.push(pad(`cmd ▸ ${inputLine}▊`, cols));
+  lines.push(pad(commandLine, cols));
   lines.push(paneRule(cols, explW, "top", "{ EXPLORER }", contentTitle));
 
   // The explorer's source note, then any discovered rigs (name + seat count).
@@ -1982,7 +2024,7 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
     })), Math.max(1, cols - explW - 2));
     const selected = content.findIndex((line) => line.action?.type === "startup" && line.action.key === `select:${startup.local?.selected ?? startup.selected}`);
     const scroll = startup.local && !startup.local.result.entries ? startup.local.scroll : startup.expanded ? startup.scroll : Math.max(0, selected - Math.max(1, rows - 12));
-    const screen = crashCartShell(content, { note: "startup", rows: [] }, "START AND RETURN", cols, rows, "", { scroll });
+    const screen = crashCartShell(content, { note: "startup", rows: [] }, "START AND RETURN", cols, rows, commandViewport("", cols), { scroll });
     screen.lines[rows - 1] = pad("? Help · w Skip · L Local · ↑↓ scroll · Enter read · Esc Back · q Quit", cols);
     return screen;
   }
@@ -1992,12 +2034,13 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
   // verbatim; all rails stand. DOWN → cockpit; UNVERIFIED → cannot-verify (no restore).
   // B1 ROUND 2 — an ACTIVE fleet restore takes precedence over the cockpit: the operator sees live
   // progress (from the poll stream) and, on done, the rollup + keyboard-walkable triage list.
+  const commandLine = commandViewport(inputLine, cols, options.commandCaret);
   if (options.restore) {
     const led = buildLedgerExplorer(options.crashCart?.foundOnHost ?? []);
     // wrap: the triage needs are full sentences — wrap them to the pane so the EXACT need is never
     // clipped off the edge. scroll: a triage list longer than the viewport is vertically scrollable so
     // the final row's exact need is reachable (HIGH-2 — keyboard-walkable, not viewport-truncated).
-    return crashCartShell(renderRestoreLifecycleView(options.restore), led, "RESTORE", cols, rows, inputLine, {
+    return crashCartShell(renderRestoreLifecycleView(options.restore), led, "RESTORE", cols, rows, commandLine, {
       wrap: true,
       scroll: options.restoreScroll ?? 0,
     });
@@ -2014,7 +2057,7 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
       { text: "" },
       { text: "r retry · d details · q quit" },
       ...(options.unavailableExpanded ? [{ text: "" }, { text: detail }] : []),
-    ], { note: "state unavailable", rows: [] }, "STARTUP", cols, rows, inputLine,
+    ], { note: "state unavailable", rows: [] }, "STARTUP", cols, rows, commandLine,
     { wrap: true, scroll: options.restoreScroll ?? 0 });
   }
   if (options.daemonState === "down" && options.crashCart) {
@@ -2026,11 +2069,11 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
       : options.confirm
       ? [...renderConfirmBanner(options.confirm), ...renderCrashCartView(options.crashCart)]
       : renderCrashCartView(options.crashCart);
-    return crashCartShell(content, led, "CRASH-CART", cols, rows, inputLine, options.confirm ? { wrap: true } : undefined);
+    return crashCartShell(content, led, "CRASH-CART", cols, rows, commandLine, options.confirm ? { wrap: true } : undefined);
   }
   if (options.daemonState === "unverified" && options.daemonEvidence) {
     const led = { note: "daemon unverified", rows: [] }; // No ledger discovery occurred on this path.
-    return crashCartShell(renderUnverifiedView(options.daemonEvidence), led, "DAEMON?", cols, rows, inputLine);
+    return crashCartShell(renderUnverifiedView(options.daemonEvidence), led, "DAEMON?", cols, rows, commandLine);
   }
   // PULSE (founder Option-B): a content-pane view inside the NORMAL explorer│
   // content chrome — renderPulseScreen builds its own split (sidebar + lanes)
@@ -2054,7 +2097,7 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
   // shell accepts typing from the empty state, so the honest readiness
   // affordance must show BEFORE the first key (no new focus state; stylize
   // paints the cell; the shared motion clock controls its visibility).
-  lines.push(pad(`cmd ▸ ${inputLine}▊${inputLine ? "" : "  " + readStatus(load, state.timeZone)}`, cols));
+  lines.push(pad(commandLine + (inputLine ? "" : "  " + readStatus(load, state.timeZone)), cols));
   if (load.stale && !inputLine) hitMap.push({ y: 1, x1: 9, x2: cols, action: { type: "noop" } });
   if (options.completion) {
     lines.push(pad(options.completion.message, cols));
@@ -2077,7 +2120,7 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
   const content: ContentLine[] = noticeDetail
     ? wrapContentLines(noticeDetail.split(/\r?\n/).map(text => ({ text })), contentWidth)
     : previous
-    ? [...wrapDetailLines([{ text: `Previous: ${previous.state.section} · ${previous.state.file ? `${previous.state.file.root}/${previous.state.file.path}` : previous.state.drill.map(d => d.name).join(" / ") || [previous.state.project?.id, previous.state.scopesMission, previous.state.terminalView].filter(Boolean).join(" / ") || "overview"}` }], contentWidth),
+    ? [...wrapDetailLines([{ text: `Previous: ${previous.state.section} · ${previous.state.file ? `${previous.state.file.root}/${previous.state.file.path}` : drillPathLabel(previous.state, " / ") || [previous.state.project?.id, previous.state.scopesMission, previous.state.terminalView].filter(Boolean).join(" / ") || "overview"}` }], contentWidth),
        { text: `Opening ${sectionTitle.toLowerCase()}… · Explorer remains available` },
        ...contentLines(previous.state, previous.snapshot, contentWidth, { ...motion, loading: false }).map(line => ({ text: line.text }))]
     : !load.settled && !state.externalUrl
@@ -2183,7 +2226,7 @@ function renderBody(state: ViewState, snap: FleetSnapshot, options: RenderOption
   }
 
   if (footer) lines.push(pad(`≋ ${displayTime(footer.tsEmitted, state.timeZone)} ${footer.sourceSession}: ${footer.body}`, cols));
-  const drillPath = state.drill.map((d) => d.name).join(" → ");
+  const drillPath = drillPathLabel(state);
   const readWarn = snap.readErrors.length > 0 ? `  ⚠ ${snap.readErrors.length} read(s) failed: ${snap.readErrors[0]}` : "";
   lines.push(fullReading ? "━".repeat(cols) : paneRule(cols, explW, "bottom"));
   lines.push(pad(fullReading ? "↑↓ scroll / links · → links · Enter open · Esc Back · refresh · v copy" : keybindHints(state), cols));

@@ -6,11 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { getNodeInventory, getNodeInventoryForAllRigs, getNodeDetail, getNodeInventoryWithContext, getNodeDetailWithContext } from "../src/domain/node-inventory.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { ContextUsage } from "../src/domain/types.js";
-import type { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
+import { FRESHNESS_THRESHOLD_MS, ContextUsageStore } from "../src/domain/context-usage-store.js";
 
 function seedPodAwareRig(db: Database.Database, opts?: { rigName?: string }) {
   const rigName = opts?.rigName ?? "test-rig";
@@ -98,6 +102,51 @@ describe("Node Inventory Projection", () => {
     db.close();
   });
 
+  it.each(["fresh", "stale", "missing", "collector"] as const)("projects the launch decision beside %s context samples", state => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig");
+    const registry = new SessionRegistry(db);
+    registry.mintOccupantTenure("node-1", "initial");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const decision = { decision: "kept_custom", layer: "project", collectorAdded: false } as const;
+    expect(new AppliedLaunchObservationStore(db).recordGeneration(generation, {
+      ...observeClaudePermission(""), ...(state === "collector" ? {} : { statusLineDecision: decision }),
+    })).toBe(true);
+    const context = new ContextUsageStore(db, { stateDir: "/unused" });
+    const sampledAt = new Date(Date.now() - (state === "stale" ? FRESHNESS_THRESHOLD_MS : 1000)).toISOString();
+    if (state !== "missing") context.persist("node-1", context.normalizeSample({
+      session_id: "conversation", session_name: "dev-impl@test-rig", sampled_at: sampledAt,
+      context_window: { used_percentage: 42, remaining_percentage: 58, context_window_size: 200000 },
+    }));
+    const entry = getNodeInventoryWithContext(db, "rig-1", context).find(n => n.nodeId === "node-1")!;
+    if (state === "collector") expect(entry).not.toHaveProperty("statusLineDecision");
+    else expect(entry.statusLineDecision).toEqual(decision);
+    expect(entry.contextUsage).toMatchObject({
+      fresh: state === "fresh" || state === "collector", sampledAt: state === "missing" ? null : sampledAt,
+    });
+    expect(getNodeInventoryForAllRigs(db).get("rig-1")!.find(n => n.nodeId === "node-1")?.statusLineDecision)
+      .toEqual(state === "collector" ? undefined : decision);
+  });
+
+  it("projects the collector-added and unknown decisions beside the samples", () => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig");
+    const registry = new SessionRegistry(db);
+    registry.mintOccupantTenure("node-1", "initial");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const store = new AppliedLaunchObservationStore(db);
+    const context = new ContextUsageStore(db, { stateDir: "/unused" });
+    const read = () => getNodeInventoryWithContext(db, "rig-1", context).find(n => n.nodeId === "node-1")?.statusLineDecision;
+    const added = { decision: "collector_added", collectorAdded: true } as const;
+    expect(store.recordGeneration(generation, { ...observeClaudePermission(""), statusLineDecision: added })).toBe(true);
+    expect(read()).toEqual(added);
+    const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false } as const;
+    expect(store.updateCurrentStatusLineDecision("node-1", generation, unknown)).toBe(true);
+    expect(read()).toEqual(unknown);
+    expect(store.recordGeneration(generation, observeClaudePermission(""))).toBe(true);
+    expect(read()).toBeUndefined();
+  });
+
   it("projects only a configured Claude account label, preserving unknowns", () => {
     seedPodAwareRig(db);
     const read = () => getNodeInventory(db, "rig-1");
@@ -126,6 +175,33 @@ describe("Node Inventory Projection", () => {
     expect(entries.find((e) => e.logicalId === "dev.impl")?.nodeId).toBe("node-1");
     expect(entries.map((e) => e.logicalId).sort()).toEqual(["dev.impl", "infra.server"]);
     expect(entries.every((e) => e.podNamespace === "dev")).toBe(true);
+  });
+
+  it("#2940: reports keepAlive only for a seat that declares it, in the list and the detail", () => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig");
+    db.prepare("UPDATE nodes SET keep_alive = 1 WHERE id = ?").run("node-1");
+    const entries = getNodeInventory(db, "rig-1");
+    expect(entries.find((e) => e.nodeId === "node-1")?.keepAlive).toBe(true);
+    expect("keepAlive" in entries.find((e) => e.nodeId === "node-2")!).toBe(false);
+    expect(getNodeDetail(db, "rig-1", "dev.impl")?.keepAlive).toBe(true);
+  });
+
+  it("#2940: an exhausted keep_alive incident asks for attention only until the seat is stopped", () => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-fell", status: "detached" });
+    db.prepare("UPDATE nodes SET keep_alive = 1 WHERE id = ?").run("node-1");
+    db.prepare(`INSERT INTO node_keep_alive_budget (node_id, incident_id, fallen_session_id, attempts, last_error, exhausted_at)
+      VALUES ('node-1', 'incident-1', 'sess-fell', 2, 'no harness', '2026-11-17 00:00:00')`).run();
+    const entry = () => getNodeInventory(db, "rig-1").find((e) => e.nodeId === "node-1")!;
+    expect(entry()).toMatchObject({ lifecycleState: "attention_required", keepAliveIncident: { attempts: 2, exhausted: true } });
+
+    // The person stops the seat; the supervisor hasn't ended the incident yet (or never will: an archived rig).
+    db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE id = 'sess-fell'").run();
+    db.prepare("DELETE FROM bindings WHERE node_id = 'node-1'").run();
+    expect(entry().lifecycleState).not.toBe("attention_required");
+    expect(entry().intentionallyStopped).toBe(true);
+    expect("keepAliveIncident" in entry()).toBe(false);
   });
 
   // Test 2: Inventory includes correct canonical session names
@@ -564,6 +640,103 @@ describe("Node Inventory Projection", () => {
       const entries = getNodeInventory(db, "rig-1");
       const entry = entries.find((e) => e.logicalId === "dev.impl");
       expect(entry?.lifecycleState).toBe("recoverable");
+    });
+
+    it("a snapshot taken before its occupant's native id was recorded reads recoverable once that session's own record has it (#4467)", () => {
+      seedPodAwareRig(db);
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-late", status: "detached" });
+      const occupant = { id: "sess-late", nodeId: "node-1", sessionName: "dev-impl@test-rig", status: "running", resumeType: null, resumeToken: null,
+        restorePolicy: "resume_if_possible", lastSeenAt: null, createdAt: "2026-04-28T00:00:00Z", origin: "launched", startupStatus: "ready", startupCompletedAt: null };
+      const data = {
+        rig: { id: "rig-1", name: "rig-name", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }], edges: [], sessions: [occupant], checkpoints: {},
+        activeSessionIdByNode: { "node-1": "sess-late" }, activeOccupantsByNode: { "node-1": { kind: "resolved", sessionId: "sess-late" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-late', 'rig-1', 'fresh-launch', 'complete', ?)").run(JSON.stringify(data));
+      const state = () => getNodeInventory(db, "rig-1").find((e) => e.logicalId === "dev.impl")?.lifecycleState;
+      expect(state()).toBe("detached"); // nothing recorded yet: nothing to resume
+      db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'reported-after-the-snapshot' WHERE id = 'sess-late'").run();
+      expect(state()).toBe("recoverable");
+      // Another session's id never counts: an earlier row of this node with an id, while the occupant has none.
+      db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE id = 'sess-late'").run();
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-earlier", status: "exited", resumeType: "claude_id", resumeToken: "other-session" });
+      expect(state()).toBe("detached");
+      // A later row is the seat's current session: an explicit relaunch resumes it from its own
+      // record, so it reads recoverable. That is a selection, not a completion of the occupant's id.
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-later", status: "exited", resumeType: "claude_id", resumeToken: "later-session" });
+      expect(state()).toBe("recoverable");
+    });
+
+    it("a stored snapshot whose occupant token isn't text is skipped without throwing, and other rigs still read (#4467 R3-C-F1)", () => {
+      seedPodAwareRig(db);
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-bad", status: "detached", resumeType: "claude_id", resumeToken: "in-the-record" });
+      db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-2', 'healthy-rig')").run();
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-9', 'rig-2', 'dev.ok', 'claude-code', '/project')").run();
+      seedSession(db, "node-9", "dev-ok@healthy-rig", { id: "sess-ok", status: "detached", resumeType: "claude_id", resumeToken: "healthy-token" });
+      const snapshot = (rigId: string, nodeId: string, sessionId: string, resumeToken: unknown) => JSON.stringify({
+        rig: { id: rigId, name: rigId, createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: nodeId, logicalId: "dev.x", runtime: "claude-code" }], edges: [], checkpoints: {},
+        sessions: [{ id: sessionId, nodeId, sessionName: "x", status: "running", resumeType: "claude_id", resumeToken,
+          restorePolicy: "resume_if_possible", lastSeenAt: null, createdAt: "2026-04-28T00:00:00Z", origin: "launched", startupStatus: "ready", startupCompletedAt: null }],
+        activeSessionIdByNode: { [nodeId]: sessionId }, activeOccupantsByNode: { [nodeId]: { kind: "resolved", sessionId } },
+      });
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-ok', 'rig-2', 'fresh-launch', 'complete', ?)")
+        .run(snapshot("rig-2", "node-9", "sess-ok", "healthy-token"));
+      for (const [i, malformed] of [42, false, { id: "x" }].entries()) {
+        db.prepare("DELETE FROM snapshots WHERE rig_id = 'rig-1'").run();
+        db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES (?, 'rig-1', 'fresh-launch', 'complete', ?)")
+          .run(`snap-bad-${i}`, snapshot("rig-1", "node-1", "sess-bad", malformed));
+        // Left as read, not completed from the record: the seat reads detached, as it did before #4467.
+        expect(getNodeInventory(db, "rig-1").find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("detached");
+        const all = getNodeInventoryForAllRigs(db);
+        expect(all.get("rig-1")?.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("detached");
+        expect(all.get("rig-2")?.find((e) => e.logicalId === "dev.ok")?.lifecycleState).toBe("recoverable");
+      }
+    });
+
+    it("a rig's stopped seats share one launch snapshot selection per inventory build", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      seedSession(db, "node-1", "dev-impl@test-rig", { status: "exited" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { status: "exited" });
+      // No snapshot names a running occupant, so each stopped seat falls back to the launch's own selection.
+      const select = vi.spyOn(SnapshotRepository.prototype, "findLatestRestoreUsable");
+      try {
+        getNodeInventory(db, "rig-1");
+        expect(select).toHaveBeenCalledTimes(1);
+        getNodeInventoryForAllRigs(db);
+        expect(select).toHaveBeenCalledTimes(2);
+      } finally {
+        select.mockRestore();
+      }
+    });
+
+    it("stopped seats sharing one non-null launch snapshot each keep their own forecast", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      // A periodic capture taken while every seat was down: restore-usable, but it names no running occupant, so each seat
+      // reads the launch's own selection, and that selection is the same snapshot for both.
+      const data = {
+        rig: { id: "rig-1", name: "test-rig", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }, { id: "node-3", logicalId: "dev.qa", runtime: "claude-code" }],
+        edges: [], sessions: [], checkpoints: {},
+        activeOccupantsByNode: { "node-1": { kind: "absent" }, "node-3": { kind: "absent" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-down', 'rig-1', 'auto-periodic', 'complete', ?)").run(JSON.stringify(data));
+      // dev.impl's current session holds a conversation id, so its relaunch follows it; dev.qa's never recorded one.
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-impl", status: "exited", resumeType: "claude_id", resumeToken: "impl-conversation" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { id: "sess-qa", status: "exited" });
+      const select = vi.spyOn(SnapshotRepository.prototype, "findLatestRestoreUsable");
+      try {
+        for (const entries of [getNodeInventory(db, "rig-1"), getNodeInventoryForAllRigs(db).get("rig-1") ?? []]) {
+          expect(entries.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("recoverable");
+          expect(entries.find((e) => e.logicalId === "dev.qa")?.lifecycleState).toBe("detached");
+        }
+        expect(select).toHaveBeenCalledTimes(2); // one selection per build, shared by both seats
+        expect(select.mock.results.every((r) => (r.value as { id?: string } | null)?.id === "snap-down")).toBe(true);
+      } finally {
+        select.mockRestore();
+      }
     });
 
     it("detached session + snapshot exists but resume token is null for this node -> lifecycleState=detached", () => {

@@ -2,15 +2,84 @@ import type Database from "better-sqlite3";
 import { ulid } from "ulid";
 import type { RestoreSnapshotSelection, RestoreSnapshotSummary, Snapshot, SnapshotData } from "./types.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+import { resolveActiveSnapshotSession } from "./active-occupant.js";
+import { resumeTypeForRuntime } from "./resume-token-validation.js";
 
 export type RestoreSnapshotSelectionOutcome =
   | { ok: true; snapshot: Snapshot; selection: RestoreSnapshotSelection }
   | { ok: false; code: "snapshot_not_found" | "snapshot_wrong_rig" | "snapshot_unusable" | "no_usable_snapshot"; message: string };
 
+/** What the comeback selection read: the snapshot it chose (null: none qualifies, or a recorded conflict stopped it),
+ *  how many snapshots it read, newest first, and for each one that did not qualify the first condition it failed (1: not
+ *  restore-usable; 2: the node is not in its intended topology; 3: no single active occupant recorded for the node). A
+ *  condition 3 whose occupancy the capture can't tell names its candidates and why (`unknown`); a node recorded absent
+ *  has no `unknown`. */
+export interface ComebackSnapshotSelection {
+  chosen: Snapshot | null;
+  /** Set only with `chosen: null`: the newest capture passing conditions 1 and 2 that recorded 2+ live occupants for
+   *  the node, and the candidates it names. */
+  conflict?: { snapshotId: string; candidateIds: string[] };
+  read: number;
+  failed: Array<{ snapshotId: string; condition: 1 | 2 | 3; unknown?: { candidateIds: string[]; detail: string } }>;
+}
+
 interface ListOptions {
   kind?: string;
   limit?: number;
 }
+
+/** A snapshot taken before its occupant's native id was known (a runtime that reports it just after it starts, as Codex
+ *  does) still restores that occupant's conversation: the id comes from the same session's own record. That's the row the
+ *  snapshot already selected as the node's occupant, on the same node, holding the kind of id the node's runtime records.
+ *  This completes metadata; it never selects an occupant: no other session, and never over an id the snapshot saved. A
+ *  completed row says so (`resumeIdFromSessionRecord`). Every read of a snapshot goes through it, so a launch, its plan
+ *  and the provider switch's next-launch prediction see the same result. */
+export function completeOccupantResumeIds(db: Database.Database, data: SnapshotData): void {
+  // Data restore can't use is left exactly as read, so a malformed record is still skipped or refused where it was.
+  if (!isRestoreUsableSnapshotData(data)) return;
+  for (const node of data.nodes) {
+    let occupant: ReturnType<typeof resolveActiveSnapshotSession<SnapshotData["sessions"][number]>>;
+    try { occupant = resolveActiveSnapshotSession(data, node.id); }
+    catch { continue; } // a malformed occupant entry: restore's own resolution decides what it means
+    if (occupant.kind !== "resolved") continue;
+    const row = occupant.session;
+    const kind = resumeTypeForRuntime(node.runtime ?? null);
+    // A stored token that isn't text (a damaged record) is left as read, and is never treated as a missing id.
+    const token: unknown = row.resumeToken;
+    if (token !== null && token !== undefined && typeof token !== "string") continue;
+    if (!kind || row.nodeId !== node.id || row.resumeToken?.trim() || (row.resumeType && row.resumeType !== kind)) continue;
+    let live: { node_id?: string; resume_type?: string | null; resume_token?: string | null; resume_provenance?: string | null } | undefined;
+    try { live = db.prepare("SELECT * FROM sessions WHERE id = ?").get(row.id) as typeof live; }
+    catch { continue; }
+    if (!live || live.node_id !== node.id || live.resume_type !== kind || !live.resume_token?.trim()) continue;
+    row.resumeType = kind;
+    row.resumeToken = live.resume_token;
+    if (live.resume_provenance !== undefined) row.resumeProvenance = live.resume_provenance;
+    row.resumeIdFromSessionRecord = true;
+  }
+}
+
+/** Automatic snapshots that keep a down seat's resume source (`periodicResumeSourcesByNode`) and let a named launch use it:
+ *  a periodic capture, and the fresh-launch and handover captures that outrank it, so they don't drop a stopped sibling's
+ *  conversation. */
+export function carriesDownSeatResumeSources(kind: string): boolean {
+  return kind === "auto-periodic" || kind === "fresh-launch" || kind === "handover";
+}
+
+/** Snapshots taken at an event: a fresh launch, a handover commit, a runtime switch or a provider switch. Each is a whole rig
+ *  snapshot, so they're kept by kind as periodic ones are, or a busy team's database grows with every launch. */
+export const EVENT_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["fresh-launch", "handover", "runtime-switch", "provider-switch"]);
+/** The newest of each event kind kept per rig: a restore takes the newest usable snapshot, and the rest stay for an explicit
+ *  choice. The same as the periodic default (`snapshots.periodic.retention_keep`). */
+export const EVENT_SNAPSHOT_KEEP = 10;
+/** The periodic captures, which the periodic scheduler prunes by its own retention without asking what a comeback needs. */
+const PERIODIC_KIND: ReadonlySet<string> = new Set(["auto-periodic"]);
+
+/** Snapshot ids each database has already found not restore-usable. A saved snapshot's data is never rewritten, and
+ *  whether it parses and passes the structural check depends only on that data, so the answer can't change: the
+ *  newest-first search skips these instead of reading and decoding them again on every call. */
+const notRestoreUsable = new WeakMap<Database.Database, Set<string>>();
 
 export class SnapshotRepository {
   readonly db: Database.Database;
@@ -53,13 +122,15 @@ export class SnapshotRepository {
    * structural metadata `RestoreOrchestrator.restore`'s pre-validation requires.
    *
    * OPR.0.3.4.9 Option Y: prefers the most-recent of the crash-insurance tier
-   * {auto-pre-down, auto-periodic, runtime-switch} -- the freshest wins. A newer
+   * {auto-pre-down, auto-periodic, runtime-switch, fresh-launch, handover} -- the freshest wins. A newer
    * auto-periodic beats a stale auto-pre-down (the crash fix); a genuinely-
    * fresher auto-pre-down still wins (graceful-cycle preserved). Manual,
    * pre_restore, and auto-rehydrate remain below the tier (unchanged). Slice 16: a committed runtime switch
-   * captures `runtime-switch` in the tier, so an older automatic snapshot can't restore the seat's previous runtime.
+   * captures `runtime-switch` in the tier, so an older automatic snapshot can't restore the seat's previous runtime. A fresh
+   * launch and a handover commit capture `fresh-launch` and `handover` there for the same reason: an older automatic
+   * snapshot would resume the conversation they replaced.
    *
-   * The SQL query orders by `(kind IN ('auto-pre-down','auto-periodic','runtime-switch')) DESC,
+   * The SQL query orders by `(kind IN ('auto-pre-down','auto-periodic','runtime-switch','fresh-launch','handover')) DESC,
    * created_at DESC, rowid DESC`. The in-memory loop validates each candidate and
    * skips snapshots with corrupted JSON or missing topology metadata, returning
    * the first usable row. Returns null when no usable snapshot exists.
@@ -75,23 +146,96 @@ export class SnapshotRepository {
     // between the ranking and its read is skipped like an unusable one.
     const ids = this.db
       .prepare(
-        "SELECT id FROM snapshots WHERE rig_id = ? ORDER BY (kind IN ('auto-pre-down', 'auto-periodic', 'runtime-switch')) DESC, created_at DESC, rowid DESC"
+        "SELECT id FROM snapshots WHERE rig_id = ? ORDER BY (kind IN ('auto-pre-down', 'auto-periodic', 'runtime-switch', 'fresh-launch', 'handover')) DESC, created_at DESC, rowid DESC"
       )
       .all(rigId) as Array<{ id: string }>;
 
+    let known = notRestoreUsable.get(this.db);
+    if (!known) notRestoreUsable.set(this.db, known = new Set());
     for (const { id } of ids) {
+      if (known.has(id)) continue;
       const row = this.rowById(id);
       if (!row) continue;
       let data: SnapshotData;
       try {
         data = decodeStoredSnapshotData(row.data);
-      } catch {
+      } catch (err) {
+        if (err instanceof SyntaxError) known.add(id);
         continue;
       }
-      if (!isRestoreUsableSnapshotData(data)) continue;
+      if (!isRestoreUsableSnapshotData(data)) {
+        known.add(id);
+        continue;
+      }
+      completeOccupantResumeIds(this.db, data);
       return { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at };
     }
     return null;
+  }
+
+  /**
+   * The snapshot a seat pool's comeback launches a retained node from: the newest one, whatever its kind, that
+   * (1) is restore-usable, (2) holds the node in its intended topology with this logical id, and (3) recorded exactly
+   * one active occupant for that node. Read only. Rows are ranked by id alone (`created_at DESC, rowid DESC`) and read
+   * one at a time until one qualifies, so a capture taken after the node stopped never wins over the one taken while it
+   * ran. A row removed between the ranking and its read is skipped and not counted. A capture that passes (1) and (2)
+   * and whose own occupant map recorded two or more live occupants for the node stops the search: nothing is chosen,
+   * and the conflict names that snapshot and its candidates, so an older conversation is never picked over it. A node
+   * recorded absent, and an occupancy the metadata can't tell (the legacy relation, or candidates that were not running
+   * at capture, as after a reboot), fail (3) and the search goes on. Returns the chosen snapshot (null when none
+   * qualifies or a conflict stopped the search), the conflict, how many were read, and the first condition each one
+   * that did not qualify failed.
+   */
+  selectComebackSnapshot(rigId: string, nodeId: string, logicalId: string,
+    /** Passes over rows of these kinds as if they were gone: what a comeback would pick once they're pruned. */
+    opts: { skipKinds?: ReadonlySet<string> } = {}): ComebackSnapshotSelection {
+    const ids = this.db
+      .prepare("SELECT id FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC")
+      .all(rigId) as Array<{ id: string }>;
+    const failed: ComebackSnapshotSelection["failed"] = [];
+    let read = 0;
+    for (const { id } of ids) {
+      const row = this.rowById(id);
+      if (!row || opts.skipKinds?.has(row.kind)) continue;
+      read++;
+      let data: SnapshotData;
+      try {
+        data = decodeStoredSnapshotData(row.data);
+      } catch {
+        failed.push({ snapshotId: id, condition: 1 });
+        continue;
+      }
+      if (!isRestoreUsableSnapshotData(data)) { failed.push({ snapshotId: id, condition: 1 }); continue; }
+      if (!resolveSnapshotRestoreTopology(data).intendedNodes.some((node) => node.id === nodeId && node.logicalId === logicalId)) {
+        failed.push({ snapshotId: id, condition: 2 });
+        continue;
+      }
+      const occupant = resolveActiveSnapshotSession(data, nodeId);
+      if (occupant.kind !== "resolved") {
+        // A recorded conflict: the capture's own occupant map names two or more candidates whose captured rows were
+        // running. Only a present map can say this (conditions 1 and 2 already hold its entry and every candidate as a
+        // row of this node); the legacy relation's `ambiguous` and a reboot capture's candidates that were not running
+        // say the metadata can't tell, and fall through.
+        const recorded = data.activeOccupantsByNode?.[nodeId];
+        if (recorded?.kind === "ambiguous"
+          && recorded.candidateIds.filter((cid) => data.sessions.some((s) => s.id === cid && s.nodeId === nodeId && s.status === "running")).length >= 2) {
+          return { chosen: null, conflict: { snapshotId: id, candidateIds: [...recorded.candidateIds] }, read, failed };
+        }
+        failed.push({
+          snapshotId: id,
+          condition: 3,
+          ...(occupant.kind === "ambiguous" ? { unknown: { candidateIds: occupant.candidateIds, detail: occupant.detail } } : {}),
+        });
+        continue;
+      }
+      completeOccupantResumeIds(this.db, data);
+      return {
+        chosen: { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at },
+        read,
+        failed,
+      };
+    }
+    return { chosen: null, read, failed };
   }
 
   /** Resolve an exact or policy-ranked restore source and return the evidence
@@ -139,7 +283,7 @@ export class SnapshotRepository {
         mode,
         rationale: mode === "explicit"
           ? "operator selected this exact restore-usable snapshot"
-          : "automatic crash-insurance ranking prefers auto-pre-down/auto-periodic/runtime-switch, then newest usable",
+          : "automatic crash-insurance ranking prefers auto-pre-down/auto-periodic/runtime-switch/fresh-launch/handover, then newest usable",
         newerUsableAlternative: newer ? summarizeSnapshot(newer, nowMs) : null,
       },
     };
@@ -196,6 +340,87 @@ export class SnapshotRepository {
       )`).run(rigId, kind, rigId, kind, effectiveKeep).changes;
   }
 
+  /** Kind-scoped retention that never removes the kind's newest restore-usable snapshot: the newest `keepCount` rows of the
+   *  kind stay, and so does that one when every kept row is unusable. It also keeps what a consumer can still pick
+   *  (snapshotsStillNeeded): a pool comeback's source for each node, and any snapshot a live pool attempt names. When that
+   *  can't be told, it deletes nothing. Other kinds and other rigs are never touched. Returns how many were deleted. */
+  pruneSnapshotsByKindKeepingUsable(rigId: string, kind: string, keepCount: number): number {
+    const effectiveKeep = Math.max(1, keepCount);
+    const ids = (this.db.prepare("SELECT id FROM snapshots WHERE rig_id = ? AND kind = ? ORDER BY created_at DESC, rowid DESC")
+      .all(rigId, kind) as Array<{ id: string }>).map((row) => row.id);
+    if (ids.length <= effectiveKeep) return 0;
+    const keep = new Set(ids.slice(0, effectiveKeep));
+    const usable = (id: string) => { const row = this.rowById(id); return !!row && this.restoreUsableRow(row) !== null; };
+    if (!ids.slice(0, effectiveKeep).some(usable)) {
+      const older = ids.slice(effectiveKeep).find(usable);
+      if (older) keep.add(older);
+    }
+    const doomed = ids.filter((id) => !keep.has(id));
+    if (doomed.length === 0) return 0;
+    const needed = this.snapshotsStillNeeded(rigId, doomed);
+    if (needed === null) return 0;
+    const deletable = doomed.filter((id) => !needed.has(id));
+    return deletable.length === 0 ? 0
+      : this.db.prepare("DELETE FROM snapshots WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(deletable)).changes;
+  }
+
+  /**
+   * #4509: of the snapshots a prune would delete, the ones a consumer can still pick, or null when that can't be told
+   * (an unreadable attempt basis, a read that fails), so the caller keeps everything.
+   * - A live pool attempt (`reserved` or `issued`) launches from the snapshot its basis names.
+   * - A pool comeback (selectComebackSnapshot) picks, for each node, the newest snapshot of any kind that holds it with
+   *   exactly one running occupant, and stops at a capture whose recorded occupants conflict. Whatever it stops at for a
+   *   node a doomed snapshot holds is kept, so deleting the rest changes no node's choice.
+   * - Periodic captures go by their own retention, which doesn't ask what comeback needs. While a node's choice is a
+   *   periodic capture, what comeback would pick without the periodic ones is kept too, so it's still there when the
+   *   periodic one ages out.
+   * - A node that's been removed (`rig remove`) has no pool slot left to ask for its comeback, so it keeps nothing.
+   */
+  private snapshotsStillNeeded(rigId: string, doomed: readonly string[]): Set<string> | null {
+    const doomedIds = new Set(doomed);
+    const needed = new Set<string>();
+    try {
+      const hasSlots = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_pool_slots'").get() !== undefined;
+      if (hasSlots) {
+        const bases = this.db.prepare(
+          "SELECT attempt_basis FROM seat_pool_slots WHERE attempt_state IN ('reserved', 'issued') AND attempt_basis IS NOT NULL",
+        ).all() as Array<{ attempt_basis: string }>;
+        for (const { attempt_basis } of bases) {
+          const basis = JSON.parse(attempt_basis) as { snapshotId?: unknown } | null;
+          if (basis && typeof basis.snapshotId === "string" && doomedIds.has(basis.snapshotId)) needed.add(basis.snapshotId);
+        }
+      }
+      const nodes = new Map<string, { nodeId: string; logicalId: string }>();
+      for (const id of doomed) {
+        const row = this.rowById(id);
+        if (!row) continue;
+        let data: SnapshotData;
+        try { data = decodeStoredSnapshotData(row.data); } catch { continue; } // unreadable: comeback never picks it
+        if (!isRestoreUsableSnapshotData(data)) continue;
+        for (const node of resolveSnapshotRestoreTopology(data).intendedNodes) {
+          nodes.set(`${node.id}\u0000${node.logicalId}`, { nodeId: node.id, logicalId: node.logicalId });
+        }
+      }
+      const nodeExists = this.db.prepare("SELECT 1 FROM nodes WHERE id = ?");
+      /** The snapshot comeback stops at for this selection, kept when it's doomed; returned for its kind. */
+      const keepStop = (selection: ComebackSnapshotSelection): string | undefined => {
+        const stop = selection.chosen?.id ?? selection.conflict?.snapshotId;
+        if (stop !== undefined && doomedIds.has(stop)) needed.add(stop);
+        return stop;
+      };
+      for (const { nodeId, logicalId } of nodes.values()) {
+        if (!nodeExists.get(nodeId)) continue;
+        const stop = keepStop(this.selectComebackSnapshot(rigId, nodeId, logicalId));
+        if (stop !== undefined && PERIODIC_KIND.has(this.rowById(stop)?.kind ?? "")) {
+          keepStop(this.selectComebackSnapshot(rigId, nodeId, logicalId, { skipKinds: PERIODIC_KIND }));
+        }
+      }
+    } catch {
+      return null;
+    }
+    return needed;
+  }
+
   private rowById(id: string): SnapshotRow | undefined {
     return this.db.prepare("SELECT * FROM snapshots WHERE id = ?").get(id) as SnapshotRow | undefined;
   }
@@ -211,12 +436,14 @@ export class SnapshotRepository {
   }
 
   private rowToSnapshot(row: SnapshotRow): Snapshot {
+    const data = decodeStoredSnapshotData(row.data);
+    completeOccupantResumeIds(this.db, data);
     return {
       id: row.id,
       rigId: row.rig_id,
       kind: row.kind,
       status: row.status,
-      data: decodeStoredSnapshotData(row.data),
+      data,
       createdAt: row.created_at,
     };
   }

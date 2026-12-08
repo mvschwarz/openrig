@@ -35,11 +35,19 @@ export interface OutboundPostPayload {
   humanQuestions?: import("../../human-questions.js").HumanQuestion[] | null;
   /** Posted into a registered shared channel (0.7.3): its questions render as text, never buttons. */
   sharedChannel?: boolean;
+  /** #4401: a sender-closed row's owed post, as a closed notice (see QitemLike.closedNotice). */
+  closedNotice?: { by: string; at: string; resolution: string | null } | null;
+  /** #4400: the same unanswered question asked again: a short reminder with its answer path (QitemLike.reminder). */
+  reminder?: { askedAt: string } | null;
   summary?: string | null;
   body?: string | null;
   destinationSession?: string | null;
   sourceSession?: string | null;
   evidenceRef?: string | null;
+  /** The shared roots evidenceRef's writer may read, carried with the decision so a replay attaches only what the
+   *  writer could: a list limits the attachment to those roots; absent is a writer with no root grant (and every payload
+   *  recorded before this field), attached as before. */
+  evidenceRefRoots?: string[];
   /** F: the loudness discriminators (interim rule: escalations mention, all else quiet). */
   tier?: string | null;
   tags?: string[] | null;
@@ -185,11 +193,14 @@ export function toPayload(q: QueueItem): OutboundPostPayload {
     replyTo: q.replyTo,
     humanQuestions: q.humanQuestions,
     ...(q.sharedChannel ? { sharedChannel: true } : {}),
+    ...(q.closedNotice ? { closedNotice: q.closedNotice } : {}),
+    ...(q.reminder ? { reminder: q.reminder } : {}),
     summary: q.summary,
     body: q.body,
     destinationSession: q.destinationSession,
     sourceSession: q.sourceSession,
     evidenceRef: q.evidenceRef,
+    ...(q.evidenceRefRoots ? { evidenceRefRoots: q.evidenceRefRoots } : {}),
     tier: q.tier,
     tags: q.tags,
     state: q.state,

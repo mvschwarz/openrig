@@ -10,7 +10,7 @@
 
 OpenRig runs a team of coding agents on your machine as one system. A local daemon keeps the team's
 state in SQLite and runs each agent as an ordinary Claude Code or Codex session (or a plain
-terminal, a Pi or Oh My Pi (OMP) runner, or a scripted test stub) inside tmux. People and agents drive it through the
+terminal, a Pi or Oh My Pi (OMP) runner, an opt-in native OMP terminal UI, or a scripted test stub) inside tmux. People and agents drive it through the
 `rig` CLI, a terminal UI (TUI) and an MCP server, all of which talk to the daemon over local HTTP.
 The agents themselves are unmodified. What OpenRig adds is the coordination around them: launching
 and restoring agents, delivering messages, keeping durable work in a queue, and giving each agent
@@ -171,11 +171,13 @@ the authority.
    `089_classification_identity_provenance.ts` is a one-line example.
 2. Take the next number after the highest on `main` (095 at this commit). Parallel pull requests
    often pick the same number, so check again and renumber if `main` moved before you merge.
-3. Import it in `packages/daemon/src/db/all-migrations.ts` and append it to `ALL_MIGRATIONS`.
-   Startup runs exactly that list (`startup-migrations-mirror.test.ts` pins this).
-4. Add it to `migrationsForFullTestDb` in `packages/daemon/test/helpers/test-app.ts`, or list it in
-   `migrationsForFullTestDbExclusions` with a reason. `migration-fixture-parity.test.ts` fails
-   otherwise.
+3. There's no list to add it to: `ALL_MIGRATIONS` (`packages/daemon/src/db/all-migrations.ts`) is every
+   file in `migrations/`, found when the module loads, and startup runs exactly that
+   (`startup-migrations-mirror.test.ts` pins this; `migration-discovery.test.ts` checks each file exports one
+   migration named after it).
+4. The shared test fixture (`migrationsForFullTestDb` in `packages/daemon/test/helpers/test-app.ts`) carries
+   every migration except those in `migrationsForFullTestDbExclusions`. Add an exclusion, with its reason,
+   only if that core fixture shouldn't carry yours.
 5. `migrate()` sorts migrations by name and records each applied name in `schema_migrations`, so
    an install that already applied a migration never runs it again. Editing a migration that has
    shipped changes nothing for those installs; add a new one instead. A long-lived install applies
@@ -310,14 +312,17 @@ packages.
   `allowed_context_substrings`, this does not exempt a line with added or substituted text;
   internal-path checks and the substance gate's human-review dispositions still apply.
 - **Hosted CI** (`.github/workflows/tests.yml`): `build-and-package`, `typecheck`, `repo-checks`,
-  `package-tests` (daemon and CLI suites on macOS, TUI and UI suites on Ubuntu; each suite
+  `package-tests` (daemon and CLI suites on macOS from `macos-package-tests.yml`, for a head a
+  maintainer approved; TUI and UI suites on Ubuntu on every push; each suite
   runs with a scrubbed environment and no provider credentials, and its external network is
   blocked: by a `sandbox-exec` profile on macOS, and on Ubuntu by a private network namespace
   with loopback only. On Ubuntu, the filesystem, pathname Unix sockets, and the runner user's
   processes and `/proc` stay shared; see `docs/as-built/test-layers.md`),
-  `daemon-ubuntu` (the daemon suite again on Ubuntu under that confinement, with a summary of
-  the tests that failed or did not run and the full JSON report as an artifact; macOS daemon
-  coverage is unchanged), `linux-seat-environment` and
+  `daemon-ubuntu` (the full daemon suite on Ubuntu split across 6 parallel Vitest shards under
+  that confinement and merged by `daemon-ubuntu`, which verifies pass integrity, exact partition
+  completeness and recorded test-interval non-overlap for timing-isolated files via
+  `scripts/ci-shard-completeness.mjs`, with a summary of the tests that failed or did not run and
+  the full JSON report as an artifact; macOS daemon coverage is unchanged), `linux-seat-environment` and
   `installed-scenario`.
 
 ## Pointers

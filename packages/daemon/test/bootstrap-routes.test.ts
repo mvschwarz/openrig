@@ -3,10 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { createTestApp } from "./helpers/test-app.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const SIMPLE_SPEC_YAML = `
@@ -30,8 +28,7 @@ describe("Bootstrap API routes", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-routes-"));
     setup = createTestApp(db);
     app = setup.app;
@@ -205,8 +202,7 @@ describe("Bootstrap API routes", () => {
 
   // T9: Same-db-handle assertion for bootstrapRepo
   it("createApp rejects mismatched bootstrapRepo db handle", () => {
-    const db2 = createDb();
-    migrate(db2, ALL_MIGRATIONS);
+    const db2 = createAllMigrationsTestDb();
 
     expect(() => {
       createTestApp(db, { tmux: undefined }); // This works — same db

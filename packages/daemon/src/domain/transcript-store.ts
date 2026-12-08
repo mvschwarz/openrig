@@ -93,11 +93,11 @@ function isStartupSplashLine(line: string): boolean {
   }
 
   // Claude Code version header: "Claude Code v2.1.101"
-  if (/^Claude Code v[\d.]+/.test(stripped)) return true;
+  if (/^Claude Code v[\d.]+$/.test(stripped)) return true;
   // Claude model/plan line: "Opus 4.6 (Claude Max)", "Sonnet 4.6 (1M context)"
-  if (/^(?:Opus|Sonnet|Haiku) \d[\d.]+ /.test(stripped)) return true;
+  if (/^(?:Opus|Sonnet|Haiku) \d[\d.]+ (?:\([^)]+\)|(?:with [\w-]+ effort · |· )Claude [\w-]+)$/.test(stripped)) return true;
   // Codex version header: "OpenAI Codex (v0.120.0)", ">_ OpenAI Codex (v0.120.0)"
-  if (/^>?_?\s*(?:OpenAI )?Codex\b.*v[\d.]+/.test(stripped)) return true;
+  if (/^(?:>_\s*)?(?:OpenAI )?Codex (?:\(v[\d.]+\)|v[\d.]+)$/.test(stripped)) return true;
 
   // Box-wrapped startup banner inner content (model/directory lines inside
   // │...│). Only match when the original line has box-drawing wrappers so
@@ -290,7 +290,16 @@ export class TranscriptStore {
       // for the first restore on a fresh rig.
       mkdirSync(dirname(filePath), { recursive: true });
       const marker = `--- SESSION BOUNDARY: ${reason} at ${new Date().toISOString()} ---\n`;
-      appendFileSync(filePath, marker, "utf-8");
+      // Markers must start on their own line: history search and rotation both recognize only whole marker lines.
+      const fd = openSync(filePath, "a+");
+      try {
+        const size = fstatSync(fd).size;
+        const lastByte = Buffer.alloc(1);
+        if (size > 0 && readSync(fd, lastByte, 0, 1, size - 1) !== 1) throw new Error("Transcript changed during read");
+        appendFileSync(fd, `${size > 0 && lastByte[0] !== 10 ? "\n" : ""}${marker}`, "utf-8");
+      } finally {
+        closeSync(fd);
+      }
       return true;
     } catch {
       return false;

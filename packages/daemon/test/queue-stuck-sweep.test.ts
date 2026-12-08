@@ -19,8 +19,6 @@
 //                          shape across ALL states, never by tag.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, deriveCrossHostSuccessorId, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -31,6 +29,10 @@ import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { nodeSessionConfirmedMissing } from "../src/domain/node-inventory.js";
+import { noticeRosterReady, rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const sweepMod = () => import("../src/domain/queue-stuck-sweep.js");
 
@@ -40,8 +42,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, {
       validateRig: () => true,
@@ -113,6 +114,33 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     );
   }
 
+  it.each(["issued", "issued-actor", "caller", "named", "inherited", null])(
+    "routed recovery preserves its exact stored route and basis (%s)", async (basis) => {
+      const route = "conversation-0123456789ab@kernel";
+      const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work",
+        returnRoute: route, returnRouteBasis: basis, nudge: false });
+      expect(repo.getById(row.qitemId)).toMatchObject({ returnRoute: route, returnRouteBasis: basis });
+      repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+      ageClaim(row.qitemId, 60);
+      await runSweep();
+      const [finding] = await findingsFor(row.qitemId);
+      expect(finding).toMatchObject({ destinationSession: "worker@r", returnRoute: route, returnRouteBasis: basis });
+      expect(finding?.handedOffFrom ?? null).toBeNull(); // The sweep is not an ordinary handoff.
+      expect(repo.getById(row.qitemId)?.returnRoute).toBe(route);
+    },
+  );
+
+  it("routed recovery leaves a routeless source unchanged", async () => {
+    const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work", nudge: false });
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    ageClaim(row.qitemId, 60);
+    await runSweep();
+    const [finding] = await findingsFor(row.qitemId);
+    expect(finding).toBeDefined();
+    expect(finding).not.toHaveProperty("returnRoute");
+    expect(finding).not.toHaveProperty("returnRouteBasis");
+  });
+
   it.each([
     { label: "project, mission and slice", scope: ["project:sample-app", "mission:qitem-sample-mission", "slice:queue-recovery"] },
     { label: "unscoped source", scope: [] as string[] },
@@ -169,10 +197,14 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     });
     setNudgeResult(wake.qitemId, "unroutable:no-pane", new Date(Date.now() - 10 * 60_000));
     let listedScope: string[] | undefined;
-    const route = () => {
-      listedScope ??= repo.getById(row.qitemId)!.tags ?? [];
-      return null;
-    };
+    // The row's first read in the pass is its listing (#331: a stall's route is its owner, so the orchestrator resolver
+    // is no longer asked at listing and can't serve as this probe).
+    const read = repo.getById.bind(repo);
+    const listing = vi.spyOn(repo, "getById").mockImplementation(((id: string, opts?: never) => {
+      const found = read(id, opts);
+      if (id === row.qitemId) listedScope ??= found?.tags ?? [];
+      return found;
+    }) as never);
     const classify = vi.spyOn(repo, "classifyDestinationOf").mockReturnValue({
       class: "pane-bound",
     } as ReturnType<typeof repo.classifyDestinationOf>);
@@ -184,7 +216,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       repo.recordNudgeAttempt(wake.qitemId, "ok");
     });
     try {
-      const first = await runSweep({ resolveOrchestrator: route });
+      const first = await runSweep();
       expect(deliver).toHaveBeenCalledTimes(1);
       expect(listedScope, "the candidate was listed before the awaited scope update").toEqual(beforeScope);
       expect(repo.getById(row.qitemId)!.tags).toEqual(currentScope);
@@ -204,6 +236,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     } finally {
       deliver.mockRestore();
       classify.mockRestore();
+      listing.mockRestore();
     }
   });
 
@@ -1695,6 +1728,117 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(afterSecond).toBe(afterFirst);
   });
 
+  // OpenRig's roster-ready notice (#3849) is information about the team, not work: no finding nags a seat into acting on
+  // it, pending, claimed or with a failed wake, and its waiting view promises no sweep. An ordinary row beside it is the control.
+  async function rosterNotice(dest = "worker@r"): Promise<string> {
+    expect(await noticeRosterReady(repo, "rig-1", [dest])).toEqual([]);
+    return rosterReadyNoticeId("rig-1", dest);
+  }
+
+  it("the roster-ready notice, unclaimed past the age, gets no finding and no promised sweep; an ordinary row does", async () => {
+    const notice = await rosterNotice();
+    const control = await mkRow();
+    ageCreated(notice, 120);
+    ageCreated(control.qitemId, 120);
+    expect(repo.waitingView(control.qitemId)!.nextBackstop.mechanism).toBe("queue-stuck-sweep:unclaimed");
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(await findingsFor(notice)).toHaveLength(0);
+    expect(await findingsFor(control.qitemId)).toHaveLength(1);
+    expect(repo.waitingView(notice)!.nextBackstop).toMatchObject({ owner: "worker@r", dueAt: null, intervalSeconds: null });
+    expect(repo.waitingView(notice)!.nextBackstop.mechanism).toMatch(/^none \(OpenRig's team notice: information only/);
+  });
+
+  it("a claimed roster-ready notice left idle gets no stalled-after-claim finding; an ordinary claimed row does", async () => {
+    const notice = await rosterNotice();
+    const control = await mkRow();
+    for (const id of [notice, control.qitemId]) {
+      repo.claim({ qitemId: id, destinationSession: "worker@r" });
+      ageClaim(id, 60);
+    }
+    expect(repo.getById(control.qitemId)!.pickup?.state).toBe("stalled-after-claim");
+    const { result } = await runSweep();
+    expect(await findingsFor(notice)).toHaveLength(0);
+    expect(await findingsFor(control.qitemId)).toEqual([expect.objectContaining({ state: "pending" })]);
+    expect(result.findings).not.toContainEqual(expect.objectContaining({ qitemId: notice }));
+    expect(repo.waitingView(notice)!.nextBackstop.mechanism).not.toContain("queue-stuck-sweep");
+  });
+
+  it("a roster-ready notice whose wake failed gets no undelivered finding; an ordinary row does", async () => {
+    const notice = await rosterNotice();
+    const control = await mkRow();
+    failNudge(notice);
+    failNudge(control.qitemId);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(await findingsFor(notice)).toHaveLength(0);
+    expect(await findingsFor(control.qitemId)).not.toHaveLength(0);
+  });
+
+  it("an unclaimed finding filed about a roster-ready notice before this change closes, naming why", async () => {
+    // Before the exemption the sweep treated the notice as work. Model that state: file the finding while the row's
+    // source isn't OpenRig, then give it OpenRig's source as the real notice has.
+    const id = rosterReadyNoticeId("rig-1", "worker@r");
+    await repo.create({ qitemId: id, sourceSession: "sender@r", destinationSession: "worker@r", body: "notice", tags: ["roster-ready"] });
+    ageCreated(id, 120);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    const [finding] = await findingsFor(id);
+    expect(finding).toMatchObject({ state: "pending" });
+    db.prepare("UPDATE queue_items SET source_session = ? WHERE qitem_id = ?").run(OPENRIG_SENDER, id);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+    const closing = repo.transitionLog.listForQitem(finding!.qitemId).at(-1)!;
+    expect(closing.transitionNote).toContain("OpenRig's roster-ready notice: information about the team, not work");
+  });
+
+  // The other finding paths (verification of #3973): an overdue claim and a close handed to a successor this store can't
+  // find file nothing about the notice either; an ordinary row beside it is the control. Its wake is still retried:
+  // exempt from findings, not from delivery.
+  it("a claimed roster-ready notice past a closure deadline gets no overdue-claim finding; an ordinary row does", async () => {
+    const notice = await rosterNotice();
+    const control = await mkRow();
+    for (const id of [notice, control.qitemId]) {
+      repo.claim({ qitemId: id, destinationSession: "worker@r" });
+      makeOverdue(id);
+    }
+    const { result } = await runSweep();
+    expect(await findingsFor(notice)).toHaveLength(0);
+    expect(result.findings).toContainEqual(expect.objectContaining({ kind: "overdue-claim", qitemId: control.qitemId }));
+    expect(result.findings).not.toContainEqual(expect.objectContaining({ qitemId: notice }));
+  });
+
+  it("a roster-ready notice closed as handed to a successor this store can't find gets no custody finding; an ordinary row does", async () => {
+    const notice = await rosterNotice();
+    const control = await mkRow();
+    for (const id of [notice, control.qitemId]) {
+      repo.claim({ qitemId: id, destinationSession: "worker@r" });
+      repo.update({ qitemId: id, actorSession: "worker@r", state: "done", closureReason: "handed_off_to",
+        closureTarget: "qitem-20990101000000-deadbeef", transitionNote: "handed off to a successor not in this store" });
+    }
+    const { result } = await runSweep();
+    expect(await findingsFor(notice)).toHaveLength(0);
+    expect(await findingsFor(control.qitemId)).toHaveLength(1);
+    expect(result.findings).not.toContainEqual(expect.objectContaining({ qitemId: notice }));
+  });
+
+  it("a roster-ready notice's wake recorded unroutable before its seat's pane was bound is still retried, and files no finding", async () => {
+    const notice = await rosterNotice();
+    setNudgeResult(notice, "unroutable:no-pane", new Date(Date.now() - 10 * 60_000));
+    const classify = vi.spyOn(repo, "classifyDestinationOf").mockReturnValue({ class: "pane-bound" } as ReturnType<typeof repo.classifyDestinationOf>);
+    // Only the external wake is fake; the sweep's selection and its writes are real.
+    const deliver = vi.spyOn(repo, "deliverWakeForSuccessor").mockImplementation(async (id) => {
+      repo.recordNudgeAttempt(id, "ok");
+    });
+    try {
+      const { result } = await runSweep({ resolveOrchestrator: () => "orch@r" });
+      expect(deliver).toHaveBeenCalledWith(notice, "worker@r", true, OPENRIG_SENDER);
+      expect(repo.getById(notice)!.lastNudgeResult).toBe("ok");
+      expect(await findingsFor(notice)).toHaveLength(0);
+      expect(result.findings).not.toContainEqual(expect.objectContaining({ qitemId: notice }));
+    } finally {
+      deliver.mockRestore();
+      classify.mockRestore();
+    }
+  });
+
   it("DEFAULT ORCHESTRATOR RESOLUTION: production identity shapes resolve through the durable session binding — dotted logical ids, dash-form canonical sessions, no string derivation", async () => {
     // The live-fleet shape (review-r2 fix round): `orch-lead@r` binds a node whose
     // logical_id is `orch.lead` — the two forms are defined independently; the durable
@@ -2031,10 +2175,11 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(findings[0]!.body).toContain(`rig queue update ${row.qitemId} --note "custody-verified: ${missing} <how verified>"`);
   });
 
-  it("FOUNDER DEFAULTS: cadence 300s and unclaimed age 60min on the daemon config surface, twinned in the module constants", async () => {
+  it("FOUNDER DEFAULTS: cadence 300s, unclaimed age 60min, and maxRowsPerPass 200 on the daemon config surface, twinned in the module constants", async () => {
     const mod = await sweepMod();
     expect(mod.DEFAULT_STUCK_SWEEP_INTERVAL_SECONDS).toBe(300);
     expect(mod.DEFAULT_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES).toBe(60);
+    expect(mod.DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS).toBe(200);
     const missingConfig = `/tmp/openrig-s02-missing-${process.pid}-${Date.now()}.json`;
     const store = new SettingsStore(missingConfig);
     expect(store.resolveOne("queue.stuck_sweep_interval_seconds" as never)).toMatchObject({
@@ -2043,6 +2188,10 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     });
     expect(store.resolveOne("queue.stuck_sweep_unclaimed_age_minutes" as never)).toMatchObject({
       value: 60,
+      source: "default",
+    });
+    expect(store.resolveOne("queue.stuck_sweep_max_rows_per_pass" as never)).toMatchObject({
+      value: 200,
       source: "default",
     });
   });
@@ -2057,8 +2206,7 @@ describe.each(["done", "handed-off"] as const)("#318 seat-target closure without
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), {
       validateRig: () => true,
       loadHumanRegistry: () => ({ ok: true, entities: [] }),
@@ -2422,6 +2570,33 @@ describe.each(["done", "handed-off"] as const)("#318 seat-target closure without
     expect(await findingsFor(recentRow.qitemId)).toHaveLength(1);
   });
 
+  it("processes deferred custody rows after they age out of the collection window", async () => {
+    const now = new Date();
+    const first = await mkRow();
+    const second = await mkRow();
+    const historical = await mkRow();
+    const updateTime = db.prepare("UPDATE queue_items SET ts_updated = ? WHERE qitem_id = ?");
+    for (const [row, minutesAgo] of [[first, 1439], [second, 1438], [historical, 1441]] as const) {
+      await repo.update({
+        qitemId: row.qitemId,
+        actorSession: "worker@r",
+        state: closureState,
+        closureReason: "handed_off_to",
+        closureTarget: "next@r",
+      });
+      updateTime.run(new Date(now.getTime() - minutesAgo * 60_000).toISOString(), row.qitemId);
+    }
+
+    const { result: firstPass } = await runSweep({ now, maxRowsPerPass: 1 });
+    expect(firstPass.deferredCount).toBe(1);
+    expect(await findingsFor(first.qitemId)).toHaveLength(1);
+    expect(await findingsFor(second.qitemId)).toHaveLength(0);
+
+    await runSweep({ now: new Date(now.getTime() + 5 * 60_000), maxRowsPerPass: 1 });
+    expect(await findingsFor(second.qitemId)).toHaveLength(1);
+    expect(await findingsFor(historical.qitemId)).toHaveLength(0);
+  });
+
   it("UPGRADE / RECENT WINDOW: custodyWindowHours in deps overrides the 24h window", async () => {
     const row = await mkRow();
     await repo.update({
@@ -2518,8 +2693,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
   let registryAvailable: boolean;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     registeredHumans = [OWNER, ALPHA, BETA, PLAIN, READER];
     registryAvailable = true;
     repo = new QueueRepository(db, new EventBus(db), {
@@ -2783,7 +2957,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(repo.getById(row.qitemId)).toMatchObject({ state: "pending", humanIntent: "update" });
     expect(repo.list({ destinationSession: destination }).map((item) => item.qitemId)).toContain(row.qitemId);
     repo.waitingView(row.qitemId);
-    expect(db.serialize()).toEqual(beforeRead);
+    expectSameBytes(db.serialize(), beforeRead);
     expect(repo.getById(finding!.qitemId)?.state).toBe("pending");
     const second = await sweep();
     expect(second.outcome, second.error).not.toBe("failed");
@@ -2954,7 +3128,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
           .not.toMatch(/unclaimed|decision/i);
         expect.soft(view!.laterBackstop?.mechanism ?? "", `F2: ${phase} ${surface} has no later claim promise`).not.toMatch(/unclaimed|decision/i);
       }
-      expect(db.serialize()).toEqual(beforeRead);
+      expect(db.serialize().equals(beforeRead), `${phase}: reads must not change any database byte`).toBe(true);
       expect(shown).toMatchObject({ body: row.body, state: "pending", humanIntent: "update", claimedAt: null });
       expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(stored);
       expect(await findingsFor(row.qitemId)).toEqual([]);
@@ -2975,8 +3149,9 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(stored);
   });
 
+  // A request, unlike an update, is an obligation: one to a person reached in Slack with no receipt yet stays eligible.
   it.each(["decision", undefined] as const)("keeps an unclaimed human request eligible with intent %s", async (humanIntent) => {
-    const row = await repo.create({ sourceSession: "asker@r", destinationSession: READER.address,
+    const row = await repo.create({ sourceSession: "asker@r", destinationSession: ALPHA.address,
       body: "Choose option A or B.", summary: "A or B?", evidenceRef: "https://example.test/decision",
       humanIntent, humanAlert: true, nudge: false });
     age(row.qitemId);
@@ -2984,8 +3159,22 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(before).toBeDefined();
     const result = await sweep();
     expect(result.outcome, result.error).not.toBe("failed");
-    expect(await findingsFor(row.qitemId)).toEqual([expect.objectContaining({ destinationSession: READER.address,
+    expect(await findingsFor(row.qitemId)).toEqual([expect.objectContaining({ destinationSession: ALPHA.address,
       tags: expect.arrayContaining([`stuck-sweep:unclaimed-obligation:${row.qitemId}`]) })]);
+    expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(before);
+  });
+
+  // A request to a person with no connector binding is asked on Steering and in the Feed only, where it waits on them;
+  // the positive no-binding fact decides that, never a missing delivery.
+  it.each(["decision", undefined] as const)("leaves a Feed-only person's unclaimed request with them (intent %s)", async (humanIntent) => {
+    const row = await repo.create({ sourceSession: "asker@r", destinationSession: READER.address,
+      body: "Choose option A or B.", summary: "A or B?", evidenceRef: "https://example.test/decision",
+      humanIntent, humanAlert: true, nudge: false });
+    age(row.qitemId);
+    const before = db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId);
+    const result = await sweep();
+    expect(result.outcome, result.error).not.toBe("failed");
+    expect(await findingsFor(row.qitemId)).toEqual([]);
     expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(before);
   });
 
@@ -3198,5 +3387,146 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(finding!.body).toContain("human notice transport-failed");
     // Its own escalation hop is still available.
     expect(hasConsumedEscalationHop(db, finding!.qitemId)).toBe(false);
+  });
+});
+
+describe("#3635 maxRowsPerPass pass bounding", () => {
+  let db: Database.Database;
+  let bus: EventBus;
+  let repo: QueueRepository;
+
+  beforeEach(() => {
+    db = cloneAllMigrationsTestDb();
+    bus = new EventBus(db);
+    repo = new QueueRepository(db, bus, {
+      validateRig: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: [] }),
+    });
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function ageOverdue(qitemId: string, deadlineOffsetMinutes: number): void {
+    const deadline = new Date(Date.now() - deadlineOffsetMinutes * 60_000).toISOString();
+    const created = new Date(Date.now() - (deadlineOffsetMinutes + 30) * 60_000).toISOString();
+    db.prepare("UPDATE queue_items SET claimed_at = ?, closure_required_at = ?, ts_created = ? WHERE qitem_id = ?")
+      .run(created, deadline, created, qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'")
+      .run(created, qitemId);
+  }
+
+  it("bounds work oldest-first, sets outcome partial + candidatesDeferred, preserves deferred open findings, and lets maxRowsPerPass=0 run unbounded", async () => {
+    const mod = await import("../src/domain/queue-stuck-sweep.js");
+    const status = mod.createStuckSweepStatus();
+
+    const r1 = await repo.create({ sourceSession: "sender@r", destinationSession: "worker1@r", body: "oldest" });
+    const r2 = await repo.create({ sourceSession: "sender@r", destinationSession: "worker2@r", body: "middle" });
+    const r3 = await repo.create({ sourceSession: "sender@r", destinationSession: "worker3@r", body: "newest" });
+    for (const r of [r1, r2, r3]) repo.claim({ qitemId: r.qitemId, destinationSession: r.destinationSession });
+    ageOverdue(r1.qitemId, 180);
+    ageOverdue(r2.qitemId, 120);
+    ageOverdue(r3.qitemId, 60);
+
+    // Pre-existing open finding on the newest (will be deferred under cap=2) must NOT be falsely closed.
+    const preFinding = await repo.create({
+      sourceSession: "stuck-sweep@system",
+      destinationSession: "worker3@r",
+      body: "pre-existing finding for r3",
+      summary: "overdue",
+      tags: [mod.STUCK_SWEEP_FINDING_TAG, mod.findingDedupTag("overdue-claim", r3.qitemId)],
+    });
+
+    const capped = await mod.runStuckSweep({
+      db,
+      queueRepo: repo,
+      status,
+      resolveOrchestrator: () => null,
+      sessionConfirmedMissing: () => false,
+      unclaimedAgeMinutes: 60,
+      maxRowsPerPass: 2,
+      log: () => {},
+      isRegisteredHost: () => false,
+      resolveRecoveryAgentSeat: () => null,
+      resolveOperatorSeat: () => null,
+    });
+
+    expect(capped.outcome).toBe("partial");
+    expect(capped.deferredCount).toBe(1);
+    expect(status.snapshot()).toMatchObject({
+      lastOutcome: "partial",
+      candidatesDeferred: 1,
+    });
+
+    const createdTargets = capped.findings.filter((f) => f.action === "created").map((f) => f.qitemId);
+    expect(createdTargets).toEqual([r1.qitemId, r2.qitemId]);
+    expect(capped.findings.some((f) => f.qitemId === r3.qitemId)).toBe(false);
+    expect(repo.getById(preFinding.qitemId)?.state).toBe("pending");
+
+    // Second pass with maxRowsPerPass=0 handles all rows without deferral and clears candidatesDeferred.
+    const unbounded = await mod.runStuckSweep({
+      db,
+      queueRepo: repo,
+      status,
+      resolveOrchestrator: () => null,
+      sessionConfirmedMissing: () => false,
+      unclaimedAgeMinutes: 60,
+      maxRowsPerPass: 0,
+      log: () => {},
+      isRegisteredHost: () => false,
+      resolveRecoveryAgentSeat: () => null,
+      resolveOperatorSeat: () => null,
+    });
+
+    expect(unbounded.outcome).toBe("findings");
+    expect(unbounded.deferredCount).toBeUndefined();
+    expect(status.snapshot()).toMatchObject({
+      lastOutcome: "findings",
+      candidatesDeferred: 0,
+    });
+  });
+
+  it("processes deferred rows even when the previously selected row gains new evidence", async () => {
+    const mod = await import("../src/domain/queue-stuck-sweep.js");
+    const status = mod.createStuckSweepStatus();
+
+    const older = await repo.create({ sourceSession: "sender@r", destinationSession: "worker1@r", body: "old" });
+    const newer = await repo.create({ sourceSession: "sender@r", destinationSession: "worker2@r", body: "new" });
+    for (const r of [older, newer]) repo.claim({ qitemId: r.qitemId, destinationSession: r.destinationSession });
+    ageOverdue(older.qitemId, 180);
+    ageOverdue(newer.qitemId, 60);
+
+    const commonDeps = {
+      db,
+      queueRepo: repo,
+      status,
+      resolveOrchestrator: () => null,
+      sessionConfirmedMissing: () => false,
+      unclaimedAgeMinutes: 60,
+      maxRowsPerPass: 1,
+      log: () => {},
+      isRegisteredHost: () => false,
+      resolveRecoveryAgentSeat: () => null,
+      resolveOperatorSeat: () => null,
+    };
+
+    const pass1 = await mod.runStuckSweep(commonDeps);
+    expect(pass1.outcome).toBe("partial");
+    expect(pass1.deferredCount).toBe(1);
+    expect(pass1.findings.filter((f) => f.action === "created").map((f) => f.qitemId)).toEqual([older.qitemId]);
+    const olderFinding = pass1.findings.find((f) => f.qitemId === older.qitemId && f.action === "created")!;
+
+    // This puts older's evidence between its prior evidence and newer's evidence.
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'")
+      .run(new Date(Date.now() - 120 * 60_000).toISOString(), older.qitemId);
+
+    // Pass 2 stays capped at 1 while older still has its open finding.
+    const pass2 = await mod.runStuckSweep(commonDeps);
+    expect(pass2.outcome).toBe("partial");
+    expect(pass2.deferredCount).toBe(1);
+    expect(pass2.findings.filter((f) => f.action === "created").map((f) => f.qitemId)).toEqual([newer.qitemId]);
+    // Open finding for the now-deferred `older` item stays open.
+    expect(repo.getById(olderFinding.findingQitemId)?.state).toBe("pending");
   });
 });

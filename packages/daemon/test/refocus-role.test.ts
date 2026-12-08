@@ -1,8 +1,15 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { Command } from "commander";
+import { Hono } from "hono";
+import { contextCommand } from "../../cli/src/commands/context.js";
+import { STATE_FILE, type LifecycleDeps } from "../../cli/src/daemon-lifecycle.js";
+import type { DaemonClient } from "../../cli/src/client.js";
+import { ContextPackLibraryService } from "../src/domain/context-packs/context-pack-library-service.js";
+import { contextPacksRoutes } from "../src/routes/context-packs.js";
 const hook = resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/refocus.cjs");
 let root: string;
 let env: NodeJS.ProcessEnv;
@@ -13,7 +20,7 @@ beforeEach(() => {
   writeFileSync(rig, `#!/bin/sh
 printf '%s\\n' "$*" >> "$CALLS"
 if [ "$1 $2" = "queue whoami" ]; then printf '%s' "$ANSWER"; exit "\${ROLE_STATUS:-0}"; fi
-if [ "$1 $2" = "context get" ]; then printf 'CUSTOM REF CONTENT'; exit 0; fi
+if [ "$1 $2" = "context get" ]; then printf 'CUSTOM REF CONTENT'; exit "\${CONTEXT_STATUS:-0}"; fi
 exit 1
 `);
   chmodSync(rig, 0o755);
@@ -27,7 +34,7 @@ exit 1
     OPENRIG_TOPOLOGY_ROOT: root, OPENRIG_WORKSPACE_ROOT: root, PYTHON: python, CALLS: join(root, "calls"),
     ANSWER: JSON.stringify({ currentWork: { workNodePath: "/work/a" }, role }) };
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
 function run(runtime: string, event: string, overrides: NodeJS.ProcessEnv = {}, preload?: string) {
   return spawnSync(process.execPath, [...(preload ? ["--require", preload] : []), hook, "--runtime", runtime], {
     input: JSON.stringify({ hook_event_name: event, session_id: "test-occupant" }), env: { ...env, ...overrides }, encoding: "utf8", timeout: 5000,
@@ -91,12 +98,150 @@ fs.writeFileSync = (file, ...args) => {
   expect(state.contextOutput).toMatchObject({ status: "shortened", fullPath: null });
   expect(state.contextOutput.omittedBytes).toBeGreaterThan(0);
 });
+const WORLD_POINTER = "POST-COMPACTION CONTEXT: re-enter your declared operating context";
+const count = (text: string, part: string) => text.split(part).length - 1;
+it.each([
+  ["the default content", {}],
+  ["a custom content ref", { OPENRIG_REFOCUS_CONTENT_REF: "custom/ref" }],
+  ["a failed content ref", { OPENRIG_REFOCUS_CONTENT_REF: "custom/ref", CONTEXT_STATUS: "1" }],
+  ["shortened output", { OPENRIG_REFOCUS_CONTENT_FILE: "LONG" }],
+])("Codex post-compaction refocus points once at the declared world profiles with %s", (_label, overrides: NodeJS.ProcessEnv) => {
+  if (overrides.OPENRIG_REFOCUS_CONTENT_FILE) {
+    overrides = { OPENRIG_REFOCUS_CONTENT_FILE: join(root, "standing.md") };
+    writeFileSync(overrides.OPENRIG_REFOCUS_CONTENT_FILE!, "x".repeat(25_000));
+  }
+  run("codex", "PostCompact");
+  const text = context(run("codex", "UserPromptSubmit", overrides));
+  expect(count(text, WORLD_POINTER)).toBe(1);
+  expect(text).toContain("`rig context work-install`");
+  expect(text).toContain("--situation post-compaction --runtime codex");
+  if (overrides.CONTEXT_STATUS) expect(text).toContain("REFOCUS CONTENT REF FAILED");
+  if (overrides.OPENRIG_REFOCUS_CONTENT_FILE) expect(text).toContain("REFOCUS SHORTENED");
+  // The pointer adds no lookup of its own.
+  expect(calls().filter(x => x.startsWith("context ") && x !== "context get custom/ref")).toEqual([]);
+});
+it("Codex keeps the pointer on a post-compaction retry without a new compaction obligation", () => {
+  run("codex", "PostCompact");
+  const revision = JSON.parse(readFileSync(refocusStatePath(), "utf8")).pendingRevision;
+  expect(revision).toEqual(expect.any(String));
+  expect(count(context(run("codex", "UserPromptSubmit", { PYTHON_STATUS: "1" })), WORLD_POINTER)).toBe(1);
+  const failed = JSON.parse(readFileSync(refocusStatePath(), "utf8"));
+  expect(failed).toMatchObject({ pendingOn: "PostCompact", pendingRevision: revision });
+  expect(failed.pendingFailure).toContain("trace gap");
+  const retry = context(run("codex", "UserPromptSubmit"));
+  expect(retry).toContain("retrying the post-compaction refocus");
+  expect(count(retry, WORLD_POINTER)).toBe(1);
+  const state = JSON.parse(readFileSync(refocusStatePath(), "utf8"));
+  expect(state.pendingOn).toBeUndefined();
+  expect(state.pendingRevision).toBeUndefined();
+  expect(run("codex", "UserPromptSubmit").stdout).toBe("");
+});
+it.each([
+  ["Codex on-demand refocus", "codex", false],
+  ["Claude post-compaction refocus", "claude", true],
+])("%s carries no world pointer", (_label, runtime, compact) => {
+  if (compact) run(runtime, "PostCompact");
+  const text = context(run(runtime, "UserPromptSubmit", compact ? {} : { OPENRIG_REFOCUS_NOW: "1" }));
+  expect(text).not.toContain(WORLD_POINTER);
+});
+// Retrieval already exists; this joins it to the pointer. Not a native compaction, and not an agent following it.
+it("Codex post-compaction pointer leads through work-install to the project's declared Codex profile", async () => {
+  run("codex", "PostCompact");
+  const text = context(run("codex", "UserPromptSubmit"));
+  expect(count(text, WORLD_POINTER)).toBe(1);
+  expect(text).toContain("`rig context work-install`");
+  expect(text).toContain("`--profile <name>`");
+  const profileArgs = text.match(/`rig context profile <world-ref> ([^`]+)`/)?.[1]?.split(" ") ?? [];
+  expect(profileArgs).toEqual(["--situation", "post-compaction", "--runtime", "codex"]);
+
+  // A project declaring one world with a distinct Codex profile; the pack's default and fresh walks carry other bytes.
+  const catalog = join(root, "catalog"), project = join(catalog, "alpha"), pack = join(root, "lib", "alpha", "world");
+  mkdirSync(project, { recursive: true }); mkdirSync(pack, { recursive: true }); mkdirSync(join(root, "context"));
+  writeFileSync(join(catalog, "workspace.yaml"), "schema: openrig.workspace/v0alpha1\nprojects:\n  - id: alpha\n    root: alpha\n");
+  writeFileSync(join(project, "SPEC.md"), "# Alpha\n");
+  writeFileSync(join(project, "project.yaml"), `schema: openrig.project/v0alpha1
+kind: project
+id: alpha
+install:
+  intent: SPEC.md
+  worlds:
+    - ref: alpha/world
+      profiles: { claude: claude-restore, codex: codex-restore }
+`);
+  const atom = (id: string, situations: string, extra = "") =>
+    `  - { id: ${id}, address: ${id}.md, taxonomy: world, situations: [${situations}], purpose: depth, runtime: any, order: 1, priority: core${extra} }\n`;
+  writeFileSync(join(pack, "manifest.yaml"), `name: alpha-world
+version: "1"
+taxonomy: world
+files:
+${["fresh", "default-restore", "codex-restore", "claude-restore"].map(id => `  - { path: ${id}.md, role: world }\n`).join("")}atoms:
+${atom("fresh", "fresh")}${atom("default-restore", "post-compaction")}${atom("codex-restore", "post-compaction", ", profile_only: true")}${atom("claude-restore", "post-compaction", ", profile_only: true")}profiles:
+  - { id: codex-restore, situations: [post-compaction], runtimes: [codex], phases: [{ id: restore, atoms: [codex-restore] }] }
+  - { id: claude-restore, situations: [post-compaction], runtimes: [claude], phases: [{ id: restore, atoms: [claude-restore] }] }
+`);
+  for (const id of ["fresh", "default-restore", "codex-restore", "claude-restore"]) {
+    writeFileSync(join(pack, `${id}.md`), `## ${id}\n${id.toUpperCase()} SENTINEL\n`);
+  }
+  vi.stubEnv("OPENRIG_HOME", join(root, "rig")); vi.stubEnv("OPENRIG_WORKSPACE_ROOT", catalog);
+  vi.stubEnv("OPENRIG_WORKSPACE_CATALOG_PATH", ""); vi.stubEnv("OPENRIG_CONTEXT_ROOT", join(root, "context"));
+  vi.stubEnv("OPENRIG_CONTEXT_SYSTEM_WORLD", "disabled"); vi.stubEnv("OPENRIG_SESSION_NAME", env.OPENRIG_SESSION_NAME!);
+  vi.stubEnv("OPENRIG_RUNTIME", "");
+
+  // The CLI talks to the real profile route, served in process instead of by a running daemon.
+  const library = new ContextPackLibraryService({ roots: [{ path: join(root, "lib"), sourceType: "user_file" }] });
+  library.scan();
+  const app = new Hono();
+  app.use("*", async (c, next) => { c.set("contextPackLibrary" as never, library); await next(); });
+  app.route("/api/context-packs", contextPacksRoutes());
+  const lifecycleDeps = {
+    spawn: vi.fn(), fetch: vi.fn(async () => ({ ok: true })), kill: vi.fn(() => true),
+    readFile: vi.fn((p: string) => p === STATE_FILE ? JSON.stringify({ pid: 123, port: 1, db: "t.sqlite", startedAt: "2026-01-01T00:00:00Z" }) : null),
+    writeFile: vi.fn(), removeFile: vi.fn(), exists: vi.fn((p: string) => p === STATE_FILE),
+    mkdirp: vi.fn(), openForAppend: vi.fn(() => 3), isProcessAlive: vi.fn(() => true),
+  } as unknown as LifecycleDeps;
+  const client = { get: async (path: string) => { const r = await app.request(path); return { status: r.status, data: await r.json() }; } };
+  const rigContext = async (...args: string[]) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const saved = process.exitCode; process.exitCode = undefined;
+    try {
+      const command = new Command().exitOverride();
+      command.addCommand(contextCommand({ lifecycleDeps, clientFactory: () => client as unknown as DaemonClient }));
+      await command.parseAsync(["node", "rig", "context", ...args]);
+      return { output: log.mock.calls.map(call => call.join(" ")).join("\n"), errors: error.mock.calls.join("\n"), exitCode: process.exitCode };
+    } finally { process.exitCode = saved; log.mockRestore(); error.mockRestore(); }
+  };
+
+  // 1. The selected System World and the project's ordered worlds.
+  const install = await rigContext("work-install", "--json");
+  expect(install.exitCode, install.errors).toBeUndefined();
+  const plan = JSON.parse(install.output) as { systemWorld: { state: string; context: unknown[] }; worlds: Array<{ ref: string; profiles?: { codex?: string } }> };
+  expect(plan.systemWorld).toMatchObject({ state: "disabled", context: [] });
+  expect(plan.worlds).toEqual([{ ref: "alpha/world", profiles: { claude: "claude-restore", codex: "codex-restore" } }]);
+  const [world] = plan.worlds;
+
+  // 2. Follow the pointer with the world's declared Codex profile.
+  const profile = await rigContext("profile", world!.ref, ...profileArgs, "--profile", world!.profiles!.codex!, "--json");
+  expect(profile.exitCode, profile.errors).toBeUndefined();
+  const composed = JSON.parse(profile.output) as { profileId: string; situation: string; runtime: string; pieces: Array<{ atomId: string; text: string }> };
+
+  // 3. The selected profile's own content comes back, not the default, fresh or other runtime's walk.
+  expect(composed).toMatchObject({ profileId: "codex-restore", situation: "post-compaction", runtime: "codex" });
+  expect(composed.pieces.map(piece => piece.atomId)).toEqual(["codex-restore"]);
+  const served = composed.pieces.map(piece => piece.text).join("\n");
+  expect(served).toContain("CODEX-RESTORE SENTINEL");
+  for (const other of ["DEFAULT-RESTORE", "FRESH", "CLAUDE-RESTORE"]) expect(served).not.toContain(`${other} SENTINEL`);
+  // Control: without --profile the same command serves the pack's default post-compaction walk.
+  const fallback = JSON.parse((await rigContext("profile", world!.ref, ...profileArgs, "--json")).output) as { pieces: Array<{ atomId: string }> };
+  expect(fallback.pieces.map(piece => piece.atomId)).toEqual(["default-restore"]);
+});
 it.each(["claude", "codex"])("%s carries only A's role after PostCompact and reuses the work response", (runtime) => {
   expect(run(runtime, "PostCompact").stdout).toBe("");
   const text = context(run(runtime, "UserPromptSubmit"));
   expect(text).toContain("Your seat's role file:"); expect(text).toContain("/seat/a/role.md");
   expect(text).toContain("Re-read it if your role is unclear"); expect(text).not.toContain("/seat/b");
-  expect(calls().filter(x => x === "queue whoami --json")).toHaveLength(1);
+  // One lookup serves role and work; with the packet off it also asks for held and pending work.
+  expect(calls().filter(x => x === "queue whoami --json --held-work")).toHaveLength(1);
   expect(run(runtime, "UserPromptSubmit").stdout).toBe("");
 });
 it.each(["claude", "codex"])("%s obtains role once with explicit work override even when Python fails", (runtime) => {
@@ -107,7 +252,7 @@ it.each(["claude", "codex"])("%s obtains role once with explicit work override e
 it("keeps role independent of configured content, including context refs", () => {
   const text = context(run("codex", "UserPromptSubmit", { OPENRIG_REFOCUS_NOW: "1", OPENRIG_REFOCUS_CONTENT_REF: "custom/ref" }));
   expect(text).toContain("CUSTOM REF CONTENT"); expect(text).toContain("/seat/a/role.md");
-  expect(calls()).toEqual(["queue whoami --json", "context get custom/ref"]);
+  expect(calls()).toEqual(["queue whoami --json --held-work", "context get custom/ref"]);
 });
 it.each([{ ROLE_STATUS: "1" }, { ANSWER: "broken" }, { ANSWER: "{}" }])("reports failed/unavailable role lookup honestly %j", (overrides) => {
   const text = context(run("codex", "UserPromptSubmit", { ...overrides, OPENRIG_REFOCUS_NOW: "1", OPENRIG_REFOCUS_WORK_NODE: "/explicit" }));

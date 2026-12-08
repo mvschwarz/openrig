@@ -5,6 +5,7 @@ import type Database from "better-sqlite3";
 import type { EventBus } from "./event-bus.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { RUNTIME_HOME_VAR, seatAccountHome, seatRuntimeHome, type HomeRuntime } from "./seat-runtime-home.js";
+import { readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { resolveActiveOccupantRow } from "./active-occupant.js";
 import type { RuntimeHomeRecordRef, RuntimeHomeSlot } from "./seat-runtime-home-record-types.js";
 export type { RuntimeHomeRecordRef, RuntimeHomeSlot } from "./seat-runtime-home-record-types.js";
@@ -21,6 +22,9 @@ export interface RuntimeHomeState {
   source: "member" | "rig" | "account-switch" | "daemon_environment" | "native_default";
   /** A declared value that isn't an absolute path, which the seat's launch leaves out. */
   ignored?: { source: "member" | "rig"; value: string };
+  /** Present when the seat configures a launch_wrapper, which runs around the harness and may override `variable` at launch. */
+  launchWrapper?: string[];
+  effectiveHome?: "unverified";
   occupantGeneration: string | null;
   original: string | null;
   /** When several session rows could be the seat's current one and none is uniquely running: their ids. The seat then has
@@ -65,7 +69,7 @@ export function runtimeHomeRecordsByNode(db: Database.Database, nodeIds: readonl
  *  paths read it (the occupant ladder over rows that aren't superseded or exited), so a newer row a failed launch left
  *  beside the live occupant isn't taken for it. A stopped seat, with none of those, falls back to its newest row that
  *  wasn't superseded. Several candidates with none uniquely running give no single original, and say which. */
-function currentOriginal(db: Database.Database, nodeId: string): { original: string | null; candidates?: string[] } {
+export function currentOriginal(db: Database.Database, nodeId: string): { original: string | null; candidates?: string[] } {
   const rows = db.prepare("SELECT id, node_id AS nodeId, status, resume_token AS resumeToken FROM sessions WHERE node_id = ? ORDER BY id")
     .all(nodeId) as Array<{ id: string; nodeId: string; status: string | null; resumeToken: string | null }>;
   const live = rows.filter((row) => row.status !== "superseded" && row.status !== "exited");
@@ -80,12 +84,14 @@ export function readRuntimeHomeState(db: Database.Database, sessions: SessionReg
   const variable = RUNTIME_HOME_VAR[runtime];
   const own = seatRuntimeHome(db, nodeId, runtime);
   const daemonHome = daemonEnv[variable];
+  const launchWrapper = readSeatLaunchWrapper(db, nodeId);
   const record = latestRuntimeHomeRecord(db, nodeId);
   const current = currentOriginal(db, nodeId);
   return { runtime, variable,
     home: own.home ?? daemonHome ?? null,
     source: own.source ?? (daemonHome ? "daemon_environment" : "native_default"),
     ...(own.ignored ? { ignored: own.ignored } : {}),
+    ...(launchWrapper?.length ? { launchWrapper: [...launchWrapper], effectiveHome: "unverified" as const } : {}),
     occupantGeneration: sessions.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     original: current.original, ...(current.candidates ? { originalCandidates: current.candidates } : {}),
     revision: record?.revision ?? 0, record };

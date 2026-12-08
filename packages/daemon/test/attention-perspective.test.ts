@@ -7,9 +7,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
@@ -17,6 +14,7 @@ import { setDefaultPerson, setSharedChannel } from "../src/domain/gateway/partic
 import { attentionRoutes } from "../src/routes/attention.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import type { AttentionRead } from "../src/attention-surface.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("the Feed shows one person's queue, or everyone's, and acts with the primary user's authority whichever it shows", () => {
   let db: Database.Database;
@@ -26,8 +24,7 @@ describe("the Feed shows one person's queue, or everyone's, and acts with the pr
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "attention-perspective-"));
     vi.stubEnv("OPENRIG_HOME", home);
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
   });
   afterEach(() => { vi.unstubAllEnvs(); db.close(); rmSync(home, { recursive: true, force: true }); });

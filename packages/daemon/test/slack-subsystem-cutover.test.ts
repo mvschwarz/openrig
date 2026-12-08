@@ -15,6 +15,7 @@ import { SlackOutboundDriver, OUTBOUND_OP } from "../src/domain/gateway/slack/ou
 import { subsystemSlackDeliver } from "../src/domain/gateway/slack/slack-delivery.js";
 import { buildInProcessWire } from "../src/domain/gateway/gateway-subsystem.js";
 import type { FetchImpl } from "../src/domain/gateway/slack/slack-api.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function memFs(): StateFsOps {
   const files = new Map<string, string>();
@@ -162,16 +163,16 @@ describe("S10 cutover — outbound classes ride the SUBSYSTEM path (slice-11 ite
     expect(good.calls[0]!.url).toBe("https://slack.com/api/chat.postMessage");
   });
 
-  it("outbound IMAGE: an https evidenceRef rides as a Block Kit image on the SAME single path (A5b)", async () => {
+  it("outbound PNG evidence is a link in the single Slack post", async () => {
     const IMG = "https://example.invalid/PROGRAM-BOARD-row.png";
     const { fetchImpl, calls } = capturingFetch(200);
     const { driver } = composeOutbound(home, fakePort([{ ...ALERT, qitemId: "qitem-img", evidenceRef: IMG }]), fetchImpl);
     await driver.sweepOnce();
     await flush();
-    const blocks = (calls[0]!.body.blocks ?? []) as { type?: string; image_url?: string }[];
-    const images = blocks.filter((b) => b.type === "image");
-    expect(images).toHaveLength(1);
-    expect(images[0]!.image_url).toBe(IMG);
+    expect(calls).toHaveLength(1);
+    const blocks = (calls[0]!.body.blocks ?? []) as { type?: string }[];
+    expect(blocks.some((block) => block.type === "image")).toBe(false);
+    expect(JSON.stringify(blocks.filter((block) => block.type === "context"))).toContain(IMG);
   });
 
   it("A5b NEGATIVE CONTROL: a non-https evidenceRef emits NO image block (hygiene rail intact)", async () => {
@@ -382,8 +383,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const { DispatchBuffer } = await import("../src/domain/gateway/dispatch-buffer.js");
     const { HumanQuietStore } = await import("../src/domain/gateway/human-quiet-windows.js");
 
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
 
     // Configure Slack as READY so a fallthrough bug would hit Slack chat.postMessage
     const slackSecrets = join(home, "slack.env");
@@ -584,8 +584,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const { makeQueuePorts, seedBacklogAsHistory } = await import("../src/domain/gateway/slack/queue-access.js");
     const { toPayload } = await import("../src/domain/gateway/slack/outbound-driver.js");
 
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
 
     const slackSecrets = join(home, "slack.env");
     writeFileSync(slackSecrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n", { mode: 0o600 });

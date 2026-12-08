@@ -3,20 +3,18 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { subsystemSlackDeliver } from "../src/domain/gateway/slack/slack-delivery.js";
-import { reconcileToken } from "../src/domain/gateway/slack/message.js";
+import { reconcileToken, SLACK_SECTION_CAP, SLACK_TEXT_CAP } from "../src/domain/gateway/slack/message.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import { buildSlackGatewayWire } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import type { OutboundDecision } from "../src/domain/gateway/protocol.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const request = { humanAlert: true, sourceSession: "author@rig", destinationSession: "human-founder@external", summary: "Approve the change?", body: "Please review the evidence.", nudge: false };
@@ -30,6 +28,40 @@ describe("Slack invalid_blocks is a permanent rejection (#47)", () => {
   // Recreate the stores on every call, as a new gateway process does.
   const stores = () => ({ delivered: new SeenStore(join(home, "delivered")), attempted: new SeenStore(join(home, "attempted")), outboundSeen: new SeenStore(join(home, "seen")) });
   const opts = () => ({ ...stores(), botToken: "synthetic", channel: "C-TEST", sourceLabel: "fixture" });
+
+  it.each([false, true])("delivers a four-question decision with private PNG evidence as a link (needs compact format=%s)", async compact => {
+    const base = "https://host.example/";
+    const path = compact ? "a".repeat(SLACK_SECTION_CAP - base.length - ".png".length) + ".png" : "shot.png";
+    const evidenceRef = base + path;
+    const humanQuestions = Array.from({ length: 4 }, (_, index) => ({
+      id: `question-${index + 1}`,
+      question: `Decision ${index + 1}?`,
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+    }));
+    const ask = {
+      ...decision,
+      payload: { ...request, qitemId: "q-rejected", evidenceRef, humanQuestions },
+    };
+    const posts: { text: string; blocks: { type: string; elements?: { type: string; text?: string }[] }[] }[] = [];
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const post = JSON.parse(String(init?.body));
+      posts.push(post);
+      return post.blocks.some((block: { type: string }) => block.type === "image")
+        ? reply({ ok: false, error: "invalid_blocks" })
+        : reply({ ok: true, ts: "2.1" });
+    });
+    const onTransportFailed = vi.fn();
+
+    expect(await subsystemSlackDeliver({ ...opts(), fetchImpl, onTransportFailed })(ask)).toEqual({ ok: true });
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.text).toContain(evidenceRef);
+    expect(posts[0]!.text.length).toBeLessThanOrEqual(SLACK_TEXT_CAP);
+    const blocks = posts[0]!.blocks;
+    const evidence = blocks.filter((block) => block.type === "context").flatMap(block => block.elements ?? []);
+    expect(evidence).toContainEqual({ type: "mrkdwn", text: compact ? evidenceRef : `Evidence: <${evidenceRef}|evidence>` });
+    expect(blocks.filter((block) => block.type === "actions").map((block) => block.elements?.length)).toEqual([2, 2, 2, 2]);
+    expect(onTransportFailed).not.toHaveBeenCalled();
+  });
 
   it("keeps the rejection across restart without a post, history scan, or delivered mark", async () => {
     const fetchImpl = vi.fn(async () => reply({ ok: false, error: "invalid_blocks" }));
@@ -51,9 +83,12 @@ describe("Slack invalid_blocks is a permanent rejection (#47)", () => {
       posts.push(JSON.parse(String(init?.body)));
       return posts.length === 1 ? reply({ ok: false, error: "invalid_blocks" }) : reply({ ok: true, ts: "2.1" });
     });
-    const rejected = { ...decision, payload: { ...decision.payload as object, evidenceRef: "https://example.com/page.png" } };
+    const rejected = {
+      ...decision,
+      payload: { ...decision.payload as object, media: [{ imageUrl: "https://example.com/page.png", altText: "Evidence" }] },
+    };
     expect(await subsystemSlackDeliver({ ...opts(), fetchImpl })(rejected)).toMatchObject({ class: "slack-invalid-blocks" });
-    const corrected = { ...rejected, payload: { ...rejected.payload, evidenceRef: "https://example.com/proof.md" } };
+    const corrected = { ...decision, payload: { ...decision.payload as object, evidenceRef: "https://example.com/proof.md" } };
     expect(await subsystemSlackDeliver({ ...opts(), fetchImpl })(corrected)).toEqual({ ok: true });
     expect(posts).toHaveLength(2);
     expect(JSON.stringify(posts[0])).toContain('"type":"image"');
@@ -178,7 +213,7 @@ describe("Slack invalid_blocks is a permanent rejection (#47)", () => {
   });
 
   it.each([false, true])("records the rejection and tells the source once despite an older notice, across wire restarts (partial=%s)", async (multipart) => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
     const secrets = join(home, "fake.env"); writeFileSync(secrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n");
     saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-TEST", secretsEnvFile: secrets }, home);

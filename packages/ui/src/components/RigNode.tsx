@@ -1,3 +1,4 @@
+import { configuredBudgetLabel, type ConfiguredContextBudget } from "../lib/configured-context-budget.js";
 import { useRef, useEffect, useState } from "react";
 import { Handle, Position } from "@xyflow/react";
 import { displayAgentName } from "../lib/display-name.js";
@@ -12,7 +13,7 @@ import {
   shortQitemTail,
 } from "../lib/activity-visuals.js";
 import type { AgentActivitySummary, CurrentQitemSummary, SeatIdentityVerdictSummary } from "../hooks/useNodeInventory.js";
-import { ContextUsageRing } from "./ContextUsageRing.js";
+import { ContextUsageRing, contextUsageTextClass } from "./ContextUsageRing.js";
 import { ActivityRing } from "./topology/ActivityRing.js";
 import { getActivityCardClasses, getActivityCardSignal } from "./topology/activity-card-visuals.js";
 import { TerminalPreviewPopover } from "./topology/TerminalPreviewPopover.js";
@@ -20,7 +21,9 @@ import type { TopologyActivityVisual } from "../lib/topology-activity.js";
 import { formatCompactTokenCount, formatTokenTotalTitle, sumTokenCounts } from "../lib/token-format.js";
 import { formatRuntimeModel } from "../lib/runtime-brand.js";
 import { postOpenCmux } from "../hooks/useCmuxLaunch.js";
-import { RuntimeBadge, ToolMark } from "./graphics/RuntimeMark.js";
+import { ToolMark } from "./graphics/RuntimeMark.js";
+import { CopySessionNameButton } from "./CopySessionNameButton.js";
+import { ContextBar, SeatEngine } from "./SeatEngine.js";
 
 interface RigNodeData {
   logicalId: string;
@@ -47,6 +50,8 @@ interface RigNodeData {
     cmuxSurface?: string | null;
   } | null;
   contextUsedPercentage?: number | null;
+  contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh?: boolean;
   contextAvailability?: string;
   contextTotalInputTokens?: number | null;
@@ -119,6 +124,14 @@ export function RigNode({ data }: { data: RigNodeData }) {
   const tokenTotal = sumTokenCounts(data.contextTotalInputTokens, data.contextTotalOutputTokens);
   const tokenLabel = formatCompactTokenCount(tokenTotal);
   const tokenTitle = formatTokenTotalTitle(data.contextTotalInputTokens, data.contextTotalOutputTokens);
+  // Footer: the seat's session name without its "@rig" suffix (this graph shows one rig), the spec,
+  // and the profile unless it is the default one ("default", or "none" on a terminal node).
+  const sessionName = data.canonicalSessionName ?? data.logicalId;
+  const footerText = [
+    sessionName.split("@")[0],
+    data.resolvedSpecName,
+    data.profile && data.profile !== "default" && data.profile !== "none" ? data.profile : null,
+  ].filter(Boolean).join(" · ");
 
   const placementChipLabel = data.placementState === "selected" ? "target" : data.placementState === "available" ? "avail" : null;
 
@@ -227,6 +240,8 @@ export function RigNode({ data }: { data: RigNodeData }) {
               (left dot, filled) vs "is this agent close to context
               exhaustion?" (right ring, hollow). */}
           <ContextUsageRing
+            configuredBudget={data.contextConfiguredBudget}
+            compactionPercent={data.contextCompactionUsedPercentage}
             percent={data.contextUsedPercentage}
             fresh={data.contextFresh}
             availability={data.contextAvailability}
@@ -237,46 +252,32 @@ export function RigNode({ data }: { data: RigNodeData }) {
 
       {/* Body */}
       <div className="space-y-1 px-2 py-1.5">
-        <div className="truncate font-mono text-[8px] leading-tight text-on-surface-variant">
-          {data.canonicalSessionName ?? data.logicalId}
-        </div>
-
-        <div className="min-w-0">
-          <RuntimeBadge
-            runtime={data.runtime}
-            model={data.model}
-            size="xs"
-            compact
-            variant="inline"
-            className="max-w-full"
-          />
-          {!runtimeTitle && data.profile ? (
-            <span className="ml-1 font-mono text-[8px] uppercase tracking-[0.12em] text-on-surface-variant">
-              {data.profile}
-            </span>
-          ) : null}
-        </div>
-
-        {/* Spec hint */}
-        {data.resolvedSpecName && (
-          <div className="font-mono text-[8px] text-on-surface-variant" data-testid="spec-hint">
-            {data.resolvedSpecName}{data.profile ? ` · ${data.profile}` : ""}
-          </div>
-        )}
+        {/* Engine: runtime and provider, then the model on its own line so it is never cut by the runtime name */}
+        <SeatEngine runtime={data.runtime} model={data.model} />
+        <div className="border-t border-dashed border-outline-variant" />
+        <ContextBar
+          percent={data.contextUsedPercentage}
+          availability={data.contextAvailability}
+          fresh={data.contextFresh}
+          compactionPercent={data.contextCompactionUsedPercentage}
+        />
 
         {/* Context usage — prominent big number */}
         <div className="flex items-end justify-between gap-3 pt-0.5">
-          {data.contextAvailability === "known" && typeof data.contextUsedPercentage === "number" ? (
+          {data.contextAvailability === "known" && (typeof data.contextUsedPercentage === "number" || typeof data.contextCompactionUsedPercentage === "number") ? (
             <div
-              className={`font-mono text-base font-bold leading-none ${
-                data.contextUsedPercentage >= 80 ? "text-red-600" :
-                data.contextUsedPercentage >= 60 ? "text-amber-600" :
-                "text-green-700"
-              }${!data.contextFresh ? " opacity-50" : ""}`}
+              className={`font-mono text-base font-bold leading-none ${contextUsageTextClass(data.contextUsedPercentage, data.contextFresh === true, data.contextAvailability, data.contextCompactionUsedPercentage)}`}
               data-testid="context-badge"
               title={data.contextFresh ? "Context usage (fresh)" : "Context usage (stale sample)"}
             >
-              {data.contextUsedPercentage}%
+              {typeof data.contextUsedPercentage === "number" ? `${data.contextUsedPercentage}%` : "?"}
+              {typeof data.contextCompactionUsedPercentage === "number" && data.contextCompactionUsedPercentage !== data.contextUsedPercentage ? (
+                <span className="ml-1 text-on-surface-variant font-normal" title="Claude's percentage of its auto-compact window">
+                  / {data.contextCompactionUsedPercentage}% compaction
+                </span>
+              ) : data.contextConfiguredBudget && <span className="ml-1 text-on-surface-variant font-normal" title={configuredBudgetLabel(data.contextConfiguredBudget)}>
+                / {data.contextConfiguredBudget.usedPercentage == null ? "?" : `${data.contextConfiguredBudget.usedPercentage}%`} budget
+              </span>}
             </div>
           ) : (
             <div className="font-mono text-xs text-on-surface-variant" data-testid="context-badge-unknown">
@@ -284,12 +285,21 @@ export function RigNode({ data }: { data: RigNodeData }) {
             </div>
           )}
           <div
-            className={`font-mono text-base font-bold leading-none tracking-[0.02em] ${tokenLabel ? "text-on-surface-variant" : "text-on-surface-variant"}`}
+            className="font-mono text-base font-bold leading-none tracking-[0.02em] text-on-surface-variant"
             data-testid="token-total"
             title={tokenTitle ?? "Token sample unavailable"}
           >
             {tokenLabel ?? "--"}
           </div>
+        </div>
+
+        {/* Seat and spec */}
+        <div
+          className="truncate font-mono text-[8px] leading-tight text-on-surface-variant"
+          data-testid="seat-footer"
+          title={sessionName}
+        >
+          {footerText}
         </div>
 
         {/* Restore outcome */}
@@ -344,6 +354,13 @@ export function RigNode({ data }: { data: RigNodeData }) {
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => e.stopPropagation()}
           >
+            {data.canonicalSessionName && (
+              <CopySessionNameButton
+                sessionName={data.canonicalSessionName}
+                testId="toolbar-copy-session-name"
+                className={toolbarIconButtonClass}
+              />
+            )}
             {data.rigId && (
               <button
                 onClick={handleOpenCmux}

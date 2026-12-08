@@ -277,7 +277,7 @@ export function startupLines(s: StartupState): Array<{ text: string; action?: Ac
   }
   if (s.page === "seats" && s.rig) {
     lines.push({ text: `${s.rig.rigName} · choose one seat; unselected seats remain unchanged` });
-    s.rig.seats.forEach((seat, i) => lines.push(button(`${i === s.selected ? "▶" : " "} ${seat.logicalId} · ${seat.observed.state} · ${seat.hasHistory ? seat.intendedAction : "new seat"}`, `select:${i}`)));
+    s.rig.seats.forEach((seat, i) => lines.push(button(`${i === s.selected ? "▶" : " "} ${seat.logicalId} · ${seat.observed.state} · ${seat.hasHistory || seat.intendedAction === "kept-down" ? seat.intendedAction : "new seat"}`, `select:${i}`)));
     if (s.rig.seats.some((seat) => seat.observed.state === "transport_unavailable")) lines.push(button("t  Start terminal service (no seats); then inspect recovery choices", "t"));
     const seat = s.rig.seats[s.selected];
     if (seat) {

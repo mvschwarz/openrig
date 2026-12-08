@@ -2,7 +2,7 @@
 // the operator's terminal-provider-ride entry). The subcommands read
 // the ONE canonical daemon composer (`/api/terminal/...`):
 //
-//   rig terminal open <view> [--provider herdr|cmux|rex] [--json]
+//   rig terminal open <view> [--provider herdr|cmux|rex|orca] [--json]
 //   rig terminal views [--json]
 //   rig terminal status [--provider herdr|cmux|rex] [--json]
 //   rig terminal attach <session> [--read-only]
@@ -17,12 +17,13 @@
 // down, every seat absent/degraded) → non-zero. `views`/`status` are always
 // exit 0 unless the daemon is unreachable.
 
-import { Command } from "commander";
-import { DaemonClient, terminalAuthHeaders } from "../client.js";
+import { Command, Option } from "commander";
+import { DaemonClient, DaemonTimeoutError, terminalAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { openAllTerminalWindows, openTerminalWindow, type WindowDeps } from "../terminal-window.js";
+import { BULK_TERMINAL_OPEN_TIMEOUT_MS, BULK_TERMINAL_OPEN_UNCONFIRMED, openAllTerminalWindows, openTerminalWindow, type WindowDeps } from "../terminal-window.js";
+import { openOrcaView } from "../terminal-orca.js";
 import { assertLocalTmux, attachTmux, isLocalTmuxHost, readTmuxServerArgs, type TmuxAttachment } from "../tmux-attachment.js";
 import { attentionLines, checkSeatAttention } from "../seat-attention.js";
 import { existsSync } from "node:fs";
@@ -64,9 +65,15 @@ export interface FollowControls {
   pin?: string[]; unpin?: string[]; suppress?: string[]; unsuppress?: string[]; suppressionMs?: number;
 }
 
-/** The one shared open-result shape (mirrors the daemon `OpenViewResult`). */
+export type OrcaFocusResult =
+  | { state: "confirmed" }
+  | { state: "skipped"; reason?: string }
+  | { state: "unconfirmed"; reason: string };
+
+/** The shared open-result shape, with optional local CLI placement details. */
 export interface OpenViewResult {
   workspaceId?: string;
+  orcaFocus?: OrcaFocusResult;
   following?: { id: string; enabled: boolean; state: "following" | "empty" | "retained" | "disabled";
     maxTiles: number; tiles: Array<{ key: string; seat: string; departedAt?: number; reason?: string }>;
     events: string[]; overflow: Array<{ key: string; seat: string; reason: string }>; nextAt?: number };
@@ -85,6 +92,8 @@ export interface OpenViewResult {
   window?: { app: string; surface: string };
   space?: { id: string; label: string };
   reusedWorkspace?: { id: string; tabId: string; view: string };
+  /** herdr-app placed the view in the daemon machine's herdr-core for a window elsewhere: started, never seen. */
+  placement?: { mode: "core"; visibility: "unconfirmed"; core: { session: string; socket?: string }; viewId: string; host: string };
   /** On window failures, false means no desktop launch was attempted. */
   windowAttempted?: boolean;
 }
@@ -162,6 +171,8 @@ function humanOpen(r: OpenViewResult, viaWindow: boolean): string {
   lines.push(
     r.code === "terminal_window_failed" && r.error
       ? r.error
+      : r.ok && r.placement?.mode === "core"
+        ? `Placed in herdr-core on ${r.placement.host} as view ${r.placement.viewId}. Any herdr-app connected to ${r.placement.host} shows it; OpenRig can't see that window.`
       : r.ok && r.reusedWorkspace
         ? `${viaWindow ? "Terminal window requested. " : ""}Reused ${target} workspace ${r.reusedWorkspace.id} for view ${JSON.stringify(r.reusedWorkspace.view)}.`
         : tiled > 0
@@ -179,6 +190,10 @@ function humanOpen(r: OpenViewResult, viaWindow: boolean): string {
   for (const seat of r.opened) lines.push(`  ● ${seat}`);
   for (const a of r.absent) lines.push(`  ○ ${a.seat} — absent: ${a.reason}`);
   for (const d of r.degraded) lines.push(`  ▲ ${d.seat} — ${d.code === "pane_unconfirmed" ? "unconfirmed" : "skipped"} (${d.host}): ${d.reason}`);
+  if (r.orcaFocus) {
+    const detail = "reason" in r.orcaFocus ? r.orcaFocus.reason : undefined;
+    lines.push(`  First Orca tab switch: ${r.orcaFocus.state}.${detail ? ` ${detail}` : ""}`);
+  }
   for (const n of r.notes ?? []) lines.push(`  note: ${n}`);
   return lines.join("\n");
 }
@@ -293,7 +308,9 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
     .argument("[view]", "a rig name, pod:<rig>/<pod>, seat:<rig>/<logical-id>, mission:<id>, slice:<id>, qitem:<id> (current local obligation owners), or a saved-view id")
     .description("Open a desktop terminal showing the view's live agents as interactive tiles")
     .option("--all", "Open one viewer per local rig in sorted rig-name order")
-    .option("--provider <name>", "herdr, herdr-app, cmux or rex: open in the running provider without a desktop window; herdr focuses a workspace that still shows this view with live attachments, otherwise each open adds a new workspace, and herdr-app opens a Rig view in the herdr-app window this runs in, which must be answering; tmux requires --window. Inside Rex, the default opens in Rex")
+    .option("--provider <name>", "herdr, herdr-app, cmux, rex or orca: open in the running provider without a desktop window; herdr focuses a workspace that still shows this view with live attachments, otherwise each open adds a new workspace, and herdr-app opens a Rig view in the herdr-app window this runs in, which must be answering; with no window on the daemon's machine, it places the view in that machine's herdr-core, where a herdr-app connected to it shows it. orca is experimental and macOS-only. tmux requires --window. Inside Rex, the default opens in Rex")
+    .option("--orca-workspace <selector>", "Existing local Orca workspace for --provider orca (defaults to the calling Orca terminal's workspace)")
+    .addOption(new Option("--orca-reveal", "TUI: show the first verified new Orca tab").hideHelp())
     .option("--session <name>", "Herdr session on the daemon's host; --session default selects Herdr's default session")
     .option("--window", "Open a new desktop terminal tab/window (the default when --provider is omitted outside herdr-app); inside a herdr-app terminal --window still asks for a desktop window, and plain open reuses herdr-app")
     .option("--app-home <dir>", "herdr-app: the client to open in (default: herdr-app's own home, from HERDR_APP_HOME or ~/.config/herdr-app)")
@@ -309,13 +326,32 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
     .option("--grace-ms <ms>", "Departure grace, default 4000, at most 60000", Number)
     .option("--focus-retention-ms <ms>", "Extra focused-reading retention, default 12000, at most 300000", Number)
     .option("--json", "JSON output for agents")
-    .action(async (view: string | undefined, opts: { all?: boolean; provider?: string; session?: string; json?: boolean; window?: boolean; expectedPlan?: string; appHome?: string;
+    .action(async (view: string | undefined, opts: { all?: boolean; provider?: string; session?: string; json?: boolean; window?: boolean; expectedPlan?: string; appHome?: string; orcaWorkspace?: string; orcaReveal?: boolean;
       follow?: boolean; maxTiles?: number; pin?: string[]; unpin?: string[]; suppress?: string[]; unsuppress?: string[];
       suppressionMs?: number; graceMs?: number; focusRetentionMs?: number }) => {
       const deps = getDeps();
       const session = opts.session?.trim();
       const { maxTiles, pin, unpin, suppress, unsuppress, suppressionMs, graceMs, focusRetentionMs } = opts;
       const hasControls = [maxTiles, pin, unpin, suppress, unsuppress, suppressionMs, graceMs, focusRetentionMs].some(v => v !== undefined);
+      const named = opts.provider?.trim();
+      if (opts.orcaWorkspace !== undefined && named !== "orca") {
+        printResult(opts.json ?? false, { ok: false, code: "invalid_arguments", error: "--orca-workspace requires --provider orca." }, 400);
+        return;
+      }
+      if (opts.orcaReveal && (named !== "orca" || opts.all)) {
+        printResult(opts.json ?? false, { ok: false, code: "invalid_arguments", error: "Showing an Orca tab requires --provider orca without --all." }, 400);
+        return;
+      }
+      if (named === "orca" && !opts.all) {
+        if (!view || opts.window || session !== undefined || opts.appHome !== undefined || opts.follow !== undefined || hasControls) {
+          printResult(opts.json ?? false, { ok: false, provider: "orca", code: "invalid_arguments", error: "Use <view> --provider orca [--orca-workspace <selector>] without window, session, app-home or following options." }, 400);
+          return;
+        }
+        await withClient(deps, async client => {
+          printOpen(opts.json ?? false, await openOrcaView(client, view, opts.orcaWorkspace, deps.windowDeps, opts.expectedPlan, opts.orcaReveal), 200);
+        });
+        return;
+      }
       if (opts.all) {
         const failBulk = (code: string, error: string, provider = opts.provider?.trim() ?? "herdr") => {
           printOpenAll(opts.json ?? false, { ok: false, provider, rigs: [], code, error }, 400);
@@ -324,8 +360,7 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
         if (opts.follow !== undefined || hasControls) { failBulk("invalid_arguments", "--all cannot be combined with --follow or following controls."); return; }
         if (opts.expectedPlan !== undefined) { failBulk("invalid_arguments", "--all cannot be combined with --expected-plan."); return; }
         if (opts.appHome !== undefined) { failBulk("invalid_arguments", "--all cannot be combined with --app-home."); return; }
-        const named = opts.provider?.trim();
-        if (named && ["herdr-app", "cmux", "rex"].includes(named)) {
+        if (named && ["herdr-app", "cmux", "rex", "orca"].includes(named)) {
           failBulk("unsupported_provider", `--all supports herdr or tmux --window; ${named} is unsupported.`, named); return;
         }
         if (named === "tmux" && !opts.window) {
@@ -334,12 +369,29 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
         await withClient(deps, async (client) => {
           if (opts.window || !named) {
             const res = await openAllTerminalWindows(client, named, deps.windowDeps, session);
+            if (!opts.json && res.code === "terminal_window_failed" && res.error?.endsWith(BULK_TERMINAL_OPEN_UNCONFIRMED)) {
+              // The unconfirmed-result warning goes to stderr, like --provider herdr, so redirecting stdout does not hide it.
+              console.error([res.error, ...(res.notes ?? []).map(n => `  note: ${n}`)].join("\n"));
+              process.exitCode = 1;
+              return;
+            }
             printOpenAll(opts.json ?? false, res, 200);
             return;
           }
-          const res = await client.post<OpenAllResult>("/api/terminal/open-all",
-            { provider: named, reuseLive: true, ...(session !== undefined ? { session } : {}) },
-            { timeoutMs: TERMINAL_OPEN_TIMEOUT_MS, headers: terminalAuthHeaders() });
+          // Only herdr opens views; the daemon answers any other provider name at once with unknown_provider.
+          const herdr = named === "herdr";
+          let res: { status: number; data: OpenAllResult };
+          try {
+            res = await client.post<OpenAllResult>("/api/terminal/open-all",
+              { provider: named, reuseLive: true, ...(session !== undefined ? { session } : {}) },
+              { timeoutMs: herdr ? BULK_TERMINAL_OPEN_TIMEOUT_MS : TERMINAL_OPEN_TIMEOUT_MS, headers: terminalAuthHeaders() });
+          } catch (err) {
+            if (!herdr || !(err instanceof DaemonTimeoutError)) throw err;
+            // No automatic retry: the daemon may still be opening views.
+            if (!opts.json) { console.error(BULK_TERMINAL_OPEN_UNCONFIRMED); process.exitCode = 1; return; }
+            res = { status: 200, data: { ok: false, provider: named, ...(session !== undefined ? { session } : {}), rigs: [],
+              code: "bulk_open_outcome_unknown", error: BULK_TERMINAL_OPEN_UNCONFIRMED } };
+          }
           printOpenAll(opts.json ?? false, res.data, res.status);
         });
         return;
@@ -358,8 +410,9 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
         if (selectedHerdrApp?.ambient) {
           const probe = await client.get<{
             available?: boolean;
+            placement?: "core";
             launch?: { socketPath?: string };
-            providers?: Array<{ status?: { available?: boolean; launch?: { socketPath?: string } } }>;
+            providers?: Array<{ status?: { available?: boolean; placement?: "core"; launch?: { socketPath?: string } } }>;
           }>(
             `/api/terminal/status?provider=herdr-app&appHome=${encodeURIComponent(selectedHerdrApp.appHome)}`,
             { headers: terminalAuthHeaders() },
@@ -370,7 +423,8 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
             ambientFallbackNote = `herdr-app's socket exists at ${socketPath} but the daemon could not confirm whether it is answering (HTTP ${probe.status}); opening a desktop window instead. Use --provider herdr-app to require it.`;
             console.error(ambientFallbackNote);
             selectedHerdrApp = null;
-          } else if (!report.available) {
+          } else if (!report.available || report.placement === "core") {
+            // Core placement means no window answers here: this terminal's own window isn't the one to open in.
             const socketPath = report.launch?.socketPath ?? join(selectedHerdrApp.appHome, "herdr-app.sock");
             ambientFallbackNote = `herdr-app's socket exists at ${socketPath} but it isn't answering; opening a desktop window instead. Use --provider herdr-app to require it.`;
             console.error(ambientFallbackNote);

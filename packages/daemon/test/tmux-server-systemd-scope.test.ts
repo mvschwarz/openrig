@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // #2710: on Linux with a systemd user manager, the seats' tmux server runs in a transient
 // `systemd-run --user --scope` of its own, so seat processes leave the daemon's cgroup (a daemon unit
 // stop or restart no longer takes every seat with it). Without a user manager, or when systemd-run
@@ -401,7 +402,7 @@ describe("seat tmux server in its own systemd user scope (#2710)", { timeout: 12
       await observe(host, () => act(daemon, host));
     } finally {
       daemon.eventLoopMonitor.stop();
-      daemon.db.close();
+      await closeComposedDaemon(daemon);
     }
   }
 

@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, chmodSync, existsS
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
+import { HistoryQuery } from "../src/domain/history-query.js";
 import {
   startTranscriptRotation,
   stopTranscriptRotation,
@@ -50,6 +51,44 @@ describe("TranscriptStore", () => {
   });
 
   describe("writeBoundaryMarker", () => {
+    it("keeps a boundary after an unterminated transcript through the next capture", async () => {
+      const store = new TranscriptStore({ transcriptsRoot: tmpDir });
+      const session = "dev-impl@my-rig";
+      store.ensureTranscriptDir("my-rig");
+      const file = store.getTranscriptPath("my-rig", session);
+      writeFileSync(file, "prior output");
+      expect(store.writeBoundaryMarker("my-rig", session, "restore")).toBe(true);
+      const adapter = { capturePaneContent: vi.fn(async () => "successor output\n") };
+      try {
+        startTranscriptRotation(adapter as unknown as TmuxAdapter, session, file, { lines: 20, pollIntervalMs: 60_000 });
+        await vi.waitFor(() => expect(readFileSync(file, "utf8")).toContain("successor output"));
+        expect(readFileSync(file, "utf8")).toMatch(/^--- SESSION BOUNDARY: restore at .* ---\nsuccessor output\n$/);
+        const history = new HistoryQuery({ transcriptsRoot: tmpDir, exec: async () => ({ stdout: "", exitCode: 1 }) });
+        expect((await history.searchSeat("my-rig", session, "successor")).hits[0]?.generation).toBe(2);
+      } finally {
+        stopTranscriptRotation(session);
+      }
+    });
+
+    it.each([
+      ["an unterminated transcript", "prior output", "prior output\n"],
+      ["a newline-terminated transcript", "prior output\n", "prior output\n"],
+      ["an empty transcript", "", ""],
+    ])("writes a recognizable boundary after %s", async (_label, initial, prefix) => {
+      const store = new TranscriptStore({ transcriptsRoot: tmpDir });
+      store.ensureTranscriptDir("my-rig");
+      const file = store.getTranscriptPath("my-rig", "dev-impl@my-rig");
+      writeFileSync(file, initial);
+      expect(store.writeBoundaryMarker("my-rig", "dev-impl@my-rig", "restore")).toBe(true);
+      const withMarker = readFileSync(file, "utf8");
+      expect(withMarker.startsWith(`${prefix}--- SESSION BOUNDARY:`)).toBe(true);
+      writeFileSync(file, `${withMarker}successor output\n`);
+      const history = new HistoryQuery({ transcriptsRoot: tmpDir, exec: async () => ({ stdout: "", exitCode: 1 }) });
+      const result = await history.searchSeat("my-rig", "dev-impl@my-rig", "successor");
+      expect(result.generations).toBe(2);
+      expect(result.hits).toEqual([{ generation: 2, text: "successor output" }]);
+    });
+
     it("appends marker with ISO timestamp to file and returns true", () => {
       const store = new TranscriptStore({ transcriptsRoot: tmpDir });
       store.ensureTranscriptDir("my-rig");
@@ -376,6 +415,7 @@ describe("TranscriptStore", () => {
         [
           "Claude Code v2.1.101",
           "Opus 4.6 (Claude Max)",
+          "Opus 5.5 with high effort · Claude Max",
           "╭───────────────────────────────────────╮",
           "│ >_ OpenAI Codex (v0.120.0)            │",
           "│                                       │",
@@ -394,6 +434,7 @@ describe("TranscriptStore", () => {
       // Branded headers removed
       expect(result).not.toContain("Claude Code v2.1.101");
       expect(result).not.toContain("Opus 4.6");
+      expect(result).not.toContain("Opus 5.5");
       expect(result).not.toContain("OpenAI Codex");
       // Box-wrapped inner lines removed (model/directory/blank rows inside │...│)
       expect(result).not.toContain("model:");
@@ -409,6 +450,9 @@ describe("TranscriptStore", () => {
       writeFileSync(
         filePath,
         [
+          "Claude Code v2.1.101 reproduced it.",
+          "Opus 4.6 was used for this run.",
+          "Codex now reads v1.2 files.",
           "I was running Claude Code v2.1.101 when the bug appeared.",
           "The Opus 4.6 model performed well on the benchmark.",
           "We tested against OpenAI Codex (v0.120.0) for comparison.",
@@ -417,6 +461,9 @@ describe("TranscriptStore", () => {
 
       const result = store.readTail("my-rig", "dev@my-rig", 20);
 
+      expect(result).toContain("Claude Code v2.1.101 reproduced it.");
+      expect(result).toContain("Opus 4.6 was used for this run.");
+      expect(result).toContain("Codex now reads v1.2 files.");
       expect(result).toContain("I was running Claude Code v2.1.101 when the bug appeared.");
       expect(result).toContain("The Opus 4.6 model performed well on the benchmark.");
       expect(result).toContain("We tested against OpenAI Codex (v0.120.0) for comparison.");

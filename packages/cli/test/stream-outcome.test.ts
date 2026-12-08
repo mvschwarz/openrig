@@ -91,13 +91,24 @@ describe("what became of a stream observation", () => {
       [`${NEXT}qitem-stream-S1`]: { status: 200, data: [{ qitemId: "q-2", handedOffFrom: "qitem-stream-S1" }] },
       "/api/queue/q-2": row("in-progress", { qitemId: "q-2", destinationSession: "qa-one@rig" }) }), "S1");
     expect(open).toMatchObject({ stage: "work_open", work: [{ qitemId: "q-2", owner: "qa-one@rig", state: "in-progress", handedOnFrom: ["qitem-stream-S1"] }] });
-    expect(open.summary).toContain("handed on to q-2; it's in-progress and now with qa-one@rig");
+    expect(open.summary).toContain("handed off to q-2; it's in-progress and now with qa-one@rig");
     const twice = await streamOutcome(client({ [DISP]: disposition({}), [S1]: handed,
       [`${NEXT}qitem-stream-S1`]: { status: 200, data: [{ qitemId: "q-2", handedOffFrom: "qitem-stream-S1" }] },
       "/api/queue/q-2": row("canceled", { qitemId: "q-2", closureReason: "superseded", closureTarget: "q-3" }),
       [`${NEXT}q-2`]: { status: 200, data: [{ qitemId: "q-3", handedOffFrom: "q-2" }] },
       "/api/queue/q-3": row("done", { qitemId: "q-3", closureReason: "no-follow-on", resolution: "fixed" }) }), "S1");
     expect(twice).toMatchObject({ stage: "work_closed", work: [{ qitemId: "q-3", state: "done", resolution: "fixed", handedOnFrom: ["qitem-stream-S1", "q-2"] }] });
+  });
+
+  it.each(["row_read_failed", "successor_read_failed"])("keeps the disposition after a transport error (%s)", async (unknown) => {
+    const fake = client({ [DISP]: disposition({}), "/api/queue/qitem-stream-S1": row("handed-off") });
+    const get = fake.get.getMockImplementation()!;
+    fake.get.mockImplementation(async url => {
+      if (unknown === "row_read_failed" ? url === "/api/queue/qitem-stream-S1" : url.startsWith("/api/queue/list?"))
+        throw new Error("connection lost");
+      return get(url);
+    });
+    expect(await streamOutcome(fake, "S1")).toMatchObject({ stage: "work_unknown", accepted: { by: "intake@rig" }, work: [{ unknown }] });
   });
 
   it("unknown, never closed: a failed read, a missing row, or a handoff whose successor can't be found", async () => {
@@ -185,12 +196,19 @@ describe("what became of a stream observation", () => {
     expect(await streamOutcome(old, "S1")).toMatchObject({ stage: "unavailable" });
   });
 
-  it("rig stream show adds the outcome beside the item", async () => {
+  it.each([false, true])("rig stream show keeps the linked work outcome (reader request rejects: %s)", async (readerFailure) => {
     const logs: string[] = []; vi.spyOn(console, "log").mockImplementation(x => { logs.push(String(x)); });
     const fake = client({ "/api/stream/S1": { status: 200, data: { streamItemId: "S1", body: "obs" } }, [DISP]: disposition({}), "/api/queue/qitem-stream-S1": row("in-progress") });
+    if (readerFailure) {
+      const get = fake.get.getMockImplementation()!;
+      fake.get.mockImplementation(async url => {
+        if (url.endsWith("/actions")) throw new Error("reader actions timed out");
+        return get(url);
+      });
+    }
     const deps = { lifecycleDeps: {} as StreamDeps["lifecycleDeps"], clientFactory: () => fake } as unknown as StreamDeps;
     const program = createProgram({ streamDeps: deps }); program.exitOverride();
     await program.parseAsync(["node", "rig", "stream", "show", "S1", "--json"]);
-    expect(JSON.parse(logs.at(-1)!)).toMatchObject({ streamItemId: "S1", body: "obs", outcome: { stage: "work_open" } });
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({ streamItemId: "S1", body: "obs", outcome: { stage: "work_open", readers: "unavailable" } });
   });
 });

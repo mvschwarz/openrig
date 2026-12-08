@@ -20,6 +20,7 @@ import {
   VALID_KEYS,
   parseNamedPairs,
   deriveWorkspaceDefault,
+  ignoredOriginEntries,
 } from "../src/config-store.js";
 import { configCommand } from "../src/commands/config.js";
 import { initWorkspaceCommand, runInitWorkspace } from "../src/commands/config-init-workspace.js";
@@ -45,6 +46,8 @@ function clearEnv(): () => void {
     // to the REAL ~/.openrig (foreign on-box state) — so tests set a fresh tmp home.
     "OPENRIG_HOME", "RIGGED_HOME",
     "OPENRIG_PORT", "OPENRIG_HOST", "OPENRIG_DB", "OPENRIG_TMUX_SERVER", "OPENRIG_TERMINAL_FIXED_GEOMETRY", "OPENRIG_DAEMON_DB_CONFLICT",
+    "OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS",
+    "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS",
     "OPENRIG_TRANSCRIPTS_ENABLED", "OPENRIG_TRANSCRIPTS_PATH",
     "OPENRIG_TRANSCRIPTS_LINES", "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_WORKSPACE_SLICES_ROOT",
@@ -122,6 +125,11 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
   it("VALID_KEYS includes legacy, user-settings, ui.preview, recovery, agents, feed, and transcript-rotation keys", () => {
     const expected = [
       "daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
+      // #3637 — how long a start waits for its child's readiness.
+      "daemon.start_readiness_wait_seconds",
+      "daemon.queue_wait_max_seconds",
+      // The browser boundary's two allowlists, saved.
+      "daemon.allowed_hosts", "daemon.allowed_origins",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -185,6 +193,12 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       // B6 founder ruling — auto-registration is not default-on.
       "policies.idle_gate_qitem.auto_register",
       "policies.idle_gate_qitem.opt_in_sessions",
+      "policies.seat_scale.enabled",
+      "policies.seat_scale.observe",
+      "policies.seat_scale.idle_threshold_minutes",
+      "policies.seat_scale.max_reaps_per_24h",
+      "policies.seat_scale.protected_rigs",
+      "policies.seat_scale.opt_in_rigs",
       "snapshots.periodic.enabled",
       "snapshots.periodic.interval_seconds",
       "snapshots.periodic.retention_keep",
@@ -208,6 +222,10 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "usage.pi_openrouter_charge",
       "transport.verify_input_box",
       "transport.local_user_guard",
+      "transport.retry_enabled",
+      "transport.retry_base_ms",
+      "transport.retry_cap_ms",
+      "transport.retry_attempts",
       "transport.draft_delivery",
       // Slice 22 (OPR.0.7.2.22) — typed decisions, off by default.
       "decisions.enabled",
@@ -229,9 +247,10 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",
-      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age.
+      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age + pass row cap.
       "queue.stuck_sweep_interval_seconds",
       "queue.stuck_sweep_unclaimed_age_minutes",
+      "queue.stuck_sweep_max_rows_per_pass",
       // S01 — wake-or-escalate ladder knobs.
       "queue.wake_retry_interval_seconds",
       "queue.wake_retry_cap",
@@ -342,13 +361,46 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
   it("transport.verify_input_box defaults off, resolves its env twin, and appears in the resolved config", () => {
     const store = new ConfigStore(configPath);
     expect(store.resolveWithSource("transport.verify_input_box")).toMatchObject({ value: false, source: "default", defaultValue: false });
-    expect(store.resolve().transport).toEqual({ verifyInputBox: false, localUserGuard: false, draftDelivery: "deliver" });
+    const transportDefaults = {
+      localUserGuard: false, draftDelivery: "deliver", retryEnabled: true,
+      retryBaseMs: 1_000, retryCapMs: 30_000, retryAttempts: 6,
+    };
+    expect(store.resolve().transport).toEqual({ ...transportDefaults, verifyInputBox: false });
     try {
       process.env.OPENRIG_TRANSPORT_VERIFY_INPUT_BOX = "1";
       expect(store.resolveWithSource("transport.verify_input_box")).toMatchObject({ value: true, source: "env" });
-      expect(store.resolve().transport).toEqual({ verifyInputBox: true, localUserGuard: false, draftDelivery: "deliver" });
+      expect(store.resolve().transport).toEqual({ ...transportDefaults, verifyInputBox: true });
     } finally {
       delete process.env.OPENRIG_TRANSPORT_VERIFY_INPUT_BOX;
+    }
+  });
+
+  it("resolves the daemon start wait from default, file and env, accepts waits above 600 up to the Node timer bound, and refuses the rest", () => {
+    const store = new ConfigStore(configPath);
+    expect(store.resolveWithSource("daemon.start_readiness_wait_seconds")).toMatchObject({ value: 180, source: "default" });
+    expect(store.resolve().daemon.startReadinessWaitSeconds).toBe(180);
+    store.set("daemon.start_readiness_wait_seconds", "240");
+    expect(store.resolveWithSource("daemon.start_readiness_wait_seconds")).toMatchObject({ value: 240, source: "file" });
+    expect(store.resolve().daemon.startReadinessWaitSeconds).toBe(240);
+    process.env["OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS"] = "30";
+    expect(store.resolveWithSource("daemon.start_readiness_wait_seconds")).toMatchObject({ value: 30, source: "env" });
+    // Above 600 (a 15-minute start), up to the Node timer bound on the TUI's budget.
+    for (const value of ["900", "2147464"]) expect(() => store.set("daemon.start_readiness_wait_seconds", value)).not.toThrow();
+    for (const value of ["0", "2147465", "1.5", "45junk", "abc"]) {
+      expect(() => store.set("daemon.start_readiness_wait_seconds", value)).toThrow(/Invalid value for daemon\.start_readiness_wait_seconds/);
+    }
+  });
+
+  it("resolves the queue wait ceiling and rejects settings that would shorten today's waits or overflow", () => {
+    const store = new ConfigStore(configPath);
+    const key = "daemon.queue_wait_max_seconds";
+    expect(store.resolveWithSource(key)).toMatchObject({ value: 50, source: "default" });
+    store.set(key, "600");
+    expect(store.resolve().daemon.queueWaitMaxSeconds).toBe(600);
+    process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS = "900";
+    expect(store.resolveWithSource(key)).toMatchObject({ value: 900, source: "env" });
+    for (const value of ["49", "60.5", "60junk", "2147483"]) {
+      expect(() => store.set(key, value)).toThrow(/Invalid value for daemon\.queue_wait_max_seconds/);
     }
   });
 
@@ -492,6 +544,11 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       source: "default",
       defaultValue: 60,
     });
+    expect(store.resolveWithSource("queue.stuck_sweep_max_rows_per_pass" as never)).toMatchObject({
+      value: 200,
+      source: "default",
+      defaultValue: 200,
+    });
   });
 
   it("queue integer settings reject partial and fractional strings", () => {
@@ -506,6 +563,12 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
           .toThrow(/positive integer/i);
       }
     }
+    for (const raw of ["3junk", "60.5", "-1"]) {
+      expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", raw), `queue.stuck_sweep_max_rows_per_pass must reject ${raw}`)
+        .toThrow(/non-negative integer/i);
+    }
+    expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", "0")).not.toThrow();
+    expect(store.get("queue.stuck_sweep_max_rows_per_pass")).toBe(0);
   });
 
   it("W2c idle-gate-qitem cadence resolves env over file", () => {
@@ -1472,5 +1535,54 @@ describe("compaction preparation root", () => {
     store.set(key, root);
     expect(() => store.set(key, value)).toThrow(/absolute path/);
     expect(store.resolve().policies.claudeCompaction.preparationRoot).toBe(root);
+  });
+});
+
+
+describe("transport.retry_enabled normalization (#4169 review)", () => {
+  it("reads a file-written string as its boolean meaning for resolveTransport", () => {
+    for (const k of Object.keys(process.env)) if (k.startsWith("OPENRIG_TRANSPORT_RETRY")) delete process.env[k];
+    const dir = mkdtempSync(join(tmpdir(), "retry-enabled-"));
+    const configPath = join(dir, "config.json");
+    writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "false" } }));
+    expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(false);
+
+    writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "true" } }));
+    expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's saved allowlists)", () => {
+  it("default empty; saved; a value the boundary would drop is refused; the env reads through as the source", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cli-allowed-"));
+    // Both variables, so a value in the shell running the tests can't stand in for the saved one.
+    const prev = { hosts: process.env.OPENRIG_ALLOWED_HOSTS, origins: process.env.OPENRIG_ALLOWED_ORIGINS };
+    try {
+      delete process.env.OPENRIG_ALLOWED_HOSTS;
+      delete process.env.OPENRIG_ALLOWED_ORIGINS;
+      const store = new ConfigStore(join(dir, "config.json"));
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "", source: "default" });
+      store.set("daemon.allowed_hosts", "me.ts.net");
+      expect(store.resolve().daemon.allowedHosts).toBe("me.ts.net");
+      expect(() => store.set("daemon.allowed_hosts", "me.ts.net:8443")).toThrow(/isn't a host name/);
+      store.set("daemon.allowed_origins", "https://me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net");
+      // URL parsing would repair the extra slash; the boundary reads the entry as written and ignores it. It saves as written, and
+      // rig config set says the boundary ignores it (ignoredOriginEntries); a well-formed entry has nothing to say.
+      store.set("daemon.allowed_origins", "https:///me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https:///me.ts.net");
+      expect(ignoredOriginEntries("https:///me.ts.net, https://me.ts.net")).toEqual([
+        `daemon.allowed_origins entry "https:///me.ts.net" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`]);
+      expect(ignoredOriginEntries("https://me.ts.net/, app://local, bare.example")).toEqual([]);
+      store.set("daemon.allowed_origins", "https://me.ts.net/");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net/");
+      process.env.OPENRIG_ALLOWED_HOSTS = "env.ts.net";
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "env.ts.net", source: "env" });
+    } finally {
+      if (prev.hosts === undefined) delete process.env.OPENRIG_ALLOWED_HOSTS; else process.env.OPENRIG_ALLOWED_HOSTS = prev.hosts;
+      if (prev.origins === undefined) delete process.env.OPENRIG_ALLOWED_ORIGINS; else process.env.OPENRIG_ALLOWED_ORIGINS = prev.origins;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

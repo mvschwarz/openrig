@@ -18,8 +18,8 @@ import os from "node:os";
 import nodePath from "node:path";
 import { execFileSync } from "node:child_process";
 import { codexEnvelopeArgs } from "../src/domain/codex-rebuild-permissions.js";
-import { clearCodexMemberPermissions, codexMemberEnvelope, readCodexMemberPermissions, readProfileFingerprint, validateCodexMemberPermissions,
-  type CodexMemberPermissions, type CodexProfileObservation } from "../src/domain/codex-member-permissions.js";
+import { clearCodexMemberPermissions, codexFilesystemOverrides, codexMemberEnvelope, codexRigReach, codexRigReachWarning, readCodexMemberPermissions, readProfileFingerprint,
+  validateCodexMemberPermissions, withSeatGitDirs, runningSeatPermissions, type CodexMemberPermissions, type CodexProfileObservation, type CodexRigReachGap } from "../src/domain/codex-member-permissions.js";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
 import { seatRoutes } from "../src/routes/seat.js";
 import { createTestApp } from "./helpers/test-app.js";
@@ -269,6 +269,112 @@ describe("a Codex seat's current envelope (offline, no native enforcement claim)
   });
 });
 
+describe("whether a Codex seat's declared sandbox lets it run rig (a launch warning, never a refusal)", () => {
+  // nvm-style: rig and node both under the home folder, which :minimal never covers.
+  const paths = { openrigHome: "/home/u/.openrig", rigInstall: "/home/u/.nvm/versions/node/v22/lib/node_modules/@openrig/cli",
+    node: "/home/u/.nvm/versions/node/v22/bin", home: "/home/u", cwd: "/work/app" };
+  const HOME = { what: "the OpenRig home", path: "/home/u/.openrig" } as const;
+  const INSTALL = { what: "the rig install", path: paths.rigInstall } as const;
+  const NODE = { what: "node", path: paths.node } as const;
+  const list = (filesystem: Record<string, string>, network_access = true) =>
+    validateCodexMemberPermissions({ approval: "never", filesystem, network_access });
+
+  it.each<[string, CodexMemberPermissions, Partial<typeof paths>, CodexRigReachGap | null]>([
+    ["~/ and literal grants with network on", list({ "~/.openrig": "read", "/home/u/.nvm": "read", ":workspace_roots": "write" }), {}, null],
+    ["the OpenRig home left out", list({ "/home/u/.nvm": "read", ":workspace_roots": "write" }), {}, { unreadable: [HOME], network: "on" }],
+    ["the rig install and node left out", list({ "~/.openrig": "write", ":workspace_roots": "write" }), {}, { unreadable: [INSTALL], network: "on", unverified: [NODE] }],
+    ["network off with every folder readable", list({ ":root": "read" }, false), {}, { unreadable: [], network: "off" }],
+    [":root read", list({ ":root": "read" }), {}, null],
+    [":root write", list({ ":root": "write" }), {}, null],
+    ["a literal / grant", list({ "/": "read" }), {}, null],
+    ["a deny under a granted ancestor", list({ ":root": "read", "~/.openrig": "deny" }), {}, { unreadable: [HOME], network: "on" }],
+    ["a closer read under a denied ancestor stays unverified", list({ "/home/u": "deny", "/home/u/.openrig": "read", "~/.nvm": "read" }), {},
+      { unreadable: [], network: "on", unverified: [HOME, INSTALL, NODE] }],
+    [":root deny", list({ ":root": "deny", ":workspace_roots": "write" }), {}, { unreadable: [HOME, INSTALL], network: "on", unverified: [NODE] }],
+    ["a sibling path that only shares a prefix", list({ "/home/u/.open": "read", "~/.nvm": "read" }), {}, { unreadable: [HOME], network: "on" }],
+    [":workspace_roots with the folders inside the seat's cwd", list({ ":workspace_roots": "write" }), { cwd: "/home/u" }, null],
+    [":project_roots, the same selector", list({ ":project_roots": "read" }), { cwd: "/home/u" }, null],
+    [":workspace_roots with the folders outside the seat's cwd", list({ ":workspace_roots": "write" }), {}, { unreadable: [HOME, INSTALL], network: "on", unverified: [NODE] }],
+    [":workspace_roots with no known cwd", list({ ":workspace_roots": "write" }), { cwd: undefined }, { unreadable: [], network: "on", unverified: [HOME, INSTALL, NODE] }],
+    [":minimal, which doesn't cover /home", list({ ":minimal": "read", ":workspace_roots": "write" }), {}, { unreadable: [HOME, INSTALL], network: "on", unverified: [NODE] }],
+    [":minimal with rig and node in system folders", list({ ":minimal": "read" }),
+      { rigInstall: "/usr/lib/node_modules/@openrig/cli", node: "/usr/bin" }, { unreadable: [HOME], network: "on",
+        unverified: [{ what: "the rig install", path: "/usr/lib/node_modules/@openrig/cli" }, { what: "node", path: "/usr/bin" }] }],
+    [":minimal and a home outside /home", list({ ":minimal": "read" }),
+      { openrigHome: "/root/.openrig", home: "/root", rigInstall: "/usr/lib/node_modules/@openrig/cli", node: "/usr/bin" },
+      { unreadable: [{ what: "the OpenRig home", path: "/root/.openrig" }], network: "on",
+        unverified: [{ what: "the rig install", path: "/usr/lib/node_modules/@openrig/cli" }, { what: "node", path: "/usr/bin" }] }],
+    [":minimal and /Users", list({ ":minimal": "read" }, false),
+      { openrigHome: "/Users/u/.openrig", home: "/Users/u", rigInstall: "/opt/homebrew/lib/node_modules/@openrig/cli", node: "/opt/homebrew/bin" },
+      { unreadable: [{ what: "the OpenRig home", path: "/Users/u/.openrig" }], network: "off",
+        unverified: [{ what: "the rig install", path: "/opt/homebrew/lib/node_modules/@openrig/cli" }, { what: "node", path: "/opt/homebrew/bin" }] }],
+    [":minimal and an OpenRig home under /tmp", list({ ":minimal": "read", "~/.nvm": "read" }), { openrigHome: "/tmp/rig-home" },
+      { unreadable: [{ what: "the OpenRig home", path: "/tmp/rig-home" }], network: "on" }],
+    [":slash_tmp with the OpenRig home under /tmp", list({ ":slash_tmp": "read", "~/.nvm": "read" }), { openrigHome: "/tmp/rig-home" }, null],
+    ["an unknown install folder", list({ "~/.openrig": "read" }), { rigInstall: undefined, node: undefined }, null],
+    ["workspace-write with network on", validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "never", network_access: true }), {}, null],
+    ["workspace-write with network off", validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "never" }), {}, { unreadable: [], network: "off" }],
+    ["read-only, which never has network", reader, {}, { unreadable: [], network: "read-only" }],
+  ])("%s", (_case, permissions, over, expected) => {
+    expect(codexRigReach(permissions, { ...paths, ...over })).toEqual(expected);
+  });
+
+  it("names only what's missing, with the fix, and says the launch continues", () => {
+    const breaks = "can't read or close its queued tasks, ask a question or send a message through rig; messages typed into its terminal still arrive.";
+    expect(codexRigReachWarning("dev.impl", { unreadable: [HOME, INSTALL], network: "off" }, "linux")).toBe(
+      "dev.impl: this seat's codex_permissions don't let it read the OpenRig home (/home/u/.openrig) or the rig install"
+      + " (/home/u/.nvm/versions/node/v22/lib/node_modules/@openrig/cli), and network is off. Inside its sandbox the agent"
+      + ` can't run rig or reach the OpenRig daemon, so it ${breaks} The launch continues`
+      + " with the permissions as written. To fix it: add those paths with read access and turn network on"
+      + " (network_access: true), then run rig whoami inside the seat.");
+    expect(codexRigReachWarning("dev.impl", { unreadable: [HOME, INSTALL], network: "on", unverified: [NODE] }, "linux")).toBe(
+      "dev.impl: this seat's codex_permissions don't let it read the OpenRig home (/home/u/.openrig) or the rig install"
+      + " (/home/u/.nvm/versions/node/v22/lib/node_modules/@openrig/cli)."
+      + ` Inside its sandbox the agent can't run rig, so it ${breaks} The launch`
+      + " continues with the permissions as written. To fix it: add those paths with read access, then run rig whoami"
+      + " inside the seat. The permissions don't show that the seat can read node (/home/u/.nvm/versions/node/v22/bin), the"
+      + " one this daemon runs on. In the seat, rig runs on the first node on the seat's PATH, which may be another one; if"
+      + " it's this one, the seat needs to read it too."
+      + " Run rig whoami inside the seat to check; do not change a working policy just for this advisory.");
+    expect(codexRigReachWarning("dev.review", { unreadable: [], network: "read-only" }, "linux")).toBe(
+      "dev.review: this seat's codex_permissions use the read-only sandbox, where network is always off. The rig command"
+      + ` talks to the OpenRig daemon over 127.0.0.1, which a Codex sandbox with network off can't reach, so the agent ${breaks}`
+      + " The launch continues with the permissions as written. To fix it: use sandbox:"
+      + " workspace-write with network_access: true, or keep it read-only with a filesystem list of \":root\": read and"
+      + " network_access: true, then run rig whoami inside the seat.");
+  });
+
+  it("says may, not can't, for network off where it wasn't measured (macOS)", () => {
+    const breaks = "can't read or close its queued tasks, ask a question or send a message through rig; messages typed into its terminal still arrive.";
+    expect(codexRigReachWarning("dev.impl", { unreadable: [], network: "off" }, "darwin")).toBe(
+      "dev.impl: network is off in this seat's codex_permissions. The rig command talks to the OpenRig daemon over 127.0.0.1, which a"
+      + ` Codex sandbox with network off may not reach (seen on Linux). If it doesn't, the agent ${breaks}`
+      + " The launch continues with the permissions as written. To fix it: turn network on (network_access: true),"
+      + " then run rig whoami inside the seat.");
+    expect(codexRigReachWarning("dev.impl", { unreadable: [HOME], network: "off" }, "darwin")).toContain(
+      `Inside its sandbox the agent can't run rig, and with network off it may not reach the OpenRig daemon either, so it ${breaks}`);
+  });
+
+  it("tells the setter too, and records the permissions as given", async () => {
+    const f = fixture();
+    const narrowed = await f.service.setPermissions(set(lease));
+    expect(narrowed).toMatchObject({ ok: true, to: lease, advisories: [expect.stringMatching(/^dev\.a: network is off in this seat's codex_permissions\. .* The launch continues with the permissions as written\./)] });
+    expect(readCodexMemberPermissions(f.db, f.a.id)).toEqual(lease);
+    const reaching = await f.service.setPermissions(set({ ...lease, network_access: true }));
+    expect(reaching).toMatchObject({ ok: true });
+    expect(reaching).not.toHaveProperty("advisories");
+  });
+
+  it("keeps a saved selection successful if the advisory's environment metadata cannot be read", async () => {
+    const f = fixture();
+    vi.spyOn(f.rigRepo, "getEffectiveSeatEnv").mockImplementation(() => { throw new Error("metadata unavailable"); });
+    const result = await f.service.setPermissions(set(lease));
+    expect(result).toMatchObject({ ok: true, to: lease, advisories: [expect.stringContaining("could not be checked")] });
+    expect(readCodexMemberPermissions(f.db, f.a.id)).toEqual(lease);
+    expect(events(f.db, "node.codex_permissions_changed")).toHaveLength(1);
+  });
+});
+
 describe("a Codex seat's current profile", () => {
   it("records a profile with what the setter saw in the seat's config home, and inherit clears it", async () => {
     const observe = vi.fn(async () => observation());
@@ -489,3 +595,80 @@ describe("the setter's profile hash is bounded evidence, never a blocker", () =>
 function fixtureLess(f: ReturnType<typeof fixture>): SeatLifecycleService {
   return new SeatLifecycleService({ db: f.db, rigRepo: f.rigRepo, sessionRegistry: new SessionRegistry(f.db), eventBus: f.eventBus, tmuxAdapter: {} as TmuxAdapter });
 }
+
+describe("withSeatGitDirs: a filesystem envelope's git dirs, as a plain launch's add-dirs (#2000)", () => {
+  const envelope = (filesystem: Record<string, "read" | "write" | "deny">) => ({ approval: "never" as const, filesystem, network_access: false });
+  const dirs = ["/repo/.git", "/common/repo.git"];
+
+  it("adds a write rule for each git dir when the envelope lets the seat write its folder", () => {
+    for (const rules of [{ ":workspace_roots": "write" as const }, { ":project_roots": "write" as const }, { "/repo": "write" as const },
+      { "/": "write" as const }, { "~/work": "write" as const }]) {
+      const cwd = Object.hasOwn(rules, "~/work") ? "/home/me/work/repo" : "/repo";
+      const out = withSeatGitDirs(envelope(rules), dirs, cwd, "/home/me");
+      expect(out).toEqual(envelope({ ...rules, "/repo/.git": "write", "/common/repo.git": "write" }));
+    }
+  });
+
+  it("leaves a read-only, denied or unrelated envelope, a legacy envelope and an authored git-dir rule as they were", () => {
+    for (const rules of [{ ":workspace_roots": "read" as const }, { "/": "write" as const, "/repo": "deny" as const }, { "/elsewhere": "write" as const },
+      { ":minimal": "read" as const }, { "/repo": "write" as const, "/repo/.git": "read" as const, "/common/repo.git": "deny" as const }]) {
+      const authored = envelope(rules);
+      expect(withSeatGitDirs(authored, dirs, "/repo", "/home/me")).toBe(authored);
+    }
+    const legacy = { sandbox: "workspace-write" as const, approval: "never" as const, network_access: true };
+    expect(withSeatGitDirs(legacy as never, dirs, "/repo")).toBe(legacy);
+    const partial = withSeatGitDirs(envelope({ "/repo": "write", "/repo/.git": "read" }), dirs, "/repo", "/home/me");
+    expect(partial).toEqual(envelope({ "/repo": "write", "/repo/.git": "read", "/common/repo.git": "write" }));
+  });
+
+  // #4031 review X-F1: Codex resolves equally specific entries with write above read, so a write beside the person's own
+  // read rule, written another way, would turn their read into write.
+  it("treats another spelling of the same git dir (~/…, a trailing slash) as already named", () => {
+    for (const [rules, cwd] of [
+      [{ "~/work/repo": "write", "~/work/repo/.git": "read" }, "/home/me/work/repo"],
+      [{ "/repo": "write", "/repo/.git/": "read" }, "/repo"],
+      [{ "/repo/": "write", "/repo/./.git": "deny" }, "/repo"],
+    ] as const) {
+      const authored = envelope({ ...rules });
+      expect(withSeatGitDirs(authored, [`${cwd}/.git`], cwd, "/home/me")).toBe(authored);
+    }
+  });
+});
+
+describe("runningSeatPermissions: the envelope a running Codex was launched with (#4031 review X-F2)", () => {
+  const envelope = (filesystem: Record<string, "read" | "write" | "deny">, network_access = false) => ({ approval: "never" as const, filesystem, network_access });
+  const authored = envelope({ ":workspace_roots": "write", ":minimal": "read" });
+  const config = (permissions: ReturnType<typeof envelope>) => codexFilesystemOverrides(permissions)[1]!;
+
+  it("reads back the authored envelope, alone or with only added write rules, exactly as it ran", () => {
+    expect(runningSeatPermissions(authored, config(authored))).toEqual(authored);
+    const withGit = envelope({ ":workspace_roots": "write", ":minimal": "read", "/repo/.git": "write", "/common/repo.git": "write" });
+    const carried = runningSeatPermissions(authored, config(withGit));
+    expect(carried).toEqual(withGit);
+    expect(config(carried!)).toBe(config(withGit));
+  });
+
+  // Accepted limit 1: a removed authored write rule whose own path looks like git metadata is still carried.
+  it("still carries a removed authored write rule whose path looks like git metadata (an accepted limit)", () => {
+    const launched = envelope({ ":workspace_roots": "write", ":minimal": "read", "/other/repo.git": "write" });
+    expect(runningSeatPermissions(authored, config(launched), [])).toEqual(launched);
+  });
+
+  it("carries git-dir write rules by the resolver's current answer or by their git-metadata path, so a failed resolver keeps them", () => {
+    const linked = envelope({ ":workspace_roots": "write", ":minimal": "read", "/repo/.git/worktrees/side": "write", "/repo/.git": "write" });
+    expect(runningSeatPermissions(authored, config(linked), [])).toEqual(linked);
+    const named = envelope({ ":workspace_roots": "write", ":minimal": "read", "/outside/repo-metadata": "write" });
+    expect(runningSeatPermissions(authored, config(named), ["/outside/repo-metadata"])).toEqual(named);
+    expect(runningSeatPermissions(authored, config(named), [])).toBeUndefined();
+  });
+
+  it("is undefined when the saved choice changed since launch, an added rule isn't write, or the override can't be read", () => {
+    expect(runningSeatPermissions(authored, config(envelope({ ":workspace_roots": "read", ":minimal": "read" })))).toBeUndefined();
+    expect(runningSeatPermissions(authored, config(envelope({ ":workspace_roots": "write", ":minimal": "read", "/secret": "deny" })))).toBeUndefined();
+    expect(runningSeatPermissions(authored, config(envelope({ ":workspace_roots": "write", ":minimal": "read" }, true)))).toBeUndefined();
+    expect(runningSeatPermissions(authored, "permissions={not toml")).toBeUndefined();
+    // #4031 round 3: a write grant removed from the saved envelope since launch isn't a git-dir rule, so it isn't carried.
+    expect(runningSeatPermissions(authored, config(envelope({ ":workspace_roots": "write", ":minimal": "read", "/scratch": "write" })), ["/repo/.git"])).toBeUndefined();
+    expect(runningSeatPermissions(authored, 'permissions={"other"={filesystem={}}}')).toBeUndefined();
+  });
+});

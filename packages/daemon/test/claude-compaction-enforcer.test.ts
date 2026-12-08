@@ -14,19 +14,18 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vites
 import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { reportRestoreDeliveryFailure } from "../src/domain/compaction-restore-notice.js";
-import type { RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
+import { reportRestoreDeliveryFailure, settleCompactionNotices } from "../src/domain/compaction-restore-notice.js";
+import type { CompactionDebtEnded, RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 
 
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 const fixtureHomes: string[] = [];
 // The home these tests pass explicitly (and assert in prompt text). A fixed path such as
 // /tmp/openrig-test-home accumulates files across runs and fails when that path is a file,
@@ -222,6 +221,35 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  // #4084: Claude Code collapses a long one-line paste to a count-less label that draft-aware delivery won't submit
+  // when it is drawn late (#3462). Each managed request is sent as lines; the /compact command stays one line.
+  it("sends the preparation, restore and audit requests as lines and keeps /compact on one line", async () => {
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+      dedupWindowMs: 60_000,
+      postCompactRestoreCooldownMs: 0,
+      openrigHome: TEST_HOME,
+    });
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const tick = (usedPercentage: number) => enforcer.maybeAutoCompact({
+      sessionName: "claude-seat@rig", runtime: "claude-code", usedPercentage, transcriptPath: "/tmp/claude.jsonl" });
+    expect(await tick(90)).toEqual({ triggered: true });
+    now += 30_000;
+    expect(await tick(95)).toEqual({ triggered: true });
+    for (let i = 0; i < 3; i++) expect(await tick(20)).toEqual({ triggered: true });
+    const sent = send.mock.calls.map(call => String(call[1]));
+    const preparation = sent.find(text => text.includes("OpenRig automatic compaction preparation"))!;
+    const restore = sent.find(text => text.includes("restoring this Claude session after compaction"))!;
+    const audit = sent.find(text => text.includes("Now audit your compaction restore"))!;
+    const compact = sent.find(text => text.startsWith("/compact"))!;
+    for (const request of [preparation, restore, audit]) {
+      expect(request.split("\n").length).toBeGreaterThan(1);
+      expect(request).not.toMatch(/\n\s*\n/);
+    }
+    expect(compact).not.toContain("\n");
+  });
+
   it("HG-4: repeated high usage stays suppressed until usage drops below threshold and re-arms after post-compact compliance prompt", async () => {
     const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
     const { transport, send } = makeSessionTransport();
@@ -305,7 +333,7 @@ describe("ClaudeCompactionEnforcer", () => {
   });
 
   it.each([false, true])("resolves the same restore notice only after all owed stages, even without a usage sample (cancel=%s)", async (cancel) => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     try {
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
       const { transport } = makeSessionTransport();
@@ -354,6 +382,185 @@ describe("ClaudeCompactionEnforcer", () => {
       await expect(enforcer.drainPendingPostCompactStage(input)).resolves.toMatchObject({ reason: "no_pending_stage" });
       expect(completion).toHaveBeenCalledTimes(1);
     } finally { warning.mockRestore(); }
+  });
+
+  // #3688: a debt that ends without a delivery settles the notices it opened.
+  describe("a compaction debt that ends without a delivery", () => {
+    const seat = "claude-seat@rig";
+    const settled = () => new Promise(resolve => setImmediate(resolve));
+    async function withQueue(opts: Record<string, unknown> = {}) {
+      const db = createAllMigrationsTestDb();
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      const ended = vi.fn(async (end: CompactionDebtEnded) => settleCompactionNotices(queue, end));
+      const { transport } = makeSessionTransport();
+      // The live occupant; a test swaps it to model a committed handover.
+      let live: string | null = "gen-1";
+      const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+        postCompactRestoreCooldownMs: 0, dedupWindowMs: 0, onCompactionDebtEnded: ended,
+        resolveOccupantGeneration: () => live, ...opts } as never);
+      const notice = async (kind: "restore" | "uptake", attemptId: string) => {
+        const qitemId = `qitem-compaction-${kind}-${attemptId}`;
+        await queue.create({ qitemId, sourceSession: seat, destinationSession: "owner@rig", body: "owed", nudge: false,
+          tags: ["compaction", "restore-delivery", `attempt:${attemptId}`] });
+        return qitemId;
+      };
+      const compactSent = async () => {
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const attemptId = enforcer.getPreparationState(seat)!.attemptId;
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 91 });
+        return attemptId;
+      };
+      const reasons = () => (ended.mock.calls as unknown as [CompactionDebtEnded][]).map(([end]) => end.reason);
+      return { db, queue, ended, enforcer, notice, compactSent, reasons, swap: (g: string | null) => { live = g; } };
+    }
+
+    it("rig compact --cancel closes the notice of the attempt it ended, and the cancel's result is unchanged", async () => {
+      const f = await withQueue();
+      try {
+        const attemptId = await f.compactSent();
+        const id = await f.notice("restore", attemptId);
+        const earlier = await f.notice("uptake", "earlier-attempt");
+        const state = f.enforcer.cancelPreparation(seat);
+        expect(state).toMatchObject({ attemptId, status: "stopped", reason: "compaction_cancelled" });
+        expect(f.enforcer.getOwedRestore(seat)).toBeNull();
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "compaction_cancelled", attemptId });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+        expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain("the compaction was cancelled");
+        // An attempt the cancel didn't end keeps its notice.
+        expect(f.queue.getById(earlier)?.state).toBe("pending");
+      } finally { f.db.close(); }
+    });
+
+    it("a cancel that ends nothing settles nothing: a posted uptake notice, whose check already ended, stays", async () => {
+      let now = Date.now();
+      let posted: string | undefined;
+      const f = await withQueue({ now: () => now, onRestoreUptakeUnknown: async (u: { attemptId: string }) => { posted = await f.notice("uptake", u.attemptId); } });
+      try {
+        await f.compactSent();
+        for (let i = 0; i < 3; i++) await f.enforcer.drainPendingPostCompactStage({ sessionName: seat, runtime: "claude-code" });
+        now += 31 * 60_000;
+        await f.enforcer.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" });
+        await settled();
+        expect(posted).toBeDefined();
+        const before = f.reasons().length;
+        f.enforcer.cancelPreparation(seat);
+        await settled();
+        expect(f.reasons()).toHaveLength(before);
+        expect(f.queue.getById(posted!)?.state).toBe("pending");
+      } finally { f.db.close(); }
+    });
+
+    it("a new attempt supersedes the earlier attempt's posted uptake notice", async () => {
+      const f = await withQueue();
+      try {
+        const first = await f.compactSent();
+        for (let i = 0; i < 3; i++) await f.enforcer.drainPendingPostCompactStage({ sessionName: seat, runtime: "claude-code" });
+        const id = await f.notice("uptake", first);
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const second = f.enforcer.getPreparationState(seat)!.attemptId;
+        expect(second).not.toBe(first);
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "attempt_superseded", attemptId: second });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "superseded" });
+        expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain(`attempt ${second} replaced attempt ${first}`);
+      } finally { f.db.close(); }
+    });
+
+    it.each([["gen-0", "gen-0"], [undefined, "gen-1"]])("a replaced occupant names the retiring generation (passed %s, reported %s)", async (passed, reported) => {
+      const f = await withQueue();
+      try {
+        const attemptId = await f.compactSent();
+        const id = await f.notice("restore", attemptId);
+        // The handover committed: the live occupant is the successor, not the attempt's recorded gen-1.
+        f.swap("gen-2");
+        f.enforcer.invalidateOccupant(seat, passed);
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "occupant_replaced", occupantGeneration: reported });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+        // The enforcer saw an invalidation, not a replacement: a handover or runtime switch can still roll back.
+        const note = f.queue.listTransitions(id).at(-1)?.transitionNote;
+        expect(note).toContain(`OpenRig invalidated the seat's occupant state (retiring generation ${reported})`);
+        expect(note).toContain("before a handover or runtime-switch rollback");
+        expect(note).toContain("If the seat resumed the same conversation, check whether it still needs the restore");
+      } finally { f.db.close(); }
+    });
+
+    it("rig seat launch --fresh invalidates before the new occupant is minted, and the notice still closes", async () => {
+      const f = await withQueue();
+      try {
+        const attemptId = await f.compactSent();
+        const id = await f.notice("restore", attemptId);
+        // The live tenure still reads the retiring generation: the successor's is written after the invalidation.
+        f.enforcer.invalidateOccupant(seat, "gen-1");
+        await settled();
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "occupant_replaced", occupantGeneration: "gen-1" });
+        expect(f.queue.getById(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+      } finally { f.db.close(); }
+    });
+
+    it("a preparing attempt whose occupant a later poll finds replaced settles that occupant's notices", async () => {
+      const f = await withQueue();
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        const id = await f.notice("restore", "earlier-attempt");
+        f.swap("gen-2");
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ status: "stopped", reason: "stale_generation" });
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "occupant_replaced", occupantGeneration: "gen-1",
+          observedGeneration: { live: "gen-2", when: "poll" } });
+        // The closing reason says what the poll saw: the generation change.
+        expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain("OpenRig found on a poll that the seat's occupant generation changed from gen-1 to gen-2");
+      } finally { f.db.close(); }
+    });
+
+    it("a preparing attempt whose occupant can't be read closes nothing, and its occupant's preparation notice says once that the state is unknown", async () => {
+      const f = await withQueue();
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const attempt = f.enforcer.getPreparationState(seat)!;
+        // The occupant's preparation notice from its earlier ended attempts: the reporter's id and tags.
+        const notice = await f.queue.create({ nudge: false, sourceSession: seat, destinationSession: "owner@rig", body: "ended attempts",
+          qitemId: `qitem-compaction-preparation-${createHash("sha256").update(`${seat}\0gen-1`).digest("hex").slice(0, 24)}`,
+          tags: ["compaction", "preparation-delivery", "occupant:gen-1"] });
+        const restore = await f.notice("restore", attempt.attemptId);
+        // A poll while the generation reads: nothing is said.
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.queue.listTransitions(notice!.qitemId).filter(t => t.actorSession === "system:compaction")).toHaveLength(0);
+        f.swap(null);
+        for (let i = 0; i < 2; i++) { f.enforcer.reconcilePreparations(); await settled(); }
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ status: "stopped", reason: "stale_generation" });
+        expect(f.ended).toHaveBeenLastCalledWith({ sessionName: seat, reason: "owed_unknown", occupantGeneration: "gen-1" });
+        expect(f.reasons()).not.toContain("occupant_replaced");
+        expect(f.queue.getById(notice!.qitemId)?.state).toBe("pending");
+        const notes = f.queue.listTransitions(notice!.qitemId).map(t => t.transitionNote ?? "").filter(n => n.includes("can't tell whether this is still owed"));
+        expect(notes).toEqual([expect.stringContaining("the seat's live occupant generation couldn't be read")]);
+        expect(f.queue.getById(restore)?.state).toBe("pending");
+      } finally { f.db.close(); }
+    });
+
+    it("contains a throwing settle without changing the cancel or the occupant swap", async () => {
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      // The production settle is synchronous: it throws rather than rejecting.
+      const ended = vi.fn((_end: CompactionDebtEnded) => { throw new Error("storage unavailable"); });
+      try {
+        const { transport } = makeSessionTransport();
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+          postCompactRestoreCooldownMs: 0, onCompactionDebtEnded: ended } as never);
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        await enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 91 });
+        expect(() => enforcer.cancelPreparation(seat)).not.toThrow();
+        expect(() => enforcer.invalidateOccupant(seat, "retired-generation")).not.toThrow();
+        await settled();
+        expect(enforcer.getOwedRestore(seat)).toBeNull();
+        // The attempt's start, the cancel and the swap each tried to settle; each failure stayed a warning.
+        expect((ended.mock.calls as unknown as [CompactionDebtEnded][]).map(([end]) => end.reason)).toEqual(["attempt_superseded", "compaction_cancelled", "occupant_replaced"]);
+        expect(warning).toHaveBeenCalledWith("[compaction] debt-ended notice failed", expect.objectContaining({ sessionName: seat, reason: "compaction_cancelled", errorClass: "Error" }));
+      } finally { warning.mockRestore(); }
+    });
   });
 
   describe("a delivered restore whose uptake can't be seen", () => {

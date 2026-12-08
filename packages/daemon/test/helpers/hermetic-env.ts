@@ -278,6 +278,9 @@ export interface HermeticScaffold {
   env: Record<string, string | undefined>;
   /** Remove the scaffold root. Idempotent. */
   cleanup(): void;
+  /** A process may still be using the scaffold: every later cleanup() removes nothing and throws `cause`, and the
+   *  test setup leaves it in place when the worker exits. */
+  retain(cause: unknown): void;
 }
 
 export interface PrepareHermeticEnvOptions {
@@ -393,26 +396,28 @@ exec tmux -S ${shellQuote(tmuxSocketPath)} "$@"
   const cleanup = () => {
     if (!existsSync(root)) return;
     if (existsSync(tmuxSocketPath)) {
-      let privateServerRunning = true;
-      let privateProcesses = "";
-      try {
-        privateProcesses = execFileSync("tmux", ["-S", tmuxSocketPath, "list-panes", "-a", "-F", "#{pid} #{pane_pid}"], {
-          env: { ...env, PATH: originalPath } as NodeJS.ProcessEnv,
-          stdio: ["ignore", "pipe", "ignore"],
-          encoding: "utf8",
-          timeout: 2_000,
-        });
-      } catch (error) {
-        if (typeof (error as { status?: unknown }).status !== "number") throw error;
-        privateServerRunning = false;
-      }
-      if (privateServerRunning) {
-        // kill-server acknowledges the signal before pane processes have exited.
-        // Capture only this private server's existing process tree before signalling.
-        const owned = new Set(privateProcesses.trim().split(/\s+/).map(Number));
-        if (![...owned].every(pid => Number.isInteger(pid) && pid > 1)) {
-          throw new Error("Private scenario process identity unavailable; scratch evidence retained");
+      const runPrivateTmux = (...args: string[]) => {
+        try {
+          return execFileSync("tmux", ["-S", tmuxSocketPath, ...args], {
+            env: { ...env, PATH: originalPath } as NodeJS.ProcessEnv,
+            stdio: ["ignore", "pipe", "ignore"],
+            encoding: "utf8",
+            timeout: 2_000,
+          }).trim();
+        } catch (error) {
+          if (typeof (error as { status?: unknown }).status !== "number") throw error;
+          return "";
         }
+      };
+      // An empty server may still answer display-message after list-panes fails.
+      const privateProcesses = runPrivateTmux("list-panes", "-a", "-F", "#{pid} #{pane_pid}")
+        || runPrivateTmux("display-message", "-p", "#{pid}");
+      // Capture only this private server's process tree before signalling it.
+      const owned = new Set(privateProcesses.split(/\s+/).filter(Boolean).map(Number));
+      if (![...owned].every(pid => Number.isInteger(pid) && pid > 1)) {
+        throw new Error("Private scenario process identity unavailable; scratch evidence retained");
+      }
+      if (owned.size > 0) {
         const tree = execFileSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", timeout: 2_000 })
           .trim().split("\n").map(line => line.trim().split(/\s+/).map(Number) as [number, number]);
         let added: boolean;
@@ -422,23 +427,21 @@ exec tmux -S ${shellQuote(tmuxSocketPath)} "$@"
             if (owned.has(parent) && !owned.has(pid)) { owned.add(pid); added = true; }
           }
         } while (added);
-        execFileSync("tmux", ["-S", tmuxSocketPath, "kill-server"], {
-          env: { ...env, PATH: originalPath } as NodeJS.ProcessEnv,
-          stdio: "ignore",
-          timeout: 2_000,
-        });
-        const deadline = Date.now() + 2_000;
-        const pause = new Int32Array(new SharedArrayBuffer(4));
-        while ([...owned].some(pid => {
-          try { process.kill(pid, 0); return true; }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-            throw error;
-          }
-        })) {
-          if (Date.now() >= deadline) throw new Error("Private scenario processes did not exit; scratch evidence retained");
-          Atomics.wait(pause, 0, 0, 10);
+      }
+      // The server can exit before this call, or acknowledge it before its
+      // processes have exited. Wait for the captured PIDs in either case.
+      runPrivateTmux("kill-server");
+      const deadline = Date.now() + 2_000;
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      while ([...owned].some(pid => {
+        try { process.kill(pid, 0); return true; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+          throw error;
         }
+      })) {
+        if (Date.now() >= deadline) throw new Error("Private scenario processes did not exit; scratch evidence retained");
+        Atomics.wait(pause, 0, 0, 10);
       }
     }
     rmSync(root, { recursive: true, force: true });
@@ -453,6 +456,20 @@ exec tmux -S ${shellQuote(tmuxSocketPath)} "$@"
     tmuxTmpDir,
     tmuxSocketPath,
     env,
+    retain(cause) {
+      cleanupFailure ??= { cause };
+      // The shared test setup's exit cleanup keeps a root registered here or carrying the marker. The registration
+      // holds when nothing can be written (a full or read-only disk); the marker records why, for whoever finds it.
+      const registry = process as unknown as Record<symbol, Set<string> | undefined>;
+      (registry[Symbol.for("openrig.test.retained-roots")] ??= new Set()).add(root);
+      try { writeFileSync(join(root, ".openrig-retained"), `${cause instanceof Error ? cause.message : cause}\n`); }
+      catch (error) {
+        const note = `Retention marker not written in ${root}: ${(error as Error).message}. ` +
+          "This worker's cleanup still keeps the folder.";
+        if (cause instanceof Error) cause.message += `\n${note}`;
+        console.warn(note);
+      }
+    },
     cleanup() {
       // A later call cannot bypass failed process settlement just because the socket is gone.
       if (cleanupFailure) throw cleanupFailure.cause;

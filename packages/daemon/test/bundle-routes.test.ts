@@ -8,12 +8,12 @@ import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { createTestApp } from "./helpers/test-app.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { LegacyBundleSourceResolver } from "../src/domain/bundle-source-resolver.js";
 import type { FsOps } from "../src/domain/package-resolver.js";
 import * as tar from "tar";
 import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
 import { createHash } from "node:crypto";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 const VALID_SPEC = `
@@ -131,8 +131,7 @@ describe("Bundle API routes", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-routes-"));
     setup = createTestApp(db);
     app = setup.app;
@@ -190,6 +189,25 @@ describe("Bundle API routes", () => {
     expect(body.bundleName).toBe("test");
     expect(body.archiveHash).toMatch(/^[a-f0-9]{64}$/);
     expect(fs.existsSync(outputPath)).toBe(true);
+  });
+
+  it("a neutral build retains authored attribution and licence files in the archive", async () => {
+    const { specPath } = seedPackage();
+    fs.writeFileSync(path.join(tmpDir, "test-pkg", "LICENSE"), "Apache-2.0\n");
+    fs.writeFileSync(path.join(tmpDir, "test-pkg", "AUTHORS"), "Example contributors\n");
+    const bundlePath = path.join(tmpDir, "neutral.rigbundle");
+    const created = await app.request("/api/bundles/create", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ specPath, bundleName: "neutral", bundleVersion: "0.1.0", outputPath: bundlePath, provenance: { cliVersion: "0.7.23", notes: "Deliberate author note" } }),
+    });
+    expect(created.status).toBe(201);
+    const unpacked = path.join(tmpDir, "neutral-unpacked"); fs.mkdirSync(unpacked);
+    await tar.extract({ file: bundlePath, cwd: unpacked });
+    const manifest = fs.readFileSync(path.join(unpacked, "bundle.yaml"), "utf8");
+    expect(manifest).not.toContain("source_host:"); expect(manifest).not.toContain("author_session:");
+    expect(manifest).toContain("Deliberate author note");
+    expect(fs.readFileSync(path.join(unpacked, "packages/test-pkg/LICENSE"), "utf8")).toBe("Apache-2.0\n");
+    expect(fs.readFileSync(path.join(unpacked, "packages/test-pkg/AUTHORS"), "utf8")).toBe("Example contributors\n");
   });
 
   // Item 1 / slice-05: provenance round-trip through /create + /inspect
@@ -1530,6 +1548,7 @@ describe("Bundle API routes", () => {
     bootstrapThrows?: Error;
     expectedOutcome: "success" | "failed" | "partial";
     expectedRigId?: string;
+    provenance?: Record<string, string>;
   }): Promise<{ records: Array<Record<string, unknown>>; total: number }> {
     const { specPath } = seedPackage();
     const bundlePath = path.join(tmpDir, `${opts.bundleName}.rigbundle`);
@@ -1539,7 +1558,7 @@ describe("Bundle API routes", () => {
       await app.request("/api/bundles/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ specPath, bundleName: opts.bundleName, bundleVersion: "0.1.0", outputPath: bundlePath }),
+        body: JSON.stringify({ specPath, bundleName: opts.bundleName, bundleVersion: "0.1.0", outputPath: bundlePath, provenance: opts.provenance }),
       });
 
       const stub = opts.bootstrapThrows
@@ -1575,6 +1594,7 @@ describe("Bundle API routes", () => {
     try {
       const body = await runApplyAuditTest({
         bundleName: "completed-test",
+        provenance: { sourceHost: "older-bundle-host", authorSession: "builder@demo" },
         bootstrapResult: {
           status: "completed",
           runId: "test-run-completed",
@@ -1587,6 +1607,7 @@ describe("Bundle API routes", () => {
       expect(body.total).toBe(1);
       expect(body.records[0].outcome).toBe("success");
       expect(body.records[0].targetRigId).toBe("01H000000000000000COMPL01");
+      expect(body.records[0].sourceHost).toBe("older-bundle-host");
       expect(typeof body.records[0].daemonVersion).toBe("string");
     } finally {
       if (origHome === undefined) delete process.env.OPENRIG_HOME;
@@ -3444,8 +3465,7 @@ describe("POST /api/bundles/install: pre-launch routing report", () => {
   let origHome: string | undefined;
 
   beforeEach(async () => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     home = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-install-routing-"));
     origHome = process.env.OPENRIG_HOME;
     process.env.OPENRIG_HOME = home;
@@ -3557,8 +3577,7 @@ describe("bundle create --context-pack: a world pack outside the rig folder", ()
   ].join("\n") + "\n";
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     setup = createTestApp(db);
     work = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-carried-world-"));
     contextRoot = path.join(work, "context");
@@ -3654,8 +3673,7 @@ describe("bundle create --project-dir: install registers the project and associa
   const saved: Record<string, string | undefined> = {};
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     setup = createTestApp(db);
     work = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-project-"));
     for (const key of ["OPENRIG_WORKSPACE_PROJECTS_ROOT", "OPENRIG_WORKSPACE_CATALOG_PATH"]) saved[key] = process.env[key];

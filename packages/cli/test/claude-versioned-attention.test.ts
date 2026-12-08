@@ -72,8 +72,13 @@ it.each(["valid", "unknown path", "wrong token", "no token", "PID reused", "logi
     const clear = new SeatAttentionReconciler({ db, sessionRegistry, eventBus, agentActivityStore: new AgentActivityStore({ db, eventBus }), tmux, listProcesses,
       reconcileRestoreOutcome: (rigId, nodeId) => restore.reconcileNodeRuntimeTruth(rigId, nodeId),
     });
-    await new SeatIdentityReconciler({ db, tmux, listProcesses }).reconcileAll();
-    expect(new SeatIdentityStore(db).getForNode(node.id)?.verdict).toBe(["valid", "no token", "login required"].includes(mode) ? "verified" : "mismatch");
+    // Keep the background census independent of the two ordered identity snapshots.
+    await new SeatIdentityReconciler({ db, tmux, listProcesses,
+      readProcessTableCensus: async () => ({ rows: [], permissionHiddenPids: [] }),
+    }).reconcileAll();
+    // No executable path is missing proof (unconfirmed); another session id or a reused PID is contrary evidence (mismatch).
+    expect(new SeatIdentityStore(db).getForNode(node.id)?.verdict).toBe(["valid", "no token", "login required"].includes(mode) ? "verified"
+      : mode === "unknown path" ? "unconfirmed" : "mismatch");
     expect(getNodeInventory(db, rig.id)[0]?.lifecycleState).toBe("attention_required");
     const app = new Hono();
     app.use("*", async (c, next) => { c.set("seatAttentionReconciler" as never, clear as never); c.set("terminalBearerToken" as never, "fixture" as never); await next(); });

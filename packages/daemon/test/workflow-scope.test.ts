@@ -9,8 +9,6 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -22,6 +20,7 @@ import { WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS } from "../src/domain/workflow-de
 import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
 import { normalizeWorkflowScope, packetScopeTags, readInstanceScope, workflowScopeTags, WorkflowScopeError } from "../src/domain/workflow-scope.js";
 import { workflowRoutes } from "../src/routes/workflow.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SCOPE = { project: "p1", mission: "m1", slice: "01-s1" };
 const SCOPE_TAGS = ["project:p1", "mission:m1", "slice:01-s1"];
@@ -69,8 +68,7 @@ describe("workflow scope tags", () => {
   let tmp: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-1', 'rig')`).run();
     queueRepo = new QueueRepository(db, bus, { validateRig: () => true });
@@ -100,6 +98,13 @@ describe("workflow scope tags", () => {
     (db.prepare(`SELECT tags FROM queue_items ORDER BY ts_created, qitem_id`).all() as Array<{ tags: string }>).map((r) => JSON.parse(r.tags));
   const instantiate = (path: string, scope?: Parameters<typeof normalizeWorkflowScope>[0]) =>
     runtime.instantiate({ specPath: path, rootObjective: "scope", createdBySession: "ops@rig", ...(scope ? { scope } : {}) });
+
+  it("titles each ordinary successor of a parallel run", async () => {
+    const created = await runtime.instantiate({ specPath: spec(PARALLEL), rootObjective: "parallel", runTitle: "Release", createdBySession: "ops@rig" });
+    await runtime.project({ instanceId: created.instance.instanceId, currentPacketId: created.entryQitemId, exit: "done", actorSession: "root@rig" });
+    const frontier = runtime.inspect(created.instance.instanceId).frontier;
+    expect(frontier.map(row => queueRepo.getById(row.packetId)?.summary).sort()).toEqual(["Release — left", "Release — right"]);
+  });
 
   // The slice tag on the packet each step of a lifecycle chain produces, in order.
   const sliceTagsAlong = async (missionDir: string, key: string, length: number) => {
@@ -576,6 +581,24 @@ describe("workflow scope tags", () => {
       writeFileSync(join(tmp, "workspace.yaml"), "projects:\n  - id: p1\n    root: p1\n");
       mkdirSync(join(tmp, "p1", "missions"), { recursive: true });
     };
+
+    it("replays a keyed start after its project leaves the catalog, while new keys still validate scope", async () => {
+      catalog();
+      const app = appFor(tmp);
+      const body = { specPath: spec(PIPELINE), rootObjective: "recovery", createdBySession: "ops@rig", operationKey: "catalog-retry", scope: { project: "p1" } };
+      const send = (value: unknown) => app.request("/api/workflow/instantiate-keyed", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(value) });
+      const first = await send(body);
+      expect(first.status).toBe(201);
+      const created = await first.json();
+      writeFileSync(join(tmp, "workspace.yaml"), "projects: []\n");
+      const retry = await send(body);
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toMatchObject({ replayed: true, instance: { instanceId: created.instance.instanceId }, entryQitemId: created.entryQitemId });
+      expect((await send({ ...body, operationKey: "new-key" })).status).toBe(400);
+      expect((await send({ ...body, scope: { project: "other" } })).status).toBe(409);
+      expect((await send({ ...body, scope: [] })).status).toBe(400);
+      expect(instanceCount()).toBe(1);
+    });
     // The fixture spec's own advisories (unregistered seats) are not the scope's; pick out the scope notes.
     const scopeNotes = (body: { advisories: string[] }) => body.advisories.filter((a) => /^(Scope not applied|Ignored request body fields)/.test(a));
     type Created = {

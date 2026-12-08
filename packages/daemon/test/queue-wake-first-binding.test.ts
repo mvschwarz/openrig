@@ -4,8 +4,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -17,10 +15,11 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { holdForQuiet } from "../src/domain/policies/quiet-release.js";
 import { quietHoldCustody } from "../src/domain/quiet-hold-custody.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** A seat whose node and first occupant exist but whose pane isn't bound yet, as just after a restart. */
 function unboundSeat(hasPendingPostCompactStage?: (session: string) => boolean) {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
     INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('g1','a',1,'occupant-1','fresh');`);
@@ -138,6 +137,43 @@ describe("a wake committed before its seat had a pane (#2789)", () => {
   });
 });
 
+
+it.each([
+  { reason: "its item closes", close: true, pastes: 0, state: "failed" },
+  { reason: "its item stays pending", close: false, pastes: 1, state: "delivered" },
+])("rechecks a lone wake after waiting for the terminal when $reason", async ({ close, pastes, state }) => {
+  const f = unboundSeat();
+  try {
+    f.relaunch("occupant-1", 1, "%1");
+    const seat = "worker@test";
+    await f.guard.set("a", { mode: "off" }, "tester", "exercise the unguarded typing path");
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: seat, body: "work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", seat, null, true);
+    expect(f.intentOf(item.qitemId).deliveryState).toBe("pending");
+
+    const terminal = Promise.withResolvers<void>();
+    const held = f.guard.exclusive("a", () => terminal.promise);
+    const operation = vi.spyOn(f.guard, "operation");
+    const drain = f.repo.drainPendingWakeIntents();
+    try {
+      await vi.waitFor(() => expect(operation.mock.calls[0]?.[0]).toBe(seat));
+      expect(f.intentOf(item.qitemId).deliveryState).toBe("sending");
+      expect(f.writes).toEqual([]);
+      if (close) {
+        f.repo.update({ qitemId: item.qitemId, actorSession: seat, state: "done", closureReason: "no-follow-on" });
+        expect(f.repo.getById(item.qitemId)?.state).toBe("done");
+      }
+    } finally {
+      terminal.resolve();
+      await Promise.all([held, drain]);
+    }
+
+    expect(f.sendsFor(item.qitemId)).toBe(pastes);
+    expect(f.intentOf(item.qitemId).deliveryState).toBe(state);
+  } finally {
+    f.db.close();
+  }
+});
 
 describe("a failed queue wake when its seat returns", () => {
   const proof = "queue:wake-pre-input-failure";

@@ -1,4 +1,4 @@
-import { DEFAULT_TIME_ZONE, displayTime } from "../time.js";
+import { DEFAULT_TIME_ZONE, displayTime, timestampMs } from "../time.js";
 import { sectionRule, wrapDetailLines, type ContentLine } from "../detail.js";
 import { columnIndex, columns } from "../visual-layout.js";
 import type { Action, FleetSnapshot, HealthCoverage, HealthEvidenceReference, HealthRecord } from "../types.js";
@@ -25,12 +25,17 @@ export function healthRecordsForScope(snap: FleetSnapshot, scope: HealthDisplayS
   return [...(snap.health?.records ?? [])].filter((record) => scopeMatches(record, scope)).sort(compareHealthRecords);
 }
 
+function observationTime(record: HealthRecord): number {
+  const ms = timestampMs(record.lastObservedAt);
+  return Number.isNaN(ms) ? -Infinity : ms;
+}
+
 function compareHealthRecords(a: HealthRecord, b: HealthRecord): number {
   const status = { active: 0, indeterminate: 1, cleared: 2 } as const;
   const severity = { critical: 0, warning: 1, info: 2 } as const;
   return status[a.status] - status[b.status]
     || severity[a.severity] - severity[b.severity]
-    || Date.parse(b.lastObservedAt ?? "") - Date.parse(a.lastObservedAt ?? "")
+    || observationTime(b) - observationTime(a)
     || a.id.localeCompare(b.id, "en-US");
 }
 
@@ -130,6 +135,7 @@ function unavailableLine(width: number, reason = "canonical health records could
 function unavailableReason(snap: FleetSnapshot, scope: HealthDisplayScope): string | null {
   if (!scope.local) return "Unavailable · remote instance findings are not served";
   if (!snap.health) return "Not assessed · health has not been loaded in this view";
+  if (snap.health.availability === "pending") return "Pending · read after the rigs and seats";
   if (snap.health.availability !== "loaded") return "Unavailable · canonical health records could not be read";
   if (scope.kind === "seat" && scope.seatId === null) return "Unavailable · stable seat identity was not served; findings cannot be scoped";
   return null;

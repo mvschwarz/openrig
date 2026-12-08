@@ -11,10 +11,11 @@ import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { shellQuote } from "./shell-quote.js";
 import { codexPostureArg } from "./yolo-mode.js";
 import { observeCodexSandbox } from "../domain/permission-drift.js";
-import { codexMemberLaunch, type CodexMemberPermissions } from "../domain/codex-member-permissions.js";
+import { codexMemberLaunch, withSeatGitDirs, type CodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
-import { codexNetworkDefaultArg, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import { codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import type { CodexGuidanceObservation } from "../domain/codex-guidance-budget.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -44,8 +45,14 @@ interface CodexResumeOptions {
   /** Ensure the managed Codex config (hooks, trust) just before a resume, as a runtime-adapter launch does, in the
    *  seat's own home when it has one. */
   ensureManagedConfig?: (codexHome?: string) => Promise<void>;
+  /** #3385: then complete an openrig-core upgrade waiting in that home, before the resumed Codex starts, once no other
+   *  Codex seat runs there (the seat's own home when it has one, as above). */
+  upgradeCorePlugin?: (tmuxSessionName: string, codexHome?: string) => Promise<void>;
   /** Process rows for the idle-shell check; defaults to the OS listing. */
   listProcesses?: NativeProcessLister;
+  /** The launch override that leaves the person's conversation plugin out of the resumed seat, for the Codex home it
+   *  resumes in (`CodexRuntimeAdapter.conversationPluginOff`). Absent: none is added. */
+  conversationPluginOff?: (codexHome: string | undefined, seat: { cwd: string; profile?: string }) => Promise<{ arg: string; notes: string[] }>;
 }
 
 export class CodexResumeAdapter {
@@ -86,6 +93,7 @@ export class CodexResumeAdapter {
     codexPermissions?: CodexMemberPermissions,
     beforeNativeDispatch?: () => boolean,
     launchWrapper?: readonly string[],
+    codexGuidance?: CodexGuidanceObservation,
     // The seat's node, as the Claude and Pi resume paths pass it: the launch then checks that the session is that node's,
     // and clears provider keys for a seat with its own account home. TRAILING; absent keeps the previous call.
     nodeId?: string,
@@ -97,13 +105,16 @@ export class CodexResumeAdapter {
     if (wrapped && !this.options.seatLaunchEnvironment) {
       return { ok: false, code: "resume_failed", message: "launch_wrapper support unavailable; no agent started." };
     }
-    const filesystem = codexPermissions && "filesystem" in codexPermissions ? codexPermissions : undefined;
+    // A filesystem envelope that lets the seat write its working folder names its git dirs as writable, as its launch does.
+    const permissions = codexPermissions && "filesystem" in codexPermissions
+      ? withSeatGitDirs(codexPermissions, await this.options.resolveGitAddDirs?.(cwd) ?? [], cwd) : codexPermissions;
+    const filesystem = permissions && "filesystem" in permissions ? permissions : undefined;
     const codexHome = seatCodexHome ?? this.options.codexHome ?? (filesystem ? resolveCodexFilesystemHome() : undefined);
     let policyWarning: string | undefined;
     if (filesystem) {
       try {
         const verified = await (this.options.verifyFilesystemPolicy ?? verifyCodexFilesystemPolicy)({ permissions: filesystem, cwd, codexHome, launchPath: this.options.launchPath, launchWrapper,
-          codexConfigProfile: codexConfigProfile?.trim() || undefined });
+          codexConfigProfile: codexConfigProfile?.trim() || undefined, ...(codexGuidance ? { guidance: codexGuidance } : {}) });
         if (!verified.ok) return { ok: false, code: "resume_failed", message: verified.error };
         if (!verified.verified) policyWarning = codexPolicyWarning(verified.reason);
       } catch { policyWarning = codexPolicyWarning("Native Codex configuration reader failed"); }
@@ -111,6 +122,7 @@ export class CodexResumeAdapter {
 
     // Only a seat's own home is passed on, so a call for a seat without one is exactly as before.
     await (seatCodexHome ? this.options.ensureManagedConfig?.(seatCodexHome) : this.options.ensureManagedConfig?.());
+    await this.options.upgradeCorePlugin?.(tmuxSessionName, seatCodexHome);
 
     if (codexConfigProfile?.trim()) {
       const { verifyCodexProfileLoads } = await import("../domain/codex-profile-preflight.js");
@@ -134,22 +146,29 @@ export class CodexResumeAdapter {
     }
 
     const profileArg = codexConfigProfile ? ` -p ${shellQuote(codexConfigProfile)}` : "";
-    const choice = codexPermissions ? codexMemberLaunch(codexPermissions) : undefined;
+    const choice = permissions ? codexMemberLaunch(permissions) : undefined;
     const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
+    const unverifiedGuidance = wrapped ? "the launch wrapper can change the effective configuration"
+      : profileArg && (choice || posture === profileArg) ? `the launch selects Codex profile ${codexConfigProfile}`
+      : undefined;
+    if (codexGuidance && unverifiedGuidance) codexGuidance.configuration = { reason: unverifiedGuidance };
     const appliedLaunch = choice ? choice.observation : observeCodexSandbox(posture);
     if (policyWarning) appliedLaunch.reason = policyWarning;
+    const conversationPlugin = await this.options.conversationPluginOff?.(codexHome, { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) }) ?? { arg: "", notes: [] };
     const postureArg = posture + operationalLaunchArg("codex", choice ? { nonInterruptive }
-      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture });
+      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg;
     const readNetworkDefault = this.options.readNetworkDefault;
-    const networkArg = choice ? "" : await codexNetworkDefaultArg(seatCodexHome && readNetworkDefault ? ((dir: string) => readNetworkDefault(dir, seatCodexHome)) : readNetworkDefault,
-      appliedLaunch, cwd, tmuxSessionName);
+    const networkArg = choice ? "" : await codexNetworkDefaultArg(readNetworkDefault,
+      appliedLaunch, cwd, tmuxSessionName, unverifiedGuidance ? undefined : codexGuidance, seatCodexHome);
+    await readCodexGuidanceIfNeeded(codexGuidance, { cwd, codexHome, launchPath: this.options.launchPath });
     const workspaceArg = !choice && teamPermissionDefault && !codexConfigProfile?.trim()
       && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write"
       ? codexTeamWorkspaceArg(this.options.prepareTeamWorkspace, tmuxSessionName) : "";
     // The seat's own writable roots, as a launch gets them: its git metadata dirs (so it can still commit) and its topology
     // folder (its LEARNED.md and recap). Only on the plain workspace-write floor: a named profile here isn't checked for
     // read-only, and Codex refuses a writable root under one, so it gets none. After the conversation id, so the resume
-    // proof reads the id even from a path with a space.
+    // proof reads the id even from a path with a space. -C names the seat's directory, as a fresh launch does: without it, a
+    // conversation recorded in another directory makes Codex ask which one to use.
     const plainFloor = !codexConfigProfile?.trim() && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write";
     const ownRoots = plainFloor
       ? [...(await this.options.resolveGitAddDirs?.(cwd) ?? []), this.options.prepareSeatFolder?.(tmuxSessionName)] : [];
@@ -163,7 +182,7 @@ export class CodexResumeAdapter {
       `${postureArg}${networkArg}${this.options.codexLoginShell?.() ? "" : codexNonLoginShellArg}`,
       daemonSupport?.kind === "supported",
       effort,
-    ) + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
+    ) + ` -C ${shellQuote(cwd)}` + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
 
     const launchEnv = [this.options.launchPath ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
     const staged = this.options.seatLaunchEnvironment
@@ -179,7 +198,10 @@ export class CodexResumeAdapter {
 
     const result = await this.verifyResume(tmuxSessionName);
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut: daemonSupport.kind === "supported" } : appliedLaunch;
-    return result.ok ? { ...result, appliedLaunch: launchFacts, ...(policyWarning ? { warnings: [policyWarning] } : {}) } : result;
+    const notes = [...(policyWarning ? [policyWarning] : []), ...conversationPlugin.notes];
+    if (result.ok) return { ...result, appliedLaunch: launchFacts, ...(notes.length ? { warnings: notes } : {}) };
+    // A resume that didn't complete (such as one held at the hook review an older Codex can't skip) keeps the launch's notes.
+    return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;
   }
 
   // Mirrors ClaudeResumeAdapter.verifyResume: poll the pane, run the native

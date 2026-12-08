@@ -1,5 +1,5 @@
 import { shellQuote } from "../../adapters/shell-quote.js";
-import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, isClaudeSeatTokenFallback, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
+import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, claudeSeatTokenStepForecastNotice, claudeSeatTokenStepUncheckedNotice, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
 import type { ClaudeSwitchView, PrecheckReason, PrecheckResult } from "./provider-types.js";
 import type { ClaudeCredentialPrecedence, ClaudeSeatRelaunch, ProviderPrecheckInput, ProviderSwitchInput, ProviderSwitchResult, SeatSwitchReport } from "./provider-service.js";
 
@@ -11,15 +11,15 @@ type NextLaunch = ClaudeSeatRelaunch["nextLaunch"];
 type ClaudeCheck =
   | { ok: false; verdict: Extract<PrecheckResult, { safe: false }> }
   | { ok: true; verdict: Extract<PrecheckResult, { safe: true }>; ref: ClaudeSeatTokenRef | null; instead: string | null;
-    next?: Extract<ReturnType<NextLaunch>, { resumes: true }> };
+    next?: ReturnType<NextLaunch> };
 
 /** A Claude seat's checks, before anything changes: the reference it would get, that its file would give Claude the token,
  *  that nothing Claude Code ranks above the token is set, and for a stopped seat that its next launch resumes its
- *  conversation. A move back to the stored login also
+ *  conversation (a seat that has never launched has none: its first launch starts one). A move back to the stored login also
  *  finds a `CLAUDE_CODE_OAUTH_TOKEN` the seat would still receive, and says it's what the seat will use. Managed settings (a
  *  file, MDM or the server) can't be read; the relaunched seat's /status covers them. */
 export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: ClaudeSeat, precedence: ClaudeCredentialPrecedence | undefined,
-  nextLaunch?: NextLaunch): Promise<ClaudeCheck> {
+  nextLaunch?: NextLaunch, tokenStepProblem?: ClaudeSeatRelaunch["tokenStepProblem"]): Promise<ClaudeCheck> {
   const refuse = (reason: PrecheckReason, message: string, claude?: ClaudeSwitchView): ClaudeCheck =>
     ({ ok: false, verdict: { safe: false, reasons: [reason], message, ...(claude ? { claude } : {}) } });
   if (!precedence) return refuse("rebind_unsupported_for_runtime", "This daemon can't check what would outrank a Claude seat's own token, so it doesn't move Claude seats.");
@@ -42,12 +42,26 @@ export async function checkClaudeSeat(input: ProviderPrecheckInput, seat: Claude
     ? `the CLAUDE_CODE_OAUTH_TOKEN from ${found.instead.map((c) => `${c.source} (${c.remedy})`).join("; ")}` : null;
   const claude: ClaudeSwitchView = { ...(ref?.kind ? { credentialKind: ref.kind } : {}), label: ref?.label ?? STORED_LOGIN, tokenFile: ref?.tokenFile ?? null, checked: found.checked, notChecked: found.notChecked,
     ...(instead ? { instead } : {}) };
+  // Refused first: a switch that relaunches nothing has nothing to forecast, so it reads nothing.
   if (found.conflicts.length) {
     return refuse("credential_outranks_token", "Claude Code would use these instead, so nothing changed: "
       + `${found.conflicts.map((c) => `${c.name} (${c.source}; ${c.remedy})`).join("; ")}.`, claude);
   }
+  // A running seat is relaunched in its own pane. Its classic launch reads that pane's tmux session for the seat's identity
+  // before it stages the token step; the takeover doesn't change that session, so a missing or other seat's identity can be
+  // seen now, before the seat's process is ended. It's what this read found, reported only: the switch goes ahead, and the
+  // launch checks again and reports what its token step did. A session that couldn't be read now is said too, so it doesn't
+  // read as fine. `tokenStepProblem` says nothing for a relaunch that takes the managed launch, which doesn't read it.
+  if (seat.running && ref && ref.kind !== "api-key" && tokenStepProblem) {
+    const read = await tokenStepProblem(input.seat, seat.nodeId);
+    if (read) claude.warnings = ["problem" in read ? claudeSeatTokenStepForecastNotice(ref, read.problem) : claudeSeatTokenStepUncheckedNotice(ref)];
+  }
+  if (seat.pristine) return { ok: true, verdict: { safe: true, claude }, ref, instead };
   if (!seat.running && nextLaunch) {
     const next = nextLaunch(seat.rigId, seat.nodeId);
+    // A seat with no pod whose conversation only the periodic carry would resume: no launch resumes it, but its reference is
+    // saved for its next Claude start, as it was before, and the switch says only that.
+    if (!next.resumes && next.saveOnly) return { ok: true, verdict: { safe: true, claude }, ref, instead, next };
     if (!next.resumes) {
       return refuse("conversation_not_resumable", `${input.seat} isn't running, and ${next.snapshotId ? `snapshot ${next.snapshotId}, which its next launch uses,` : "its next launch"} `
         + `${next.why}, so it wouldn't resume its conversation. Nothing changed.`, claude);
@@ -91,7 +105,8 @@ export async function switchClaudeSeat(input: ProviderSwitchInput, relaunch: Cla
 
 async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaunch, seat: ClaudeSeat,
   precedence: ClaudeCredentialPrecedence | undefined, touching: () => void): Promise<ProviderSwitchResult> {
-  const checked = await checkClaudeSeat(input, seat, precedence, (rigId, nodeId) => relaunch.nextLaunch(rigId, nodeId));
+  const checked = await checkClaudeSeat(input, seat, precedence, (rigId, nodeId) => relaunch.nextLaunch(rigId, nodeId),
+    relaunch.tokenStepProblem ? (name, nodeId) => relaunch.tokenStepProblem!(name, nodeId) : undefined);
   if (!checked.ok) {
     const { reasons, message } = checked.verdict;
     return { outcome: "failed_safely", reasons: reasons as [string, ...string[]], ...(message ? { message } : {}) };
@@ -105,20 +120,51 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
     undo: before
       ? `rig provider switch --seat ${input.seat} --to-account ${before.label} ${before.kind === "api-key" ? "--api-key-file" : "--token-file"} ${shellQuote(before.tokenFile)}`
       : `rig provider switch --seat ${input.seat} --stored-login` });
+  const uses = checked.ref ? `its token reference "${account}"`
+    : checked.instead ? `${checked.instead}, which Claude Code ranks above its config dir's stored login` : "its config dir's stored login";
+  if (seat.pristine) {
+    // A seat that has never launched has no conversation to resume: its first launch starts one with this reference. The
+    // save checks, in the same write, that it's still this Claude seat with no session, so a first launch that began
+    // after the checks above is left as it is rather than switched live.
+    if (!relaunch.saveFirstLaunchTokenRef) {
+      return { outcome: "failed_safely", reasons: ["rebind_unsupported_for_runtime"], message: `${input.seat} has never launched, and this daemon can't save a reference for a first launch. Nothing changed.` };
+    }
+    const saved = relaunch.saveFirstLaunchTokenRef(nodeId, checked.ref, { requestedBy: input.requestedBy ?? null });
+    if (!saved.ok) return { outcome: "failed_safely", reasons: [saved.code], message: `${saved.message} Nothing changed.` };
+    const report = reportFor(null);
+    report.loginChanged = true;
+    const launch = `rig launch ${rigName} ${logicalId}`;
+    report.next = `${launch} starts it for the first time with ${uses}. `
+      + (checked.instead ? "After a turn with a tool call, its /status shows the token it uses (CLAUDE_CODE_OAUTH_TOKEN), not the stored login."
+        : checked.ref && checked.ref.kind !== "api-key"
+          ? "The label and a readable file don't prove the account: if that launch can't apply the file, Claude starts on the login it would use otherwise, and the launch says so. Check its /status after a turn with a tool call."
+          : "Check its /status after a turn with a tool call.");
+    return { outcome: "succeeded", seat: report,
+      message: `${input.seat} has never launched, so nothing was relaunched. Its first launch uses ${uses}: ${launch}.` };
+  }
   if (!seat.running) {
     // Nothing to relaunch: the reference is saved for the seat's next launch, which the check found resumes its
     // conversation. No snapshot is taken, so the one checked is the one `rig launch` selects.
     const next = checked.next;
     if (!next) return { outcome: "failed_safely", reasons: ["conversation_not_resumable"], message: `${input.seat} isn't running, and its next launch couldn't be checked. Nothing changed.` };
     relaunch.setTokenRef(nodeId, checked.ref);
+    if (!next.resumes) {
+      // Saved only: no launch resumes this seat's conversation (see checkClaudeSeat), so no launch or conversation is named.
+      const report = reportFor(null);
+      report.loginChanged = true;
+      report.next = `Its next Claude start uses ${uses}.`;
+      return { outcome: "succeeded", seat: report,
+        message: `${input.seat} isn't running, so nothing was relaunched. Its next Claude start uses ${uses}.` };
+    }
     const report = reportFor(next.conversation);
     report.loginChanged = true;
-    // A resume through restore's automatic periodic carry needs the plain launch: naming the snapshot turns the carry off.
-    const launch = `rig launch ${rigName} ${logicalId}${next.automatic ? "" : ` --snapshot-id ${next.snapshotId}`}`;
-    const uses = checked.ref ? `its token reference "${account}"`
-      : checked.instead ? `${checked.instead}, which Claude Code ranks above its config dir's stored login` : "its config dir's stored login";
-    report.next = `${launch} resumes conversation ${next.conversation ?? "(not recorded in the snapshot)"} with ${uses}`
-      + `${next.automatic ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, and resumes through its periodic carry)` : ""}. `
+    // Only a resume of the snapshot's own conversation names it. The periodic carry and following the seat's current
+    // conversation both need the plain launch: naming the snapshot turns them off.
+    const launch = `rig launch ${rigName} ${logicalId}${next.via === "snapshot" ? ` --snapshot-id ${next.snapshotId}` : ""}`;
+    const how = next.via === "periodic-carry" ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, and resumes through its periodic carry)`
+      : next.via === "current-conversation" ? ` (it selects the latest usable snapshot, ${next.snapshotId} now, which predates this seat's current conversation, and follows that conversation)`
+      : "";
+    report.next = `${launch} resumes conversation ${next.conversation ?? "(not recorded in the snapshot)"} with ${uses}${how}. `
       + (checked.instead ? "After a turn with a tool call, its /status shows the token it uses (CLAUDE_CODE_OAUTH_TOKEN), not the stored login."
         : "Check its /status after a turn with a tool call.");
     return { outcome: "succeeded", seat: report,
@@ -139,6 +185,10 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
       message: `Snapshot ${snapshot.snapshotId} ${snapshot.why}, so relaunching ${input.seat} wouldn't resume its conversation. Nothing changed.` };
   }
   const report = reportFor(snapshot.conversation);
+  // Said before the seat's process is ended, and kept when the relaunch doesn't report its own launch: a resumed relaunch's
+  // warnings replace it with what its token step did.
+  const forecast = checked.verdict.claude?.warnings ?? [];
+  if (forecast.length) report.warnings = [...forecast];
   touching();
   relaunch.setTokenRef(nodeId, checked.ref);
   let relaunched: Awaited<ReturnType<ClaudeSeatRelaunch["relaunchInPane"]>>;
@@ -171,9 +221,18 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
       message: `Relaunched ${input.seat} on its selected API-key file, resuming conversation ${snapshot.conversation ?? "from the snapshot"} in its own pane. Work in flight when it stopped didn't carry over.` };
   }
   if (checked.ref) {
-    report.tokenApplied = fallback.length === 0;
+    // What the token step recorded as Claude started: applied, fell back, or unknown, which never reads as applied.
+    const unknown = relaunched.warnings.filter(isClaudeSeatTokenUnknown);
+    report.tokenApplied = fallback.length ? false : unknown.length ? null : true;
+    if (report.tokenApplied === null) {
+      report.next = `Check the seat's pane (rig capture ${input.seat}): when the token didn't take effect, OpenRig's notice there says so. `
+        + "Then fix the token file and relaunch the seat (or switch it again).";
+      return { outcome: "rebind_in_progress", seat: report,
+        message: `Relaunched ${input.seat} in its own pane, resuming its conversation, and saved its token reference ("${account}"), but OpenRig couldn't tell whether the token took effect: ${unknown.join(" ")}` };
+    }
+
     report.next = report.tokenApplied
-      ? `After the seat completes a turn with a tool call, its /status shows the auth method it uses: the token (CLAUDE_CODE_OAUTH_TOKEN), with no account email. "${account}" is your label for it; Claude doesn't name the account.`
+      ? `After the seat completes a turn with a tool call, its /status shows the auth method it uses: the token (CLAUDE_CODE_OAUTH_TOKEN). "${account}" is your label for it: Claude doesn't report which account a token belongs to (claude auth status says only that a token is set).`
       : `Fix the token file, then relaunch the seat (or switch it again); until then its /status shows the login it uses instead.`;
     return { outcome: "rebind_in_progress", seat: report, message: report.tokenApplied
       ? `Relaunched ${input.seat} in its own pane on its own token ("${account}"), resuming its conversation. Work in flight when it stopped didn't carry over.`

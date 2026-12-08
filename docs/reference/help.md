@@ -123,6 +123,14 @@ specific prompt or sandbox restriction. Work within the user's chosen permission
 to unrestricted access to clear one prompt.
 For a `403` naming `untrusted_host` or `browser_origin_refused`, see [Browser access and allowed addresses](browser-access.md).
 
+A line such as `[openrig] Daemon request retry: attempt 2/6, waiting 734ms.` means the CLI is sending a request again
+because it never reached the daemon (as when the daemon is restarting), or because a read's network route to the daemon
+was unreachable. It keeps trying within the call's own time limit; when the attempts or the time run out, a line such as
+`[openrig] Gave up after 3 attempts over 5s; the last error follows.` comes before the error. A write that may have
+reached the daemon is never sent again. Attempts and waits share that one time limit: once it runs out, the call stops
+instead of starting a new retry window. The limits, and how to turn it off, are in
+[Run the daemon under a supervisor](getting-started.md#run-the-daemon-under-a-supervisor).
+
 Inside Claude Code's Bash sandbox, CLI daemon requests use the supplied HTTP(S) proxy for the configured daemon
 endpoint, including when the sandbox's loopback `NO_PROXY` would select a direct connection. The proxy's host and
 port permissions still apply. OpenRig does not change `NO_PROXY`, the endpoint or sandbox settings, and a refused
@@ -134,6 +142,23 @@ tunnel; HTTPS daemon headers are protected by the daemon's TLS connection. A non
 proxy connection error, not a daemon reply. A refused or unreachable proxy leaves daemon status unverified.
 The route covers `DaemonClient` (including identity and long requests), lifecycle health/kernel probes and
 `rig chatroom watch`. The separate SSE paths for `rig stream` and workflow following retain their existing routing.
+
+### `rig` commands fail with a config error while the daemon is running
+
+Since 0.7.28 the CLI reads its config file, `config.json` in the OpenRig home, each time it sends the daemon a request,
+so one of these errors makes a `rig` command fail at that request, even while the daemon is running:
+
+- `Config file at <path> is malformed. Fix the JSON or reset with: rig config reset`, with the file's path: the file
+  isn't valid JSON. Fix it by hand, or run `rig config reset`, which deletes the file so every setting in it returns
+  to its default.
+- `Config file contains removed key "context.packs_root" (context.packsRoot); replace it with "context.root" (context.root).`:
+  in the file, change the `packsRoot` key inside `context` to `root`. Edit the file yourself: `rig config set` reads
+  it first, so it refuses too.
+- `OPENRIG_CONTEXT_PACKS_ROOT was removed; use OPENRIG_CONTEXT_ROOT (config key context.root).`: rename the variable to
+  `OPENRIG_CONTEXT_ROOT` where it's set for the command. `rig config reset` doesn't unset an environment variable.
+
+Back up the file before editing it. [Instance layout](instance-layout.md#context-library-setting) describes the
+`context.root` setting.
 
 ### A seat shows attention, waiting or a failed restore
 
@@ -155,6 +180,23 @@ sign-in step instead of waiting for a generic readiness timeout. Finish that ste
 the continuation command above. A quoted or dismissed login screen is not a current login gate; other layouts
 keep their existing readiness handling. Claude's persistent "Not logged in" footer alone is not a login refusal, because a
 configured gateway may authenticate its requests.
+
+A managed Codex seat at its active "Hooks need review" menu reports `needs-input` with reason `hook_trust_gate`.
+`rig seat status <seat>` and `rig ps --nodes` show that reason, and the existing prompt escalation includes the command
+to attach to that seat's terminal. Review the hooks in Codex there; OpenRig does not choose or approve them for you.
+Old hook-review text above a later conversation prompt is not an active review menu.
+
+A managed Codex seat at Codex's own command approval ("Would you like to run the following command?") reports
+`needs-input` with reason `permission_prompt`, not as a choice such as Codex's usage-limit menu. When its work came with a
+return route, each new permission prompt OpenRig's hooks report for that seat reaches that conversation once, as its own
+task, even when the one before it was answered moments earlier; an earlier task nobody picked up closes. Approvals Codex
+queues from one parallel tool call share one prompt there, so the first of them reaches the conversation. Answer it in that
+seat's terminal, or through the conversation the task names. A Codex seat whose `codex_permissions` turn network off can't
+reach the local OpenRig daemon from its sandbox, so daemon-backed `rig` calls become these approvals.
+
+When a Claude seat's conversation is resumed and its latest reply is Claude's login refusal ("Not logged in · Please run
+/login"), the resume keeps the seat for its person and says so, not that the resume failed. Its conversation is kept, and
+nothing is typed into it. If the seat isn't signed in, sign in with `/login` in that seat's terminal.
 
 ### You can't tell which instance or configuration is involved
 

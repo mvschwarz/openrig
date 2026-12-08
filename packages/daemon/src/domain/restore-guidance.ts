@@ -20,6 +20,7 @@ import {
   DEFAULT_CLAUDE_MANAGED_BLOCK_FILE,
   findManagedBlocks,
   mergeManagedBlock,
+  trackGuidanceWrites,
   stripManagedBlocks,
   type ManagedBlockMergeFsOps,
   isPerSeatRoleGuidance,
@@ -61,7 +62,7 @@ export function seatGuidanceFile(
   if (recorded) return recorded;
   const fileName = runtime === "claude-code"
     ? (claudeManagedBlockFile ?? DEFAULT_CLAUDE_MANAGED_BLOCK_FILE)
-    : runtime === "codex" || runtime === "pi" || runtime === "omp" ? "AGENTS.md" : null;
+    : runtime === "codex" || runtime === "pi" || (runtime === "omp" || runtime === "omp-tui") ? "AGENTS.md" : null;
   return fileName ? nodePath.join(cwd, fileName) : null;
 }
 
@@ -263,7 +264,13 @@ export function appendIsCleanupSafe(content: string, blocks: Array<{ blockId: st
  *  OpenRig's own copies beside an edited one, and rewrapped markers go back to OpenRig's form (`pruneKeptManagedBlock`). Any other text in the file is left exactly as it is,
  *  and nothing is written unless cleanup would later remove exactly what was written. Never throws: a failure becomes a
  *  reported gap. */
-export function restoreMissingGuidance(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair {
+export function restoreMissingGuidance(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair & { writtenBytes?: number } {
+  const writes = trackGuidanceWrites(fs);
+  const repair = repairGuidanceBlocks(guidance, writes.files, records);
+  return { ...repair, writtenBytes: writes.bytes };
+}
+
+function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair {
   const repair: GuidanceRepair = { restored: [], gaps: [], refreshed: [], kept: [] };
   let states: Map<string, BlockState>;
   let existing: string | null;
@@ -371,7 +378,7 @@ export function putBackSeatGuidance(input: {
   fs: ManagedBlockMergeFsOps;
   linkInfo: LinkInfo;
   records?: ManagedBlockRecords;
-}): { notes: string[]; startedWithoutRequired: string[] } {
+}): { notes: string[]; startedWithoutRequired: string[]; codexGuidanceBytes?: number } {
   let guidance: SeatGuidance | null;
   try {
     guidance = seatGuidance(input.startupCtx, input.cwd, input.claudeManagedBlockFile, input.fs.exists, input.fs.readFile);
@@ -398,5 +405,7 @@ export function putBackSeatGuidance(input: {
   const repair = restoreMissingGuidance(guidance, input.fs, input.records);
   if (repair.restored.length > 0) notes.push(`put back missing blocks ${repair.restored.join(", ")} in ${guidance.targetPath} from their current source files`);
   if (repair.refreshed.length > 0) notes.push(`refreshed blocks ${repair.refreshed.join(", ")} in ${guidance.targetPath} from their current source files`);
-  return { notes: [...notes, ...repair.kept, ...repair.gaps], startedWithoutRequired: withoutRequired() };
+  return { notes: [...notes, ...repair.kept, ...repair.gaps], startedWithoutRequired: withoutRequired(),
+    ...(input.startupCtx?.runtime === "codex" && input.cwd && nodePath.resolve(guidance.targetPath) === nodePath.resolve(input.cwd, "AGENTS.md")
+      ? { codexGuidanceBytes: repair.writtenBytes } : {}) };
 }

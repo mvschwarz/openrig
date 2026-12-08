@@ -30,6 +30,7 @@ describe("#707 local tiles run the tmux the daemon resolves", () => {
     // One read of the activity time and the screen (one tmux call), then the seat reads as gone; the call records how
     // the screen was read.
     writeFileSync(tmux, `#!/bin/sh
+if [ "$1" = "-u" ] && [ "$2" = "display-message" ]; then shift; fi
 case $1 in
 display-message) case $5 in "#{pid} #{window_activity}") [ -e "$OPR_SEEN" ] && exit 0; : > "$OPR_SEEN"; printf "7 %s\\n" "$(date +%s)"; shift 6; printf "%s\\n" "$@" > "$OPR_ARGS"; printf "SCREEN\\n";; *) target=$4; target=\${target#=}; printf "7 session-id:%s\\n" "\${target%:}";; esac;;
 show-environment) exit 1;;
@@ -55,7 +56,7 @@ esac
           expect(readFileSync(argsFile, "utf8").trimEnd().split("\n")).toEqual(["capture-pane", "-p", "-e", "-t", "session-id"]);
           expect(existsSync(other)).toBe(false);
         } else {
-          expect(readFileSync(other, "utf8").trimEnd().split("\n")).toEqual(["attach", "-t", "session-id"]);
+          expect(readFileSync(other, "utf8").trimEnd().split("\n")).toEqual(["-u", "attach", "-t", "session-id"]);
         }
         expect(resolved.opened[0]!.readOnly).toBe(readOnly);
       }
@@ -74,6 +75,7 @@ esac
     const tmux = join(root, "tmux");
     // A managed seat that stays readable and keeps its identity.
     writeFileSync(tmux, `#!/bin/sh
+if [ "$1" = "-u" ] && [ "$2" = "display-message" ]; then shift; fi
 case $1 in
 display-message) case $5 in "#{pid} #{window_activity}") printf "7 1\\nOPENRIG_NODE_ID=n1\\nSCREEN\\n";; *) target=$4; target=\${target#=}; printf "7 session-id:%s\\n" "\${target%:}";; esac;;
 show-environment) printf "OPENRIG_NODE_ID=n1\\n";;

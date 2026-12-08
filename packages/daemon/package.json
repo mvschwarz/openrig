@@ -5,10 +5,16 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
+    "./topology-trace": { "types": "./dist/topology-trace-surface.d.ts", "import": "./dist/topology-trace-surface.js" },
+    "./queue-transfer-export": { "types": "./dist/queue-transfer-export-surface.d.ts", "import": "./dist/queue-transfer-export-surface.js" },
+    "./queue-transfer-staging": { "types": "./dist/queue-transfer-staging-surface.d.ts", "import": "./dist/queue-transfer-staging-surface.js" },
+    "./queue-transfer-records": { "types": "./dist/queue-transfer-records-surface.d.ts", "import": "./dist/queue-transfer-records-surface.js" },
+    "./queue-wait-settings": { "types": "./dist/queue-wait-settings.d.ts", "import": "./dist/queue-wait-settings.js" },
     "./terminal-viewer-guard": { "types": "./dist/terminal-viewer-guard-surface.d.ts", "import": "./dist/terminal-viewer-guard-surface.js" },
     "./tmux-server-start": { "types": "./dist/tmux-server-start-surface.d.ts", "import": "./dist/tmux-server-start-surface.js" },
     "./bundle-behaviour": { "types": "./dist/bundle-behaviour-surface.d.ts", "import": "./dist/bundle-behaviour-surface.js" },
     "./router-line": { "types": "./dist/router-line-surface.d.ts", "import": "./dist/router-line-surface.js" },
+    "./bind-plan": { "types": "./dist/bind-plan-surface.d.ts", "import": "./dist/bind-plan-surface.js" },
     "./spec-validation": {
       "types": "./dist/spec-validation-surface.d.ts",
       "import": "./dist/spec-validation-surface.js"
@@ -18,6 +24,8 @@
     "./attention": { "types": "./dist/attention-surface.d.ts", "import": "./dist/attention-surface.js" },
     "./project-catalog": { "types": "./dist/project-catalog-surface.d.ts", "import": "./dist/project-catalog-surface.js" },
     "./mission-parent": { "types": "./dist/mission-parent-surface.d.ts", "import": "./dist/mission-parent-surface.js" },
+    "./scope-manifest": { "types": "./dist/scope-manifest-surface.d.ts", "import": "./dist/scope-manifest-surface.js" },
+    "./transcript-redaction": { "types": "./dist/transcript-redaction-surface.d.ts", "import": "./dist/transcript-redaction-surface.js" },
     "./daemon-shutdown": {
       "types": "./dist/daemon-shutdown.d.ts",
       "import": "./dist/daemon-shutdown.js"
@@ -98,9 +106,25 @@
       "types": "./dist/learned-host-bindings-surface.d.ts",
       "import": "./dist/learned-host-bindings-surface.js"
     },
+    "./host-headers": {
+      "types": "./dist/host-headers-surface.d.ts",
+      "import": "./dist/host-headers-surface.js"
+    },
     "./codex-auth": {
       "types": "./dist/codex-auth-surface.d.ts",
       "import": "./dist/codex-auth-surface.js"
+    },
+    "./conversation-key": {
+      "types": "./dist/conversation-key-surface.d.ts",
+      "import": "./dist/conversation-key-surface.js"
+    },
+    "./issued-conversation-address": {
+      "types": "./dist/issued-conversation-address-surface.d.ts",
+      "import": "./dist/issued-conversation-address-surface.js"
+    },
+    "./rig-lookup": {
+      "types": "./dist/rig-lookup-surface.d.ts",
+      "import": "./dist/rig-lookup-surface.js"
     },
     "./herdr-live-workspace": {
       "types": "./dist/herdr-live-workspace-surface.d.ts",
@@ -108,7 +132,7 @@
     }
   },
   "scripts": {
-    "build": "tsc && node scripts/copy-workflow-specs.mjs",
+    "build": "node -e \"require('node:fs').rmSync('dist/db/migrations', { recursive: true, force: true })\" && tsc && node scripts/copy-workflow-specs.mjs",
     "gen:control-plane-json": "node scripts/gen-control-plane-json.mjs",
     "test": "vitest run",
     "eval": "node --import tsx scripts/run-evals.mjs",
@@ -116,16 +140,18 @@
     "dev": "tsx watch src/index.ts"
   },
   "dependencies": {
-    "@hono/node-server": "^1.13.0",
-    "@hono/node-ws": "^1.3.1",
+    "@hono/node-server": "^1.19.11",
+    "@hono/node-ws": "1.3.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "better-sqlite3": "^13.0.3",
     "hono": "^4.7.0",
     "smol-toml": "^1.8.0",
     "string-width": "^8.3.0",
-    "tar": "^7.5.13",
+    "tar": "^7.5.21",
     "ulid": "^2.3.0",
-    "yaml": "^2.8.3"
+    "ws": "8.20.0",
+    "yaml": "^2.8.3",
+    "zod": "^4.3.6"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

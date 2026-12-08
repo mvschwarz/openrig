@@ -20,8 +20,16 @@ A participant is either:
 
 People and channels share one address space: a channel can't take a person's id.
 
+A seat whose member name (the part before `@`) is a registered person's id is treated as that person: work and messages
+addressed to `<id>@<rig>` go to the person `<id>@external`. That's how a person's own pane is reached. `rig gateway human add`
+warns when a seat on this daemon already has the new person's id as its member name. It reads the seat names in one
+request and waits at most 2 seconds for it; when the daemon can't be read in time, the person is registered without
+the check.
+
 A registered person is addressed as `<id>@external`, including without Slack: for example,
 `rig gateway human add alex --display-name "Alex" --delivery-class B` creates `alex@external`, reached in the Feed and Steering.
+A question to a person with no Slack or relay connection waits for them there: no "couldn't be woken" card follows an
+hour later, and nothing reminds them automatically, so follow it up yourself if it matters.
 A person can also bind to a local bridge adapter using a `relay` binding:
 `rig gateway human add bob --display-name "Bob" --delivery-class B --binding "relay:local-bridge:file:/etc/openrig/relay.env:primary:handle=bob-ops"`
 (see [Gateway Relay Reference](gateway-relay.md) for endpoint, secret provisioning, and custody architecture).
@@ -30,7 +38,9 @@ These aliases (including `human-<name>@host` and `human-<name>@kernel`) are not 
 `human@host` names no person: it asks no one, waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To reply to a person, use
 their registered address:
 `rig queue create --destination <their address> --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`,
-substituting your summary, evidence path and reply. A reply destination doesn't identify
+substituting your summary, evidence path and reply. That's a reply that informs. To ask them to decide, use
+`--human-intent decision` instead, as a new item that names the one it follows (a decision keeps its own thread, so it
+takes no `--reply-to`). A reply destination doesn't identify
 who acted or determine who may answer an ask. Clients acting as a registered person name that person's
 `actorSession`; a seat identity header takes precedence. The terminal's primary-user authority records the unnamed
 `human@host` actor, not the person whose queue is being viewed.

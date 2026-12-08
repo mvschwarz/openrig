@@ -7,7 +7,7 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, fetchSelfHostId
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, resolveRemoteBearer, bearerAuthHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { ConfigStore } from "../config-store.js";
@@ -45,6 +45,7 @@ interface WhoamiIdentity {
   memberId: string;
   sessionName: string | null;
   runtime: string;
+  networkBinding?: { id: string; hubSeat: string; hubUrl: string };
 }
 
 interface WhoamiPeer {
@@ -73,6 +74,7 @@ interface WhoamiResult {
     usedPercentage?: number | null;
     remainingPercentage?: number | null;
     contextWindowSize?: number | null;
+    compactionUsedPercentage?: number | null;
   };
 }
 
@@ -98,6 +100,8 @@ function projectCompactWhoami(data: Record<string, unknown>, bounded?: BoundedPe
       sessionName: id["sessionName"],
       senderAddress: id["senderAddress"],
       runtime: id["runtime"],
+      // A seat with a network binding is told so in the compact form too: it's how it finds `rig network`.
+      ...(id["networkBinding"] ? { networkBinding: id["networkBinding"] } : {}),
     },
     peers: peers.map((p) => {
       const peer = (p ?? {}) as Record<string, unknown>;
@@ -422,6 +426,10 @@ left out. --all-peers lists every one (today's compact output).`)
       if (id.senderAddress && id.senderAddress !== id.sessionName) console.log(`Sender:     ${id.senderAddress}`);
       console.log(`Runtime:    ${id.runtime}`);
       console.log(`Transport:  ${id.attachmentType === "external_cli" ? "external_cli (outbound only)" : id.attachmentType}`);
+      if (id.networkBinding) {
+        const net = id.networkBinding;
+        console.log(`Network:    ${net.id}, as ${net.hubSeat} at ${net.hubUrl} (experimental and unsupported). rig network peers ${net.id} lists whom you can ask.`);
+      }
       console.log(`Resolved:   via ${data.resolvedBy.replace(/_/g, " ")}`);
 
       if (data.rosterState === "building") {
@@ -461,7 +469,11 @@ left out. --all-peers lists every one (today's compact output).`)
       if (full) {
         const ctx = data.contextUsage;
         if (ctx && ctx.availability === "known") {
-          console.log(`Context:    ${ctx.usedPercentage}% used (${ctx.remainingPercentage}% remaining, ${ctx.contextWindowSize} window)`);
+          const compaction = typeof ctx.compactionUsedPercentage === "number" ? `; ${ctx.compactionUsedPercentage}% compaction (Claude)` : "";
+          const usage = typeof ctx.usedPercentage === "number"
+            ? `${ctx.usedPercentage}% used (${ctx.remainingPercentage}% remaining, ${ctx.contextWindowSize} window)`
+            : "full window unknown";
+          console.log(`Context:    ${usage}${compaction}`);
         } else {
           console.log("Context:    unknown");
         }
@@ -532,7 +544,7 @@ async function runHttpWhoami(
   opts: WhoamiCliOptions,
   deps: WhoamiDeps,
 ): Promise<void> {
-  const bearerResult = resolveRemoteBearer(host);
+  const bearerResult = hostRequestHeaders(host);
   if (!bearerResult.ok) {
     emitCrossHostError(host.id, bearerResult.failedStep, bearerResult.error, opts.json);
     process.exitCode = 1;
@@ -543,10 +555,11 @@ async function runHttpWhoami(
   // A4: stamp the origin triple on this remote read (fail-open to 2-part when unavailable).
   const originSelfHostId = await resolveOriginSelfHostId(deps.lifecycleDeps);
   const client = remoteDaemonClient(deps.clientFactory, host.url, originSelfHostId);
-  const headers = bearerAuthHeaders(bearerResult.token);
+  const headers = bearerResult.headers;
+  const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
 
   try {
-    const infoRes = await client.get<{ installRoot?: string }>("/api/info", { headers });
+    const infoRes = await client.get<{ installRoot?: string }>("/api/info", { headers, redirect });
     const infoStep = classifyStatus(infoRes.status);
     if (infoStep !== "none") {
       emitCrossHostError(host.id, infoStep, `Remote /api/info returned HTTP ${infoRes.status}`, opts.json);
@@ -554,7 +567,7 @@ async function runHttpWhoami(
       return;
     }
 
-    const psRes = await client.get<Array<{ rigId: string; name: string }>>("/api/ps", { headers });
+    const psRes = await client.get<Array<{ rigId: string; name: string }>>("/api/ps", { headers, redirect });
     const psStep = classifyStatus(psRes.status);
     if (psStep !== "none") {
       emitCrossHostError(host.id, psStep, `Remote /api/ps returned HTTP ${psRes.status}`, opts.json);
@@ -625,19 +638,20 @@ async function runFanOutWhoami(opts: WhoamiCliOptions, deps: WhoamiDeps): Promis
         return { host: id, ok: false, failedStep: "remote-command-failed", error: `host ${id} uses transport ${host.transport}; whoami fan-out requires http` };
       }
       const httpHost = host as HttpHostEntry;
-      const bearerResult = resolveRemoteBearer(httpHost);
+      const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
       }
       const client = remoteDaemonClient(deps.clientFactory, httpHost.url, originSelfHostId);
-      const headers = bearerAuthHeaders(bearerResult.token);
+      const headers = bearerResult.headers;
+      const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
       try {
         const { classifyHttpFailedStep: classifyStatus } = await import("../host-registry.js");
-        const infoRes = await client.get<{ installRoot?: string }>("/api/info", { headers });
+        const infoRes = await client.get<{ installRoot?: string }>("/api/info", { headers, redirect });
         if (classifyStatus(infoRes.status) !== "none") {
           return { host: id, ok: false, failedStep: classifyStatus(infoRes.status), error: `HTTP ${infoRes.status}` };
         }
-        const psRes = await client.get<Array<{ rigId: string; name: string }>>("/api/ps", { headers });
+        const psRes = await client.get<Array<{ rigId: string; name: string }>>("/api/ps", { headers, redirect });
         if (classifyStatus(psRes.status) !== "none") {
           return { host: id, ok: false, failedStep: classifyStatus(psRes.status), error: `HTTP ${psRes.status}` };
         }

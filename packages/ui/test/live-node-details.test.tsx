@@ -147,6 +147,16 @@ describe("LiveNodeDetails (slice 25 Overview + Details)", () => {
     expect(context.getByText("320,000")).toBeDefined();
   });
 
+  it("lists Claude's compaction figure beside full-window usage", async () => {
+    mockNodeDetail({ ...NODE_DETAIL, contextUsage: { ...NODE_DETAIL.contextUsage, source: "claude_statusline_json", compactionUsedPercentage: 69 } });
+    renderDetails();
+    fireEvent.click(await screen.findByTestId("live-tab-details"));
+    const context = within(await screen.findByTestId("detail-context-usage"));
+    expect(context.getByText("Claude compaction")).toBeDefined();
+    expect(context.getByText("69% of Claude's auto-compact window")).toBeDefined();
+    expect(context.getByText("42%")).toBeDefined();
+  });
+
   it("labels counts-only runner facts without inventing a context percentage", async () => {
     mockNodeDetail({ ...NODE_DETAIL, contextUsage: { availability: "unknown", reason: "window_capacity_unknown", source: "runner_reported",
       usedPercentage: null, remainingPercentage: null, contextWindowSize: null, totalInputTokens: 1000, totalOutputTokens: 100,

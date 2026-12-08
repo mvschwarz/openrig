@@ -23,7 +23,8 @@ interface Lease {
   config?: TypingGuardConfig;
   humanEpoch: number;
   inputFrame?: string;
-  staged?: { text: string; collapsedPaste: string | null };
+  /** `pastedAt`: when notePasted saw the paste go in (epoch ms). */
+  staged?: { text: string; collapsedPaste: string | null; pastedAt?: number; noAutomaticResubmit?: boolean };
   /** #2429: the delivery's own check found the paste this guard left unsubmitted, then the adapter submitted it. */
   ownLeftover?: "recognized" | "submitted";
   /** A lifecycle lease at queue-only: each write is checked as draft-aware, without draft-aware's lifecycle refusal. */
@@ -63,6 +64,10 @@ export interface TypingGuardConfig extends TypingGuardSettings { revision: strin
 const DEFAULT_GUARD: TypingGuardConfig = { mode: "off", revision: "legacy-off" };
 /** How long the guard waits before reading again an input it couldn't read right after its own paste or Enter (#2429). */
 const OWN_INPUT_REREAD_MS = 300;
+/** How long the guard keeps re-reading its own paste before refusing the Enter: the life of the `paste again to expand`
+ *  hint that replaces Claude's mode bar after a large paste (Claude Code's own timer clears it 8 s later). A notice the
+ *  reader doesn't know beside the hint leaves the input unreadable until then (#2429). */
+const OWN_PASTE_REREAD_LIMIT_MS = 8000;
 /** Right before an automatic paste, the empty input is read once more after this wait: a draft typed (or redrawn by the
  *  agent's TUI) since the first read is seen before the paste, not after it, where nothing is removed (#2447, #3076). */
 const PASTE_SETTLE_MS = 300;
@@ -153,6 +158,8 @@ export class SeatDeliveryGuard {
    *  is attached; a rejection when that can't be known. */
   private inputActivity?: (target: GuardTarget) => Promise<number | null>;
   private inputAbsent?: (target: GuardTarget) => Promise<boolean>;
+  /** Leaves the tmux mode a seat's pane is in (copy mode, say), through the seat's address: the exit deliver() uses. */
+  private leaveMode?: (target: GuardTarget) => Promise<unknown>;
   private readonly hasModeConfig: boolean;
 
   constructor(
@@ -164,10 +171,11 @@ export class SeatDeliveryGuard {
   }
 
   attachInputInspection(inspect: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>, absent: (target: GuardTarget) => Promise<boolean>,
-    activity?: (target: GuardTarget) => Promise<number | null>): void {
+    activity?: (target: GuardTarget) => Promise<number | null>, leaveMode?: (target: GuardTarget) => Promise<unknown>): void {
     this.inspectInput = inspect;
     this.inputAbsent = absent;
     this.inputActivity = activity;
+    this.leaveMode = leaveMode;
   }
 
   /** Startup-only, before exposing routes or starting writers. A stopped operation cannot
@@ -235,6 +243,18 @@ export class SeatDeliveryGuard {
 
   maybeTarget(name: string): GuardTarget | null { return this.resolve(name); }
 
+  /** When the seat's recent-client-activity hold ends (epoch ms): the same quiet window the paste checks
+   *  (quietBeforePaste), for a caller timing its next try past it. Null when no writable client is attached, the seat
+   *  isn't known, or no activity reader is attached; undefined when tmux can't report it, which a caller treats as no
+   *  wait (the guard still decides at the paste). */
+  async inputQuietUntil(name: string): Promise<number | null | undefined> {
+    const target = this.resolve(name);
+    if (!target || !this.inputActivity) return null;
+    const at = await this.inputActivity(target).catch(() => undefined);
+    if (at === undefined) return undefined;
+    return at === null ? null : at + CLIENT_ACTIVITY_PRECISION_MS + INPUT_QUIET_MS;
+  }
+
   target(name: string): GuardTarget {
     const target = this.resolve(name);
     if (!target) throw new DeliveryGuardError("guard_target_unknown", `Cannot establish managed input target ${name}; no input written.`);
@@ -264,7 +284,8 @@ export class SeatDeliveryGuard {
 
   /** `actor` is the requesting seat, or null for a request without a seat identity: that change applies the same way and
    *  the preference and its audit row record UNATTRIBUTED_GUARD_ACTOR. */
-  async set(nodeId: string, value: unknown, actor: string | null, reason: string, timeoutMs = 2000): Promise<GuardPreference> {
+  async set(nodeId: string, value: unknown, actor: string | null, reason: string, timeoutMs = 2000,
+    onHoldReleased?: () => void): Promise<GuardPreference> {
     const recordedActor = actor ?? UNATTRIBUTED_GUARD_ACTOR;
     if (!recordedActor.trim() || !reason.trim()) throw new DeliveryGuardError("guard_reason_required", "Actor and reason are required.");
     const at = new Date().toISOString();
@@ -295,14 +316,20 @@ export class SeatDeliveryGuard {
       return { change, desired };
     })();
     const activation = this.serial(nodeId, async () => {
-      this.db.transaction(() => {
+      return this.db.transaction(() => {
+        // Read the effective transition under the lease, not the caller's earlier snapshot.
+        const releasedHold = this.configuration(nodeId).effective.mode === "hold" && desired.mode !== "hold";
         // Later requests are serialized too. Apply each accepted transition, in order.
         this.db.prepare("UPDATE seat_delivery_guards SET effective = ? WHERE node_id = ?").run(Number(desired.mode !== "off"), nodeId);
         if (this.hasModeConfig) this.db.prepare("UPDATE seat_delivery_guards SET effective_config=? WHERE node_id=?").run(JSON.stringify(desired), nodeId);
         this.db.prepare("UPDATE seat_delivery_guard_changes SET effective_at = ? WHERE id = ?")
           .run(new Date().toISOString(), change);
+        return releasedHold;
       })();
     });
+    // The notification follows the effective transition, even if this request returned pending. It runs outside the
+    // lease, and its failure cannot change the saved preference. Concurrent requests for one release notify once.
+    if (onHoldReleased) void activation.then(released => { if (released) onHoldReleased(); }).catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([activation, new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
@@ -413,8 +440,12 @@ export class SeatDeliveryGuard {
   /** Multi-seat restore takes leases in stable order before any rig mutation.
    * Nested per-seat launch joins these leases; it must not reacquire them.
    * `custodyIds` are seats the operation only records (metadata, never input): they get a custody lease in the same sorted
-   * pass, so a paused or draft-aware seat isn't refused and its mode, draft and binding stay as they are. */
-  async lifecycle<T>(nodeIds: string[], fn: () => Promise<T>, custodyIds: readonly string[] = []): Promise<T> {
+   * pass, so a paused or draft-aware seat isn't refused and its mode, draft and binding stay as they are.
+   * `draftChecked`: managed compaction's writes (preparation, /compact, restore) go to a live seat through draft-aware's
+   * own write checks, so a draft-aware seat isn't refused for being active; a draft or an unreadable input still holds each
+   * write. Launch, snapshot restore and runtime switch don't pass it and keep the refusal. */
+  async lifecycle<T>(nodeIds: string[], fn: () => Promise<T>, custodyIds: readonly string[] = [],
+    { draftChecked = false }: { draftChecked?: boolean } = {}): Promise<T> {
     const writing = new Set(nodeIds);
     const ids = [...new Set([...nodeIds, ...custodyIds])].sort();
     const acquire = async (index: number): Promise<T> => {
@@ -423,7 +454,7 @@ export class SeatDeliveryGuard {
       if (this.ownsLifecycle(id)) return acquire(index + 1);
       return this.leased(id, async () => {
         const lease = this.scope.getStore()!.get(id)!;
-        if (lease.config?.mode === "draft-aware" && !lease.queueOnlyLifecycle) {
+        if (lease.config?.mode === "draft-aware" && !lease.queueOnlyLifecycle && !draftChecked) {
           // Only a positively absent input may receive fresh startup/resume writes.
           // An active protected seat requires an explicit guard mode change first.
           const absent = !lease.target.pane || await this.inputAbsent?.(lease.target) === true;
@@ -526,11 +557,28 @@ export class SeatDeliveryGuard {
     };
     const unknown = (reading: ComposerInput | null) => new DeliveryGuardError("draft_input_unknown", "The current input cannot be read. Automatic delivery is held.", inputReadDiagnostic("draft-aware", reading));
     let input = await read();
-    // Claude may still be redrawing this lease's own paste: one bounded re-read before refusing its Enter.
-    if (submit && lease.staged && (!input || input.state === "unknown")) { await this.sleep(OWN_INPUT_REREAD_MS); input = await read(); }
+    // A pane left in a tmux mode (copy mode, after a person scrolled back) shows no input to read, and that's no sign of a
+    // draft. deliver() leaves every mode before it types (#331); leave it here first, the same way, so the input is read
+    // as it is (#4272). Before a paste, not while a writable client is active: the person may still be scrolling, and the
+    // paste boundary would hold on that same activity, so leaving would only lose their place. At the Enter step for this
+    // lease's own paste, leaving completes the delivery, and the Enter still needs the input to hold exactly that text, so
+    // the mode is left there regardless; otherwise the paste would be stranded. A mode that can't be left still reads
+    // unknown and holds, as before.
+    if (input?.state === "unknown" && input.unknownReason === "pane_in_mode" && this.leaveMode) {
+      if (!(submit && lease.staged)) await this.assertClientsQuiet(target);
+      await this.leaveMode(target).catch(() => undefined);
+      input = await read();
+    }
+    // Claude may still be redrawing this lease's own paste, or showing its paste hint: bounded re-reads before refusing
+    // its Enter. Each read checks this lease again, so input from a person through OpenRig still ends the wait.
+    let rereads = 0;
+    for (let waited = 0; submit && lease.staged && (!input || input.state === "unknown") && waited < OWN_PASTE_REREAD_LIMIT_MS; waited += OWN_INPUT_REREAD_MS) {
+      await this.sleep(OWN_INPUT_REREAD_MS); input = await read(); rereads++;
+    }
     if (!input || input.state === "unknown") {
       // No Enter was sent, so the paste stays there unsubmitted, and the next delivery may recognize it as OpenRig's.
-      if (submit && lease.staged) this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
+      if (submit && lease.staged && !lease.staged.noAutomaticResubmit)
+        this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
       throw unknown(input);
     }
     if (leftover === "recognize" && !submit && this.ownsLeftover(target, input)) { lease.ownLeftover = "recognized"; return; }
@@ -564,6 +612,15 @@ export class SeatDeliveryGuard {
         && lease.inputFrame === input.frame && ownCollapsedPaste(input, lease.staged.text);
       const label = late ? COMPOSER_COLLAPSED_PASTE_PATTERN.exec(late) : null;
       const collapsed = !!late && !(label && label[1] === undefined);
+      // Past the first re-read, a late counted label could be a person's own paste of the same line count, typed at the
+      // terminal where no OpenRig input shows it. It's ours only if no writable client was active since our paste;
+      // otherwise the paste stays, recorded as a leftover, with no Enter.
+      if (collapsed && rereads > 1 && await this.clientActiveSince(target, lease.staged!.pastedAt)) {
+        if (!lease.staged!.noAutomaticResubmit)
+          this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged! });
+        throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't confirm the collapsed paste is still its own: a terminal client was active since it was pasted. Automatic delivery is held.",
+          inputReadDiagnostic("draft-aware", input, "client_activity_since_paste"));
+      }
       const owned = lease.staged && (composerContainsOwnedText(input, lease.staged.text)
         || !!collapsed || !!lease.staged.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === lease.staged.collapsedPaste);
       if (!owned) throw new DeliveryGuardError("draft_input_changed", "The input no longer contains only this delivery's staged text. Enter was not sent.");
@@ -593,17 +650,7 @@ export class SeatDeliveryGuard {
    *  submitted or deleted; that isn't a guarantee for every interleaving (#3076). */
   private async quietBeforePaste(target: GuardTarget, read: () => Promise<ComposerInput | null>,
     unknown: (reading: ComposerInput | null) => DeliveryGuardError): Promise<ComposerInput> {
-    const quiet = async () => {
-      if (!this.inputActivity) return;
-      const last = await this.inputActivity(target).then(at => ({ at }), () => null);
-      // Its own diagnostic: a caller keeps the last one it was given, which would otherwise be an earlier refusal's.
-      if (!last) throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't read the recent activity of the seat's terminal clients. Automatic delivery is held; nothing was pasted.",
-        inputReadDiagnostic("draft-aware", null, "client_activity_unavailable"));
-      // tmux reports whole seconds: activity at N.999 s reads as N, so the quiet window counts from the end of that second.
-      if (last.at !== null && Date.now() - (last.at + CLIENT_ACTIVITY_PRECISION_MS) < INPUT_QUIET_MS) {
-        throw new DeliveryGuardError("draft_input_busy", "A writable client of this seat had recent activity. Automatic delivery is held; nothing was pasted.");
-      }
-    };
+    const quiet = () => this.assertClientsQuiet(target);
     await quiet();
     await this.sleep(PASTE_SETTLE_MS);
     const again = await read();
@@ -611,6 +658,30 @@ export class SeatDeliveryGuard {
     if (again.state !== "empty") throw new DeliveryGuardError("draft_input_busy", "The input changed just before the paste. Automatic delivery is held; nothing was pasted.");
     await quiet();
     return again;
+  }
+
+  /** No writable client of the seat had activity within the quiet window. A time tmux can't report holds as unreadable;
+   *  recent activity holds as busy. With no activity reader, there's nothing to check. */
+  private async assertClientsQuiet(target: GuardTarget): Promise<void> {
+    if (!this.inputActivity) return;
+    const last = await this.inputActivity(target).then(at => ({ at }), () => null);
+    // Its own diagnostic: a caller keeps the last one it was given, which would otherwise be an earlier refusal's.
+    if (!last) throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't read the recent activity of the seat's terminal clients. Automatic delivery is held; nothing was pasted.",
+      inputReadDiagnostic("draft-aware", null, "client_activity_unavailable"));
+    // tmux reports whole seconds: activity at N.999 s reads as N, so the quiet window counts from the end of that second.
+    if (last.at !== null && Date.now() - (last.at + CLIENT_ACTIVITY_PRECISION_MS) < INPUT_QUIET_MS) {
+      throw new DeliveryGuardError("draft_input_busy", "A writable client of this seat had recent activity. Automatic delivery is held; nothing was pasted.");
+    }
+  }
+
+  /** Whether a writable client of the seat was active since `since` (epoch ms). tmux reports whole seconds, so activity
+   *  in that second counts, and so does a time tmux can't report or a paste time that wasn't seen. With no activity
+   *  reader, as before a paste, there's nothing to check. */
+  private async clientActiveSince(target: GuardTarget, since: number | undefined): Promise<boolean> {
+    if (!this.inputActivity) return false;
+    if (since === undefined) return true;
+    const last = await this.inputActivity(target).then(at => ({ at }), () => null);
+    return !last || (last.at !== null && last.at + CLIENT_ACTIVITY_PRECISION_MS >= since);
   }
 
   /** A leftover paste is OpenRig's only while it's exactly there: the same occupant, no person's input through OpenRig
@@ -633,12 +704,12 @@ export class SeatDeliveryGuard {
     this.scope.getStore()!.get(target.nodeId)!.staged = { text, collapsedPaste: null };
   }
 
-  async notePasted(name: string, text: string): Promise<void> {
+  async notePasted(name: string, text: string, noAutomaticResubmit?: boolean): Promise<void> {
     try {
       if (!this.needsInputCheck(name)) return;
       const target = this.target(name);
       const lease = this.scope.getStore()!.get(target.nodeId)!;
-      lease.staged = { text, collapsedPaste: null };
+      lease.staged = { text, collapsedPaste: null, pastedAt: Date.now(), noAutomaticResubmit };
       const input = await this.inspectInput?.(target, lease.inputFrame ? { text, frame: lease.inputFrame } : undefined).catch(() => null) ?? null;
       if (input) lease.staged.collapsedPaste = ownCollapsedPaste(input, text);
     } catch { /* Observation cannot turn a completed paste into a claimed no-write failure. */ }
@@ -726,11 +797,16 @@ export function resolveGuardTarget(db: Database.Database, name: string): GuardTa
   return target;
 }
 
-/** An external-CLI seat's newest occupant generation by its external session name, which resolveGuardTarget's address
- *  rules don't match: the one unarchived external_cli binding with that name, else null (none or several). */
-export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
-  const rows = db.prepare(`SELECT (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
+/** An external-CLI seat by its external session name, which resolveGuardTarget's address rules don't match: the one
+ *  unarchived external_cli binding with that name (its node and newest occupant generation), else null (none or several). */
+export function resolveExternalCliNode(db: Database.Database, name: string): { nodeId: string; occupant: string | null } | null {
+  const rows = db.prepare(`SELECT b.node_id AS nodeId, (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
     FROM bindings b JOIN nodes n ON n.id=b.node_id JOIN rigs r ON r.id=n.rig_id
-    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ occupant: string | null }>;
-  return rows.length === 1 ? rows[0]!.occupant : null;
+    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ nodeId: string; occupant: string | null }>;
+  return rows.length === 1 ? rows[0]! : null;
+}
+
+/** An external-CLI seat's newest occupant generation by its external session name (see resolveExternalCliNode). */
+export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
+  return resolveExternalCliNode(db, name)?.occupant ?? null;
 }

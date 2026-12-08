@@ -26,6 +26,8 @@ import type { BootstrapOrchestrator } from "./bootstrap-orchestrator.js";
 import type { EventBus } from "./event-bus.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { KernelBootTracker } from "./kernel-boot-tracker.js";
+import { probeInterruptedKernelRestore, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
+import type { SessionProbe } from "../adapters/tmux.js";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 
@@ -64,7 +66,8 @@ export interface KernelBootDeps {
   /** Restore the existing kernel rig the way `rig up kernel --existing` does. Called only for a
    *  kernel a reboot or crash left down (see `classifyManagedKernel`); resolves to the errors that
    *  kept it from restoring, if any. Without it, an existing kernel is skipped as before. */
-  restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>;
+  restoreLostKernel?: (rigId: string, interrupted?: InterruptedKernelRestore) => Promise<{ errors: string[] }>;
+  probeKernelSession?: (name: string) => Promise<SessionProbe>;
   /** The sessions this start's reconcile marked detached. Only a kernel it found down is restored; one already detached
    *  before this start stays down. */
   detachedAtStart?: ReadonlySet<string>;
@@ -111,6 +114,7 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   // the builtin path stays out of the way.
   if (kernelAlreadyManaged(deps.rigRepo)) {
     const managed = classifyManagedKernel(deps.rigRepo, deps.sessionRegistry, deps.detachedAtStart);
+    let interruptedDetail: string | undefined;
     if (managed.kind === "lost" && deps.restoreLostKernel) {
       // Startup reconcile found none of its seats running and marked them detached: a reboot or
       // crash took it down, not `rig down` (which marks them exited). Bring it back as it was.
@@ -118,12 +122,42 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
       tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true });
       return tracker;
     }
-    log("info", `kernel-boot: kernel rig already managed (${managed.kind}); skipping builtin boot`);
+    if ((managed.kind === "unknown" || managed.kind === "stale" || managed.kind === "live") && kernels.length === 1
+      && deps.restoreLostKernel && deps.probeKernelSession) {
+      const rigId = kernels[0]!.id;
+      const interrupted = await probeInterruptedKernelRestore(deps.eventBus.db, deps.rigRepo, deps.sessionRegistry,
+        rigId, deps.probeKernelSession);
+      if (interrupted.kind === "ready" && managed.kind !== "live") {
+        const seats = deps.rigRepo.getRig(rigId)?.nodes.map(node => node.logicalId) ?? [];
+        log("info", `kernel-boot: continuing interrupted automatic restore ${interrupted.attempt.attemptId}`);
+        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted.attempt), seats, { existingRestore: true });
+        return tracker;
+      }
+      if (interrupted.kind !== "none") {
+        const reason = interrupted.kind === "ready" ? "startup found a kernel seat still running" : {
+          progress_changed: "the recorded restore progress changed",
+          seats_changed: "the recorded seats or occupants changed",
+          terminal_present: "a recorded tmux session still exists",
+          terminal_unconfirmed: "tmux could not confirm session absence",
+        }[interrupted.reason];
+        const next = managed.kind === "live" || (interrupted.kind === "blocked" && interrupted.reason === "terminal_present")
+          ? "To recover one stopped seat while others run, start with: rig launch kernel <logical id> --plan"
+          : "Check the current seats with: rig ps --nodes -A";
+        const attemptId = interrupted.kind === "ready" ? interrupted.attempt.attemptId : interrupted.attemptId;
+        interruptedDetail = `Interrupted kernel restore ${attemptId} could not continue because ${reason}. ${next}`;
+      }
+    }
+    log("info", `kernel-boot: ${interruptedDetail ?? `kernel rig already managed (${managed.kind}); skipping builtin boot`}`);
     // A stale kernel stays down on purpose; say why and how to bring it back (`rig start` prints it).
-    tracker.setSkipped(managed.kind === "stale"
+    tracker.setSkipped(interruptedDetail ?? (managed.kind === "stale"
       ? "kernel rig already managed; it was already down before this daemon start, so it was not restored. Bring it back with: rig up kernel --existing"
-      : "kernel rig already managed", recordedVariant);
-    if (managed.kind === "live") tracker.observeManagedKernel();
+      : "kernel rig already managed"), recordedVariant);
+    // A kernel whose seats are known (running, stopped with `rig down`, or already down before this start)
+    // is reported from those seats once they are up, including after `rig up kernel --existing`. One this
+    // start can't classify (`unknown`, such as a restore already launching) keeps the skip as before.
+    if (managed.kind === "live" || managed.kind === "stopped" || managed.kind === "stale") {
+      tracker.observeManagedKernel("kernel rig already managed", managed.kind === "live" ? interruptedDetail : undefined);
+    }
     return tracker;
   }
 

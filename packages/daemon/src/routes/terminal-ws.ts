@@ -1,6 +1,8 @@
 import type { Hono } from "hono";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
+import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { REMOTE_TERMINAL_CLOSE, REMOTE_TERMINAL_OPEN_TIMEOUT_MS, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
 import {
   TerminalBrokerRegistry,
   type BrokerTmux,
@@ -10,6 +12,97 @@ import {
 
 const MAX_EARLY_TERMINAL_FRAMES = 32;
 const MAX_EARLY_TERMINAL_FRAME_BYTES = 256 * 1024;
+
+type RelaySocket = { send(data: string | Uint8Array): void; close(code: number, reason: string): void };
+// Node's WebSocket client (undici) takes handshake headers in its WebSocketInit, an undici extension the DOM type omits.
+type ClientSocket = WebSocket;
+const openClientSocket = (url: string, headers: Record<string, string>): ClientSocket =>
+  new (WebSocket as unknown as new (url: string, init: { headers: Record<string, string> }) => ClientSocket)(url, { headers });
+
+/** A close this side may send for that machine's close: its own when it's a code a server may send, else `unavailable`
+ *  (1005 and 1006 only say the link ended without a close of its own). */
+const relayedClose = (code: number, reason: string): [number, string] =>
+  (code >= 1000 && code <= 1014 && ![1004, 1005, 1006].includes(code)) || (code >= 3000 && code <= 4999)
+    ? [code, reason] : [REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"];
+
+/** A terminal on a registered machine: this socket's frames pass to and from that machine's own terminal socket unchanged.
+ *  Frames sent before that socket opens wait, bounded as a local terminal's do. Every way this ends (a confirmed refusal, an
+ *  upstream that errors without closing, which undici does for a failed upgrade, an upgrade that isn't answered within its
+ *  bound, its own close, or this side closing) goes through one settle: the client's socket closes once and no upstream,
+ *  timer or queued input is kept. */
+function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, deps: RemoteTerminalDeps) {
+  let upstream: ClientSocket | null = null;
+  let client: RelaySocket | null = null;
+  let settled = false;
+  let openTimer: ReturnType<typeof setTimeout> | null = null;
+  const waiting: string[] = [];
+  let waitingBytes = 0;
+  const settle = (code: number | null, reason: string) => {
+    if (settled) return;
+    settled = true;
+    if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+    waiting.length = 0;
+    waitingBytes = 0;
+    const up = upstream;
+    upstream = null;
+    try { up?.close(); } catch { /* already closing */ }
+    if (code !== null) { try { client?.close(code, reason); } catch { /* already closed */ } }
+  };
+  return {
+    async onOpen(_evt: unknown, ws: RelaySocket) {
+      client = ws;
+      try {
+        const reach = await remoteTerminalReach(hostId, session, deps);
+        if (settled) return;
+        if (!reach.ok) console.warn(`[terminal] ${session} on ${hostId}: ${reach.why}. ${reach.detail}`);
+        // A confirmed outcome stops here. A check with no usable answer still lets the real attempt decide.
+        if (!reach.ok && !reach.open) { settle(REMOTE_TERMINAL_CLOSE[reach.why], reach.why); return; }
+        const target = reach.ok ? reach : reach.open!;
+        let socket: ClientSocket;
+        try {
+          socket = (deps.openSocket ?? openClientSocket)(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
+            { ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}), ...(target.headers ?? {}) });
+        } catch {
+          console.warn(`[terminal] ${session} on ${hostId}: invalid-entry. The terminal socket for that machine couldn't be opened from its registry entry.`);
+          settle(REMOTE_TERMINAL_CLOSE["invalid-entry"], "invalid-entry");
+          return;
+        }
+        socket.binaryType = "arraybuffer";
+        upstream = socket;
+        // That machine answered its check; an upgrade it never answers would otherwise wait on the client's own header timeout.
+        openTimer = setTimeout(() => { settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"); }, deps.openTimeoutMs ?? REMOTE_TERMINAL_OPEN_TIMEOUT_MS);
+        socket.onopen = () => {
+          if (openTimer) { clearTimeout(openTimer); openTimer = null; }
+          while (waiting.length > 0 && socket.readyState === socket.OPEN) socket.send(waiting.shift()!);
+          waitingBytes = 0;
+        };
+        socket.onmessage = (event) => {
+          try { ws.send(typeof event.data === "string" ? event.data : new Uint8Array(event.data as ArrayBuffer)); } catch { /* closed socket */ }
+        };
+        socket.onerror = () => { settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"); };
+        socket.onclose = (event) => { settle(...relayedClose(event.code, event.reason)); };
+      } catch {
+        settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable");
+      }
+    },
+
+    onMessage(evt: { data: unknown }) {
+      if (settled) return;
+      const data = typeof evt.data === "string" ? evt.data : "";
+      if (!data) return;
+      if (upstream && upstream.readyState === upstream.OPEN) { upstream.send(data); return; }
+      const bytes = Buffer.byteLength(data, "utf8");
+      if (waiting.length >= MAX_EARLY_TERMINAL_FRAMES || waitingBytes + bytes > MAX_EARLY_TERMINAL_FRAME_BYTES) {
+        settle(1009, "terminal input before ready exceeded buffer limit");
+        return;
+      }
+      waiting.push(data);
+      waitingBytes += bytes;
+    },
+
+    onClose() { settle(null, ""); },
+  };
+}
 
 /** Terminal bearer authentication; server.ts applies the shared browser boundary before this route. */
 export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
@@ -27,24 +120,20 @@ export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
   };
 }
 
-/** With the web UI off the WebSocket is not registered, but this same guard still runs in front of the HTTP
- *  terminal routes it matched before (GET /api/terminal/views, /preview, /status), so their behaviour is unchanged. */
-export function registerTerminalAuthOnly(app: Hono, opts: { bearerToken: string | null }): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (app as any).get("/api/terminal/:sessionName", terminalAuthMiddleware(opts));
-}
-
+/** Registers the terminal route. Returns its shutdown cleanup: once the daemon's WebSocket clients are closed, it awaits
+ *  every broker's teardown (a pipe still opening, a viewer's detach still finishing), and no new terminal starts. */
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: Parameters<typeof import("@hono/node-ws").createNodeWebSocket>[0] extends { app: infer _A } ? never : never,
-  opts: { bearerToken: string | null; fixedGeometry?: () => boolean },
-): void;
+  opts: { bearerToken: string | null; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
+): () => Promise<void>;
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: (createHandler: (c: unknown) => unknown) => unknown,
-  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean },
-): void {
+  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
+): () => Promise<void> {
   const terminalAuth = terminalAuthMiddleware(opts);
+  let shuttingDown = false;
 
   // One daemon-owned broker registry shared across every WebSocket connection,
   // created lazily from the first connection's tmux adapter (a daemon
@@ -65,6 +154,20 @@ export function registerTerminalWs(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (upgradeWebSocket as any)((c: any) => {
       const sessionName = c.req.param("sessionName")!;
+      // `?geometry=1` opts this viewer in to the pane's size, sent as a BINARY frame holding UTF-8 JSON
+      // `{"type":"geometry","cols":N,"rows":M}`. Terminal output is always a text frame, so the two can't be confused.
+      // Without the flag, the frames on this socket are unchanged.
+      const wantsGeometry = c.req.query("geometry") === "1";
+      // `?host=<id>`: that seat is on a registered machine, so its own daemon serves this terminal through the relay.
+      const hostParam = typeof c.req.query("host") === "string" ? c.req.query("host").trim() : "";
+      if (hostParam && !resolvesToLocalHost(hostParam)) {
+        return remoteTerminalRelay(hostParam, sessionName, wantsGeometry, {
+          loadRegistry: c.get("hostRegistryLoader") as RemoteTerminalDeps["loadRegistry"],
+          fetchImpl: c.get("remoteFetchImpl") as typeof fetch | undefined,
+          openTimeoutMs: opts.remoteOpenTimeoutMs,
+          openSocket: c.get("remoteSocketImpl") as RemoteTerminalDeps["openSocket"],
+        });
+      }
       let broker: TerminalSessionBroker | null = null;
       let subscriber: TerminalSubscriber | null = null;
       // The WebSocket can close DURING the async attach (before the broker
@@ -82,8 +185,10 @@ export function registerTerminalWs(
 
       const handleFrame = async (data: string): Promise<void> => {
         if (!broker) return;
+        let msg: Record<string, unknown>;
+        try { msg = JSON.parse(data) as Record<string, unknown>; }
+        catch { return; } // Malformed frames are not input attempts.
         try {
-          const msg = JSON.parse(data) as Record<string, unknown>;
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await broker.input({ type: "keys", keys: msg.keys as string[] });
           } else if (msg.type === "text" && typeof msg.text === "string") {
@@ -97,11 +202,17 @@ export function registerTerminalWs(
           // FR-7: there is intentionally NO resize branch. The broker owns the
           // fixed canonical geometry; a client-driven resize is ignored so
           // multiple viewers cannot shrink the shared pane.
-        } catch { /* ignore malformed frames */ }
+        } catch (error) {
+          const reason = (error as { code?: unknown })?.code;
+          const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
+          // Terminal frames are text, written directly by every viewer. Report to this sender only, without echoing input.
+          try { subscriber?.send(`\r\n[OpenRig: terminal input was not sent (${code}).]\r\n`); } catch { /* disconnected */ }
+        }
       };
 
       return {
-        async onOpen(_evt: unknown, ws: { send(data: string): void; close(code: number, reason: string): void }) {
+        async onOpen(_evt: unknown, ws: { send(data: string | Uint8Array): void; close(code: number, reason: string): void }) {
+          if (shuttingDown) { closed = true; ws.close(1001, "daemon shutting down"); return; }
           const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
           if (!tmux) { ws.close(1011, "tmux adapter unavailable"); return; }
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
@@ -110,6 +221,11 @@ export function registerTerminalWs(
             send: (data: string) => { try { ws.send(data); } catch { /* closed socket */ } },
             close: (code: number, reason: string) => { try { ws.close(code, reason); } catch { /* already closed */ } },
           };
+          if (wantsGeometry) {
+            sub.geometry = (cols: number, rows: number) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "geometry", cols, rows }))); } catch { /* closed socket */ }
+            };
+          }
           subscriber = sub;
           let b: TerminalSessionBroker;
           try {
@@ -166,4 +282,9 @@ export function registerTerminalWs(
       };
     }),
   );
+
+  return async () => {
+    shuttingDown = true;
+    await registry?.dispose();
+  };
 }

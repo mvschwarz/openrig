@@ -2,37 +2,52 @@
 // startup_status=attention_required. Managed writer + append-only audit.
 
 import type Database from "better-sqlite3";
-import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
+import { CLAUDE_RESUME_ROTATION_COLUMNS, claudeResumeRotation, codexResumeRotation, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import { latestHookPermissionPending, latestHookWaitsOnPerson, type AgentActivityStore } from "./agent-activity-store.js";
 import type { AgentActivity, SeatIdentityVerdict } from "./types.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import { classifyPaneRuntimeMatch } from "./seat-identity-reconciler.js";
+import { classifyPaneRuntimeMatch, tmuxUnavailableIdentity } from "./seat-identity-reconciler.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses } from "./native-process-lineage.js";
+import { nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
+import type { HarnessLaunchResult } from "./runtime-adapter.js";
 
 type PaneIdentityTmux = Pick<TmuxAdapter, "listPanes" | "getPanePid" | "getPaneCommand">;
 type ProcessRow = NativeProcessRow;
+type LaunchedExecutable = Extract<HarnessLaunchResult, { ok: true }>["launchedExecutable"];
 
 export type PaneIdentityReconcileResult =
   /** `nativeProcess`: the native runtime process the check matched, when it matched one (Codex, an exact-resume
    *  Claude). A caller that holds an earlier proof of a process compares against it (#1524). */
   | { ok: true; pane: string; pid: number; command: string | null; nativeProcess?: { pid: number; startedAt?: string } }
-  | { ok: false; detail: string };
+  | { ok: false; reason: "tmux_unavailable" | "identity_unverified"; detail: string };
 
 /** The rotation recorded with the node's current stored token, when the caller is checking that
- *  stored token (#1077). Exact-resume callers pass the rotation they mean to accept, if any. */
-function storedRotation(db: Database.Database, nodeId: string, expectedToken: string): ClaudeResumeRotation | null {
+ *  stored token (#1077; #3484 for Codex). Exact-resume callers pass the rotation they mean to accept, if any. */
+function storedRotation(db: Database.Database, nodeId: string, expectedToken: string, runtime: "claude-code" | "codex" = "claude-code"): ClaudeResumeRotation | null {
   try {
     const row = db.prepare(
       `SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
     ).get(nodeId) as Parameters<typeof claudeResumeRotation>[0];
-    return row?.resume_token === expectedToken ? claudeResumeRotation(row) : null;
+    if (row?.resume_token !== expectedToken) return null;
+    return runtime === "codex" ? codexResumeRotation(row) : claudeResumeRotation(row);
   } catch { return null; }
+}
+
+/** The node's current stored Codex conversation and the rotation recorded with it, read from one row. `null` when the node
+ *  has no stored conversation (no row, or a NULL token: an empty string is a stored value and a record); `"unreadable"`
+ *  when the row cannot be read. */
+function storedCodexRecord(db: Database.Database, nodeId: string): { token: string; rotation: ClaudeResumeRotation | null } | null | "unreadable" {
+  try {
+    const row = db.prepare(
+      `SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
+    ).get(nodeId) as Parameters<typeof claudeResumeRotation>[0] | undefined;
+    return row && row.resume_token !== null && row.resume_token !== undefined ? { token: row.resume_token, rotation: codexResumeRotation(row) } : null;
+  } catch { return "unreadable"; }
 }
 
 /** Data from a pane, a process or the seat's record is printed with control characters replaced, so it cannot move the
@@ -67,6 +82,7 @@ async function describeLineageFailure(input: {
   listProcesses?: NativeProcessLister;
   expectedToken: string | null;
   rotation: ClaudeResumeRotation | null;
+  launchedExecutable?: LaunchedExecutable;
   /** The check required a resume (`requireExactResumeLineage`), not just a runtime. */
   exact: boolean;
 }): Promise<string | null> {
@@ -77,10 +93,13 @@ async function describeLineageFailure(input: {
     // One read serves every observation below, so the explanation costs one process-table read. A failed read
     // looks like an empty table (and a missing pane pid like no process), so neither may be reported as an absence.
     const pid = await input.tmux.getPanePid(input.target);
-    const rows = pid ? await Promise.resolve((input.listProcesses ?? listNativeProcesses)()).catch((): NativeProcessRow[] => []) : [];
+    const executable = input.launchedExecutable;
+    const nativeOptions = { selectedExecutable: executable?.path, scriptLaunch: executable?.isScript };
+    const rows = pid ? await Promise.resolve((input.listProcesses ?? (() => listNativeProcesses({
+      frozenExecutable: executable?.path, claudeLaunchPaths: executable?.isScript === true })))()).catch((): NativeProcessRow[] => []) : [];
     if (!pid || !rows.some((row) => row.pid === pid)) return "The pane's process could not be found in the process listing (the listing may have failed), so the runtime could not be verified";
-    const observation = { target: input.target, tmux: input.tmux, listProcesses: () => rows };
-    const passes = input.variant === "codex" ? !!await observeCodexPaneProcess({ ...observation, expectedToken: input.expectedToken, requireResume: input.exact, requireArgv: true })
+    const observation = { target: input.target, tmux: input.tmux, listProcesses: () => rows, ...nativeOptions };
+    const passes = input.variant === "codex" ? !!await observeCodexPaneProcess({ ...observation, expectedToken: input.expectedToken, requireResume: input.exact, requireArgv: true, rotation: input.rotation })
       : input.variant === "claude_conversation" ? !!await observeClaudePaneProcess({ ...observation, expectedToken: input.expectedToken, rotation: input.rotation })
       : input.variant === "claude_runtime" ? !!await observeClaudePaneRuntime(observation)
       : !!(input.expectedToken && findExactNativeResumeProcess(rows, pid, "claude-code", input.expectedToken, input.rotation));
@@ -100,7 +119,8 @@ async function describeLineageFailure(input: {
         : "No process in the pane's process tree names a Claude executable";
     }
     const rejection = input.variant === "claude_runtime" ? { kind: "no_single_process" as const }
-      : explainNativeRejection(rows, pid, input.runtime, input.expectedToken, input.exact, input.rotation);
+      : explainNativeRejection(rows, pid, input.runtime, input.expectedToken, input.exact, input.rotation,
+        executable?.path, executable?.isScript);
     switch (rejection.kind) {
       case "no_single_process": {
         if (input.runtime === "claude-code") {
@@ -122,7 +142,7 @@ async function describeLineageFailure(input: {
       case "other_conversation": return input.runtime === "codex"
         ? `The check read a conversation from the running Codex's launch that does not match the seat's record; ${records}${agree}`
         : `The check read a conversation from the launch of the process it recognised as Claude that does not match the seat's record; ${records}${agree}`;
-      case "rotation_process_mismatch": return "The check read a conversation the recorded rotation covers from the process it recognised as Claude, but it is not the process that rotation recorded";
+      case "rotation_process_mismatch": return `The check read a conversation the recorded rotation covers from the process it recognised as ${runtimeName}, but it is not the process that rotation recorded`;
       case "passes": return "The pane's process could not be verified against the stored conversation";
     }
   } catch { /* the label text below stands */ }
@@ -140,10 +160,13 @@ export async function rebindAndVerifyPaneIdentity(input: {
   runtime: string | null;
   expectedResumeToken?: string | null;
   requireExactResumeLineage?: boolean;
-  /** Exact-resume Claude callers only: a recorded rotation into `expectedResumeToken`, accepted in
-   *  the same per-process check (`findExactNativeResumeProcess`). */
+  /** Exact-resume callers only (Claude's `findExactNativeResumeProcess`; a Codex caller passes its own too, or none): a
+   *  recorded rotation into `expectedResumeToken`, accepted in the same per-process check. An ordinary caller reads the
+   *  stored rotation instead. */
   resumeRotation?: ClaudeResumeRotation | null;
   listProcesses?: NativeProcessLister;
+  /** The executable frozen by this launch, including its script form; never rediscover the launch choice. */
+  launchedExecutable?: LaunchedExecutable;
   /** On a failed process check, read the process table again to say which part failed (default true).
    *  A caller that re-runs the check in a polling loop passes false until the attempt whose text it shows. */
   explainFailure?: boolean;
@@ -151,16 +174,38 @@ export async function rebindAndVerifyPaneIdentity(input: {
   /** Selected-history restore fences its exact launched binding after awaited observations. */
   assertCurrent?: () => boolean;
 }): Promise<PaneIdentityReconcileResult> {
-  const observedAt = (input.now ?? (() => new Date()))().toISOString();
+  // The ordinary Codex check proves a process against the stored conversation the caller read. The stored record is read
+  // here, before the check waits on anything, so that what the check started from, and the rotation its proof uses, are
+  // fixed before any await: a /clear, an operator's token write or a new session row during the waits below is then a
+  // change from this record. `undefined`: a caller without an expected token (it skips both record reads), an exact-resume
+  // caller (which passes its own token and rotation) or a runtime other than Codex; the final comparison does not apply to
+  // those. Otherwise the record, `null` (no stored conversation), or `"unreadable"`.
+  const entryRecord = input.runtime === "codex" && !input.requireExactResumeLineage && input.expectedResumeToken
+    ? storedCodexRecord(input.db, input.nodeId) : undefined;
+  const now = () => (input.now ?? (() => new Date()))().toISOString();
+  let observedAt: string;
   const identityStore = new SeatIdentityStore(input.db);
+  let sessionObserved = false;
+  const unavailable = (error: unknown): PaneIdentityReconcileResult => {
+    const sampledAt = now();
+    if (!input.assertCurrent || input.assertCurrent()) {
+      identityStore.upsert(tmuxUnavailableIdentity({ nodeId: input.nodeId, runtime: input.runtime,
+        sessionName: input.sessionName, observedAt: sampledAt,
+        registeredPane: input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null,
+        db: input.db, retainStopped: !sessionObserved }));
+    }
+    return { ok: false, reason: "tmux_unavailable", detail: `tmux pane identity lookup failed: ${error instanceof Error ? error.message : String(error)}` };
+  };
   let panes: Awaited<ReturnType<PaneIdentityTmux["listPanes"]>>;
   try {
     panes = await input.tmux.listPanes(input.sessionName);
+    observedAt = now();
+    sessionObserved = panes.length > 0;
   } catch (error) {
-    return { ok: false, detail: `tmux pane lookup failed: ${(error as Error).message}` };
+    return unavailable(error);
   }
   if (panes.length !== 1) {
-    if (input.assertCurrent && !input.assertCurrent()) return { ok: false, detail: "Selected seat changed during native proof" };
+    if (input.assertCurrent && !input.assertCurrent()) return { ok: false, reason: "identity_unverified", detail: "Selected seat changed during native proof" };
     const registeredPane = input.sessionRegistry.getBindingForNode(input.nodeId)?.tmuxPane ?? null;
     identityStore.upsert({
       nodeId: input.nodeId,
@@ -173,6 +218,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
     });
     return {
       ok: false,
+      reason: "identity_unverified",
       detail: panes.length === 0
         ? `tmux session '${input.sessionName}' has no attachable pane`
         : `tmux session '${input.sessionName}' has ${panes.length} panes; exact seat pane is ambiguous`,
@@ -180,135 +226,239 @@ export async function rebindAndVerifyPaneIdentity(input: {
   }
 
   const pane = panes[0]!;
+  const unreadablePid = `PID of tmux pane '${printable(pane.id)}' could not be read`;
   let pid: number | null;
   let command: string | null;
   try {
     pid = await input.tmux.getPanePid(pane.id);
+    // The adapter returns null after a read failure. Only the pane listing above proves absence.
+    if (pid === null) return unavailable(unreadablePid);
     command = await input.tmux.getPaneCommand(pane.id);
+    // Runner-backed seats use their own readiness evidence. For them the pane
+    // command can contradict the expected state, but its absence is no signal.
+    if (command === null && (input.runtime === "claude-code" || input.runtime === "codex" || input.runtime === "terminal")) {
+      return unavailable(`foreground command of tmux pane '${printable(pane.id)}' could not be read`);
+    }
+    observedAt = now();
   } catch (error) {
-    return { ok: false, detail: `tmux pane identity lookup failed: ${(error as Error).message}` };
+    return unavailable(error);
   }
   let runtimeMatch = classifyPaneRuntimeMatch(command, input.runtime);
   const normalizedCommand = command?.trim().toLowerCase() ?? "";
+  const commandContradicted = runtimeMatch === "mismatch" && !isShellForeground(normalizedCommand);
   let lineageMatch: ProcessRow | null = null;
+  let paneStartedAt: string | undefined;
   const expectedResumeToken = input.expectedResumeToken ?? null;
   const strictNativeLineage = input.requireExactResumeLineage === true
     && expectedResumeToken !== null
     && (input.runtime === "claude-code" || input.runtime === "codex");
-  const claudeWrapper = pid !== null && input.runtime === "claude-code"
+  const claudeWrapper = input.runtime === "claude-code"
     && runtimeMatch === "mismatch" && isShellForeground(normalizedCommand);
   // A native install may report its version as the pane label. This selects
   // exact process verification; the label itself is never identity evidence.
-  const claudeVersionLabel = pid !== null && input.runtime === "claude-code"
+  const claudeVersionLabel = input.runtime === "claude-code"
     && input.requireExactResumeLineage !== true
     && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(normalizedCommand);
   const claudeProcessProof = claudeWrapper || claudeVersionLabel;
+  let processReadFailure: string | undefined;
+  const processSamples: NativeProcessRow[][] = [];
+  let nativeIdentityChanged = false;
+  let observedNativePanePid: number | null = null;
+  // Keep the existing verifier's two observations, including the positive
+  // process change its null result would otherwise hide.
+  const verifyObservedNative = async (observe: () => ReturnType<typeof observeCodexPaneProcess>) => {
+    const first = await observe();
+    if (!first) return null;
+    const second = await observe();
+    if (second && (first.panePid !== second.panePid || first.paneStartedAt !== second.paneStartedAt
+      || first.process.pid !== second.process.pid || first.process.startedAt !== second.process.startedAt)) nativeIdentityChanged = true;
+    if (!second && processSamples.length >= 2 && observedNativePanePid !== null
+      && nativeProcessIdentityChanged(first, processSamples[processSamples.length - 1]!, observedNativePanePid,
+        input.runtime === "codex" ? "codex" : "claude-code", input.launchedExecutable?.path, input.launchedExecutable?.isScript)) nativeIdentityChanged = true;
+    return second?.fingerprint === first.fingerprint ? second : null;
+  };
+  const listProcesses = async () => {
+    try {
+      const rows = await (input.listProcesses ?? (() => listNativeProcessesOrThrow(claudeProcessProof ? {
+        claudeLaunchPaths: input.launchedExecutable?.isScript === true,
+        frozenExecutable: input.launchedExecutable?.path,
+      } : undefined)))();
+      processSamples.push(rows);
+      return rows;
+    } catch (error) {
+      // The native verifiers fold read failures into null for other callers.
+      processReadFailure = `native process listing failed: ${error instanceof Error ? error.message : String(error)}`;
+      throw error;
+    }
+  };
+  let nativePidUnreadable = false;
+  const observationTmux = {
+    getPanePid: async (target: string) => {
+      const observedPid = await input.tmux.getPanePid(target);
+      observedNativePanePid = observedPid;
+      if (observedPid === null) nativePidUnreadable = true;
+      return observedPid;
+    },
+  };
+  const recheckPane = async () => {
+    try {
+      const currentPanes = await input.tmux.listPanes(input.sessionName);
+      if (currentPanes.length !== 1 || currentPanes[0]?.id !== pane.id) {
+        return { ok: true as const, sameProcess: false };
+      }
+      const currentPid = await input.tmux.getPanePid(pane.id);
+      if (currentPid === null || (currentPid === pid && nativePidUnreadable)) {
+        return { ok: false as const, error: unreadablePid };
+      }
+      return { ok: true as const, sameProcess: currentPid === pid };
+    } catch (error) { return { ok: false as const, error }; }
+  };
   if (input.runtime === "codex") {
     // A shell/Node label describes the wrapper, not the native occupant.
     runtimeMatch = "match";
-    const native = await verifyCodexPaneProcess({ target: pane.id, tmux: input.tmux,
-      listProcesses: input.listProcesses, expectedToken: expectedResumeToken,
-      requireResume: input.requireExactResumeLineage === true, requireArgv: true });
-    const currentPanes = await input.tmux.listPanes(input.sessionName).catch(() => []);
-    const currentPid = await input.tmux.getPanePid(pane.id).catch(() => null);
-    if (native?.panePid === pid && currentPid === pid && currentPanes.length === 1 && currentPanes[0]?.id === pane.id) lineageMatch = native.process;
+    // The ordinary check accepts the stored Codex rotation, as the send guard does; an exact-resume caller passes its own.
+    // The ordinary check's rotation is the one read at entry and nothing read later: an empty or unreadable entry
+    // supplies none.
+    const sampledRotation = !expectedResumeToken ? null
+      : input.requireExactResumeLineage ? input.resumeRotation ?? null
+      : entryRecord && entryRecord !== "unreadable" && entryRecord.token === expectedResumeToken ? entryRecord.rotation : null;
+    const native = await verifyObservedNative(() => observeCodexPaneProcess({ target: pane.id, tmux: observationTmux,
+      listProcesses, expectedToken: expectedResumeToken,
+      requireResume: input.requireExactResumeLineage === true, requireArgv: true, rotation: sampledRotation }));
+    if (processReadFailure) return unavailable(processReadFailure);
+    const current = await recheckPane();
+    if (!current.ok) return unavailable(current.error);
+    // The proof rests on `expectedResumeToken` (the stored conversation the caller read) and on `sampledRotation`. A /clear
+    // that moved the stored conversation or its rotation away from those, before or during the awaits, leaves a proof of a
+    // record the seat no longer holds: publish nothing, as the periodic sweep drops a verdict it can no longer vouch for. The
+    // next check reads the new record. The check fails closed. With an expected token it publishes only when the record
+    // can be read again and its token and rotation are the ones the proof used, whatever the entry read found (a record, no
+    // record, or a failure). A caller without an expected token skips both record reads. An exact-resume caller's token
+    // and rotation are its own, not the stored ones.
+    if (entryRecord !== undefined) {
+      const stored = storedCodexRecord(input.db, input.nodeId);
+      const moved = stored === "unreadable" ? true
+        : stored === null || stored.token !== expectedResumeToken || JSON.stringify(stored.rotation) !== JSON.stringify(sampledRotation);
+      if (moved) return { ok: false, reason: "tmux_unavailable", detail: "The seat's recorded conversation changed while the identity check ran; the check was dropped and nothing was published." };
+    }
+    nativeIdentityChanged ||= !current.sameProcess;
+    if (native?.panePid === pid && current.sameProcess) { lineageMatch = native.process; paneStartedAt = native.paneStartedAt; }
   } else if (claudeProcessProof) {
     // A known token always requires exact proof. Only non-strict, tokenless
-    // shell wrappers may use runtime occupancy; this never proves resume continuity.
+    // wrappers and version labels may use runtime occupancy; this never proves resume continuity.
     runtimeMatch = "match";
-    const observation = { target: pane.id, tmux: input.tmux, listProcesses: input.listProcesses };
+    const observation = { target: pane.id, tmux: observationTmux, listProcesses,
+      selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript };
     const native = expectedResumeToken !== null
-      ? await verifyClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
-        rotation: input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) })
-      : claudeWrapper && !input.requireExactResumeLineage ? await verifyClaudePaneRuntime(observation) : null;
-    const currentPanes = await input.tmux.listPanes(input.sessionName).catch(() => []);
-    const currentPid = await input.tmux.getPanePid(pane.id).catch(() => null);
-    if (native?.panePid === pid && currentPid === pid && currentPanes.length === 1 && currentPanes[0]?.id === pane.id) lineageMatch = native.process;
-  } else if (pid !== null && runtimeMatch === "match" && strictNativeLineage) {
+      ? await verifyObservedNative(() => observeClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
+        rotation: input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
+      : !input.requireExactResumeLineage ? await verifyObservedNative(() => observeClaudePaneRuntime(observation)) : null;
+    if (processReadFailure) return unavailable(processReadFailure);
+    const current = await recheckPane();
+    if (!current.ok) return unavailable(current.error);
+    nativeIdentityChanged ||= !current.sameProcess;
+    if (native?.panePid === pid && current.sameProcess) { lineageMatch = native.process; paneStartedAt = native.paneStartedAt; }
+  } else if (runtimeMatch === "match" && strictNativeLineage) {
+    let rows: NativeProcessRow[];
     try {
-      lineageMatch = findExactNativeResumeProcess(
-        // Full rows (process group, OS executable): the strict finder's launcher rules need them.
-        await (input.listProcesses ?? listNativeProcesses)(),
-        pid,
-        input.runtime,
-        expectedResumeToken!,
-        input.resumeRotation,
-      );
-      if (lineageMatch) {
-        const currentPanes = await input.tmux.listPanes(input.sessionName).catch(() => []);
-        const currentPid = await input.tmux.getPanePid(pane.id).catch(() => null);
-        if (currentPanes.length !== 1 || currentPanes[0]?.id !== pane.id || currentPid !== pid) lineageMatch = null;
-      }
-    } catch {
-      // Missing process evidence is ambiguity, never positive identity.
+      rows = await listProcesses();
+    } catch (error) {
+      return unavailable(processReadFailure ?? error);
+    }
+    // Full rows (process group, OS executable): the strict finder's launcher rules need them.
+    lineageMatch = findExactNativeResumeProcess(rows, pid, input.runtime, expectedResumeToken!, input.resumeRotation);
+    observedAt = now();
+    if (lineageMatch) {
+      const current = await recheckPane();
+      if (!current.ok) return unavailable(current.error);
+      if (!current.sameProcess) { nativeIdentityChanged = true; lineageMatch = null; }
+      else paneStartedAt = rows.find((row) => row.pid === pid)?.startedAt;
     }
   }
   const runtimeAmbiguous = input.runtime === "codex" || claudeProcessProof ? lineageMatch === null : runtimeMatch === "match" && (strictNativeLineage
     ? lineageMatch === null
     : input.runtime === "claude-code" && !normalizedCommand.includes("claude"));
+  // Reuse only the verifier's existing samples. An early null proof can leave
+  // one sample: it can identify another runtime, but cannot prove an idle shell.
+  const nativeRuntime = input.runtime === "codex" ? "codex" : "claude-code";
+  const nativeRotation = (claudeProcessProof || input.runtime === "codex") && !input.requireExactResumeLineage && expectedResumeToken
+    ? storedRotation(input.db, input.nodeId, expectedResumeToken, input.runtime === "codex" ? "codex" : "claude-code") : input.resumeRotation ?? null;
+  const nativeContradicted = nativeIdentityChanged || (lineageMatch === null && (commandContradicted
+    || (processSamples.length > 0 && processSamples.every(rows => nativeProcessContradicts(rows, pid, nativeRuntime,
+      expectedResumeToken, nativeRotation, processSamples.length > 1)))));
   // A community harness's live pane is never proof of which session it runs. Only a session launched for that app
   // counts: the selection recorded on the session being rebound.
   const selected = (input.db.prepare(`SELECT ${sessionCommunityHarnessSelect(input.db, "sessions")} AS community_harness FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1`)
     .get(input.nodeId, input.sessionName) as { community_harness: string | null } | undefined)?.community_harness;
-  const unconfirmed = pid !== null && runtimeMatch !== "mismatch" && !runtimeAmbiguous && !!communityHarnessOf(selected, input.runtime);
+  const unconfirmed = runtimeMatch !== "mismatch" && !runtimeAmbiguous && !!communityHarnessOf(selected, input.runtime);
   const verdict: SeatIdentityVerdict = {
     nodeId: input.nodeId,
-    verdict: pid === null
-      ? "pane_missing"
-      : runtimeMatch === "mismatch" || runtimeAmbiguous
-        ? "mismatch"
-        : unconfirmed ? "unconfirmed" : "verified",
+    verdict: runtimeMatch === "mismatch" || nativeContradicted
+      ? "mismatch"
+      : runtimeAmbiguous || unconfirmed ? "unconfirmed" : "verified",
     evidenceSource: "pane_process",
-    reason: pid === null
-      ? "pane_pid_gone"
-      : runtimeMatch === "mismatch"
-        ? "process_identity_mismatch"
-        : runtimeAmbiguous
-          ? "process_identity_ambiguous"
+    reason: runtimeMatch === "mismatch" || nativeContradicted
+      ? "process_identity_mismatch"
+      : runtimeAmbiguous
+        ? "process_identity_ambiguous"
         : unconfirmed ? "process_identity_unconfirmed" : null,
     evidence: {
       registeredPane: pane.id,
       observedPid: lineageMatch?.pid ?? pid,
       observedPanePid: pid,
+      ...(lineageMatch?.startedAt ? { observedPidStartedAt: lineageMatch.startedAt } : {}),
+      ...(paneStartedAt ? { observedPanePidStartedAt: paneStartedAt } : {}),
       observedCommand: lineageMatch?.command ?? command,
-      matchedLayer: pid === null || runtimeAmbiguous || unconfirmed ? null : 1,
+      matchedLayer: runtimeAmbiguous || unconfirmed ? null : 1,
     },
     sessionName: input.sessionName,
     observedAt,
   };
 
-  // Persist the replacement pane before the verdict so both records describe
-  // the same current binding. A non-green verdict remains applicable and
-  // therefore keeps the public topology in attention_required.
-  if (input.assertCurrent && !input.assertCurrent()) return { ok: false, detail: "Selected seat changed during native proof" };
-  input.sessionRegistry.updateBinding(input.nodeId, {
-    tmuxSession: input.sessionName,
-    tmuxPane: pane.id,
-  });
-  identityStore.upsert(verdict);
-
-  if (verdict.verdict === "pane_missing") {
-    return { ok: false, detail: `tmux pane '${printable(pane.id)}' has no live process` };
+  if (input.assertCurrent && !input.assertCurrent()) return { ok: false, reason: "identity_unverified", detail: "Selected seat changed during native proof" };
+  // A rejected sample must leave the newer verdict and its binding together.
+  const published = input.db.transaction(() => {
+    if (!identityStore.upsert(verdict)) return false;
+    input.sessionRegistry.updateBinding(input.nodeId, { tmuxSession: input.sessionName, tmuxPane: pane.id });
+    return true;
+  })();
+  if (!published) {
+    const newer = identityStore.getForNode(input.nodeId);
+    const binding = input.sessionRegistry.getBindingForNode(input.nodeId);
+    // A label-only sweep records the pane process in observedPid.
+    const paneOnly = newer?.evidence.observedPanePid == null;
+    const newerPaneStartedAt = paneOnly
+      ? newer?.evidence.observedPidStartedAt
+      : newer.evidence.observedPanePidStartedAt;
+    const confirmed = verdict.verdict === "verified" && newer?.verdict === "verified"
+      && newer.sessionName === input.sessionName && newer.evidence.registeredPane === pane.id
+      && (newer.evidence.observedPanePid ?? newer.evidence.observedPid) === pid
+      && (paneOnly || newer.evidence.observedPid === verdict.evidence.observedPid)
+      && (!paneStartedAt || !newerPaneStartedAt || paneStartedAt === newerPaneStartedAt)
+      && (paneOnly || !verdict.evidence.observedPidStartedAt || !newer.evidence.observedPidStartedAt
+        || newer.evidence.observedPidStartedAt === verdict.evidence.observedPidStartedAt)
+      && binding?.tmuxSession === input.sessionName && binding.tmuxPane === pane.id;
+    if (!confirmed) return { ok: false, reason: "identity_unverified", detail: "A newer pane identity observation superseded this check" };
   }
-  if (verdict.verdict === "mismatch") {
+
+  if (verdict.verdict === "mismatch" || runtimeAmbiguous) {
     if (runtimeAmbiguous) {
       // A process check ran for Codex, a Claude launch wrapper or version label, and an exact-resume Claude: name the part that failed.
-      // A tokenless version-label Claude is unverifiable by design (nothing was compared), so it keeps the label text.
-      const unverifiableByDesign = claudeVersionLabel && !claudeWrapper && expectedResumeToken === null;
       const exact = input.requireExactResumeLineage === true;
       // The same variant, token and rotation the failed check used.
       const variant: LineageVariant | null = input.runtime === "codex" ? "codex"
-        : claudeProcessProof ? (expectedResumeToken === null && !exact ? (claudeWrapper ? "claude_runtime" : null) : "claude_conversation")
+        : claudeProcessProof ? (expectedResumeToken === null && !exact ? "claude_runtime" : "claude_conversation")
         : strictNativeLineage ? "claude_exact_resume" : null;
       const rotation = !expectedResumeToken ? null
-        : claudeProcessProof && !exact ? storedRotation(input.db, input.nodeId, expectedResumeToken)
+        : (claudeProcessProof || input.runtime === "codex") && !exact ? storedRotation(input.db, input.nodeId, expectedResumeToken, input.runtime === "codex" ? "codex" : "claude-code")
         : input.resumeRotation ?? null;
-      const failedCheck = input.explainFailure !== false && !unverifiableByDesign && variant !== null && (input.runtime === "codex" || input.runtime === "claude-code")
+      const failedCheck = input.explainFailure !== false && variant !== null && (input.runtime === "codex" || input.runtime === "claude-code")
         ? await describeLineageFailure({ variant, runtime: input.runtime, sessionName: input.sessionName, target: pane.id, tmux: input.tmux, listProcesses: input.listProcesses,
-          exact, expectedToken: expectedResumeToken, rotation })
+          exact, expectedToken: expectedResumeToken, rotation, launchedExecutable: input.launchedExecutable })
         : null;
       return {
         ok: false,
+        reason: "identity_unverified",
         detail: failedCheck
           ? `tmux pane '${printable(pane.id)}' (foreground command '${printable(command ?? "unknown")}') did not pass the process check for runtime '${input.runtime}': ${failedCheck}`
           : `tmux pane '${printable(pane.id)}' foreground command '${printable(command ?? "unknown")}' does not positively identify runtime '${input.runtime}'`,
@@ -316,10 +466,11 @@ export async function rebindAndVerifyPaneIdentity(input: {
     }
     return {
       ok: false,
+      reason: "identity_unverified",
       detail: `tmux pane '${printable(pane.id)}' foreground command '${printable(command ?? "unknown")}' contradicts runtime '${input.runtime ?? "unknown"}'`,
     };
   }
-  return { ok: true, pane: pane.id, pid: pid!, command,
+  return { ok: true, pane: pane.id, pid, command,
     ...(lineageMatch ? { nativeProcess: { pid: lineageMatch.pid, ...(lineageMatch.startedAt ? { startedAt: lineageMatch.startedAt } : {}) } } : {}) };
 }
 
@@ -467,7 +618,8 @@ export class SeatAttentionReconciler {
 
     const startupClassActive = session.startupStatus === "attention_required" || session.startupStatus === "failed";
     const derivedOutcome = this.getDerivedAttentionOutcome(session);
-    const identityClassActive = this.getActiveIdentityVerdict(session, sessionName);
+    const identityClassActive = this.getActiveIdentityVerdict(session, sessionName,
+      startupClassActive || derivedOutcome?.source === "restore.subset_completed");
 
     // The latest runtime hook still says the seat waits on a person (an approval, a picker, an elicitation) and nothing
     // newer was recorded. A prompt declined or answered with no hook after it reads that way for good, and sends stay
@@ -864,13 +1016,18 @@ export class SeatAttentionReconciler {
     nodeId: string;
     sessionStatus: string;
     bindingPane: string | null;
-  }, sessionName: string): SeatIdentityVerdict | null {
+    runtime: string | null;
+  }, sessionName: string, needsIdentityProof = false): SeatIdentityVerdict | null {
     if (!this.deps.db || session.sessionStatus !== "running") return null;
     const verdict = new SeatIdentityStore(this.deps.db).getForNode(session.nodeId);
     if (!verdict) return null;
     if (verdict.sessionName !== sessionName) return null;
     if (verdict.evidence.registeredPane !== session.bindingPane) return null;
-    return verdict.verdict === "mismatch" || verdict.verdict === "pane_missing" ? verdict : null;
+    // Uncertainty creates no attention on a ready seat. Existing startup or
+    // subset-restore attention must keep the same identity proof route.
+    const ambiguousNative = needsIdentityProof && (session.runtime === "codex" || session.runtime === "claude-code")
+      && verdict.verdict === "unconfirmed" && verdict.reason === "process_identity_ambiguous";
+    return verdict.verdict === "mismatch" || verdict.verdict === "pane_missing" || ambiguousNative ? verdict : null;
   }
 
   private getDerivedAttentionOutcome(session: { id: string; nodeId: string; rigId: string; sessionStatus: string; runtime: string | null; communityHarness: string | null }): DerivedAttentionOutcome | null {

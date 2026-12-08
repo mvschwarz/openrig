@@ -65,6 +65,42 @@ describe("read-only configuration comparison and unknown native enforcement", ()
     expect(parseClaudePermissionModes("no permission surface")).toBeNull();
   });
 
+  it.each([
+    '  --output-format <format>  Output format (choices: "default", "json")',
+    '  -o, --output-format <format>  Output format\n      (choices: "default", "json")',
+    '    -o <format>  Output format (choices: "default", "json")',
+  ])("ignores the choices for the next help option (%s)", option => {
+    const help = ['  --permission-mode <mode>  Permission mode', option].join("\n");
+    expect(parseClaudePermissionModes(help)).toBeNull();
+  });
+
+  it("ignores choices in a less indented help section", () => {
+    const help = [
+      '  --permission-mode <mode>  Permission mode',
+      'Commands:',
+      '    inspect <format>  Output format (choices: "json", "text")',
+    ].join("\n");
+    expect(parseClaudePermissionModes(help)).toBeNull();
+  });
+
+  it("does not complete an unfinished permission choice list with the next option", () => {
+    const help = [
+      '  --permission-mode <mode>  Permission mode (choices: "manual",',
+      '  --output-format <format>  Output format (choices: "default", "json")',
+    ].join("\r\n");
+    expect(parseClaudePermissionModes(help)).toBeNull();
+  });
+
+  it("returns unknown for a permission list with an unquoted choice", () => {
+    const help = '  --permission-mode <mode>  Permission mode (choices: "auto", manual, "plan")';
+    expect(parseClaudePermissionModes(help)).toBeNull();
+  });
+
+  it("reads a complete option with a separate default annotation", () => {
+    expect(parseClaudePermissionModes('  --permission-mode <mode>  Permission mode (choices: "auto", "manual", default: "manual")'))
+      .toEqual(["auto", "manual"]);
+  });
+
   it("reports a manual file default separately from the managed launch mode", () => {
     const diagnostic = diagnoseRuntimePosture({
       runtime: "claude-code",

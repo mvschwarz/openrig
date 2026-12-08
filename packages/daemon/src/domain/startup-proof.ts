@@ -75,8 +75,9 @@ function buildPromptBlock(challengeId: string, expectedAnswer: string): string {
     "prove you oriented by submitting an authenticated startup_proof with EXACTLY:",
     `  answer: ${expectedAnswer}`,
     "",
-    "Run this command from your shell/tools after reading the contract:",
+    "If you can run shell commands, run this after reading the contract:",
     buildProofSubmissionCommand(challengeId, expectedAnswer),
+    "If you only have MCP tools, call rig_startup_proof_submit with challengeId and answer from above.",
     "A bare acknowledgement (\"ack\"/\"ready\") is presence only, NEVER proof.",
     "--------------------------------------------",
   ].join("\n");
@@ -219,6 +220,21 @@ export function verifyStartupProof(
   });
 
   return { ok: true, nodeId: resolved.nodeId, rigId: resolved.rigId, challengeId: current.challengeId };
+}
+
+/** A reminder is only useful until this session has proved this launch's challenge. */
+export function hasVerifiedStartupProof(
+  db: Database.Database,
+  input: { nodeId: string; sessionId: string; challengeId: string },
+): boolean {
+  return db.prepare(`
+    SELECT 1 FROM events
+    WHERE node_id = ? AND type = 'node.startup_proof_verified'
+      AND CASE WHEN json_valid(payload) THEN
+        json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.challengeId') = ?
+      ELSE 0 END
+    LIMIT 1
+  `).get(input.nodeId, input.sessionId, input.challengeId) !== undefined;
 }
 
 /**

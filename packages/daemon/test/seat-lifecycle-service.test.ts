@@ -4,7 +4,11 @@
 // the real NodeLauncher, so the committed RED models the runtime relation, not a
 // fixture of the author's imagination.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import type Database from "better-sqlite3";
+import * as communityPresets from "../src/domain/community-harness-presets.js";
+import * as launchEnvironment from "../src/domain/seat-launch-environment.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -12,8 +16,11 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { TmuxAdapter, type TmuxResult } from "../src/adapters/tmux.js";
 import { SeatLifecycleService, claimedSessionRoutes } from "../src/domain/seat-lifecycle-service.js";
+import { sessionsEarlierHandoverOriginSchema } from "../src/db/migrations/200_sessions_earlier_handover_origin.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { Reconciler } from "../src/domain/reconciler.js";
+import { KeepAliveSupervisor } from "../src/domain/keep-alive-supervisor.js";
 
 interface FakeTmux {
   adapter: TmuxAdapter;
@@ -107,13 +114,14 @@ describe("SeatLifecycleService", () => {
   });
 
   /** One live managed seat: node + running session + binding + live tmux. */
-  function seatFixture(rigName: string, logicalId: string, opts?: { model?: string; origin?: "claimed" }) {
+  function seatFixture(rigName: string, logicalId: string, opts?: { model?: string; origin?: "claimed"; keepAlive?: boolean }) {
     const existing = rigRepo.findRigsByName(rigName)[0] ?? rigRepo.createRig(rigName);
     const sessionName = `${logicalId.replace(".", "-")}@${rigName}`;
     const node = rigRepo.addNode(existing.id, logicalId, {
       runtime: "claude-code",
       cwd: "/project",
       model: opts?.model ?? "fable",
+      ...(opts?.keepAlive ? { keepAlive: true } : {}),
     });
     const session = opts?.origin === "claimed"
       ? sessionRegistry.registerClaimedSession(node.id, sessionName)
@@ -124,6 +132,224 @@ describe("SeatLifecycleService", () => {
     tmux.setAlive(sessionName, true);
     return { rig: existing, node, session, sessionName };
   }
+
+  describe("setLaunchWrapper", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      fs.rmSync(path.join(communityPresets.communityHarnessesDir(), "community-cli.yaml"), { recursive: true, force: true });
+    });
+
+    function installCommunityPreset(declarations = "") {
+      const dir = communityPresets.communityHarnessesDir();
+      expect(path.basename(path.dirname(dir))).toMatch(/^\.openrig-test-fixture-home-/);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "community-cli.yaml"),
+        `format: 1\nname: community-cli\ncommand: community-cli\nmaintainer: Example Maintainer\n${declarations}`);
+    }
+
+    function communitySeat() {
+      const rig = rigRepo.createRig("wrappers");
+      return rigRepo.addNode(rig.id, "dev", { runtime: "community-cli" });
+    }
+
+    function storedWrapper(nodeId: string) {
+      return (db.prepare("SELECT launch_wrapper FROM nodes WHERE id = ?").get(nodeId) as { launch_wrapper: string | null }).launch_wrapper;
+    }
+
+    it("sets, leaves an identical selection alone, and clears only the addressed seat with an atomic audit", async () => {
+      const { rig, node, sessionName } = seatFixture("wrappers", "dev.impl");
+      const sibling = seatFixture("wrappers", "dev.qa");
+      rigRepo.setNodeLaunchWrapper(sibling.node.id, ["sibling-wrapper"]);
+      const rows = () => ({
+        nodes: db.prepare("SELECT * FROM nodes ORDER BY id").all().map(row => {
+          const { launch_wrapper, ...rest } = row as Record<string, unknown>;
+          return rest;
+        }),
+        sessions: db.prepare("SELECT * FROM sessions ORDER BY id").all(),
+        bindings: db.prepare("SELECT * FROM bindings ORDER BY id").all(),
+        tenures: db.prepare("SELECT * FROM occupant_tenures ORDER BY id").all(),
+      });
+      const before = rows();
+      const terminalCalls = (["createSession", "killSession", "hasSession", "probeSession", "sendText", "sendKeys"] as const)
+        .map(method => vi.spyOn(tmux.adapter, method));
+      const sessionWrites = [vi.spyOn(sessionRegistry, "updateStatus"), vi.spyOn(sessionRegistry, "updateBinding"),
+        vi.spyOn(sessionRegistry, "registerSession")];
+      const stop = vi.spyOn(service, "stopSeat"), launch = vi.spyOn(service, "launchFresh"), restart = vi.spyOn(service, "restartInPlace");
+      const notified: unknown[] = [];
+      eventBus.subscribe(event => {
+        if (event.type === "node.launch_wrapper_changed") {
+          expect(db.inTransaction).toBe(false);
+          expect(storedWrapper(node.id)).toBe(event.to === null ? null : JSON.stringify(event.to));
+          notified.push(event);
+        }
+      });
+      const argv = ["/missing/wrapper", "--flag", "space and 'quotes'"];
+      const warnings = ["The wrapper executable \"/missing/wrapper\" is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch."];
+      const input = { seatRef: sessionName, argv, reason: "  select environment  ", operator: "operator@wrappers" };
+      expect(await service.setLaunchWrapper(input)).toEqual({ ok: true,
+        seat: { rigId: rig.id, rigName: "wrappers", logicalId: "dev.impl", nodeId: node.id },
+        from: null, to: argv, changed: true, effect: "next_launch", warnings });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify(argv));
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, from: argv, to: argv, changed: false, warnings });
+      expect(await service.setLaunchWrapper({ ...input, argv: [] })).toMatchObject({
+        ok: true, from: argv, to: null, changed: true, effect: "next_launch", warnings: [] });
+      expect(storedWrapper(node.id)).toBeNull();
+      expect(await service.setLaunchWrapper({ ...input, argv: [] })).toMatchObject({ ok: true, changed: false, from: null, to: null, warnings: [] });
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([
+        { type: "node.launch_wrapper_changed", rigId: rig.id, nodeId: node.id, logicalId: "dev.impl",
+          from: null, to: argv, reason: "select environment", operator: "operator@wrappers" },
+        { type: "node.launch_wrapper_changed", rigId: rig.id, nodeId: node.id, logicalId: "dev.impl",
+          from: argv, to: null, reason: "select environment", operator: "operator@wrappers" },
+      ]);
+      expect(notified).toHaveLength(2);
+      expect(storedWrapper(sibling.node.id)).toBe(JSON.stringify(["sibling-wrapper"]));
+      expect(rows()).toEqual(before);
+      for (const call of [...terminalCalls, ...sessionWrites, stop, launch, restart]) expect(call).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, null, "wrapper", {}, [3], [""], ["./wrapper"], ["bin/wrapper"], ["wrapper", "a\0b"], ["wrapper\r"], ["wrapper", "a\nb"]].map(argv => ({ argv })))(
+      "refuses invalid argv $argv without changing the saved selection", async ({ argv }) => {
+        const { node, sessionName } = seatFixture("wrappers", "dev.impl");
+        rigRepo.setNodeLaunchWrapper(node.id, ["original-wrapper"]);
+        expect(await service.setLaunchWrapper({ seatRef: sessionName, argv, reason: "invalid selection" }))
+          .toMatchObject({ ok: false, code: "invalid_launch_wrapper" });
+        expect(storedWrapper(node.id)).toBe(JSON.stringify(["original-wrapper"]));
+        expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([]);
+      },
+    );
+
+    it.each(["", " \n "])("requires a non-empty reason (%j)", async reason => {
+      const { node, sessionName } = seatFixture("wrappers", "dev.impl");
+      expect(await service.setLaunchWrapper({ seatRef: sessionName, argv: ["wrapper"], reason }))
+        .toMatchObject({ ok: false, code: "missing_reason" });
+      expect(storedWrapper(node.id)).toBeNull();
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([]);
+    });
+
+    it.each(["stub", "terminal", "omp", "openshell-claude"])("refuses unsupported runtime %s", async runtime => {
+      const rig = rigRepo.createRig("wrappers"), node = rigRepo.addNode(rig.id, "dev", { runtime });
+      for (const argv of [["wrapper"], []]) {
+        expect(await service.setLaunchWrapper({ seatRef: "dev@wrappers", argv, reason: "select environment" }))
+          .toMatchObject({ ok: false, code: "launch_wrapper_unsupported_runtime" });
+      }
+      expect(storedWrapper(node.id)).toBeNull();
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([]);
+    });
+
+    it.each(["pi", "codex", "claude-code", "community-cli"])("supports a stored %s seat by immutable node ID", async runtime => {
+      const rig = rigRepo.createRig("wrappers"), node = rigRepo.addNode(rig.id, "dev", { runtime });
+      if (runtime === "community-cli") installCommunityPreset();
+      const lookup = vi.spyOn(communityPresets, "loadCommunityHarnessPreset");
+      expect(await service.setLaunchWrapper({ nodeId: node.id, argv: [process.execPath], reason: "select environment" }))
+        .toMatchObject({ ok: true, changed: true, to: [process.execPath], effect: "next_launch", warnings: [] });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify([process.execPath]));
+      expect(lookup).toHaveBeenCalledTimes(runtime === "community-cli" ? 1 : 0);
+    });
+
+    it.each(["", "launch_wrapper: false\n"])("saves and warns for an incompatible community runner (%j), even on an unchanged save", async capability => {
+      installCommunityPreset(`runner: true\nlaunch_result: true\n${capability}`);
+      const node = communitySeat();
+      const input = { nodeId: node.id, argv: [process.execPath], reason: "select environment" };
+      const warnings = ['The launch wrapper is saved for future launches and the running process is unchanged. With the current community preset "community-cli" (runner without launch_wrapper: true), the next launch will reject it.'];
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, to: input.argv, warnings });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify(input.argv));
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toHaveLength(1);
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings });
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toHaveLength(1);
+    });
+
+    it.each([
+      { label: "wrapper-capable runner", declarations: "runner: true\nlaunch_result: true\nlaunch_wrapper: true\n" },
+      { label: "ordinary non-runner", declarations: "" },
+    ])("saves without warnings for a $label community preset", async ({ declarations }) => {
+      installCommunityPreset(declarations);
+      const node = communitySeat();
+      expect(await service.setLaunchWrapper({ nodeId: node.id, argv: [process.execPath], reason: "select environment" }))
+        .toMatchObject({ ok: true, changed: true, to: [process.execPath], warnings: [] });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify([process.execPath]));
+    });
+
+    it.each(["missing", "invalid", "unreadable"])("saves with a capability-unknown note for a %s community preset", async state => {
+      if (state === "invalid") installCommunityPreset("runner: invalid\n");
+      if (state === "unreadable") {
+        fs.mkdirSync(path.join(communityPresets.communityHarnessesDir(), "community-cli.yaml"), { recursive: true });
+      }
+      const node = communitySeat();
+      const input = { nodeId: node.id, argv: [process.execPath], reason: "select environment" };
+      const warnings = ['The launch wrapper is saved for future launches and the running process is unchanged. The community preset "community-cli" is unavailable or incompatible, so its launch-wrapper capability is unknown.'];
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, warnings });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify(input.argv));
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings });
+    });
+
+    it.each([false, true])("clears a community wrapper without checking the preset or PATH (preset installed=%s)", async installed => {
+      if (installed) installCommunityPreset("runner: true\nlaunch_result: true\n");
+      const node = communitySeat();
+      rigRepo.setNodeLaunchWrapper(node.id, ["missing-wrapper"]);
+      const lookup = vi.spyOn(communityPresets, "loadCommunityHarnessPreset");
+      const resolve = vi.spyOn(launchEnvironment, "resolveLaunchWrapperArgv");
+      const input = { nodeId: node.id, argv: [], reason: "clear environment" };
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, to: null, warnings: [] });
+      expect(storedWrapper(node.id)).toBeNull();
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings: [] });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it("saves with a PATH warning when the bare executable cannot be resolved", async () => {
+      const { node, sessionName } = seatFixture("wrappers", "dev.impl");
+      vi.stubEnv("PATH", communityPresets.communityHarnessesDir());
+      const argv = ["openrig-missing-launch-wrapper-fixture", "--flag"];
+      const input = { seatRef: sessionName, argv, reason: "install wrapper later" };
+      const warnings = ["The wrapper executable \"openrig-missing-launch-wrapper-fixture\" is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch."];
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, to: argv, warnings });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify(argv));
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings });
+    });
+
+    it("saves without a PATH warning when the bare executable resolves", async () => {
+      const { sessionName } = seatFixture("wrappers", "dev.impl");
+      vi.stubEnv("PATH", path.dirname(process.execPath));
+      const argv = [path.basename(process.execPath), "--flag"];
+      expect(await service.setLaunchWrapper({ seatRef: sessionName, argv, reason: "select environment" }))
+        .toMatchObject({ ok: true, changed: true, to: argv, warnings: [] });
+    });
+
+    it("rolls back the wrapper if its audit cannot be persisted", async () => {
+      const { node, sessionName } = seatFixture("wrappers", "dev.impl");
+      const notify = vi.spyOn(eventBus, "notifySubscribers");
+      vi.spyOn(eventBus, "persistWithinTransaction").mockImplementation(() => { throw new Error("audit unavailable"); });
+      expect(await service.setLaunchWrapper({ seatRef: sessionName, argv: ["wrapper"], reason: "select environment" }))
+        .toMatchObject({ ok: false, code: "launch_wrapper_persistence_failed" });
+      expect(storedWrapper(node.id)).toBeNull();
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([]);
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it("refuses when the repository updates no row", async () => {
+      const { node, sessionName } = seatFixture("wrappers", "dev.impl");
+      vi.spyOn(rigRepo, "setNodeLaunchWrapper").mockReturnValue(false);
+      expect(await service.setLaunchWrapper({ seatRef: sessionName, argv: ["wrapper"], reason: "select environment" }))
+        .toMatchObject({ ok: false, code: "launch_wrapper_persistence_failed" });
+      expect(storedWrapper(node.id)).toBeNull();
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([]);
+    });
+
+    it.each(["launch_wrapper", "runtime"])("refuses a concurrent change to %s", async column => {
+      const { node, sessionName } = seatFixture("wrappers", "dev.impl");
+      const getRig = rigRepo.getRig.bind(rigRepo);
+      vi.spyOn(rigRepo, "getRig").mockImplementationOnce(rigId => {
+        const snapshot = getRig(rigId);
+        db.prepare(`UPDATE nodes SET ${column} = ? WHERE id = ?`).run(column === "runtime" ? "codex" : JSON.stringify(["other-wrapper"]), node.id);
+        return snapshot;
+      });
+      expect(await service.setLaunchWrapper({ seatRef: sessionName, argv: ["wrapper"], reason: "select environment" }))
+        .toMatchObject({ ok: false, code: "launch_wrapper_configuration_changed" });
+      expect(storedWrapper(node.id)).toBe(column === "launch_wrapper" ? JSON.stringify(["other-wrapper"]) : null);
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([]);
+    });
+  });
 
   // ---- P1 / P2 — set-model ----
 
@@ -238,7 +464,7 @@ describe("SeatLifecycleService", () => {
 
     const events = eventsOfType(db, "session.stopped");
     expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ nodeId: a.node.id, sessionName: a.sessionName, reason: "single-seat stop test", operator: "op@rig" });
+    expect(events[0]).toMatchObject({ nodeId: a.node.id, sessionId: a.session.id, sessionName: a.sessionName, reason: "single-seat stop test", operator: "op@rig" });
   });
 
   it("labels a managed community stop as pane-only while retaining its normal seat audit", async () => {
@@ -338,16 +564,23 @@ describe("SeatLifecycleService", () => {
       expect(getNodeInventory(db, stopped.rig.id).find((entry) => entry.nodeId === stopped.node.id)?.intentionallyStopped).not.toBe(true);
     });
 
-    it("does not reuse stop intent for an ordinary exit after resuming the same session", async () => {
+    // #2940 (point 3 of the maintainer's design): a later observation or the startup reconcile of the same row must
+    // not undo the person's stop. Only a later start or resume, which writes a new session row, replaces it.
+    it("keeps the stop when the stopped session's row is observed again", async () => {
       const stopped = seatFixture("same-session", "dev.qa");
       seatFixture("same-session", "dev.impl");
       await service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" });
       expect(summary(stopped.rig.id).lifecycleState).toBe("running");
 
-      sessionRegistry.updateStatus(stopped.session.id, "running");
       sessionRegistry.updateStatus(stopped.session.id, "exited");
-      expect(summary(stopped.rig.id).lifecycleState).toBe("degraded");
-      expect(getNodeInventory(db, stopped.rig.id).find((entry) => entry.nodeId === stopped.node.id)?.intentionallyStopped).not.toBe(true);
+      // Every status write is an observation, a running one included (a compensation writes earlier statuses back).
+      sessionRegistry.updateStatus(stopped.session.id, "running");
+      expect(db.prepare("SELECT intentionally_stopped FROM sessions WHERE id = ?").get(stopped.session.id)).toEqual({ intentionally_stopped: 1 });
+      sessionRegistry.markDetached(stopped.session.id);
+      sessionRegistry.updateStatus(stopped.session.id, "exited");
+      expect(db.prepare("SELECT intentionally_stopped FROM sessions WHERE id = ?").get(stopped.session.id)).toEqual({ intentionally_stopped: 1 });
+      expect(summary(stopped.rig.id).lifecycleState).toBe("running");
+      expect(getNodeInventory(db, stopped.rig.id).find((entry) => entry.nodeId === stopped.node.id)?.intentionallyStopped).toBe(true);
     });
 
     it("does not exempt a stopped session after a replacement binding appears", async () => {
@@ -371,16 +604,258 @@ describe("SeatLifecycleService", () => {
       expect(getNodeInventory(db, dead.rig.id).find((entry) => entry.nodeId === dead.node.id)?.intentionallyStopped).not.toBe(true);
     });
 
-    it("does not persist stop intent when the audited stop transaction fails", async () => {
+    // #2940: a stop left pending (a daemon lost mid-stop) on a seat whose session is gone: clean proves it gone, so the
+    // stop is confirmed rather than left pending for good on an exited row no reconcile looks at again.
+    it("confirms a pending stop when it cleans the seat it was recorded on", async () => {
+      const pending = seatFixture("pending-clean", "dev.qa");
+      seatFixture("pending-clean", "dev.impl");
+      sessionRegistry.requestStop(pending.session.id, "lost-attempt");
+      tmux.setAlive(pending.sessionName, false);
+      expect((await service.cleanSeat({ seatRef: pending.sessionName, reason: "clean after a lost stop" })).ok).toBe(true);
+      const entry = getNodeInventory(db, pending.rig.id).find((node) => node.nodeId === pending.node.id)!;
+      expect(entry).toMatchObject({ sessionStatus: "exited", intentionallyStopped: true });
+      expect(entry.stopRequested).toBeUndefined();
+    });
+
+    // #2940: the request is recorded before the kill, so a stop whose confirming transaction fails after the kill
+    // (the same state a daemon lost between kill and commit leaves) is pending, never a fall: not reported as exited,
+    // binding and skills kept, and confirmed by the reconcile once the session is gone.
+    it("keeps a pending stop when the audited stop transaction fails after the kill", async () => {
       const stopped = seatFixture("failed-stop", "dev.qa");
       seatFixture("failed-stop", "dev.impl");
       vi.spyOn(eventBus, "persistWithinTransaction").mockImplementationOnce(() => { throw new Error("audit unavailable"); });
 
       await expect(service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" })).rejects.toThrow("audit unavailable");
       const entry = getNodeInventory(db, stopped.rig.id).find((node) => node.nodeId === stopped.node.id)!;
-      expect(entry.sessionStatus).toBe("running");
+      expect(entry.sessionStatus).not.toBe("exited");
       expect(entry.intentionallyStopped).not.toBe(true);
+      expect(entry.stopRequested).toBe(true);
       expect(sessionRegistry.getBindingForNode(stopped.node.id)).not.toBeNull();
+
+      const reconcile = await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux.adapter, readProcesses: async () => [] })
+        .reconcile(stopped.rig.id);
+      expect(reconcile.stopsConfirmed).toEqual([stopped.session.id]);
+      expect(reconcile.detachedSessionIds).not.toContain(stopped.session.id);
+      expect(getNodeInventory(db, stopped.rig.id).find((node) => node.nodeId === stopped.node.id)).toMatchObject({
+        sessionStatus: "exited", intentionallyStopped: true,
+      });
+      expect(sessionRegistry.getBindingForNode(stopped.node.id)).toBeNull();
+    });
+
+    it("records the request before the kill: a daemon lost before the kill leaves the live seat pending, not stopped", async () => {
+      const stopped = seatFixture("crash-before", "dev.qa");
+      seatFixture("crash-before", "dev.impl");
+      let seenAtKill: unknown;
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () => {
+        seenAtKill = db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id = ?").get(stopped.session.id);
+        throw new Error("daemon lost here");
+      });
+      await expect(service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" })).rejects.toThrow("daemon lost here");
+      expect(seenAtKill).toEqual({ status: "running", intentionally_stopped: 1 });
+
+      // The session is still there: the reconcile leaves the request pending and does not detach the seat.
+      const reconcile = await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux.adapter, readProcesses: async () => [] })
+        .reconcile(stopped.rig.id);
+      expect(reconcile.stopsConfirmed).toBeUndefined();
+      expect(reconcile.detachedSessionIds).toEqual([]);
+      expect(getNodeInventory(db, stopped.rig.id).find((node) => node.nodeId === stopped.node.id)).toMatchObject({
+        sessionStatus: "running", stopRequested: true,
+      });
+    });
+
+    it("puts back only this attempt's request on a failure proven to have had no effect", async () => {
+      const stopped = seatFixture("no-effect", "dev.qa");
+      seatFixture("no-effect", "dev.impl");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () =>
+        ({ ok: false, code: "tmux_error", message: "refused before detach", stopPhase: "none" }));
+      const refused = await service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" });
+      expect(refused).toMatchObject({ ok: false, code: "tmux_probe_failed" });
+      expect(db.prepare("SELECT intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id))
+        .toEqual({ intentionally_stopped: 0, stop_attempt: null });
+
+      // An earlier stop request on the same row is never erased by a later attempt's undo.
+      sessionRegistry.requestStop(stopped.session.id, "earlier-attempt");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () =>
+        ({ ok: false, code: "tmux_error", message: "refused before detach", stopPhase: "none" }));
+      await service.stopSeat({ seatRef: stopped.sessionName, reason: "again" });
+      expect(db.prepare("SELECT intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id))
+        .toEqual({ intentionally_stopped: 1, stop_attempt: "earlier-attempt" });
+    });
+
+    it("keeps an operator's request on a session already exited when the stop fails before any effect, as before: only a pool's own stop (`retryable`) puts it back there", async () => {
+      const stopped = seatFixture("no-effect-exited", "dev.qa");
+      seatFixture("no-effect-exited", "dev.impl");
+      sessionRegistry.updateStatus(stopped.session.id, "exited");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () =>
+        ({ ok: false, code: "tmux_error", message: "refused before detach", stopPhase: "none" }));
+      const refused = await service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" });
+      expect(refused).toMatchObject({ ok: false, code: "tmux_probe_failed" });
+      const kept = db.prepare("SELECT status, intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id) as
+        { status: string; intentionally_stopped: number; stop_attempt: string | null };
+      expect(kept).toMatchObject({ status: "exited", intentionally_stopped: 1 });
+      expect(kept.stop_attempt).not.toBeNull();
+
+      // The registry puts it back on that exited row only when asked to.
+      const prev = { flag: 0, attempt: null };
+      expect(sessionRegistry.revertStopRequest(stopped.session.id, kept.stop_attempt!, prev)).toBe(false);
+      expect(sessionRegistry.revertStopRequest(stopped.session.id, kept.stop_attempt!, prev, { retryable: true })).toBe(true);
+      expect(db.prepare("SELECT intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id))
+        .toEqual({ intentionally_stopped: 0, stop_attempt: null });
+    });
+
+    it("keeps the request on an uncertain failure (the stop got past the first effect)", async () => {
+      const stopped = seatFixture("uncertain", "dev.qa");
+      seatFixture("uncertain", "dev.impl");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () =>
+        ({ ok: false, code: "timeout", message: "kill timed out", stopPhase: "kill_attempted" }));
+      const refused = await service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" });
+      expect(refused).toMatchObject({ ok: false, partialEffect: true, stopPhase: "kill_attempted" });
+      expect(getNodeInventory(db, stopped.rig.id).find((node) => node.nodeId === stopped.node.id)).toMatchObject({
+        sessionStatus: "running", intentionallyStopped: false, stopRequested: true,
+      });
+      expect(sessionRegistry.getBindingForNode(stopped.node.id)).not.toBeNull();
+    });
+
+    it("a revert never reaches another attempt's request or a replacement session", () => {
+      const stopped = seatFixture("cas", "dev.qa");
+      const prev = sessionRegistry.requestStop(stopped.session.id, "attempt-a")!;
+      sessionRegistry.requestStop(stopped.session.id, "attempt-b");
+      expect(sessionRegistry.revertStopRequest(stopped.session.id, "attempt-a", prev)).toBe(false);
+      expect(db.prepare("SELECT intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id))
+        .toEqual({ intentionally_stopped: 1, stop_attempt: "attempt-b" });
+      const replacement = sessionRegistry.registerSession(stopped.node.id, stopped.sessionName);
+      sessionRegistry.updateStatus(replacement.id, "running");
+      expect(db.prepare("SELECT intentionally_stopped FROM sessions WHERE id = ?").get(replacement.id)).toEqual({ intentionally_stopped: 0 });
+    });
+  });
+
+  // #2940: `rig seat stop` means stay down. A keep_alive seat that already fell is held down rather than refused, so the
+  // supervisor doesn't bring back a seat the person just stopped. Other seats keep today's refusal.
+  describe("#2940: stopping a keep_alive seat that is already down", () => {
+    const flags = (id: string) => db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id = ?").get(id);
+
+    it.each([
+      ["detached", (id: string) => sessionRegistry.markDetached(id)],
+      ["running (not reconciled yet)", (_id: string) => {}],
+      ["exited without a stop", (id: string) => sessionRegistry.updateStatus(id, "exited")],
+    ] as const)("records a confirmed stop on a keep_alive seat whose %s session is gone", async (_label, setStatus) => {
+      const fell = seatFixture("hold-down", "dev.qa", { keepAlive: true });
+      seatFixture("hold-down", "dev.impl");
+      setStatus(fell.session.id);
+      tmux.setAlive(fell.sessionName, false);
+
+      const result = await service.stopSeat({ seatRef: fell.sessionName, reason: "keep it down" });
+
+      expect(result).toMatchObject({ ok: true, alreadyDown: true, sessionId: fell.session.id });
+      if (!result.ok) throw new Error("expected ok");
+      expect(result.message).toContain("held down");
+      expect(tmux.killed).toEqual([]);
+      expect(flags(fell.session.id)).toEqual({ status: "exited", intentionally_stopped: 1 });
+      expect(sessionRegistry.getBindingForNode(fell.node.id)).toBeNull();
+      expect(getNodeInventory(db, fell.rig.id).find((entry) => entry.nodeId === fell.node.id)).toMatchObject({ intentionallyStopped: true });
+      expect(eventsOfType(db, "session.stopped")).toEqual([expect.objectContaining({ nodeId: fell.node.id, reason: "keep it down" })]);
+    });
+
+    it("records the stop on a failed relaunch's superseded session, keeping its status", async () => {
+      const fell = seatFixture("hold-superseded", "dev.qa", { keepAlive: true });
+      sessionRegistry.markDetached(fell.session.id);
+      const attempt = sessionRegistry.registerSession(fell.node.id, fell.sessionName);
+      sessionRegistry.markSuperseded(attempt.id);
+      tmux.setAlive(fell.sessionName, false);
+
+      expect(await service.stopSeat({ seatRef: fell.sessionName, reason: "keep it down" })).toMatchObject({ ok: true, alreadyDown: true, sessionId: attempt.id });
+      expect(flags(attempt.id)).toEqual({ status: "superseded", intentionally_stopped: 1 });
+      expect(sessionRegistry.getBindingForNode(fell.node.id)).toBeNull();
+      expect(getNodeInventory(db, fell.rig.id).find((entry) => entry.nodeId === fell.node.id)).toMatchObject({ intentionallyStopped: true });
+    });
+
+    it("refuses, with no mutation, a keep_alive seat whose fallen latest session has an older one still live", async () => {
+      const fell = seatFixture("hold-older-live", "dev.qa", { keepAlive: true });
+      const latest = sessionRegistry.registerSession(fell.node.id, "dev-qa-renamed@hold-older-live");
+      sessionRegistry.markDetached(latest.id);
+      tmux.setAlive(fell.sessionName, true);
+      tmux.setAlive("dev-qa-renamed@hold-older-live", false);
+
+      expect(await service.stopSeat({ seatRef: fell.sessionName, reason: "keep it down" })).toMatchObject({ ok: false, code: "session_not_live" });
+      expect(flags(latest.id)).toEqual({ status: "detached", intentionally_stopped: 0 });
+      expect(flags(fell.session.id)).toEqual({ status: "running", intentionally_stopped: 0 });
+      expect(sessionRegistry.getBindingForNode(fell.node.id)).not.toBeNull();
+      expect(tmux.killed).toEqual([]);
+    });
+
+    it("still refuses a seat without keep_alive whose session is gone, with no mutation", async () => {
+      const fell = seatFixture("no-hold", "dev.qa");
+      sessionRegistry.markDetached(fell.session.id);
+      tmux.setAlive(fell.sessionName, false);
+      expect(await service.stopSeat({ seatRef: fell.sessionName, reason: "keep it down" })).toMatchObject({ ok: false, code: "session_not_live" });
+      expect(flags(fell.session.id)).toEqual({ status: "detached", intentionally_stopped: 0 });
+      expect(sessionRegistry.getBindingForNode(fell.node.id)).not.toBeNull();
+    });
+
+    it("keeps an external seat out: its missing tmux session is refused as before", async () => {
+      const ext = seatFixture("hold-external", "dev.qa", { keepAlive: true });
+      sessionRegistry.updateBinding(ext.node.id, { attachmentType: "external_cli", externalSessionName: "ext" });
+      tmux.setAlive(ext.sessionName, false);
+      expect(await service.stopSeat({ seatRef: ext.sessionName, reason: "keep it down" })).toMatchObject({ ok: false });
+      expect(flags(ext.session.id)).toEqual({ status: "running", intentionally_stopped: 0 });
+    });
+
+    it("puts back a refused stop's request on a detached latest session, so keep_alive can relaunch it", async () => {
+      // The latest session is recorded detached (a boot reconcile that couldn't reach tmux) yet tmux shows it again.
+      const seat = seatFixture("revert-detached", "dev.qa", { keepAlive: true });
+      seatFixture("revert-detached", "dev.impl");
+      sessionRegistry.markDetached(seat.session.id);
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () =>
+        ({ ok: false, code: "tmux_error", message: "refused before detach", stopPhase: "none" }));
+
+      const refused = await service.stopSeat({ seatRef: seat.sessionName, reason: "pause review" });
+
+      expect(refused).toMatchObject({ ok: false, code: "tmux_probe_failed" });
+      expect(db.prepare("SELECT status, intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(seat.session.id))
+        .toEqual({ status: "detached", intentionally_stopped: 0, stop_attempt: null });
+      expect(getNodeInventory(db, seat.rig.id).find((entry) => entry.nodeId === seat.node.id)?.stopRequested).toBeUndefined();
+
+      // The session is lost later: keep_alive reads the fall as one and relaunches the seat.
+      tmux.setAlive(seat.sessionName, false);
+      const launchSingleNode = vi.fn(async () => ({ ok: true as const, launched: [], alreadyRunning: [] }));
+      await new KeepAliveSupervisor({
+        db, eventBus, restoreOrchestrator: { launchSingleNode: launchSingleNode as never }, onTickError: () => {},
+        reconciler: new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux.adapter, readProcesses: async () => [] }),
+      }).runTickNow();
+      expect(launchSingleNode).toHaveBeenCalledWith(seat.rig.id, "dev.qa", expect.anything());
+    });
+
+    it("says the request stays recorded when a refused stop's request was replaced meanwhile", async () => {
+      const seat = seatFixture("revert-replaced", "dev.qa");
+      seatFixture("revert-replaced", "dev.impl");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () => {
+        // Another stop records its own attempt while this one's kill is refused.
+        sessionRegistry.requestStop(seat.session.id, "concurrent-attempt");
+        return { ok: false, code: "tmux_error", message: "refused before detach", stopPhase: "none" };
+      });
+
+      const refused = await service.stopSeat({ seatRef: seat.sessionName, reason: "pause review" });
+
+      expect(refused).toMatchObject({ ok: false, code: "tmux_probe_failed" });
+      if (refused.ok) throw new Error("expected refusal");
+      expect(refused.message).toContain("The stop request stays recorded");
+      expect(db.prepare("SELECT intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(seat.session.id))
+        .toEqual({ intentionally_stopped: 1, stop_attempt: "concurrent-attempt" });
+    });
+
+    it("confirms the stop when a keep_alive seat's session exits between the probe and the kill", async () => {
+      const stopped = seatFixture("hold-race", "dev.qa", { keepAlive: true });
+      seatFixture("hold-race", "dev.impl");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () => {
+        tmux.setAlive(stopped.sessionName, false);
+        return { ok: false, code: "session_not_found", message: "session exited before kill" };
+      });
+      expect(await service.stopSeat({ seatRef: stopped.sessionName, reason: "keep it down" })).toMatchObject({ ok: true });
+      expect(flags(stopped.session.id)).toEqual({ status: "exited", intentionally_stopped: 1 });
+      expect(getNodeInventory(db, stopped.rig.id).find((entry) => entry.nodeId === stopped.node.id)).toMatchObject({
+        sessionStatus: "exited", intentionallyStopped: true,
+      });
+      expect(sessionRegistry.getBindingForNode(stopped.node.id)).toBeNull();
     });
   });
 
@@ -398,10 +873,13 @@ describe("SeatLifecycleService", () => {
     expect(sessionRegistry.getBindingForNode(a.node.id)).not.toBeNull();
   });
 
-  // #2440 records a launched handover's successor as launched from 0.7.9; one handed over earlier keeps origin=claimed.
+  // #2440 records a launched handover's successor as launched from 0.7.9; one handed over earlier keeps origin=claimed
+  // until migration 200 records it as launched at upgrade. Its successor is registered in the handover's own commit.
   function recordHandover(nodeId: string, outcome: string | null) {
     db.prepare("UPDATE nodes SET continuity_outcome = ?, handover_result = 'complete', handover_at = ? WHERE id = ?")
       .run(outcome, "2026-11-01T10:00:00.000Z", nodeId);
+    db.prepare("UPDATE sessions SET created_at = '2026-11-01 10:00:00' WHERE node_id = ?").run(nodeId);
+    db.prepare("UPDATE occupant_tenures SET kind = 'handover', boot_at = '2026-11-01 10:00:00' WHERE node_id = ?").run(nodeId);
   }
 
   it.each(["fresh", "forked", "rebuilt"])("a seat handed over (%s) before 0.7.9 is refused as that case, never pointed at rig unclaim", async (outcome) => {
@@ -421,6 +899,22 @@ describe("SeatLifecycleService", () => {
     expect(tmux.killed).toEqual([]);
   });
 
+  it("after the upgrade (#4003), a seat handed over before 0.7.9 stops in one step, like any seat OpenRig launched", async () => {
+    const seat = seatFixture("s5-rig", "dev.handed", { origin: "claimed" });
+    recordHandover(seat.node.id, "fresh");
+    db.exec(sessionsEarlierHandoverOriginSchema.sql);
+    const result = await service.stopSeat({ seatRef: seat.sessionName, reason: "idle seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(tmux.killed).toEqual([seat.sessionName]);
+    // A session adopted after a launched handover is not its successor, and keeps the adopted routes.
+    const later = seatFixture("s5-rig", "dev.later", { origin: "claimed" });
+    db.prepare("UPDATE nodes SET continuity_outcome = 'fresh', handover_result = 'complete', handover_at = ? WHERE id = ?")
+      .run("2026-11-01T10:00:00.000Z", later.node.id);
+    db.exec(sessionsEarlierHandoverOriginSchema.sql);
+    expect(await service.stopSeat({ seatRef: later.sessionName, reason: "x" }))
+      .toMatchObject({ ok: false, code: "claimed_session", guidance: expect.stringContaining("rig unclaim") });
+  });
+
   it("an adopted seat with no handover, or a discovered one, still points at rig unclaim", async () => {
     const adopted = seatFixture("s5-rig", "dev.adopted", { origin: "claimed" });
     const discovered = seatFixture("s5-rig", "dev.discovered", { origin: "claimed" });
@@ -438,7 +932,7 @@ describe("SeatLifecycleService", () => {
     expect(tmux.killed).toEqual([]);
   });
 
-  it("P4: stop refuses a claimed (adopted) session, an indeterminate probe, and a no-session node", async () => {
+  it("P4: stop refuses a claimed (adopted) session and an indeterminate probe, and records a no-session node's stop", async () => {
     const claimed = seatFixture("s5-rig", "dev.adopted", { origin: "claimed" });
     const claimedResult = await service.stopSeat({ seatRef: claimed.sessionName, reason: "x" });
     expect(claimedResult.ok).toBe(false);
@@ -459,10 +953,10 @@ describe("SeatLifecycleService", () => {
 
     const rig = rigRepo.findRigsByName("s5-rig")[0]!;
     rigRepo.addNode(rig.id, "dev.bare", { runtime: "claude-code" });
+    // A seat that has never had a session: its stop is recorded and nothing is killed.
     const bare = await service.stopSeat({ seatRef: "dev.bare", reason: "x" });
-    expect(bare.ok).toBe(false);
-    if (bare.ok) throw new Error("expected refusal");
-    expect(bare.code).toBe("no_session");
+    expect(bare).toMatchObject({ ok: true, beforeFirstStart: true, sessionName: null, sessionId: null });
+    expect(tmux.killed).toEqual([]);
   });
 
   it("the claimed-session guidance is the same in a rig of several seats, and says rig down leaves an external CLI running", async () => {

@@ -4,15 +4,30 @@ export const DAEMON_SHUTDOWN_TIMEOUT_MS = 10_000;
 export const DAEMON_STOP_WAIT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS + 2_000;
 // Shared lifecycle budgets: an async command caller must outlive the owned-child
 // readiness wait, one probe, shutdown cleanup, and a small process/I/O margin.
+// The readiness wait is the default of daemon.start_readiness_wait_seconds; the setting takes 1 to the max.
 export const DAEMON_START_READINESS_WAIT_MS = 180_000;
 export const DAEMON_START_PROBE_TIMEOUT_MS = 2_000;
-export const DAEMON_START_COMMAND_TIMEOUT_MS = DAEMON_START_READINESS_WAIT_MS
-  + DAEMON_START_PROBE_TIMEOUT_MS + DAEMON_STOP_WAIT_MS + 5_000;
+const DAEMON_START_CALLER_MARGIN_MS = DAEMON_START_PROBE_TIMEOUT_MS + DAEMON_STOP_WAIT_MS + 5_000;
+/** The budget of an async caller of a start whose readiness wait is `readinessWaitMs`. */
+export function daemonStartCommandTimeoutMs(readinessWaitMs: number = DAEMON_START_READINESS_WAIT_MS): number {
+  return readinessWaitMs + DAEMON_START_CALLER_MARGIN_MS;
+}
+/** The longest wait whose caller budget a Node timer can hold: setTimeout and execFile's `timeout` take at most
+ *  2^31 - 1 ms (about 24.8 days); past it, Node fires the timer after 1 ms. 2147464 seconds. */
+export const DAEMON_START_READINESS_WAIT_MAX_SECONDS = Math.floor((2 ** 31 - 1 - DAEMON_START_CALLER_MARGIN_MS) / 1000);
+export const DAEMON_START_COMMAND_TIMEOUT_MS = daemonStartCommandTimeoutMs();
 export const DAEMON_HTTP_CONNECTION_GRACE_MS = 250;
+let markDaemonStopping: () => void = () => {};
+/** Settles when the daemon starts shutting down. A request that waits for a change (a permission read's long-poll)
+ *  answers then with what it has, so its connection doesn't hold the shutdown's connections phase. */
+export const daemonStopping: Promise<void> = new Promise((resolve) => { markDaemonStopping = resolve; });
 // A daemon whose listener failed to bind exits with this code (sysexits EX_UNAVAILABLE) after one
 // `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line, so a supervisor can tell a failed bind, which needs a
 // look before another start, from a crash. It skips the shutdown: no shutdown receipt and no recorded stop.
 export const DAEMON_LISTEN_FAILED_EXIT_CODE = 69;
+/** Set by `rig daemon start` in its child's environment: that launcher publishes daemon.json once it has verified the
+ *  child ready. A daemon run as the entry without it (a supervisor's foreground daemon) publishes its own (#4101). */
+export const DAEMON_STATE_BY_LAUNCHER_ENV = "OPENRIG_DAEMON_STATE_BY_LAUNCHER";
 /** The guidance for a held daemon port, shared by `rig daemon start` and the daemon's own listen-failure line. */
 export function occupiedPortGuidance(port: number): string {
   return `Address already in use (EADDRINUSE) on port ${port}. Inspect the listener before stopping it, or run 'rig daemon start --port <unused-port>'.`;
@@ -114,6 +129,37 @@ export function closeHttpServer(server: ServerShutdownHandle, graceMs = DAEMON_H
   });
 }
 
+interface WebSocketServerShutdownHandle {
+  clients: Iterable<{ close(code?: number, reason?: string): void; terminate(): void }>;
+  close(callback: (error?: Error) => void): unknown;
+}
+
+/** Stop accepting WebSocket upgrades and give every connected client a normal going-away close (1001); terminate the
+ *  clients still open after the grace period. Settles once every client is gone. An upgraded socket isn't one of the
+ *  HTTP server's idle connections, so without this an open terminal holds the connections phase until the budget ends. */
+export function closeWebSocketServer(server: WebSocketServerShutdownHandle, graceMs = DAEMON_HTTP_CONNECTION_GRACE_MS): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const terminateTimer = setTimeout(() => {
+      for (const client of server.clients) {
+        try { client.terminate(); } catch { /* already gone */ }
+      }
+    }, graceMs);
+    try {
+      server.close((error) => {
+        clearTimeout(terminateTimer);
+        if (error) reject(error);
+        else resolve();
+      });
+      for (const client of server.clients) {
+        try { client.close(1001, "daemon shutting down"); } catch { /* already closing */ }
+      }
+    } catch (error) {
+      clearTimeout(terminateTimer);
+      reject(error as Error);
+    }
+  });
+}
+
 /** One budget for the existing sequential cleanup, including its first await.
  * ponytail: this bounds asynchronous shutdown only; a synchronous event-loop
  * wedge still needs identity-checked operator recovery, not another supervisor. */
@@ -129,6 +175,7 @@ export function createDaemonShutdown(options: {
   return (signal) => {
     if (started) return;
     started = true;
+    markDaemonStopping();
     let finished = false;
     let phase = "starting";
     const startedAt = new Date().toISOString();

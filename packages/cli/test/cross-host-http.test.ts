@@ -113,7 +113,8 @@ const sshRunnerNeverCalled = vi.fn(async (): Promise<CrossHostResult> => {
 
 function httpDeps(harness: MockClientHarness, overrides: Partial<SendDeps & CaptureDeps & TranscriptDeps & BroadcastDeps> = {}): SendDeps & CaptureDeps & TranscriptDeps & BroadcastDeps {
   return {
-    lifecycleDeps: { exists: () => false } as never,
+    // The local-daemon probe every send makes retries with a backoff sleep; none of these cases is about it.
+    lifecycleDeps: { exists: () => false, sleep: async () => {} } as never,
     clientFactory: harness.clientFactory,
     hostRegistryLoader: () => REGISTRY,
     crossHostRun: sshRunnerNeverCalled as never,
@@ -241,6 +242,30 @@ describe("send --host (http branch)", () => {
     expect(call.options?.headers?.Authorization).toBe("Bearer test-token");
     expect(captured.stdoutLines).toContain("[via host=vps-b (http://vps-b:7433)]");
     expect(captured.stdoutLines).toContain("Sent to dev-impl@my-rig");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("http host: tells the remote daemon the send came from another host, and prints its advisory as given", async () => {
+    const advisory = "This message carries no sender identity, so dev-impl@my-rig has no way of knowing who sent it, and it created no queue task and no return route. It came from another host.";
+    const h = mockClient(() => ({ status: 200, data: { ok: true, submission: "unconfirmed", warning: advisory } }));
+    await sendCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "dev-impl@my-rig", "Build the login page"], { from: "user" });
+    expect(h.calls).toHaveLength(1);
+    expect((h.calls[0]!.body as Record<string, unknown>).fromAnotherHost).toBe(true);
+    expect(captured.stdoutLines).toContain(`Advisory: ${advisory}`);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(["confirmed", "unconfirmed"])("http host: reports a %s typed submission without overstating receipt", async (submission) => {
+    const h = mockClient(() => ({ status: 200, data: { ok: true, submission } }));
+    await sendCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "dev-impl@my-rig", "hello"], { from: "user" });
+    expect(h.calls).toHaveLength(1);
+    expect(sshRunnerNeverCalled).not.toHaveBeenCalled();
+    if (submission === "unconfirmed") {
+      expect(captured.stdoutLines).toContain("Typed into dev-impl@my-rig, unconfirmed: OpenRig couldn't confirm the agent took it.");
+      expect(captured.stdoutLines).not.toContain("Sent to dev-impl@my-rig");
+    } else {
+      expect(captured.stdoutLines).toContain("Sent to dev-impl@my-rig");
+    }
     expect(process.exitCode).toBeUndefined();
   });
 
@@ -388,8 +413,9 @@ describe("send --host (http branch)", () => {
     expect(h.calls[0]!.options?.timeoutMs).toBe(60_000);
   });
 
-  it("a remote that delivers after more than 5 s reports the send, not a failure", { timeout: 20_000 }, async () => {
-    // Reproduces the desktop finding: the remote answered /api/transport/send after the old 5 s client deadline.
+  it("a remote that delivers after more than the client's default wait reports the send, not a failure", { timeout: 10_000 }, async () => {
+    // Reproduces the desktop finding: the remote answered /api/transport/send after the old 5 s client deadline. The
+    // client's default wait is injected as 500 ms and the remote answers after 700 ms, keeping that order.
     vi.stubEnv("OPENRIG_SESSION_NAME", "");
     let sends = 0;
     const server = http.createServer((req, res) => {
@@ -400,14 +426,14 @@ describe("send --host (http branch)", () => {
         setTimeout(() => {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, sessionName: "dev-impl@my-rig" }));
-        }, 6_000);
+        }, 700);
       });
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
       const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
       const deps = httpDeps(mockClient(() => ({ status: 200, data: {} })), {
-        clientFactory: (u: string) => new DaemonClient(u) as never,
+        clientFactory: (u: string) => new DaemonClient(u, { timeoutMs: 500 }) as never,
         hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "slow-b", transport: "http", url }] } }),
       });
       await sendCommand(deps).parseAsync(["--host", "slow-b", "dev-impl@my-rig", "hello"], { from: "user" });
@@ -752,6 +778,65 @@ describe("broadcast --host (net-new, CLI-direct POST)", () => {
     const cmd = broadcastCommand(httpDeps(h));
     await cmd.parseAsync(["--host", "vps-b", "msg"], { from: "user" });
     expect(h.calls[0]!.options?.timeoutMs).toBe(30_000);
+  });
+
+  it("a --host broadcast that timed out says it may still be running there and not to retry it whole", async () => {
+    const h = mockClient(() => new DaemonTimeoutError("The OpenRig daemon at http://vps-b:7433 did not respond in time: Request to http://vps-b:7433/api/transport/broadcast timed out after 30000ms"));
+    await broadcastCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "--rig", "r", "msg"], { from: "user" });
+    const err = captured.stderrLines.join("\n");
+    expect(err).toContain("may still be running on vps-b");
+    expect(err).toContain("Don't retry the whole broadcast");
+    expect(err).toContain("A missing receipt is not proof of non-delivery");
+    expect(err).toContain("relay@my-rig's outbox on vps-b (on that host: rig queue outbox-list relay@my-rig --limit 1000)");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("a --host broadcast whose outcome is unknown names the outbox under the origin triple the request carried", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "dev50@v-rig");
+    const home = mkdtempSync(join(tmpdir(), "origin-broadcast-hint-"));
+    vi.stubEnv("OPENRIG_DB", join(home, "origin.sqlite"));
+    const db = new Database(process.env.OPENRIG_DB!);
+    db.exec("CREATE TABLE self_host_identity (singleton INTEGER PRIMARY KEY, host_id TEXT); INSERT INTO self_host_identity VALUES (1, 'origin-host')");
+    db.close();
+    try {
+      // the connection drops after the request went out: the remote may have recorded rows under the carried sender
+      const realClientFactory = (url: string) => new DaemonClient(url, {
+        fetchImpl: (async () => { throw new Error("other side closed"); }) as unknown as typeof fetch,
+      });
+      const lifecycleDeps = { exists: () => false, fetch: async () => ({ ok: false }) } as never;
+      await broadcastCommand(httpDeps(mockClient(() => ({ status: 200, data: {} })), { clientFactory: realClientFactory, lifecycleDeps }))
+        .parseAsync(["--host", "vps-b", "--rig", "r", "msg"], { from: "user" });
+      expect(captured.stderrLines.join("\n")).toContain(
+        "dev50@v-rig@origin-host's outbox on vps-b (on that host: rig queue outbox-list dev50@v-rig@origin-host --limit 1000)");
+      expect(process.exitCode).toBe(1);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("a --host --json broadcast that timed out carries the same recovery hint", async () => {
+    const h = mockClient(() => new DaemonTimeoutError("The OpenRig daemon at http://vps-b:7433 did not respond in time: Request to http://vps-b:7433/api/transport/broadcast timed out after 30000ms"));
+    await broadcastCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "--rig", "r", "msg", "--json"], { from: "user" });
+    const out = JSON.parse(captured.stdoutLines[0]!);
+    expect(out.result.outcomeUnknown).toBe(true);
+    expect(out.hint).toContain("may still be running on vps-b");
+    expect(out.hint).toContain("Don't retry the whole broadcast");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("a senderless --host broadcast that timed out points to rig capture, not to an outbox it never got", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    const h = mockClient(() => new DaemonTimeoutError("The OpenRig daemon at http://vps-b:7433 did not respond in time: Request to http://vps-b:7433/api/transport/broadcast timed out after 30000ms"));
+    await broadcastCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "--rig", "r", "msg"], { from: "user" });
+    const err = captured.stderrLines.join("\n");
+    expect(err).toContain("may still be running on vps-b");
+    expect(err).toContain("rig capture <seat> --host vps-b");
+    expect(err).not.toContain("outbox");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("--timeout <seconds> replaces the 30 s cross-host wait", async () => {
+    const h = mockClient(() => ({ status: 200, data: { results: [], sent: 0, total: 0, failed: 0 } }));
+    await broadcastCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "--timeout", "120", "msg"], { from: "user" });
+    expect(h.calls[0]!.options?.timeoutMs).toBe(120_000);
   });
 
   it("the text positional is NEVER sugar-parsed: a message containing a@b@vps-b broadcasts locally intact when no host is set", async () => {

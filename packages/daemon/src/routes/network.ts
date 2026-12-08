@@ -1,26 +1,45 @@
+import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
 import { networkClosedElsewhere } from "../domain/network/network-connector.js";
-import { NetworkInstallationStore, type AccountFetch } from "../domain/network/network-installations.js";
+import { NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
+import { listNetworkPeers, originateNetworkRequest } from "../domain/network/network-requests.js";
+import type { HubConnect } from "../domain/network/hub-client.js";
+import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import { conversationIssuedAddress, issuedReturnAddress, isConversationKeyTag } from "../domain/return-route.js";
+import { fromLocalClient, requireSenderIdentity } from "./require-sender-identity.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
+import { thisMachineName } from "../domain/hosts/machine-name.js";
+import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 
 /** A local seat's connections to a remote hub (`rig network`). Reads list every binding with its state and last contact,
  *  and the account enrollments; tokens and keys are accepted and never returned. Writes are gated like the hosts routes:
  *  enforced when an operator bearer is configured, passed through on a loopback or tailnet-trusted daemon. */
-export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number }): Hono {
+export function networkRoutes(opts?: { bearerToken?: string | null; home?: string; accountFetch?: AccountFetch; selfHostId?: () => string | null; accountTimeoutMs?: number;
+  hubConnect?: HubConnect; hostname?: () => string }): Hono {
   const router = new Hono();
   const requireAuth = authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null });
   router.use("/bindings", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
   router.use("/bindings/:id/disconnect", requireAuth);
+  router.use("/bindings/:id/requests", requireAuth);
+  router.use("/bindings/:id/credential", requireAuth);
+  router.use("/bindings/:id", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
   router.use("/installations", requireAuth);
+  router.use("/installations/:id/unenroll", requireAuth);
+  router.use("/installations/:id/sharing", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
   const store = (c: Context) => new NetworkBindingStore(db(c), home);
-  const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs });
+  const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
+    machineName: () => thisMachineName({
+      setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
+      rigNames: () => (c.get("rigRepo" as never) as RigRepository | undefined)?.listUnarchivedRigNames() ?? [],
+      hostname: opts?.hostname,
+    }) });
   const refused = (c: Context, error: unknown) => {
     if (error instanceof NetworkBindingError) return c.json({ error: error.code, message: error.message }, error.status);
     throw error;
@@ -29,33 +48,80 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try { return await c.req.json(); } catch { return null; }
   };
 
-  // The connector's own view (next pass, backoff, last pass) when it runs in this daemon; null otherwise.
+  // The connector's own view (next pass, backoff, last pass) when it runs in this daemon; null otherwise. The same for
+  // the fleet inventory export: what each enrolled account last answered, and when it's sent next.
   router.get("/bindings", (c) => {
     const connector = c.get("networkConnector" as never) as { snapshot(): unknown } | undefined;
+    const inventory = c.get("fleetInventory" as never) as { status(): unknown } | undefined;
     // Hub items someone else closed before a binding's result reached them: a conflict the person sees.
     const enrolled = installations(c);
-    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b) }));
-    return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null });
+    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
+      network: enrolled.networkOf(b) }));
+    return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
-  // With a hub URL and token, bind to that hub directly; with only a participant name, through the enrolled account.
+  // With a hub URL and token, bind to that hub directly; with only a participant name, through an enrolled account
+  // (`network` names which enrollment when there are several).
   router.post("/bindings", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
       if (body.hubUrl === undefined && body.token === undefined && body.participantName !== undefined) {
-        return c.json(await installations(c).connect(store(c), { session: body.session, name: body.participantName }), 201);
+        // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
+        const enrolled = installations(c);
+        const binding = await enrolled.connect(store(c), { session: body.session, name: body.participantName, network: body.network });
+        return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
-      return c.json(store(c).create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp }), 201);
+      return c.json(store(c).create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
     } catch (error) { return refused(c, error); }
+  });
+
+  router.post("/bindings/:id/credential", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try { return c.json(store(c).rotateCredential(c.req.param("id"), { expectedRevision: body.expectedRevision, provider: body.provider, token: body.token, removal: body.removal })); }
+    catch (error) { return refused(c, error); }
+  });
+
+  router.patch("/bindings/:id", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try { return c.json(store(c).reportProviderRemoval(c.req.param("id"), { provider: body.provider, removalRevision: body.removalRevision, status: body.providerRemoval, reason: body.reason })); }
+    catch (error) { return refused(c, error); }
   });
 
   router.post("/installations", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
-      return c.json(await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace }), 201);
+      const result = await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace,
+        shareInventory: body.shareInventory });
+      // A new or replaced enrollment gets the fleet inventory soon, not at the next refresh.
+      (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(result.id);
+      return c.json(result, 201);
+    } catch (error) {
+      // A replace whose code renewed another enrollment kept that one's new key, so its export resumes with it.
+      if (error instanceof RenewedElsewhere) (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(error.renewed);
+      return refused(c, error);
+    }
+  });
+
+  // The person's choice about sharing this machine's fleet inventory with one network: on, off, or auto (only on a network
+  // they own). The export starts that enrollment over, so the choice reaches the account at once.
+  router.post("/installations/:id/sharing", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try {
+      const result = installations(c).setInventorySharing(c.req.param("id"), body.sharing);
+      (c.get("fleetInventory" as never) as { kick(installation: string, opts?: { fresh?: boolean }): void } | undefined)?.kick(result.id, { fresh: true });
+      return c.json(result);
     } catch (error) { return refused(c, error); }
+  });
+
+  // One enrollment ends: its bindings here first, then its installation at the account. The other enrollments are untouched.
+  router.post("/installations/:id/unenroll", async (c) => {
+    try { return c.json(await installations(c).unenroll(store(c), c.req.param("id"))); }
+    catch (error) { return refused(c, error); }
   });
 
   // The binding ends here first, then a binding made through the account is dropped there, which revokes its name.
@@ -71,6 +137,49 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const ended = await enrolled.removeAtAccount(bindings, bindings.get(target.id)!);
       return cleanup ? refused(c, cleanup) : c.json({ ...ended, accountRemoval: enrolled.removalOf(ended) });
     } catch (error) { return refused(c, cleanup ?? error); }
+  });
+
+  // A connected seat's peers, and a request to one: the daemon reaches the hub as the seat's participant, so the agent
+  // never holds the participant's token. A request's answer comes back to its local item (network-requests.ts).
+  const bound = (c: Context) => {
+    const target = store(c).find(c.req.param("id")!);
+    if (!target) throw new NetworkBindingError("binding_not_found", `No network binding or connected seat is named '${c.req.param("id")}'.`, 404);
+    return target;
+  };
+  const requestDeps = (c: Context) => {
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    if (!queueRepo) throw new NetworkBindingError("queue_unavailable", "This daemon's queue isn't available, so no request can be recorded.", 503);
+    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect };
+  };
+  router.get("/bindings/:id/peers", async (c) => {
+    try {
+      const target = bound(c);
+      return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect }, target));
+    } catch (error) { return refused(c, error); }
+  });
+  router.post("/bindings/:id/requests", async (c) => {
+    const body = await json(c);
+    if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
+    try {
+      const target = bound(c);
+      const deps = requestDeps(c);
+      // The same issued-address and attribution rules as queue create. Nothing changes the request's owner:
+      // OpenRig keeps it until the hub answers; the caller reads that same id, not a second answer item.
+      const tags = fromLocalClient(c) && Array.isArray(body.tags) ? body.tags.filter(isConversationKeyTag) : [];
+      const issued = body.returnRoute === "auto" && typeof body.requestId === "string"
+        ? conversationIssuedAddress(deps.db, tags) ?? issuedReturnAddress(body.requestId.trim()) : null;
+      const derived = requireSenderIdentity(c, { verb: "network request" });
+      const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
+      const result = await originateNetworkRequest(deps, target, {
+        peer: body.peer, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
+          ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
+      });
+      // Read the stored attribution on retries too: a retry never replaces the first caller or its route.
+      const local = deps.queueRepo.getById(result.localQitemId);
+      return c.json({ ...result, sourceSession: local?.sourceSession ?? null,
+        returnRoute: local?.returnRoute ?? null, returnRouteBasis: local?.returnRouteBasis ?? null }, 201);
+    } catch (error) { return refused(c, error); }
   });
 
   return router;

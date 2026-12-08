@@ -1,9 +1,11 @@
 import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
+import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
 import { TerminalPolicyStore } from "./terminal-policy.js";
 import type { RigRepository } from "./rig-repository.js";
-import { deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
 import { recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
 import type { NodeInventoryEntry, SeatIdentityVerdict } from "./types.js";
@@ -25,6 +27,9 @@ export interface SeatStatus {
   /** Latest bounded observation across actors, not aggregate pending state or proof a guard ran.
    * Completion applies only to the displayed actor; other actors' pending state is unknown. */
   permission_stop?: PermissionStopStatus;
+  /** #4219: compactions the runtime itself reported, by occupant, with the context size before and after each. Unknown
+   *  (never 0) for a runtime with no confirmed signal. */
+  observed_compactions?: ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } };
   compaction?: ObservedCompaction & { owedRestore: ReturnType<ClaudeCompactionEnforcer["getOwedRestore"]> };
   /** Claude and Codex seats: what OpenRig's own refocus hook has recorded for this seat, from its state files. Evidence
    *  of what ran, not readiness from configuration. */
@@ -42,13 +47,27 @@ export interface SeatStatus {
   permissions_to: string | null;
   /** Whether the seat's newest session was launched as a community runner, the kind that submits permission requests. */
   runner: boolean;
+  /** #4003: `launched` when OpenRig launched the seat's newest session; `claimed` when it adopted one it didn't launch, which
+   *  stop, restart and clean refuse; null with no session or an unreadable record. */
+  origin: "launched" | "claimed" | null;
   current_occupant: string | null;
   /** The session record's own status. A pane OpenRig can't confirm as the seat's runtime (a bare shell) keeps it
    *  `running`; `lifecycle_state` says how the seat reads. */
   session_status: string | null;
+  /** The same capture-free activity projection served by rig ps --nodes. */
+  activityState?: NodeInventoryEntry["activityState"];
+  /** A seat attached from an outside program (`rig attach`): its liveness is unknown to OpenRig, and its own newest queue
+   *  action is the only evidence (node-inventory's externalAttachment). */
+  external_attachment?: NonNullable<NodeInventoryEntry["externalAttachment"]>;
+  standby_stopped?: true;
   /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
    *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
   lifecycle_state: NodeInventoryEntry["lifecycleState"];
+  /** Beside the lifecycle, as `rig ps --nodes` reads it (node-inventory's agentLiveness): the current identity check saw a
+   *  shell in the pane's foreground and didn't verify the seat's agent. Absent otherwise. */
+  agent_liveness?: NonNullable<NodeInventoryEntry["agentLiveness"]>;
+  /** Beside the startup status, as `rig ps --nodes` reads it (node-inventory's conversationUnverified, #4443). */
+  conversation_unverified?: NonNullable<NodeInventoryEntry["conversationUnverified"]>;
   session_reason: SeatIdentityVerdict["reason"];
   startup_status: NodeInventoryEntry["startupStatus"];
   occupant_lifecycle: NodeInventoryEntry["occupantLifecycle"];
@@ -57,13 +76,16 @@ export interface SeatStatus {
   previous_occupant: string | null;
   handover_at: string | null;
   restore_outcome: NodeInventoryEntry["restoreOutcome"];
-  /** Claude, Codex and Pi seats: the home (and with it the login) the seat's launches use. Configured, not proof of
-   *  which login a running process holds. `ignored` is a declared value that isn't an absolute path. */
+  /** Claude, Codex and Pi seats: the home (and with it the login) configured for the seat's launches. Configured, not
+   *  proof of which login a running process holds. `ignored` is a declared value that isn't an absolute path;
+   *  `launchWrapper` is present when a wrapper runs around the harness and may override `variable` at launch. */
   runtime_home?: {
     variable: "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "PI_CODING_AGENT_DIR";
     home: string | null;
     source: "member" | "rig" | "account-switch" | "daemon" | "native_default";
     ignored?: { source: "member" | "rig" | "account-switch"; value: string };
+    launchWrapper?: string[];
+    effectiveHome?: "unverified";
   };
   /** A Claude seat's own subscription token: its reference (never the value), and whether the file would give Claude the
    *  token at the next launch. When it wouldn't, Claude starts on the config dir's stored login, and `notice` says so. */
@@ -100,10 +122,12 @@ export class SeatStatusService {
   private env: NodeJS.ProcessEnv;
   private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
   private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
+  private seatActivity?: SeatActivityService;
 
   constructor(deps: { rigRepo: RigRepository; env?: NodeJS.ProcessEnv; compactionEnforcer?: SeatStatusService["compactionEnforcer"];
-    activityStore?: SeatStatusService["activityStore"] }) {
+    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService }) {
     this.activityStore = deps.activityStore;
+    this.seatActivity = deps.seatActivity;
     this.compactionEnforcer = deps.compactionEnforcer;
     this.rigRepo = deps.rigRepo;
     this.env = deps.env ?? process.env;
@@ -168,13 +192,15 @@ export class SeatStatusService {
   }
 
   private entriesForRig(rigId: string): NodeInventoryEntry[] {
-    return getNodeInventory(this.rigRepo.db, rigId);
+    const entries = getNodeInventory(this.rigRepo.db, rigId);
+    return this.seatActivity ? attachTerminalActivityAndWork(entries, { db: this.rigRepo.db, seatActivity: this.seatActivity }) : entries;
   }
 
   private projectStatus(seatRef: string, entry: NodeInventoryEntry): SeatStatus {
     return {
       permission_stop: this.permissionStopStatus(entry),
       ...this.compactionStatus(entry),
+      observed_compactions: this.observedCompactions(entry),
       ...this.refocusStatus(entry),
       seat_ref: seatRef,
       inputRoute: this.rigRepo.getNodeInputRoute(entry.nodeId),
@@ -187,9 +213,15 @@ export class SeatStatusService {
       launch_cwd: entry.cwd,
       permissions_to: this.rigRepo.getNodePermissionsTo(entry.nodeId),
       runner: this.launchedAsRunner(entry.nodeId),
+      origin: this.sessionOrigin(entry.nodeId),
       current_occupant: entry.canonicalSessionName,
       session_status: entry.sessionStatus,
+      ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
+      ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
       lifecycle_state: entry.lifecycleState,
+      ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
+      ...(entry.conversationUnverified ? { conversation_unverified: entry.conversationUnverified } : {}),
+      ...(entry.activityState !== undefined ? { activityState: entry.activityState } : {}),
       session_reason: entry.identityVerdict?.reason ?? null,
       startup_status: entry.startupStatus,
       occupant_lifecycle: entry.occupantLifecycle,
@@ -198,7 +230,7 @@ export class SeatStatusService {
       previous_occupant: entry.previousOccupant,
       handover_at: entry.handoverAt,
       restore_outcome: entry.restoreOutcome,
-      ...this.runtimeHomeStatus(entry.nodeId, entry.runtime),
+      ...this.runtimeHomeStatus(entry.nodeId, entry.runtime, entry.launchWrapper),
       ...this.claudeTokenStatus(entry.nodeId, entry.runtime),
       ...this.guidanceStatus(entry),
       permissions: this.permissionStatus(entry.nodeId, entry.runtime, entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? seatRef),
@@ -231,11 +263,19 @@ export class SeatStatusService {
     if (!file) return {};
     let session: GuidanceSession | null = null;
     try {
-      const row = db.prepare("SELECT origin, created_at, startup_completed_at FROM sessions WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      const row = db.prepare("SELECT origin, created_at, startup_completed_at FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
         .get(entry.nodeId) as { origin: string; created_at: string | null; startup_completed_at: string | null } | undefined;
-      if (row) session = { origin: row.origin === "claimed" ? "claimed" : "launched", createdAt: row.created_at, startupCompletedAt: row.startup_completed_at };
+      if (row && (row.origin === "claimed" || row.origin === "launched")) session = { origin: row.origin, createdAt: row.created_at, startupCompletedAt: row.startup_completed_at };
     } catch { /* no session to place the blocks against: they read unknown */ }
     return { guidance: readGuidanceProjection({ db, file, runtime: entry.runtime, session }) };
+  }
+
+  /** The count is only what the runtime reported. A managed attempt or its pre-compact step shows a compaction was asked for
+   *  or prepared, not that it happened: it rides beside the count as context and is never counted. */
+  private observedCompactions(entry: NodeInventoryEntry): ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } } {
+    const observed = readObservedCompactions(this.rigRepo.db, entry.nodeId, entry.runtime);
+    const managed = this.compactionStatus(entry).compaction;
+    return managed ? { ...observed, managedAttemptContext: { stage: managed.stage, detail: managed.detail, counted: false } } : observed;
   }
 
   private compactionStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "compaction"> {
@@ -246,6 +286,16 @@ export class SeatStatusService {
     return observed ? { compaction: { ...observed, owedRestore: enforcer.getOwedRestore(session) } } : {};
   }
 
+  /** #4003: whether OpenRig launched the seat's newest session, or adopted one it didn't launch (stop, restart and clean
+   *  refuse those); null with no session, or when the record can't be read. */
+  private sessionOrigin(nodeId: string): "launched" | "claimed" | null {
+    try {
+      const row = this.rigRepo.db.prepare("SELECT origin FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+        .get(nodeId) as { origin: string | null } | undefined;
+      return row?.origin === "claimed" || row?.origin === "launched" ? row.origin : null;
+    } catch { return null; }
+  }
+
   private launchedAsRunner(nodeId: string): boolean {
     const db = this.rigRepo.db;
     const row = db.prepare(`SELECT ${sessionCommunityRunnerSelect(db)} AS community_runner FROM sessions s WHERE s.node_id = ? ORDER BY s.id DESC LIMIT 1`)
@@ -253,19 +303,20 @@ export class SeatStatusService {
     return recordedRunner(row?.community_runner);
   }
 
-  private runtimeHomeStatus(nodeId: string, runtime: string | null): Pick<SeatStatus, "runtime_home"> {
+  private runtimeHomeStatus(nodeId: string, runtime: string | null, launchWrapper?: readonly string[]): Pick<SeatStatus, "runtime_home"> {
     if (!runtime || !Object.hasOwn(RUNTIME_HOME_VAR, runtime)) return {};
     const variable = RUNTIME_HOME_VAR[runtime as HomeRuntime];
     const own = seatRuntimeHome(this.rigRepo.db, nodeId, runtime as HomeRuntime);
     const ignored = own.ignored ? { ignored: own.ignored } : {};
-    if (own.home && own.source) return { runtime_home: { variable, home: own.home, source: own.source } };
+    const wrapper = launchWrapper?.length ? { launchWrapper: [...launchWrapper], effectiveHome: "unverified" as const } : {};
+    if (own.home && own.source) return { runtime_home: { variable, home: own.home, source: own.source, ...wrapper } };
     // The daemon's explicit value, as its launches pass it on; else the runtime's native default under HOME.
     const daemon = runtime === "pi" ? undefined : this.env[variable];
-    if (daemon) return { runtime_home: { variable, home: daemon, source: "daemon", ...ignored } };
+    if (daemon) return { runtime_home: { variable, home: daemon, source: "daemon", ...ignored, ...wrapper } };
     const home = this.env.HOME;
     // Unconfigured Pi uses its managed seat directory, not the operator's ~/.pi/agent login.
     const native = home && runtime !== "pi" ? path.join(home, runtime === "codex" ? ".codex" : ".claude") : null;
-    return { runtime_home: { variable, home: native, source: "native_default", ...ignored } };
+    return { runtime_home: { variable, home: native, source: "native_default", ...ignored, ...wrapper } };
   }
 
   /** Report a Claude token's stored reference and file availability without reading its value or verifying the login. */

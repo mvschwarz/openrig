@@ -15,10 +15,10 @@ import {
   type HealthSeverity,
   type HealthStatus,
 } from "./health-projection.js";
-import type { ContextUsageStore } from "./context-usage-store.js";
+import { hasFullWindowReading, type ContextUsageStore } from "./context-usage-store.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
-import { queryUsageSeries } from "./usage-series.js";
+import { ContextSampleMemo } from "./health-context-samples.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 
 const CONTEXT_PRESSURE_PERCENT = 95;
@@ -82,6 +82,14 @@ export type HealthDetectorObservation =
       continuity: string | null;
       warningPercent?: number;
       criticalPercent?: number;
+    })
+  | (ObservationBase & {
+      kind: "saved-setting";
+      setting: "model" | "effort";
+      sessionName: string;
+      saved: string;
+      /** The effort the launch sent (null: no flag), or the model that answered since it. */
+      observed: string | null;
     });
 
 /** How much of its input a source actually evaluated on its latest read. Omitted
@@ -102,6 +110,10 @@ export type HealthSourceCoverage = {
   evaluated: number;
   omitted: number;
   partial: boolean;
+  /** Items classified cheaply as non-candidates, counted in `evaluated`; `limit` does not apply to them. */
+  screened?: number;
+  /** Items that can qualify and need deep evaluation; `limit` bounds this many. */
+  deepCandidates?: number;
   order: string;
 };
 
@@ -237,10 +249,16 @@ export class LiveContextHealthSource implements HealthObservationSource {
     now?: () => Date;
   }) {}
 
+  /** Each live seat's 24 h of context samples, kept between reads. It's exact only while usage_samples rows are appended
+   *  or deleted, never rewritten in place (health-context-samples.ts, usage-samples-store.ts). */
+  private contextSamples: ContextSampleMemo | null = null;
+
   read(): HealthDetectorObservation[] {
     const evaluatedAt = (this.deps.now ?? (() => new Date()))().toISOString();
     const startedAt = new Date(Date.parse(evaluatedAt) - LIVE_CONTEXT_RETENTION_SECONDS * 1000).toISOString();
     const observations: HealthDetectorObservation[] = [];
+    const samples = (this.contextSamples ??= new ContextSampleMemo(this.deps.db));
+    samples.startPass();
     const contextPressurePolicy = this.deps.resolveContextPressurePolicy?.() ?? {
       warningPercent: CONTEXT_PRESSURE_PERCENT,
       criticalPercent: CONTEXT_CRITICAL_PERCENT,
@@ -268,12 +286,7 @@ export class LiveContextHealthSource implements HealthObservationSource {
           && usage.usedPercentage !== null
           && usage.sampledAt !== null
           ? selectContextEpisodeEvidence([
-              ...queryUsageSeries(this.deps.db, {
-                seatSession: liveSession.sessionName,
-                lane: "context",
-                sinceIso: startedAt,
-                limit: 10_000,
-              })
+              ...samples.read(liveSession.sessionName, startedAt)
                 .filter((sample) => sample.nodeId === node.id
                   && sample.sampledAt !== null
                   && Date.parse(sample.sampledAt) >= parseSqliteUtcMs(tenureStartedAt)
@@ -296,7 +309,7 @@ export class LiveContextHealthSource implements HealthObservationSource {
           evaluatedAt,
           newestSourceAt: usage.sampledAt,
           maxAgeSeconds: LIVE_CONTEXT_FRESHNESS_SECONDS,
-          available: usage.availability === "known",
+          available: hasFullWindowReading(usage),
         });
         observations.push({
           kind: "context-pressure",
@@ -317,6 +330,7 @@ export class LiveContextHealthSource implements HealthObservationSource {
         });
       }
     }
+    samples.endPass();
     return observations;
   }
 }
@@ -372,6 +386,7 @@ function evaluateObservation(observation: HealthDetectorObservation, policy: Hea
     case "directive": return evaluateDirective(observation);
     case "scope-admission": return evaluateAdmission(observation);
     case "context-pressure": return evaluateContext(observation);
+    case "saved-setting": return [evaluateSavedSetting(observation)];
   }
 }
 
@@ -421,8 +436,11 @@ function evaluatePassiveCeremony(o: Extract<HealthDetectorObservation, { kind: "
   const c = structuredClone(o.ceremony!);
   const result = c.assessment?.result;
   const current = o.source.freshness.state === "fresh";
+  // Quiet lineages (no activity within freshnessSeconds) may be cleared or assessed but never confirmed: a warning
+  // needs recent activity, a clearing needs only a current read of complete, unchanged evidence.
+  const recent = current && o.lastObservedAt !== null && Date.parse(o.source.freshness.evaluatedAt) - Date.parse(o.lastObservedAt) <= policy.freshnessSeconds * 1000;
   const complete = c.missingFacts.length === 0 && !result?.missingFacts.length;
-  const known = current && complete && result?.conclusion === "established" && result.boundedAuthority !== null;
+  const known = recent && complete && result?.conclusion === "established" && result.boundedAuthority !== null;
   const ratio = known ? o.coordinationTransitions / Math.max(result.outcomes.length, 1) : null;
   const cleared = current && complete && (result?.conclusion === "false-positive" || (known && (result.boundedAuthority || ratio! < policy.thresholds.ceremonyRatio)));
   c.stage = cleared ? "cleared" : known ? "confirmed" : !current || c.assessment || c.missingFacts.length ? "indeterminate" : "needs-diagnosis";
@@ -547,11 +565,32 @@ function evaluateContext(
   })];
 }
 
+function evaluateSavedSetting(
+  observation: Extract<HealthDetectorObservation, { kind: "saved-setting" }>,
+): HealthRecord {
+  const { setting, sessionName, saved, observed } = observation;
+  const ran = setting === "model" ? `answered on model ${observed}`
+    : observed === null ? "was launched with no effort flag" : `was launched at effort ${observed}`;
+  return record(observation, {
+    detector: "seat.saved-setting-mismatch",
+    category: "behavioral",
+    severity: "warning",
+    summary: `${sessionName} ${ran}; its saved ${setting} is ${saved}.`,
+    threshold: setting === "model"
+      ? "a model recorded since the running process started differs from the model saved before it started"
+      : "the running process's effort flag differs from the effort saved before it started",
+    explanation: `The running process started at ${observation.episodeStartedAt}, after the saved ${setting} was last set, so this isn't a change waiting for the next launch.`,
+    suggestedInspection: setting === "model"
+      ? `Read the seat's launch history. If ${observed} is intended, save it with rig seat set-model; otherwise relaunch the seat on ${saved}.`
+      : `Run rig seat effort ${sessionName} for the saved, launched and recorded levels, then relaunch the seat or save the level you intend with rig seat set-effort.`,
+  });
+}
+
 function record(
   observation: ObservationBase,
   fields: {
     detector: string;
-    category: "process" | "governance" | "context";
+    category: "behavioral" | "process" | "governance" | "context";
     severity: HealthSeverity;
     status?: HealthStatus;
     confidence?: HealthConfidence;

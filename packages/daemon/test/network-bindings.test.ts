@@ -6,11 +6,10 @@ import { Hono } from "hono";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("network bindings", () => {
   let db: Database.Database;
@@ -19,8 +18,7 @@ describe("network bindings", () => {
   let store: NetworkBindingStore;
   let seq = 0;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     home = mkdtempSync(join(tmpdir(), "openrig-network-"));
     store = new NetworkBindingStore(db, home);
@@ -100,6 +98,12 @@ describe("network bindings", () => {
     expect(store.active().map((b) => b.id)).toEqual([again.id]);
     // Two binds in the same millisecond list in id order, so compare by id.
     expect(Object.fromEntries(store.list().map((b) => [b.id, b.state]))).toEqual({ [first.id]: "disconnected", [again.id]: "active" });
+  });
+
+  it("local disconnect records provider removal before returning", () => {
+    seat("a@lab");
+    const binding = connect("a@lab", { provider: { id: "example", installation: "local", participant: "alex" }, removal: { revision: "r1", token: "remove-only" } });
+    expect(store.disconnect(binding.id)).toMatchObject({ state: "disconnected", providerRemoval: "pending", providerRemovalRevision: "r1" });
   });
 
   it("a revoked binding is ended the same way, and contact and errors are recorded on the active one", () => {

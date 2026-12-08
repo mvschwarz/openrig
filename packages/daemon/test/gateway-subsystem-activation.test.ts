@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createDaemon } from "../src/startup.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // S10 (OPR.0.5.5.10) proof item 1 — ACTIVATION, RED-FIRST. The M1 gateway components shipped
 // with no boot-time caller (GATEWAY-M1-RECONCILIATION item 3: landed-not-activated). Under the
@@ -21,10 +22,10 @@ const tmuxExec: ExecFn = async () => "";
 
 describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem caller)", () => {
   beforeAll(() => {
-    process.env.OPENRIG_NO_KERNEL = "1";
+    vi.stubEnv("OPENRIG_NO_KERNEL", "1");
   });
   afterAll(() => {
-    delete process.env.OPENRIG_NO_KERNEL;
+    vi.unstubAllEnvs();
   });
 
   it("createDaemon exposes an ACTIVE gateway subsystem on AppDeps (daemon boot activates it in-process)", async () => {
@@ -96,8 +97,7 @@ describe("S10 gateway subsystem activation (RED at tip: no boot-time subsystem c
     const { writeFileSync } = await import("node:fs");
 
     const home = mkdtempSync(join(tmpdir(), "s10-relay-only-"));
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const secretsFile = join(home, "relay.env");
     writeFileSync(
       secretsFile,

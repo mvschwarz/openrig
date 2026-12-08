@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, createLinkedSuccessorLookup } from "../src/domain/queue-repository.js";
 import { configureSyncSiteRecorder, runSyncSiteWhenSlow } from "../src/domain/sync-site-wrap.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The queue's synchronous reads named in the slow-operation log, so an event-loop stall during one is attributed to it.
 // A fake recorder takes every call; the real recorder's slow threshold is pinned in slow-op-recorder.test.ts.
@@ -15,8 +13,7 @@ describe("queue reads named in the slow-operation log", () => {
   const sync: string[] = [];
   const slow: Array<{ site: string; outcome: string }> = [];
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db));
     configureSyncSiteRecorder({
       runSync<T>(site: string, fn: () => T): T { sync.push(site); return fn(); },
@@ -47,6 +44,15 @@ describe("queue reads named in the slow-operation log", () => {
     expect(lookup.has("qitem-source", "worker@r")).toBe(false);
     expect(lookup.has("qitem-source", "other@r")).toBe(false);
     expect(sync).toEqual(["queue.linked_successors.build"]);
+  });
+
+  it("names the related-rows, delegated-decision and delivered-update reads", async () => {
+    const row = await repo.create({ sourceSession: "planner@r", destinationSession: "relay@r", body: "work", nudge: false });
+    sync.length = 0;
+    expect(repo.relatedTo(row.qitemId)).toEqual([]);
+    expect(repo.delegatedDecisionsFor("application-1")).toEqual([]);
+    expect(repo.listDeliveredHumanUpdates()).toEqual([]);
+    expect(sync).toEqual(expect.arrayContaining(["queue.related_to", "queue.delegated_decisions", "queue.delivered_human_updates"]));
   });
 
   it("keeps the wrapped call's result and error, and records each outcome", () => {

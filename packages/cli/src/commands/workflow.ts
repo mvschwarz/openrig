@@ -126,8 +126,8 @@ export function printWorkflowAdvisories(advisories: string[] | undefined): void 
 
 /** The scope flags shared by `workflow instantiate` and `workflow run`, as the `scope` object the daemon takes. What the
  *  CLI can check without the daemon (id shapes, reserved or contradicting tags) is refused here as a usage error, using
- *  the daemon's own normalizer. What only the daemon can check (an unknown --project) is not: the daemon creates the
- *  instance unscoped and says so in the response advisories, which both verbs print. */
+ *  the daemon's own normalizer. The daemon checks the project catalog. An unknown project yields an advisory and an
+ *  unscoped instance on the unkeyed route, or a scope error on a fresh keyed request. */
 function workflowScopeBody(
   opts: { project?: string; mission?: string; slice?: string; tags?: string },
   command: { error: (message: string, options?: { code?: string }) => never },
@@ -265,7 +265,7 @@ line it prints, then rig workflow show WF01ABC to confirm the adoption.
 
   cmd
     .command("operation <key>")
-    .description("Recover a lifecycle creation or revision effect by its stable key, even after a lost response or source edit")
+    .description("Recover a keyed workflow creation or lifecycle revision, even after a lost response or source edit")
     .option("--json", "Complete original receipt and current instance")
     .action(async (key: string, opts: { json?: boolean }) => {
       await withClient(getDeps(), async client => {
@@ -321,11 +321,13 @@ line it prints, then rig workflow show WF01ABC to confirm the adoption.
     .command("instantiate <specPath>")
     .description("Create a workflow instance + entry-step qitem from a spec")
     .requiredOption("--root-objective <text>", "Root objective for the run")
+    .option("--title <text>", "Short display title for this run's ordinary queue packets")
     .requiredOption("--created-by <session>", "Session creating the instance (canonical <member>@<rig>)")
+    .option("--operation-key <key>", "Stable key for retry and recovery via workflow operation")
     .option("--entry-owner <session>", "Override default entry-step owner")
     .option("--rig <name>", "Bind the instance to this rig (overrides the spec's target.rig default; roles resolve to seats on this rig)")
     .option("--pod <name>", "Bind role selection and {pod} targets to a pod on the bound rig")
-    .option("--project <id>", "Catalogued project this run works for; stamped as project:<id> on every packet it creates. A project the daemon does not know creates the instance UNSCOPED, with an advisory naming it")
+    .option("--project <id>", "Catalogued project stamped as project:<id> on every packet. An unknown project creates an UNSCOPED instance with an advisory on an unkeyed start. On a new --operation-key request, the daemon rejects an unknown project before creating an instance")
     .option("--mission <id>", "Mission this run works for; stamped as mission:<id> on every packet")
     .option("--slice <id>", "Slice this run works for; stamped as slice:<id> on every packet. They show on the slice's Queue tab when the Projects view is scoped to the same project, so pass --project too")
     .option("--tags <tags>", "Comma-separated tags stamped on every packet (composes with --project/--mission/--slice; workflow-owned tags are refused)")
@@ -349,7 +351,9 @@ Examples:
 `)
     .action(async (specPath: string, opts: {
       rootObjective: string;
+      title?: string;
       createdBy: string;
+      operationKey?: string;
       entryOwner?: string;
       rig?: string;
       pod?: string;
@@ -360,6 +364,17 @@ Examples:
       json?: boolean;
     }, command: Command) => {
       const scopeBody = workflowScopeBody(opts, command);
+      if (opts.operationKey !== undefined && !isAbsolute(specPath) && !specPath.includes("/") && !specPath.includes("\\")) {
+        try {
+          if (statSync(specPath).isFile()) {
+            console.error(`For a keyed start, write the file path as ./${specPath}; this stays the same if the file later moves.`);
+            process.exitCode = 1;
+            return;
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const res = await client.post<{
@@ -367,15 +382,23 @@ Examples:
           entryQitemId?: string;
           entryOwnerSession?: string;
           advisories?: string[];
-        }>("/api/workflow/instantiate", {
+          error?: string;
+        }>(opts.operationKey === undefined ? "/api/workflow/instantiate" : "/api/workflow/instantiate-keyed", {
           specPath: resolveWorkflowSource(specPath),
           rootObjective: opts.rootObjective,
+          runTitle: opts.title,
           createdBySession: opts.createdBy,
+          ...(opts.operationKey !== undefined ? { operationKey: opts.operationKey } : {}),
           entryOwnerSession: opts.entryOwner,
           targetRig: opts.rig,
           targetPod: opts.pod,
           ...scopeBody,
         });
+        if (opts.operationKey !== undefined && res.status === 404 && !res.data?.error) {
+          console.error("This daemon does not support keyed ordinary workflow starts. No unkeyed start was sent; upgrade the daemon.");
+          process.exitCode = 1;
+          return;
+        }
         printResult(opts.json ?? false, res.data, res.status);
         printWorkflowAdvisories(res.data?.advisories);
         const body = res.data ?? {};
@@ -404,7 +427,7 @@ Examples:
     .option("--evidence-ref <ref>", "Record attributed progress evidence; a changed reference resets an intentional-wait reminder")
     .option("--wait-for-proof <scope>", "For waiting: watch a slice proof scope through its current attention revision")
     .option("--blocked-on <ref>", "For waiting exits: blocker reference (qitem id, gate name)")
-    .option("--next-owner <session>", "Override default next-step owner")
+    .option("--next-owner <session>", "Override the owner of the next step without a gate, including one that depends on others (a gated step keeps its gate's owner); with more than one such step it fails with next_owner_ambiguous and writes nothing")
     .option("--acceptance-candidate <identity>", "Typed acceptance candidate identity (use with verdict and evidence-ref)")
     .option("--acceptance-verdict <verdict>", "Typed acceptance verdict (use with candidate and evidence-ref)")
     .option("--acceptance-evidence-ref <path>", "Typed acceptance evidence path (use with candidate and verdict)")
@@ -840,6 +863,7 @@ Examples:
     .command("run <specPath>")
     .description("Instantiate a workflow AND follow it live to a terminal state (exit 0 completed / 3 failed or aborted)")
     .requiredOption("--root-objective <text>", "Root objective for the run")
+    .option("--title <text>", "Short display title for this run's ordinary queue packets")
     .requiredOption("--created-by <session>", "Session creating the instance (canonical <member>@<rig>)")
     .option("--entry-owner <session>", "Override default entry-step owner")
     .option("--rig <name>", "Bind the instance to this rig (overrides the spec's target.rig default; roles resolve to seats on this rig)")
@@ -863,6 +887,7 @@ Examples:
 `)
     .action(async (specPath: string, opts: {
       rootObjective: string;
+      title?: string;
       createdBy: string;
       entryOwner?: string;
       rig?: string;
@@ -883,6 +908,7 @@ Examples:
         }>("/api/workflow/instantiate", {
           specPath: resolveWorkflowSource(specPath),
           rootObjective: opts.rootObjective,
+          runTitle: opts.title,
           createdBySession: opts.createdBy,
           entryOwnerSession: opts.entryOwner,
           targetRig: opts.rig,
