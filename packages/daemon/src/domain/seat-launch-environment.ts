@@ -184,6 +184,10 @@ function shellCantRunTokenStep(shell: string): string {
 /** Why a launch's session isn't proven this seat's: the check that stopped it, for a Claude launch that then leaves its token step out. */
 const notProvenSeat = (why: string): string => `${why}, so the pane wasn't proven to be this seat's`;
 
+/** Fixed names for the pane shells OpenRig recognises, for a launch warning; any other pane command is never named. */
+const SHELL_LABELS: Readonly<Record<string, string>> = { bash: "bash", zsh: "zsh", sh: "sh", dash: "dash", ksh: "ksh", mksh: "mksh",
+  fish: "fish", nu: "nu", "nu.exe": "nu" };
+
 /** The OpenRig identity a seat launch reads from the tmux session's environment, or why it doesn't prove the session is
  *  `nodeId`'s: unset keys or another node's id, in words that carry no value read from the session. A failed read throws. */
 async function readSeatSessionIdentity(tmux: Pick<TmuxAdapter, "getSessionEnv">, session: string, nodeId: string | undefined):
@@ -392,7 +396,9 @@ export class SeatLaunchEnvironment {
         if (wrapped) { try { wrapper = this.resolveLaunchWrapper(wrapped).map((arg) => shellQuote(arg)).join(" ") + " "; } catch { wrapper = undefined; } }
         if (wrapper !== undefined) {
           const posix = !["nu", "nu.exe"].includes(shell) && ["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell);
-          const why = !posix ? `the pane's shell (${shell || "unreadable"}) isn't one OpenRig corrects a launch in`
+          // The pane's command is whatever tmux reports, so only a fixed label for a shell OpenRig recognises is named (#3703 r2 F1).
+          const label = SHELL_LABELS[shell];
+          const why = !posix ? (label ? `the pane's shell (${label}) isn't one OpenRig corrects a launch in` : "the pane's shell is an unsupported or unreadable one")
             : !identityProven ? unproven : "the launch environment couldn't be prepared";
           const kept = [accountHome ? "on the selected account's home (CODEX_HOME) with inherited provider keys removed" : "",
             wrapped ? "through its launch wrapper" : ""].filter(Boolean).join(", ");
