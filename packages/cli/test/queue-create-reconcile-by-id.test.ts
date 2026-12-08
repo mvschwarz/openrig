@@ -469,7 +469,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       const writeError = new DaemonTimeoutError("create timed out");
       const { calls, error } = await run("dev@rig-b@vps-b", [failure === "timeout" ? writeError : FORWARD_UNKNOWN], {
         [`${LOCAL}/healthz`]: { status: 200, data: {} },
-        [`${REMOTE}/api/queue/by-sender/${ID}?sender=unknown`]: new DaemonResponseError(404, "404 Not Found"),
+        [`${REMOTE}/api/queue/by-sender/${ID}?sender=unknown&side=relay`]: new DaemonResponseError(404, "404 Not Found"),
         [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: { ...REMOTE_ROW, destinationSession: "other@rig-b" } },
       });
       const advice = `check that host first, then retry with the same --id '${ID}' only if it isn't there`;
