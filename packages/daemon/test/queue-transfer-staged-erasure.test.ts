@@ -467,22 +467,226 @@ it.each(legacyMethods)("returns a recorded local create's scrubbed row after %s"
   }
 });
 
-it.each(legacyMethods)("refuses an ambiguous relay even when it has an earlier receipt after %s", async (method) => {
-  const { repo, retryInput, post, writes } = await activateLegacyScrubbedRow(method);
-  const relayInput = { ...retryInput, sourceSession: "a@old@third-sender" };
-  await repo.create({ ...relayInput, qitemId: "qitem-earlier-relay", body: "earlier work" });
-  recordPushReceipt(destination, "qitem-earlier-relay", retryInput.qitemId, "third-sender", "prior-push");
+// A relay's earlier delivery of this ID was accepted here under another ID, and a receipt names it.
+async function activateWithEarlierDelivery(method: LegacyActivationMethod, receiptSender = "third-sender") {
+  const context = await activateLegacyScrubbedRow(method);
+  const relayInput = { ...context.retryInput, sourceSession: "a@old@third-sender" };
+  await context.repo.create({ ...relayInput, qitemId: "qitem-earlier-relay" });
+  recordPushReceipt(destination, "qitem-earlier-relay", context.retryInput.qitemId, receiptSender, "prior-push");
+  return { ...context, relayInput };
+}
+
+const earlierDeliveryHolders = [
+  { name: "no holder or marker origin is recorded", holder: null, markerOrigin: null },
+  { name: "no holder is recorded", holder: null, markerOrigin: "staged-sender" },
+  { name: "the sender is the recorded holder", holder: "third-sender", markerOrigin: "staged-sender" },
+  { name: "another host is the recorded holder", holder: "row-sender", markerOrigin: "staged-sender" },
+] as const;
+
+it.each(legacyMethods.flatMap(method => earlierDeliveryHolders.map(held => ({ method, ...held }))))(
+  "answers a relay's retry from its earlier delivery when $name after $method",
+  async ({ method, holder, markerOrigin }) => {
+    const { surviving, repo, relayInput, post, writes } = await activateWithEarlierDelivery(method);
+    if (holder) recordItemOrigin(destination, relayInput.qitemId, holder, null);
+    if (markerOrigin === null) destination.prepare("UPDATE queue_erased_ids SET origin_host_id = NULL WHERE qitem_id = ?").run(relayInput.qitemId);
+    const before = writes();
+
+    setSelfHostId("target");
+    try {
+      const retry = await post(relayInput, "third-sender");
+      expect.soft(retry.status).toBe(201);
+      expect.soft(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect.soft(await retry.json()).toMatchObject({ qitemId: "qitem-earlier-relay" });
+      expect.soft(writes()).toEqual(before);
+      expect.soft(repo.getById("qitem-live")).toEqual(surviving);
+    } finally {
+      setSelfHostId(null);
+    }
+  },
+);
+
+it.each(legacyMethods.flatMap(method => [
+  { method, name: "work was erased", target: "erased", error: "qitem_erased" },
+  { method, name: "is no longer a row", target: "missing", error: "pull_receipt_conflict" },
+]))("refuses a relay's retry when the receipt's target $name after $method", async ({ method, target, error }) => {
+  const { relayInput, post, writes } = await activateWithEarlierDelivery(method);
+  if (target === "erased") destination.prepare("UPDATE queue_items SET content_erased_at = '2026-12-08T00:00:00Z' WHERE qitem_id = 'qitem-earlier-relay'").run();
+  else destination.prepare("DELETE FROM queue_items WHERE qitem_id = 'qitem-earlier-relay'").run();
   const before = writes();
 
   setSelfHostId("target");
   try {
     const retry = await post(relayInput, "third-sender");
     expect.soft(retry.status).toBe(409);
+    expect.soft(await retry.json()).toMatchObject({ error, localQitemId: "qitem-earlier-relay" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+it.each(legacyMethods)("gives another sender's receipt no answer to a different sender after %s", async (method) => {
+  const { surviving, repo, relayInput, post, queueIds } = await activateWithEarlierDelivery(method);
+  recordItemOrigin(destination, relayInput.qitemId, "row-sender", null);
+
+  setSelfHostId("target");
+  try {
+    const other = await post({ ...relayInput, sourceSession: "a@old@fourth-sender", body: "fourth-sender work" }, "fourth-sender");
+    expect.soft(other.status).toBe(201);
+    expect.soft(other.headers.get("X-OpenRig-Queue-Created")).toBe("1");
+    const row = await other.json();
+    expect.soft(row).toMatchObject({ body: "fourth-sender work" });
+    expect.soft(row.qitemId).not.toBe("qitem-earlier-relay");
+    expect.soft(row.qitemId).not.toBe("qitem-live");
+    expect.soft(repo.getById("qitem-live")).toEqual(surviving);
+    expect.soft(queueIds()).toHaveLength(3);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+// The receipt is read only for a relay that can be told apart from this host's own create and that may move to another ID.
+it.each(legacyMethods.flatMap(method => [
+  { method, name: "a same-host relay's push receipt", holder: null },
+  { method, name: "a same-host relay's push receipt while another host is the recorded holder", holder: "row-sender" },
+]))("keeps a local create's retry from reaching $name after $method", async ({ method, holder }) => {
+  const { retryInput, post, writes } = await activateWithEarlierDelivery(method, "target");
+  if (holder) recordItemOrigin(destination, retryInput.qitemId, holder, null);
+  const before = writes();
+
+  setSelfHostId("target");
+  try {
+    const retry = await post(retryInput);
+    expect.soft(retry.status).toBe(409);
     expect.soft(await retry.json()).toMatchObject({ error: "qitem_erased" });
     expect.soft(writes()).toEqual(before);
   } finally {
     setSelfHostId(null);
   }
+});
+
+it.each(legacyMethods)("keeps a recorded local create's retry on its own row beside a same-host relay's receipt after %s", async (method) => {
+  const { retryInput, post, writes, surviving } = await activateWithEarlierDelivery(method, "target");
+  recordItemOrigin(destination, retryInput.qitemId, "target", LOCAL_CREATE_ORIGIN_DIGEST);
+  const before = writes();
+
+  setSelfHostId("target");
+  try {
+    const retry = await post(retryInput);
+    expect.soft(retry.status).toBe(201);
+    expect.soft(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+    expect.soft(await retry.json()).toMatchObject({ qitemId: surviving.qitemId, body: "" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+// A seat's own distinct work, moved to a new id with a push receipt under this host's id, keeps its retry. The receipt must
+// hold the same payload: the schema can't tell a seat's receipt from a same-host relay's, so other text is refused.
+it.each(legacyMethods.flatMap(method => ["staged-sender", "row-sender"].map(holder => ({ method, holder }))))(
+  "answers a seat's retry of its own distinct work when the recorded holder is $holder after $method",
+  async ({ method, holder }) => {
+    const { repo, surviving, retryInput, post, writes, queueIds } = await activateLegacyScrubbedRow(method);
+    recordItemOrigin(destination, retryInput.qitemId, holder, null);
+
+    setSelfHostId("target");
+    try {
+      const distinctInput = { ...retryInput, body: "seat distinct work" };
+      const first = await post(distinctInput);
+      expect.soft(first.status).toBe(201);
+      expect.soft(first.headers.get("X-OpenRig-Queue-Created")).toBe("1");
+      const row = await first.json();
+      expect.soft(row.qitemId).not.toBe("qitem-live");
+      const before = writes();
+
+      const retry = await post(distinctInput);
+      expect.soft(retry.status).toBe(201);
+      expect.soft(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect.soft(await retry.json()).toMatchObject({ qitemId: row.qitemId, body: "seat distinct work" });
+      expect.soft(writes()).toEqual(before);
+
+      const changed = await post({ ...distinctInput, body: "other text" });
+      expect.soft(changed.status).toBe(409);
+      expect.soft(await changed.json()).toMatchObject({ error: "qitem_erased" });
+      expect.soft(writes()).toEqual(before);
+      expect.soft(repo.getById("qitem-live")).toEqual(surviving);
+      expect.soft(queueIds()).toHaveLength(2);
+    } finally {
+      setSelfHostId(null);
+    }
+  },
+);
+
+// A same-host relay's row with the same payload (same body and no carried provenance) is the same work: the seat's create
+// gets that row without a write. A relay's row with other text is never returned (the refusal tests above).
+it.each(legacyMethods)("returns a same-host relay's row to a seat's create with an identical payload after %s", async (method) => {
+  const { retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+  recordItemOrigin(destination, retryInput.qitemId, "row-sender", null);
+
+  setSelfHostId("target");
+  try {
+    const sameWork = { ...retryInput, body: "same work" };
+    const relayed = await post(sameWork, "target", { "X-OpenRig-Provenance": "" });
+    expect.soft(relayed.status).toBe(201);
+    expect.soft(relayed.headers.get("X-OpenRig-Queue-Created")).toBe("1");
+    const relayedRow = await relayed.json();
+    const before = writes();
+
+    const local = await post(sameWork);
+    expect.soft(local.status).toBe(201);
+    expect.soft(local.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+    expect.soft(await local.json()).toMatchObject({ qitemId: relayedRow.qitemId, body: "same work" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+it.each(legacyMethods)("keeps a local create from a pull receipt under this host's id after %s", async (method) => {
+  const { repo, retryInput, post, writes } = await activateLegacyScrubbedRow(method);
+  await repo.create({ ...retryInput, qitemId: "qitem-pulled", body: "pulled work" });
+  destination.prepare("INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at) VALUES ('qitem-pulled', 'entry-1', ?, 'pulled', 'target', '2026-12-07T00:00:00Z')").run(retryInput.qitemId);
+  const before = writes();
+
+  setSelfHostId("target");
+  try {
+    const retry = await post(retryInput);
+    expect.soft(retry.status).toBe(409);
+    expect.soft(await retry.json()).toMatchObject({ error: "qitem_erased" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+it.each(legacyMethods)("keeps an unknown sender from a receipt after %s", async (method) => {
+  const { relayInput, post, writes } = await activateWithEarlierDelivery(method);
+  const before = writes();
+
+  setSelfHostId("target");
+  try {
+    const retry = await post(relayInput, "third-sender", { "X-OpenRig-Origin-Unknown": "true" });
+    expect.soft(retry.status).toBe(409);
+    expect.soft(await retry.json()).toMatchObject({ error: "qitem_erased" });
+    expect.soft(writes()).toEqual(before);
+  } finally {
+    setSelfHostId(null);
+  }
+});
+
+// The decision for a pull receipt, and for a create that keeps its id, through `decidePush` (the route reaches a kept
+// id only from an authenticated local adapter).
+it.each(legacyMethods)("decides from a pull receipt by its payload, and never for a create that keeps its id after %s", async (method) => {
+  const { repo, retryInput } = await activateLegacyScrubbedRow(method);
+  await repo.create({ ...retryInput, sourceSession: "a@old@third-sender", qitemId: "qitem-pulled", body: "pulled work" });
+  destination.prepare("INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at) VALUES ('qitem-pulled', 'entry-1', ?, 'pulled', 'third-sender', '2026-12-07T00:00:00Z')").run(retryInput.qitemId);
+  const relay = { hostId: "third-sender", provenLocal: false, localCaller: false, selfHostId: "target", digest: "pulled", keepsId: false };
+
+  expect(decidePush(destination, retryInput.qitemId, relay)).toEqual({ kind: "answer", localQitemId: "qitem-pulled" });
+  expect(decidePush(destination, retryInput.qitemId, { ...relay, digest: "changed" })).toMatchObject({ kind: "refuse", code: "pull_receipt_conflict", localQitemId: "qitem-pulled" });
+  expect(decidePush(destination, retryInput.qitemId, { ...relay, keepsId: true })).toMatchObject({ kind: "refuse", code: "qitem_erased" });
+  expect(decidePush(destination, retryInput.qitemId, { ...relay, hostId: null })).toMatchObject({ kind: "refuse", code: "qitem_erased" });
 });
 
 it.each(["row", "marker"])("relinquishment detects a changed %s without conflating same-id records", async (changed) => {
