@@ -1013,7 +1013,8 @@ export class SessionRegistry {
    *  record a resume launch keeps (`resume_launch_process`), so a later `/clear` in that process re-anchors its rotation
    *  (`recordHookSessionIdentity`). It never changes a launch fence: a seat whose fence applies (`launchFence`, for its
    *  current occupant) only gains the token on a published record naming the same process, and a row armed for a resume
-   *  launch keeps that launch's record. A fence left from an earlier occupant doesn't apply, so it doesn't hold this back. */
+   *  launch keeps that launch's record. A fence left from an earlier occupant doesn't apply, so it doesn't hold this back;
+   *  while the current generation is unknown, `launchFence` keeps the fence, so it does. */
   recordFreshLaunchConversation(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
     if (!token.trim()) return;
     this.db.transaction(() => {

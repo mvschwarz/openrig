@@ -344,6 +344,10 @@ function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: Acti
   } catch {
     return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
   }
+  // A registered occupant while the current generation is unknown: not known to be replaced, so not stale.
+  if (standing === "unknown") {
+    return c.json({ ok: false, code: "generation_resolver_error", error: `Occupant generation is unavailable; ${outcome}` }, 503);
+  }
   if (standing === "stale") {
     return c.json({ ok: false, code: "activity_grant_stale", error: `This activity grant's launch generation no longer occupies the seat; ${outcome}` }, 409);
   }
@@ -1264,12 +1268,16 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
     const resolved = ctx.store.resolveSession({ sessionName: stringOrNull(body.sessionName), nodeId: stringOrNull(body.nodeId) });
     if (!resolved) return c.json({ ok: false, code: "session_not_found", error: "No seat matches this request's sessionName or nodeId." }, 404);
     let current: string | null;
+    const generation = stringOrNull(body.generation);
     try {
       current = ctx.registry.currentOccupantTenure(resolved.nodeId)?.generationUuid ?? null;
+      // A registered occupant while the current generation is unknown isn't known to be replaced: not stale.
+      if (current === null && generation && ctx.registry.isOccupantGenerationRegistered(resolved.nodeId, generation)) {
+        return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable; nothing was asked." }, 503);
+      }
     } catch {
       return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
     }
-    const generation = stringOrNull(body.generation);
     if (!generation || generation !== current) {
       return c.json({ ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant; nothing was asked." }, 409);
     }

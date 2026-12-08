@@ -265,13 +265,17 @@ export class ActivityGrantStore {
 }
 
 /** Where a grant stands against the node's occupant ledger: `current` speaks for the seat; `stale` names an occupant
- *  that has been replaced; `pending` names a reserved generation its launch hasn't registered yet. */
+ *  that has been replaced; `pending` names a reserved generation its launch hasn't registered yet; `unknown` names a
+ *  registered occupant while the current generation can't be read (null: a failed mint, or a mark or query that can't
+ *  be read), so whether it was replaced isn't known. */
 export function grantGeneration(grant: ActivityGrant, ledger: {
   current(nodeId: string): string | null;
   registered(nodeId: string, generation: string): boolean;
-}): "current" | "stale" | "pending" {
-  if (ledger.current(grant.nodeId) === grant.generation) return "current";
-  return ledger.registered(grant.nodeId, grant.generation) ? "stale" : "pending";
+}): "current" | "stale" | "pending" | "unknown" {
+  const current = ledger.current(grant.nodeId);
+  if (current === grant.generation) return "current";
+  if (!ledger.registered(grant.nodeId, grant.generation)) return "pending";
+  return current === null ? "unknown" : "stale";
 }
 
 /** The only activity values a guest receives. Build a guest's environment from an allow-list that includes these, never
