@@ -5,6 +5,8 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
+import { mockShellCommand } from "./helpers/shell-command-mock.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const exec = promisify(execFile);
@@ -155,5 +157,33 @@ describe.skipIf(process.platform === "win32")("a legacy Codex resume whose launc
     const command = await f.launch.command("seat@rig", "codex --version", { nodeId: "node", runtime: "codex", accountHome: f.home, codexCwd: f.root });
     expect(command).not.toContain("codex --version");
     await expect(exec("/bin/sh", ["-c", command], { env: f.env, timeout: 5000 })).rejects.toMatchObject({ code: 1 });
+  });
+  // #3703 r3 F1 (CodeRabbit BLbdT; both review halves): a legacy seat's restore prepares Codex for the account home it read (A).
+  // If the valid writer records another home (B) while that preparation awaits, the launch still runs on A, the home the
+  // managed config, plugin and probes were prepared for, with inherited provider keys removed.
+  it("keeps the prepared account home through dispatch when the seat's selection changes during preparation", async () => {
+    const f = fixture();
+    const other = path.join(f.root, "account-b"); mkdirSync(other);
+    let selected = f.home;
+    const launch = new SeatLaunchEnvironment(f.tmux, f.env, f.root, f.cli, undefined,
+      (_node, _runtime, ignoreAccountHome) => ignoreAccountHome ? undefined : selected);
+    const prepared: Array<string | undefined> = [];
+    const sent: string[] = [];
+    const tmux = mockShellCommand({
+      sendText: async (_target: string, text: string) => { sent.push(text); return { ok: true as const }; },
+      sendKeys: async () => ({ ok: true as const }),
+      getPaneCommand: async () => "codex",
+      capturePaneContent: async () => "OpenAI Codex (v0.0.0)\n› Ask Codex to do anything",
+    } as unknown as TmuxAdapter);
+    const adapter = new CodexResumeAdapter(tmux, { seatLaunchEnvironment: launch,
+      ensureManagedConfig: async (home?: string) => { prepared.push(home); selected = other; } });
+    const res = await adapter.resume("seat@rig", "codex_id", "uuid-123", f.root, null, "floor", undefined, undefined,
+      false, false, false, f.home, undefined, undefined, undefined, undefined, "node", f.home);
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    expect(prepared).toEqual([f.home]);
+    expect(sent[0]).not.toContain(other);
+    const { stdout } = await exec("/bin/sh", ["-c", sent[0]!], { env: { ...f.env, ...synthetic }, timeout: 5000 });
+    expect(stdout.split("|")[0]).toBe(f.home);
+    expect(stdout.split("|").slice(2)).toEqual(["", "", "", "", "", "", "", "", "", "", ""]);
   });
 });
