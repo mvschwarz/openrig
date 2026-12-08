@@ -15,7 +15,7 @@ it.each(["create", "cleanup"] as const)("keeps rig %s atomic while the lifecycle
   const scaffold = prepareHermeticEnv({ baseEnv: { PATH: process.env.PATH, TERM: "xterm-256color" } });
   const control = join(scaffold.root, "heartbeat-control");
   mkdirSync(control);
-  scaffold.env.NODE_OPTIONS = `--require=${observer}`;
+  scaffold.env.NODE_OPTIONS = `--require=${JSON.stringify(observer)}`;
   scaffold.env.HEARTBEAT_INTERLEAVING_DIR = control;
   cpSync(join(root, "packages/test-system/scenarios/agents/worker"), join(scaffold.root, "worker-agent"), { recursive: true });
   const spec = join(scaffold.root, "race.yaml");
