@@ -363,13 +363,15 @@ export class QueueWakeRepository {
    * Repeating waits and provider-limit expiry keep their own existing lifecycle. */
   hasOwedOneShotParkWake(jobId: string): boolean {
     if (this.isRepeatingTimer(jobId)) return false;
-    if (this.findCurrentQitemsByGeneratedTimer(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId))) return true;
+    // A row transferred to another host isn't this host's to wake, the timer's own row included (#4479).
+    if (this.findCurrentQitemsByGeneratedTimer(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId) && !this.transferredAway(row.qitemId))) return true;
     // #4479: a park's timer whose generating row no longer uses it (a seat move re-armed that row's wake elsewhere) still
     // owes its occurrence to a local row attached to it that it hasn't woken yet. A job no park generated is unchanged, and
-    // so is one whose park's timer was cleared (#1933: it is no longer that park's timer).
+    // so is one whose park's timer was cleared (#1933: it is no longer that park's timer). A row transferred to another
+    // host isn't local: it is left out, as the shared reminder's delivery leaves it out.
     const generated = this.findQitemsByGeneratedTimer(jobId);
     return generated.length > 0 && !generated.some(row => this.clearedTimer(row.qitemId, jobId))
-      && this.findLiveQitemsByAttachedWatchdog(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId));
+      && this.findLiveQitemsByAttachedWatchdog(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId) && !this.transferredAway(row.qitemId));
   }
 
   /** Active park-generated timers that are still their blocked row's current wake and still target the
@@ -432,6 +434,17 @@ export class QueueWakeRepository {
       `SELECT 1 FROM watchdog_jobs j WHERE j.job_id = ? AND j.state = 'active' AND j.policy = 'periodic-reminder'
           AND NOT EXISTS (SELECT 1 FROM ${this.localWakes} w WHERE w.wake_ref = j.job_id AND w.wake_kind = 'timer')`,
     ).get(ref) !== undefined;
+  }
+
+  /** A row a queue transfer relinquished to another host (queue_transfer_relinquished), as QueueRepository.transferFence
+   *  reads it; a database without the table has none. */
+  private transferredAway(qitemId: string): boolean {
+    try {
+      return this.db.prepare("SELECT 1 FROM queue_transfer_relinquished WHERE qitem_id = ?").get(qitemId) !== undefined;
+    } catch (err) {
+      if (err instanceof Error && /no such table: queue_transfer_relinquished/.test(err.message)) return false;
+      throw err;
+    }
   }
 
   private isUsageLimitBlocker(qitemId: string): boolean {

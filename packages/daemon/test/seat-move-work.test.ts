@@ -741,6 +741,68 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       expect(jobs.getById(ref)!.state).not.toBe("active");
       expect(errors).toEqual([]);
     });
+
+    // The maintainer's round 5 (4b2b024a), item 2: a row transferred to another host doesn't keep X's old timer alive.
+    it("round 5: X's old timer, kept only by a transferred row, stops with the move; a local row attached later gets no reminder naming X", async () => {
+      const { owner, ref, attached: [gone] } = await shared(1);
+      transfer(gone!);
+
+      moved(apply("move-r5-late"), owner);
+
+      expect.soft(jobs.getById(ref)!.state).not.toBe("active");
+      // A local row explicitly attached to X's old timer before the next pass: the timer is no longer live to attach to.
+      const late = await create();
+      let attachError: unknown = null;
+      try {
+        queue.update({ qitemId: late, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: y", wakeWatchdogId: ref } as never);
+      } catch (err) {
+        attachError = err;
+      }
+      expect.soft(attachError).toMatchObject({ code: "wake_watchdog_not_live" });
+      later(1800); await scheduler.runTickNow();
+      expect(toSource()).not.toContain(owner);
+      expect(sent.filter((s) => s.session === DEST).map((s) => s.body).join("\n")).toContain(owner);
+      expect(errors).toEqual([]);
+    });
+
+    // Item 3: the last local row on the timer is transferred while the send waits; the send fails before any input.
+    it.each([
+      { name: "the transport is unavailable", retryCap: 3, failure: { transportReason: "transport_unavailable" }, next: "register a replacement reminder" },
+      { name: "the retries are exhausted", retryCap: 0, failure: {}, next: "retry budget exhausted" },
+    ])("round 5: a transfer of the last local row during a delayed send isn't reported as still owed when $name", async ({ retryCap, failure, next }) => {
+      const { owner, ref, attached: [stays] } = await shared(1);
+      moved(apply("move-r5-delayed"), owner);
+      const deliver = withWatchdogReceipts(async () => {
+        transfer(stays!);
+        return { status: "failed", sent: false, inputPhase: "not_reached", error: "not reached", ...failure } as never;
+      }, { outbox: new OutboxHandler(db), retryIntervalSeconds: 300, retryCap });
+
+      const outcome = await deliver({ targetSession: SOURCE, message: "look" }, { policy: "periodic-reminder", jobId: ref, occurrenceId: "occ-r5" } as never) as { retryAt?: string; nextAction?: string; occurrenceComplete?: boolean };
+
+      expect(outcome.retryAt).toBeUndefined();
+      expect(outcome.nextAction ?? "").not.toContain("remains owed");
+      expect(outcome.nextAction).toContain(next);
+      expect(outcome.occurrenceComplete).toBe(true);
+    });
+
+    // The same for the timer's own row: transferred while its send waits, it is no longer owed here either.
+    it.each([
+      { name: "the transport is unavailable", retryCap: 3, failure: { transportReason: "transport_unavailable" }, next: "register a replacement reminder" },
+      { name: "the retries are exhausted", retryCap: 0, failure: {}, next: "retry budget exhausted" },
+    ])("round 5: a transfer of the timer's own row during a delayed send isn't reported as still owed when $name", async ({ retryCap, failure, next }) => {
+      const { owner, ref } = await shared(0);
+      const deliver = withWatchdogReceipts(async () => {
+        transfer(owner);
+        return { status: "failed", sent: false, inputPhase: "not_reached", error: "not reached", ...failure } as never;
+      }, { outbox: new OutboxHandler(db), retryIntervalSeconds: 300, retryCap });
+
+      const outcome = await deliver({ targetSession: SOURCE, message: "look" }, { policy: "periodic-reminder", jobId: ref, occurrenceId: "occ-r5-own" } as never) as { retryAt?: string; nextAction?: string; occurrenceComplete?: boolean };
+
+      expect(outcome.retryAt).toBeUndefined();
+      expect(outcome.nextAction ?? "").not.toContain("remains owed");
+      expect(outcome.nextAction).toContain(next);
+      expect(outcome.occurrenceComplete).toBe(true);
+    });
   });
 
   it.each([

@@ -59,9 +59,10 @@ to check each one. When the move carries in-progress rows, it also makes one ord
 destination, from OpenRig, in the same commit as the move. It lists those rows with the same commands, and the
 destination gets the wake any new pending row gets. The moved rows stay claimed and keep running. A retry of the move
 with its move id reports the row it recorded and makes no other, also when that row was closed, moved on or erased. The
-destination can also find the rows itself: `rig queue list --destination <destination> --state in-progress` lists them,
-and `rig queue transitions --full -- <qitem-id>` shows the move and its reason. A scrub can clear that reason, and an
-erase removes it with the row.
+destination can also find the rows itself: `rig queue list --destination <session> --state in-progress` lists them,
+where `<session>` is the destination session the move reports (`destination.session` with `--json`), not the seat
+reference given to `--to`, and `rig queue transitions --full -- <qitem-id>` shows the move and its reason. A scrub
+can clear that reason, and an erase removes it with the row.
 
 ## Preview, plan and retry
 
@@ -97,7 +98,13 @@ after queue erasure: the upgrade removes only that move's reason. A retry of suc
 Limits in this version: watchdog jobs don't move. A pending row's wake, and the wake of the row that lists the moved
 in-progress rows, are staged in the same commit as the move and delivered after it. If the daemon stops between the
 two, the next start tries again a wake the move saved for later delivery. Trying isn't delivering: a wake the
-destination's typing guard holds stays held, and a retry that finds no receiver can stay unconfirmed. A wake that
-wasn't saved (the destination's held-message quota was full, or staging it failed) isn't restored at the next start:
-the moved rows stay at the destination and need checking there. The move's result reports each moved pending row's
-wake as staged or not retained.
+destination's typing guard holds stays held, and a retry that finds no receiver can stay unconfirmed. When a wake
+can't be saved, the two wakes end differently:
+
+- A moved pending row's wake: when the destination's held-message quota is full, the row still moves and has no
+  saved wake, and the move's result reports that row's wake as not retained; check the row at the destination. Any
+  other error while saving it rolls the whole move back: no row moves, and a retry with the same move id tries again.
+- The wake of the row that lists the moved in-progress rows: when it can't be saved, for any reason, the move still
+  commits, that row stays at the destination without a wake, and its last wake result says why; check the destination.
+
+A wake that wasn't saved isn't restored at the next start.

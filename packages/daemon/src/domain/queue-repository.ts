@@ -6515,8 +6515,9 @@ export class QueueRepository {
     if (armed?.kind !== "timer") return null;
     if (!armed.live) return "already_ended";
     // An explicit --wake-watchdog attachment gives another continuation custody
-    // of this same job. The timer row's exit cannot cancel that attachment.
-    if (this.wakeRepo.findLiveQitemsByAttachedWatchdog(armed.ref).length > 0) return "detached";
+    // of this same job. The timer row's exit cannot cancel that attachment. A row transferred to another host isn't
+    // this host's work: it keeps no timer here, as the scheduler's own check leaves it out (#4479).
+    if (this.wakeRepo.findLiveQitemsByAttachedWatchdog(armed.ref).some(({ qitemId: attached }) => !this.transferFence(attached))) return "detached";
     (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).markTerminal(armed.ref, reason);
     return "stopped";
   }
