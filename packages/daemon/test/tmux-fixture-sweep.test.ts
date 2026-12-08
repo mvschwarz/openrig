@@ -83,17 +83,20 @@ describe("tmux fixture sweep", () => {
   });
 
   it.runIf(available && deadPid !== undefined)("leaves a numbered non-fixture server alone in both cleanup paths", async () => {
-    // The pre-explicit-naming failure: `work-2024` with pid 2024 absent was reaped at startup,
-    // and a name containing the exiting worker's pid was killed at exit.
+    // The pre-explicit-naming failures: `work-2024` with pid 2024 absent was reaped at
+    // startup, and an unrelated name containing the exiting worker's pid was killed at exit.
     const name = `work-${deadPid}`;
+    const mine = `personal-${process.pid}-misc`;
     try {
       await startServer(name);
+      await startServer(mine);
       sweepStaleTmuxServers();
       killOwnTmuxServers(process.pid);
       expect(await serverAlive(name)).toBe(true);
+      expect(await serverAlive(mine)).toBe(true);
       expect(socketDirs.some((dir) => fs.existsSync(path.join(dir, name)))).toBe(true);
     } finally {
-      await cleanup(name);
+      await cleanup(name, mine);
     }
   });
 
