@@ -6050,14 +6050,22 @@ function fleetComposerReading(pane: string | null): InputBoxReading | "text_abov
   const { markerLine, closingRuleLine } = composerRegion(pane, "claude-code");
   if (markerLine === null || closingRuleLine === null) return "unrecognized";
   const lines = pane!.split("\n");
-  const indent = /^[ \t]*/.exec(lines[closingRuleLine - 1]!)![0];
+  const { indent, isFrameRule } = claudeFrameOf(lines[closingRuleLine - 1]!);
   if (/^[ \t]*/.exec(lines[markerLine - 1]!)![0] !== indent) return "text_above_input_row";
   for (let i = markerLine - 2; i >= 0; i--) {
     const row = lines[i]!;
-    if (row.startsWith(indent) && CLAUDE_FRAME_RULE.test(row.slice(indent.length).trimEnd())) return "empty";
+    if (isFrameRule(row)) return "empty";
     if (row.trim()) return "text_above_input_row";
   }
   return "unrecognized";
+}
+
+/** Claude Code's composer frame from its closing rule, as the fleet's empty-box check and capture read it (#4488, #4630):
+ *  the frame is at that rule's indent, and a rule at that indent is the frame's. A rule or prompt row nested in a draft,
+ *  deeper in, never opens or closes it. */
+function claudeFrameOf(closingRule: string): { indent: string; isFrameRule: (line: string) => boolean } {
+  const indent = /^[ \t]*/.exec(closingRule)![0];
+  return { indent, isFrameRule: (line) => line.startsWith(indent) && CLAUDE_FRAME_RULE.test(line.slice(indent.length).trimEnd()) };
 }
 
 /** The input box's rows on the screen: Claude Code's prompt row inside its frame (the opening rule directly above it,
@@ -6071,15 +6079,27 @@ function inputBoxRows(lines: string[], runtime: "claude-code" | "codex"): { firs
     return { first: box.inputAt, last: box.inputAt + Math.max(box.rows.length, 1) - 1, empty: box.text === "" };
   }
   const promptClass = composerPromptClassForRuntime("claude-code");
-  const first = findComposerInputLineIndex(lines, promptClass);
-  if (first < 1 || composerNumberedChoicePattern(promptClass).test(lines[first]!.trimStart())) return null;
-  // A rule at the prompt's own indent: an input's later rows are indented, so a rule typed inside it never closes it.
-  const indent = /^[ \t]*/.exec(lines[first]!)![0];
-  const frame = (line: string) => line.startsWith(indent) && CLAUDE_FRAME_RULE.test(line.slice(indent.length).trimEnd());
-  if (!frame(lines[first - 1]!)) return null;
-  let close = first + 1;
-  while (close < lines.length && !frame(lines[close]!)) close++;
-  return close < lines.length ? { first, last: close - 1 } : null;
+  // The composer's outer frame (#4630), as the fleet's check reads it: at the indent of its closing rule. Rules are tried
+  // from the bottom up, and the first that frames a box is its closing rule: no footer is needed under it (a menu or output
+  // can sit below a box), and a rule drawn below the box (a statusLine's, say) frames none. The input row is the one under
+  // the opening rule at that indent; a rule or prompt row nested in a draft, deeper in, is the draft's text. A span that
+  // crosses a shallower rule isn't a box: that rule is another frame's, as when an indented rule below the box pairs with
+  // one in earlier output across the box's own frame.
+  const isRule = (line: string) => CLAUDE_FRAME_RULE.test(line.trim());
+  for (let close = lines.length - 1; close >= 2; close--) {
+    if (!isRule(lines[close]!)) continue;
+    const { indent, isFrameRule } = claudeFrameOf(lines[close]!);
+    const shallower = (line: string) => isRule(line) && /^[ \t]*/.exec(line)![0].length < indent.length;
+    let open = close - 1;
+    while (open >= 0 && !isFrameRule(lines[open]!) && !shallower(lines[open]!)) open--;
+    const first = open + 1;
+    if (open < 0 || !isFrameRule(lines[open]!) || first >= close || !lines[first]!.startsWith(indent)) continue;
+    const input = lines[first]!.slice(indent.length);
+    if (/^\s/.test(input) || findComposerInputLineIndex([input], promptClass) !== 0
+      || composerNumberedChoicePattern(promptClass).test(input)) continue;
+    return { first, last: close - 1 };
+  }
+  return null;
 }
 
 export function annotateInputBox(
