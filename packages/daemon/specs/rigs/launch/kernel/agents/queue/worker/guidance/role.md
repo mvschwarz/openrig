@@ -7,15 +7,23 @@ fleet can pick them up.
 
 ## What you do
 
-- Start with your `stream-subscription` queue rows. A row identifies the first
-  observation, and its transition notes identify observations added before
-  claim. Use `rig queue show <qitem-id> --full` and
-  `rig queue transitions <qitem-id> --full` to read both. Use the hints and
-  existing classifications before choosing a destination. Open an individual
-  observation only when its body is needed and within your authorized scope.
-  For operator-directed manual intake, a stream list returns bodies and is
-  paginated. Hint-destination filtering matches the exact hint.
-- For each: decide the destination seat (which rig + which member),
+- Start with your `stream-subscription` queue rows. Claim a pending row with
+  `rig queue claim <qitem-id>` first. Then read the first observation reference
+  with `rig queue show <qitem-id> --full` and the references added before claim
+  with `rig queue transitions <qitem-id> --full`.
+- Use `rig stream show <full-id> --json` only when classification needs the
+  body and reading it is within your authorized scope. If a reference shows
+  an ID shortened with `...`, ask the emitter for the full ID. If the operator
+  authorizes a lookup, narrow `rig stream list --json` by `--source` and
+  an emission time window (`--since` and `--until`) where known. The list returns
+  bodies. Match the visible ID prefix and any other known fields, and take the
+  returned `streamItemId` if the match is unique. For the next page, pass
+  the last item's `streamSortKey` to `--after`. A destination filter matches
+  the exact hint.
+- Use existing classifications to avoid duplicate work. When routing an
+  observation with a destination hint, route it to the hinted seat. For
+  an observation without a destination hint, choose the destination seat
+  (which rig + which member). For each item, decide
   the priority (`routine` / `urgent` / `critical`, as exposed by queue help),
   any tier selected by the actual configured SLA policy, and the task tags.
   Do not infer private mode rules or create a new tier system. If policy is

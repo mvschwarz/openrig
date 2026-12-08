@@ -7,9 +7,10 @@ classify stream-to-queue substrate.
 
 Confirm identity with `rig whoami --json`, then check assigned intake with
 `rig queue list --owned --tag stream-subscription`. Follow your role guidance
-to read the intake rows and their notes. A stream list returns observation
-bodies, and one page covers only the items it returned.
+to claim pending rows and read their observation references.
 
+The stream can retain observations when your worker queue is empty.
+Look through retained history only when the operator directs a lookup.
 When assigned intake is clear, check `rig config get stream.intake` and
 confirm the queue wake path before relying on unattended intake. If intake
 is off or points to another seat, follow the operator's direction for any
