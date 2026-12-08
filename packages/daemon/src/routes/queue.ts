@@ -1883,6 +1883,61 @@ export function queueRoutes(): Hono {
     return c.json({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: getSelfHostId(), receiver, results });
   });
 
+  // POST /pull/staged/push — rows staged here for a receiver that now has an http route (a home this machine dials, paired
+  // since): each awaiting row goes over that route through the create path's own forward, as its own create, with its id,
+  // sender, recipient, body and options. Only an answer that names the row it made marks the stage accepted; an unknown
+  // outcome or a refusal leaves it staged, so running this again sends the same id, which the receiver resolves to the same row
+  // (docs/reference/queue-pull.md, "One sender's item arrives by push and by pull").
+  app.post("/pull/staged/push", async (c) => {
+    const refused = localPullClient(c);
+    if (refused) return refused;
+    const raw = await c.req.json<unknown>().catch(() => ({}));
+    if (!isObjectRecord(raw) || typeof raw.for !== "string" || !raw.for.trim()) return c.json({ error: "for is required: the receiver the rows were staged for" }, 400);
+    const receiver = raw.for.trim();
+    if (pullReceiverFor(c, receiver)) {
+      return c.json({ error: "pull_receiver_still_pull", message: `'${receiver}' still receives queue rows by pull (queue_delivery: pull), so its rows wait for its pull; nothing was sent.` }, 409);
+    }
+    const registryLoader = (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+    const bindingsLoader = (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ?? loadLearnedHostBindings;
+    const reg = registryLoader();
+    if (!reg.ok) return c.json({ error: "host_registry_unreadable", message: reg.error }, 409);
+    const route = resolveQueueWriteHost(reg.registry, receiver, bindingsLoader());
+    if (!route.ok) return c.json({ error: "push_route_unknown", message: `no http entry here reaches '${receiver}': ${route.detail}; nothing was sent.` }, 404);
+    const selfId = getSelfHostId();
+    if (!selfId) return c.json({ error: "self_host_id_unknown", message: "this daemon doesn't know its own host id yet, so it can't send as the rows' sender; nothing was sent." }, 409);
+    const db = getRepo(c).db;
+    const results: Array<{ qitemId: string; outcome: "delivered" | "unknown" | "refused"; remoteQitemId?: string; detail?: string }> = [];
+    let after: string | undefined;
+    for (;;) {
+      const page = listStagedPulls(db, { receiver, state: "awaiting-pull", limit: 200, after });
+      for (const listed of page.items) {
+        const item = getStagedPull(db, listed.qitemId);
+        if (!item || item.state !== "awaiting-pull" || item.payload.scrubbed) continue;
+        // The row's own sender, as its stage recorded it: never the caller of this route.
+        const provenance = item.payload.carriedProvenance;
+        const sender: Record<string, string> = provenance === null ? {} : {
+          [SENDER_IDENTITY_HEADER]: String(item.payload.create.sourceSession ?? item.sourceSession),
+          [RELAY_HEADER]: selfId, via: selfId, [IDENTITY_PROVENANCE_HEADER]: provenance,
+          ...(provenance === "origin-unknown:v1" ? { [ORIGIN_UNKNOWN_HEADER]: "true" } : {}),
+        };
+        const fwd = await forwardQueueWrite(c, receiver, "/api/queue/create", item.payload.create, false, sender);
+        const made = fwd.ok && isObjectRecord(fwd.payload) && typeof fwd.payload.qitemId === "string" ? fwd.payload.qitemId : null;
+        if (made) {
+          ackStagedPulls(db, receiver, [{ qitemId: item.qitemId, digest: item.digest, localQitemId: made }]);
+          results.push({ qitemId: item.qitemId, outcome: "delivered", remoteQitemId: made });
+          continue;
+        }
+        const answer = fwd.ok ? null : await fwd.response.clone().json().catch(() => null) as { failureClass?: string; outcome?: string; detail?: string; error?: string } | null;
+        const unknown = fwd.ok || answer?.failureClass === "unreachable" || answer?.outcome === "indeterminate";
+        results.push({ qitemId: item.qitemId, outcome: unknown ? "unknown" : "refused",
+          detail: fwd.ok ? "the receiver's answer named no row" : (answer?.detail ?? answer?.error ?? "refused") });
+      }
+      if (!page.nextAfter) break;
+      after = page.nextAfter;
+    }
+    return c.json({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: selfId, receiver, results }, results.every((r) => r.outcome === "delivered") ? 200 : 207);
+  });
+
   // POST /pull/accept — on the receiving host: accept one item `rig queue pull` listed from a registered SSH entry.
   app.post("/pull/accept", async (c) => {
     const refused = localPullClient(c);

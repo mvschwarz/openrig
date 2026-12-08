@@ -3410,10 +3410,33 @@ Examples:
     .option("--state <state>", "awaiting-pull (default), accepted or all", enumArg(["awaiting-pull", "accepted", "all"]))
     .option("--limit <n>", "Result limit", positiveIntArg, 200)
     .option("--after <qitemId>", "Only rows staged after this one: the previous page's nextAfter")
+    .option("--push", "With --for: send that receiver's waiting rows over its http entry now (after it was paired), each with its own id")
     .option("--json", "JSON output for agents")
-    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.")
-    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean }) => {
+    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.\n\n" +
+      "--push --for <receiver>: for a receiver that can't pull but has an http entry here now (a home this machine dials, once paired), " +
+      "send its waiting rows over that entry, each as its own create with its id, sender, recipient, body and options. A row is marked " +
+      "accepted only when the receiver's answer names the row it made. An unknown outcome or a refusal leaves the row staged: running " +
+      "this again sends the same id, which the receiver resolves to the same row, never a second one.")
+    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean; push?: boolean }) => {
       const deps = getDeps();
+      if (opts.push) {
+        if (!opts.for) { printResult(opts.json ?? false, { error: "--push needs --for <receiver>: the receiver the rows were staged for" }, 400); return; }
+        await withClient(deps, async (client) => {
+          if (await pullSenderNotLocal(client, opts.json ?? false)) return;
+          // Each row is one forward of up to 10 s; a timeout here leaves each row as the daemon decided, and running this again is safe.
+          const res = await client.post<Record<string, unknown>>("/api/queue/pull/staged/push", { for: opts.for }, { timeoutMs: 600_000 });
+          const data = (res.data ?? {}) as { results?: Array<{ qitemId: string; outcome: string; remoteQitemId?: string; detail?: string }>; receiver?: string };
+          if (opts.json || !Array.isArray(data.results)) { printResult(opts.json ?? false, res.data, res.status); if (res.status >= 400 || (Array.isArray(data.results) && data.results.some((r) => r.outcome !== "delivered"))) process.exitCode = 1; return; }
+          if (data.results.length === 0) { console.log(`Nothing waiting for ${opts.for}.`); return; }
+          for (const r of data.results) {
+            console.log(r.outcome === "delivered" ? `${r.qitemId}  delivered to ${data.receiver} as ${r.remoteQitemId}`
+              : r.outcome === "unknown" ? `${r.qitemId}  outcome unknown (${r.detail}): still staged; run this again to send the same id, which can't make a second row`
+              : `${r.qitemId}  refused (${r.detail}): still staged`);
+          }
+          if (data.results.some((r) => r.outcome !== "delivered")) process.exitCode = 1;
+        });
+        return;
+      }
       const params = new URLSearchParams();
       if (opts.for) params.set("for", opts.for);
       if (opts.state) params.set("state", opts.state);
