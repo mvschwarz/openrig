@@ -2365,26 +2365,29 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *  untrusted, no trust level, no entry, or a file that can't be read as TOML answers no, so the launch carries the block.
    *  On WSL, Codex first lowers a mounted-drive real path (/mnt/<letter>/...) to lower case (path-utils normalize_for_wsl);
    *  OpenRig can't tell whether Codex counts itself on WSL, so for such a path both lookups must land on a trusted entry.
-   *  Only the files Codex reads before its trust decision count: a project's own .codex/config.toml can't establish it. */
+   *  Only the files Codex reads before its trust decision can establish it: a project's own .codex/config.toml can't. Once they
+   *  do, Codex enables those project files, and an entry there overrides theirs, so the same lookup over every file must agree. */
   private codexTrustsProject(binding: NodeBinding, cwd: string): boolean {
     const given = nodePath.resolve(cwd);
     let real = given;
     try { real = fs.realpathSync.native(cwd); } catch { /* the path as given is the only key */ }
-    let parsed: unknown[];
-    try {
-      parsed = this.codexConfigLayers(binding, false).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
-    } catch {
-      return false;
-    }
-    const trusted = (keys: string[]): boolean => {
-      for (const key of new Set(keys)) {
-        const entries = parsed.map((layer) => projectEntry(layer, key)).filter((entry) => entry !== undefined);
-        if (entries.length > 0) return entries.every((entry) => entry !== null && typeof entry === "object" && (entry as { trust_level?: unknown }).trust_level === "trusted");
-      }
-      return false;
-    };
     const wslDrive = /^\/mnt\/[a-z](?:\/|$)/i.test(real);
-    return trusted([real, given]) && (!wslDrive || trusted([real.replace(/[A-Z]/g, (c) => c.toLowerCase()), given]));
+    return [false, true].every((projectLayers) => {
+      let parsed: unknown[];
+      try {
+        parsed = this.codexConfigLayers(binding, projectLayers).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
+      } catch {
+        return false;
+      }
+      const trusted = (keys: string[]): boolean => {
+        for (const key of new Set(keys)) {
+          const entries = parsed.map((layer) => projectEntry(layer, key)).filter((entry) => entry !== undefined);
+          if (entries.length > 0) return entries.every((entry) => entry !== null && typeof entry === "object" && (entry as { trust_level?: unknown }).trust_level === "trusted");
+        }
+        return false;
+      };
+      return trusted([real, given]) && (!wslDrive || trusted([real.replace(/[A-Z]/g, (c) => c.toLowerCase()), given]));
+    });
   }
 
   private configLayerSetting(binding: NodeBinding, key: string): string | null {
