@@ -1678,7 +1678,8 @@ export function queueRoutes(): Hono {
           return c.json({ ...existing, senderQitemId: createId, advisories: [
             ...(possibleMatchOf.length > 0 ? [{ code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) }] : []),
             { code: "qitem_id_reassigned", message: reassignedMessage(createId!, existing.qitemId, false) },
-            ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : [])] }, 201);
+            ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : []),
+            ...(decision.originUnchecked ? [{ code: "push_origin_unchecked", message: originUncheckedMessage(createId!) }] : [])] }, 201);
         }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;
         // An issued route from the create's id follows the item to its own id, so two senders' items don't share one.

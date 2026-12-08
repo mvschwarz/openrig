@@ -647,7 +647,7 @@ function priorUse(repo: QueueRepository, input: AcceptInput): PriorUse {
 export type PushDecision =
   | { kind: "as-is"; possibleDuplicateOf: string[]; originUnchecked?: true }
   | { kind: "retry-at"; localQitemId: string; matchUnchecked?: true; originUnchecked?: true }
-  | { kind: "answer"; localQitemId: string; matchUnchecked?: true }
+  | { kind: "answer"; localQitemId: string; matchUnchecked?: true; originUnchecked?: true }
   | { kind: "retry-scrubbed-local" }
   | { kind: "reassign"; possibleDuplicateOf: string[]; erasedOther: boolean; originUnchecked?: true }
   | { kind: "refuse"; code: string; message: string; localQitemId?: string; matchUnchecked?: true };
@@ -787,9 +787,9 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
       return { kind: "refuse", code: "pull_receipt_conflict", localQitemId: local, message: `qitem ${qitemId} from ${S} arrived here before as ${local}, which is no longer on this host; no second row was made.${note}` };
     }
     if (receipt.senderEntry === PUSH_RECEIPT_ENTRY) return { kind: "retry-at", localQitemId: local, ...(originUnchecked ? { originUnchecked } : {}) };
-    return receipt.digest === sender.digest ? { kind: "answer", localQitemId: local } : {
+    return receipt.digest === sender.digest ? { kind: "answer", localQitemId: local, ...(originUnchecked ? { originUnchecked } : {}) } : {
       kind: "refuse", code: "pull_receipt_conflict", localQitemId: local,
-      message: `qitem ${qitemId} from ${S} was already accepted here by pull as ${local}, with a different payload; no second row was made`,
+      message: `qitem ${qitemId} from ${S} was already accepted here by pull as ${local}, with a different payload; no second row was made${note ? `.${note}` : ""}`,
     };
   }
   if (pulled.erasedDuplicate !== null) return erasedDuplicateRefusal(qitemId, pulled.erasedDuplicate);
