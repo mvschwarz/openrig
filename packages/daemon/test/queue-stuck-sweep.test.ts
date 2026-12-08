@@ -3400,16 +3400,18 @@ describe("#514 unclaimed sweep and a row posted to a registered shared channel",
   let db: Database.Database;
   let repo: QueueRepository;
   let people: HumanFragment[];
+  let channels: Array<{ address: string }>;
 
   beforeEach(() => {
     db = cloneAllMigrationsTestDb();
     people = [OWNER];
+    channels = [{ address: CHANNEL }];
     repo = new QueueRepository(db, new EventBus(db), {
       validateRig: () => true,
       loadHumanRegistry: () => people.length > 0
         ? { ok: true as const, entities: people }
         : { ok: false as const, error: "no human configured", noHumans: true as const },
-      sharedChannels: () => [{ address: CHANNEL }],
+      sharedChannels: () => channels,
       transport: { send: async () => ({ ok: true, verified: true }) },
     });
   });
@@ -3470,10 +3472,14 @@ describe("#514 unclaimed sweep and a row posted to a registered shared channel",
     expect(await findingsFor(row.qitemId)).toHaveLength(1);
   });
 
-  it("an unregistered @external address is not a shared channel: a posted-looking receipt does not suppress its finding", async () => {
-    const row = await repo.create({ sourceSession: "asker@r", destinationSession: "stranger@external", body: "hi" } as never);
-    receipt(row.qitemId, "posted", `${row.qitemId}:0`);
+  it("an @external address that is no longer a registered shared channel: its POSTED receipt does not suppress its finding", async () => {
+    // The notice and its receipt are the suppressing case's: only the channel's registration differs.
+    const row = await notice();
+    expect(repo.transitionLog.latestOwnerNotificationForQitem(row.qitemId)?.ownerNotificationKind).toBe("human-update");
+    receipt(row.qitemId, "posted");
     age(row.qitemId);
+    expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(true);
+    channels = [];
     expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(false);
     await sweep();
     expect(await findingsFor(row.qitemId)).toHaveLength(1);
