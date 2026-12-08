@@ -75,7 +75,7 @@ function legacyFixture(legacy: boolean, mapped: boolean, failure = false) {
 it("retains exact lookup of an existing unmarked prefix-like legacy name", async () => {
   const f = legacyFixture(true, false);
   expect(await f.adapter.probeSession(f.logical)).toEqual({ state: "present" });
-  expect(f.calls.at(-1)).toEqual(["tmux", "has-session", "-t", "=" + f.logical]);
+  expect(f.calls.at(-1)).toEqual(["tmux", "has-session", "-t", "=" + f.logical + ":"]);
 });
 
 it("refuses creation over an existing legacy logical name without a mutation", async () => {

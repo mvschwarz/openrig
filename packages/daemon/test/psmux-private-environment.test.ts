@@ -10,7 +10,7 @@ it("keeps update values out of argv and retains a file after an uncertain comman
     privateConfig: async text => { content.push(text); return { path: "C:/owned/private.conf", dispose: async () => { disposed++; } }; },
   }, async argv => { calls.push(argv); if (fail) throw new Error("uncertain source call"); return ""; }, "psmux");
   await adapter.setSessionEnv("selected", "SYNTHETIC", "synthetic-secret\n#{session_name}");
-  expect(calls).toEqual([["tmux", "source-file", "-t", "=selected", "C:/owned/private.conf"]]);
+  expect(calls).toEqual([["tmux", "source-file", "-t", "=selected:", "C:/owned/private.conf"]]);
   expect(content[0]).toContain("synthetic-secret#{T:#{l:%n}}##{session_name}");
   expect(disposed).toBe(1);
   fail = true;
