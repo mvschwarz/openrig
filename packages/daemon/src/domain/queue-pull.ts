@@ -702,13 +702,18 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
     if (provenLocalRetry) return { kind: "retry-scrubbed-local" };
 
     // A sender's retry of a delivery this host moved to another id finds that item, as on main. A create that keeps its id
-    // never reads a receipt here: the id can't move. A receipt records no kind, so under this host's id it can be a seat's
-    // or a relay's. A proven local create follows it as on main, with no added refusal, and is told that the match
-    // couldn't be checked: on an answer, as an advisory, and on a refusal, in the message and as the same advisory.
+    // never reads a receipt here: the id can't move. Under this host's id a receipt that records its create's kind is
+    // checked (#4345 item 10): a seat's create follows only its own seat receipt, a relay never a seat's, and neither is
+    // told anything more. A receipt with no kind (an older push receipt, or a pull receipt) can be a seat's or a relay's:
+    // a proven local create follows it as on main, with no added refusal, and is told that the match couldn't be checked:
+    // on an answer, as an advisory, and on a refusal, in the message and as the same advisory.
     if (!sender.keepsId && S !== null) {
-      const byReceipt = decideFromReceipt(db, S, qitemId, sender);
+      const own = pushReceiptKind(sender) === "seat" ? receiptIfTable(db, S, qitemId, true) : null;
+      const other = own ? null : receiptIfTable(db, S, qitemId);
+      const receipt = own ?? (other && (!sender.provenLocal || other.createKind === null) ? other : null);
+      const byReceipt = receipt ? decideFromReceipt(db, S, qitemId, sender, receipt) : null;
       if (byReceipt) {
-        if (!sender.provenLocal) return byReceipt;
+        if (!sender.provenLocal || own) return byReceipt;
         return byReceipt.kind === "refuse"
           ? { ...byReceipt, message: `${byReceipt.message.replace(/\.?$/, ".")} ${RECEIPT_MATCH_UNCHECKED_NOTE}`, matchUnchecked: true }
           : { ...byReceipt, matchUnchecked: true };
@@ -763,14 +768,15 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
     }
   }
   // This sender's item already here under another local id: by pull, or a push moved to a new id. A seat's create has its
-  // own receipt; one written before receipts had a kind may be the seat's or a relay's, and answers either, as today.
+  // own receipt; one with no kind (written before receipts had one, or a pull receipt, which never has one) may be the
+  // seat's or a relay's, and answers either, as today.
   let receipt = receiptIfTable(db, S, qitemId, seat);
   if (seat && receipt === null) {
     const unkinded = receiptIfTable(db, S, qitemId);
-    if (unkinded && unkindedPush(unkinded)) receipt = unkinded;
+    if (unkinded && unkinded.createKind === null) receipt = unkinded;
   }
   // When a receipt answers, it alone says whether the match was checked: a kinded receipt is the create's own.
-  if (receipt && S !== null && S === sender.selfHostId) originUnchecked = unkindedPush(receipt);
+  if (receipt && S !== null && S === sender.selfHostId) originUnchecked = seat ? receipt.createKind === null : unkindedPush(receipt);
   const note = originUnchecked ? ` ${originUncheckedMessage(qitemId)}` : "";
   if (receipt) {
     const local = receipt.localQitemId;
@@ -980,11 +986,9 @@ function receiptIfTable(db: Database.Database, senderHostId: string | null, qite
   }
 }
 
-/** What this sender's receipt for the id decides, or null when it has none: the item is answered where it is, unless its
- *  work was erased or it is no longer a row here. */
-function decideFromReceipt(db: Database.Database, S: string | null, qitemId: string, sender: PushSender): Extract<PushDecision, { kind: "retry-at" | "answer" | "refuse" }> | null {
-  const receipt = receiptIfTable(db, S, qitemId);
-  if (!receipt) return null;
+/** What this sender's receipt for the id decides: the item is answered where it is, unless its work was erased or it is
+ *  no longer a row here. */
+function decideFromReceipt(db: Database.Database, S: string | null, qitemId: string, sender: PushSender, receipt: PullReceipt): Extract<PushDecision, { kind: "retry-at" | "answer" | "refuse" }> {
   const local = receipt.localQitemId;
   if (erasedWork(db, local)) {
     return { kind: "refuse", code: "qitem_erased", localQitemId: local, message: `qitem ${qitemId} from ${S} arrived here before as ${local}, whose work was erased; erased work isn't created again, and this write was not saved` };
