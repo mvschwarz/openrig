@@ -318,7 +318,7 @@ export async function planAssignment(input: AssignmentPlanInput, check: (seat: P
       ...(shared(s) ? { sharedName: true as const } : {}),
       effect: s.rigId === input.rigId ? "would restart"
         : shared(s) ? "not restarted; another seat has its session name, so a restart by that name could reach that one instead"
-        : `not restarted; needs rig seat restart ${shellWord(s.session)}` })) });
+        : `not restarted; needs rig seat restart ${shellWord(s.session)} --keep-conversation --reason <text>` })) });
   }
 
   const plan: Omit<AssignmentPlan, "digest"> = {
