@@ -30,7 +30,7 @@ import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -667,6 +667,16 @@ export function queueRoutes(): Hono {
   /** #3269: an item that arrived under another local id than the one its sender gave it. */
   function reassignedMessage(senderId: string, localId: string, created: boolean): string {
     return `This host already held ${senderId} for other work, so ${created ? "this item arrived" : "this sender's item is here"} as ${localId}. Use ${localId} for it on this host; a retry from the same sender with ${senderId} still finds it.`;
+  }
+
+  /** A seat's create met an older receipt under this host's id, which records no kind: the receipt can be a seat's or a
+   *  relay's, so the answer can't be shown to be this create's own work. */
+  function receiptMatchUncheckedMessage(senderId: string, localId: string): string {
+    return `Item ${senderId} matched an older receipt here for ${localId}. That receipt records no kind, so the match couldn't be checked: ${localId} may not be this create's own work.`;
+  }
+
+  function receiptMatchUncheckedAdvisory(senderId: string, localId: string): { code: string; message: string } {
+    return { code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(senderId, localId) };
   }
 
   function stagedPullView(item: StagedPullItem, withPayload = false): Record<string, unknown> {
@@ -1380,7 +1390,8 @@ export function queueRoutes(): Hono {
         // decides again (once), so the receipt's unique index never has to answer for it.
         decision = createId ? decidePush(db, createId, pushSender) : null;
         if (decision?.kind === "refuse") {
-          throw new QueueRepositoryError(decision.code, decision.message, { qitemId: createId, ...(decision.localQitemId ? { localQitemId: decision.localQitemId } : {}) });
+          throw new QueueRepositoryError(decision.code, decision.message, { qitemId: createId, ...(decision.localQitemId ? { localQitemId: decision.localQitemId } : {}),
+            ...(decision.matchUnchecked && decision.localQitemId ? { advisories: [receiptMatchUncheckedAdvisory(createId!, decision.localQitemId)] } : {}) });
         }
         if (decision?.kind === "answer") {
           // This sender's item already arrived by pull, with the same content: it is the answer, and nothing is made.
@@ -1389,7 +1400,8 @@ export function queueRoutes(): Hono {
           c.header("X-OpenRig-Queue-Created", "0");
           return c.json({ ...existing, senderQitemId: createId, advisories: [
             ...(possibleMatchOf.length > 0 ? [{ code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) }] : []),
-            { code: "qitem_id_reassigned", message: reassignedMessage(createId!, existing.qitemId, false) }] }, 201);
+            { code: "qitem_id_reassigned", message: reassignedMessage(createId!, existing.qitemId, false) },
+            ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : [])] }, 201);
         }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;
         // An issued route from the create's id follows the item to its own id, so two senders' items don't share one.
@@ -1449,6 +1461,11 @@ export function queueRoutes(): Hono {
           if (err instanceof PushDecisionChanged) {
             throw new QueueRepositoryError("qitem_id_held", `qitem ${createId} changed hands while this create was saved; nothing was saved, retry it`, { qitemId: createId });
           }
+          // A seat's create followed an older receipt to an item, and the repository refused the retry (other endpoints): say so.
+          if (err instanceof QueueRepositoryError && err.code === "qitem_id_reuse" && decided?.kind === "retry-at" && decided.matchUnchecked) {
+            throw new QueueRepositoryError(err.code, `${err.message.replace(/\.?$/, ".")} ${RECEIPT_MATCH_UNCHECKED_NOTE}`,
+              { ...(err.meta ?? {}), advisories: [receiptMatchUncheckedAdvisory(createId!, decided.localQitemId)] });
+          }
           throw err;
         }
       }
@@ -1505,6 +1522,8 @@ export function queueRoutes(): Hono {
         // The item is here under another id than its sender's: say which, on the first delivery and on every retry.
         finalId !== createId && !(created === true && possibleDuplicateOf.length > 0)
           ? { code: "qitem_id_reassigned", message: reassignedMessage(createId!, finalId!, created === true) } : null,
+        decision?.kind === "retry-at" && decision.matchUnchecked
+          ? { code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, finalId!) } : null,
         codexConfigAdvisory(c, () => isConversation(responseItem.sourceSession))].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
