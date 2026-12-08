@@ -1587,6 +1587,32 @@ describe("supported seat and queue integration", () => {
       expect(f.outbox.coalescedInto(newest)).toEqual([oldest]);
     });
 
+    it("a handoff notice with its text, whose row reopened while the busy input was read, is ended and leaves the sender's earlier message held: the seat stays at 100", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const target = f.guard.target("worker@test");
+      const staged = await stagedNotice(f, "unrelated-older");
+      for (let i = 1; i < 100; i++) f.outbox.retain({ outboxId: `held-${i}`, senderSession: senderOf(i), destinationSession: "worker@test", body: `held ${i}` }, target);
+      expect(f.outbox.heldCount("a")).toBe(100);
+      f.bodies.a = "a draft in progress";
+      // The row is open again as the guard reads the composer, after the notice was claimed: the notice no longer applies when the hold is recorded.
+      let reopened = false;
+      const spy = vi.spyOn(f.tmux, "captureComposerSnapshot");
+      const read = spy.getMockImplementation()!;
+      spy.mockImplementation(async (...args) => {
+        const claimed = (f.db.prepare("SELECT delivery_state AS s FROM outbox_entries WHERE outbox_id = ?").get(staged.noticeId) as { s: string }).s === "sending";
+        if (claimed && !reopened) { reopened = true; f.db.prepare("UPDATE queue_items SET state='pending' WHERE qitem_id=?").run(staged.qitemId); }
+        return read(...args);
+      });
+      await f.repo.drainPendingWakeIntents();
+      expect(reopened).toBe(true);
+      expect(f.writes).toEqual([]);
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "failed" });
+      expect(f.outbox.getById(staged.noticeId)!.tags).toContain("queue:wake-superseded");
+      expect(f.outbox.getById("held-unrelated")).toMatchObject({ deliveryState: "retained", body: "unrelated request" });
+      expect(f.outbox.coalescedInto(staged.noticeId)).toEqual([]);
+      expect(f.outbox.heldCount("a")).toBe(100);
+    });
+
     it("an obsolete wake admitted at a full quota by discounting its sender's earlier message is settled, not kept: the seat stays at 100", async () => {
       const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
       const target = f.guard.target("worker@test");

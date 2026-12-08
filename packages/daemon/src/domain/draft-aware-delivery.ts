@@ -62,7 +62,8 @@ export class DraftAwareDelivery {
     for (const id of ids) {
       const entry = entries.find((e) => e?.outboxId === id);
       if (!entry || !this.wakeApplicable || this.wakeApplicable([entry])) { current.push(id); continue; }
-      if (id.startsWith(KEPT_NOTICE_PREFIX) || this.wakeFenced?.(entry)) { apart.push(id); continue; }
+      // A notice a scrub blanked is the queue's to write again or retire; one with its text that no longer applies is ended like any other wake.
+      if ((id.startsWith(KEPT_NOTICE_PREFIX) && this.outbox.getById(id)?.body === "") || this.wakeFenced?.(entry)) { apart.push(id); continue; }
       this.db.prepare(`UPDATE outbox_entries SET delivery_state='failed',
         tags=CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(tags,'[]')) WHERE value='queue:wake-superseded') THEN tags
           ELSE json_insert(COALESCE(tags,'[]'),'$[#]','queue:wake-superseded') END
