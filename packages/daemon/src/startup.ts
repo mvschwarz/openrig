@@ -1118,6 +1118,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         WHERE s.session_name = ? AND n.runtime = 'omp-tui' ORDER BY s.id DESC LIMIT 1`).get(sessionName) as { id: string } | undefined;
       return row ? seatSkillPathsForNode(db, row.id)?.skillsRoot : undefined;
     },
+    seatEnvKeys: (nodeId, sessionName) => {
+      const resolvedNodeId = nodeId ?? (db.prepare(`SELECT n.id FROM sessions s JOIN nodes n ON n.id = s.node_id
+        WHERE s.session_name = ? AND n.runtime = 'omp-tui' ORDER BY s.id DESC LIMIT 1`).get(sessionName) as { id: string } | undefined)?.id;
+      return resolvedNodeId ? Object.keys(rigRepo.getEffectiveSeatEnv(resolvedNodeId)) : [];
+    },
     tmux: tmuxAdapter,
     fsOps: ompFsOps,
     stateRoot: nodePath.join(OPENRIG_HOME, "state", "omp-tui"),
