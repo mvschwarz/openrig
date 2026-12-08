@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
@@ -470,7 +471,8 @@ describe("ClaudeResumeAdapter", () => {
         const adapter = new ClaudeResumeAdapter(mockTmux({ getPaneCommand: async () => command, capturePaneContent: async () => content,
           getPanePid: async () => 4321 }), { pollMs: 0, maxWaitMs: 0, listProcesses });
         const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
-        expect(result).toEqual({ ok: false, code: "attention_required", message, evidence: "  ⎿  Not logged in · Please run /login" });
+        expect(result).toEqual({ ok: false, code: "attention_required", message, evidence: "  ⎿  Not logged in · Please run /login",
+          appliedLaunch: { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null } });
         expect(JSON.stringify(result)).not.toContain("hello");
       });
     });
@@ -485,6 +487,29 @@ describe("ClaudeResumeAdapter", () => {
       }), { pollMs: 0, maxWaitMs: 0 });
       expect(await adapter.resume("worker", "claude_id", "retained-history", "/repo"))
         .toMatchObject({ ok: false, code });
+    });
+
+    it.each(["visible", "scrolled out", "unavailable"])("keeps fork reopen evidence tied to the launch marker (%s)", async (marker) => {
+      const nativeId = "11111111-1111-4111-8111-111111111111";
+      const tmux = mockTmux({ getPanePid: async () => 4321,
+        capturePaneContent: async () => marker === "visible" ? `$ ${typedLaunch}\n${DRAWN_CLAUDE}` : DRAWN_CLAUDE });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      tmux.stagedLaunchUnread = () => false;
+      tmux.stagedLaunchTypedLine = () => marker === "unavailable" ? undefined : typedLaunch;
+      const startedAt = "Sat Jan 1 12:00:00 2000";
+      const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 0,
+        seatLaunchEnvironment: { command: async (_session: string, command: string) => command } as never,
+        listProcesses: async () => [
+          { pid: 4321, ppid: 1, pgid: 4321, tpgid: 4400, command: "-zsh", executableName: "zsh", startedAt },
+          { pid: 4400, ppid: 4321, pgid: 4400, tpgid: 4400, command: `claude --resume ${nativeId}`, executableName: "claude", startedAt },
+        ] });
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["worker", "claude_id", nativeId, "/repo"];
+      args[22] = true; // observeClaudeReopen
+      const result = await adapter.resume(...args);
+
+      expect(result.ok).toBe(true);
+      if (marker === "visible") expect(result).toMatchObject({ claudeReopenReady: true });
+      else expect(result).not.toHaveProperty("claudeReopenReady");
     });
 
     it("retains positive returned-to-shell refusal", async () => {

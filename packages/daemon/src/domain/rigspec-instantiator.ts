@@ -330,6 +330,7 @@ export class RigInstantiator {
 
 import { RigSpecCodec as PodRigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema as PodRigSpecSchema, VALID_EDGE_KINDS, poolAdvisories } from "./rigspec-schema.js";
+import { refreshRigClaudeManagedBlockFile } from "./claude-managed-block-source.js";
 import { rigPreflight, preflightValidatedSpec } from "./rigspec-preflight.js";
 import { resolveAgentRef, type AgentResolverFsOps, agentSpecAdvisoryWarnings } from "./agent-resolver.js";
 import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type ResolutionResult } from "./profile-resolver.js";
@@ -1921,7 +1922,7 @@ export class PodRigInstantiator {
         });
         let nodeId: string;
         try {
-          nodeId = createUnit();
+          nodeId = createUnit.immediate();
           // nodeIdMap only AFTER the atomic unit succeeds (Guard contract item 2).
           nodeIdMap[qualifiedId] = nodeId;
         } catch (err) {
@@ -2225,7 +2226,7 @@ export class PodRigInstantiator {
         });
         recordCreated?.(rigId, node.id);
         return node.id;
-      })();
+      }).immediate(); // As createUnit (#4665): addNode reads the pod, then writes; the writer is reserved first.
       nodeIdMap[qualifiedId] = nodeId;
     } catch (err) {
       return { logicalId: qualifiedId, status: "failed", error: (err as Error).message };
@@ -3010,6 +3011,11 @@ export class PodRigInstantiator {
     const refusedSeatSkillsRoot = claudeSeatSkillsRoot || codexSeatSkillsRoot ? undefined : refusedSeatSkillsRootForNode(this.db, input.nodeId)?.skillsRoot;
     const claudeSkillTargetRoot = input.member.runtime === "claude-code" ? claudeSeatSkillsRoot ?? refusedSeatSkillsRoot : undefined;
     const codexSkillTargetRoot = input.member.runtime === "codex" ? codexSeatSkillsRoot ?? refusedSeatSkillsRoot : undefined;
+    // #4547: a Claude seat's destination is resolved once here, from the rig's spec, and the same file goes to the conflict
+    // check below and to startNode's delivery.
+    const claudeManagedBlock = input.member.runtime === "claude-code" ? refreshRigClaudeManagedBlockFile(this.deps.rigRepo, input.rigId) : undefined;
+    if (claudeManagedBlock?.warning) (launchResult.warnings ??= []).push(`${canonicalSessionName}: ${claudeManagedBlock.warning}`);
+    const claudeManagedBlockFile = claudeManagedBlock?.file;
     const planResult = planProjection({
       config: configResult.config,
       collisions: resolveResult.collisions,
@@ -3017,8 +3023,8 @@ export class PodRigInstantiator {
       // P17 (finding A2): the conflict detector's resolver, UNINJECTED since the
       // 4.8 restack dropped the warnings-site threading — without it every entry
       // classified safe_projection and divergent targets overwrote silently.
-      // #25: a Claude seat's guidance conflict target is the rig's selected file (rig row,
-      // the same source startNode binds for the write). An adapter that writes skills
+      // #25: a Claude seat's guidance conflict target is the destination resolved above, the
+      // same file startNode binds for the write. An adapter that writes skills
       // outside the project tree (OMP's seat agent dir) names its own skill target.
       resolveTargetPath: (category, effectiveId, cwd, sourcePath) =>
         input.member.runtime === "codex" && category === "skill"
@@ -3030,7 +3036,7 @@ export class PodRigInstantiator {
             ? adapter.skillTargetPath(launchResult.binding.tmuxSession, effectiveId)
             : claudeConflictTargetPath(
               category, effectiveId, cwd, sourcePath,
-              input.member.runtime === "claude-code" ? this.deps.rigRepo.getRigClaudeManagedBlockFile(input.rigId) ?? undefined : undefined,
+              claudeManagedBlockFile,
             ),
       lastHashLookup: (targetPath) => projectionManifest.lastHash(targetPath),
     });
@@ -3231,7 +3237,7 @@ export class PodRigInstantiator {
       rigId: input.rigId,
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
-      binding,
+      binding: claudeManagedBlockFile ? { ...binding, claudeManagedBlockFile } : binding,
       adapter,
       plan: planResult.plan,
       resolvedStartupFiles: finalResolvedStartupFiles,

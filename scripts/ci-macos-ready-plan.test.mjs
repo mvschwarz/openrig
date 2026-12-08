@@ -87,17 +87,14 @@ test("a manual run tests the suites under names no required check uses", () => {
   assert.deepEqual(MACOS_ENTRIES.map((entry) => entry.check), REQUIRED_MACOS);
 });
 
-test("eligible approvals queue by PR and head without replacing pending coverage", () => {
+test("every review run and pull_request run queues by PR and head without replacing pending coverage", () => {
   const doc = YAML.parse(readFileSync(path.join(WORKFLOWS, "macos-package-tests.yml"), "utf8"));
   assert.equal(doc.concurrency.queue, "max");
   assert.equal(doc.concurrency["cancel-in-progress"], false);
   const group = doc.concurrency.group;
-  for (const guard of ["github.event_name == 'pull_request_review'", "github.event.review.state == 'approved'",
-    `contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)`,
-    "github.event.review.commit_id == github.event.pull_request.head.sha",
-    "format('pr-{0}-{1}', github.event.pull_request.number, github.event.review.commit_id)", "format('run-{0}', github.run_id)",
-    // A pull_request run queues with an approval of the same head.
-    "github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)"])
+  // A comment after an approval waits behind the approval's run on that head, not beside it; manual runs are isolated.
+  for (const guard of ["(github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)",
+    "format('run-{0}', github.run_id)"])
     assert.ok(group.includes(guard), guard);
   assert.ok(group.startsWith("macos-package-tests-"));
   assert.ok(doc["run-name"].includes("(github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('macOS package tests PR #{0}', github.event.pull_request.number)"));
@@ -237,13 +234,15 @@ test("delayed old events and their retries cannot cancel the newer useful head",
   }
 });
 
-test("comments, requested changes, non-counting/stale approvals and manuals make no live cancellation calls", async () => {
+test("with no approval of the head on record, other reviews test and cancel nothing; manual runs make no API call", async () => {
   for (const [eventName, event] of [["workflow_dispatch", {}], ["pull_request_review", approval({ review: { state: "commented" } })],
     ["pull_request_review", approval({ review: { state: "changes_requested" } })],
     ["pull_request_review", approval({ review: { author_association: "NONE" } })],
     ["pull_request_review", approval({ review: { commit_id: OLDER } })]]) {
     const f = fixture(); const p = await f.plan(event, 200, eventName);
-    assert.equal(p.eligible, false); assert.deepEqual(f.calls, []);
+    assert.equal(p.eligible, false); assert.deepEqual(f.posts(), []);
+    if (eventName === "workflow_dispatch") assert.deepEqual(f.calls, []);
+    else assert.deepEqual(checks(p), [PLACEHOLDER_CHECK]);
   }
 });
 
@@ -254,19 +253,14 @@ test("a dismissed approval and a head that moves before cancellation cannot reti
   }
 });
 
-test("a repeat approval reuses only a completed pair of genuine required macOS jobs", async () => {
-  const complete = run(10, HEAD, { status: "completed", conclusion: "success" });
-  const good = fixture({ runs: [complete], jobs: { 10: passedJobs() } });
-  assert.deepEqual(checks(await good.plan()), [PLACEHOLDER_CHECK]);
-  for (const jobs of [[], [{ name: PLACEHOLDER_CHECK, status: "completed", conclusion: "success" }],
-    MANUAL_ENTRIES.map(e => ({ name: e.check, status: "completed", conclusion: "success" })),
-    passedJobs().slice(0, 1), passedJobs().map((j, i) => i ? { ...j, conclusion: "failure" } : j)]) {
-    const f = fixture({ runs: [complete], jobs: { 10: jobs } });
-    assert.deepEqual(checks(await f.plan()), REQUIRED_MACOS);
-  }
-  for (const wrong of [{ head_sha: OLDER }, { pull_requests: [{ number: 8 }] }, { event: "workflow_dispatch" }, { conclusion: "failure" }]) {
-    const f = fixture({ runs: [{ ...complete, ...wrong }], jobs: { 10: passedJobs() } });
-    assert.equal((await f.plan()).eligible, true);
+// Fix G: GitHub's required checks read only the latest run of this workflow on a commit. A repeat approval's run is that
+// run, so reporting the placeholder after an earlier pass would erase the pass: it tests both suites again.
+test("a repeat approval tests both suites again, whatever an earlier run on the head concluded", async () => {
+  for (const conclusion of ["success", "failure", "cancelled"]) {
+    const earlier = run(10, HEAD, { status: "completed", conclusion });
+    const f = fixture({ runs: [earlier], jobs: { 10: passedJobs() } });
+    assert.deepEqual(checks(await f.plan()), REQUIRED_MACOS, conclusion);
+    assert.ok(!f.calls.some(c => c.path.includes("/jobs")), conclusion);
   }
 });
 
@@ -313,9 +307,10 @@ test("a fork's approval runs both suites; its peer runs also carry a PR-number t
   assert.deepEqual(checks(plan), REQUIRED_MACOS);
   // Only the same fork branch's older run is a cancellation target (a fork's read-only token may refuse it; that's logged).
   assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
-  // A repeat approval of the fork's head reuses its own genuine pair, as for a same-repository pull request.
+  // Fix G: a repeat approval of the fork's head is the head's newest run, so it tests both suites again, as for a
+  // same-repository pull request: a placeholder there would erase the earlier pass.
   const repeat = fixture({ current: forkRun(201), runs: [forkRun(20, HEAD, { status: "completed", conclusion: "success" })], jobs: { 20: passedJobs() } });
-  assert.deepEqual(checks(await repeat.plan(forkApproval(), 201)), [PLACEHOLDER_CHECK]);
+  assert.deepEqual(checks(await repeat.plan(forkApproval(), 201)), REQUIRED_MACOS);
 });
 
 test("a fork approval can report the base repository while its PR title still binds peer runs", async () => {
@@ -331,9 +326,10 @@ test("a fork approval can report the base repository while its PR title still bi
     forkRun(13, OLDER, { head_repository: { full_name: "other/openrig" } })] });
   assert.deepEqual(checks(await f.plan(event)), REQUIRED_MACOS);
   assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
+  // Fix G: a repeat approval tests both suites again (it's the head's newest run).
   const repeat = fixture({ current: forkRun(201), runs: [forkRun(20, HEAD,
     { status: "completed", conclusion: "success" })], jobs: { 20: passedJobs() } });
-  assert.deepEqual(checks(await repeat.plan(event)), [PLACEHOLDER_CHECK]);
+  assert.deepEqual(checks(await repeat.plan(event)), REQUIRED_MACOS);
   const otherPR = fixture({ current: forkRun(202), runs: [forkRun(21, HEAD,
     { display_title: "macOS package tests PR #8", status: "completed", conclusion: "success" })], jobs: { 21: passedJobs() } });
   assert.deepEqual(checks(await otherPR.plan(event)), REQUIRED_MACOS);
@@ -377,9 +373,6 @@ test("an earlier pass cannot hide a later failing attempt on the same head", asy
   const failed = run(20, HEAD, { status: "completed", conclusion: "failure", run_attempt: 3 });
   const f = fixture({ runs: [success, failed], jobs: { 10: passedJobs(), 20: passedJobs().map(j => ({ ...j, conclusion: "failure" })) } });
   assert.deepEqual(checks(await f.plan()), REQUIRED_MACOS);
-  assert.ok(f.calls.some(c => c.path.includes("/runs/20/attempts/3/jobs")));
-  const unknown = fixture({ runs: [{ ...success, updated_at: undefined }], jobs: { 10: passedJobs() } });
-  assert.deepEqual(checks(await unknown.plan()), REQUIRED_MACOS);
 });
 
 test("one fork branch's other PR and unmarked legacy runs cannot be canceled or reused", async () => {
@@ -626,11 +619,12 @@ test("a fork's read-only token can't cancel older runs, and its approved head st
   assert.deepEqual(checks(await f.plan(pullRequestEvent(), 200, "pull_request")), REQUIRED_MACOS);
   assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
   assert.ok(f.logs.some(line => line.includes(refusal)));
-  // An approval run of the same head that already passed both suites is reused, as for a repeat approval.
+  // Fix G: an approval run of the same head that already passed both suites isn't reused: this pull_request run is now
+  // the head's newest run, so it tests both suites, as a repeat approval does.
   const reused = fixture({ current: prRun(200), runs: [reviewRun(253), run(20, HEAD, { status: "completed", conclusion: "success", pull_requests: [],
     head_repository: { full_name: "mvschwarz/openrig" }, head_branch: "feature", display_title: "macOS package tests PR #7" })],
   jobs: { 20: passedJobs() }, reviews: [reviewAt(250)] });
-  assert.deepEqual(checks(await reused.plan(pullRequestEvent(), 200, "pull_request")), [PLACEHOLDER_CHECK]);
+  assert.deepEqual(checks(await reused.plan(pullRequestEvent(), 200, "pull_request")), REQUIRED_MACOS);
 });
 
 async function runPlanner(t, eventName, event, handler) {
@@ -664,4 +658,55 @@ test("the real planner entry point tests an approved pull_request head, and a fa
   assert.equal(failed.output.eligible, "false"); assert.equal(failed.output.head, "");
   assert.deepEqual(JSON.parse(failed.output.matrix).map(e => e.check), [PLACEHOLDER_CHECK]);
   assert.match(failed.out, /::warning::.*no approval was read.*HTTP 503/);
+});
+
+// Fix G (#4552 at 5420268d): CodeRabbit's COMMENTED review 12 minutes after the approval started a newer run of this
+// workflow on the same head, and its placeholder-only suite became the one GitHub's required checks read. A review run on
+// a head with a standing maintainer approval tests both suites; one on a head with none reports the placeholder.
+const reviewEvent = (extra = {}) => approval({ review: { id: 30, state: "commented", author_association: "NONE", commit_id: HEAD, ...extra } });
+const botComment = (seconds) => reviewAt(seconds, { id: seconds, user: { id: 9, login: "coderabbitai[bot]" }, state: "COMMENTED", author_association: "NONE" });
+const sameRepoRun = (seconds, head = HEAD, extra = {}) => reviewRun(seconds, head, { pull_requests: [{ number: 7 }], conclusion: "success", ...extra });
+const planReview = (options, event = reviewEvent()) => {
+  const f = fixture({ current: run(200), ...options });
+  return { f, result: f.plan(event, 200, "pull_request_review") };
+};
+
+test("a later review of an approved head tests both suites again, so its run doesn't erase the approval's pass", async () => {
+  for (const [name, reviews, runs, event] of [
+    ["a bot's comment after the approval", [reviewAt(150), botComment(160)], [sameRepoRun(151)]],
+    ["the approving maintainer's own later comment", [reviewAt(150), reviewAt(170, { id: 170, state: "COMMENTED" })], [sameRepoRun(151)]],
+    ["another reviewer's requested changes", [reviewAt(150), reviewAt(170, { id: 170, user: { id: 3, login: "peer" }, state: "CHANGES_REQUESTED" })],
+      [sameRepoRun(151)], reviewEvent({ state: "changes_requested", author_association: "COLLABORATOR" })],
+    ["a non-counting approval", [reviewAt(150), reviewAt(170, { id: 170, user: { id: 4, login: "drive-by" }, author_association: "CONTRIBUTOR" })],
+      [sameRepoRun(151)], reviewEvent({ state: "approved", author_association: "CONTRIBUTOR" })],
+    ["the approval's own run failed", [reviewAt(150), botComment(160)], [sameRepoRun(151, HEAD, { conclusion: "failure" })]],
+  ]) {
+    const { f, result } = planReview({ reviews, runs }, event);
+    const plan = await result;
+    assert.equal(plan.eligible, true, name);
+    assert.equal(plan.head, HEAD, name);
+    assert.deepEqual(checks(plan), REQUIRED_MACOS, name);
+    assert.deepEqual(f.posts(), [], name);
+  }
+});
+
+test("a review of a head with no standing maintainer approval reports the placeholder and cancels nothing", async () => {
+  for (const [name, reviews, runs, head] of [
+    ["a bot's comment before any approval", [botComment(160)], []],
+    ["an approval given on an earlier head", [reviewAt(150), botComment(160)], [sameRepoRun(151, OLDER)]],
+    ["a dismissed approval", [reviewAt(150, { state: "DISMISSED" }), botComment(160)], [sameRepoRun(151)]],
+    ["the approver then requested changes", [reviewAt(150), reviewAt(170, { id: 170, state: "CHANGES_REQUESTED" })], [sameRepoRun(151), sameRepoRun(171)]],
+    ["the head moved after the review", [reviewAt(150), botComment(160)], [sameRepoRun(151)], OLDER],
+  ]) {
+    const { f, result } = planReview({ reviews, runs, ...(head ? { head } : {}) });
+    const plan = await result;
+    assert.equal(plan.eligible, false, name);
+    assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK], name);
+    assert.deepEqual(f.posts(), [], name);
+  }
+});
+
+test("a review run whose identity does not match stops before testing anything", async () => {
+  const { result } = planReview({ reviews: [reviewAt(150)], runs: [sameRepoRun(151)], current: run(200, HEAD, { pull_requests: [] }) });
+  await assert.rejects(result, /Run identity does not match/);
 });

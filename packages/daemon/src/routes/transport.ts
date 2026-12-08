@@ -1,4 +1,4 @@
-import { expectedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
+import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, type ExpectedActivity, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
@@ -19,6 +19,7 @@ import { captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/ho
 import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
+import { loadDialHomeConfig, type DialHomeConfig } from "../domain/hosts/home-dialer.js";
 
 /** A registered machine a request names with `host`, other than this one; null for this machine or none. */
 function remoteHost(value: unknown): string | null {
@@ -88,6 +89,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       session?: string;
       deliveryId?: string;
       expectedIdentity?: unknown;
+      expectedActivity?: unknown;
       text: string;
       verify?: boolean;
       force?: boolean;
@@ -108,12 +110,22 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
        *  Absent, or naming this machine, it's an ordinary local send. */
       host?: string;
+      /** The sending client shows the sender this seat's conversation (Talk reads it back), so an answer there reaches
+       *  them. Set by that client, carried with a host send, and read with fromAnotherHost by the receiving machine. */
+      readsBack?: boolean;
     }>();
 
     let expectedIdentity: ExpectedConversation | undefined;
     if (c.req.path.endsWith("/send-expected") || body.expectedIdentity !== undefined) {
       try { expectedIdentity = expectedConversation(body.expectedIdentity); }
       catch (error) { return c.json({ ok: false, sent: false, reason: "invalid_expected_identity", error: (error as Error).message }, 400); }
+    }
+    let activity: ExpectedActivity | undefined;
+    if (body.expectedActivity !== undefined) {
+      if (!expectedIdentity) return c.json({ ok: false, sent: false, reason: "invalid_expected_activity",
+        error: "An activity condition requires an expected conversation identity." }, 400);
+      try { activity = expectedActivity(body.expectedActivity); }
+      catch (error) { return c.json({ ok: false, sent: false, reason: "invalid_expected_activity", error: (error as Error).message }, 400); }
     }
 
     // submitOnly (mechanics-gate fix d9b3989a) sends NO text — the Enter-only retry for staged
@@ -187,7 +199,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
-        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true }, talkDeps(c));
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
@@ -253,14 +265,16 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // A message from another machine: its reply line was rendered there. When this machine knows it has no route for
     // the command that line shows, only that line changes to say so (reply-route-hint.ts); the rest is delivered as sent.
     const text = correctReplyRouteHint({
-      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, selfHostId: getSelfHostId(),
+      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, readsBack: body.readsBack === true, selfHostId: getSelfHostId(),
       loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
       loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
+      loadDialHome: (c.get("dialHomeLoader" as never) as (() => DialHomeConfig | null) | undefined) ?? (() => loadDialHomeConfig()),
     });
 
     const result = await transport.send(body.session, text, {
       deliveryId: body.deliveryId,
       expectedIdentity,
+      ...(activity ? { expectedActivity: activity } : {}),
       verify: body.verify,
       force: body.force,
       waitForIdleMs: body.waitForIdleMs,
@@ -291,6 +305,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const statusMap: Record<string, number> = {
         expected_identity_mismatch: 409,
         expected_identity_unavailable: 409,
+        [EXPECTED_ACTIVITY_SUPERSEDED]: 409,
         invalid_expected_identity: 400,
         typing_guard_enabled: 409,
         caller_cancelled: 409,

@@ -2,7 +2,8 @@ import type Database from "better-sqlite3";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { effectiveRuntimeHome, RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
+import { claudeForkStorage, forkReopenResult, type ClaudeForkStorage, type ForkReopenResult } from "./claude-fork-reopen.js";
+import { claudeConfigRootFor, effectiveRuntimeHome, RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
 import { toExchange } from "./session-jsonl.js";
 import { FRESH_RECAP_HEADER } from "./predecessor-recap-resolver.js";
 
@@ -47,6 +48,8 @@ export interface NativeSessionEntry {
    *  id recorded, a runtime whose records aren't read here, a home that couldn't be read, or a Codex record that isn't in
    *  the folders for its start date (the list doesn't search a whole Codex home). */
   readable: boolean | null;
+  /** Only on Claude forks. The storage observation and the exact session's reopen evidence are independent. */
+  claudeFork?: { storage: ClaudeForkStorage; reopen: ForkReopenResult };
 }
 
 export interface NativeSessionsPage {
@@ -57,13 +60,30 @@ export interface NativeSessionsPage {
 
 interface Row {
   id: string; status: string; resume_type: string | null; resume_token: string | null; resume_rotated_from: string | null;
-  created_at: string; ended_at: string | null; continuity: SessionContinuity | null; recap: SessionRecap | null; agent_app: string | null;
+  resume_rotated_process: string | null; created_at: string; ended_at: string | null;
+  continuity: SessionContinuity | null; recap: SessionRecap | null; agent_app: string | null;
+  fork_reopen_native_id: string | null; fork_reopen_attempt_id: string | null;
+  fork_reopen_generation: string | null; fork_reopen_result: ForkReopenResult | null;
 }
 
 const ENDED = new Set(["superseded", "exited"]);
 const DEFAULT_HOME = { "claude-code": ".claude", codex: ".codex" } as const;
 export const NATIVE_SESSIONS_PAGE = { default: 10, max: 50 } as const;
-const ROW_COLUMNS = "id, status, resume_type, resume_token, resume_rotated_from, created_at, ended_at, continuity, recap, agent_app";
+const ROW_COLUMNS = "id, status, resume_type, resume_token, resume_rotated_from, resume_rotated_process, created_at, ended_at, continuity, recap, agent_app, "
+  + "fork_reopen_native_id, fork_reopen_attempt_id, fork_reopen_generation, fork_reopen_result";
+
+/** The conversation a row continued: its recorded rotation, unless that rotation re-anchors a later move inside the launched
+ *  process (`/clear`, an in-process `/resume`) to the launch's token (`by` on its process record, session-registry.ts). Such a
+ *  row holds a new conversation, not the launch's continued, so it keeps its own entry. */
+function continuedFrom(row: Pick<Row, "resume_rotated_from" | "resume_rotated_process">): string | null {
+  const from = row.resume_rotated_from?.trim() ? row.resume_rotated_from : null;
+  if (from === null) return null;
+  try {
+    const process = JSON.parse(row.resume_rotated_process ?? "null") as { by?: unknown } | null;
+    if (process && typeof process === "object" && typeof process.by === "string") return null;
+  } catch { /* an unreadable record reads as recorded */ }
+  return from;
+}
 
 /** The runtime a row's native id belongs to, from the kind of id Core recorded. */
 export function runtimeOfRow(resumeType: string | null, agentApp: string | null): string | null {
@@ -105,6 +125,7 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
     if (!records.has(key)) records.set(key, findNativeRecord(seatRecordHome(db, nodeId, runtime, env, home), runtime, nativeId, { startedAt }));
     return records.get(key)!;
   };
+  const node = db.prepare("SELECT cwd FROM nodes WHERE id = ?").get(nodeId) as { cwd: string | null } | undefined;
   const sessions = page.map(({ g, i }): NativeSessionEntry => {
     const first = g.rows[0]!, last = g.rows[g.rows.length - 1]!;
     const live = !ENDED.has(last.status);
@@ -121,6 +142,11 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
       id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && last.id === newestRow?.id,
       runtime, continuity: first.continuity ?? null, recap: recaps.get(first.id)!, launches,
       readable: record === null || record === "unknown" ? null : record !== "absent",
+      ...(first.continuity === "forked" && first.resume_type === "claude_id" ? { claudeFork: {
+        storage: claudeForkStorage(path.resolve(node?.cwd ?? process.cwd(), claudeConfigRootFor(db, nodeId, env, home), "projects"),
+          first.resume_token),
+        reopen: forkReopenResult(first),
+      } } : {}),
     };
   });
   return { sessions, nextCursor: from + limit < newest.length && page.length ? page[page.length - 1]!.g.rows[0]!.id : null };
@@ -135,7 +161,7 @@ function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string>
   for (const row of rows) {
     const runtime = runtimeOfRow(row.resume_type, row.agent_app);
     const nativeId = row.resume_token?.trim() ? row.resume_token : null;
-    const rotatedFrom = row.resume_rotated_from?.trim() ? row.resume_rotated_from : null;
+    const rotatedFrom = continuedFrom(row);
     const matching = nativeId === null ? [] : groups.filter(g => g.runtime === runtime
       && (g.keys.has(nativeId) || (rotatedFrom !== null && g.keys.has(rotatedFrom))));
     const group = matching[0];
@@ -211,7 +237,7 @@ function restartsInPlace(db: Database.Database, nodeId: string, rows: Row[], gro
       i = byRow.get(payload.sessionId);
     } else if (payload.runtime === "claude-code" && typeof payload.conversationId === "string" && payload.conversationId.trim()) {
       const at = groups.findIndex(g => g.rows.some(r => runtimeOfRow(r.resume_type, r.agent_app) === "claude-code"
-        && (r.resume_token === payload.conversationId || r.resume_rotated_from === payload.conversationId)));
+        && (r.resume_token === payload.conversationId || continuedFrom(r) === payload.conversationId)));
       if (at >= 0) i = at;
     } else {
       const before = rows.filter(r => r.created_at <= event.created_at);
@@ -241,7 +267,7 @@ function seatRecordHome(db: Database.Database, nodeId: string, runtime: "claude-
 
 /** A native record's file in a home, by its native id: Claude keeps `projects/<project>/<id>.jsonl`, Codex keeps
  *  `sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`. "absent" only when the filesystem says so; "unknown" when a path couldn't be
- *  read or Codex's walk ran out of budget. Where Claude has the id under two projects, the newest file is the record.
+ *  read (for Codex's walk, any folder below `sessions`, one removed during the walk included) or the walk ran out of budget. Where Claude has the id under two projects, the newest file is the record.
  *  With `startedAt` (when Core first recorded the session, UTC), Codex is looked for only in that date's folder and the
  *  days either side (Codex names its folders by local date), and a miss there is "unknown", never "absent". */
 export function findNativeRecord(home: string, runtime: "claude-code" | "codex", nativeId: string,
@@ -271,9 +297,13 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
       }
       return "unknown";
     }
-    let budget = 50_000;
+    let budget = 50_000, interrupted = false;
     const walk = (dir: string, depth: number): string | null | undefined => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      let entries: fs.Dirent[];
+      // Only a missing sessions folder itself is absent (the outer catch). A folder inside it that can't be read, one
+      // that went away during the walk included, leaves what it held unseen.
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { if (depth === 0) throw e; interrupted = true; return null; }
+      for (const entry of entries) {
         if (--budget < 0) return undefined;
         const full = path.join(dir, entry.name);
         if (entry.isDirectory() && depth < 3) { const inner = walk(full, depth + 1); if (inner !== null) return inner; }
@@ -282,7 +312,7 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
       return null;
     };
     const found = walk(path.join(home, "sessions"), 0);
-    return found === undefined ? "unknown" : found ?? "absent";
+    return found === undefined || (found === null && interrupted) ? "unknown" : found ?? "absent";
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unknown";
   }

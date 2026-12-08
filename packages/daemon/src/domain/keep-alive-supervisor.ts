@@ -7,6 +7,7 @@ import type { RuntimeAdapter } from "./runtime-adapter.js";
 import { automaticRestoreInProgress } from "./existing-rig-restore.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { getLatestStartupFailedEvent } from "./startup-orchestrator.js";
 import type { RigEvent } from "./types.js";
 
 /**
@@ -26,7 +27,9 @@ import type { RigEvent } from "./types.js";
  *     tmux still shows; a recorded process still running, or one an unreadable process table can't check. A tmux socket
  *     a reboot's /tmp cleanup removed is the exception when the seat's process recorded for its latest session is
  *     proven gone: as `rig down` does, the reconcile starts an empty server and probes again.
- *     An `exited` session without a stop request ended cleanly or by an internal action, and is left as it is;
+ *     An `exited` session without a stop request ended cleanly or by an internal action, and is left as it is.
+ *     A failed Codex startup can leave a live terminal after its harness timed out. The restore path can retire that
+ *     shell only with proof of the current launch's timeout, managed terminal identity, and an empty shell;
  *   - it relaunches through the existing one-seat launch (`launchSingleNode` with `keepAlive`), which under the seat's
  *     lifecycle lease refuses if a stop was recorded meanwhile, or if the daemon began shutting down while the launch
  *     waited for the lease. It never asks for a fresh start.
@@ -90,8 +93,12 @@ export interface KeepAliveSupervisorDeps {
     launchSingleNode(rigId: string, logicalId: string, opts?: {
       adapters?: Record<string, RuntimeAdapter>; fsOps?: { exists(path: string): boolean };
       keepAlive?: boolean | { shouldContinue?: () => boolean };
+      /** #888: relaunch in the seat's own pane, whose agent exited into its shell: the pane this check proved empty. */
+      keepPane?: boolean;
+      emptyShellPane?: string;
     }): Promise<NarrowLaunchResult>;
     restoreInProgress?(rigId: string): boolean;
+    retireFailedCodexStartup?(rigId: string, nodeId: string, sessionId: string, shouldContinue: () => boolean): Promise<boolean>;
   };
   adapters?: Record<string, RuntimeAdapter>;
   /** The file check every other one-seat launch passes (a saved cwd that is gone, a transcript to re-anchor). */
@@ -110,7 +117,7 @@ export interface KeepAliveSupervisorDeps {
   onTickError?: (err: unknown) => void;
 }
 
-interface Seat { nodeId: string; rigId: string; logicalId: string }
+interface Seat { nodeId: string; rigId: string; logicalId: string; runtime: string | null }
 interface LatestSession {
   id: string; session_name: string; status: string; origin: string | null; flag: number; stop_attempt: string | null; created_at: string;
   /** The harness's startup: 'ready' once it completed; 'pending' while it runs; 'attention_required' or 'failed' when it
@@ -231,7 +238,7 @@ export class KeepAliveSupervisor {
   private async tick(): Promise<void> {
     if (this.stopping) return;
     const seats = this.db.prepare(
-      `SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId
+      `SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId, n.runtime
        FROM nodes n JOIN rigs r ON r.id = n.rig_id
        WHERE n.keep_alive = 1 AND r.archived_at IS NULL
        ORDER BY n.rig_id, n.created_at`,
@@ -291,7 +298,17 @@ export class KeepAliveSupervisor {
     if (!current || current.id !== latest.id || current.flag === 1) return;
 
     const open = !!budget && !budget.recovered_at && budget.attempts > 0;
-    if (current.status === "running") {
+    // #888: a running session whose agent has exited into its shell, with its terminal still there, is a fall too. It's
+    // relaunched in its own pane below (the pane and its scrollback stay), never in a new terminal beside it. Its startup
+    // had completed, so it's never #4495's failed Codex startup, which the running branch handles.
+    const exitedPane = reconciled?.agentExited?.find((entry) => entry.sessionId === current.id)?.pane;
+    const exitedToShell = exitedPane !== undefined;
+    if (current.status === "running" && !exitedToShell) {
+      if (this.failedCodexStartup(seat, current)
+        && await this.restoreOrchestrator.retireFailedCodexStartup?.(seat.rigId, seat.nodeId, current.id, () => !this.stopping)) {
+        // The next tick rechecks positive terminal absence and uses the durable incident's existing retry schedule.
+        return;
+      }
       if (!budget || current.id !== budget.launched_session_id) return;
       // A session running is a recovered agent only once its harness's startup has completed. A bare shell (its harness
       // not started) or a startup still running recovers nothing and ends nothing: the incident and its budget stay as
@@ -332,15 +349,21 @@ export class KeepAliveSupervisor {
     // leaves it as it was above. An open incident's own failed launch counts as down whatever status it left, once the
     // reconcile proved it gone.
     const ownFailedLaunch = open && current.id === budget!.launched_session_id;
-    if (current.status !== "detached" && !ownFailedLaunch) return;
+    if (current.status !== "detached" && !ownFailedLaunch && !exitedToShell) return;
     // A retry needs positive absence. The reconcile covers this seat alone, so anything it couldn't settle on any of the
     // seat's sessions (a probe that proved nothing, a row tmux still shows, a recorded process still running or one the
     // process table couldn't check, an error) leaves the seat as it is. A claimed session is the exception: released, it
     // runs on in its owner's tmux, and it would hold the seat back forever.
     const claimed = this.claimedSessions(seat.nodeId);
     const unsettled = (entries?: ReadonlyArray<{ sessionId: string }>) => !!entries?.some((entry) => !claimed.has(entry.sessionId));
-    if (unsettled(reconciled?.undetermined) || unsettled(reconciled?.unseen) || unsettled(reconciled?.errors)
-      || !reconciled?.provenAbsent?.includes(current.id)) return;
+    // #888: an in-place relaunch keeps the seat's tmux session, so the seat's earlier rows (superseded, say) name the very
+    // terminal this session's agent was just proven to have exited in. The reconcile probes each session name once, so such a
+    // row reads present there, as this one does: it's that terminal's history, not another occupant, and doesn't hold the
+    // relaunch back. A row in any other session still does, and so does every recorded process still running and every error.
+    const undetermined = exitedToShell
+      ? reconciled?.undetermined?.filter((entry) => entry.sessionName !== current.session_name) : reconciled?.undetermined;
+    if (unsettled(undetermined) || unsettled(reconciled?.unseen) || unsettled(reconciled?.errors)
+      || (!exitedToShell && !reconciled?.provenAbsent?.includes(current.id))) return;
 
     if (budget && budget.attempts >= this.attempts) {
       this.markExhausted(seat, budget, undefined, budget.last_error ?? "the recovery attempts ran out");
@@ -358,7 +381,7 @@ export class KeepAliveSupervisor {
     try {
       result = await this.restoreOrchestrator.launchSingleNode(seat.rigId, seat.logicalId, {
         ...(this.adapters ? { adapters: this.adapters } : {}), ...(this.fsOps ? { fsOps: this.fsOps } : {}),
-        keepAlive: { shouldContinue: () => !this.stopping },
+        keepAlive: { shouldContinue: () => !this.stopping }, ...(exitedPane !== undefined ? { keepPane: true, emptyShellPane: exitedPane } : {}),
       });
     } catch (err) {
       thrown = err instanceof Error ? err.message : String(err);
@@ -406,7 +429,19 @@ export class KeepAliveSupervisor {
     }
     const launched = result!.launched?.find((entry) => entry.nodeId === seat.nodeId);
     if (!launched) return this.recordFailure(seat, budget, fallenId, "failed", "the launch reported no outcome for this seat");
+    // #888: a relaunch into the seat's own pane that found it no longer empty (a person may have started something there)
+    // changed nothing, so the attempt is given back and the next check looks again.
+    if (launched.status === "failed" && launched.notStarted) return this.revertAttempt(seat, before, budget);
     const error = launched.error ?? `the launch ended '${launched.status}'`;
+    const current = this.latestSession(seat.nodeId);
+    if (current && current.id !== fallenId && this.failedCodexStartup(seat, current)) {
+      // Codex can report its timeout after OpenRig's launch proof expires. Keep the attempt charged and give the next
+      // tick a chance to establish what happened before exhausting the incident on a retained terminal.
+      this.db.prepare(
+        "UPDATE node_keep_alive_budget SET last_error = ?, launched_session_id = ?, last_outcome = 'failed', updated_at = ? WHERE node_id = ? AND incident_id = ?",
+      ).run(error, current.id, this.now().toISOString(), seat.nodeId, budget.incident_id);
+      return;
+    }
     if (TERMINAL_STATUSES.has(launched.status)) return this.markExhausted(seat, budget, launched.status, error);
     if (launchStatusIsRunning(launched.status)) {
       // A running status counts only with a new session running: a launch can report one without starting anything
@@ -429,6 +464,13 @@ export class KeepAliveSupervisor {
       return this.recordFailure(seat, budget, fallenId, launched.status, `the launch reported '${launched.status}' but started no session`);
     }
     return this.recordFailure(seat, budget, fallenId, launched.status, error);
+  }
+
+  private failedCodexStartup(seat: Seat, session: LatestSession): boolean {
+    if (seat.runtime !== "codex" || session.status !== "running" || session.origin === "claimed"
+      || (session.startup_status !== "attention_required" && session.startup_status !== "failed")) return false;
+    const failure = getLatestStartupFailedEvent(this.db, seat.nodeId, session.id);
+    return failure?.stage === "harness_launch" || failure?.stage === "readiness_check";
   }
 
   /** A failed attempt, or one whose effect is unknown: it stays counted, and the next waits for its turn. The last

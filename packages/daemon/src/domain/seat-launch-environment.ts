@@ -176,6 +176,51 @@ export function resolveLaunchWrapperArgv(wrapper: readonly string[], searchPath:
 export const WRAPPED_CLAUDE_LOOKUP_REFUSAL = (kind: "function" | "alias"): string =>
   `OpenRig: claude is a shell ${kind} here, and a launch_wrapper needs claude to be an executable file; no agent started.`;
 
+/** Why a Claude seat's token step was left out in a fish or Nushell pane: the step is POSIX shell. */
+function shellCantRunTokenStep(shell: string): string {
+  return `the seat's pane shell is ${shell === "fish" ? "fish" : "Nushell"}, which can't run the token step`;
+}
+
+/** Why a launch's session isn't proven this seat's: the check that stopped it, for a Claude launch that then leaves its token step out. */
+const notProvenSeat = (why: string): string => `${why}, so the pane wasn't proven to be this seat's`;
+
+/** Fixed names for the pane shells OpenRig recognises, for a launch warning; any other pane command is never named. */
+const SHELL_LABELS: ReadonlyMap<string, string> = new Map([["bash", "bash"], ["zsh", "zsh"], ["sh", "sh"], ["dash", "dash"], ["ksh", "ksh"],
+  ["mksh", "mksh"], ["fish", "fish"], ["nu", "nu"], ["nu.exe", "nu"]]);
+
+/** The OpenRig identity a seat launch reads from the tmux session's environment, or why it doesn't prove the session is
+ *  `nodeId`'s: unset keys or another node's id, in words that carry no value read from the session. A failed read throws. */
+async function readSeatSessionIdentity(tmux: Pick<TmuxAdapter, "getSessionEnv">, session: string, nodeId: string | undefined):
+  Promise<{ identity: Record<string, string | undefined> } | { problem: string }> {
+  const identity: Record<string, string | undefined> = {};
+  for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME", "OPENRIG_OCCUPANT_GENERATION"]) {
+    identity[key] = await tmux.getSessionEnv(session, key);
+  }
+  if (!identity.OPENRIG_NODE_ID || !identity.OPENRIG_SESSION_NAME) {
+    return { problem: notProvenSeat("the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)") };
+  }
+  if (nodeId !== undefined && identity.OPENRIG_NODE_ID !== nodeId) return { problem: notProvenSeat("the tmux session's OPENRIG_NODE_ID names another seat") };
+  return { identity };
+}
+
+/** What one read of a seat's tmux session found for its token step: the session doesn't name the seat (`problem`), or it
+ *  couldn't be checked now (`unchecked`); null when it names the seat. */
+export type ClaudeTokenStepSessionRead = { problem: string } | { unchecked: true } | null;
+
+/** What one read of `session` finds when it would make a classic Claude launch leave the seat's token step out: the session
+ *  doesn't name the seat. `command` makes the same check, and a kept-pane relaunch doesn't change the session's environment,
+ *  so this can be read before anything is stopped; it's an observation at this read, and the launch checks again. Null when
+ *  the session names the seat. `unchecked` when it can't be read now (no tmux adapter, or the read failed), so the
+ *  relaunch's own launch decides; a later read may succeed. */
+export async function claudeTokenStepSessionProblem(tmux: Pick<TmuxAdapter, "getSessionEnv"> | undefined, session: string, nodeId: string):
+  Promise<ClaudeTokenStepSessionRead> {
+  if (!tmux) return { unchecked: true };
+  try {
+    const read = await readSeatSessionIdentity(tmux, session, nodeId);
+    return "problem" in read ? { problem: read.problem } : null;
+  } catch { return { unchecked: true }; }
+}
+
 export class SeatLaunchEnvironment {
   constructor(private readonly tmux: TmuxAdapter,
     private readonly sessionEnv: Readonly<Record<string, string | undefined>>,
@@ -225,7 +270,14 @@ export class SeatLaunchEnvironment {
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
      *  Nushell pane: a caller whose command comes back without it knows the token wasn't applied, and one whose command
      *  carries it stages it with sendShellCommand's `posix`, so a POSIX shell runs it. */
-    claudeTokenStep?: string } = {}): Promise<string> {
+    claudeTokenStep?: string;
+    /** Told why the returned command leaves `claudeTokenStep` out, for the launch's not-applied warning. The reason names
+     *  the failed check and never a value read from the pane or the session. */
+    onClaudeTokenOmitted?: (reason: string) => void;
+    /** The legacy pod-less Codex resume only (#3703, Root 12-08): when the correction fails for a selected account home or a
+     *  launch wrapper, start anyway on that home with inherited provider keys removed (and through the wrapper), and tell
+     *  this callback what wasn't corrected, instead of refusing. Its text names the failed check, never a value read. */
+    startOnFailedCorrection?: (warning: string) => void } = {}): Promise<string> {
     const accountHome = target.accountHome !== undefined ? target.accountHome : (target.nodeId && target.runtime ? this.accountHome(target.nodeId, target.runtime) : undefined);
     const clearing = target.accountHome === null;
     const wrapped = target.launchWrapper?.length ? target.launchWrapper : undefined;
@@ -245,24 +297,23 @@ export class SeatLaunchEnvironment {
     let shell = "";
     // Set once the session proves it's this seat's; only then does a failed correction keep the seat's token step.
     let identityProven = false;
+    // Why the session isn't proven this seat's yet, for a Claude launch that then leaves its token step out.
+    let unproven = notProvenSeat("the seat's pane shell couldn't be read");
     try {
       // Nushell does not expand "$PATH". Keep its pre-existing literal command.
       shell = path.basename(target.launchShell ?? await this.tmux.getPaneCommand(session) ?? "").replace(/^-/, "");
+      unproven = notProvenSeat("the tmux session's OpenRig identity couldn't be read");
       if (shell === "nu" || shell === "nu.exe" || ((accountHome || clearing || wrapped || target.failClosed) && !["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell))) throw new Error("Non-POSIX pane");
       // Pi keeps its existing command on shells where this PATH expression is not supported.
       if (target.runtime === "pi" && !["bash", "zsh", "sh", "dash", "ksh"].includes(shell)) {
         throw new Error("Unsupported Pi pane shell");
       }
-      const identity: Record<string, string | undefined> = {};
-      for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME", "OPENRIG_OCCUPANT_GENERATION"]) {
-        identity[key] = await this.tmux.getSessionEnv(session, key);
+      const read = await readSeatSessionIdentity(this.tmux, session, target.nodeId);
+      if ("problem" in read) {
+        unproven = read.problem;
+        throw new Error("Seat launch requires the session's OpenRig identity for the intended node.");
       }
-      if (!identity.OPENRIG_NODE_ID || !identity.OPENRIG_SESSION_NAME) {
-        throw new Error("Seat launch requires the session's OpenRig identity.");
-      }
-      if (target.nodeId !== undefined && identity.OPENRIG_NODE_ID !== target.nodeId) {
-        throw new Error("Seat launch identity differs from the intended node.");
-      }
+      const identity = read.identity;
       identityProven = true;
       // Handover respawns an existing pane with -e; tmux's session environment
       // still names the predecessor. The caller owns the reserved generation.
@@ -299,6 +350,7 @@ export class SeatLaunchEnvironment {
         // reads as Claude, as nothing or as another shell keeps it; reading those as "not POSIX" dropped the step while
         // Claude still started.
         const token = !accountHome && target.claudeTokenStep && shell !== "fish" ? [target.claudeTokenStep] : [];
+        if (!accountHome && target.claudeTokenStep && !token.length) target.onClaudeTokenOmitted?.(shellCantRunTokenStep(shell));
         if (target.claudeShellLookup === false) return [...token, launch].join("\n");
         // ksh calls a function without exporting a leading assignment that isn't already
         // exported, so it keeps the form above, where every assignment reaches Claude.
@@ -335,6 +387,27 @@ export class SeatLaunchEnvironment {
       }
       return `${accountStep}/usr/bin/env ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
     } catch {
+      // #3703 (Root, 12-08): a legacy Codex resume warns and starts. Inherited provider keys are still removed, Codex reads the
+      // selected account's home (never the daemon's or the pane's), and the warning says the session identity wasn't added.
+      // A wrapper that can't be resolved keeps the refusal below; that check isn't the correction.
+      if (target.startOnFailedCorrection && target.runtime === "codex" && target.codexCwd !== undefined && !target.failClosed
+        && target.launchShell === undefined && !clearing && (accountHome || wrapped)) {
+        let wrapper: string | undefined = "";
+        if (wrapped) { try { wrapper = this.resolveLaunchWrapper(wrapped).map((arg) => shellQuote(arg)).join(" ") + " "; } catch { wrapper = undefined; } }
+        if (wrapper !== undefined) {
+          const posix = !["nu", "nu.exe"].includes(shell) && ["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell);
+          // The pane's command is whatever tmux reports, so only a fixed label for a shell OpenRig recognises is named (#3703 r2 F1).
+          const label = SHELL_LABELS.get(shell);
+          const why = !posix ? (label ? `the pane's shell (${label}) isn't one OpenRig corrects a launch in` : "the pane's shell is an unsupported or unreadable one")
+            : !identityProven ? unproven : "the launch environment couldn't be prepared";
+          const kept = [accountHome ? "on the selected account's home (CODEX_HOME) with inherited provider keys removed" : "",
+            wrapped ? "through its launch wrapper" : ""].filter(Boolean).join(", ");
+          console.warn("[seat launch] Environment correction unavailable; legacy Codex resume started with a warning.");
+          target.startOnFailedCorrection(`${session}: OpenRig couldn't correct this Codex resume's launch environment (${why}), so it started without OpenRig's session identity and rig commands, ${kept}.`);
+          const unset = accountHome ? scrub.map((name) => `-u ${name} `).join("") : "";
+          return `env ${unset}${codexEnv.join(" ")} ${wrapper}${program}`;
+        }
+      }
       // This best-effort correction is not a new launch admission gate. Do not
       // include error details: transport errors may contain environment values.
       console.warn(wrapped || target.failClosed ? "[seat launch] launch_wrapper unavailable; no agent started."
@@ -346,6 +419,10 @@ export class SeatLaunchEnvironment {
       // the previous command without it, as before.
       const token = identityProven && target.runtime === "claude-code" && target.claudeTokenStep && !["fish", "nu", "nu.exe"].includes(shell)
         ? `${target.claudeTokenStep}\n` : "";
+      // The launches that start no agent (a wrapper or an isolated account that's unavailable) aren't a token fallback.
+      if (!wrapped && !accountHome && !clearing && target.runtime === "claude-code" && target.claudeTokenStep && !token) {
+        target.onClaudeTokenOmitted?.(["fish", "nu", "nu.exe"].includes(shell) ? shellCantRunTokenStep(shell) : unproven);
+      }
       return wrapped ? "printf '%s\\n' 'OpenRig: launch_wrapper unavailable; no agent started.' >&2; false"
         : accountHome || clearing ? "printf '%s\\n' 'OpenRig: isolated account launch unavailable; no agent started.' >&2; false"
         : token + fallback;

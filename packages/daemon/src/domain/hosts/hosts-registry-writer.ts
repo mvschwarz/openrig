@@ -27,6 +27,7 @@ import {
   allRegistryEntries,
   defaultHostRegistryPath,
   isPullReceiverEntry,
+  isReverseEntry,
   loadHostRegistry,
   validateHostRegistry,
   type RegistryEntry,
@@ -90,8 +91,8 @@ const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly stri
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery", "headers_file"],
   pull: ["hostId", "notes"],
-  // A machine that dials in: its notes only; its credential changes by pairing again.
-  reverse: ["notes"],
+  // A machine that dials in: its notes and its extra request headers (a door's pass); its credential changes by pairing again.
+  reverse: ["notes", "headers_file"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
@@ -178,6 +179,21 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
   const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry, previous };
+}
+
+/** Pairing again selects its newly approved grant, without changing a manually supplied credential file or environment. */
+export function replaceReversePairingCredential(id: string, file: string, path: string = defaultHostRegistryPath()): UpdateHostResult {
+  const loaded = loadExistingForWrite(path);
+  if (!loaded.ok) return loaded;
+  const previous = loaded.existing.find(h => h.id === id);
+  if (!previous || !isReverseEntry(previous)) return { ok: false, error: `host '${id}' is not a machine that dials in` };
+  const { bearer_env: _oldEnv, ...rest } = previous;
+  const updated = { ...rest, bearer_file: file };
+  const validated = validateHostRegistry({ hosts: loaded.existing.map(h => h.id === id ? updated : h) }, path);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
+  if (writeError) return { ok: false, error: writeError };
+  return { ok: true, path, entry: allRegistryEntries(validated.registry).find(h => h.id === id)!, previous };
 }
 
 /** Remove ONE entry — only the registry entry; nothing else is touched. */

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { inspectSkillDirectory, retireDirectPluginCopies, skillTreeDigest, type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
+import { findDirectPluginCopies, inspectSkillDirectory, retireDirectPluginCopies, skillTreeDigest, type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
 import { selectedCorePluginDir } from "./claude-core-plugin-env.js";
 import { parseSkillFrontmatter, type SkillRejection } from "./skill-discovery.js";
 import { MANAGED_BLOCK_APPEND_SEPARATOR, hasEditedManagedBlock, managedBlockText } from "./managed-blocks.js";
@@ -588,6 +588,24 @@ export function retireSeatCoreSkillCopiesForNode(
   }
 }
 
+/** The incumbent and staged successor share this storage. Report pending cleanup without changing either process's skills. */
+export function deferredCoreSkillCopyNoteForNode(
+  db: Parameters<typeof seatSkillPathsForNode>[0], nodeId: string, coreDir: string,
+): string | undefined {
+  const paths = seatSkillPathsForNode(db, nodeId);
+  if (!paths || paths.skillsRoot !== nodePath.join(paths.pluginDir, "skills")) return undefined;
+  try {
+    const copies = findDirectPluginCopies({ runtime: "claude-code", location: seatSkillLocation(paths), pluginRoot: coreDir,
+      otherRecord: projectionRecordOf(paths) });
+    if (copies.some(copy => copy.disposition === "retire")) {
+      return "Seat skills: OpenRig kept its openrig-core skill copies during the staged fork. A launch that stops the previous process before starting Claude can remove the duplicates.";
+    }
+  } catch (error) {
+    return `Seat skills: OpenRig left openrig-core's copies in place during the staged fork because it could not inspect them: ${(error as Error).message}`;
+  }
+  return undefined;
+}
+
 /** Best-effort policy bookkeeping for a no-op skill; never make an unchanged copy fail launch. */
 export function recordUnchangedSeatSkillFollowing(skillsRoot: string, id: string, source: string | undefined): void {
   try {
@@ -1123,6 +1141,9 @@ export function seatSkillRejectionNotes(catalog: SeatSkillCatalog): string[] {
     : "OpenRig's catalog for this seat leaves it out"}; the file is unchanged.`);
 }
 
+/** How the scan's rejection for the skills folder itself begins; the catalog gives the reason after it. */
+const SKILLS_FOLDER_READ_ERROR = "skills folder read error: ";
+
 /**
  * One seat's skills folder as it reads now: each skill OpenRig indexed, and each SKILL.md it couldn't, with the parser's
  * own reason, in `rig skill audit`'s `{ path, reason }` shape. OpenRig's generated router isn't one of the seat's skills,
@@ -1137,7 +1158,7 @@ export function scanSeatSkills(paths: SeatSkillPaths): { skills: Array<{ id: str
   try {
     ids = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && !(e.name === SEAT_SKILL_ROUTER_ID && routerGenerated)).map((e) => e.name).sort();
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") rejected.push({ path: paths.skillsRoot, reason: `skills folder read error: ${(err as Error).message}` });
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") rejected.push({ path: paths.skillsRoot, reason: `${SKILLS_FOLDER_READ_ERROR}${(err as Error).message}` });
   }
   for (const id of ids) {
     const file = nodePath.join(paths.skillsRoot, id, "SKILL.md");
@@ -1165,12 +1186,16 @@ export function scanSeatSkills(paths: SeatSkillPaths): { skills: Array<{ id: str
 export function writeSeatSkillCatalog(paths: SeatSkillPaths): SeatSkillCatalog {
   const { skills, rejected } = scanSeatSkills(paths);
   const lines = skills.flatMap((skill) => [`- **${skill.id}**: ${skill.description}`, `  Read before you use it: \`${skill.file}\``]);
+  // A folder OpenRig couldn't list is unknown, not empty, so the agent isn't told the seat has no skills.
+  const folderError = rejected.find((rejection) => rejection.path === paths.skillsRoot)?.reason.slice(SKILLS_FOLDER_READ_ERROR.length);
   const text = [
     "OpenRig: this seat's skills. This list replaces any earlier OpenRig skill list in this conversation.",
     "",
     lines.length > 0
       ? "Each skill says when to use it. When that moment comes, read its current SKILL.md, then follow it; earlier copies read in this conversation may be out of date."
-      : "No OpenRig skills are kept for this seat.",
+      : folderError !== undefined
+        ? `OpenRig couldn't read this seat's skills folder (${folderError}), so this list can't say which skills the seat has.`
+        : "No OpenRig skills are kept for this seat.",
     "",
     ...lines,
     "",

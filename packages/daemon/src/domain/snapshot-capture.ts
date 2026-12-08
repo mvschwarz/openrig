@@ -9,7 +9,7 @@ import {
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
+import { carriesDownSeatResumeSources, EVENT_SNAPSHOT_KEEP, EVENT_SNAPSHOT_KINDS, type SnapshotRepository } from "./snapshot-repository.js";
 import type { PersistedEvent } from "./types.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import type { Snapshot, SnapshotData } from "./types.js";
@@ -68,6 +68,11 @@ export class SnapshotCapture {
       const persistedEvent = this.eventBus.persistWithinTransaction({ type: "snapshot.created", rigId, snapshotId: snapshot.id, kind });
       return { snapshot, persistedEvent };
     })();
+    // An event snapshot is kept by kind, as a periodic one is. Retention only: a failed prune never costs this capture, and
+    // the next capture of the kind prunes again.
+    if (EVENT_SNAPSHOT_KINDS.has(kind)) {
+      try { this.snapshotRepo.pruneSnapshotsByKindKeepingUsable(rigId, kind, EVENT_SNAPSHOT_KEEP); } catch { /* retried next capture */ }
+    }
     if (opts?.deferNotify) opts.deferNotify(persistedEvent);
     else this.eventBus.notifySubscribers(persistedEvent);
     return snapshot;

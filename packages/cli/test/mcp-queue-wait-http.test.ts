@@ -1,6 +1,6 @@
 // Real MCP HTTP -> DaemonClient -> daemon routes -> migrated SQLite/event bus.
 // Only synthetic grants and rows; no live daemon, model, or seat wake.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +16,7 @@ import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { SettingsStore } from "../../daemon/src/domain/user-settings/settings-store.js";
 import { runStuckSweep } from "../../daemon/src/domain/queue-stuck-sweep.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { getSelfHostId, setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
@@ -46,9 +47,11 @@ describe("bounded rig_queue_show over HTTP", () => {
   let interceptDaemon: ((request: Request) => Promise<Response | undefined>) | undefined;
   const savedHome = process.env.OPENRIG_HOME;
   const savedDb = process.env.OPENRIG_DB;
+  const savedQueueWaitMaxSeconds = process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS;
   const savedSelf = getSelfHostId();
 
   beforeEach(async () => {
+    delete process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS;
     home = fs.mkdtempSync(path.join(os.tmpdir(), "queue-wait-"));
     process.env.OPENRIG_HOME = home;
     dbPath = path.join(home, "queue.sqlite");
@@ -92,7 +95,8 @@ describe("bounded rig_queue_show over HTTP", () => {
   }
 
   function startDaemon(port: number) {
-    const { app } = createTestApp(db, { appDeps: { queueRepo: repo, eventBus: bus } });
+    const settingsStore = new SettingsStore(path.join(home, "config.json"));
+    const { app } = createTestApp(db, { appDeps: { queueRepo: repo, eventBus: bus, settingsStore } });
     return new Promise<ServerType>(resolve => {
       const server = serve({ fetch: async (request, env) => {
         return await interceptDaemon?.(request) ?? app.fetch(request, env);
@@ -112,6 +116,8 @@ describe("bounded rig_queue_show over HTTP", () => {
     fs.rmSync(home, { recursive: true, force: true });
     if (savedHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = savedHome;
     if (savedDb === undefined) delete process.env.OPENRIG_DB; else process.env.OPENRIG_DB = savedDb;
+    if (savedQueueWaitMaxSeconds === undefined) delete process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS;
+    else process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS = savedQueueWaitMaxSeconds;
     setSelfHostId(savedSelf);
   });
 
@@ -142,8 +148,8 @@ describe("bounded rig_queue_show over HTTP", () => {
       "X-OpenRig-Principal": JSON.stringify({ source: "file", id: principal }) },
     body: JSON.stringify({ recipient }),
   });
-  const rawWait = (qitemId: string, id: number, signal: AbortSignal) => raw(token, {
-    jsonrpc: "2.0", id, method: "tools/call", params: { name: "rig_queue_show", arguments: { qitemId, waitSeconds: 50 } },
+  const rawWait = (qitemId: string, id: number, signal: AbortSignal, waitSeconds = 50) => raw(token, {
+    jsonrpc: "2.0", id, method: "tools/call", params: { name: "rig_queue_show", arguments: { qitemId, waitSeconds } },
   }, signal).catch(() => undefined);
   const manualUpdate = (deliveryId: string, body = "Manual lead update") => fetch(`${daemonUrl}/api/queue/create`, {
     method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD },
@@ -189,11 +195,12 @@ describe("bounded rig_queue_show over HTTP", () => {
   });
 
   it("queues one registered-person update when the caller hangs up before the lead answers", async () => {
+    new SettingsStore(path.join(home, "config.json")).set("daemon.queue_wait_max_seconds", "65");
     const id = "qitem-late-disconnect";
     const deliveryId = await lateQuestion(id);
     const subscriptions = bus.subscriberCount;
     const controller = new AbortController();
-    const waiting = rawWait(id, 120, controller.signal);
+    const waiting = rawWait(id, 120, controller.signal, 65);
     await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
     controller.abort();
     await waiting;
@@ -285,6 +292,23 @@ describe("bounded rig_queue_show over HTTP", () => {
       structuredContent: { code: "wait_unavailable", message: "Wait unavailable", status: 503, followUp },
     });
     expect(await lateStatus(id)).toMatchObject({ state: followUp === "recorded" ? "waiting-for-answer" : "waiting" });
+  });
+
+  it("records the opted-in follow-up when the daemon lowers the ceiling before the wait", async () => {
+    const id = "qitem-late-raised-ceiling";
+    const store = new SettingsStore(path.join(home, "config.json"));
+    store.set("daemon.queue_wait_max_seconds", "65");
+    await lateQuestion(id);
+    interceptDaemon = async request => {
+      const url = new URL(request.url);
+      if (url.pathname === `/api/queue/${id}` && url.searchParams.has("waitSeconds")) {
+        store.set("daemon.queue_wait_max_seconds", "50");
+      }
+    };
+
+    expect(await show(id, 55)).toMatchObject({ isError: true,
+      structuredContent: { code: "invalid_wait_seconds", status: 400, followUp: "recorded" } });
+    expect(await lateStatus(id)).toMatchObject({ state: "waiting-for-answer", followUpId: expect.any(String) });
   });
 
   it("recovers a timed-out wait after reopening the daemon database and gives the gateway one stable update", async () => {
@@ -803,6 +827,76 @@ describe("bounded rig_queue_show over HTTP", () => {
       const response = await fetch(`${daemonUrl}/api/queue/qitem-bounds?waitSeconds=${seconds}`);
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ error: "invalid_wait_seconds" });
+    }
+  });
+
+  it("uses the daemon's configured ceiling for completed reads as well as waits", async () => {
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ daemon: { queueWaitMaxSeconds: 65 } }));
+    await create("qitem-configured-bounds");
+    await answer("qitem-configured-bounds");
+    const id = "qitem-configured-bounds";
+    const atLimit = await fetch(`${daemonUrl}/api/queue/${id}?waitSeconds=65`);
+    expect(atLimit.status).toBe(200);
+    expect((await show(id, 65)).structuredContent).toMatchObject({ item: { state: "done" } });
+    const aboveLimit = await fetch(`${daemonUrl}/api/queue/${id}?waitSeconds=66`);
+    expect(aboveLimit.status).toBe(400);
+    expect(await aboveLimit.json()).toMatchObject({ error: "invalid_wait_seconds", message: expect.stringContaining("65") });
+    const refusal = await show(id, 66);
+    expect(refusal.isError).toBe(true);
+    expect(refusal.content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("65") })]));
+  });
+
+  it.each([503, 404, 200])("uses the queue route's ceiling when the settings read returns %s without a value", async status => {
+    new SettingsStore(path.join(home, "config.json")).set("daemon.queue_wait_max_seconds", "65");
+    const id = `qitem-ceiling-settings-${status}`;
+    await create(id);
+    interceptDaemon = async request => {
+      if (new URL(request.url).pathname === "/api/config/daemon.queue_wait_max_seconds") {
+        return Response.json({}, { status });
+      }
+    };
+
+    const subscriptions = bus.subscriberCount;
+    const waiting = show(id, 55);
+    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    await answer(id);
+    expect((await waiting).structuredContent).toMatchObject({ item: { state: "done", resolution: "The lead answer" } });
+    for (const invalid of [66, Number.MAX_SAFE_INTEGER]) {
+      expect(await show(id, invalid)).toMatchObject({ isError: true, structuredContent: {
+        status: 400, code: "invalid_wait_seconds", message: "waitSeconds must be an integer from 0 to 65",
+      } });
+    }
+  });
+
+  it("returns a lead answer after 50 seconds on the original call and keeps the timeout follow-up", async () => {
+    new SettingsStore(path.join(home, "config.json")).set("daemon.queue_wait_max_seconds", "65");
+    const answeredId = "qitem-extended-answered";
+    const timedOutId = "qitem-extended-timeout";
+    const deliveryId = await lateQuestion(answeredId);
+    await lateQuestion(timedOutId);
+    const subscriptions = bus.subscriberCount;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let received = false;
+      const waiting = show(answeredId, 55).then(result => { received = true; return result; });
+      await vi.waitFor(() => expect(bus.subscriberCount).toBe(subscriptions + 1));
+      const timingOut = show(timedOutId, 55);
+      await vi.waitFor(() => expect(bus.subscriberCount).toBe(subscriptions + 2));
+      expect((await show(timedOutId, 0)).structuredContent).toMatchObject({ item: { state: "pending" } });
+
+      await vi.advanceTimersByTimeAsync(51_000);
+      expect(received).toBe(false);
+      expect((await lateAnswer(answeredId)).status).toBe(200);
+      expect((await waiting).structuredContent).toMatchObject({ item: { state: "done", resolution: "The lead answer" } });
+      expect(await lateStatus(answeredId)).not.toHaveProperty("followUpId");
+      expect(repo.getById(deliveryId)).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect((await timingOut).structuredContent).toMatchObject({ waited: { outcome: "timeout", seconds: 55, followUp: "recorded" } });
+      expect(await lateStatus(timedOutId)).toMatchObject({ state: "waiting-for-answer", followUpId: expect.any(String) });
+      expect(bus.subscriberCount).toBe(subscriptions);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -14,6 +14,9 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
+import { refreshRigClaudeManagedBlockFile } from "../src/domain/claude-managed-block-source.js";
+import { recordedGuidanceFile } from "../src/domain/restore-guidance.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
@@ -32,6 +35,7 @@ import type { ProcessTableRow } from "../src/domain/process-table.js";
 
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CLAUDE_BYPASS_CONSENT } from "./fixtures/claude-bypass-consent.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 function startupEntry(category: "skill" | "guidance", id: string) {
   return {
@@ -516,6 +520,116 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(delivery).not.toHaveBeenCalled();
   });
 
+  it("#4547: a continuation keeps the Claude file its conversation was launched with after another launch changed the rig's setting", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "continue-claude-file-"));
+    try {
+      const seat = seedSeat({ cwd: root });
+      const specPath = path.join(root, "rig.yaml");
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\n`);
+      const bootstraps = new BootstrapRepository(db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId: seat.rig.id });
+      adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+
+      // Another seat's fresh launch applies the edited spec: the rig now names CLAUDE.local.md, and this seat is pinned.
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\nmanaged_blocks:\n  claude-code: CLAUDE.local.md\n`);
+      expect(refreshRigClaudeManagedBlockFile(rigRepo, seat.rig.id)).toEqual({ file: "CLAUDE.local.md" });
+      const pin = path.join(root, "CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      adapter.checkReady = async () => ({ ready: true });
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      // A real fresh launch still takes the rig's current file, and its context follows the rig setting again.
+      delivery.mockClear();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(true);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  describe("#4547: another seat changes the rig's Claude file while this seat's startup is in flight", () => {
+    let root: string;
+    let specPath: string;
+    let seat: ReturnType<typeof seedSeat>;
+    const pending = () => ({ ready: false as const, code: "hook_trust_gate", reason: "native gate" });
+
+    beforeEach(() => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-file-race-"));
+      seat = seedSeat({ cwd: root });
+      specPath = path.join(root, "rig.yaml");
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\n`);
+      const bootstraps = new BootstrapRepository(db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId: seat.rig.id });
+    });
+    afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    /** While this seat's deliverStartup is pending, another seat's fresh launch applies the edited spec: the rig names
+     *  CLAUDE.local.md, and every Claude seat still following the old setting is pinned to CLAUDE.md. */
+    function otherSeatChangesRigDuringDelivery(): void {
+      const deliver = adapter.deliverStartup;
+      let changed = false;
+      adapter.deliverStartup = async (files, binding, send) => {
+        if (!changed) {
+          changed = true;
+          fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\nmanaged_blocks:\n  claude-code: CLAUDE.local.md\n`);
+          expect(refreshRigClaudeManagedBlockFile(rigRepo, seat.rig.id)).toEqual({ file: "CLAUDE.local.md" });
+        }
+        return deliver(files, binding, send);
+      };
+    }
+
+    it("a continuation in flight keeps the pin, and the next continuation uses its file", async () => {
+      adapter.checkReady = async () => pending();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+
+      otherSeatChangesRigDuringDelivery();
+      // The continuation's own readiness check passes; the seat is gated again after its delivery, so it stays pending.
+      let checks = 0;
+      adapter.checkReady = async () => (checks++ === 0 ? { ready: true } : pending());
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      // The rig's setting when this continuation started: none, so the default CLAUDE.md.
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBeUndefined();
+      expect(rigRepo.getRigClaudeManagedBlockFile(seat.rig.id)).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(path.join(root, "CLAUDE.md"));
+
+      delivery.mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+    });
+
+    it("a fresh launch in flight records its own file, and the next continuation uses it", async () => {
+      otherSeatChangesRigDuringDelivery();
+      adapter.checkReady = async () => pending();
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+      expect(rigRepo.getRigClaudeManagedBlockFile(seat.rig.id)).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(path.join(root, "CLAUDE.md"));
+
+      delivery.mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+
+      // Control: a fresh launch with no change in flight takes the rig's current file and follows the rig setting.
+      delivery.mockClear();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(true);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+    });
+  });
+
   it("continues a fresh occupant once when another pending event for it arrives during the readiness check", async () => {
     const seat = seedSeat();
     adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
@@ -646,7 +760,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       siblings: [{ logicalId: "dev.qa", sessionName: siblingSession.sessionName, effect: "unchanged" }] });
     expect(result).not.toHaveProperty("command");
     expect(result).not.toHaveProperty("permission");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     for (const name of ["createSession", "killSession", "startServer", "sendText", "sendKeys", "setSessionOption"] as const) expect(tmux[name]).not.toHaveBeenCalled();
     for (const name of ["project", "deliverStartup", "launchHarness", "checkReady"] as const) expect(adapter[name]).not.toHaveBeenCalled();
     expect(alive.has(siblingSession.sessionName)).toBe(true);
@@ -664,7 +778,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(result).toMatchObject({ ok: true, planOnly: true, complete: false, launchable: null,
       currentOccupant: "unknown", stopRequired: null, wouldStop: null });
     expect(JSON.stringify(result)).not.toContain("secret-provider-token");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.startServer).not.toHaveBeenCalled();
     expect(tmux.createSession).not.toHaveBeenCalled();
     expect(tmux.killSession).not.toHaveBeenCalled();
@@ -690,7 +804,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         guidance: "rig seat stop targets the seat's latest session, not a selected historical session; it may stop the current occupant instead.",
       }),
     ]));
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.killSession).not.toHaveBeenCalled();
     expect(tmux.startServer).not.toHaveBeenCalled();
   });
@@ -708,7 +822,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     const before = db.serialize();
     expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
       .toMatchObject({ launchable: false, wouldStop: false, blockers: expect.arrayContaining([expected]) });
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "fixture" }))
       .toMatchObject({ ok: false, ...expected });
     expect(tmux.killSession).not.toHaveBeenCalled();
@@ -1025,7 +1139,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     expect(result).toMatchObject({ ok: false, code: "process_limits_setup", retryable: false,
       processLimits: { kind: "setup", reason: "this daemon gives seats no launch environment" } });
     expect(result).not.toHaveProperty("processLimits.state");
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(sessionRegistry.getBindingForNode(stopped.node.id)).not.toBeNull();
     expect(tmux.probeSession).not.toHaveBeenCalled();
     expect(tmux.createSession).not.toHaveBeenCalled();
@@ -1060,7 +1174,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       guidance: "rig seat stop targets the seat's latest session, not a selected historical session; it may stop the current occupant instead.",
     });
     expect(killed).toEqual([]);
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     expect(tmux.startServer).not.toHaveBeenCalled();
   });
 
