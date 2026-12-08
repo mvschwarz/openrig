@@ -2796,7 +2796,7 @@ export class TmuxAdapter {
     let stopPhase: StopPhase = "none";
     if (this.deliveryGuard) {
       const result = await this.guardedInput(name, async (pane, beforeWrite, nodeId) => {
-        if (options && (options.onlyPane !== pane || !/^%\d+$/.test(pane))) {
+        if (options && (options.onlyPane !== pane || !/^%\d+$/.test(this.nativePaneId(pane)))) {
           return { ok: false, code: "guard_target_changed", message: "The expected pane no longer matches the stop target; no session killed." };
         }
         // The session id and its server (pid and start time) in one read, so the effects below can be held to both.
@@ -2810,7 +2810,7 @@ export class TmuxAdapter {
           if (unproven) return unproven;
         }
         const kill = async () => {
-          const result = await this.killSessionUnchecked(this.sessionIdAddress(pane, sessionId), beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start }, options?.onlyPane);
+          const result = await this.killSessionUnchecked(this.sessionIdAddress(pane, sessionId), beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start }, options && this.nativePaneId(options.onlyPane));
           if (result.ok) { this.freshProbes.delete(name); this.freshProbes.delete(pane); this.freshManaged.delete(name); }
           return result;
         };
@@ -2876,7 +2876,7 @@ export class TmuxAdapter {
         "#{session_id}|#{pid}|#{start_time}|#{pane_id}|#{pane_dead}|#{session_name}|#{session_windows}|#{window_panes}"])).trim();
       const [id, pid, start, foundPane, ended, name, windows, panes] = out.split("|");
       if (!id || !/^\$\d+$/.test(id) || !pid || !/^\d+$/.test(pid) || !start || !/^\d+$/.test(start)
-        || foundPane !== pane || ended !== (dead ? "1" : "0") || name !== session || windows !== "1" || panes !== "1"
+        || foundPane !== this.nativePaneId(pane) || ended !== (dead ? "1" : "0") || name !== session || windows !== "1" || panes !== "1"
         || await this.unprovenSeatSession(session, id, this.sessionIdAddress(pane, id), nodeId)) return null;
       return `${id}|${pid}|${start}|${pane}`;
     } catch (error) {
@@ -2884,6 +2884,9 @@ export class TmuxAdapter {
       return null;
     }
   }
+
+  /** The pane id its own server prints as `#{pane_id}` for a pane address. */
+  protected nativePaneId(pane: string): string { return pane; }
 
   /** The address of a session id read from one of its panes (ids are unique on one server). */
   protected sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }

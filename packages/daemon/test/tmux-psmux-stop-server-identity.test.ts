@@ -34,19 +34,19 @@ function evalFormat(format: string, vars: Record<string, string>): string {
   return parseExpr();
 }
 
-function fixture() {
+function fixture(pane: string) {
   const db = new Database(":memory:");
   db.exec("CREATE TABLE nodes(id TEXT PRIMARY KEY); INSERT INTO nodes VALUES ('a');");
   db.exec(outboxEntriesSchema.sql); db.exec(seatDeliveryGuardSchema.sql);
-  const targets: Record<string, GuardTarget> = { a: { nodeId: "a", session: "a", occupant: "g1", pane: "%1" } };
+  const targets: Record<string, GuardTarget> = { a: { nodeId: "a", session: "a", occupant: "g1", pane } };
   const guard = new SeatDeliveryGuard(db, name => Object.values(targets).find(t => t.nodeId === name || t.session === name || t.pane === name) ?? null);
   return { db, guard };
 }
 
 /** A psmux adapter whose stop was read on the captured server (pid 4242, started 1700000000). `current` is the server the
  *  stop finds when it acts: the captured one, unless the test replaced it. */
-function psmuxStop(current: { pid: string; start: string }) {
-  const { db, guard } = fixture();
+function psmuxStop(current: { pid: string; start: string }, pane = "%1") {
+  const { db, guard } = fixture(pane);
   const argvCalls: string[][] = [];
   const killed: string[] = [];
   const tmux = new PsmuxAdapter(async () => "", undefined, async argv => {
@@ -55,7 +55,9 @@ function psmuxStop(current: { pid: string; start: string }) {
     if (argv.includes("if-shell")) {
       // tmux runs the `then` command only when the condition holds on the server that is there now.
       const format = argv[argv.indexOf("-F") + 1]!;
-      if (evalFormat(format, { session_id: "$7", pid: current.pid, start_time: current.start }) !== "1") return "kept\n";
+      // psmux prints its own native pane id, never the scoped address OpenRig routes by.
+      const vars = { session_id: "$7", pid: current.pid, start_time: current.start, pane_id: "%1", session_windows: "1", window_panes: "1" };
+      if (evalFormat(format, vars) !== "1") return "kept\n";
       killed.push("kill-session");
       return "";
     }
@@ -66,7 +68,7 @@ function psmuxStop(current: { pid: string; start: string }) {
     .mockResolvedValue({ sessionId: "$7", sessionName: "a", server: { pid: "4242", start: "1700000000" } });
   vi.spyOn(tmux as never as { unprovenSeatSession: () => Promise<null> }, "unprovenSeatSession").mockResolvedValue(null);
   vi.spyOn(tmux, "probeSession").mockResolvedValue({ state: "absent" } as never);
-  vi.spyOn(tmux, "listPanes").mockResolvedValue([{ id: "%1" } as never]);
+  vi.spyOn(tmux, "listPanes").mockResolvedValue([{ id: pane } as never]);
   return { db, tmux, argvCalls, killed };
 }
 
@@ -90,6 +92,17 @@ describe("psmux guarded stop holds the server it was read from", () => {
       const result = await tmux.killSession("a");
       expect(result).toMatchObject({ ok: false, code: "guard_target_changed" });
       expect(killed).toEqual([]);
+    } finally { db.close(); }
+  });
+
+  it("stops the sole pane selected by its scoped address, comparing the native pane id psmux prints", async () => {
+    const scoped = `psmux:${Buffer.from("a").toString("base64url")}:%1`;
+    const { db, tmux, argvCalls, killed } = psmuxStop({ pid: "4242", start: "1700000000" }, scoped);
+    try {
+      expect(await tmux.killSession("a", undefined, { onlyPane: scoped })).toMatchObject({ ok: true });
+      expect(killed).toEqual(["kill-session"]);
+      const stop = argvCalls.find(argv => argv.includes("if-shell"))!;
+      expect(stop[stop.indexOf("-F") + 1]).toContain("#{==:#{pane_id},%1}");
     } finally { db.close(); }
   });
 });

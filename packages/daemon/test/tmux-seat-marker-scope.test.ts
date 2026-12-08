@@ -12,7 +12,8 @@ describe("seat marker read scope", () => {
     const reads: string[][] = [];
     vi.spyOn(tmux as never as { run: (argv: string[]) => Promise<string> }, "run").mockImplementation(async (argv: string[]) => {
       if (argv.includes("show-environment")) { reads.push(argv); return "OPENRIG_NODE_ID=node-a\n"; }
-      if (argv.includes("display-message")) return `$7|4242|1700000000|${pane}|0|a|1|1\n`;
+      // psmux prints its native pane id; the scope prefix is only OpenRig's routing address.
+      if (argv.includes("display-message")) return "$7|4242|1700000000|%1|0|a|1|1\n";
       return "";
     });
     expect(await tmux.standbyPaneIdentity({ session: "a", pane, nodeId: "node-a" }, false)).toBe(`$7|4242|1700000000|${pane}`);

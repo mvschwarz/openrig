@@ -218,6 +218,10 @@ export class PsmuxAdapter extends TmuxAdapter {
     return `psmux:${Buffer.from(session).toString("base64url")}:${pane}`;
   }
 
+  protected override nativePaneId(pane: string): string {
+    return pane.startsWith("psmux:") ? pane.slice(pane.lastIndexOf(":") + 1) : pane;
+  }
+
   protected override sessionIdAddress(pane: string, sessionId: string): string {
     return pane.startsWith("psmux:") ? `${pane.slice(0, pane.lastIndexOf(":") + 1)}${sessionId}` : sessionId;
   }
