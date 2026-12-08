@@ -1622,7 +1622,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // A captured child whose composer is not ready keeps its unsent context pending, as above: `rig seat continue`
       // verifies this child before sending it.
       const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
-      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id", forkIdentityPending: true };
+      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id", forkIdentityPending: true, ...policyNotice };
       return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
@@ -1652,7 +1652,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // A resume stopped at a startup gate (such as the hook review an older Codex can't skip) keeps the launch's notes.
       if (!verification.ok) return notices.length ? { ...verification, warnings: [...(verification.warnings ?? []), ...notices] } : verification;
       const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
-      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: opts.resumeToken, resumeType: "codex_id" };
+      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: opts.resumeToken, resumeType: "codex_id", ...policyNotice };
       return { ok: true, resumeToken: opts.resumeToken, resumeType: "codex_id", appliedLaunch, ...policyNotice,
         ...(verification.resumedProcess ? { resumedProcess: verification.resumedProcess } : {}) };
     }
@@ -1661,7 +1661,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (updatePrompt.failure) return updatePrompt.failure;
     if (threadId) {
       const composer = await this.tmux.prepareWindowsCodexComposer?.(binding.tmuxSession!);
-      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id" };
+      if (composer && !composer.ok) return { ok: false, error: composer.message, recovery: "attention_required", resumeToken: threadId, resumeType: "codex_id", ...policyNotice };
       return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
