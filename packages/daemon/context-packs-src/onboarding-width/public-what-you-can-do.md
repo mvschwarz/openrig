@@ -497,7 +497,7 @@ your context, your compaction and your replacement — and it is the only thing 
   receipt and any claim separately: an unconfirmed receipt is not a failed handoff, and a claim is
   pickup, not proof the body was read. For a claimed row whose wake wasn't confirmed, `outcome`
   reads `claimed`; it isn't a failed handoff, so don't re-run the create. For a registered person
-  who is also a seat with a pane, it also waits for the Slack receipt and reports it on its own,
+  who is also a seat with a pane, it also waits for the Slack receipt (or a relay bridge's accepted) and reports it on its own,
   up to the 30-second default, even when Slack isn't set up or the row won't be posted. With `output.compact` on (off by default;
   `rig config set output.compact true`), the queue write commands print a short receipt, `rig queue show` leaves out empty fields,
   `rig queue transitions` shows the latest five, and `rig whoami --json` bounds its peer list; `--full` (or `--all-peers`) prints
@@ -2234,7 +2234,7 @@ reaching them is ordinary work rather than an escalation.
   enabled, active, ready, reason, and next action. Use the returned `<entityId>@external`
   address; a username or kernel seat is not a human delivery address.
 - **`rig queue create --destination <entityId>@external --verify`** — persist one human
-  request, then boundedly inspect its transport receipt. Posted means posted, not read;
+  request, then boundedly inspect its transport receipt. Posted (Slack) or accepted (a relay bridge took custody) is success, and neither means read;
   pending, failed, or indeterminate delivery leaves the row intact. Inspect the same row's
   transitions before retrying. `rig send` remains agent-terminal delivery only.
   `--human-questions-file` adds clickable decision questions. On an unparked ask, a typed Slack

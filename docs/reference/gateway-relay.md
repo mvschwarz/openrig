@@ -138,19 +138,21 @@ Both endpoints require a direct loopback TCP peer (`127.0.0.1/8` or `::1`), reje
 
 ### Delivery states and `rig queue create --verify`
 
-A notice to a person carries one delivery state on its row (`deliveryOutcome` in `rig queue show --json`). The states are the same whatever the connector:
+A notice to a person carries one delivery state on its row (`deliveryOutcome` in `rig queue show --json`). Every connector uses the same set of states; which ones a connector produces differs.
 
 | State | Meaning | `--verify` |
 | --- | --- | --- |
-| `posted` | Slack confirmed the post. It does not say the person read it. | final success |
-| `accepted` | A relay bridge took custody (a push `2xx` or a pull ack). For a bridge that acks only after its own delivery step, this means it delivered. It does not say the person read it. | final success, at once |
+| `posted` | Slack confirmed the post (Slack only). It does not say the person read it. | final success |
+| `accepted` | A relay bridge took custody (relay only): a push `2xx`, or a pull ack. For a bridge that acks only after its own delivery step, this means it delivered. It does not say the person read it. | final success |
 | `transport-failed` | A push delivery failed (relay or Slack). | final failure, with the detail |
 | `never-posted` | No receipt arrived in the grace window (120 seconds; 24 hours for a notice the pull outbox still lists). | final failure |
 | no state yet | Nothing has been received. | waits, then `still-pending` (30 seconds by default) |
 
 `--verify` reports `accepted` as it does `posted`: it returns when the row shows it, instead of waiting out the 30 seconds for a Slack receipt that a relay never produces. `still-pending` after the wait is not a failure: a pull bridge that has not acked yet leaves the row without a state. The `delivery` object keeps its shape; `outcome` is `accepted` with `connectorAccepted: true`.
 
-A pull bridge should ack only after its own publish succeeded. A publish that failed is not acked: the envelope stays in the outbox, and the row reads no state until it is acked or the 24 hours pass.
+Success here is about the notice, not the answer. For an informational `update`, acceptance also closes the row (`done`, no follow-on). A `decision` stays pending until the person answers: `accepted` or `posted` ends `--verify`, and the ask still waits.
+
+A pull bridge should ack only after its own publish succeeded. A publish that failed should not be acked: the envelope stays in the outbox, and the row reads no state until it is acked or the 24 hours pass.
 
 A bridge finds the seat a notice came from without any extra wire field: the envelope's `qitemId` (v0.7.28 and later) names the row, and `GET /api/queue/<qitemId>` returns its `sourceSession`.
 

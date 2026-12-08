@@ -131,9 +131,10 @@ and drains intents left pending by a crash once (`startup.ts:2361`–`2362`).
 
 **Which field answers "did it reach them".** `deliveryOutcome` is the gateway
 (human-delivery) ledger, derived at read time
-(`QueueRepository.deliveryOutcomeFor`): `posted` or `transport-failed` from the
-row's Slack receipt notes, or `never-posted` when a gateway-routed row still
-has no receipt once the post window has passed. A task delivered only to an
+(`QueueRepository.deliveryOutcomeFor`): `posted` (Slack), `accepted` (a relay
+bridge took custody) or `transport-failed` from the row's receipt notes, or
+`never-posted` when a gateway-routed row still has no receipt once the post
+window has passed. A task delivered only to an
 agent's pane has no such receipt, so it reads `null`. A task that also has a
 gateway or human-notification side can carry a value, and the CLI then reports
 that gateway side too. For the pane side, read:
