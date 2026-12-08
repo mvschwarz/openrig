@@ -22,7 +22,7 @@ import { RETURN_ROUTE_NOT_CARRIED_TAG } from "../src/domain/return-route.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import {
-  LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, getPullReceipt, holdsReceiptUnder, listStagedPulls, pullPayloadDigest, recordItemOrigin, resolvePulledReference, senderLocalItem, stagePull, stagedPullGroups, type StagedPullPayload,
+  LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, getPullReceipt, holdsReceiptUnder, listStagedPulls, originUncheckedMessage, pullPayloadDigest, recordItemOrigin, resolvePulledReference, senderLocalItem, stagePull, stagedPullGroups, type StagedPullPayload,
 } from "../src/domain/queue-pull.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1220,6 +1220,32 @@ describe("one item across push and pull: identity is the sending daemon and its 
           const out = (await res.json()) as { error: string; message: string };
           expect(out.error).toBe("qitem_id_reuse");
           expect(out.message).toContain("couldn't be checked");
+          expect(rows()).toBe(2);
+        },
+      );
+
+      // A pull receipt never records a kind, so for a seat's create under this host's id it is an unclassified record too:
+      // the create follows it, as on main, and the answer says the match couldn't be checked, for either payload.
+      it.each([["the same payload: its item, with the advisory", "local work"], ["another payload: main's conflict, with the sentence", "changed work"]] as const)(
+        "a seat's create beside a pull receipt under this host's id, %s", async (_label, body) => {
+          const id = `qitem-self-pull-receipt-${body.split(" ")[0]}`;
+          expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+          const moved = (await (await local(id)).json()) as Created;
+          expect(moved.qitemId).not.toBe(id);
+          laptop.db.prepare("UPDATE queue_pull_receipts SET sender_entry = 'entry-1', create_kind = NULL WHERE remote_qitem_id = ? AND local_qitem_id = ?").run(id, moved.qitemId);
+          const res = await local(id, body);
+          if (body === "local work") {
+            expect(res.status).toBe(201);
+            expect(res.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+            const answer = (await res.json()) as Created;
+            expect(answer.qitemId).toBe(moved.qitemId);
+            expect(codes(answer)).toContain("push_origin_unchecked");
+          } else {
+            expect(res.status).toBe(409);
+            const out = (await res.json()) as { error: string; message: string };
+            expect(out.error).toBe("pull_receipt_conflict");
+            expect(out.message).toContain(originUncheckedMessage(id));
+          }
           expect(rows()).toBe(2);
         },
       );
