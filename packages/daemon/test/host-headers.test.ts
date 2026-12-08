@@ -178,6 +178,24 @@ describe("a terminal on that host: the check and the socket's handshake carry it
     expect(JSON.stringify({ ...reach, open: undefined })).not.toContain(CANARY);
   });
 
+  // A projected reverse host's file that holds no pass: the filter leaves no header, but the file was read, so the check still follows
+  // no redirect and reports the door's 302 rather than reading its login page as the terminal route.
+  it("a reverse host's file with no pass: the check still follows no redirect and reports it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const reverse: HttpHostEntry = { ...HOST, id: "mini", headers_carried: ["Openrig-Door-Pass"] };
+      const reverseRegistry = () => ({ ok: true as const, registry: { hosts: [reverse], pullReceivers: [] } });
+      const calls: Captured[] = [];
+      const reach = await remoteTerminalReach("mini", "dev-impl@lab", { loadRegistry: reverseRegistry, env: ENV, readFile: files(`X-Other: ${CANARY}\n`),
+        fetchImpl: fetchStub(302, calls, "https://login.example/") });
+      expect(calls[0]!.init.redirect).toBe("manual");
+      expect(Object.keys(sentHeaders(calls[0]!))).toEqual(["Authorization"]);
+      expect(reach).toMatchObject({ ok: false, why: "unavailable" });
+      expect(reach).not.toHaveProperty("headers");
+      expect(JSON.stringify(reach)).not.toContain(CANARY);
+    } finally { warn.mockRestore(); }
+  });
+
   it("a headers file that can't be used is a credential problem, naming no value", async () => {
     const reach = await remoteTerminalReach("gw", "dev-impl@lab", { loadRegistry: registry, env: ENV, readFile: files(`Host: ${CANARY}`), fetchImpl: fetchStub(200, []) });
     expect(reach).toMatchObject({ ok: false, why: "credential" });

@@ -17,7 +17,7 @@ let server: http.Server;
 let base = "";
 let redirect = false;
 // The kernel's state for each status poll, by the pass it carried; unset answers ready.
-let onKernelPoll: ((pass: string | undefined) => string) | undefined;
+let onKernelPoll: ((pass: string | undefined) => string | Record<string, unknown>) | undefined;
 const seen: Array<{ path: string; pass: string | undefined }> = [];
 
 beforeAll(async () => {
@@ -29,7 +29,8 @@ beforeAll(async () => {
     if (watched && redirect) { res.writeHead(302, { location: "https://login.example/" }); res.end(); return; }
     if (url.startsWith("/api/kernel/status")) {
       const state = onKernelPoll ? onKernelPoll(req.headers["openrig-door-pass"] as string | undefined) : "ready";
-      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ kernel_state: state, variant: "v" })); return;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(typeof state === "string" ? { kernel_state: state, variant: "v" } : state)); return;
     }
     if (url.startsWith("/api/stream/sse")) {
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -149,5 +150,28 @@ describe("the requests outside DaemonClient carry OPENRIG_URL's door headers", (
     expect(out).not.toContain("Kernel did not report ready before the deadline");
     expect(passOn("/api/kernel/status")).toEqual(["p1"]);
     expect(process.exitCode).toBe(1);
+  });
+
+  // A first poll that reads an existing kernel's restore in progress, then the entrance's redirect: the entrance decides, since
+  // nothing after it says anything about the kernel. An ordinary restore in progress still goes on to the other rigs.
+  it("rig start names the entrance even after a poll read a restore in progress, and doesn't go on to the other rigs", async () => {
+    door();
+    onKernelPoll = () => { redirect = true; return { kernel_state: "booting", variant: "v", existing_restore: "in_progress" }; };
+    const out = (await run(startCommand(deps()), ["start", "--all"])).join("\n");
+    expect(out).toContain("couldn't read the kernel's state through OPENRIG_URL's entrance: kernel status redirected (HTTP 302)");
+    expect(out).not.toContain("still restoring");
+    expect(out).not.toContain("Continuing with your other rigs.");
+    expect(seen.some((s) => s.path.startsWith("/api/rigs"))).toBe(false);
+    expect(passOn("/api/kernel/status")).toEqual(["p1", "p1"]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("an existing kernel's restore that finished without a ready kernel still reads as the restore's outcome (the control)", async () => {
+    door();
+    onKernelPoll = () => ({ kernel_state: "booting", variant: "v", existing_restore: "finished" });
+    const out = (await run(startCommand(deps()), ["start", "--all"])).join("\n");
+    expect(out).toContain("Kernel restore did not bring the kernel up");
+    expect(out).toContain("Continuing with your other rigs.");
+    expect(out).not.toContain("OPENRIG_URL's entrance");
   });
 });
