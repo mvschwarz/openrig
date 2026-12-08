@@ -19,6 +19,7 @@ import { captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/ho
 import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
+import { loadDialHomeConfig, type DialHomeConfig } from "../domain/hosts/home-dialer.js";
 
 /** A registered machine a request names with `host`, other than this one; null for this machine or none. */
 function remoteHost(value: unknown): string | null {
@@ -267,6 +268,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, readsBack: body.readsBack === true, selfHostId: getSelfHostId(),
       loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
       loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
+      loadDialHome: (c.get("dialHomeLoader" as never) as (() => DialHomeConfig | null) | undefined) ?? (() => loadDialHomeConfig()),
     });
 
     const result = await transport.send(body.session, text, {
