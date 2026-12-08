@@ -218,6 +218,9 @@ export class PsmuxAdapter extends TmuxAdapter {
     return `psmux:${Buffer.from(session).toString("base64url")}:${pane}`;
   }
 
+  /** psmux's kill-session doesn't end a session named `=name:` (it reports the session still present); `=name` does. */
+  protected override sessionStopTarget(name: string): string { return `=${name}`; }
+
   protected override nativePaneId(pane: string): string {
     return pane.startsWith("psmux:") ? pane.slice(pane.lastIndexOf(":") + 1) : pane;
   }

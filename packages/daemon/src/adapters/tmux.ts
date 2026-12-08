@@ -2773,7 +2773,7 @@ export class TmuxAdapter {
     // The printed commands name the session by name, always: `=name:`. exactTarget would print an id-shaped name ("%1") bare,
     // and tmux reads that as a pane, so a pasted stop could end another session.
     const look = ` Look with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}:`)}\` and stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\` if it is this launch's.`;
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(this.sessionStopTarget(name))}\` if it is this launch's.`;
     if (!made) return `Its session "${name}" may still be running: tmux didn't print the session it made, so it was not removed.${look}`;
     const removed = await this.killSessionUnchecked(made.session, undefined, undefined, made.server)
       .catch((err: unknown) => classifyWriteError(err));
@@ -2865,7 +2865,7 @@ export class TmuxAdapter {
       + "to be this seat's terminal, and nothing was detached or killed. A session OpenRig didn't create, such as an adopted one, has no marker. "
       // On the daemon's own tmux server: a person's plain `tmux` can reach another server, and a namesake there.
       + `If it is this seat's, look first with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}:`)}\`, then stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\` and run the command again.` };
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(this.sessionStopTarget(name))}\` and run the command again.` };
   }
 
   /** A standby witness names the same pane on the same server, not merely a reusable pane id. */
@@ -2884,6 +2884,9 @@ export class TmuxAdapter {
       return null;
     }
   }
+
+  /** The exact `kill-session` target a printed stop names a session by. */
+  protected sessionStopTarget(name: string): string { return `=${name}:`; }
 
   /** The pane id its own server prints as `#{pane_id}` for a pane address. */
   protected nativePaneId(pane: string): string { return pane; }

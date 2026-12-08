@@ -19,4 +19,12 @@ describe("seat marker read scope", () => {
     expect(await tmux.standbyPaneIdentity({ session: "a", pane, nodeId: "node-a" }, false)).toBe(`$7|4242|1700000000|${pane}`);
     expect(reads.map(argv => argv[argv.indexOf("-t") + 1])).toEqual([scopedId]);
   });
+
+  it("prints a psmux stop that kill-session accepts: =name, not =name:", async () => {
+    const tmux = new PsmuxAdapter(async () => "", undefined, async () => "");
+    vi.spyOn(tmux as never as { run: (argv: string[]) => Promise<string> }, "run").mockResolvedValue("OPENRIG_NODE_ID=node-b\n");
+    const refusal = await (tmux as never as { unprovenSeatSession: (n: string, id: string, a: string, node: string) => Promise<{ message: string }> })
+      .unprovenSeatSession("a", "$7", scopedId, "node-a");
+    expect(refusal.message).toContain("kill-session -t '=a'`");
+  });
 });
