@@ -430,7 +430,7 @@ export class RigTeardownOrchestrator {
       }
       this.deps.sessionRegistry.clearBinding(session.nodeId);
     });
-    tx();
+    tx.immediate();
   }
 
   /** #2940: a seat that is already down stays down too. Its latest launched session (detached when it fell, superseded

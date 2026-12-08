@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
+import { SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 
 // The managed Claude launch retains only its selected environment. These run the
 // command it builds in a real shell and read back what the (fake) claude process was left with.
@@ -138,5 +139,18 @@ exec ${JSON.stringify(process.execPath)} -e 'process.stdout.write(JSON.stringify
     const command = (await f.managed.prepare(target, "auto")).command(["--permission-mode", "auto"]);
     expect(command).not.toMatch(/\$\{[A-Z_]+\+/);
     expect((await f.run(command, { FOO: "pane-only" })).FOO).toBe("absent");
+  });
+
+  it("forwards proxy and CA environment variables from the pane shell while stripping unrelated vars", async () => {
+    const f = fixture({});
+    writeFileSync(f.claude, `#!/bin/sh
+if [ "$1" = --help ]; then printf '%s\\n' '--permission-mode <mode> (choices: "auto", "default")'; exit 0; fi
+exec ${JSON.stringify(process.execPath)} -e 'process.stdout.write(JSON.stringify(process.env))'
+`);
+    const command = (await f.managed.prepare(target, "auto")).command(["--permission-mode", "auto"]);
+    const proxyCaEnv = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map((name, i) => [name, `claude-net-${i}`]));
+    const seen = await f.run(command, { ...proxyCaEnv, LEAKED_SECRET: "must-not-pass" });
+    expect(seen).toMatchObject(proxyCaEnv);
+    expect(seen).not.toHaveProperty("LEAKED_SECRET");
   });
 });

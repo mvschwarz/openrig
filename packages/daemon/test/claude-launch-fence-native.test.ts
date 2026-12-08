@@ -228,7 +228,7 @@ function compileStub(): void {
   expect(execFileSync("/bin/sh", ["-c", "command -v claude"], { env: { PATH: launchPath }, encoding: "utf8" }).trim()).toBe(stub);
 }
 
-describe.runIf(available()).sequential("Claude launch fence, native (private tmux socket, stub claude running the real hooks)", () => {
+describe.runIf(available())("Claude launch fence, native (private tmux socket, stub claude running the real hooks)", { concurrent: false }, () => {
   it("shell_backed: old hooks refused after an in-place restart, the replacement's accepted, a hand relaunch adopted, orphans stopped", async () => {
     compileStub();
 

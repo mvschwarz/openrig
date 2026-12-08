@@ -373,7 +373,7 @@ upRoutes.post("/", async (c) => {
     }
 
     // Apply mode — full lifecycle
-    const run = bootstrapRepo.createRun(sourceKind, sourceRef);
+    const run = bootstrapRepo.createRun(sourceKind, resolvedSourceRef);
     bootstrapRepo.updateRunStatus(run.id, "running");
     eventBus.emit({ type: "bootstrap.started", runId: run.id, sourceRef });
 

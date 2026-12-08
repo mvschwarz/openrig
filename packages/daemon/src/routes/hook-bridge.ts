@@ -127,7 +127,20 @@ async function waiter(c: Context, pendingEvent?: "arm" | "prompt"): Promise<{ br
           return c.json({ ok: false, code: "hook_bridge_generation_pending", retryAfterMs: 1000,
             error: "This waiter's launch hasn't registered its occupant yet." }, 409);
         }
+        // A registered generation against an UNKNOWN current one (null: a failed mint; a failed read throws) is
+        // not a replacement: answer as an unreadable generation does, and the waiter keeps polling. Only a known different
+        // generation stops it.
+        if (current === null) {
+          return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
+        }
         return c.json({ ok: false, code: "hook_bridge_stale_occupant", stop: true, error: "This waiter's occupant was replaced." }, 409);
+      }
+      // Here generation === current. Both null is the "no generation recorded" case only when the seat has no tenure at
+      // all. On a seat WITH tenures whose current generation is unknown (a failed mint), a waiter that carries no
+      // generation can't be matched to the occupant: it neither arms nor is delivered to. It gets the same answer an
+      // unreadable generation gives (an arm attempt ends without arming; a poll keeps polling), not "replaced".
+      if (current === null && registry.isOccupantGenerationUnknown(target.nodeId)) {
+        return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
       }
     } catch {
       return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);

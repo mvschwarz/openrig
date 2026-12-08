@@ -2042,6 +2042,11 @@ export class SeatHandoverService {
         cwd: input.node.cwd,
       });
     }
+    // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
+    // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
+    if ("result" in committed && input.launchedHarness) {
+      try { this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
+    }
     // The newest default restore describes the committed successor, as a runtime switch's commit does: an older automatic
     // snapshot would resume the predecessor's conversation. Best-effort: the handover has committed.
     let snapshotWarning: string | undefined;

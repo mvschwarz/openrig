@@ -797,11 +797,16 @@ export function resolveGuardTarget(db: Database.Database, name: string): GuardTa
   return target;
 }
 
-/** An external-CLI seat's newest occupant generation by its external session name, which resolveGuardTarget's address
- *  rules don't match: the one unarchived external_cli binding with that name, else null (none or several). */
-export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
-  const rows = db.prepare(`SELECT (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
+/** An external-CLI seat by its external session name, which resolveGuardTarget's address rules don't match: the one
+ *  unarchived external_cli binding with that name (its node and newest occupant generation), else null (none or several). */
+export function resolveExternalCliNode(db: Database.Database, name: string): { nodeId: string; occupant: string | null } | null {
+  const rows = db.prepare(`SELECT b.node_id AS nodeId, (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
     FROM bindings b JOIN nodes n ON n.id=b.node_id JOIN rigs r ON r.id=n.rig_id
-    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ occupant: string | null }>;
-  return rows.length === 1 ? rows[0]!.occupant : null;
+    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ nodeId: string; occupant: string | null }>;
+  return rows.length === 1 ? rows[0]! : null;
+}
+
+/** An external-CLI seat's newest occupant generation by its external session name (see resolveExternalCliNode). */
+export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
+  return resolveExternalCliNode(db, name)?.occupant ?? null;
 }

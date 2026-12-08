@@ -1310,6 +1310,10 @@ function emitQueueUpdateReadBackFailure(qitemId: string, detail: string, json: b
   process.exitCode = 1;
 }
 
+/** Advisories a handoff's answer carries that are always printed: a possible duplicate successor, a source that kept its state, and what an
+ *  earlier handoff of the source delivered without completing (#4345). */
+const HANDOFF_REPORT_CODES = new Set(["successor_possible_duplicate", "handoff_source_state_kept", "earlier_handoff_not_completed"]);
+
 const HANDOFF_SCOPE_ADVISORY_CODES = new Set([
   "unresolved_scope",
   "ambiguous_scope",
@@ -1323,10 +1327,11 @@ const HANDOFF_SCOPE_ADVISORY_CODES = new Set([
 function emitHandoffScopeAdvisories(status: number, body: unknown): unknown {
   if (status >= 400) {
     // #3269: a close refused after the target made this attempt's successor still reports a possible duplicate there.
+    // #4345: so does a source that kept its canceled, failed or denied state: the successor exists there (a partial result).
     const advisories = body && typeof body === "object" && Array.isArray((body as { advisories?: unknown }).advisories)
       ? (body as { advisories: Array<{ code?: unknown; message?: unknown }> }).advisories : [];
     for (const advisory of advisories) {
-      if (advisory?.code === "successor_possible_duplicate" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
+      if (HANDOFF_REPORT_CODES.has(String(advisory?.code)) && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
     }
     return body;
   }
@@ -1350,7 +1355,7 @@ function emitHandoffScopeAdvisories(status: number, body: unknown): unknown {
     }
     const advisory = value as { code?: unknown; message?: unknown };
     // #3269: the target reports that the successor may duplicate other work there: never silent.
-    if (advisory.code === "successor_possible_duplicate" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
+    if (HANDOFF_REPORT_CODES.has(String(advisory.code)) && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
     if (!HANDOFF_SCOPE_ADVISORY_CODES.has(String(advisory.code)) || typeof advisory.message !== "string") {
       retained.push(value);
       continue;
