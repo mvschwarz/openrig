@@ -103,6 +103,22 @@ describe.skipIf(process.platform === "win32")("a legacy Codex resume whose launc
     expect(warnings[0]).not.toContain("synthetic-");
   });
 
+  // #3703 r2 F1 (both halves): the pane's command is whatever tmux reports, so the warning names only a fixed label for a
+  // shell OpenRig recognises, and one fixed fallback for anything else; the launch proceeds either way.
+  it("names only a fixed label for the pane's shell: an arbitrary pane command never reaches the warning, and the launch proceeds", async () => {
+    const marker = "marker-7f3a-not-a-shell";
+    const f = fixture(marker);
+    const warnings: string[] = [];
+    const command = await f.launch.command("seat@rig", "codex --version", { nodeId: "node", runtime: "codex", accountHome: f.home, codexCwd: f.root,
+      startOnFailedCorrection: (warning: string) => warnings.push(warning) });
+    expect(command).toContain("codex --version");
+    const { stdout } = await exec("/bin/sh", ["-c", command], { env: { ...f.env, ...synthetic }, timeout: 5000 });
+    expect(stdout.split("|")[0]).toBe(f.home);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).not.toContain(marker);
+    expect(warnings[0]).toContain("the pane's shell is an unsupported or unreadable one");
+  });
+
   it("never starts on another credential: the selected home wins over the daemon's and the pane's CODEX_HOME", async () => {
     const f = fixture("fish");
     const launch = new SeatLaunchEnvironment(f.tmux, f.env, f.root, f.cli, "/synthetic/daemon-codex-home");
