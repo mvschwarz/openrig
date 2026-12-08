@@ -41,7 +41,10 @@ import { assessNativeResumeProbe, buildCodexResumeCore, codexNonLoginShellArg, h
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import { resolveCodexGitAddDirs, type CodexGitAddDirResolver } from "../domain/codex-git-add-dirs.js";
-import { isPerSeatRoleGuidance, managedBlockText, perSeatRoleSkipWarning, trackGuidanceWrites, type ManagedBlockMergeFsOps } from "../domain/managed-blocks.js";
+import {
+  findManagedBlocks, isPerSeatRoleGuidance, managedBlockBodyMatches, managedBlockText, perSeatRoleSkipWarning,
+  trackGuidanceWrites, type ManagedBlockMergeFsOps,
+} from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
@@ -247,8 +250,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   // so each of those runs its whole setup under this one lock, one after another.
   private configLock: Promise<unknown> = Promise.resolve();
   private codexSystemConfigDir: string;
-  /** #875: the managed guidance blocks a fresh launch's startup queued for its developer instructions, per tmux session. */
-  private launchInstructions = new Map<string, Map<string, string>>();
+  /** #875: the managed guidance blocks a fresh launch's startup queued for its developer instructions, per tmux session,
+   *  with the AGENTS.md each was refreshed in (#4247). */
+  private launchInstructions = new Map<string, Map<string, { content: string; targetPath: string }>>();
   /** #3039: per tmux session, the block ids its last launch's developer instructions held. */
   private sentLaunchGuidance = new Map<string, string[]>();
   /** #2456: OpenRig's record of what it last wrote in each managed guidance block (startup wires the daemon's). */
@@ -1598,7 +1602,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // 0.5.2-07 A2-3: the pod-aware RESUME path threads the SPEC model too (reverted before — the
       // grounding map assumed codex parity with the claude adapter, but only fresh emitted -m).
       ? this.resumeCore(prepared, opts.resumeToken, binding)
-      : `codex${daemonArg}${postureArg}${networkArg}${loginShellArg} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}${queueStateDirArg}${modelArg}${effortArg}${binding.guidanceLaunchInstructions ? this.developerInstructionsArg(binding.tmuxSession) : ""}`;
+      : `codex${daemonArg}${postureArg}${networkArg}${loginShellArg} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}${queueStateDirArg}${modelArg}${effortArg}${binding.guidanceLaunchInstructions ? this.developerInstructionsArg(binding, binding.tmuxSession) : ""}`;
 
     const staged = await this.seatCommand(binding, cmd);
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
@@ -1825,7 +1829,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // another directory makes Codex ask which one to use.
     // A resume whose startup queued the managed guidance carries it as developer instructions, as a fresh launch does.
     return buildCodexResumeCore(resumeToken, profile, false, queueStateDirArg.trim() || undefined, binding.launchPosture, model, `${postureArg}${networkArg}${loginShellArg}`, daemonOptOut, effort)
-      + ` -C ${shellQuote(binding.cwd)}` + gitDirArg + seatFolderArg + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding.tmuxSession) : "");
+      + ` -C ${shellQuote(binding.cwd)}` + gitDirArg + seatFolderArg + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding, binding.tmuxSession) : "");
   }
 
   private async seatCommand(binding: NodeBinding, cmd: string, launchShell?: string): Promise<string> {
@@ -2265,22 +2269,62 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return this.mergeGuidance(files, targetPath, blockId, content, warnings, sourcePath);
     }
     if (blockId === "openrig-start.md") queued.delete("using-openrig.md");
-    queued.set(blockId, content);
+    queued.set(blockId, { content, targetPath });
     // #2456: a block an earlier handover or resume left in AGENTS.md is refreshed by the same rule (the launch text asks
-    // Codex to follow AGENTS.md where the two differ); nothing new is written there.
+    // Codex to follow AGENTS.md where the two differ); nothing new is written there. Whether the launch still carries it
+    // is decided when the launch argument is built, after all of the startup's refreshes (#4247).
     writeManagedGuidanceBlock(files, targetPath, blockId, content, { records: this.managedBlockRecords, onlyIfPresent: true, sourcePath, warnings });
     return true;
   }
 
+  /** Whether Codex reads `blockId` in the seat's AGENTS.md whole and as `content`: every copy matches it, no marker lost its
+   *  pair, no AGENTS.override.md takes the file's place, and the block ends within Codex's default 32 KiB project-document
+   *  budget, counted from the nearest `.git` folder up the tree (the seat's folder alone without one). A launch wrapper, a
+   *  folder Codex isn't established to trust (codexTrustsProject: Codex reads no project document in an untrusted one), a
+   *  config layer setting `project_doc_max_bytes`, `project_root_markers` or `project_doc_fallback_filenames`, or anything
+   *  unreadable answers no, so the launch carries the block. */
+  private codexReadsCurrentBlock(binding: NodeBinding, targetPath: string, blockId: string, content: string): boolean {
+    // A launch wrapper runs after OpenRig's environment and can change the Codex home (`env CODEX_HOME=…`), so the config
+    // OpenRig reads here may not be the one the launched Codex reads.
+    if (binding.launchWrapper?.length) return false;
+    try {
+      const cwd = nodePath.dirname(targetPath);
+      if (!this.codexTrustsProject(binding, cwd)) return false;
+      if (!this.fs.exists(targetPath) || this.fs.exists(nodePath.join(cwd, "AGENTS.override.md"))) return false;
+      const text = this.fs.readFile(targetPath);
+      const found = findManagedBlocks(text, blockId);
+      if (found.unpaired > 0 || found.blocks.length === 0 || !found.blocks.every((block) => managedBlockBodyMatches(block.body, content))) return false;
+      if (CODEX_PROJECT_DOC_KEYS.some((key) => this.configLayerSetting(binding, key))) return false;
+      let used = Buffer.byteLength(text.slice(0, found.blocks.at(-1)!.end));
+      const above: string[] = [];
+      for (let dir = cwd; !this.fs.exists(nodePath.join(dir, ".git"));) {
+        const parent = nodePath.dirname(dir);
+        if (parent === dir) { above.length = 0; break; }
+        dir = parent;
+        above.push(dir);
+      }
+      for (const dir of above) {
+        const doc = [nodePath.join(dir, "AGENTS.override.md"), nodePath.join(dir, "AGENTS.md")].find((path) => this.fs.exists(path));
+        if (doc) used += Buffer.byteLength(this.fs.readFile(doc));
+      }
+      return used <= CODEX_PROJECT_DOC_MAX_BYTES;
+    } catch {
+      return false;
+    }
+  }
+
   /** The `-c developer_instructions` argument for a fresh launch, from the blocks its startup queued (#875). The value is a
    *  TOML basic string (JSON's escapes, with DEL escaped too). Codex can give developer instructions more weight than AGENTS.md,
-   *  so the text asks it to keep the person's AGENTS.md guidance first. */
-  private developerInstructionsArg(tmuxSession: string): string {
-    const blocks = this.launchInstructions.get(tmuxSession);
+   *  so the text asks it to keep the person's AGENTS.md guidance first. #4247: a block AGENTS.md holds as its source reads,
+   *  where Codex reads all of it, reaches Codex from that file, so the launch doesn't carry a second copy (as the resume's
+   *  launch carries only absent blocks). This is checked here, against the file every refresh of the startup left. */
+  private developerInstructionsArg(binding: NodeBinding, tmuxSession: string): string {
+    const queued = this.launchInstructions.get(tmuxSession);
     this.launchInstructions.delete(tmuxSession);
-    if (!blocks || blocks.size === 0) return "";
-    this.sentLaunchGuidance.set(tmuxSession, [...blocks.keys()]);
-    const text = [LAUNCH_INSTRUCTIONS_PREAMBLE, ...[...blocks].map(([id, content]) => managedBlockText(id, content))].join("\n\n");
+    const blocks = [...queued ?? []].filter(([id, { content, targetPath }]) => !this.codexReadsCurrentBlock(binding, targetPath, id, content));
+    if (blocks.length === 0) return "";
+    this.sentLaunchGuidance.set(tmuxSession, blocks.map(([id]) => id));
+    const text = [LAUNCH_INSTRUCTIONS_PREAMBLE, ...blocks.map(([id, { content }]) => managedBlockText(id, content))].join("\n\n");
     return ` -c ${shellQuote(`developer_instructions=${JSON.stringify(text).replace(/\u007f/g, "\\u007F")}`)}`;
   }
 
@@ -2313,24 +2357,70 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** The first visible Codex config layer that sets `developer_instructions` (at any depth, profiles included) or can't be
    *  read, as `profileRemainsReadOnly` reads the same layers. Null when none does. */
   private configuredDeveloperInstructions(binding: NodeBinding): string | null {
+    return this.configLayerSetting(binding, "developer_instructions");
+  }
+
+  /** The first visible Codex config layer that sets `key` or can't be read, by the layers `configuredDeveloperInstructions` reads. */
+  /** The config files Codex merges for this seat: the system file, the home file and the selected profile's (named as
+   *  prepareLaunch selects it, trimmed), the managed file, and each `.codex/config.toml` from the seat's folder up. Without
+   *  `projectLayers`, only the files Codex reads before it decides whether the project is trusted (its config loader adds the
+   *  project's own layers after that decision, and disables them for a project it doesn't trust). */
+  private codexConfigLayers(binding: NodeBinding, projectLayers = true): string[] {
     const home = this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex");
+    const profile = binding.codexConfigProfile?.trim();
     const layers = [
       nodePath.join(this.codexSystemConfigDir, "config.toml"),
       nodePath.join(home, "config.toml"),
-      ...(binding.codexConfigProfile ? [nodePath.join(home, `${binding.codexConfigProfile}.config.toml`)] : []),
+      ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
       nodePath.join(this.codexSystemConfigDir, "managed_config.toml"),
     ];
-    for (let dir = nodePath.normalize(binding.cwd);;) {
+    for (let dir = nodePath.normalize(binding.cwd); projectLayers;) {
       layers.push(nodePath.join(dir, ".codex", "config.toml"));
       const parent = nodePath.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
-    for (const path of new Set(layers)) {
+    return [...new Set(layers)];
+  }
+
+  /** Whether Codex will treat the seat's folder as a trusted project, and so load its AGENTS.md at all: Codex skips project
+   *  documents for an untrusted one (0.164.0 agents_md.rs). Codex takes the first `projects` entry for the folder's real path,
+   *  then for the path as given (project_trust.rs). OpenRig writes a trusted table for both (provisionWorkspaceTrust) but keeps an
+   *  inline or dotted entry as the person wrote it. Only an entry that every config file holding it marks "trusted" answers yes;
+   *  untrusted, no trust level, no entry, or a file that can't be read as TOML answers no, so the launch carries the block.
+   *  On WSL, Codex first lowers a mounted-drive real path (/mnt/<letter>/...) to lower case (path-utils normalize_for_wsl);
+   *  OpenRig can't tell whether Codex counts itself on WSL, so for such a path both lookups must land on a trusted entry.
+   *  Only the files Codex reads before its trust decision can establish it: a project's own .codex/config.toml can't. Once they
+   *  do, Codex enables those project files, and an entry there overrides theirs, so the same lookup over every file must agree. */
+  private codexTrustsProject(binding: NodeBinding, cwd: string): boolean {
+    const given = nodePath.resolve(cwd);
+    let real = given;
+    try { real = fs.realpathSync.native(cwd); } catch { /* the path as given is the only key */ }
+    const wslDrive = /^\/mnt\/[a-z](?:\/|$)/i.test(real);
+    return [false, true].every((projectLayers) => {
+      let parsed: unknown[];
+      try {
+        parsed = this.codexConfigLayers(binding, projectLayers).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
+      } catch {
+        return false;
+      }
+      const trusted = (keys: string[]): boolean => {
+        for (const key of new Set(keys)) {
+          const entries = parsed.map((layer) => projectEntry(layer, key)).filter((entry) => entry !== undefined);
+          if (entries.length > 0) return entries.every((entry) => entry !== null && typeof entry === "object" && (entry as { trust_level?: unknown }).trust_level === "trusted");
+        }
+        return false;
+      };
+      return trusted([real, given]) && (!wslDrive || trusted([real.replace(/[A-Z]/g, (c) => c.toLowerCase()), given]));
+    });
+  }
+
+  private configLayerSetting(binding: NodeBinding, key: string): string | null {
+    for (const path of this.codexConfigLayers(binding)) {
       if (!this.fs.exists(path)) continue;
       let value: unknown;
       try { value = parseToml(this.fs.readFile(path)); } catch { return `${path} can't be read as TOML`; }
-      if (holdsKey(value, "developer_instructions")) return `${path} sets developer_instructions`;
+      if (holdsKey(value, key)) return `${path} sets ${key}`;
     }
     return null;
   }
@@ -2977,6 +3067,13 @@ export function upsertCodexHookTrust(content: string, key: string, hash: string,
 
 const LAUNCH_INSTRUCTIONS_PREAMBLE = "OpenRig seat guidance for this session follows. Where it conflicts with AGENTS.md guidance in the repository or the Codex home, follow AGENTS.md.";
 
+/** Codex's default `project_doc_max_bytes`: it reads the project's AGENTS.md files, root first, up to this many bytes (#4247). */
+const CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024;
+
+/** Codex config keys that change which project documents it reads, or how much of them: one set in any visible layer
+ *  leaves the launch carrying every block (#4247). */
+const CODEX_PROJECT_DOC_KEYS = ["project_doc_max_bytes", "project_root_markers", "project_doc_fallback_filenames"];
+
 /** Codex 0.164.0 or later, where `developer_instructions` is a declared config key (#875). */
 export function codexAcceptsDeveloperInstructions(version: string): boolean {
   const match = /^(\d+)\.(\d+)/.exec(version);
@@ -2988,6 +3085,12 @@ function holdsKey(value: unknown, key: string): boolean {
   if (!value || typeof value !== "object") return false;
   if (Array.isArray(value)) return value.some((item) => holdsKey(item, key));
   return Object.entries(value).some(([name, item]) => name === key || holdsKey(item, key));
+}
+
+/** A parsed config's `projects` entry for exactly this path (table, inline or dotted form alike), or undefined when it has none. */
+function projectEntry(config: unknown, path: string): unknown {
+  const projects = config && typeof config === "object" ? (config as { projects?: unknown }).projects : undefined;
+  return projects && typeof projects === "object" && Object.hasOwn(projects, path) ? (projects as Record<string, unknown>)[path] : undefined;
 }
 
 export function isCodex013xOrLater(version: string): boolean {
