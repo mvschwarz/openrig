@@ -115,6 +115,8 @@ export interface HttpHostEntry {
   headers_file?: string;
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
+  /** STAGE: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
   notes?: string;
 }
 
@@ -140,6 +142,8 @@ export interface ReverseHostEntry {
   bearer_file?: string;
   /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
   headers_file?: string;
+  /** STAGE: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
   notes?: string;
 }
 
@@ -245,6 +249,17 @@ function registryFileMissing(path: string): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ENOENT";
   }
+}
+
+/** STAGE (Root's O1): the seats on that machine whose input this daemon's relay doesn't send, as that machine names them
+ *  (`member@rig`). An operator's choice for this relay only: that machine isn't told and doesn't enforce it. */
+function typingOffList(entry: Record<string, unknown>, prefix: string): { ok: true; value?: string[] } | { ok: false; error: string } {
+  const raw = entry["typing_off"];
+  if (raw === undefined) return { ok: true };
+  if (!Array.isArray(raw) || raw.some((s) => typeof s !== "string" || s.trim() === "")) {
+    return { ok: false, error: `${prefix}.typing_off: must be a list of that machine's seat names (member@rig)` };
+  }
+  return { ok: true, value: [...new Set((raw as string[]).map((s) => s.trim()))] };
 }
 
 export function validateHostRegistry(parsed: unknown, sourcePath: string): HostRegistryLoadResult {
@@ -353,12 +368,15 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (reverseHeadersFile !== undefined && (typeof reverseHeadersFile !== "string" || reverseHeadersFile.trim() === "")) {
         return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
       }
+      const reverseTypingOff = typingOffList(entry, prefix);
+      if (!reverseTypingOff.ok) return reverseTypingOff;
       reverseHosts.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
         transport: "reverse",
         ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
         ...(reverseHeadersFile !== undefined ? { headers_file: reverseHeadersFile as string } : {}),
+        ...(reverseTypingOff.value ? { typing_off: reverseTypingOff.value } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
       continue;
@@ -456,6 +474,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
         return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
       }
+      const typingOff = typingOffList(entry, prefix);
+      if (!typingOff.ok) return typingOff;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -464,6 +484,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
         ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
+        ...(typingOff.value ? { typing_off: typingOff.value } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
@@ -648,14 +669,14 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull" | "reverse", readonly string[]> = {
   ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
-  http: ["url", "notes", "queue_delivery", "headers_file"],
+  http: ["url", "notes", "queue_delivery", "headers_file", "typing_off"],
   pull: ["hostId", "notes"],
   // A machine that dials in: its notes and its extra request headers (a door's pass); its credential changes by pairing again.
-  reverse: ["notes", "headers_file"],
+  reverse: ["notes", "headers_file", "typing_off"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "hostId", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file", "typing_off"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }

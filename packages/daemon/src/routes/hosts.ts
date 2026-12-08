@@ -67,6 +67,7 @@ import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/defau
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
+import { typingOffReadBack } from "../domain/hosts/typing-off.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "../domain/hosts/host-headers.js";
 
@@ -451,14 +452,14 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       const name = link.state === "connected" && hub
         ? await remoteMachineName({ id: r.id, transport: "http", url: reverseHostUrl(r.id), ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}) }, 1500, hub.fetchVia(undefined)).catch(() => null)
         : null;
-      return { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected" };
+      return { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r) };
     }));
     return c.json({
       ownName,
       selected,
       hosts: [...loaded.registry.hosts.map((h, i) => {
         const terminal = terminals[i]!;
-        return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }) };
+        return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h) };
       }), ...reverse],
       // Address-less configuration has no transport or reachability status.
       pullReceivers: loaded.registry.pullReceivers ?? [],

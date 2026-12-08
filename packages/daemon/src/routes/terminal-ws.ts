@@ -3,6 +3,8 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { REMOTE_TERMINAL_CLOSE, REMOTE_TERMINAL_OPEN_TIMEOUT_MS, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
+import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
+import { TYPING_OFF_LINE, typingOffFor } from "../domain/hosts/typing-off.js";
 import {
   TerminalBrokerRegistry,
   type BrokerTmux,
@@ -37,6 +39,28 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
   let openTimer: ReturnType<typeof setTimeout> | null = null;
   const waiting: string[] = [];
   let waitingBytes = 0;
+  // STAGE: for a seat on this registry entry's typing_off list, read for each frame (so turning it off or on applies to this open
+  // socket's next frame), only scroll passes: keys and text get one line to this viewer, and any other frame isn't forwarded.
+  // An unreadable registry isn't a confirmed choice, so frames pass as before. Output and geometry from that machine are untouched.
+  const loadRegistry = deps.loadRegistry ?? loadHostRegistry;
+  let told = false;
+  let warnedUnknown = false;
+  const admits = (data: string): boolean => {
+    const off = typingOffFor(hostId, session, loadRegistry);
+    if (off === null && !warnedUnknown) {
+      warnedUnknown = true;
+      console.warn(`[terminal] ${session} on ${hostId}: this daemon's registry couldn't be read for its typing_off choice, so input passes as before.`);
+    }
+    if (off !== true) { told = false; return true; }
+    let type: unknown;
+    try { type = (JSON.parse(data) as { type?: unknown } | null)?.type; } catch { type = undefined; }
+    if (type === "scroll") return true;
+    if ((type === "keys" || type === "text") && !told) {
+      told = true;
+      try { client?.send(`\r\n${TYPING_OFF_LINE}\r\n`); } catch { /* closed socket */ }
+    }
+    return false;
+  };
   const settle = (code: number | null, reason: string) => {
     if (settled) return;
     settled = true;
@@ -73,7 +97,11 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         openTimer = setTimeout(() => { settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"); }, deps.openTimeoutMs ?? REMOTE_TERMINAL_OPEN_TIMEOUT_MS);
         socket.onopen = () => {
           if (openTimer) { clearTimeout(openTimer); openTimer = null; }
-          while (waiting.length > 0 && socket.readyState === socket.OPEN) socket.send(waiting.shift()!);
+          // Checked again here: input waiting from before typing was turned off isn't sent, and isn't kept.
+          while (waiting.length > 0 && socket.readyState === socket.OPEN) {
+            const next = waiting.shift()!;
+            if (admits(next)) socket.send(next);
+          }
           waitingBytes = 0;
         };
         socket.onmessage = (event) => {
@@ -90,6 +118,7 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
       if (settled) return;
       const data = typeof evt.data === "string" ? evt.data : "";
       if (!data) return;
+      if (!admits(data)) return;
       if (upstream && upstream.readyState === upstream.OPEN) { upstream.send(data); return; }
       const bytes = Buffer.byteLength(data, "utf8");
       if (waiting.length >= MAX_EARLY_TERMINAL_FRAMES || waitingBytes + bytes > MAX_EARLY_TERMINAL_FRAME_BYTES) {
