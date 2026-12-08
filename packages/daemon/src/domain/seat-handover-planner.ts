@@ -25,6 +25,8 @@ export interface SeatHandoverPhase {
 }
 
 export interface SeatHandoverPlan {
+  /** Read-only comparison at preview time; execution checks again under the lifecycle lease. */
+  occupantExpectation?: { expected: string; current: string; matches: boolean };
   ok: true;
   dryRun: true;
   willMutate: false;

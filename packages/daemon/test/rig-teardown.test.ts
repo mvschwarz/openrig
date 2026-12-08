@@ -1,8 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
 import { noServerTerminal } from "./helpers/no-server-terminal.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -18,7 +16,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { checkRunningNameGuard, makeRunningSessionCounter, confirmStoppedGenerations } from "../src/domain/running-name-guard.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { execFile } from "node:child_process";
@@ -37,6 +34,7 @@ import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
 import { Pane, bash, claude, claudePane, codexPane, timing as exitTiming } from "./fixtures/runtime-exit-pane.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function mockTmux(killResult?: { ok: boolean; code?: string; message?: string }): TmuxAdapter {
@@ -70,8 +68,7 @@ describe("RigTeardownOrchestrator", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     eventBus = new EventBus(db);
@@ -1634,7 +1631,7 @@ describe("RigTeardownOrchestrator", () => {
       .toEqual({ intentionally_stopped: 1 });
     expect(checkRunningNameGuard({ findRigsByName: (name) => rigRepo.findRigsByName(name),
       countRunningSessions: makeRunningSessionCounter(db) }, "test-rig")).toEqual({ ok: true });
-    expect(terminal.commands).toEqual(["tmux has-session -t '=r01-dev'"]);
+    expect(terminal.commands).toEqual(["tmux has-session -t '=r01-dev:'"]);
     expect((await confirmStoppedGenerations(db, [rigId], tmux.probeSession.bind(tmux))).ok).toBe(true);
     rigRepo.archiveRig(rigId);
     expect(db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId))
@@ -1903,8 +1900,7 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       await hook?.(argv, tmux);
       return out;
     }, ["-L", "own", "-f", "/dev/null"]);
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
     const guard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
     guard.recoverActivation();
@@ -1983,8 +1979,8 @@ describe.skipIf(process.platform === "win32")("rig down leaves a terminal it can
       const session = await h.bind();
       const result = await h.teardown();
       expectLeftRunning(h, session.id, result, /doesn't carry this seat's OpenRig marker \(OPENRIG_NODE_ID\)/);
-      expect(result.errors[0]).toContain(`If it is this seat's, look first with \`tmux -L own attach -t '=${NAME}'\`, `
-        + `then stop it with \`tmux -L own kill-session -t '=${NAME}'\` and run the command again.`);
+      expect(result.errors[0]).toContain(`If it is this seat's, look first with \`tmux -L own attach -t '=${NAME}:'\`, `
+        + `then stop it with \`tmux -L own kill-session -t '=${NAME}:'\` and run the command again.`);
       expect(await h.alive(NAME)).toBe(true);
     } finally { setDaemonTmuxServer([]); await h.close(); }
   });

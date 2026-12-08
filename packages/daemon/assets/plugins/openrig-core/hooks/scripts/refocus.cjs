@@ -673,11 +673,25 @@ function runsForThisSeatsProject(env = process.env) {
     }
   }
 
-  const payload = (configured.failure
-    ? [...body, "", trace]
-    : [
-        `REFOCUS (${why}). Answer briefly, out loud, before your next move:`,
+  // Codex has no restore skill: after its exact compaction, point the agent back at its declared operating context.
+  // Static guidance at the front, so a ref failure or the shortening below keeps it; the agent does the lookup.
+  const worldPointer = harness === "codex" && !onDemand && state.pendingOn === "PostCompact"
+    ? [
+        "POST-COMPACTION CONTEXT: re-enter your declared operating context as well as your task trace.",
+        "Run `rig context work-install` to find the selected System World and the project's ordered worlds, then read",
+        "each world's declared refs with `rig context profile <world-ref> --situation post-compaction --runtime codex`,",
+        "adding `--profile <name>` where the world declares a Codex profile and `--rig <rig> --seat <seat>` (your actual",
+        "rig and full seat, from `rig whoami --json`) where its atoms need them. If the project, world or profile is",
+        "missing or ambiguous, say which and carry on with unaffected work; don't guess one.",
         "",
+      ]
+    : [];
+  const payload = (configured.failure
+    ? [...worldPointer, ...body, "", trace]
+    : [
+        `REFOCUS (${why}). Use these checks to guide your next action without reciting the checklist. Report relevant findings, progress or blockers as usual.`,
+        "",
+        ...worldPointer,
         trace,
         "",
         ...body,

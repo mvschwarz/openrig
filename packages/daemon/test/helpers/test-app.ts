@@ -1,8 +1,7 @@
 import { mockShellCommand } from "./shell-command-mock.js";
 import { vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../../src/db/connection.js";
-import { migrate } from "../../src/db/migrate.js";
+import { createMigratedTestDb } from "./test-db-template.js";
 import { ALL_MIGRATIONS } from "../../src/db/all-migrations.js";
 // PL-019: GET /api/rigs/:id/graph + GET /api/rigs/:rigId/nodes/:logicalId
 // now perform a read-side join over queue_items (in-progress qitem
@@ -82,6 +81,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "156_queue_erasure_link_indexes.sql": "indexes outbox_entries, inbox_entries and the stream tables (all excluded from the core edge) for queue erasure's lookups; erasure tests migrate the canonical full schema.",
   "082_archive_identity_provenance.sql": "archive extension; 054 is excluded from this core fixture. Archive identity regressions use ALL_MIGRATIONS.",
   "205_queue_transition_writer_runtime.sql": "extends the archive omitted here (054). Writer runtime and archive tests use ALL_MIGRATIONS.",
+  "208_queue_pull_unresolved_replies_waits.sql": "reads the archive omitted here (054) for tags added to a row later; pull tests use ALL_MIGRATIONS.",
   "026_inbox_entries.sql": "inbox subsystem table — not on the shared core edge (inbox suites migrate it inline).",
   "027_outbox_entries.sql": "outbox subsystem table — not on the shared core edge (outbox suites migrate it inline).",
   "028_project_classifications.sql": "project-classification subsystem table — classifier suites migrate it inline.",
@@ -106,6 +106,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "039_queue_target_repo.sql": "queue-spine EXTENSION beyond core items+transitions — suites needing target_repo (queue-routes, queue-target-repo) migrate it inline.",
   "040_workflow_specs_diagnostic.sql": "workflow subsystem table — workflow-* suites migrate the workflow schema inline.",
   "044_queue_item_summary.sql": "queue-spine EXTENSION column — suites needing the summary column migrate it inline.",
+  "215_pi_usage_entries_node_kind_index.sql": "index on pi_usage_entries (107/108, excluded here); the Pi compaction reader's plan test migrates it inline.",
   "047_events_node_type_index.sql": "events perf index — index/perf suites add it inline; the core edge uses the base events table.",
   "048_queue_item_evidence_ref.sql": "queue-spine EXTENSION column — suites needing evidence_ref migrate it inline.",
   "196_queue_item_evidence_ref_roots.sql": "queue-spine EXTENSION column beside evidence_ref (048) — suites needing evidence_ref migrate both inline.",
@@ -145,9 +146,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
 export const migrationsForFullTestDb = ALL_MIGRATIONS.filter((migration) => !(migration.name in migrationsForFullTestDbExclusions));
 
 export function createFullTestDb(): Database.Database {
-  const db = createDb();
-  migrate(db, migrationsForFullTestDb);
-  return db;
+  return createMigratedTestDb(migrationsForFullTestDb);
 }
 
 export function mockTmuxAdapter(): TmuxAdapter {

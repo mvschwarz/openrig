@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { SuccessorSessionLauncher } from "../src/domain/successor-session-launcher.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -200,7 +201,7 @@ describe("SuccessorSessionLauncher", () => {
       node: { id: "node-1", runtime, cwd: "/w", seatProjectDir: "/w" }, departingSessionName: "dev-impl@rig",
     });
     expect(res.ok).toBe(true);
-    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_NODE: process.execPath });
+    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_NODE: durableNodeExecutable() });
   });
 
   it("a seat that declares no env clears its managed list including a tracked one-off key", async () => {

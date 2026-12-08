@@ -165,7 +165,7 @@ describe("the assignment plan", () => {
     expect(p.codexHomes).toEqual([{ home: "/homes/a", seats: [
       { seat: "c1@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" },
       { seat: "c2@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" },
-      { seat: "peer@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart peer@other" },
+      { seat: "peer@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart peer@other --keep-conversation --reason <text>" },
     ] }]);
     // A seat's own choice can't keep it off a home that switches: it moves with the home, and the row says so.
     const reg = { source: "registry" as const, profileRef: "other", recordedAt: "t", profileSaved: true };

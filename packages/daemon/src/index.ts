@@ -3,6 +3,7 @@ import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain
 import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import path from "node:path";
+import { networkInterfaces } from "node:os";
 import { pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
 import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
@@ -13,9 +14,11 @@ import { resolveDaemonDbPath } from "./daemon-db-path.js";
 import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
+import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
-import { resolveBindPlan } from "./domain/bind-plan.js";
+import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
+import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
   resolveStuckSweepIntervalSeconds,
@@ -439,7 +442,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, wakeRecovery, walCheckpointer } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
     bearerToken: bearer.operatorToken,
@@ -458,24 +461,37 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let stuckSweepTimer: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeat: LifecycleHeartbeat | null = null;
   const servers: ServerType[] = [];
   if (guestPort !== undefined) {
     const guest = createGuestActivityApp(deps);
     const endGuestBind = beginStartupPhase("bind", "guest");
-    const guestServer = serve({ fetch: guest.fetch, port: guestPort, hostname: guestHost }, () => {
+    const guestServer = serve({ fetch: guest.fetch, port: guestPort, hostname: guestHost }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endGuestBind());
+      // Not in /healthz.listeners, so this line is the only place its exposure shows.
+      const exposure = exposureLogLine("The guest activity listener", info.address, info.port, networkInterfaces(), "OPENRIG_GUEST_ACTIVITY_HOST");
+      if (exposure) console.warn(exposure);
     });
     // The --port remedy names the daemon port, not OPENRIG_GUEST_ACTIVITY_PORT: this line carries the errno message.
     exitOnListenFailure(guestServer, guestHost, guestPort, false);
     trackHttpServerResponses(guestServer);
     servers.push(guestServer);
   }
+  // Only the main daemon HTTP servers serve its API. Read the bound sockets, not the startup plan or guest listener.
+  const firstDaemonServer = servers.length;
+  deps.boundListeners = () => servers.slice(firstDaemonServer).flatMap(server => {
+    const address = server.address();
+    return address && typeof address !== "string" ? [{ address: address.address, port: address.port }] : [];
+  });
   for (const host of bindHosts) {
     const endBind = beginStartupPhase("bind", host === bindHosts[0] ? "primary" : "secondary");
     const srv = serve({ fetch: app.fetch, port: p, hostname: host }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endBind());
       console.log(`OpenRig daemon listening on http://${host}:${info.port}`);
+      // For a daemon a supervisor runs, where nobody runs rig doctor: a public listener is said at bind.
+      const exposure = exposureLogLine("The daemon", info.address, info.port, networkInterfaces(),
+        "OPENRIG_BIND_HOST where the daemon starts, or daemon.host in OpenRig's config file");
+      if (exposure) console.warn(exposure);
       listenerUp(host, info.port);
       if (!monitorsStarted) {
         monitorsStarted = true;
@@ -490,6 +506,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
         deps.networkConnector?.start();
+        // a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
+        deps.homeDialer?.start();
+        // The fleet inventory export on its own timer: with no enrollment it makes no call.
+        deps.fleetInventory?.start();
         // Guarded-delivery restart recovery runs in createDaemon, before the hook bridge's sweep can take a claim.
         // S10 — start the gateway subsystem's NETWORK services (replay, outbound poll,
         // Socket Mode inbound) post-bind, contextMonitor pattern: the composed wire is
@@ -526,13 +546,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // P7 — lifecycle heartbeat (advances last-seen). A write failure logs and
         // continues (the render degrades to an older last-seen honestly); the
         // store guards not-stopped so a tick can never pass stopped_at.
-        heartbeatTimer = setInterval(() => {
-          try {
-            deps.daemonLifecycleStore.recordHeartbeat(new Date().toISOString());
-          } catch (err) {
-            console.error("[lifecycle-heartbeat] write failed (non-fatal)", err);
-          }
-        }, HEARTBEAT_INTERVAL_MS);
+        // #3895: written from a worker connection once it is ready (main thread until then, or if it can't run).
+        heartbeat = startLifecycleHeartbeat(
+          deps.rigRepo.db,
+          (nowIso) => deps.daemonLifecycleStore.recordHeartbeat(nowIso),
+          HEARTBEAT_INTERVAL_MS,
+        );
       }
     });
     exitOnListenFailure(srv, host, p, true);
@@ -549,25 +568,31 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
-      // Nothing is written to sessions: seats that survive stay as they are.
-      ["keep-alive", () => deps.keepAliveSupervisor?.stop()],
+      // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
+      // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
+      ["keep-alive", () => { deps.queueRepo?.beginStoppingWakeWindows(); return deps.keepAliveSupervisor?.stop(); }],
       // While transport still works: let the delivery in flight finish; the rest wait for the next start.
-      ["wake-recovery", () => wakeRecovery.stop()],
+      // Open queue wake windows are cancelled too: their rows stay pending for the next start's recovery. A window's
+      // send already under way is awaited, within the same shutdown budget (#4490).
+      ["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
-      ["timers", () => {
+      ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
+        await heartbeat?.stop();
       }],
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
+      ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
-      ["network-connector", () => deps.networkConnector?.stop()],
+      ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
+      ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
       ["draft-delivery", () => deps.sessionTransport?.guardedDelivery?.stop()],
       ["seat-activity", () => deps.seatActivityService?.stop()],
@@ -577,7 +602,14 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["gateway", () => deps.gatewaySubsystem?.stop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
-      ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
+      ["host-cpu-sampler", () => deps.hostResources?.stop()],
+      // Before the connections close: an open queue wait (rig queue wait, a read's waitSeconds) holds its request for up to
+      // 50 s, so it answers now with what's there, and its caller gets an answer rather than a cut connection.
+      ["queue-waits", () => answerOpenQueueWaits()],
+      // HTTP and WebSocket together: an upgraded socket (an open terminal) holds the HTTP server's close until it ends.
+      ["connections", () => Promise.all([...servers.map((srv) => closeHttpServer(srv)), closeWebSocketConnections()])],
+      // Before tmux control closes: each terminal's pipe stops, including one still opening or still detaching.
+      ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
       ["recorder", async () => {

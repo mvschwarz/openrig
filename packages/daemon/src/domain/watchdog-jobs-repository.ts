@@ -1,5 +1,7 @@
 import type Database from "better-sqlite3";
 import { ulid } from "ulid";
+import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
+import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -107,11 +109,21 @@ export interface WatchdogJob {
   thresholdTokens: number | null;
   /** Issue #1180 — per-watchdog percent-of-seat-window threshold; null = not percent-gated. */
   thresholdPercent: number | null;
+  /** Issue #4219 — fire when the current occupant's own-compaction count reaches this; null = not count-gated. */
+  thresholdCompactions: number | null;
+  /** Issue #4219 — fire when the latest own compaction's tokens after reach (are at or above) this; null = not floor-gated. */
+  thresholdFloorTokens: number | null;
   requiresJobId: string | null;
   /** The latest occupant generation for which this threshold fired. */
   lastFiredGeneration: string | null;
   /** The condition this job last told its target about; null when none. */
   lastFiredCondition: string | null;
+}
+
+export function isGeneratedContinuityWatch(input: Pick<WatchdogJob, "registeredBySession" | "specYaml">): boolean {
+  return input.registeredBySession === "daemon@kernel" &&
+    input.specYaml.includes("generated_by: continuity-policy-materializer") &&
+    /continuity_mode: (managed-compaction|apprentice-handover)/.test(input.specYaml);
 }
 
 export interface RegisterWatchdogJobInput {
@@ -129,6 +141,8 @@ export interface RegisterWatchdogJobInput {
   thresholdBytes?: number | null;
   thresholdTokens?: number | null;
   thresholdPercent?: number | null;
+  thresholdCompactions?: number | null;
+  thresholdFloorTokens?: number | null;
   requiresJobId?: string | null;
 }
 
@@ -157,6 +171,8 @@ interface JobRow {
   threshold_bytes?: number | null;
   threshold_tokens?: number | null;
   threshold_percent?: number | null;
+  threshold_compactions?: number | null;
+  threshold_floor_tokens?: number | null;
   requires_job_id?: string | null;
   last_fired_generation_uuid?: string | null;
   last_fired_condition?: string | null;
@@ -210,6 +226,7 @@ export class WatchdogJobsRepository {
   private readonly hasContextUsageColumns: boolean;
   private readonly hasWatchedFileGenerationColumn: boolean;
   private readonly hasThresholdUnitsColumns: boolean;
+  private readonly hasCompactionUnitsColumns: boolean;
   /** Per job, the spec and interval a caller's update replaced, for a delivery still in flight (see updateInPlace). */
   private readonly updatedFrom = new Map<string, Array<{ specYaml: string; intervalSeconds: number }>>();
   /** Per job, the schedule its delivery in flight started under (see deliverySchedule). */
@@ -227,6 +244,7 @@ export class WatchdogJobsRepository {
     this.hasContextUsageColumns = detectWatchdogColumn(db, "last_fired_generation_uuid");
     this.hasWatchedFileGenerationColumn = detectWatchdogColumn(db, "watched_file_generation_uuid");
     this.hasThresholdUnitsColumns = detectWatchdogColumn(db, "threshold_tokens");
+    this.hasCompactionUnitsColumns = detectWatchdogColumn(db, "threshold_compactions");
   }
 
   /**
@@ -237,16 +255,25 @@ export class WatchdogJobsRepository {
     const hasBytes = input.thresholdBytes != null;
     const hasTokens = input.thresholdTokens != null;
     const hasPercent = input.thresholdPercent != null;
-    if (Number(hasBytes) + Number(hasTokens) + Number(hasPercent) !== 1) {
+    const hasCompactions = input.thresholdCompactions != null;
+    const hasFloor = input.thresholdFloorTokens != null;
+    if (Number(hasBytes) + Number(hasTokens) + Number(hasPercent) + Number(hasCompactions) + Number(hasFloor) !== 1) {
       throw new WatchdogJobsError(
         "threshold_invalid",
-        "context-usage-threshold requires exactly one of threshold_bytes, threshold_tokens, or threshold_percent",
+        "context-usage-threshold requires exactly one of threshold_bytes, threshold_tokens, threshold_percent, threshold_compactions, or threshold_floor_tokens",
         {
           thresholdBytes: input.thresholdBytes ?? null,
           thresholdTokens: input.thresholdTokens ?? null,
           thresholdPercent: input.thresholdPercent ?? null,
+          thresholdCompactions: input.thresholdCompactions ?? null,
+          thresholdFloorTokens: input.thresholdFloorTokens ?? null,
         },
       );
+    }
+    for (const [name, has, value] of [["threshold_compactions", hasCompactions, input.thresholdCompactions], ["threshold_floor_tokens", hasFloor, input.thresholdFloorTokens]] as const) {
+      if (has && (!Number.isSafeInteger(value) || (value ?? 0) <= 0)) {
+        throw new WatchdogJobsError("threshold_invalid", `${name} must be a positive integer (got ${String(value)})`);
+      }
     }
     if (hasBytes && (!Number.isInteger(input.thresholdBytes) || (input.thresholdBytes ?? 0) <= 0)) {
       throw new WatchdogJobsError(
@@ -371,16 +398,18 @@ export class WatchdogJobsRepository {
           "context-usage-threshold token/percent units require migration 124_context_usage_watchdog_units",
         );
       }
+      if ((input.thresholdCompactions != null || input.thresholdFloorTokens != null) && !this.hasCompactionUnitsColumns) {
+        throw new WatchdogJobsError(
+          "context_usage_schema_missing",
+          "context-usage-threshold compaction units require migration 214_watchdog_compaction_units",
+        );
+      }
       this.validateThresholdUnits(input);
     }
-    const generatedContinuityJob =
-      input.registeredBySession === "daemon@kernel" &&
-      input.specYaml.includes("generated_by: continuity-policy-materializer") &&
-      /continuity_mode: (managed-compaction|apprentice-handover)/.test(input.specYaml);
     // Issue #1180: token/percent jobs measure the seat's sampled context use,
     // not a transcript file — only byte-gated jobs need a watched file.
     const byteGated = isContextUsageThreshold && input.thresholdBytes != null;
-    if (byteGated && !input.watchedFilePath && !generatedContinuityJob) {
+    if (byteGated && !input.watchedFilePath && !isGeneratedContinuityWatch(input)) {
       throw new WatchdogJobsError(
         "watched_file_unresolved",
         `no transcript file could be resolved for ${input.targetSession}`,
@@ -446,6 +475,13 @@ export class WatchdogJobsRepository {
         isContextUsageThreshold ? (input.thresholdPercent ?? null) : null,
       );
     }
+    if (this.hasCompactionUnitsColumns) {
+      columns.push("threshold_compactions", "threshold_floor_tokens");
+      values.push(
+        isContextUsageThreshold ? (input.thresholdCompactions ?? null) : null,
+        isContextUsageThreshold ? (input.thresholdFloorTokens ?? null) : null,
+      );
+    }
     if (this.hasWatchedFileGenerationColumn) {
       columns.push("watched_file_generation_uuid");
       values.push(watchedFileGeneration);
@@ -456,6 +492,21 @@ export class WatchdogJobsRepository {
       )
       .run(...values);
     return this.getByIdOrThrow(jobId);
+  }
+
+  /**
+   * Issue #4219 — what a count or floor condition reads for a seat: its current occupant's own compactions since launch,
+   * from the cached reader (the one reading path; nothing is counted here). The seat is the node the name addresses (as the
+   * target generation resolves it, else the one external-CLI seat of that name), its runtime from the node.
+   * Null = the name resolves to no node (the policy treats it as unknown).
+   */
+  findCompactionConditionForSession(targetSession: string): CompactionCondition | null {
+    // The node the name addresses, as the target generation resolves it (never the newest session row by name: an
+    // archived rig's seat can hold that), else the one external-CLI seat of that name.
+    const nodeId = resolveGuardTarget(this.db, targetSession)?.nodeId ?? resolveExternalCliNode(this.db, targetSession)?.nodeId ?? null;
+    if (!nodeId) return null;
+    const node = this.db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined;
+    return node ? readCompactionCondition(this.db, nodeId, node.runtime) : null;
   }
 
   /** Transcript path sampled during the requested seat occupant generation. */
@@ -1021,6 +1072,8 @@ function rowToJob(row: JobRow): WatchdogJob {
     thresholdBytes: row.threshold_bytes ?? null,
     thresholdTokens: row.threshold_tokens ?? null,
     thresholdPercent: row.threshold_percent ?? null,
+    thresholdCompactions: row.threshold_compactions ?? null,
+    thresholdFloorTokens: row.threshold_floor_tokens ?? null,
     requiresJobId: row.requires_job_id ?? null,
     lastFiredGeneration: row.last_fired_generation_uuid ?? null,
     lastFiredCondition: row.last_fired_condition ?? null,

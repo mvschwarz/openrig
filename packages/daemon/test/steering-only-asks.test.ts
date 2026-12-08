@@ -9,9 +9,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
@@ -29,6 +26,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const HUMAN = "human-founder";
 /** The people, with their Slack subscription's preset (absent = the default). */
@@ -104,8 +102,7 @@ describe("an ask to a person is on Steering and the TUI; Slack gets it by their 
   let unreachable: string | null = null;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     unreachable = null;
     registry = registryWith("urgent-only");
     repo = newRepo();

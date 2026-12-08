@@ -121,7 +121,11 @@ describe("terminal-runtime send framing", () => {
     expect(f.executions[0]!.stderr).toBe("");
     expect(f.executions[0]!.status).toBe(0);
     expect(f.pasted).toEqual([BODY]); // No guessing at user-authored From:/---/reply bytes.
-    if (route === "ssh") expect(f.sshArgv[0]!.slice(0, 4)).toEqual(["rig", "send", f.name, BODY]);
+    // Over ssh: options first, then `--`, the session and the body, so a body that starts with `--` stays the body.
+    if (route === "ssh") {
+      expect(f.sshArgv[0]!.slice(0, 2)).toEqual(["rig", "send"]);
+      expect(f.sshArgv[0]!.slice(-3)).toEqual(["--", f.name, BODY]);
+    }
   });
 
   it("keeps deliberate raw terminal input byte-exact", async () => {

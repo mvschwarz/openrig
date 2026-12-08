@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { resolveExternal } from "../src/domain/gateway/external-admission.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
@@ -10,6 +8,7 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { createStuckSweepStatus, findingDedupTag, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { parseSessionName } from "../src/domain/session-name.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("#514 custody findings for a human decision", () => {
   const owner: HumanFragment = {
@@ -26,8 +25,7 @@ describe("#514 custody findings for a human decision", () => {
   let registeredHumans: HumanFragment[];
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     sent = [];
     logs = [];
     status = createStuckSweepStatus();
