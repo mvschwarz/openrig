@@ -1629,6 +1629,21 @@ describe("supported seat and queue integration", () => {
       expect(f.outbox.getById(staged.noticeId)!.tags).toEqual(["queue:wake-trigger:openrig"]);
     });
 
+    it("a scrubbed handoff notice written again from its record is held and folded, not typed, at queue-only, keeping its trigger tag", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" });
+      await f.guard.set("a", { mode: "queue-only" }, "human@test", "a person types here");
+      const staged = await stagedNotice(f, "unrelated-newer");
+      await staged.scrub();
+      await f.repo.drainPendingWakeIntents();
+      // OpenRig's own routine notice is not typed at this level; had the rebuild lost its tag, it would be read as an agent's wake.
+      expect(f.submissions).toEqual([]);
+      expect(f.writes).toEqual([]);
+      // The rebuilt notice is current, so it is held and folded into the sender's other held message, with its text and tag.
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "retired", retirementReason: "coalesced into held-unrelated", tags: ["queue:wake-trigger:openrig"] });
+      expect(f.outbox.getById(staged.noticeId)!.body).toContain("qitem-successor-1");
+      expect(f.outbox.getById("held-unrelated")).toMatchObject({ deliveryState: "retained" });
+    });
+
     it("an obsolete wake admitted at a full quota by discounting its sender's earlier message is settled, not kept: the seat stays at 100", async () => {
       const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
       const target = f.guard.target("worker@test");
