@@ -54,7 +54,7 @@ const PASSED_ANSWER_HEADERS = ["content-type", "x-openrig-limit", "x-openrig-tru
  *  read per request; the channel carries it by name, untouched, and the machine never mints one. */
 export const DOOR_PASS_HEADER = "openrig-door-pass";
 /** What a reverse host's headers_file may set: the channel carries only the door's pass from it (the other carried names are the
- *  request's own), so readHostHeaders refuses any other name rather than letting it vanish on the way. */
+ *  request's own), so readHostHeaders leaves any other name out and says so in a warning, rather than letting it vanish unsaid. */
 export const REVERSE_HEADERS_CARRIED = ["Openrig-Door-Pass"] as const;
 /** Request headers a machine passes to its own daemon: the home's pairing token among them, as an http host would receive it, and a
  *  door's pass when the home's entry carries one. */

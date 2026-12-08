@@ -10,7 +10,11 @@ import { validateHeaderName, validateHeaderValue } from "node:http";
  *  own x-openrig-* identity headers at each forwarding boundary. */
 const REQUEST_OWNED = new Set(["authorization", "host", "content-type", "content-length"]);
 
-export type HostHeadersResult = { ok: true; headers: Record<string, string> } | { ok: false; detail: string };
+/** `ignored`: names the host's transport can't carry, left out (see headers_carried), each said once in the daemon's log. */
+export type HostHeadersResult = { ok: true; headers: Record<string, string>; ignored?: string[] } | { ok: false; detail: string };
+
+/** Left-out names already said, so a file read for every request warns once per name and line. */
+const warnedIgnored = new Set<string>();
 
 /** The extra headers a host entry names, or none. A named file that can't be read, holds no header, or has a line that
  *  isn't `Name: value` fails, as a configured bearer pointer that doesn't resolve fails: the request isn't sent without
@@ -24,6 +28,7 @@ export function readHostHeaders(host: { id: string; headers_file?: string; heade
   catch { return { ok: false, detail: `headers file ${file} not readable for host ${host.id}` }; }
   const headers: Record<string, string> = Object.create(null);
   const seen = new Set<string>();
+  let ignored: string[] | undefined;
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
@@ -37,17 +42,20 @@ export function readHostHeaders(host: { id: string; headers_file?: string; heade
     if (REQUEST_OWNED.has(lower) || lower.startsWith("x-openrig-")) {
       return { ok: false, detail: `headers file ${file} line ${i + 1} can't set ${name}: the request sets it (host ${host.id})` };
     }
-    // A host whose transport carries only some names (a reverse host's channel carries only the door's pass from this file): any
-    // other name would be dropped on the way and never arrive, so it's named here rather than sent nowhere.
-    if (host.headers_carried && !host.headers_carried.some((carried) => carried.toLowerCase() === lower)) {
-      return { ok: false, detail: `headers file ${file} line ${i + 1} sets ${name}, which doesn't reach host ${host.id}: its channel carries only ${host.headers_carried.join(", ")} from this file` };
-    }
     if (seen.has(lower)) return { ok: false, detail: `headers file ${file} names ${name} twice (host ${host.id})` };
     seen.add(lower);
+    // A host whose transport carries only some names (a reverse host's channel carries only the door's pass from this file): any
+    // other name would be dropped on the way, so it's left out and said, by file, line and name, while the rest still goes.
+    if (host.headers_carried && !host.headers_carried.some((carried) => carried.toLowerCase() === lower)) {
+      const note = `headers file ${file} line ${i + 1} sets ${name}, which doesn't reach host ${host.id}: its channel carries only ${host.headers_carried.join(", ")} from this file, so ${name} is left out`;
+      (ignored ??= []).push(note);
+      if (!warnedIgnored.has(note)) { warnedIgnored.add(note); console.warn(`warning: ${note}`); }
+      continue;
+    }
     headers[name] = match[2]!;
   }
   if (seen.size === 0) return { ok: false, detail: `headers file ${file} has no headers for host ${host.id}` };
-  return { ok: true, headers };
+  return { ok: true, headers, ...(ignored ? { ignored } : {}) };
 }
 
 /** Whether a headers file can be read by users other than its owner (group or other bits set), for a warning only: the

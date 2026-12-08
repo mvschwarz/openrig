@@ -805,7 +805,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const path = `${url.pathname.slice(at + marker.length)}${url.search}`;
     // A sign-in door in front of that machine's daemon: its pass from the entry's headers_file, read for this request, as the home's
     // read-through sends it (registryVia). readHostHeaders refuses request-owned names (authorization, x-openrig-*), so it never
-    // replaces the pairing token, and any name but the pass, which the channel would drop on the way.
+    // replaces the pairing token, and leaves out (with a warning) any name but the pass, which the channel would drop on the way.
     const extra = readHostHeaders({ id: entry.id, ...(entry.headers_file ? { headers_file: entry.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}) });
     if (!extra.ok) return c.json({ error: "headers", message: extra.detail }, 500);
     const headers: Record<string, string> = { ...extra.headers, ...(bearer.token ? { authorization: `Bearer ${bearer.token}` } : {}) };

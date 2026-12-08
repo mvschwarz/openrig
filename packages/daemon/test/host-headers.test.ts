@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { readHostHeaders, redirectWithHeaders } from "../src/domain/hosts/host-headers.js";
 import { remoteJsonRequest, remoteRawRequest } from "../src/domain/hosts/remote-daemon-http.js";
 import { remoteTerminalReach } from "../src/domain/hosts/remote-terminal.js";
@@ -49,14 +49,22 @@ describe("readHostHeaders: the headers file's grammar", () => {
     expect(result.detail).not.toContain(CANARY);
   });
 
-  it("a reverse host's file may set only what its channel carries, named by file, line and header, never the value; an http host keeps every header", () => {
-    const reverse = { id: "mini", headers_file: FILE, headers_carried: ["Openrig-Door-Pass"] };
-    expect(readHostHeaders(reverse, files("openrig-door-pass: p1\n"))).toEqual({ ok: true, headers: { "openrig-door-pass": "p1" } });
-    const refused = readHostHeaders(reverse, files(`Openrig-Door-Pass: p1\nX-Access-Token: ${CANARY}\n`));
-    expect(refused).toEqual({ ok: false,
-      detail: `headers file ${FILE} line 2 sets X-Access-Token, which doesn't reach host mini: its channel carries only Openrig-Door-Pass from this file` });
-    expect(JSON.stringify(refused)).not.toContain(CANARY);
-    expect(readHostHeaders({ id: "gw", headers_file: FILE }, files(`X-Access-Token: ${CANARY}\n`)).ok).toBe(true);
+  it("a reverse host's file still sends the door's pass; another name is left out and said once, by file, line and header, never the value; an http host keeps every header", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const reverse = { id: "mini", headers_file: FILE, headers_carried: ["Openrig-Door-Pass"] };
+      expect(readHostHeaders(reverse, files("openrig-door-pass: p1\n"))).toEqual({ ok: true, headers: { "openrig-door-pass": "p1" } });
+      const note = `headers file ${FILE} line 2 sets X-Access-Token, which doesn't reach host mini: its channel carries only Openrig-Door-Pass from this file, so X-Access-Token is left out`;
+      const kept = readHostHeaders(reverse, files(`Openrig-Door-Pass: p1\nX-Access-Token: ${CANARY}\n`));
+      expect(kept).toEqual({ ok: true, headers: { "Openrig-Door-Pass": "p1" }, ignored: [note] });
+      // Read again for the next request: the pass still goes, and the warning isn't repeated.
+      expect(readHostHeaders(reverse, files(`Openrig-Door-Pass: p1\nX-Access-Token: ${CANARY}\n`))).toEqual(kept);
+      expect(warn.mock.calls).toEqual([[`warning: ${note}`]]);
+      expect(JSON.stringify([kept, warn.mock.calls])).not.toContain(CANARY);
+      // With no pass in it, the file goes on as before this check: nothing the channel carries is sent, and nothing is refused.
+      expect(readHostHeaders(reverse, files(`X-Other: ${CANARY}\n`))).toMatchObject({ ok: true, headers: {} });
+      expect(readHostHeaders({ id: "gw", headers_file: FILE }, files(`X-Access-Token: ${CANARY}\n`)).ok).toBe(true);
+    } finally { warn.mockRestore(); }
   });
 
   it("a file it can't read fails, naming the path", () => {
