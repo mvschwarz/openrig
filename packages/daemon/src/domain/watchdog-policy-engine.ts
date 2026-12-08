@@ -568,8 +568,15 @@ export class WatchdogPolicyEngine {
       }
     }
     const requiredJob = job.requiresJobId ? this.jobsRepo.getById(job.requiresJobId) : null;
-    const requiredReceiptGenerationMatched = occupantGeneration !== null &&
-      requiredJob?.lastFiredGeneration === occupantGeneration;
+    // A count or floor prerequisite acts once per LAUNCH, so its receipt names the launch (`compactions:<key>`, `floor:<key>`),
+    // and an adoption with no launch, which mints a new generation, must not make it stale for a dependent. Other units
+    // keep the generation test. A real launch or handover changes the key, so an older receipt is stale again.
+    const requiredUnit = requiredJob?.thresholdCompactions != null ? "compactions" : requiredJob?.thresholdFloorTokens != null ? "floor" : null;
+    const requiredLaunchKey = requiredUnit ? (this.resolveCompactionReading?.(job.targetSession)?.launchKey ?? null) : null;
+    const requiredReceiptGenerationMatched = occupantGeneration !== null && (
+      requiredJob?.lastFiredGeneration === occupantGeneration ||
+      (requiredLaunchKey !== null && requiredJob?.lastFiredCondition === `${requiredUnit}:${requiredLaunchKey}`)
+    );
     const requiredFireMs = Date.parse(requiredJob?.lastFireAt ?? "");
     const receiptCutoffMs = Date.parse(receiptCutoffAt);
     const receiptPredatesBoundary = evaluationPassStartedAt === undefined

@@ -496,8 +496,9 @@ export class WatchdogJobsRepository {
 
   /**
    * Issue #4219 — what a count or floor condition reads for a seat: its current occupant's own compactions since launch,
-   * from the cached reader (the one reading path; nothing is counted here). The seat is found by session name, its runtime
-   * from the node. Null = the name resolves to no node (the policy treats it as unknown).
+   * from the cached reader (the one reading path; nothing is counted here). The seat is the node the name addresses (as the
+   * target generation resolves it, else the one external-CLI seat of that name), its runtime from the node.
+   * Null = the name resolves to no node (the policy treats it as unknown).
    */
   findCompactionConditionForSession(targetSession: string): CompactionCondition | null {
     // The node the name addresses, as the target generation resolves it (never the newest session row by name: an

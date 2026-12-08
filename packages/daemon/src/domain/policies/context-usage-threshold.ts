@@ -36,6 +36,19 @@ const UNREADABLE_DETAIL: Record<string, string> = {
   compaction_record_unavailable: "no compaction reading was available for this seat",
 };
 
+/** What a notice for an unknown count or floor reading promises, by what could recover the reason. "next": a new reading can
+ *  (a Pi seat starts reporting, a seat gets an occupant). "when": mixed (a missing table is an upgrade matter, a transient
+ *  failure recovers). "ifever": nothing in sight brings a reading (Codex's signal and a runtime that doesn't report compactions
+ *  have no reader), so it says only that the watch acts if one ever exists. A reason not listed promises nothing it can't keep. */
+const RECOVERY: Record<string, "next" | "when" | "ifever"> = {
+  codex_signal_not_confirmed: "ifever",
+  runtime_not_integrated: "ifever",
+  record_unavailable: "when",
+  pi_usage_facts_not_reported: "next",
+  no_live_occupant: "next",
+  compaction_record_unavailable: "next",
+};
+
 /** What a count or floor notice says about how fresh and how complete its reading is. */
 function compactionFacts(job: PolicyJob, floor: boolean, cond: Extract<CompactionCondition, { status: "known" }>): string {
   const parts = [
@@ -167,6 +180,11 @@ export function makeContextUsageThresholdPolicy(
             : unit === "floor" ? `${threshold}-token floor` : `${threshold}-token`;
           // A seat with no recorded OpenRig launch is not waiting on a reading: nothing it reports can become a count, so the
           // notice says what is missing and does not promise a next reading.
+          const recovery = compactionUnit ? RECOVERY[reason] ?? "when" : "next";
+          const promise = !compactionUnit ? "It acts on the next fresh sample."
+            : recovery === "next" ? "It acts on the next reading."
+            : recovery === "when" ? "It acts when a usable compaction reading exists."
+            : "It acts only if a usable compaction reading ever exists for this seat.";
           const noLaunch = compactionUnit && reason === "no_recorded_launch";
           return {
             action: "send",
@@ -175,7 +193,7 @@ export function makeContextUsageThresholdPolicy(
               ? `Context watch ${job.jobId} will not act on ${job.target.session}: count and floor watches need a recorded OpenRig launch of the seat, ` +
                 `and it has none (it was adopted or attached, not launched by OpenRig), so the ${level} threshold can't be checked. A token or percent watch reads its context use instead. This watch won't repeat this notice for this occupant.`
               : `Context watch ${job.jobId} can't read ${job.target.session}'s ${compactionUnit ? "compactions" : "context use"} (${detail}), so it can't tell ` +
-              `whether the ${level} threshold is reached. It acts on the next ${compactionUnit ? "reading" : "fresh sample"}. This watch won't repeat this notice for this occupant.`,
+              `whether the ${level} threshold is reached. ${promise} This watch won't repeat this notice for this occupant.`,
             notes: { ...notes, unreadable: reason },
             conditionReceipt: prefix + [...told, reason].sort().join(","),
             notice: true,
