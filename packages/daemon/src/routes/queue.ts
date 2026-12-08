@@ -30,7 +30,7 @@ import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, pushReceiptKind, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -1338,11 +1338,22 @@ export function queueRoutes(): Hono {
       // Otherwise the id is read as a local id, as before (and a replyTo on anything but a human update is refused).
       let unresolvedReplyTo: string | null = null;
       if (createSender !== null) {
+        // #4345 item 10: under this host's own id, a row there that is the other create's (a seat's for a relay, a relay's
+        // for a seat) is never this sender's item: an id that names only it maps to nothing here.
+        // An id this host holds anything under for itself (a row with this host as origin, or a receipt of either kind)
+        // that isn't this side's own item is the other side's, or can't be shown to be this side's: it maps to nothing.
+        // A row with no recorded sender that a seat's create takes (a local create here against it keeps the ordinary
+        // retry rule, decidePush) is the seat's reference too, as its create would read it.
+        const seatTakesRow = (id: string) => pushSender.provenLocal && itemOrigin(db, id) === null
+          && !!db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(id) && !rowCameFromAnotherHost(db, id);
+        const otherSide = (id: string) => createSender === getSelfHostId() && !seatTakesRow(id)
+          && (itemOrigin(db, id)?.senderHostId === createSender || holdsReceiptUnder(db, createSender, id));
         const mapped = (id: string) => {
           const own = senderLocalItem(db, id, createSender, pushSender.provenLocal);
           // A gone item links nothing. One gone from under the sender's own id (its pushed row a pull adopted, #4345) is the
           // erased case below: a replyTo on anything but a human update is still refused.
           if (own) return own.present ? own.localQitemId : own.localQitemId !== id || body.humanIntent === "update" ? null : id;
+          if (body.humanIntent === "update" && otherSide(id)) return null;
           return body.humanIntent === "update" && createSender !== getSelfHostId() && erasedFromSender(db, id, createSender) ? null : id;
         };
         if (typeof body.replyTo === "string" && body.replyTo) {
@@ -1352,7 +1363,10 @@ export function queueRoutes(): Hono {
         }
         // Lineage keeps the moved item's id even when it is gone here: never the other row that holds the sender's id.
         if (Array.isArray(body.chainOfRecord)) {
-          body.chainOfRecord = body.chainOfRecord.map((id) => typeof id === "string" ? senderLocalItem(db, id, createSender, pushSender.provenLocal)?.localQitemId ?? id : id);
+          // An id that names only the other create's row here is kept qualified by its sender (`pushed:<host>:<id>`), as a
+          // pull keeps an unmapped one, so no lineage check reads it as that row.
+          body.chainOfRecord = body.chainOfRecord.map((id) => typeof id === "string"
+            ? senderLocalItem(db, id, createSender, pushSender.provenLocal)?.localQitemId ?? (otherSide(id) ? `pushed:${createSender}:${id}` : id) : id);
         }
         if (unresolvedReplyTo) body.tags = [...(body.tags ?? []), `${REPLY_TO_UNRESOLVED_TAG}${unresolvedReplyTo}`];
       }
@@ -1433,7 +1447,7 @@ export function queueRoutes(): Hono {
             if (!samePushDecision(decidePush(getRepo(c).db, createId, pushSender), decided!)) throw new PushDecisionChanged();
             possibleDuplicateOf = decided!.kind === "as-is" || decided!.kind === "reassign" ? decided!.possibleDuplicateOf : [];
             if (decided!.kind === "reassign") {
-              recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest, new Date(), body.replyTo ?? null);
+              recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest, new Date(), body.replyTo ?? null, pushReceiptKind(pushSender));
             } else if (decided!.kind === "as-is" && createSender !== null) {
               const provenSender = (relayedBy && createSender === relayedBy) || createSender === mintedSender;
               recordItemOrigin(getRepo(c).db, createId, createSender, provenSender ? pushDigest
@@ -1447,6 +1461,11 @@ export function queueRoutes(): Hono {
           if (err instanceof PushDecisionChanged && attempt === 0) continue;
           if (err instanceof PushDecisionChanged) {
             throw new QueueRepositoryError("qitem_id_held", `qitem ${createId} changed hands while this create was saved; nothing was saved, retry it`, { qitemId: createId });
+          }
+          // #4345 item 10: today's rule refused the create against what was recorded before this host told a seat's create
+          // from a relay's under its id; the refusal says the match couldn't be checked.
+          if (err instanceof QueueRepositoryError && err.code === "qitem_id_reuse" && decision && "originUnchecked" in decision && decision.originUnchecked) {
+            throw new QueueRepositoryError(err.code, `${err.message}. ${originUncheckedMessage(createId!)}`, err.meta);
           }
           throw err;
         }
@@ -1501,9 +1520,9 @@ export function queueRoutes(): Hono {
           ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null,
         created === true && possibleDuplicateOf.length > 0 ? { code: "possible_duplicate", message: possibleDuplicateMessage(createId!, possibleDuplicateOf, finalId) } : null,
         possibleMatchOf.length > 0 ? { code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) } : null,
-        // #4345: a row under this host's own id from before its origin told a seat's create from a relayed one.
+        // #4345: a row or receipt under this host's own id from before it told a seat's create from a relayed one.
         decision && "originUnchecked" in decision && decision.originUnchecked
-          ? { code: "push_origin_unchecked", message: `The row ${createId} here was recorded under this host's id before this host told a seat's own create from one relayed under its id, so this create couldn't be checked against it. The usual rule for this host's id applied.` } : null,
+          ? { code: "push_origin_unchecked", message: originUncheckedMessage(createId!) } : null,
         // The item is here under another id than its sender's: say which, on the first delivery and on every retry.
         finalId !== createId && !(created === true && possibleDuplicateOf.length > 0)
           ? { code: "qitem_id_reassigned", message: reassignedMessage(createId!, finalId!, created === true) } : null,
