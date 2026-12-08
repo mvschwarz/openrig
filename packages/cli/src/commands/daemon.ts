@@ -358,13 +358,14 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           if (result.ok) {
             console.log(`Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
             for (const line of heldLines) console.log(line);
+          } else if (result.entrance) {
+            // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
+            // (first, since an earlier poll's reading is no longer known).
+            console.error(kernelEntranceMessage(result.entrance));
+            process.exitCode = 1;
           } else if (result.kernelState === "skipped") {
             // Skipped on purpose, so neither a timeout nor an auth problem: say why, and the way back.
             console.error(skippedKernelMessage(result.detail));
-            process.exitCode = 1;
-          } else if (result.entrance) {
-            // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout.
-            console.error(kernelEntranceMessage(result.entrance));
             process.exitCode = 1;
           } else {
             // Honest 3-part error per banked discipline.
