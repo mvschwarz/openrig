@@ -13,6 +13,8 @@ const REGISTRY = {
   hosts: [
     { id: "box2", transport: "http" as const, url: "http://box2.test:7433" },
     { id: "box3", transport: "ssh" as const, target: "box3.test" },
+    // STAGE: this relay doesn't type into founder-desk@ops on box4; other seats there are as before.
+    { id: "box4", transport: "http" as const, url: "http://box4.test:7433", typing_off: ["founder-desk@ops"] },
   ],
   pullReceivers: [],
 };
@@ -287,4 +289,35 @@ it.each([[401, "send"], [403, "send"], [401, "capture"], [403, "capture"]] as co
     await vi.advanceTimersByTimeAsync(60_001);
     expect(await pending).toMatchObject({ status: 502, data: { outcome: "auth-failed", remoteStatus: status } });
   } finally { finishBody?.(); vi.useRealTimers(); }
+});
+
+// STAGE (Root's O1, D2): a seat on that machine's typing_off list gets no direct typing from this relay, in any send form.
+it("refuses every form of send to a seat on that machine's typing_off list, sends nothing there, and doesn't echo the text", async () => {
+  for (const extra of [{}, { dangerouslyInteract: true, reason: "checking" }, { typeWithoutChecking: true }, { urgent: true, waitForIdleMs: 10 }]) {
+    const out = await send({ session: "founder-desk@ops", text: "private words", host: "box4", ...extra }, "dev-lead@lab");
+    expect(out).toMatchObject({ status: 403, data: { ok: false, error: "protected_target", host: "box4", session: "founder-desk@ops", sent: false } });
+    expect(out.data.detail).toContain("Nothing was sent");
+    expect(JSON.stringify(out.data)).not.toContain("private words");
+  }
+  // Unsigned, and with the seat name's own spacing, it's the same seat.
+  expect(await send({ session: " founder-desk@ops ", text: "private words", host: "box4" })).toMatchObject({ status: 403 });
+  expect(calls).toHaveLength(0);
+  expect(local.send).not.toHaveBeenCalled();
+});
+
+it("still sends to an unlisted seat on the same machine, and still captures a listed seat's screen", async () => {
+  const other = await send({ session: "dev-impl@lab", text: "hello", host: "box4" }, "dev-lead@lab");
+  expect(other).toMatchObject({ status: 200, data: { ok: true, outcome: "delivered" } });
+  answer = async () => json(200, { ok: true, content: "screen" });
+  const read = await capture({ session: "founder-desk@ops", host: "box4" });
+  expect(read).toMatchObject({ status: 200, data: { content: "screen", host: "box4" } });
+  expect(calls.map((c) => c.url)).toEqual(["http://box4.test:7433/api/transport/send", "http://box4.test:7433/api/transport/capture"]);
+});
+
+it("keeps the existing refusals of local-only options to another machine first, unchanged for a listed seat", async () => {
+  for (const extra of [{ submitOnly: true }, { deliveryId: "d-1" }]) {
+    const out = await send({ session: "founder-desk@ops", text: "hello", host: "box4", ...extra }, "dev-lead@lab");
+    expect(out).toMatchObject({ status: 400, data: { reason: "remote_send_unsupported_option" } });
+  }
+  expect(calls).toHaveLength(0);
 });

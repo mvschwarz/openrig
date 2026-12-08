@@ -395,6 +395,17 @@ describe("reverse channel: registry", () => {
     expect(projected.find((h) => h.id === "n")).not.toHaveProperty("headers_carried");
   });
 
+  it("projected for the home's own paths, a reverse host's typing_off goes with it, so the relay choice holds over its channel (STAGE)", () => {
+    const base = () => validateHostRegistry({ hosts: [
+      { id: "m", transport: "reverse", bearer_env: "T", typing_off: ["founder-desk@ops"] },
+      { id: "n", transport: "reverse", bearer_env: "T" },
+    ] }, "t");
+    const loaded = new ReverseChannelHub().registryVia(base)();
+    const projected = loaded.ok ? loaded.registry.hosts : [];
+    expect(projected.find((h) => h.id === "m")).toMatchObject({ transport: "http", typing_off: ["founder-desk@ops"] });
+    expect(projected.find((h) => h.id === "n")).not.toHaveProperty("typing_off");
+  });
+
   it("a registry rewrite (rig host add) keeps a reverse entry, and its id stays taken", () => {
     const path = join(mkdtempSync(join(tmpdir(), "reverse-reg-")), "hosts.yaml");
     writeFileSync(path, "hosts:\n  - id: mini\n    transport: reverse\n    bearer_env: MINI_LINK_TOKEN\n");

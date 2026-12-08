@@ -38,6 +38,11 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   // What a home sends a machine over its channel carries that machine's door pass, from the reverse entry's headers file.
   { label: "valid: reverse with headers_file (a sign-in door's pass for what the home sends it)", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "/tmp/m.headers" }] }, ok: true },
   { label: "invalid: reverse with an empty headers_file", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: " " }] }, ok: false },
+  // STAGE: the seats on that machine whose input this relay doesn't send.
+  { label: "valid: http with typing_off", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", typing_off: ["founder-desk@ops", "sre-admin@ops"] }] }, ok: true },
+  { label: "valid: reverse with typing_off", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", typing_off: ["founder-desk@ops"] }] }, ok: true },
+  { label: "invalid: typing_off that isn't a list", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", typing_off: "founder-desk@ops" }] }, ok: false },
+  { label: "invalid: typing_off with an empty seat name", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", typing_off: ["founder-desk@ops", " "] }] }, ok: false },
   { label: "valid: empty hosts array", parsed: { hosts: [] }, ok: true },
   { label: "invalid: not an object", parsed: "nope", ok: false },
   { label: "invalid: hosts not an array", parsed: { hosts: {} }, ok: false },
@@ -206,6 +211,46 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
 
     expect(cliRemoveHostEntry("vm-a", pathA).ok).toBe(true);
     expect(daemonRemoveHostEntry("vm-a", pathB).ok).toBe(true);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+  });
+
+  it("STAGE: typing_off is set, kept through an unrelated edit, and cleared the same way by both writers, on http and reverse entries", () => {
+    const pathA = join(dirA, "hosts.yaml");
+    const pathB = join(dirB, "hosts.yaml");
+    seedBoth(pathA, pathB);
+    const seats = (path: string, id: string) => {
+      const loaded = cliLoadHostRegistry(path);
+      if (!loaded.ok) throw new Error(loaded.error);
+      return [...loaded.registry.hosts, ...(loaded.registry.reverseHosts ?? [])].find((h) => h.id === id)?.typing_off;
+    };
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("h1", { typing_off: ["founder-desk@ops", " sre-admin@ops "] }, path).ok).toBe(true);
+      expect(update("h1", { notes: "an unrelated edit" }, path).ok).toBe(true);
+      expect(update("h1", { url: "http://h3:7433" }, path).ok).toBe(true);
+    }
+    expect(seats(pathA, "h1")).toEqual(["founder-desk@ops", "sre-admin@ops"]);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    writeFileSync(pathA, readFileSync(pathA, "utf8") + "  - id: mini\n    transport: reverse\n    bearer_env: MINI_T\n    typing_off: [founder-desk@ops]\n");
+    writeFileSync(pathB, readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("mini", { notes: "dials in" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("mini", { notes: "dials in" }, pathB).ok).toBe(true);
+    expect(seats(pathA, "mini")).toEqual(["founder-desk@ops"]);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    const refusedA = cliUpdateHostEntry("h1", { typing_off: "founder-desk@ops" }, pathA);
+    const refusedB = daemonUpdateHostEntry("h1", { typing_off: "founder-desk@ops" }, pathB);
+    expect(refusedA.ok).toBe(false);
+    expect(refusedB.ok).toBe(false);
+    const text = (r: object, dir: string) => ((r as { error?: string }).error ?? "").split(dir).join("<dir>");
+    expect(text(refusedB, dirB)).toBe(text(refusedA, dirA));
+    expect(text(refusedA, dirA)).toContain("typing_off: must be a list");
+
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("h1", { typing_off: "" }, path).ok).toBe(true);
+      expect(update("mini", { typing_off: "" }, path).ok).toBe(true);
+    }
+    expect(readFileSync(pathA, "utf8")).not.toContain("typing_off");
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
   });
 
