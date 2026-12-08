@@ -130,11 +130,11 @@ Count and floor watches (context-usage-threshold; off unless you register one):
   --threshold-compactions N: the watched seat's current occupant has had N compactions the daemon observed (its own, since
     its launch; a lower bound, and unknown for runtimes that don't report them). --threshold-floor-tokens N: the first
     context reading after its latest compaction is N absolute tokens or more (may include restore work; unknown until
-    that reading exists). Each acts once per occupant, sends a notice (or the spec's continuity_action, if the spec
-    declares one) and is armed again for the next occupant after a handover. Register it from the owner or orchestrator
+    that reading exists). Each acts once per occupant (a notice not yet delivered is tried again on each scan), sends a notice and, if the spec
+    declares a continuity_action, runs that first, and is armed again for the next occupant after a handover. Register it from the owner or orchestrator
     seat: a watch registered by the watched seat itself ends at that seat's handover.
     A seat adopted or attached without a recorded OpenRig launch (never launched or handed over by OpenRig) has no launch to count
-    from: the watch tells it so once and does not act (an OpenRig launch followed by an adoption counts from that launch).
+    from: the watch tells it so once per occupant and does not act (an OpenRig launch followed by an adoption counts from that launch).
     A watch registered after N is already reached fires on its first scan. Registering again makes a new watch with no
     memory of the old one's notice, and rig watchdog update changes a watch's message and interval, not its unit or its spec.
 
