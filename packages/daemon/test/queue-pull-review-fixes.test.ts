@@ -1238,6 +1238,89 @@ describe("one item across push and pull: identity is the sending daemon and its 
       });
     });
 
+    // #4658 review (7510125911): an older receipt beside a relay's row adds no refusal, and a lost create's read-back never
+    // confirms from the other create's row or from a record from before the two were told apart.
+    describe("what an older receipt and a lost create's read-back keep", () => {
+      // A relay's row under the id, and its retry that an earlier build moved to a new id, with a receipt without a kind.
+      const legacyMovedRelay = async (id: string) => {
+        expect((await relayed(id)).status).toBe(201);
+        const digest = (laptop.db.prepare("SELECT digest FROM queue_item_origins WHERE qitem_id = ?").get(id) as { digest: string }).digest;
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        const moved = (await (await relayed(id)).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = ? WHERE qitem_id = ?").run(digest, id);
+        unkindAll(id);
+        return moved.qitemId;
+      };
+
+      it.each([["erased", true], ["missing", false]] as const)(
+        "a seat's create beside a relay's row and an older receipt without a kind whose item is %s keeps today's answer, with the note",
+        async (_label, erase) => {
+          const id = `qitem-self-legacy-relay-${erase ? "erased" : "missing"}`;
+          const moved = await legacyMovedRelay(id);
+          if (erase) await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: moved, action: "delete" }] } });
+          else laptop.db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(moved);
+          const before = rows();
+          // Today's answer is the ordinary retry rule against the row under the id: other work there is refused as reuse.
+          const res = await local(id);
+          expect(res.status).toBe(409);
+          const out = (await res.json()) as { error: string; message: string };
+          expect(out.error).toBe("qitem_id_reuse");
+          expect(out.message).toContain("couldn't be checked");
+          expect(laptop.repo.getById(id)?.body).toBe("relayed work");
+          expect(rows()).toBe(before);
+        },
+      );
+
+      it("a seat's reply beside that relay's row and older receipt goes where its create goes: the row under the id", async () => {
+        const id = "qitem-self-legacy-relay-reply";
+        const moved = await legacyMovedRelay(id);
+        const res = await localCreate(`${id}-r`, { "X-OpenRig-Session": "orch@rig-a" }, { destinationSession: "human-founder@external", humanIntent: "update",
+          summary: "Status", evidenceRef: "/proof.md", body: "a reply", replyTo: id });
+        expect(res.status).toBe(201);
+        const reply = (await res.json()) as { replyTo: string | null };
+        expect(reply.replyTo).toBe(id);
+        expect(reply.replyTo).not.toBe(moved);
+      });
+
+      const readBack = (id: string, side?: string) => as("host-laptop", () => laptop.app.request(
+        `/api/queue/by-sender/${id}?sender=host-laptop${side === undefined ? "" : `&side=${side}`}`, {}, LOCAL));
+
+      it("a lost seat create isn't confirmed from a relay's row, nor a lost relay create from a seat's row", async () => {
+        expect((await relayed("qitem-rb-relay-only")).status).toBe(201);
+        expect((await local("qitem-rb-seat-only")).status).toBe(201);
+        for (const [id, other, own] of [["qitem-rb-relay-only", "seat", "relay"], ["qitem-rb-seat-only", "relay", "seat"]] as const) {
+          const refused = await readBack(id, other);
+          expect(refused.status).toBe(404);
+          expect(await refused.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "other-side" });
+          const mine = await readBack(id, own);
+          expect(mine.status).toBe(200);
+          expect(await mine.json()).toMatchObject({ qitemId: id, senderQitemId: id });
+        }
+      });
+
+      it("a read-back for either side never confirms from a record from before the two creates were told apart", async () => {
+        expect((await local("qitem-rb-unknown-row")).status).toBe(201);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run("qitem-rb-unknown-row");
+        await legacyMovedRelay("qitem-rb-legacy-receipt");
+        for (const id of ["qitem-rb-unknown-row", "qitem-rb-legacy-receipt"]) {
+          for (const side of ["seat", "relay"]) {
+            const res = await readBack(id, side);
+            expect(res.status).toBe(404);
+            expect(await res.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "unchecked" });
+          }
+        }
+      });
+
+      it("a read-back that names no side answers as before; an unknown side is refused", async () => {
+        expect((await relayed("qitem-rb-no-side")).status).toBe(201);
+        const res = await readBack("qitem-rb-no-side");
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ qitemId: "qitem-rb-no-side" });
+        expect((await readBack("qitem-rb-no-side", "both")).status).toBe(400);
+      });
+    });
+
     it("a seat's own row with no origin digest (an older build's) keeps today's rule for the seat's retry, and says so", async () => {
       const id = "qitem-self-seat-unknown";
       expect((await local(id)).status).toBe(201);

@@ -944,7 +944,10 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       : null;
     let own: { status: number; data?: Record<string, unknown> };
     try {
-      own = await target.reader.get<Record<string, unknown>>(`/api/queue/by-sender/${encodeURIComponent(qitemId)}?sender=${encodeURIComponent(noRecordedSender === null ? sender! : sessionHost ?? sender ?? "unknown")}`, target.options);
+      // #4345 item 10: which create this was, as the receiving daemon tells them apart under its own host id: a create
+      // this CLI's own daemon took from its seat is a seat's; one forwarded to another host is relayed there.
+      const side = target.remote ? "relay" : "seat";
+      own = await target.reader.get<Record<string, unknown>>(`/api/queue/by-sender/${encodeURIComponent(qitemId)}?sender=${encodeURIComponent(noRecordedSender === null ? sender! : sessionHost ?? sender ?? "unknown")}&side=${side}`, target.options);
     } catch (err) {
       if (!(err instanceof DaemonResponseError)) throw err;
       // Only the plain-text 404 a daemon from before the route answers says the route is missing. An unreadable answer
@@ -990,6 +993,10 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
     // its relay header, say) and any other.
     if (heldBy === "sender-unrecorded" || heldBy === "cross-host-unrecorded") mayDeliverAgain = true;
     if (heldBy === "none") return unknown(`No row for ${qitemId} from this sender${where} yet (read back once); it may still commit.`);
+    // #4345 item 10: under the receiving host's own id, the row there is the other create's (a seat's or a relayed one), or
+    // was recorded before that host told them apart: neither is shown to be this create.
+    if (heldBy === "other-side") return unknown(`No row for ${qitemId} from this create's side${where} can be shown: the row with this ID there is the other create's under that host's own ID (a seat's or a relayed one), not this create. Don't reuse this ID for other work.`);
+    if (heldBy === "unchecked") return unknown(`The item for ${qitemId}${where} was recorded before that host told a seat's create from a relayed one, so it can't be shown to be this create. Don't reuse this ID for other work.`);
     return unknown(`No row for ${qitemId} from this sender${where} can be shown: a row with this ID there is ${heldBy === "another-sender" ? "another sender's work" : "work whose sender wasn't recorded"}, not shown to be this create. Don't reuse this ID for other work.`);
   } catch (err) {
     return unknown(`Reading row ${qitemId}${where} back didn't answer (${(err as Error).message}).`);

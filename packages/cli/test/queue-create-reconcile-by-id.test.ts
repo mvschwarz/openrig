@@ -246,7 +246,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
   // #3269: the destination may keep this create under its own id, when another sender's work holds this one there.
   describe("a create the destination keeps under its own id", () => {
     const MOVED = "qitem-20261201120000-fedcba9876543210";
-    const BY_SENDER = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a`;
+    const BY_SENDER = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a&side=relay`;
     const bySenderCalls = (calls: Call[]) => calls.filter((c) => c.method === "get" && c.path.startsWith(`/api/queue/by-sender/${ID}`));
     beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
 
@@ -334,13 +334,34 @@ describe("a queue create that got no answer is read back once by its ID", () => 
   it("a local create whose daemon's host id can't be read stays unknown, even with an equal row under the id", async () => {
     const { calls, error } = await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], {
       [`${LOCAL}/healthz`]: { status: 503, data: {} },
-      [`${LOCAL}/api/queue/by-sender/${ID}?sender=unknown`]: { status: 404, data: { error: "qitem_not_found", rowUnderId: "sender-unrecorded" } },
+      [`${LOCAL}/api/queue/by-sender/${ID}?sender=unknown&side=seat`]: { status: 404, data: { error: "qitem_not_found", rowUnderId: "sender-unrecorded" } },
       [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: ROW },
     });
     expect(error).not.toBeNull();
     expect(plainReads(calls)).toHaveLength(0);
     const all = stderr.join("\n");
     expect(all).toContain("This CLI couldn't read this daemon's host id, so it can't name this create's sender");
+    expect(all).not.toContain("committed after all");
+  });
+
+  // #4658 review: a lost create is read back for its own side (a create this CLI's own daemon took from its seat is a seat's),
+  // and the daemon's row under its own host id that is the other create's, or was recorded before the two were told apart,
+  // never confirms it, even with equal content.
+  it.each([
+    ["other-side", "the row with this ID there is the other create's under that host's own ID"],
+    ["unchecked", "was recorded before that host told a seat's create from a relayed one"],
+  ])("a lost local create read back as %s stays unknown, with the same-ID retry", async (rowUnderId, text) => {
+    const READ = `/api/queue/by-sender/${ID}?sender=host-a&side=seat`;
+    const { calls, error } = await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], {
+      [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+      [`${LOCAL}${READ}`]: { status: 404, data: { error: "qitem_not_found", rowUnderId } },
+      [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: ROW },
+    });
+    expect(error).not.toBeNull();
+    expect(calls.filter((c) => c.method === "get" && c.path.startsWith(`/api/queue/by-sender/${ID}`)).map((c) => c.path)).toEqual([READ]);
+    const all = stderr.join("\n");
+    expect(all).toContain(text);
+    expect(all).toContain(`Retry with the same --id '${ID}'.`);
     expect(all).not.toContain("committed after all");
   });
 
@@ -410,7 +431,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
   // write: the by-sender route names this sender's item, and every field this create sent that the daemon stores
   // unchanged is equal. Every other answer leaves the outcome unknown, with the retry by the same id.
   describe("read-back after a lost create: every answer shape", () => {
-    const BY_SENDER_READ = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a`;
+    const BY_SENDER_READ = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a&side=relay`;
     const SENT = { ...REMOTE_ROW, summary: "s", priority: "routine", senderQitemId: ID };
     beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
     // #4345: the receiver's own answer that the row has no recorded sender (a request relayed by a proxy to this home's own
@@ -470,7 +491,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
 
   // #3269 (advisor-lead, round 5): the compared fields are derived from the request this CLI sends, never listed by hand.
   describe("every field the create request sends that the daemon stores unchanged is compared", () => {
-    const BY_SENDER_READ = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a`;
+    const BY_SENDER_READ = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a&side=relay`;
     const EXTRA = ["--priority", "urgent", "--tier", "deep", "--expires-at", "2026-12-31T00:00:00.000Z"];
     beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
     const lostAnswer = (answer: Reply) => run("dev@rig-b@vps-b", [FORWARD_UNKNOWN],
