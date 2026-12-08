@@ -2921,6 +2921,31 @@ describe("SeatHandoverService", () => {
       expect(latest(node.id)).toMatchObject({ resume_type: "community:synth", resume_token: "chat-late", resume_provenance: "launcher" });
     });
 
+    it.each([
+      ["the successor's own record", "synth", "chat-late"],
+      ["a record naming another harness", "other", null],
+    ] as const)("reads %s, written after the launch wait, into the handover's snapshot only when it's the attempt's (#4551)", async (_case, harness, expected) => {
+      install(BASE + "launch_result: true\nresume: true\n");
+      const { rig, node } = seedHarnessSeat();
+      harnessTmux.sendShellCommand.mockImplementation(async (_session: string, _command: string, beforeInput?: () => void) => { beforeInput?.(); return { ok: true as const }; });
+      // The launcher names its conversation at its first prompt: after the launch wait, before the handover commits.
+      let written = false;
+      const sleep = async () => {
+        const command = harnessTmux.sendShellCommand.mock.calls[0]?.[1] as string | undefined;
+        if (written || !command) return;
+        fs.writeFileSync(/OPENRIG_LAUNCH_RESULT='([^']+)'/.exec(command)![1]!, JSON.stringify({ format: 1,
+          attempt: /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)![1], harness, nativeRef: "chat-late", producer: "synth-seat 1.0" }));
+        written = true;
+      };
+      const result = await harnessService(harnessAdapters({ launchResultRoot: undefined }), { sleep })
+        .handover({ seatRef: SEAT, reason: "replace occupant", source: "fresh" });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(written).toBe(true);
+      const snapshot = new SnapshotRepository(db).findLatestRestoreUsable(rig.id);
+      expect(snapshot?.kind).toBe("handover");
+      expect(snapshot?.data.sessions.filter(row => row.nodeId === node.id).at(-1)?.resumeToken ?? null).toBe(expected);
+    });
+
     it("keeps the hooks a plain preset declares: the successor's session records them as its launch read them", async () => {
       install(BASE + "names_conversation: true\nactivity_hooks: [Stop, PreToolUse]\n");
       const { node } = seedHarnessSeat();

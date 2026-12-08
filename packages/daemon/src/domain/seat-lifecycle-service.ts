@@ -2414,6 +2414,12 @@ export class SeatLifecycleService {
         resultWarnings = [...(warnings ?? []), `continuity policy was not armed for ${seat.logicalId}: ${(error as Error).message}`];
       }
     }
+    // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
+    // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
+    try {
+      const harness = communityHarnessOf(seatRecordedCommunityHarness(this.db, node.id), node.runtime);
+      if (harness) this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
+    } catch { /* the periodic refresh reads it later */ }
     // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
     // resume the conversation this launch replaced.
     try {

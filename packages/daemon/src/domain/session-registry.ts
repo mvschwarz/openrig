@@ -10,6 +10,7 @@ import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
 import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
+import { launchAttemptAt, readLaunchResult } from "./community-harness-launch-result.js";
 import type { SessionContinuity, SessionRecap } from "./native-session-history.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
@@ -902,6 +903,15 @@ export class SessionRegistry {
   recordLaunchResultFile(sessionId: string, file: string): void {
     if (sessionLaunchResultFileSelect(this.db, "sessions") === "NULL") return;
     this.db.prepare("UPDATE sessions SET launch_result_file = ? WHERE id = ?").run(file, sessionId);
+  }
+
+  /** #4551: this session's own late launcher record, read through the launch-result checks into an empty token only: the
+   *  snapshot refresher's read, and a handover's or fresh launch's before its snapshot. False when there's no record file,
+   *  the record is another attempt's or another harness's, or the session already has a token. */
+  fillLateLaunchRecord(sessionId: string, harness: string): boolean {
+    const file = this.getLaunchResultFile(sessionId);
+    const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
+    return read?.ok === true && this.fillLauncherReportedToken(sessionId, `community:${harness}`, read.nativeRef);
   }
 
   /** The launch result file kept for this session, or null. */
