@@ -1009,6 +1009,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         if (!sent.ok) { console.error(`cannot pair: ${sent.detail}`); process.exitCode = 1; return; }
         const res = await httpPost(`${targetBase}/api/hosts/pair-request`, {
           requester: `${userInfo().username}@${osHostname()}`,
+          // Shown to the target's person as this side's own description.
+          machine: osHostname(),
+          platform: process.platform,
           ...(opts.human ? { human: opts.human } : {}),
           timeoutMs,
         }, sent.headers, headersFile ? "manual" : undefined);

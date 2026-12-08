@@ -109,6 +109,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** A registered machine whose seat this send is for (Talk): this daemon sends it there as `rig send --host` would.
        *  Absent, or naming this machine, it's an ordinary local send. */
       host?: string;
+      /** The sending client shows the sender this seat's conversation (Talk reads it back), so an answer there reaches
+       *  them. Set by that client, carried with a host send, and read with fromAnotherHost by the receiving machine. */
+      readsBack?: boolean;
     }>();
 
     let expectedIdentity: ExpectedConversation | undefined;
@@ -195,7 +198,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
-        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true }, talkDeps(c));
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 
@@ -261,7 +264,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // A message from another machine: its reply line was rendered there. When this machine knows it has no route for
     // the command that line shows, only that line changes to say so (reply-route-hint.ts); the rest is delivered as sent.
     const text = correctReplyRouteHint({
-      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, selfHostId: getSelfHostId(),
+      text: body.text ?? "", exactText, sender: derivedActor, fromAnotherHost: body.fromAnotherHost, readsBack: body.readsBack === true, selfHostId: getSelfHostId(),
       loadRegistry: (c.get("hostRegistryLoader" as never) as (() => HostRegistryLoadResult) | undefined) ?? loadHostRegistry,
       loadBindings: (c.get("hostBindingsLoader" as never) as (() => LearnedHostBindingsFile) | undefined) ?? loadLearnedHostBindings,
     });
