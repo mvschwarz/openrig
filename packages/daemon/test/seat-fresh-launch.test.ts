@@ -14,6 +14,9 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
+import { refreshRigClaudeManagedBlockFile } from "../src/domain/claude-managed-block-source.js";
+import { recordedGuidanceFile } from "../src/domain/restore-guidance.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
@@ -515,6 +518,40 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     delivery.mockClear();
     expect((await service.continueStartup(seat.sessionName)).ok).toBe(false);
     expect(delivery).not.toHaveBeenCalled();
+  });
+
+  it("#4547: a continuation keeps the Claude file its conversation was launched with after another launch changed the rig's setting", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "continue-claude-file-"));
+    try {
+      const seat = seedSeat({ cwd: root });
+      const specPath = path.join(root, "rig.yaml");
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\n`);
+      const bootstraps = new BootstrapRepository(db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId: seat.rig.id });
+      adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+
+      // Another seat's fresh launch applies the edited spec: the rig now names CLAUDE.local.md, and this seat is pinned.
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\nmanaged_blocks:\n  claude-code: CLAUDE.local.md\n`);
+      expect(refreshRigClaudeManagedBlockFile(rigRepo, seat.rig.id)).toEqual({ file: "CLAUDE.local.md" });
+      const pin = path.join(root, "CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      adapter.checkReady = async () => ({ ready: true });
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      // A real fresh launch still takes the rig's current file, and its context follows the rig setting again.
+      delivery.mockClear();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(true);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("continues a fresh occupant once when another pending event for it arrives during the readiness check", async () => {

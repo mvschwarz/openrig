@@ -499,10 +499,11 @@ export class StartupOrchestrator {
     // and reads the file already written in its cwd.
     // #4547: a fresh Claude launch (`rig seat launch --fresh`, a restore that doesn't resume natively) takes the
     // destination from the rig's spec as it is now, unless its caller already resolved it (an added member, whose
-    // conflict check used it). A resume keeps the rig's saved destination.
+    // conflict check used it). A resume, or a continuation of a conversation already started (`rig seat continue`),
+    // keeps the destination it was launched with: its caller passes the seat's pin, else the rig's saved destination.
     const rigRepo = new RigRepository(this.db);
     input = { ...input, binding: { ...input.binding, nonInterruptive: rigRepo.getRigNonInterruptive(input.rigId) } };
-    const freshClaudeLaunch = input.adapter.runtime === "claude-code" && !input.resumeToken && !input.forkSource;
+    const freshClaudeLaunch = input.adapter.runtime === "claude-code" && !input.resumeToken && !input.forkSource && !input.skipHarnessLaunch;
     let claudeManagedBlockFile = input.binding.claudeManagedBlockFile;
     if (!claudeManagedBlockFile && freshClaudeLaunch) {
       const refreshed = refreshRigClaudeManagedBlockFile(rigRepo, input.rigId);
