@@ -3000,6 +3000,25 @@ describe("StartupOrchestrator", () => {
       expect((result.warnings ?? []).filter(w => w.includes("earlier-session recap"))).toEqual([]);
     });
 
+    it("says a fresh start was made when that fresh start fails, and only then", async () => {
+      const note = "its runtime found no conversation to resume, so a fresh start was made instead, and it failed.";
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>()
+        .mockResolvedValueOnce(missing).mockResolvedValueOnce({ ok: false, error: "fresh launch failed" });
+      const failed = await createOrchestrator().startNode(makeInput(seed, {
+        isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), freshOnMissingConversation: freshInputs,
+      }));
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(failed.ok).toBe(false);
+      expect(failed).not.toHaveProperty("freshAfterMissingConversation");
+      expect((failed.warnings ?? []).filter(w => w.includes(note))).toHaveLength(1);
+      // A fresh start that completes carries its own marker, and restore says it started fresh; this note isn't added.
+      const { result } = await start(missing, true);
+      expect(result).toMatchObject({ ok: true, freshAfterMissingConversation: true });
+      expect((result.warnings ?? []).filter(w => w.includes(note))).toEqual([]);
+    });
+
     // Thread AqoHq: the fresh start runs in the fresh-start context, not the restore it began as, so an action that applies
     // only to a fresh start, or isn't idempotent, still runs.
     it("runs the fresh start as a fresh start: fresh-only and non-idempotent actions run", async () => {
