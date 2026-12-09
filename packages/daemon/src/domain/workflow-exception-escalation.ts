@@ -25,6 +25,7 @@ import { QueueRepositoryError, type QueueRepository } from "./queue-repository.j
 import type { WorkflowDeadlineVerdict } from "./workflow-deadline.js";
 import {
   classifyDeadlineVerdict,
+  WORKFLOW_EXCEPTION_TAG_ROWS,
   workflowExceptionTags,
   type WorkflowExceptionClass,
 } from "./workflow-exception.js";
@@ -84,9 +85,8 @@ export function makeEnsureStuckExceptionItem(deps: StuckExceptionDeps): EnsureSt
     // Modern rows were already resolved through the current source episode above.
     const open = deps.db
       .prepare(
-        // The LIKE is migration 216's index condition, so the exact tag tests below read only the rows that index lists.
         `SELECT qitem_id, destination_session FROM queue_items
-         WHERE tags LIKE '%"workflow-exception"%' AND json_valid(tags)
+         WHERE ${WORKFLOW_EXCEPTION_TAG_ROWS} AND json_valid(tags)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
            AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)

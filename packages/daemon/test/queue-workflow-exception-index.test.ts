@@ -14,7 +14,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { runWorkflowBootSweep } from "../src/domain/workflow-boot-sweep.js";
-import { makeEnsureStuckExceptionItem } from "../src/domain/workflow-exception-escalation.js";
+import { makeEnsureStuckExceptionItem, type EnsureStuckExceptionResult } from "../src/domain/workflow-exception-escalation.js";
 import { WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS } from "../src/domain/workflow-deadline.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -47,6 +47,9 @@ describe("the workflow exception reads cover only rows tagged workflow-exception
   let queueRepo: QueueRepository;
   let runtime: WorkflowRuntime;
   let instanceId: string;
+  let workflowName: string;
+  let packetId: string;
+  let ensured: EnsureStuckExceptionResult[];
   let sweep: () => ReturnType<typeof runWorkflowBootSweep>;
 
   beforeEach(async () => {
@@ -62,13 +65,30 @@ describe("the workflow exception reads cover only rows tagged workflow-exception
     writeFileSync(specPath, SPEC);
     const inst = await runtime.instantiate({ specPath, rootObjective: "stuck walk", createdBySession: "ops@rig" });
     instanceId = inst.instance.instanceId;
+    workflowName = inst.instance.workflowName;
+    packetId = inst.instance.currentFrontier[0]!;
     // The never-claimed packet is past the stuck threshold, so a sweep finds it overdue.
     db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?")
-      .run(new Date(Date.now() - (WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS + 3600) * 1000).toISOString(), inst.instance.currentFrontier[0]!);
+      .run(new Date(Date.now() - (WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS + 3600) * 1000).toISOString(), packetId);
     const watchdogJobsRepo = new WatchdogJobsRepository(db);
+    ensured = [];
     sweep = () => runWorkflowBootSweep({ instanceStore: runtime.instanceStore, queueRepo, watchdogJobsRepo,
-      ensureStuckExceptionItem: ensurer, reconcileStuckExceptions: () => runtime.reconcileStuckExceptions() });
+      ensureStuckExceptionItem: async (input) => { const result = await ensurer(input); ensured.push(result); return result; },
+      reconcileStuckExceptions: () => runtime.reconcileStuckExceptions() });
   });
+
+  /** A row created with `tags`, its JSON text then rewritten to spell `workflow-exception` with a JSON escape when
+   *  `escaped`, as any valid JSON writer may; the decoded tags are the same either way. */
+  async function tagged(tags: string[], escaped: boolean): Promise<string> {
+    const row = await queueRepo.create({ sourceSession: "ops@rig", destinationSession: "orch-lead@rig", body: "row", tags, nudge: false });
+    if (escaped) {
+      const text = JSON.stringify(tags).replace('"workflow-exception"', '"workflow\\u002dexception"');
+      expect(text).toContain("\\u002d");
+      db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(text, row.qitemId);
+      expect(queueRepo.getById(row.qitemId)!.tags).toEqual(tags);
+    }
+    return row.qitemId;
+  }
   afterEach(() => { db.close(); rmSync(tmp, { recursive: true, force: true }); });
 
   /** The statements `run` prepares, as they run. */
@@ -121,4 +141,27 @@ describe("the workflow exception reads cover only rows tagged workflow-exception
     expect((await sweep()).exceptionItemsCreated).toBe(0);
     expect(runtime.exceptionObligations(instanceId)).toHaveLength(1);
   });
+
+  it("an obligation whose tags spell workflow-exception with a JSON escape is still the instance's", async () => {
+    const escaped = await tagged(["workflow-exception", `instance:${instanceId}`], true);
+    const plain = await tagged(["workflow-exception", `instance:${instanceId}`], false);
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run("2026-01-01T00:00:00.000Z", escaped);
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run("2026-01-02T00:00:00.000Z", plain);
+    expect(runtime.exceptionObligations(instanceId).map((o) => o.qitemId)).toEqual([escaped, plain]);
+  });
+
+  // A historical occurrence item carries no recovery-for: tag, so findQueueRecovery passes it by and only the
+  // occurrence read can find it.
+  for (const escaped of [false, true]) {
+    for (const closed of [false, true]) {
+      it(`an overdue packet reuses a historical ${closed ? "closed" : "open"} occurrence item${escaped ? " whose tags escape workflow-exception" : ""}`, async () => {
+        const historical = await tagged(["workflow-exception", `workflow:${workflowName}`, `instance:${instanceId}`,
+          "exception:stuck_overdue", `occurrence:${packetId}`], escaped);
+        if (closed) queueRepo.update({ qitemId: historical, actorSession: "orch-lead@rig", state: "done", closureReason: "no-follow-on" } as never);
+        expect((await sweep()).exceptionItemsCreated).toBe(0);
+        expect(ensured).toEqual([{ outcome: "deduped", qitemId: historical }]);
+        expect(runtime.exceptionObligations(instanceId).map((o) => o.qitemId)).toEqual([historical]);
+      });
+    }
+  }
 });
