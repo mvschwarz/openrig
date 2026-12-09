@@ -451,7 +451,9 @@ describe("OMP RPC lifecycle", () => {
     core.handlePiLine(JSON.stringify({ type: "agent_end", isTerminal: true, messages: [failed] }));
     expect(mirror).toContain("[omp-runner] ERROR 401 authentication_error: API key is invalid.");
     expect(mirror.filter((line) => line.startsWith("[omp-runner] ERROR"))).toHaveLength(1);
-    expect(activity.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    // The turn-result report the runner posts for its ended turn follows the Notification; these assertions
+    // pin the newest HOOK post (a Stop must not replace the alert).
+    expect(activity.filter((event) => event.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
     // One alert for one failure: the Stop is dropped, not replaced.
     expect(activity.filter((event) => event.subtype === "runtime_error")).toHaveLength(1);
     expect(activity.filter((event) => event.hookEvent === "Stop")).toHaveLength(0);
@@ -496,7 +498,7 @@ describe("OMP RPC lifecycle", () => {
     core.handlePiLine(JSON.stringify({ type: "turn_end", message: { role: "assistant", stopReason: "error", errorStatus: 529 } }));
     core.handlePiLine(JSON.stringify({ type: "extension_ui_request", id: "approve-1", method: "confirm" }));
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
-    expect(activity.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "permission_prompt" });
+    expect(activity.filter((event) => event.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "permission_prompt" });
   });
 
   it("does not clear an earlier untyped or auth failure on a later transient error", () => {
@@ -505,7 +507,7 @@ describe("OMP RPC lifecycle", () => {
       type: "turn_end", message: { role: "assistant", stopReason: "error", errorStatus },
     }));
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
-    expect(activity.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    expect(activity.filter((event) => event.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
   });
 
   it("reports a model error carried only on turn_end, once per turn", () => {
@@ -517,7 +519,7 @@ describe("OMP RPC lifecycle", () => {
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
     expect(mirror).toContain("[omp-runner] ERROR 529 overloaded");
     expect(activity.filter((event) => event.subtype === "runtime_error")).toHaveLength(1);
-    expect(activity.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    expect(activity.filter((event) => event.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
     // A later turn failing again is a new failure and alerts again.
     core.handlePiLine(JSON.stringify({ type: "agent_start" }));
     core.handlePiLine(JSON.stringify({ type: "turn_start" }));
@@ -571,7 +573,7 @@ describe("OMP RPC lifecycle", () => {
     core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "provider unavailable" } }));
     core.handlePiLine(JSON.stringify({ type: "extension_ui_request", method: "confirm", id: "after-error" }));
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
-    expect(activity.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    expect(activity.filter((event) => event.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
     expect(activity.filter((event) => event.hookEvent === "Notification")).toHaveLength(1);
   });
 
