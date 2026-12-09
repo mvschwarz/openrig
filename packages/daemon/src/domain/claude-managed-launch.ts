@@ -528,7 +528,9 @@ export class ClaudeManagedLaunch {
           .filter(key => !boundNames.has(nativeName(key)));
         const terminalNames = [...PANE_TERMINAL_KEYS, "EDITOR", "VISUAL", ...SEAT_PROXY_CA_ENV_VARS];
         const allowedLaunchEnv = Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !isCredentialKey(key)));
-        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames);
+        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames,
+          // A terminal, proxy or CA name the seat selected stays even when empty, as `otherwise` keeps it on POSIX.
+          selectedKeys);
       }
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
       const keep = [...selectedKeys, ...terminalKeys, "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
