@@ -15,7 +15,7 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: ["test/setup.ts"],
     css: true,
-    // Vitest 5 Doctor measured this suite at 12.9 s on vmThreads against 21.0 s on isolated threads. Keep isolation on:
+    // Vitest 5 Doctor measured this suite at 12.9 s on vmThreads against 21.0 s on isolated forks. Keep isolation on:
     // vitest doctor showed that disabling it fails this suite.
     pool: "vmThreads",
     isolate: true,
