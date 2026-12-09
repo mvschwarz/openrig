@@ -60,8 +60,12 @@ how far down the list they go.
 | **High-context** | orchestrators, planners, advisors, leads: any seat that makes product, scope or routing decisions | Tier 1 and Tier 2, to about **200k** of real context |
 
 The tiers are **real context added by the restore**, on top of what the compaction summary leaves (about 60k).
-These budgets assume a context window of about 1M tokens; on a smaller window, scale them to about 10% and
-20% of it. File size is a poor guide to that cost: in OpenRig's own runs, real context grew 1.7 to 2 times the bytes ÷ 4 estimate,
+All budgets and ranked-list targets in this skill use a 1M-token reference window. Scale them from the
+**effective compaction window**, the smaller of the model's context window and the configured compaction
+threshold: default and high-context reads are about 10% and 20% of that window. For example, a seat that
+compacts at 750k gets about **75k / 150k added reads**, plus its inherited summary, even if the model reports 1M.
+Scale the bytes ÷ 4 targets by the same factor. File size is a poor guide to that cost: in OpenRig's own runs,
+real context grew 1.7 to 2 times the bytes ÷ 4 estimate,
 because of line numbers on reads, tool output and your own reasoning. So rank to about **50k of bytes ÷ 4 for
 Tier 1** and about **100k for Tier 2**, and check real usage at each checkpoint with
 `rig compact-plan --json` (your seat's `estimatedUsedTokens`).
