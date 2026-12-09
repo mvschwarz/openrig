@@ -28,7 +28,25 @@ node scripts/shard-balancing/plan.mjs /tmp/daemon-discovered.json "$cache" \
   2026-12-08T23:37:00Z '<fingerprint from an accepted run>' > weighted-plan.json
 ```
 
-The offline planner always uses the current checkout as its reference; it falls back to native if that checkout's configuration does not match the cached evidence. To reproduce the snapshot's weighted plan, run discovery at `07f7a2bc3` and invoke `plan.mjs` by absolute path from that checkout. Its output is for inspection, not a CI execution manifest.
+The offline planner always uses the current checkout as its reference; it falls back to native if that checkout's configuration does not match the cached evidence. Its output is for inspection, not a CI execution manifest.
+
+To reproduce the recorded weighted plan, start in the pilot checkout after running the pinned collection command above. Keep the historical checkout as the working directory for both discovery and planning. It supplies the locked dependencies and Git `HEAD`; the separate pilot checkout supplies the planner source.
+
+```sh
+pilot=$(pwd -P)
+replay=$(mktemp -d)
+fingerprint=$(jq -r '.accepted[0].fingerprint' history.json)
+git worktree add --detach "$replay/checkout" 07f7a2bc3
+(
+  cd "$replay/checkout"
+  npm ci
+  (cd packages/daemon && ../../node_modules/.bin/vitest list --filesOnly --json) > "$replay/discovered.json"
+  node "$pilot/scripts/shard-balancing/plan.mjs" "$replay/discovered.json" "$cache" \
+    2026-12-08T23:37:00Z "$fingerprint" > "$replay/weighted-plan.json"
+)
+```
+
+The result is `$replay/weighted-plan.json`. When done, remove the detached worktree with `git worktree remove "$replay/checkout"`.
 
 ## Run the opt-in Ubuntu comparison
 
@@ -49,7 +67,7 @@ The offline planner always uses the current checkout as its reference; it falls 
 
    Check that GitHub actually created a run; fork policies can block push-triggered workflows. `weighted` with missing or incompatible history records a **whole-plan native fallback**. It is **not** a weighted measurement. The planner binds the inventory and six lists to the commit and run attempt; shards verify the artifact digest and environment before starting. The weighted sequencer replaces only Vitest membership. The result job checks each report against its own list and bound metadata before the existing merge/completeness/recorded-isolation checks. Start a new run instead of using GitHub's partial rerun; attempts greater than one are refused.
 
-3. Download `daemon-shard-pilot-results-attempt-1` from each run into separate directories and run `node scripts/shard-balancing/pilot.mjs compare CONTROL_DIR WEIGHTED_DIR`. This checks the same commit/environment/snapshot and exact merged file and assertion identity/status multisets. Pass the GitHub `OWNER/REPO` as the last argument to also collect measured job durations, shard spread, runner minutes (including planning and aggregation), and workflow creation→aggregate completion. Both pilot arms have the same validation plumbing; include the production native lane as a reference for overhead before proposing any default change.
+3. Download `daemon-shard-pilot-results-attempt-1` from each run into separate directories and run `node scripts/shard-balancing/pilot.mjs compare CONTROL_DIR WEIGHTED_DIR`. This checks the same commit/environment/snapshot, each merged report's exact plan inventory, and assertion identity/status multisets. Pass the GitHub `OWNER/REPO` as the last argument to also collect measured job durations, shard spread, runner minutes (including planning and aggregation), and workflow creation→aggregate completion. Both pilot arms have the same validation plumbing; include the production native lane as a reference for overhead before proposing any default change.
 
 ## Recorded snapshot
 
