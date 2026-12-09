@@ -1175,7 +1175,7 @@ profiles:
     expect(handover).toMatch(/don't act as the seat/);
     expect(handover).toMatch(/predecessor screen tail/);
     expect(handover).toMatch(/The seat's open queue work \(1 rows/);
-    expect(handover).toMatch(new RegExp(`rig seat set-runtime dev\\.impl@seat-rig --confirm ${openSwitch()!.id} --note`));
+    expect(handover).toMatch(new RegExp(`rig seat set-runtime dev-impl@seat-rig --confirm ${openSwitch()!.id} --note`));
   });
 
   it("resolves the authored recap from the bound session folder when the logical ID is dotted (#2579)", async () => {
@@ -1515,7 +1515,7 @@ profiles:
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     expect((result as { message: string }).message).toMatch(/didn't confirm the handover within 10 s, so it isn't shown able to carry on/);
-    expect((result as { guidance: string }).guidance).toMatch(/dev\.impl@seat-rig is unchanged on codex/);
+    expect((result as { guidance: string }).guidance).toMatch(/dev-impl@seat-rig is unchanged on codex/);
     expect(nodeRow().runtime).toBe("codex");
     expect(sessionRegistry.getBindingForNode(nodeId)).toMatchObject({ tmuxPane: "%0" });
     expect(sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid).toBe(predecessorGeneration);
@@ -1893,7 +1893,7 @@ profiles:
       const svc = service();
       expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 })).toMatchObject({
         ok: false, committed: false, recoveryPending: true,
-        guidance: "Recovery is pending for dev.impl@seat-rig. Run rig seat set-runtime dev.impl@seat-rig --recover.",
+        guidance: "Recovery is pending for dev-impl@seat-rig. Run rig seat set-runtime dev-impl@seat-rig --recover.",
       });
       const row = openSwitch();
       expect(row).toMatchObject({ phase: "abandoned", attention: expect.stringMatching(/couldn't be retired/) });

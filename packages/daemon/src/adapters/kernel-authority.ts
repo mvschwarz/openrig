@@ -20,6 +20,8 @@ type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault
   hookBridge?: boolean;
   /** #3416 (3): the throttled status line of a seat that opted in, set in this launch's --settings value. */
   statusLine?: Record<string, unknown>;
+  /** #3871: the seat's `claude_remote_control`, sent as `remoteControlAtStartup`; null/absent sends nothing. */
+  remoteControl?: boolean | null;
 };
 
 /** Slice 13: an opted-in Claude seat's hook bridge, merged into the session's one --settings value beside any hooks
@@ -104,6 +106,12 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     if (choice.statusLine !== undefined) {
       const statusLine = choice.statusLine;
       args = withSettings(args, settings => ({ ...settings, statusLine }));
+    }
+    if (typeof choice.remoteControl === "boolean") {
+      // Claude Code (2.1.334) reads this key from policy, then --settings, then user settings. A project or local
+      // `false` still wins over the launch's `true`.
+      const remoteControlAtStartup = choice.remoteControl;
+      args = withSettings(args, settings => ({ ...settings, remoteControlAtStartup }));
     }
     const { block } = claudeAutoModeForLaunch(choice.claudeAutoMode);
     if (block !== undefined) {

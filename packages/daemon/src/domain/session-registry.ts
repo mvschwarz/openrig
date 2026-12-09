@@ -1204,6 +1204,16 @@ export class SessionRegistry {
     return claudeResumeRotation(row)?.token === token.trim();
   }
 
+  /** Evidence available to readiness callers that did not launch this Claude process. */
+  claudeReadinessOptions(sessionId: string): import("./runtime-adapter.js").ReadinessOptions | undefined {
+    const row = this.db.prepare(`SELECT ${CLAUDE_RESUME_ROTATION_COLUMNS} FROM sessions WHERE id = ?`)
+      .get(sessionId) as Parameters<typeof claudeResumeRotation>[0];
+    const resumeToken = row?.resume_token?.trim();
+    if (!resumeToken) return undefined;
+    const resumeRotation = claudeResumeRotation(row);
+    return { resumeToken, ...(resumeRotation ? { resumeRotation } : {}) };
+  }
+
   /** A forked occupant (nodes.continuity_outcome = 'forked') whose own id is still pending must never
    *  record an id another session row already holds: in a fork's process that is its parent's
    *  (or a predecessor's) conversation, not its own. */
@@ -1429,7 +1439,9 @@ export class SessionRegistry {
       }
     });
 
-    upsert();
+    // A read-then-write: at the top level it reserves the writer first, so a write another connection commits between the read
+    // and the write can't fail it on a stale snapshot. Inside a caller's transaction it's a savepoint, and the caller's mode holds.
+    upsert.immediate();
 
     return this.rowToBinding(
       this.db.prepare("SELECT * FROM bindings WHERE node_id = ?").get(nodeId) as BindingRow

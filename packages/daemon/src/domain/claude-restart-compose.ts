@@ -1,3 +1,4 @@
+import { parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import { basename } from "node:path";
 import { ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
 import { shellWords } from "../adapters/shell-quote.js";
@@ -51,7 +52,8 @@ const isObject = (value: unknown): value is Settings => !!value && typeof value 
 /** OpenRig's hook bridge hook as withHookBridge writes it: `<node> <…/claude-hook-bridge.cjs> waiter|turn`. */
 export function isHookBridgeHook(hook: unknown): boolean {
   if (!isObject(hook) || hook["type"] !== "command" || typeof hook["command"] !== "string") return false;
-  const words = shellWords(hook["command"]);
+  const parsed = parseManagedClaudeNodeCommand(hook["command"]);
+  const words = parsed ? [parsed.executable, ...parsed.args] : shellWords(hook["command"]);
   return words.length === 3 && /^node(?:js)?(?:\.exe)?$/.test(basename(words[0]!)) && basename(words[1]!) === BRIDGE_SCRIPT
     && (words[2] === "waiter" || words[2] === "turn");
 }

@@ -2706,6 +2706,38 @@ describe("queue routes", () => {
     expect(data).toHaveLength(1);
   });
 
+  it("skips the compaction read for terminal queue listings without changing their response (#3645)", async () => {
+    const states = ["done", "failed", "denied", "canceled", "handed-off"];
+    const claimedAt = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+    const insert = db.prepare(`INSERT INTO queue_items
+      (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, claimed_at)
+      VALUES (?, ?, ?, 'lead@r', 'worker@r', ?, 'work', ?)`);
+    for (const state of states) {
+      for (let i = 0; i < 10; i++) insert.run(`${state}-${i}`, claimedAt, claimedAt, state, claimedAt);
+    }
+    insert.run("open", claimedAt, claimedAt, "in-progress", claimedAt);
+
+    const readCompaction = vi.fn(() => ({ stage: "restore-pending" as const, since: Date.now() }));
+    const listing = `/api/queue/list?state=${states.join(",")}&limit=100`;
+    const urls = [listing, `${listing}&compact=1`];
+    const read = async (url: string) => {
+      const response = await app.request(url);
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const expected = await Promise.all(urls.map(read));
+    expect(expected[0]).toHaveLength(50);
+    expect(expected[1]).toHaveLength(50);
+
+    queueRepo.attachCompactionReader(readCompaction);
+    expect(await Promise.all(urls.map(read))).toEqual(expected);
+    expect(readCompaction).not.toHaveBeenCalled();
+
+    const active = await read("/api/queue/list?state=in-progress");
+    expect(active).toMatchObject([{ qitemId: "open", pickup: { state: "working", grace: "restore-pending" } }]);
+    expect(readCompaction).toHaveBeenCalledExactlyOnceWith("worker@r");
+  });
+
   it("issue2728 applies repeated exact tags before the limit and composes existing filters", async () => {
     const seed = async (item: {
       body: string;

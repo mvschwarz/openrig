@@ -3265,6 +3265,19 @@ describe("a seat's explicit filesystem policy (argv and native-read preflight, n
     expect(tmux.sendText).not.toHaveBeenCalled();
   });
 
+  it.each(["fresh", "resume"])("keeps the launch's notes when the Windows composer check fails on a %s", async kind => {
+    const proof = provenCodexResume("thread-A");
+    const tmux = mockTmux({ getPanePid: proof.getPanePid,
+      prepareWindowsCodexComposer: vi.fn(async () => ({ ok: false as const, message: "composer not ready" })) });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence, readThreadIdByPid: () => "thread-A",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: false, reason: "native read timed out" }) });
+    const result = await adapter.launchHarness({ ...makeBinding("/same"), codexPermissions: filesystemChoice },
+      { name: "dev-a@test-rig", ...(kind === "resume" ? { resumeToken: "thread-A" } : {}) });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", resumeToken: "thread-A",
+      warnings: ["policy not verified: native read timed out"] });
+  });
+
   it.each([
     { homes: ["/shared-home", "/shared-home"], cwds: ["/same", "/same"] },
     { homes: ["/shared-home", "/shared-home"], cwds: ["/project-a", "/project-b"] },

@@ -362,13 +362,23 @@ export class QueueWakeRepository {
   /** An ordinary one-shot park has no later cycle to replace a failed wake.
    * Repeating waits and provider-limit expiry keep their own existing lifecycle. */
   hasOwedOneShotParkWake(jobId: string): boolean {
-    return this.findCurrentQitemsByGeneratedTimer(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId))
-      && !this.isRepeatingTimer(jobId);
+    if (this.isRepeatingTimer(jobId)) return false;
+    // A row transferred to another host isn't this host's to wake, the timer's own row included (#4479).
+    if (this.findCurrentQitemsByGeneratedTimer(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId) && !this.transferredAway(row.qitemId))) return true;
+    // #4479: a park's timer whose generating row no longer uses it (a seat move re-armed that row's wake elsewhere) still
+    // owes its occurrence to a local row attached to it that it hasn't woken yet. A job no park generated is unchanged, and
+    // so is one whose park's timer was cleared (#1933: it is no longer that park's timer). A row transferred to another
+    // host isn't local: it is left out, as the shared reminder's delivery leaves it out.
+    const generated = this.findQitemsByGeneratedTimer(jobId);
+    return generated.length > 0 && !generated.some(row => this.clearedTimer(row.qitemId, jobId))
+      && this.findLiveQitemsByAttachedWatchdog(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId) && !this.transferredAway(row.qitemId));
   }
 
   /** Active park-generated timers that are still their blocked row's current wake and still target the
    *  row's owner. These wake the seat that owns the row, not a particular occupant, so a seat swap keeps
-   *  them; any other job the retiring occupant registered still stops. */
+   *  them; any other job the retiring occupant registered still stops. A repeating wait counts by the row it
+   *  waits on rather than by its stored target: it sends to the row's current owner, so after the row moves to
+   *  another seat (#4420) its stored target still names the old one, and it must still be kept. */
   currentParkTimerIds(): string[] {
     if (!this.available) return [];
     const candidates = readWithCurrentParkBoundary(boundary => this.db.prepare(
@@ -379,7 +389,10 @@ export class QueueWakeRepository {
         WHERE w.phase = 'armed' AND (w.wake_kind = 'timer' OR (w.wake_kind = 'watchdog' AND EXISTS (
             SELECT 1 FROM ${this.localWakes} generated WHERE generated.wake_ref = w.wake_ref AND generated.wake_kind = 'timer'
           )))
-          AND q.state = 'blocked' AND j.state = 'active' AND j.target_session = q.destination_session
+          AND q.state = 'blocked' AND j.state = 'active'
+          AND (j.target_session = q.destination_session
+            OR (w.wake_kind = 'timer'
+              AND CASE WHEN json_valid(j.spec_yaml) THEN json_extract(j.spec_yaml, '$.context.queue_wait.qitemId') END = w.qitem_id))
           AND w.transition_id = (
             SELECT MAX(a.transition_id) FROM ${this.localWakes} a
              WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed'
@@ -421,6 +434,17 @@ export class QueueWakeRepository {
       `SELECT 1 FROM watchdog_jobs j WHERE j.job_id = ? AND j.state = 'active' AND j.policy = 'periodic-reminder'
           AND NOT EXISTS (SELECT 1 FROM ${this.localWakes} w WHERE w.wake_ref = j.job_id AND w.wake_kind = 'timer')`,
     ).get(ref) !== undefined;
+  }
+
+  /** A row a queue transfer relinquished to another host (queue_transfer_relinquished), as QueueRepository.transferFence
+   *  reads it; a database without the table has none. */
+  private transferredAway(qitemId: string): boolean {
+    try {
+      return this.db.prepare("SELECT 1 FROM queue_transfer_relinquished WHERE qitem_id = ?").get(qitemId) !== undefined;
+    } catch (err) {
+      if (err instanceof Error && /no such table: queue_transfer_relinquished/.test(err.message)) return false;
+      throw err;
+    }
   }
 
   private isUsageLimitBlocker(qitemId: string): boolean {

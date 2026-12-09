@@ -866,6 +866,21 @@ describe("SeatHandoverService", () => {
     },
   );
 
+  // #4692 r3: another seat's tmux session can hold this seat's dotted logical-id spelling, and seat status then finds that seat by
+  // that name, as delivery does. The handover reads its own seat back by node, never by a rebuilt name.
+  it("reports the handed-over seat's own status, even when another seat's tmux session holds its dotted spelling", async () => {
+    const { rig } = seedSeat();
+    const other = rigRepo.addNode(rig.id, "other.seat", { runtime: "codex", cwd: "/project" });
+    const otherSession = sessionRegistry.registerSession(other.id, "dev.impl@seat-rig");
+    sessionRegistry.updateStatus(otherSession.id, "running");
+    sessionRegistry.updateBinding(other.id, { tmuxSession: "dev.impl@seat-rig", tmuxPane: "%5" });
+    const discovered = seedDiscovery();
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "identity check", source: `discovered:${discovered.id}`, operator: "lead@seat-rig" });
+    if (!result.ok || !("result" in result)) throw new Error("expected handover result");
+    expect(result.result.currentStatus).toMatchObject({ handoverResult: "complete", previousOccupant: "dev-impl@seat-rig", startupStatus: "ready",
+      handoverAt: "2026-04-24T18:30:00.000Z" });
+  });
+
   it("neutralizes the retired watchdog when a real handover admits a noncanonical discovered successor", async () => {
     const now = new Date("2026-04-24T18:30:00.000Z");
     db.exec(watchdogHistorySchema.sql);

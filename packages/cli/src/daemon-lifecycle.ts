@@ -1,6 +1,7 @@
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlHeaders, openRigUrlRedirectProblem } from "./client.js";
 import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
@@ -353,6 +354,7 @@ export interface StartOptions {
 }
 
 export interface LifecycleDeps {
+  requestStop?: (state: DaemonState) => Promise<void | { requestId: string }>;
   /** Required by startDaemon; read-only lifecycle consumers need no launch capability. */
   acquireStartLock?: () => DaemonStartLock;
   spawn: (cmd: string, args: string[], opts: {
@@ -1695,6 +1697,7 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   let notBefore = Date.parse(state.startedAt);
   // Only a signalling stop names a request time: this process's clock just before kill, not delivery.
   let requested = "";
+  let requestId: string | undefined;
   let signal = pidState !== "dead";
   // Set when the check below couldn't read: the stop goes ahead as identified, and its report says so.
   let unread = "";
@@ -1716,8 +1719,9 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   }
   if (signal) {
     notBefore = Date.now();
-    requested = `; SIGTERM requested at ${new Date(notBefore).toISOString()}${unread}`;
-    deps.kill(state.pid, "SIGTERM");
+    requested = `; ${deps.requestStop ? "graceful stop" : "SIGTERM"} requested at ${new Date(notBefore).toISOString()}${unread}`;
+    if (deps.requestStop) requestId = (await deps.requestStop(state))?.requestId;
+    else deps.kill(state.pid, "SIGTERM");
     // One signal. An already-exited target goes straight to the same judgment.
     const deadline = Date.now() + DAEMON_STOP_WAIT_MS;
     while (deps.isProcessAlive(state.pid) && Date.now() < deadline) {
@@ -1734,7 +1738,7 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   if (effect !== "refused") throw new Error(`Daemon stop verification is unverified: ${observation}; ${preserved}.`);
 
   const { receipt, receiptPath } = readShutdownReceipt(deps, stateFile);
-  if (!receiptMatchesState(receipt, state, notBefore)) {
+  if (requestId ? receipt?.pid !== state.pid || receipt.requestId !== requestId : !receiptMatchesState(receipt, state, notBefore)) {
     throw new Error(`Daemon process stopped; ${observation}; drain completion unverified (no matching shutdown receipt); ${preserved}. Inspect ${path.join(path.dirname(stateFile), "daemon.log")}.`);
   }
   if (!isCleanShutdown(receipt)) {
@@ -2013,13 +2017,12 @@ export function tailLogs(deps: LifecycleDeps, opts: { follow: boolean }): void {
   const logFile = resolveLifecycleFile(deps, "daemon.log");
   if (!deps.exists(logFile)) return;
 
-  const args = opts.follow ? ["-f", logFile] : [logFile];
-  const child = deps.spawn("tail", args, {
+  const args = [fileURLToPath(new URL("./log-tail.js", import.meta.url)), logFile, ...(opts.follow ? ["--follow"] : [])];
+  deps.spawn(process.execPath, args, {
     env: process.env as Record<string, string>,
     stdio: "inherit" as unknown,
     detached: false,
   });
-  child.unref();
 }
 
 function readDatabaseWarnings(value: unknown): string[] {

@@ -488,6 +488,9 @@ export class WatchdogPolicyEngine {
     // A prior job's delivery may have yielded since the scheduler selected this row.
     const inactive = this.inactiveJobResult(job.jobId);
     if (inactive) return inactive;
+    // Its stored spec may also have changed meanwhile (a seat move rewrites a shared timer's reminder, #4479): read it now.
+    const storedSpec = this.jobsRepo.getById(job.jobId)?.specYaml;
+    if (storedSpec !== undefined && storedSpec !== job.specYaml) job = { ...job, specYaml: storedSpec };
     const deferred = this.deferredJobResult(job);
     if (deferred) return deferred;
     const policy = this.resolvePolicy(job.policy);
@@ -928,6 +931,12 @@ export class WatchdogPolicyEngine {
       for (const held of group) {
         if (finished.has(held)) continue;
         if (this.inactiveJobResult(held.job.jobId) || this.deferredJobResult(held.job, seat) || this.terminalBeforeDelivery(held.job, held.evaluatedAt)) {
+          finished.add(held);
+          continue;
+        }
+        // A job whose spec changed since it was evaluated (a seat move rewrites a shared timer's reminder, #4479) isn't sent
+        // from the old spec: nothing has changed for it yet, so it stays due and the next pass evaluates it as it is.
+        if (this.jobsRepo.getById(held.job.jobId)?.specYaml !== held.job.specYaml) {
           finished.add(held);
           continue;
         }
