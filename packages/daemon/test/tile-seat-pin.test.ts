@@ -21,7 +21,7 @@ import type { ComposedView, OpenViewResult, TerminalProvider } from "../src/doma
 const servers: string[] = [];
 // Fixture sockets carry the sweep's explicit openrig-fx-<pid>- prefix: an all-digit hex run in
 // the suffix can never be read as a foreign worker's pid, and a leaked server is reaped.
-const server = (name: string) => { const socket = tmuxFixtureName(`tpin-${name}-s${randomBytes(3).toString("hex")}`); servers.push(socket); return socket; };
+const server = (name: string) => { const socket = tmuxFixtureName(`${name.slice(0, 3)}-${randomBytes(3).toString("hex")}`); servers.push(socket); return socket; };
 const tmux = (socket: string, args: string[]) =>
   execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", stdio: "pipe", env: { ...process.env, TMUX: "" } });
 afterEach(() => { for (const socket of servers.splice(0)) { try { tmux(socket, ["kill-server"]); } catch { /* already gone */ } } });

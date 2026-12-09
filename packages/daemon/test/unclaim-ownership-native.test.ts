@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
@@ -17,7 +18,7 @@ describe.skipIf(!nativeAvailable)("claimed-session custody with native tmux", ()
   let run: (...args: string[]) => Promise<string>;
 
   beforeEach(async () => {
-    const socket = tmuxFixtureName(`unclaim-test-${Date.now()}`);
+    const socket = tmuxFixtureName(`un-${randomUUID().slice(0, 6)}`);
     const execute = promisify(execFile);
     run = async (...args) => (await execute("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
     db = createAllMigrationsTestDb();

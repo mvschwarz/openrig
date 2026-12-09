@@ -90,7 +90,7 @@ describe("retained pane liveness", () => {
 let hasTmux = true;
 try { execFileSync("tmux",["-V"],{ stdio:"ignore" }); } catch { hasTmux = false; }
 it.skipIf(!hasTmux)("a real private tmux retained exit is not reported running/ready", async () => {
-  const socket = tmuxFixtureName(`dead-pane-${randomUUID().slice(0,8)}`);
+  const socket = tmuxFixtureName(`dp-${randomUUID().slice(0, 6)}`);
   const file = promisify(execFile), shell = promisify(exec);
   const env = { ...process.env, TMUX: "" };
   const run = (args: string[]) => file("tmux",["-L",socket,"-f","/dev/null",...args],{env});

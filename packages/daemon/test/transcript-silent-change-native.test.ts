@@ -59,7 +59,7 @@ interface Seat {
 }
 
 async function seat(name: string, opts: { history: number; screen: string; listingDelayS?: number; rotationResultDelayMs?: number; noActivityHints?: boolean; fixedRotationOptions?: boolean }): Promise<Seat> {
-  const socket = tmuxFixtureName(`silent-${name.replace(/\W/g, "")}`);
+  const socket = tmuxFixtureName(`${name.replace(/\W/g, "").slice(0, 8)}`);
   const root = mkdtempSync(join(tmpdir(), `silent-${name.replace(/\W/g, "")}-`));
   writeFileSync(join(root, "tmux.conf"), `set -g history-limit ${opts.history}\n`);
   const base = ["-L", socket, "-f", join(root, "tmux.conf")];

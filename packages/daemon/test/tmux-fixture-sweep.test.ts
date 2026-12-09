@@ -118,7 +118,7 @@ describe("tmux fixture sweep", () => {
 
   it.runIf(available)("leaves another worker's live fixture alone when this worker exits", async () => {
     const holder = spawn("sleep", ["300"], { stdio: "ignore" });
-    const other = tmuxFixtureNameFor(holder.pid, "other-worker");
+    const other = tmuxFixtureNameFor(holder.pid, "other");
     const own = tmuxFixtureName("own");
     try {
       await startServer(other);
@@ -154,7 +154,7 @@ describe("tmux fixture sweep", () => {
     // run startup sweeps while this file runs, and a dead worker would let them reap the
     // fixture mid-setup.
     const holder = spawn("sleep", ["300"], { stdio: "ignore" });
-    const name = tmuxFixtureNameFor(holder.pid, `fallback${overrideDir.slice(-6)}`);
+    const name = tmuxFixtureNameFor(holder.pid, `fb-${overrideDir.slice(-6)}`);
     const socketPath = path.join(fallbackDir, name);
     const previous = process.env.TMUX_TMPDIR;
     let panePid: number | undefined;
