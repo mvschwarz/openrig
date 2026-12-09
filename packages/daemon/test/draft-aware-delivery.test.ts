@@ -1856,6 +1856,97 @@ describe("supported seat and queue integration", () => {
       expect(f.outbox.heldCount("a")).toBe(0);
     });
 
+    // A held notice whose delivery record is present but can't be read (#4691): the source is still canceled, failed or denied, and the
+    // daemon's own record for this notice is in its history, but its note no longer parses or lacks a required field.
+    const heldBlankWithRecord = async (f: ReturnType<typeof fixture>) => {
+      const staged = await stagedNotice(f, "unrelated-older");
+      f.bodies.a = "a draft in progress";
+      await f.repo.drainPendingWakeIntents();
+      await staged.scrub();
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "retained", body: "" });
+      const id = Number(staged.noticeId.slice("wake-intent-claim-overridden-".length));
+      const note = (f.db.prepare("SELECT transition_note AS n FROM queue_transitions WHERE transition_id = ?").get(id) as { n: string }).n;
+      const write = (text: string, actor?: string) => f.db.prepare("UPDATE queue_transitions SET transition_note = ?, actor_session = COALESCE(?, actor_session) WHERE transition_id = ?").run(text, actor ?? null, id);
+      return { ...staged, note, write };
+    };
+
+    it.each([
+      ["JSON that doesn't parse", (note: string) => note.slice(0, note.length - 2)],
+      ["a required field missing", (note: string) => note.replace(/,"receiver":"[^"]*"/, "")],
+      ["a field of the wrong type", (note: string) => note.replace('"late":false', '"late":"no"')],
+    ] as const)("a blank held notice whose delivery record is present but unreadable (%s) stays held and blank, is reported, and is written again once the record is repaired", async (_name, damage) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const held = await heldBlankWithRecord(f);
+      const damaged = damage(held.note);
+      expect(damaged).not.toBe(held.note);
+      held.write(damaged);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      cleanup.push(async () => { warn.mockRestore(); });
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(held.noticeId)).toMatchObject({ deliveryState: "retained", body: "" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(held.noticeId));
+      // Nothing was typed, and a later pass with the record still damaged leaves it as it is.
+      expect(f.writes).toEqual([]);
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(held.noticeId)).toMatchObject({ deliveryState: "retained", body: "" });
+      held.write(held.note);
+      await f.repo.drainPendingWakeIntents();
+      const mended = f.outbox.getById(held.noticeId)!;
+      expect(mended.deliveryState).toBe("retained");
+      expect(mended.body).toContain("qitem-successor-1");
+    });
+
+    it("a blank notice a scrub blanked before any send, whose record can't be read, stays pending and unmarked, and is sent from the record once it is repaired", async () => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const staged = await stagedNotice(f, "unrelated-older");
+      await staged.scrub();
+      const id = Number(staged.noticeId.slice("wake-intent-claim-overridden-".length));
+      const note = (f.db.prepare("SELECT transition_note AS n FROM queue_transitions WHERE transition_id = ?").get(id) as { n: string }).n;
+      const write = (text: string) => f.db.prepare("UPDATE queue_transitions SET transition_note = ? WHERE transition_id = ?").run(text, id);
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "pending", body: "" });
+      write(note.slice(0, note.length - 2));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      cleanup.push(async () => { warn.mockRestore(); });
+      f.bodies.a = "";
+      const tally = await f.repo.drainPendingWakeIntents();
+      expect(f.submissions).toEqual([]);
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "pending", body: "" });
+      expect(f.outbox.getById(staged.noticeId)!.tags ?? []).not.toContain("queue:wake-superseded");
+      expect(tally.failed).toBe(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("left as it is"));
+      write(note);
+      await f.repo.drainPendingWakeIntents();
+      expect(f.submissions).toHaveLength(1);
+      expect(f.submissions[0]).toContain("qitem-successor-1");
+      expect(f.outbox.getById(staged.noticeId)).toMatchObject({ deliveryState: "delivered" });
+    });
+
+    it.each([
+      ["the source was reopened", (f: ReturnType<typeof fixture>, qitemId: string) => { f.db.prepare("UPDATE queue_items SET state = 'pending' WHERE qitem_id = ?").run(qitemId); }],
+      ["the source moved to another seat", (f: ReturnType<typeof fixture>, qitemId: string) => { f.db.prepare("UPDATE queue_items SET destination_session = 'other@test' WHERE qitem_id = ?").run(qitemId); }],
+      ["the source was redirected after the record", (f: ReturnType<typeof fixture>, qitemId: string) => {
+        f.db.prepare("INSERT INTO queue_transitions (qitem_id, ts, state, transition_note, actor_session) VALUES (?, '2026-12-09T00:00:00.000Z', 'canceled', 'rerouted', 'system:queue-fallback')").run(qitemId);
+      }],
+    ] as const)("a blank held notice whose record can't be read is still retired when its delivery is obsolete (%s)", async (_name, obsolete) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const held = await heldBlankWithRecord(f);
+      held.write(held.note.slice(0, held.note.length - 2));
+      obsolete(f, held.qitemId);
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(held.noticeId)).toMatchObject({ deliveryState: "retired" });
+    });
+
+    it.each([
+      ["written by another actor", (note: string) => [note.slice(0, note.length - 2), "someone@test"] as const],
+      ["a note of the daemon's own that is not a delivery record at all", () => ["a note the daemon wrote for something else", undefined] as const],
+    ] as const)("a blank held notice whose note is not an unreadable delivery record (%s) is not held for one, and is retired", async (_name, lookalike) => {
+      const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+      const held = await heldBlankWithRecord(f);
+      held.write(...lookalike(held.note));
+      await f.repo.drainPendingWakeIntents();
+      expect(f.outbox.getById(held.noticeId)).toMatchObject({ deliveryState: "retired" });
+    });
+
     it("a drain that runs while the send of a scrubbed notice is still settling leaves the blank notice to that send, which sends it back", async () => {
       const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
       const staged = await stagedNotice(f, "unrelated-older");
