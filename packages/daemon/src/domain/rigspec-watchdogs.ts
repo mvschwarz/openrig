@@ -97,7 +97,10 @@ export function parseStoredRigWatchdogs(json: string | null | undefined): { list
   } catch (err) {
     return { error: `stored watchdogs are not valid JSON: ${(err as Error).message}` };
   }
-  const yamlShape = Array.isArray(raw) ? serializeRigSpecWatchdogs(raw as RigSpecWatchdog[]) : raw;
+  // An entry that isn't an object is passed on as is, so validation reports it rather than the projection throwing.
+  const yamlShape = Array.isArray(raw)
+    ? raw.map((entry) => (isMapping(entry) ? serializeRigSpecWatchdogs([entry as unknown as RigSpecWatchdog])[0] : entry))
+    : raw;
   const errors = validateRigSpecWatchdogs(yamlShape, null);
   if (errors.length > 0) return { error: `stored watchdogs are not valid: ${errors.join("; ")}` };
   return { list: normalizeRigSpecWatchdogs(yamlShape)! };

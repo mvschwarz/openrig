@@ -38,7 +38,7 @@ function exportWarnings(exporter: RigSpecExporter, rigId: string, podAware: bool
     // #3395: what an export of a pooled rig drops: an unreadable stored pool block, and an edge that touches a pool agent.
     ...exporter.poolNotCarried(rigId).map((logicalId) => ({ logicalId, reason: "pool can't be read; not carried" })),
     ...exporter.poolEdgesNotCarried(rigId).map(({ from, to, kind }) => ({ logicalId: from, reason: `${kind} edge to ${to} touches a seat pool agent; not carried` })),
-    ...((reason) => reason ? [{ logicalId: "watchdogs", reason: `${reason}; not carried` }] : [])(exporter.watchdogsNotCarried(rigId)),
+    ...exporter.watchdogsNotCarried(rigId).map((reason) => ({ logicalId: "watchdogs", reason: `${reason}; not carried` })),
   ];
   return warnings.length ? { "X-OpenRig-Export-Warnings": encodeURIComponent(JSON.stringify(warnings)) } : {};
 }
@@ -71,8 +71,7 @@ export function handleExportYaml(c: Context): Response {
         "re-applying the spec with a pool block that can be used, or clear it with pool: {}.\n"));
     notCarried.push(...exporter.poolEdgesNotCarried(rigId)
       .map(({ from, to, kind }) => `# Not carried: the ${kind} edge from ${from} to ${to}, because it touches a seat pool agent, which an export leaves out.\n`));
-    const watchdogsUnreadable = exporter.watchdogsNotCarried(rigId);
-    if (watchdogsUnreadable) notCarried.push(`# Not carried: the rig's watchdogs, because ${watchdogsUnreadable}; they stay stored as they are.\n`);
+    notCarried.push(...exporter.watchdogsNotCarried(rigId).map((reason) => `# Watchdogs not carried: ${reason}.\n`));
     if (isPodAware) notCarried.push(...exporter.seatStartupTextNotCarried(rigId)
       .map(seat => `# Not carried: ${JSON.stringify(seat)}'s seat-specific startup text; inspect it before importing.\n`));
     const memberStartupOmissions = isPodAware ? exporter.memberStartupNotCarried(rigId)

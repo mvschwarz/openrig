@@ -5,6 +5,7 @@ import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
 import { LAST_DATE_MS } from "./watchdog-due.js";
+import { RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -1186,7 +1187,12 @@ export class WatchdogJobsRepository {
         { jobId, state: existing.state },
       );
     }
-    if (existing.state === "stopped") return existing;
+    if (existing.state === "stopped") {
+      // #4398: a stop after `rig down` replaces its reason, so the target's next start doesn't resume the job.
+      if (existing.terminalReason !== RIG_DOWN_STOP_REASON || reason === RIG_DOWN_STOP_REASON) return existing;
+      this.db.prepare(`UPDATE watchdog_jobs SET terminal_reason = ? WHERE job_id = ? AND state = 'stopped'`).run(reason, jobId);
+      return this.getByIdOrThrow(jobId);
+    }
     this.db
       .prepare(`UPDATE watchdog_jobs SET state = 'stopped', terminal_reason = ? WHERE job_id = ?`)
       .run(reason, jobId);

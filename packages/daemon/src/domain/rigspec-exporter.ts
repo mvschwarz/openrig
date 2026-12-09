@@ -7,7 +7,7 @@ import type { SessionRegistry } from "./session-registry.js";
 import type { PodRepository } from "./pod-repository.js";
 import type {
   LegacyRigSpec, LegacyRigSpecNode, LegacyRigSpecEdge,
-  RigSpec, RigSpecPod, RigSpecPodMember, RigSpecPodEdge, RigSpecCrossPodEdge,
+  RigSpec, RigSpecPod, RigSpecPodMember, RigSpecPodEdge, RigSpecCrossPodEdge, RigSpecWatchdog,
 } from "./types.js";
 import { RigNotFoundError } from "./errors.js";
 import { seatLaunchAdditionsForLaunch, seatLaunchAdditionsForNode } from "./seat-launch-additions.js";
@@ -185,10 +185,29 @@ export class RigSpecExporter {
       .map((node) => node.logicalId).sort();
   }
 
-  /** #4398: why the rig's stored `watchdogs:` list can't be read, or null. The export leaves the list out. */
-  watchdogsNotCarried(rigId: string): string | null {
+  /** #4398: the stored declarations an export writes, and why it leaves out the rest. Pod-aware exports only. */
+  private exportedWatchdogs(rigId: string, rig: import("./types.js").RigWithRelations): { list: RigSpecWatchdog[]; notCarried: string[] } {
     const stored = this.rigRepo.getRigWatchdogs(rigId);
-    return "error" in stored ? stored.error : null;
+    if ("error" in stored) return { list: [], notCarried: [`${stored.error}; they stay stored as they are`] };
+    if (!this.isPodAware(rigId, rig)) {
+      return { list: [], notCarried: stored.list.map((decl) => `"${decl.id}": a rig without pods can't carry watchdogs`) };
+    }
+    const members = new Set(rig.nodes.filter((node) => node.podId != null).map((node) => node.logicalId));
+    return {
+      list: stored.list.filter((decl) => members.has(decl.target)),
+      notCarried: stored.list.filter((decl) => !members.has(decl.target))
+        .map((decl) => `"${decl.id}": its target ${decl.target} is not an exported member; it stays stored`),
+    };
+  }
+
+  /** #4398: why the export leaves out stored watchdog declarations, one reason per omission. */
+  watchdogsNotCarried(rigId: string): string[] {
+    const rig = this.exportableNodes(rigId);
+    return rig ? this.exportedWatchdogs(rigId, rig).notCarried : [];
+  }
+
+  private isPodAware(rigId: string, rig: import("./types.js").RigWithRelations): boolean {
+    return Boolean(this.podRepo) && (rig.nodes.some((n) => n.podId != null) || (this.podRepo?.getPodsForRig(rigId).length ?? 0) > 0);
   }
 
   /** #3253: seats whose stored process_limits can't be read. The export leaves the field out of that seat, exports the
@@ -211,9 +230,7 @@ export class RigSpecExporter {
     }
 
     // Detect pod-aware: any node has a non-null podId, or pods exist explicitly.
-    const isPodAware = rig.nodes.some((n) => n.podId != null) || (this.podRepo?.getPodsForRig(rigId).length ?? 0) > 0;
-
-    if (isPodAware && this.podRepo) {
+    if (this.isPodAware(rigId, rig)) {
       return this.exportPodAware(rigId, rig);
     }
 
@@ -495,10 +512,8 @@ export class RigSpecExporter {
     // #1631: culture_file and rig-level startup block round-trip through export.
     const cultureFile = startupLayers?.cultureFile;
     const startup = startupLayers?.startup;
-    // #4398: the applied declaration, never a job id, timestamp or history. A list that can't be read is left out and
-    // named by watchdogsNotCarried.
-    const storedWatchdogs = this.rigRepo.getRigWatchdogs(rigId);
-    const watchdogs = "list" in storedWatchdogs ? storedWatchdogs.list : [];
+    // #4398: the applied declaration, never a job id, timestamp or history. What's left out is named by watchdogsNotCarried.
+    const watchdogs = this.exportedWatchdogs(rigId, rig).list;
 
     return {
       version: "0.2",

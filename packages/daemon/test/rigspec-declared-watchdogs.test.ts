@@ -27,6 +27,7 @@ import { WatchdogPolicyEngine, type DeliveryRequest } from "../src/domain/watchd
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
+import { parseStoredRigWatchdogs } from "../src/domain/rigspec-watchdogs.js";
 import { validateRigSpecImport } from "../src/domain/spec-validation-service.js";
 import { PodBundleAssembler, type PodAssemblerFsOps } from "../src/domain/pod-bundle-assembler.js";
 import type { AgentResolverFsOps } from "../src/domain/agent-resolver.js";
@@ -226,6 +227,11 @@ describe("rig spec validate: watchdogs (#4398)", () => {
     expect(parseYaml(RigSpecCodec.serialize(normalized))).not.toHaveProperty("watchdogs");
   });
 
+  it("a stored list with an entry that isn't an object reads as an error instead of throwing", () => {
+    expect(parseStoredRigWatchdogs("[null]")).toEqual({ error: expect.stringMatching(/^stored watchdogs are not valid: /) });
+    expect(parseStoredRigWatchdogs(JSON.stringify([7, "x"]))).toMatchObject({ error: expect.any(String) });
+  });
+
   it("a bundle's rig.yaml carries the declaration", () => {
     const written: Record<string, string> = {};
     const files: Record<string, string> = {
@@ -274,6 +280,17 @@ describe("declared watchdog jobs (#4398)", () => {
       { id: "rig-review", policy: "periodic-reminder", target: "ops.optimiser", interval_seconds: TWO_HOURS, message: "Run the rig review." },
     ]);
     expect(declaredJobs(first.db)).toHaveLength(1);
+    // a stored declaration whose target is no longer a member is left out of the export and named, and stays stored
+    const stored = first.deps.rigRepo.getRigWatchdogs(a.rigId);
+    if (!("list" in stored)) throw Error(stored.error);
+    first.deps.rigRepo.setRigWatchdogs(a.rigId, [...stored.list,
+      { id: "gone-check", policy: "periodic-reminder", target: "ops.gone", intervalSeconds: TWO_HOURS, message: "Check." }]);
+    expect(parseYaml(RigSpecCodec.serialize(first.deps.rigSpecExporter.exportRig(a.rigId) as never)).watchdogs).toEqual(exported.watchdogs);
+    expect(first.deps.rigSpecExporter.watchdogsNotCarried(a.rigId)).toEqual([
+      '"gone-check": its target ops.gone is not an exported member; it stays stored',
+    ]);
+    expect(first.deps.rigRepo.getRigWatchdogs(a.rigId)).toMatchObject({ list: [{ id: "rig-review" }, { id: "gone-check" }] });
+    first.deps.rigRepo.setRigWatchdogs(a.rigId, stored.list);
 
     // a daemon restart neither adds a job nor changes it
     first.close();
@@ -325,6 +342,27 @@ describe("declared watchdog jobs (#4398)", () => {
 
     // the hand-registered job for the same seat was never touched
     expect(new WatchdogJobsRepository(second.db).getByIdOrThrow(byHand.jobId)).toEqual(byHand);
+  });
+
+  it("a rig without pods exports no watchdogs and names each one it leaves out", async () => {
+    const { deps } = await startDaemon(path.join(scratch, "legacy.sqlite"));
+    const legacy = deps.rigRepo.createRig("legacy-rig");
+    deps.rigRepo.addNode(legacy.id, "worker", { runtime: "codex" });
+    deps.rigRepo.setRigWatchdogs(legacy.id, [
+      { id: "rig-review", policy: "periodic-reminder", target: "ops.optimiser", intervalSeconds: TWO_HOURS, message: "Run the rig review." }]);
+    expect(deps.rigSpecExporter.exportRig(legacy.id)).not.toHaveProperty("watchdogs");
+    expect(deps.rigSpecExporter.watchdogsNotCarried(legacy.id)).toEqual(['"rig-review": a rig without pods can\'t carry watchdogs']);
+  });
+
+  it("a person's stop after rig down keeps the job stopped when its target starts again", async () => {
+    const { db, deps } = await startDaemon(path.join(scratch, "stop-after-down.sqlite"));
+    const rig = rigOver(db, deps);
+    const a = await rig.up(spec([REVIEW]));
+    const [job] = declaredJobs(db);
+    await rig.down(a.rigId);
+    expect(new WatchdogJobsRepository(db).stop(job!.jobId)).toMatchObject({ state: "stopped", terminalReason: "operator_stopped" });
+    expect(await rig.restoreSeat(a.rigId, a.optimiser, "ops-optimiser@ops-rig")).toBeNull();
+    expect(declaredJobs(db)).toEqual([expect.objectContaining({ jobId: job!.jobId, state: "stopped", terminalReason: "operator_stopped" })]);
   });
 
   it("two rigs share a declaration id without touching each other's job", async () => {
