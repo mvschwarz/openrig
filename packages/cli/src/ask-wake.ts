@@ -79,7 +79,7 @@ export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
       const timedOut = !!((e?.killed || child.killed) && e?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
       resolve({
         stdout: stdout ?? "",
-        stderr: stderr ?? "",
+        stderr: stderr || (e?.syscall?.startsWith("spawn ") && e.code ? `${cmd}: ${e.code}` : ""),
         code: e ? (typeof e.code === "number" ? e.code : null) : 0,
         timedOut,
       });

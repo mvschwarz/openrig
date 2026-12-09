@@ -37,8 +37,7 @@ export const READ_THROUGH_TIMEOUT_MS = 5_000;
 // `/*` matches one-or-more tail segments. v1 = the MVP read screens
 // (topology / project / library / dashboard-ps) exactly.
 //
-// Queue reads: a paired seat's queue (the list, with its filters and page
-// marker) and one row (the detail a row view and a decision action read).
+// Queue reads: a paired seat's list, one row, and scoped commit transitions.
 // The other single-segment queue GETs share the row's one-segment shape, so
 // READ_THROUGH_EXCLUDED names them and they stay refused (live streams,
 // identity and the operator views). GET /api/queue/attention-aggregate
@@ -47,8 +46,10 @@ export const READ_THROUGH_TIMEOUT_MS = 5_000;
 // DELIBERATE EXCLUSIONS (recorded, not oversights): the queue GETs named in
 // READ_THROUGH_EXCLUDED, and deeper queue reads (transitions, lineage,
 // inbox/outbox, staged pulls);
-// /api/files/* (local FS discovery; the twin derives remote missions from
-// the host-keyed slice list instead); /api/slices/:name/proof-asset/*
+// /api/files/write (a write: the METHOD tooth refuses every non-GET) and
+// /api/files/asset (binary bytes — the raw transport is text-only by design);
+// the other /api/files/* reads cross (below), each answered by the origin's own
+// allowlist and path checks; /api/slices/:name/proof-asset/*
 // (binary — the raw transport is text-only by design);
 // /api/specs/library/active-lens (a local operator preference with write
 // verbs — its literal segment cannot match `:id/review`'s shape).
@@ -83,6 +84,7 @@ export const READ_THROUGH_ALLOWLIST = [
   // A paired machine's queue: the selected seat's list and one of its rows. An action on a listed row keeps
   // its host through the mission-control forward.
   "/api/queue/list",
+  "/api/queue/commit-transitions",
   "/api/queue/:qitemId",
   // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
   // already makes). Only the tail: the grep sibling stays local.
@@ -91,6 +93,14 @@ export const READ_THROUGH_ALLOWLIST = [
   // session's raw record. The record is terminal-class, so the forwarding entry keeps its terminal guard (below).
   "/api/rigs/:rigId/nodes/:logicalId/native-sessions",
   "/api/sessions/:sessionName/generation-record-session",
+  // A paired machine's shared folders, read only: its roots, a folder's entries
+  // and a text file. The origin stays the authority — its own
+  // OPENRIG_FILES_ALLOWLIST and path checks answer each read, verbatim (no
+  // roots configured is its own empty list and hint). Writes and raw bytes
+  // stay local: see DELIBERATE EXCLUSIONS above.
+  "/api/files/roots",
+  "/api/files/list",
+  "/api/files/read",
 ] as const;
 
 /** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same

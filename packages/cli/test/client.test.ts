@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import http from "node:http";
 import { DaemonClient, DaemonConnectionError, RemoteOutcomeUnconfirmedError, formatDaemonHostForUrl, remoteDaemonClient, requestMayHaveArrived } from "../src/client.js";
 import { classifyHttpError } from "../src/host-registry.js";
@@ -179,6 +179,46 @@ describe("DaemonClient", () => {
     expect(res.status).toBe(200);
     expect(res.data.ok).toBe(true);
     expect(res.data.url).toContain("/api/rigs");
+  });
+
+  describe("a per-call timeout past the 5 s default, on a controlled clock", () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    // The shipped default wait is 5 s. A call that asks for 6 s must be allowed all 6 s, so the daemon's own slow answers
+    // (a send to a remote host, a usage refresh) are not cut at the default. The answer comes at 5.5 s: a client that
+    // capped the call's timeout at the default would abort at 5 s and never see it.
+    it("keeps a request open past the default wait and takes an answer that arrives inside the extended one", async () => {
+      vi.useFakeTimers();
+      const answersAt5500: typeof fetch = ((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } })), 5_500);
+        init?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal?.reason ?? new Error("aborted")); }, { once: true });
+      })) as typeof fetch;
+      const client = new DaemonClient("http://localhost:9999", { fetchImpl: answersAt5500 });
+
+      const call = client.get<{ ok: boolean }>("/api/rigs", { timeoutMs: 6_000 });
+      const settled = call.then((r) => r, (e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(5_600);
+      const got = await settled;
+      expect(got).not.toBeInstanceOf(Error);
+      expect((got as { data: { ok: boolean } }).data.ok).toBe(true);
+    });
+
+    it("still gives up at the extended wait when no answer comes", async () => {
+      vi.useFakeTimers();
+      const never: typeof fetch = ((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+      })) as typeof fetch;
+      const client = new DaemonClient("http://localhost:9999", { fetchImpl: never });
+
+      const settled = client.get("/api/rigs", { timeoutMs: 6_000 }).then(() => undefined, (e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(5_900);
+      let early = true;
+      void settled.then(() => { early = false; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(early).toBe(true);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await settled).toBeInstanceOf(DaemonConnectionError);
+    });
   });
 
   // Test 5: Client uses OPENRIG_URL env, falls back to http://127.0.0.1:7433

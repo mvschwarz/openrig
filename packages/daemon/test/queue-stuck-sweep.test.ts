@@ -32,6 +32,7 @@ import { nodeSessionConfirmedMissing } from "../src/domain/node-inventory.js";
 import { noticeRosterReady, rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const sweepMod = () => import("../src/domain/queue-stuck-sweep.js");
 
@@ -2956,7 +2957,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(repo.getById(row.qitemId)).toMatchObject({ state: "pending", humanIntent: "update" });
     expect(repo.list({ destinationSession: destination }).map((item) => item.qitemId)).toContain(row.qitemId);
     repo.waitingView(row.qitemId);
-    expect(db.serialize()).toEqual(beforeRead);
+    expectSameBytes(db.serialize(), beforeRead);
     expect(repo.getById(finding!.qitemId)?.state).toBe("pending");
     const second = await sweep();
     expect(second.outcome, second.error).not.toBe("failed");
@@ -3386,6 +3387,122 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(finding!.body).toContain("human notice transport-failed");
     // Its own escalation hop is still available.
     expect(hasConsumedEscalationHop(db, finding!.qitemId)).toBe(false);
+  });
+});
+
+// #514: a row to a registered shared channel is posted there as a notice (it has no file under gateway/humans). Its
+// current notice's confirmed post is the same delivery evidence a person's is: the unclaimed net doesn't file a second
+// notice for it. A failed post, or a post for another notice, is not that evidence.
+describe("#514 unclaimed sweep and a row posted to a registered shared channel", () => {
+  const CHANNEL = "team-channel@external";
+  const OWNER = { entityId: "human-owner", class: "human", displayName: "Owner", address: "human-owner@external",
+    connectorBindings: [{ connector: "slack", ref: "U0OWNER", primary: true }], prefs: {} } as unknown as HumanFragment;
+  let db: Database.Database;
+  let repo: QueueRepository;
+  let people: HumanFragment[];
+  let channels: Array<{ address: string }>;
+
+  beforeEach(() => {
+    db = cloneAllMigrationsTestDb();
+    people = [OWNER];
+    channels = [{ address: CHANNEL }];
+    repo = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true,
+      loadHumanRegistry: () => people.length > 0
+        ? { ok: true as const, entities: people }
+        : { ok: false as const, error: "no human configured", noHumans: true as const },
+      sharedChannels: () => channels,
+      transport: { send: async () => ({ ok: true, verified: true }) },
+    });
+  });
+  afterEach(() => { db.close(); });
+
+  const notice = (extra: Record<string, unknown> = {}) => repo.create({ sourceSession: "asker@r", destinationSession: CHANNEL,
+    body: "Build is green", summary: "Build status", ...extra } as never);
+  const CHANNEL_POSTED = "none (posted to the shared channel; a channel notice requires no claim or decision)";
+  const currentKey = (id: string) => `${id}:${repo.transitionLog.latestOwnerNotificationForQitem(id)!.transitionId}`;
+  const receipt = (id: string, kind: "posted" | "transport-failed", key = currentKey(id)) => repo.update({
+    qitemId: id, actorSession: "daemon@kernel",
+    transitionNote: `slack-owner-notification-${kind} notification_key=${key} level=NOTICE ${kind === "posted" ? "message_ts=1.2" : "detail=http-500"}`,
+  });
+  function age(id: string, minutes = 61): void {
+    const past = new Date(Date.now() - minutes * 60_000).toISOString();
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(past, id);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(past, id);
+  }
+  async function sweep() {
+    const mod = await sweepMod();
+    return mod.runStuckSweep({ db, queueRepo: repo, status: mod.createStuckSweepStatus(), resolveOrchestrator: () => null,
+      unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false });
+  }
+  async function findingsFor(qitemId: string): Promise<QueueItem[]> {
+    const mod = await sweepMod();
+    return repo.list({ limit: 500 }).filter((i) => (i.tags ?? []).includes(mod.STUCK_SWEEP_FINDING_TAG)
+      && (i.tags ?? []).some((t) => t.endsWith(`:${qitemId}`)));
+  }
+
+  it.each([
+    ["with people registered, no human intent", true, {}],
+    ["with nobody registered yet, no human intent", false, {}],
+    ["with people registered, asked as a decision", true, { humanIntent: "decision" }],
+  ] as const)(
+    "a row %s whose current notice has a POSTED receipt gets no finding, stays pending, and waits on no decision", async (_label, withPeople, extra) => {
+      if (!withPeople) people = [];
+      const row = await notice(extra);
+      expect(repo.transitionLog.latestOwnerNotificationForQitem(row.qitemId)?.ownerNotificationKind).toBe("human-update");
+      receipt(row.qitemId, "posted");
+      age(row.qitemId);
+      expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(true);
+      await sweep();
+      expect(await findingsFor(row.qitemId)).toEqual([]);
+      expect(repo.getById(row.qitemId)).toMatchObject({ state: "pending", destinationSession: CHANNEL });
+      // The waiting view, alone and as listed, says a channel notice was posted and nothing is owed: a channel never decides.
+      expect(repo.waitingView(row.qitemId)?.nextBackstop).toMatchObject({ mechanism: CHANNEL_POSTED, dueAt: null });
+      expect(repo.list({ limit: 500 }).find((i) => i.qitemId === row.qitemId)?.waiting?.nextBackstop.mechanism).toBe(CHANNEL_POSTED);
+    });
+
+  it("contrast: a registered person's posted decision request still waits on their decision", async () => {
+    const row = await repo.create({ sourceSession: "asker@r", destinationSession: OWNER.address, body: "Ship it?",
+      summary: "Ship decision", humanIntent: "decision", humanAlert: true } as never);
+    expect(repo.transitionLog.latestOwnerNotificationForQitem(row.qitemId)?.ownerNotificationKind).toBe("human-required");
+    receipt(row.qitemId, "posted");
+    age(row.qitemId);
+    expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(true);
+    const awaiting = "none (posted to the human; awaiting their decision)";
+    expect(repo.waitingView(row.qitemId)?.nextBackstop.mechanism).toBe(awaiting);
+    expect(repo.list({ limit: 500 }).find((i) => i.qitemId === row.qitemId)?.waiting?.nextBackstop.mechanism).toBe(awaiting);
+  });
+
+  it("a row whose post FAILED keeps a finding", async () => {
+    const row = await notice();
+    receipt(row.qitemId, "transport-failed");
+    age(row.qitemId);
+    expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(false);
+    await sweep();
+    expect(await findingsFor(row.qitemId)).toHaveLength(1);
+  });
+
+  it("a POSTED receipt for another notice than the row's current one does not suppress the finding", async () => {
+    const row = await notice();
+    const current = repo.transitionLog.latestOwnerNotificationForQitem(row.qitemId)!;
+    receipt(row.qitemId, "posted", `${row.qitemId}:${current.transitionId - 1}`);
+    age(row.qitemId);
+    expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(false);
+    await sweep();
+    expect(await findingsFor(row.qitemId)).toHaveLength(1);
+  });
+
+  it("an @external address that is no longer a registered shared channel: its POSTED receipt does not suppress its finding", async () => {
+    // The notice and its receipt are the suppressing case's: only the channel's registration differs.
+    const row = await notice();
+    expect(repo.transitionLog.latestOwnerNotificationForQitem(row.qitemId)?.ownerNotificationKind).toBe("human-update");
+    receipt(row.qitemId, "posted");
+    age(row.qitemId);
+    expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(true);
+    channels = [];
+    expect(repo.humanNotificationPostedThisEpisode(row.qitemId)).toBe(false);
+    await sweep();
+    expect(await findingsFor(row.qitemId)).toHaveLength(1);
   });
 });
 

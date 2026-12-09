@@ -138,6 +138,9 @@ import { registerTerminalWs } from "./routes/terminal-ws.js";
 import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
+import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
+import { HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
+import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -164,6 +167,23 @@ import { seatRoutes } from "./routes/seat.js";
 import { createRouteTimingMiddleware } from "./domain/route-timing-recorder.js";
 import { browserBoundary, type BrowserBoundaryOptions } from "./middleware/browser-boundary.js";
 
+/**
+ * A browser-boundary allowlist, read once as the server is made: the environment variable whenever it is set (even to "", which
+ * clears it), otherwise the saved daemon.allowed_* setting. A change to either applies at the next daemon start.
+ */
+export function bootAllowList(envName: string, key: "daemon.allowed_hosts" | "daemon.allowed_origins",
+  store?: { resolveOne(key: "daemon.allowed_hosts" | "daemon.allowed_origins"): { value: unknown } }): string | undefined {
+  if (process.env[envName] !== undefined) return process.env[envName];
+  try {
+    const v = store?.resolveOne(key).value;
+    return typeof v === "string" && v ? v : undefined;
+  } catch (error) {
+    // Said once at start: without it a name the saved list allows would be refused as untrusted with nothing to explain why.
+    console.warn(`[openrig] ${key} couldn't be read (${error instanceof Error ? error.message : String(error)}); starting without its saved list`);
+    return undefined;
+  }
+}
+
 export interface AppDeps {
   runnerChannel?: RunnerChannel;
   environmentDriver?: EnvironmentDriver;
@@ -176,6 +196,8 @@ export interface AppDeps {
   bindPlan?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean; ignoredRoutingHost?: string };
   /** Main daemon HTTP sockets actually bound, independent of the startup bind plan. */
   boundListeners?: () => Array<{ address: string; port: number }>;
+  /** The machine's side of a reverse link: dials its home once this daemon listens (index.ts starts it). Set by createApp. */
+  homeDialer?: HomeDialer;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   /** P7 — daemon lifecycle record store + this boot's epoch (heartbeat + clean-shutdown). */
@@ -435,6 +457,8 @@ export interface AppDeps {
   /** The host's CPU sampler and the home and database paths `GET /api/ps/resources` measures. Constructed in startup.ts;
    *  absent in direct-construction test harnesses, where the route leaves its host figures out. */
   hostResources?: import("./domain/host-resources.js").HostResources;
+  /** Bound HTTP is not startup-ready until native lifecycle control is published. */
+  startupReady?: () => boolean;
   /**
    * OPR.0.4.3.21 — request-duration recorder for the expensive topology
    * routes. Optional (same rationale). When present, one timing middleware is
@@ -770,14 +794,32 @@ export function createApp(deps: AppDeps): Hono {
   // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
   const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
   if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
+  // The machine's side: any daemon can dial its home once linked (`rig host dial-home`); it only dials when dial-home.json says where.
+  // Behind a sign-in door (OPENRIG_REVERSE_ENTRANCE), frames from the home go to the door's daemon listener, never this daemon's own.
+  const entrance = reverseEntrance(process.env.OPENRIG_REVERSE_ENTRANCE);
+  const ownListener = (): string | null => {
+    const l = deps.boundListeners?.()[0];
+    if (!l) return null;
+    const host = l.address === "0.0.0.0" || l.address === "::" ? "127.0.0.1" : l.address.includes(":") ? `[${l.address}]` : l.address;
+    return `http://${host}:${l.port}`;
+  };
+  const homeDialer = deps.homeDialer ?? new HomeDialer({
+    token: deps.missionControlBearerToken ?? null,
+    localProblem: () => (entrance.kind === "invalid" ? entrance.why : null),
+    localUrl: () => (entrance.kind === "door" ? entrance.url : entrance.kind === "invalid" ? null : ownListener()),
+    // A link attempt's pairing requests go to this daemon itself: before pairing the home holds no pass for this machine's door.
+    ownUrl: ownListener,
+    log: (line) => console.log(line),
+  });
+  deps.homeDialer = homeDialer;
 
   // Browser boundary: target name and browser Origin, checked once per /api request
   // (WebSocket upgrades included), before the remote read-through and every route.
   app.use("/api/*", browserBoundary({
     webUiEnabled: deps.webUiEnabled === true,
     bearerTokens: [deps.terminalBearerToken, deps.missionControlBearerToken],
-    allowedOrigins: process.env.OPENRIG_ALLOWED_ORIGINS,
-    allowedHosts: process.env.OPENRIG_ALLOWED_HOSTS,
+    allowedOrigins: bootAllowList("OPENRIG_ALLOWED_ORIGINS", "daemon.allowed_origins", deps.settingsStore),
+    allowedHosts: bootAllowList("OPENRIG_ALLOWED_HOSTS", "daemon.allowed_hosts", deps.settingsStore),
     discoverSelfNames: deps.selfNameDiscovery,
     onDecision: deps.browserBoundaryObserver,
   }));
@@ -791,6 +833,7 @@ export function createApp(deps: AppDeps): Hono {
   app.use("/api/*", hostReadThrough());
 
   app.get("/healthz", (c) => {
+    if (deps.startupReady?.() === false) return c.json({ status: "starting", pid: process.pid }, 503);
     // OPR.0.4.3.21 — enrich the health surface with event-loop wedge evidence
     // when the monitor is wired. Process identity is additive with or without the monitor.
     // OPR.0.4.4.11 FR-7 — a STAMPED build additionally carries
@@ -922,7 +965,13 @@ export function createApp(deps: AppDeps): Hono {
     _lastInjectWebSocket = injectWebSocket;
     const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
       fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
-    if (reverseHub) registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+    if (reverseHub) {
+      registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+      // Pairing a machine that can't be reached: the owner's attempts (operator bearer) and the machine's attempt connection.
+      registerAttemptRoutes(app, ws.upgradeWebSocket as never, reverseHub, new ReverseAttempts(reverseHub),
+        authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }) as never,
+        { dialUrl: () => process.env.OPENRIG_REVERSE_DIAL_URL?.trim() || null });
+    }
     // Shutdown's connections phase closes these clients; the terminals' cleanup is awaited before tmux control closes.
     _lastWebSocketShutdown = { closeWebSocketConnections: () => closeWebSocketServer(ws.wss), closeTerminalSessions };
   }
@@ -971,7 +1020,7 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub, homeDialer }),
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.

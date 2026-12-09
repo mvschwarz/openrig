@@ -7,6 +7,7 @@ import { withCommunityHarnessResolver } from "../src/adapters/community-harness-
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { seatRecordedCommunityHarness } from "../src/domain/session-registry.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 
 // #4047: a restore launch that couldn't tell a community seat's harness left a bare shell and a newer session row with no
@@ -172,5 +173,94 @@ describe("seatRecordedCommunityHarness", () => {
       legacy.prepare("INSERT INTO sessions (id, node_id) VALUES ('s1', 'n1')").run();
       expect(seatRecordedCommunityHarness(legacy, "n1")).toBeNull();
     } finally { legacy.close(); }
+  });
+});
+
+// #4551 (gfanton on #4566): a launcher that names its conversation at its first prompt writes its launch record after the
+// launch wait. A fresh launch's snapshot is the newest restore, so it reads that attempt's record first, as a runtime
+// switch's commit does; a record naming another harness stays unused.
+describe("a fresh launch's snapshot carries a launch record written after the launch wait", () => {
+  const SEAT = "dev-synth@late";
+  let home: string;
+  let previousHome: string | undefined;
+  let db: Database.Database;
+  let alive: Set<string>;
+  let sendShellCommand: ReturnType<typeof vi.fn>;
+  let sendText: ReturnType<typeof vi.fn>;
+  let app: ReturnType<typeof createTestApp>;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "community-fresh-late-"));
+    previousHome = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = home;
+    const presets = join(home, "community-harnesses");
+    mkdirSync(presets);
+    writeFileSync(join(presets, "synth.yaml"), "format: 1\nname: synth\ncommand: synth-launch\nmaintainer: Example\nlimits: []\nstartup_assisted: false\nlaunch_result: true\nresume: true\n");
+    alive = new Set();
+    sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    sendText = vi.fn(async () => ({ ok: true }));
+    const tmux = {
+      createSession: vi.fn(async (name: string) => { alive.add(name); return { ok: true }; }),
+      killSession: vi.fn(async (name: string) => { alive.delete(name); return { ok: true }; }),
+      hasSession: vi.fn(async (name: string) => alive.has(name)),
+      probeSession: vi.fn(async (name: string) => ({ state: alive.has(name) ? "present" : "absent" })),
+      listSessions: vi.fn(async () => [...alive].map(name => ({ name, windows: 1, created: "", attached: false }))),
+      listWindows: vi.fn(async () => []),
+      listPanes: vi.fn(async (name: string) => alive.has(name) ? [{ id: "%1", index: 0, cwd: home, width: 80, height: 24, active: true }] : []),
+      getPanePid: vi.fn(async () => 1234),
+      getPaneCommand: vi.fn(async () => "node"),
+      sendText, sendKeys: vi.fn(async () => ({ ok: true })),
+      setSessionOption: vi.fn(async () => ({ ok: true })),
+      startServer: vi.fn(async () => ({ ok: true })),
+      capturePaneContent: vi.fn(async () => "synthetic harness"),
+      sendShellCommand,
+    } as unknown as TmuxAdapter;
+    db = createFullTestDb();
+    const adapters = withCommunityHarnessResolver({} as Record<string, RuntimeAdapter>, { tmux, presetsDir: () => presets,
+      launchResultWait: { timeoutMs: 50, intervalMs: 5 } });
+    app = createTestApp(db, { tmux, adapters });
+  });
+
+  afterEach(() => {
+    db.close();
+    if (previousHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["the launch's own record", "synth", "chat-late"],
+    ["a record naming another harness", "other", null],
+  ] as const)("reads %s into the fresh-launch snapshot only when it's the attempt's", async (_case, harness, expected) => {
+    const rig = app.rigRepo.createRig("late");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES ('p1', ?, 'Dev')").run(rig.id);
+    const node = app.rigRepo.addNode(rig.id, "dev.synth", { runtime: "synth", podId: "p1", cwd: home });
+    const identity = { type: "send_text", builtin: "session_identity", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true,
+      value: [SEAT, "OpenRig session identity:", `- session: ${SEAT}`].join("\n") };
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', ?, 'synth')")
+      .run(node.id, JSON.stringify([identity]));
+    const running = app.sessionRegistry.registerSession(node.id, SEAT);
+    app.sessionRegistry.recordCommunityHarnessSelection(running.id, "synth");
+    app.sessionRegistry.updateStatus(running.id, "running");
+    app.sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: SEAT, tmuxPane: "%1" });
+    alive.add(SEAT);
+    // The launcher names its conversation at its first prompt, the identity turn: after the launch wait, before the snapshot.
+    let written = false;
+    sendText.mockImplementation(async () => {
+      const command = sendShellCommand.mock.calls[0]?.[1] as string | undefined;
+      if (!written && command) {
+        writeFileSync(/OPENRIG_LAUNCH_RESULT='([^']+)'/.exec(command)![1]!, JSON.stringify({ format: 1,
+          attempt: /OPENRIG_LAUNCH_ATTEMPT=(\S+)/.exec(command)![1], harness, nativeRef: "chat-late", producer: "synth-launch 1.0" }));
+        written = true;
+      }
+      return { ok: true };
+    });
+    const response = await app.app.request(`/api/seat/launch/${encodeURIComponent(SEAT)}`, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fresh: true, stop: true, reason: "start the seat over" }) });
+    const result = await response.json() as Record<string, unknown>;
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    expect(written).toBe(true);
+    const snapshot = new SnapshotRepository(db).findLatestRestoreUsable(rig.id);
+    expect(snapshot?.kind).toBe("fresh-launch");
+    expect(snapshot?.data.sessions.filter(row => row.nodeId === node.id).at(-1)?.resumeToken ?? null).toBe(expected);
   });
 });

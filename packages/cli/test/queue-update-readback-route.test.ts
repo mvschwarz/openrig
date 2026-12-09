@@ -121,6 +121,32 @@ describe("a verified queue update keeps the write's park advisory", () => {
   });
 });
 
+describe("#4541: a park on a blank blocker succeeds and warns", () => {
+  const verbs = {
+    block: (id: string, blank: string) => ["block", id, "--on", blank, "--note", "parked"],
+    update: (id: string, blank: string) => ["update", id, "--state", "blocked", "--blocked-on", blank, "--note", "parked"],
+  };
+  const armedTimer = (id: string) => db.prepare(`SELECT j.interval_seconds, j.state FROM queue_transition_wakes w JOIN watchdog_jobs j ON j.job_id = w.wake_ref
+    WHERE w.qitem_id = ? AND w.phase = 'armed'`).get(id);
+
+  it.each([
+    ["block", ""], ["block", "   "], ["update", ""], ["update", "   "],
+  ] as const)("rig queue %s with blocker %j, with and without --wake-after", async (verb, blank) => {
+    for (const wake of [[], ["--wake-after", "10m"]]) {
+      const id = await claimedRow();
+      const { out, err, exit } = await runCli([...verbs[verb](id, blank), ...wake, "--json"]);
+
+      expect(exit, err).toBeFalsy();
+      const printed = JSON.parse(out) as { advisories?: Array<{ code?: string; message?: string }> };
+      const advisory = printed.advisories?.find((entry) => entry.code === "blank_blocker");
+      expect(advisory?.message).toMatch(wake.length > 0 ? /Its timed wake \(watchdog:/ : /No timed wake is set/);
+      expect(repo.getByIdOrThrow(id)).toMatchObject({ state: "blocked", blockedOn: blank });
+      if (wake.length > 0) expect(armedTimer(id)).toMatchObject({ interval_seconds: 600, state: "active" });
+      else expect(armedTimer(id)).toBeUndefined();
+    }
+  });
+});
+
 describe("a conversation's close of a question prints the plugin offer's cue first, on stderr", () => {
   // A front-door conversation: it handed its goal over naming itself as the return route.
   const CONVERSATION = "conversation-5d1e8a2c9b30@team";

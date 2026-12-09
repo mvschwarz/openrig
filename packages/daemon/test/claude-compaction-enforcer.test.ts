@@ -2036,18 +2036,51 @@ describe("ClaudeCompactionEnforcer", () => {
       afterEach(() => { rmSync(claimHome, { recursive: true, force: true }); });
 
       const claimFiles = () => readdirSync(join(claimHome, "compaction", "packet-jobs")).filter((n) => n.includes(".claim."));
-      async function driveToRestore(busy: () => boolean, transcriptPath: string | undefined = "/tmp/claude.jsonl") {
+      async function driveToRestore(busy: () => boolean, transcriptPath: string | undefined = "/tmp/claude.jsonl",
+        extra?: { messageFilePath: string; restoreUserHome: SessionTransport["restoreUserHome"] }) {
         const send = vi.fn(async (_s: string, _t: string, opts?: { waitForIdleMs?: number }) =>
           (opts?.waitForIdleMs !== undefined && busy() ? { ok: false, reason: "wait_for_idle_timeout" } : { ok: true }));
-        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), { send } as unknown as SessionTransport,
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore({ ...POLICY_ENABLED_AT_80, messageFilePath: extra?.messageFilePath ?? "" }),
+          { send, restoreUserHome: extra?.restoreUserHome } as unknown as SessionTransport,
           { openrigHome: claimHome, now: () => 1_700_000_000_000 });
         await enforcer.triggerManualCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
         const tick = () => enforcer.maybeAutoCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
         await tick(); // turn boundary
-        return { send, tick };
+        return { send, tick, enforcer };
       }
       const restoreTexts = (send: { mock: { calls: unknown[][] } }) =>
         send.mock.calls.map((c) => String(c[1])).filter((t) => t.includes("Please respond to this normal user message now"));
+
+      it("resolves the selected user's instruction home and holds the packet in the same restore request", async () => {
+        const userHome = join(claimHome, "selected-user");
+        mkdirSync(userHome);
+        const instruction = join(userHome, "restore-extra.md");
+        writeFileSync(instruction, "# Current instructions\n");
+        const restoreUserHome = vi.fn(async () => userHome);
+        const { send, tick } = await driveToRestore(() => false, undefined,
+          { messageFilePath: "~/restore-extra.md", restoreUserHome });
+        await tick();
+        expect(restoreUserHome).toHaveBeenCalledWith(SEAT);
+        const text = restoreTexts(send).at(-1);
+        expect(text).toContain(`Additional post-compaction instruction file: ${instruction}`);
+        expect(text).toContain(`The packet held for you is ${packetDir} (job job-1, session ${SEAT})`);
+        expect(claimFiles()).toHaveLength(1);
+      });
+
+      it("stops a cancelled restore before claiming a packet when the selected user-home read completes", async () => {
+        let finishHome: (home: string) => void = () => { throw new Error("Home read was not started"); };
+        const homeRead = new Promise<string>(resolve => { finishHome = resolve; });
+        const restoreUserHome = vi.fn(() => homeRead);
+        const { send, tick, enforcer } = await driveToRestore(() => false, undefined,
+          { messageFilePath: "~/restore-extra.md", restoreUserHome });
+        const pending = tick();
+        await vi.waitFor(() => expect(restoreUserHome).toHaveBeenCalledWith(SEAT));
+        enforcer.cancelPreparation(SEAT);
+        finishHome(join(claimHome, "selected-user"));
+        expect(await pending).toEqual({ triggered: false, reason: "preparation_stopped" });
+        expect(claimFiles()).toHaveLength(0);
+        expect(restoreTexts(send)).toHaveLength(0);
+      });
 
       it("claims the packet the marker names before the request goes out; a retried stage reuses that claim and the request carries its release line", async () => {
         let busy = false;

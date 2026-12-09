@@ -224,16 +224,18 @@ export type RigEvent =
   | { type: "node.launched"; rigId: string; nodeId: string; logicalId: string; sessionName: string }
   | { type: "topology.roster_recorded"; rigId: string; intendedNodeIds: string[]; source: "materialized_topology" }
   // OPR.0.7.0.5 — in-place restart (same conversation, same pane). Started is persisted before any signal, so
-  // a request that waited behind it, or a restart that never recorded a result, is refused rather than repeated.
+  // a request that waited behind it is refused rather than repeated, and so is one while it runs in this daemon (#4628).
   | { type: "seat.restart_in_place_started"; rigId: string; nodeId: string; logicalId: string; sessionName: string; pane: string; paneShape: "shell_backed" | "direct_native"; oldPid: number; oldStartedAt: string | null; codexHome: string; reason: string; operator: string | null }
   | { type: "seat.restart_in_place_finished"; sessionId?: string; rigId: string; nodeId: string; logicalId: string; sessionName: string; outcome: "restarted_account_unverified" | "not_started" | "incomplete" | "native_unknown"; newPid: number | null; newStartedAt: string | null; codexHome: string; paneHeld: boolean; accountLinesAtRestart?: Record<string, number> | null; accountTextAtRestart?: { anchor: string[]; counts: Record<string, number> } | null; finishedAt: string }
   // #3766: a Claude seat's in-place restart, in the same journal as Codex's (overlapping-request sequencing reads both).
-  | { type: "seat.restart_in_place_started"; runtime: "claude-code"; rigId: string; nodeId: string; logicalId: string; sessionName: string; pane: string; paneShape: "shell_backed" | "direct_native"; oldPid: number; oldStartedAt: string | null; conversationId: string; fingerprint: string; restartAnyway: boolean; reason: string; operator: string | null }
-  | { type: "seat.restart_in_place_finished"; runtime: "claude-code"; sessionId?: string; rigId: string; nodeId: string; logicalId: string; sessionName: string; outcome: "restarted" | "not_started" | "incomplete" | "native_unknown"; newPid: number | null; newStartedAt: string | null; conversationId: string; executable: string; targetVersion: string | null; settings: Array<{ name: string; result: string; composed: string }>; paneHeld: boolean; finishedAt: string }
+  | { type: "seat.restart_in_place_started"; runtime: "claude-code"; rigId: string; nodeId: string; logicalId: string; sessionName: string; pane: string; paneShape: "shell_backed" | "direct_native"; oldPid: number; oldStartedAt: string | null; conversationId: string; fingerprint: string; restartAnyway: boolean; reason: string; operator: string | null; /** #3766 fleet: the run this restart was part of. */ fleetRun?: string }
+  | { type: "seat.restart_in_place_finished"; runtime: "claude-code"; sessionId?: string; rigId: string; nodeId: string; logicalId: string; sessionName: string; outcome: "restarted" | "not_started" | "incomplete" | "native_unknown"; newPid: number | null; newStartedAt: string | null; conversationId: string; executable: string; targetVersion: string | null; settings: Array<{ name: string; result: string; composed: string }>; paneHeld: boolean; finishedAt: string; /** #3766 fleet: the run this restart was part of. */ fleetRun?: string }
   | { type: "seat.fresh_launched"; rigId: string; nodeId: string; logicalId: string; sessionName: string; sessionId: string; supersededSessionIds: string[]; retiringGeneration: string | null; newGeneration: string; nativeSessionId: string | null; nativeSessionIdReason?: string; model: string | null; effort?: string | null; advisor?: string | null; startupPolicyHash: string; reason: string; operator: string | null; status: "ready" | "attention_required" }
   | { type: "seat.fresh_launch_failed"; rigId: string; nodeId: string; logicalId: string; sessionName: string; sessionId: string; supersededSessionIds: string[]; retiringGeneration: string | null; newGeneration: string | null; model: string | null; effort?: string | null; advisor?: string | null; startupPolicyHash: string; reason: string; operator: string | null; errors: string[] }
   | { type: "snapshot.created"; rigId: string; snapshotId: string; kind: string }
-  | { type: "restore.started"; rigId: string; snapshotId: string; snapshotSelection?: RestoreSnapshotSelection; intendedRoster?: Array<{ nodeId: string; logicalId: string }>; excludedNodes?: RestoreExcludedNode[] }
+  | { type: "restore.started"; rigId: string; snapshotId: string; snapshotSelection?: RestoreSnapshotSelection; intendedRoster?: Array<{ nodeId: string; logicalId: string }>; excludedNodes?: RestoreExcludedNode[]; kernelRecovery?: import("./kernel-restore-recovery.js").KernelRestoreWitness }
+  | { type: "restore.kernel_seat_cleared"; rigId: string; nodeId: string; attemptId: number }
+  | { type: "restore.kernel_seat_compensated"; rigId: string; nodeId: string; attemptId: number }
   | { type: "restore.completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "restore.subset_completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "node.held"; rigId: string; nodeId: string; logicalId: string; reason: string }
@@ -518,6 +520,8 @@ export interface PersistedProjectionEntry {
   resourceType?: string;
   mergeStrategy?: string;
   target?: string;
+  /** The file a subagent is written to when another selected subagent's source file has its name (#4352). */
+  fileName?: string;
   /** A skill or supported runtime fragment whose resource follows today's source. */
   onRestore?: SkillOnRestore;
 }
@@ -779,6 +783,8 @@ export type AgentActivityEvidenceSource =
   | "session_registry";
 
 export interface AgentActivity {
+  /** The accepted event's sequence in the daemon event log, when read from stored hook activity. */
+  eventSeq?: number;
   turnId?: string | null;
   /** Native Claude hook actor: null is the main session; absent means an older or unrecognized relay. */
   hookAgentId?: string | null;
@@ -988,6 +994,8 @@ export interface NodeInventoryEntry {
   tmuxAttachCommand: string | null;
   /** Structured server identity for clients that attach without a shell. */
   tmuxServerArgs?: string[];
+  /** Executable and prefix arguments for direct local attachment. */
+  tmuxCommand?: string[];
   /** Effective mode; inherited non-default sockets also have server arguments. */
   tmuxServerMode?: "inherit" | "isolated";
   resumeCommand: string | null;
@@ -1028,6 +1036,7 @@ export interface NodeInventoryEntry {
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
   contextUsage?: ContextUsage;
+  statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */
   transcriptIngest?: import("./transcript-store.js").TranscriptIngestHealth & {
     runtime: string | null;
@@ -1200,6 +1209,8 @@ export interface NodeDetailCompactSpec {
 }
 
 export interface NodeDetailEntry extends NodeInventoryEntry {
+  /** Last recorded runtime hook before pane and motion enrichment. Check its freshness and occupant provenance before use. */
+  latestHookActivity?: AgentActivity | null;
   /** W3 opt-in single-seat diagnostic; never populated on inventory lists. */
   permissionDrift?: import("./permission-drift.js").PermissionDriftDiagnostic | null;
   binding: Binding | null;
@@ -1220,6 +1231,12 @@ export interface NodeDetailEntry extends NodeInventoryEntry {
 // -- AgentSpec types (AgentSpec reboot) --
 
 export interface ImportSpec {
+  ref: string;
+  version?: string;
+}
+
+/** #4314: the one stock spec a wrapper spec extends (`wraps:`), by the same kind of ref an import uses. */
+export interface WrapsSpec {
   ref: string;
   version?: string;
 }
@@ -1332,6 +1349,15 @@ export interface ProfileSpec {
     plugins: string[];
     runtimeResources: string[];
   };
+  /** #4314: selections a wrapper spec adds to this profile of its base (`adds.uses`); they are resolved in the wrapper's scope,
+   *  never merged into `uses`, so the base's own selections keep their meaning. */
+  adds?: {
+    skills: string[];
+    guidance: string[];
+    subagents: string[];
+    plugins: string[];
+    runtimeResources: string[];
+  };
   /**
    * Per-seat activity-detection tuning. `silenceWindowSeconds` is the
    * threshold below which terminal output reads as "terminal-active".
@@ -1349,6 +1375,8 @@ export interface AgentSpec {
   name: string;
   summary?: string;
   imports: ImportSpec[];
+  /** #4314: present on a wrapper spec: the one stock spec it extends. */
+  wraps?: WrapsSpec;
   defaults?: {
     runtime?: string;
     model?: string;
@@ -1914,6 +1942,20 @@ export interface ConfiguredContextBudget {
   usedPercentage: number | null;
   source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 }
+
+/** The outcome of composing the settings actually sent to Claude. */
+export type StatusLineDecision = {
+  decision: "kept_custom";
+  layer?: "user" | "project" | "local" | "--settings";
+  collectorAdded: false;
+} | {
+  decision: "collector_added";
+  collectorAdded: true;
+} | {
+  decision: "unknown";
+  reason: "settings_unreadable" | "private_staging_failed" | "collector_unavailable" | "settings_disabled";
+  collectorAdded: false;
+};
 
 export interface ContextUsage {
   availability: ContextAvailability;

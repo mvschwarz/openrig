@@ -40,6 +40,11 @@ export function newLaunchAttempt(session: string, root: string = launchResultRoo
   return { attempt, dir, file: path.join(dir, `${attempt}.json`) };
 }
 
+/** The attempt a launch named by its result file, as kept with its session when its record came after the launch wait. */
+export function launchAttemptAt(file: string): LaunchAttempt {
+  return { attempt: path.basename(file, ".json"), dir: path.dirname(file), file };
+}
+
 /** This attempt's record as a JSON object of the format and attempt OpenRig named, or why there isn't one. Shared by every
  *  record in the folder: a community harness's launcher, and a Claude seat's token step (claude-seat-token.ts). */
 export function readLaunchRecord(attempt: LaunchAttempt, root: string = launchResultRoot()): { ok: true; record: Record<string, unknown> } | { ok: false; reason: string } {

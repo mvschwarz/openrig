@@ -14,6 +14,7 @@ import { OpenShellDriver } from "./adapters/openshell-driver.js";
 import { isBoundTerminalSeat } from "./domain/terminal-seat.js";
 import { seatRuntimeHomeBySession, seatAccountHome, effectiveRuntimeHome, type HomeRuntime } from "./domain/seat-runtime-home.js";
 import { recheckHeldNotices, recordedRecoveryInability, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "./domain/compaction-restore-notice.js";
+import { readPlatformEnv } from "./domain/platform-env.js";
 import { ClaudeTokenUsage, claudeTokenUsageReader } from "./domain/provider/claude-token-usage.js";
 import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
@@ -56,7 +57,8 @@ import { EventBus } from "./domain/event-bus.js";
 import { NodeLauncher } from "./domain/node-launcher.js";
 import { TmuxOptionDefaultsApplier } from "./domain/tmux-option-defaults.js";
 import { TmuxAdapter } from "./adapters/tmux.js";
-import { setDaemonTmuxControl, setDaemonTmuxServer, tmuxServerArgs } from "./adapters/tmux-server.js";
+import { PsmuxAdapter } from "./adapters/psmux.js";
+import { setDaemonTmuxAttachCommand, setDaemonTmuxControl, setDaemonTmuxServer, tmuxServerArgs } from "./adapters/tmux-server.js";
 import { wireTerminalReachability } from "./domain/terminal-server-seats.js";
 import { selectTmuxServer, type TmuxServerMode } from "./domain/tmux-server-selection.js";
 import { CmuxAdapter } from "./adapters/cmux.js";
@@ -186,11 +188,11 @@ import { WorkflowRuntime } from "./domain/workflow-runtime.js";
 import { resolveWorkflowHumanDestination } from "./domain/workflow-human-destination.js";
 import { makeWorkflowKeepalivePolicy } from "./domain/policies/workflow-keepalive.js";
 import { makeIdleGateQitemPolicy } from "./domain/policies/idle-gate-qitem.js";
-import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml } from "./domain/policies/parked-owner-consumer.js";
+import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, rigFromAnchor } from "./domain/policies/parked-owner-consumer.js";
 import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
-import { makeSeatPoolExecutor, readSeatPoolHold, seatPoolQueueEffects } from "./domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolDispatchWindow, readSeatPoolHold, seatPoolQueueEffects, type SeatPoolStateReads } from "./domain/seat-pool-executor.js";
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
@@ -361,6 +363,7 @@ export function collectAllowlistedProviderAuthEnv(
   raw: string | null | undefined,
   env: Record<string, string | undefined>,
   runtime?: "omp",
+  platform: NodeJS.Platform = process.platform,
 ): Record<string, string> {
   const admitOmp = runtime === "omp";
   const out: Record<string, string> = {};
@@ -369,7 +372,7 @@ export function collectAllowlistedProviderAuthEnv(
     if (!name) continue;
     if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) continue;
     if (!KNOWN_PROVIDER_AUTH_ENV.has(name) && !(admitOmp && Object.hasOwn(OMP_PROVIDER_AUTH_ENV, name))) continue;
-    const value = env[name];
+    const value = readPlatformEnv(env, name, platform);
     if (typeof value === "string" && value.length > 0) {
       out[name] = value;
     }
@@ -718,7 +721,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const argvExec = controlExec ?? spawnedArgvExec;
   // What `rig doctor` reads of it (GET /api/adapters/tmux/control): asked for, and what the server allows.
   setDaemonTmuxControl({ requested: process.env.OPENRIG_TMUX_CONTROL === "1", ...(controlExec ? { status: controlExec.status } : {}) });
-  const tmuxAdapter = new TmuxAdapter(opts?.tmuxExec ?? (process.platform === "win32" ? execCommand : execTmuxCommand), undefined, argvExec, tmuxSelection?.executionArgs);
+  const tmuxAdapter = process.platform === "win32" && !opts?.tmuxExec
+    ? new PsmuxAdapter(execCommand, undefined, argvExec, tmuxSelection?.executionArgs)
+    : new TmuxAdapter(opts?.tmuxExec ?? (process.platform === "win32" ? execCommand : execTmuxCommand), undefined, argvExec, tmuxSelection?.executionArgs);
   // Inherit keeps the native execution environment; attachment metadata still names
   // its server for a new terminal. Isolated execution and attachment share a fixed socket.
   setDaemonTmuxServer(tmuxSelection?.serverArgs ?? (opts?.tmuxExec ? [] : tmuxServerArgs(process.env)), tmuxSelection);
@@ -890,6 +895,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const terminalBearerToken = opts && Object.prototype.hasOwnProperty.call(opts, "terminalBearerToken")
     ? opts.terminalBearerToken ?? null : terminalTokenEnv || null;
   const launchSessionEnv: Record<string, string | undefined> = {
+    ...(process.platform === "win32" ? Object.fromEntries(["SystemRoot", "WINDIR", "ComSpec", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].map(key => [key, process.env[key]])) : {}),
     PATH: process.env.PATH,
     OPENRIG_HOME,
     OPENRIG_DB: seatDbPath,
@@ -945,6 +951,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   });
   const { SeatLaunchEnvironment, launchExecutable } = await import("./domain/seat-launch-environment.js");
   const seatLaunchEnvironment = new SeatLaunchEnvironment(tmuxAdapter, launchSessionEnv, process.cwd(), undefined, configuredCodexHome,
+    process.platform === "win32" ? "win32" : "posix",
     (nodeId, runtime, ignoreAccountHome) => runtime === "pi"
       ? effectiveRuntimeHome(db, nodeId, "pi", undefined, ignoreAccountHome)
       : ignoreAccountHome
@@ -1023,6 +1030,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
+      onStatusLineDecision: input.onStatusLineDecision,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);
@@ -1059,7 +1067,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       await codexAdapter.upgradeCorePluginForResume(row?.node_id, home);
     } catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
   };
-  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell });
+  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, conversationPluginOff: (home, seat) => codexAdapter.conversationPluginOff(home, seat), upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell });
   // OPR.0.4.6.PI1 — the Pi seat-state root + the compiled runner entry (daemon
   // dist). Shared by the Pi runtime adapter, the resume adapter, and the
   // resume-token capture sidecar reader.
@@ -1116,6 +1124,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       const row = db.prepare(`SELECT n.id FROM sessions s JOIN nodes n ON n.id = s.node_id
         WHERE s.session_name = ? AND n.runtime = 'omp-tui' ORDER BY s.id DESC LIMIT 1`).get(sessionName) as { id: string } | undefined;
       return row ? seatSkillPathsForNode(db, row.id)?.skillsRoot : undefined;
+    },
+    seatEnvKeys: (nodeId, sessionName) => {
+      const resolvedNodeId = nodeId ?? (db.prepare(`SELECT n.id FROM sessions s JOIN nodes n ON n.id = s.node_id
+        WHERE s.session_name = ? AND n.runtime = 'omp-tui' ORDER BY s.id DESC LIMIT 1`).get(sessionName) as { id: string } | undefined)?.id;
+      return resolvedNodeId ? Object.keys(rigRepo.getEffectiveSeatEnv(resolvedNodeId)) : [];
     },
     tmux: tmuxAdapter,
     fsOps: ompFsOps,
@@ -1294,6 +1307,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // before it listens (fresh DB), so a hung binary must not hold it. An injected test exec keeps probing as given.
   const runtimeVerifier = new RuntimeVerifier({ exec, db, ...(opts?.tmuxExec ? {} : { probeExec: boundedProbeExec() }) });
   const probeRegistry = new RequirementsProbeRegistry(exec);
+  if (process.platform === "win32" && !opts?.tmuxExec && !opts?.argvExec) {
+    try {
+      const detected = (await probeRegistry.probeCli("tmux")).detectedPath;
+      if (detected && nodePath.win32.isAbsolute(detected)) setDaemonTmuxAttachCommand([detected]);
+    } catch { /* unavailable discovery retains the normal executable lookup */ }
+  }
   const externalInstallPlanner = new ExternalInstallPlanner();
   const externalInstallExecutor = new ExternalInstallExecutor({ exec, db });
   const packageInstallService = new PackageInstallService({ packageRepo, installRepo, installEngine, installVerifier });
@@ -1397,6 +1416,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       return { enabled, codexVersion: (await runtimeVerifier.verifyCodex()).version ?? undefined };
     } catch { return { enabled }; /* codex not available — skip feature flag */ }
   } });
+  // Readiness and model readers share one bounded census, not one OS spawn per seat.
+  const { ProcessCensus: ModelProcessCensus } = await import("./domain/process-census.js");
+  const modelCensus = new ModelProcessCensus();
   // OPR.0.4.6.PI1 — the RPC-first Pi adapter (runner-in-a-pane). Same fsOps
   // shape as the Codex adapter; seat isolation roots under piStateRoot.
   const piAdapter = new PiRuntimeAdapter({ runnerGrants, managedBlockRecords: guidanceBlockRecords, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), linkInfo: lstatLinkInfo }, stateRootForSession: piStateRootForSession, stateRoot: piStateRoot, runnerEntryPath: piRunnerEntryPath, launchPath: process.env.PATH, usageFactsEnabled: piUsageFactsEnabled, openRouterChargeEnabled: piOpenRouterChargeEnabled });
@@ -1713,8 +1735,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       degradedTimeoutMs,
       // A kernel a reboot left down comes back the way `rig up kernel --existing` brings it back.
       // Synchronous, so the restore is registered before any request can ask for the same one.
-      restoreLostKernel: (rigId) =>
-        restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p)),
+      restoreLostKernel: (rigId, interrupted) =>
+        restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
+      probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
     });
     try {
@@ -1781,10 +1804,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   });
   // Shared, read-only current-occupant record path: reporting does not depend on a pin or transport.
   const { CurrentModelReader } = await import("./domain/model-divergence/current-model-reader.js");
-  const { ProcessCensus: ModelProcessCensus } = await import("./domain/process-census.js");
   const { CodexThreadIdResolver: ModelThreadResolver } = await import("./domain/codex-thread-id.js");
   const { readThreadIdAcrossHomes } = await import("./domain/model-divergence/codex-thread-homes.js");
-  const modelCensus = new ModelProcessCensus();
   const modelThreads = new ModelThreadResolver({ defaultHome: daemonHome, codexHome: configuredCodexHome });
   // A seat with its own CODEX_HOME logs its threads there. The read is gated by the process's identity, so after the
   // daemon's home each declared seat home is tried.
@@ -1797,7 +1818,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const currentModelReader = new CurrentModelReader({
     sessions: sessionRegistry, identities: new SeatIdentityStore(db), context: contextUsageStore, runnerObservations: agentActivityStore,
     census: modelCensus,
-    readAllPaneProcesses: () => tmuxAdapter.readAllPaneProcesses(),
+    readAllPaneProcesses: tmuxAdapter.supportsPaneProcessBatch ? () => tmuxAdapter.readAllPaneProcesses() : undefined,
     native: {
       getPanePid: async (target) => tmuxAdapter.getPanePid ? tmuxAdapter.getPanePid(target) : null,
       listProcesses: () => modelCensus.list(),
@@ -2832,17 +2853,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // runtime adapters and the filesystem, and the dispatch guard's runner; it runs only through the policy.
     const seatPoolSlots = new SeatPoolSlotsRepository(db);
     const seatPoolStops = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter });
-    const seatPoolExecutor = makeSeatPoolExecutor({
+    // The pool's reads, shared by the executor and the parked-owner consumer's dispatch window (#4502).
+    const seatPoolReads: SeatPoolStateReads = {
       db,
-      rigRepo,
-      slots: seatPoolSlots,
-      jobsRepo: watchdogJobsRepoInstance,
       queue: seatPoolQueueEffects(queueRepoInstance),
       heldCount: (nodeId) => outboxHandlerInstance.heldCount(nodeId),
       confirmedStopped: (nodeId) => nodeExecutorConfirmedStopped(db, nodeId),
       seatState: (nodeId) => seatActivityService.getSeatState(nodeId),
-      custody: (nodeIds, fn) => deliveryGuard.custody(nodeIds, fn),
       now: () => new Date(),
+    };
+    const seatPoolExecutor = makeSeatPoolExecutor({
+      ...seatPoolReads,
+      rigRepo,
+      slots: seatPoolSlots,
+      jobsRepo: watchdogJobsRepoInstance,
+      custody: (nodeIds, fn) => deliveryGuard.custody(nodeIds, fn),
       drain: {
         lifecycle: (nodeIds, fn) => deliveryGuard.lifecycle(nodeIds, fn),
         // The refresh rig down runs before its snapshot, for the session the drain stops.
@@ -2920,6 +2945,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // generation-guarded against a predecessor's frozen telemetry.
       resolveContextUsage: (s, occupantGeneration) =>
         watchdogJobsRepoInstance.findContextUsageForSession(s, occupantGeneration),
+      // Issue #4219 — count and floor context watchdogs read the cached compaction reader, not a sample.
+      resolveCompactionReading: (s) => watchdogJobsRepoInstance.findCompactionConditionForSession(s),
       resolvePreDeliveryTerminalReason: ({ jobId }) =>
         queueRepoInstance.resolveWatchdogPreDeliveryTerminalReason(jobId),
       fireWithoutDelivery: ({ jobId }) => queueRepoInstance.fireUsageLimitTimerWithoutDelivery(jobId),
@@ -2996,6 +3023,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // outside the index, the pass held the loop 5-6 s for a seat with 233 open rows. Preferred over the per-row read.
             recoveryOwnedAmong: (qitemIds) =>
               queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
+            // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window. An unarmed
+            // pool's job moves nothing, so it has no window.
+            ...(seatPoolArmed.armed
+              ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
+                { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds) }
+              : {}),
             listTransitions: (qitemId: string) =>
               queueRepoInstance
                 .listTransitions(qitemId)
@@ -3177,8 +3210,27 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         }
         ensure(parkedOwnerJob(rigName));
       };
+      const watchedNames = new Set([...rigRepo.listUnarchivedRigNames(), ...runningSeatNames()]);
+      // Older daemons left supervisor jobs armed when a rig went away. Retire only active, daemon-owned anchors
+      // outside the same watched set used for startup arming. Keep their history so normal arming can revive them.
+      try {
+        for (const job of watchdogJobsRepoInstance.listActive()) {
+          if (job.policy !== PARKED_OWNER_POLICY_NAME || job.registeredBySession !== "daemon@kernel" ||
+              job.targetGeneration !== null) continue;
+          const name = rigFromAnchor(job.targetSession);
+          if (!name || makeRigAnchor(name) !== job.targetSession || watchedNames.has(name)) continue;
+          try {
+            const reason = rigRepo.findRigsByName(name).length ? "rig archived" : "rig deleted";
+            watchdogJobsRepoInstance.markTerminal(job.jobId, reason);
+          } catch (error) {
+            warn(`[watchdog] could not retire stale parked-owner job ${job.jobId}: ${String(error)}`);
+          }
+        }
+      } catch (error) {
+        warn(`[watchdog] could not read active jobs for parked-owner cleanup: ${String(error)}`);
+      }
       // #3437: one rig's bad watchdog rows warn and never stop the daemon from starting.
-      for (const name of [...new Set([...rigRepo.listUnarchivedRigNames(), ...runningSeatNames()])].sort()) {
+      for (const name of [...watchedNames].sort()) {
         arm(name, (job) => watchdogJobsRepoInstance.ensureAutoRegistrationAtStartup(job, warn));
       }
       // R2 repair — born-armed (advisor-ruled): a rig created after startup gets
@@ -3466,10 +3518,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // before its commit the predecessor keeps the seat; after it the successor does and the predecessor is retired.
   {
     const { SeatRuntimeSwitchService } = await import("./domain/seat-runtime-switch-service.js");
-    const switches = new SeatRuntimeSwitchService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter,
-      queueRepo: queueRepoInstance, runtimeAdapters: runtimeAdaptersMap, sessionEnv: launchSessionEnv, runtimeSessionEnv, tmuxOptionDefaults,
-      occupantInvalidator: deps.occupantInvalidator, activityOracle: seatActivityService, openrigHome: OPENRIG_HOME });
+    const { SeatHandoverService } = await import("./domain/seat-handover-service.js");
+    const lifecycle = { db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter,
+      runtimeAdapters: runtimeAdaptersMap, sessionEnv: launchSessionEnv, runtimeSessionEnv, tmuxOptionDefaults,
+      occupantInvalidator: deps.occupantInvalidator, activityOracle: seatActivityService, openrigHome: OPENRIG_HOME };
+    const switches = new SeatRuntimeSwitchService({ ...lifecycle, queueRepo: queueRepoInstance });
     for (const warning of await switches.recoverAll()) console.warn(`[runtime-switch] recovery: ${warning}`);
+    const handovers = new SeatHandoverService(lifecycle);
+    for (const warning of await handovers.recoverInterruptedClaudeForks()) console.warn(`[claude-fork] recovery: ${warning}`);
   }
 
   // OPR.0.3.4.9 — periodic snapshot scheduler (crash-insurance floor).

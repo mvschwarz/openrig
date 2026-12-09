@@ -7,7 +7,7 @@
 //   - input arrives the way `rig send` delivers it: one bracketed paste with raw newlines, then Enter.
 //
 //   node check-runner.mjs --runner '<command>' [--name <preset name>] [--resume] [--first-input] [--launch-wrapper]
-//                         [--cases 1,2,4] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]
+//                         [--cases 1,2,4] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]
 //
 // `{agent}` in the command is replaced with the fake agent's path, an executable that takes any arguments your runner
 // adds. For example: --runner 'my-runner --agent-command {agent}'. --resume and --first-input say your preset declares
@@ -27,10 +27,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
+const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
 
 function parseArgs(argv) {
-  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000 };
+  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000, launchWaitMs: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => { if (i + 1 >= argv.length) throw new Error(`${flag} needs a value`); return argv[++i]; };
@@ -39,6 +39,7 @@ function parseArgs(argv) {
     else if (flag === "--cases") opts.cases = value().split(",").map((c) => c.trim()).filter(Boolean);
     else if (flag === "--pass-env") opts.passEnv.push(value());
     else if (flag === "--wait-ms") opts.waitMs = Number(value());
+    else if (flag === "--launch-wait-ms") opts.launchWaitMs = Number(value());
     else if (flag === "--resume") opts.resume = true;
     else if (flag === "--first-input") opts.firstInput = true;
     else if (flag === "--launch-wrapper") opts.launchWrapper = true;
@@ -50,6 +51,8 @@ function parseArgs(argv) {
   if (!opts.runner.includes("{agent}")) throw new Error("--runner must contain {agent}, where your runner takes its agent command");
   if (!/^[A-Za-z0-9._-]+$/.test(opts.name)) throw new Error("--name must be a preset name (letters, digits, '.', '_' or '-')");
   if (!(opts.waitMs > 0)) throw new Error("--wait-ms must be a positive number");
+  if (opts.launchWaitMs === undefined) opts.launchWaitMs = opts.waitMs;
+  if (!(opts.launchWaitMs > 0 && Number.isFinite(opts.launchWaitMs))) throw new Error("--launch-wait-ms must be a finite positive number");
   return opts;
 }
 
@@ -120,8 +123,11 @@ const server = createServer((req, res) => {
       const waitMs = Math.min(Number(url.searchParams.get("waitSeconds") ?? 0), 25) * 1000;
       const reply = () => send(200, { ok: true, ...askState(h, entry) });
       if (askState(h, entry).state !== "pending" || !(waitMs > 0)) return reply();
-      const timer = setTimeout(() => { entry.waiters.delete(reply); reply(); }, waitMs);
-      entry.waiters.add(() => { clearTimeout(timer); reply(); });
+      // One waiter answers the read, once: when its wait ends or when the ask is answered or withdrawn, whichever comes
+      // first. Either way it stops its timer and leaves the ask's waiters, so a later wake can't answer this read again.
+      const answer = () => { clearTimeout(timer); entry.waiters.delete(answer); reply(); };
+      const timer = setTimeout(answer, waitMs);
+      entry.waiters.add(answer);
       return undefined;
     }
     return send(404, { ok: false, code: "not_found" });
@@ -187,7 +193,7 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   mkdirSync(join(dir, "launch"));
   const id = randomBytes(4).toString("hex");
   const h = {
-    label, dir, cwd, token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
+    label, dir, cwd, startedAt: Date.now(), token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
     generation: `gen-${id}`, attempt: `attempt-${id}`, recordPath: join(dir, "launch", "record.json"), agentLog: join(dir, "agent.jsonl"),
     target: `check-${label}`,
   };
@@ -263,7 +269,9 @@ const precedes = (a, b) => postedAt(a) !== postedAt(b) ? postedAt(a) < postedAt(
 // Non-exit Stops the runner posted after `post` in that order. An idle report from before the turn began (a runner may report
 // idle at startup) is never one made during it, however late its POST arrives.
 const stopsAfter = (h, post) => nonExitStops(h).filter((p) => !post || !precedes(p, post));
-const ready = (h, ms) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
+// The runner's start-up is not one of the protocol windows: how long a process takes to start and open its conversation does
+// not change with the pace the check keeps, so it has its own bound, --launch-wait-ms (default: --wait-ms).
+const ready = (h, ms = opts.launchWaitMs) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
 
 function result(id, title, { proposed = false } = {}) {
   const r = { id, title, status: "pass", checks: [], ...(proposed ? { proposed: true } : {}) };
@@ -276,7 +284,7 @@ const cases = {
   async "1"() {
     const r = result("1", "Handshake: the launch record comes only after the conversation is open");
     const h = await launch("1", { scenario: { newDelayMs: scale(2000), sessionId: "fake-session-1" } });
-    const asked = await waitFor(() => h.received("session/new")[0]);
+    const asked = await waitFor(() => h.received("session/new")[0], opts.launchWaitMs);
     if (!r.check("the runner opens a conversation with session/new", asked, "no session/new arrived")) return r;
     // Until the agent's answer is logged, there must be no record. The agent logs each message before it sends it, so a
     // record read before a log that still holds no answer was written before the answer went out. Reading against the
@@ -287,7 +295,7 @@ const cases = {
       if (h.replyTo(asked)) return true;
       if (record) early = record;
       return early;
-    }, scale(2000) + opts.waitMs);
+    }, scale(2000) + opts.launchWaitMs);
     r.check("no launch record while session/new is still unanswered", !early, `a record was written early: ${JSON.stringify(early)}`);
     const record = await ready(h);
     r.check("a launch record arrives after session/new is answered", record, `no record with a nativeRef at ${h.recordPath}`);
@@ -306,7 +314,10 @@ const cases = {
     for (const [label, scenario] of [["initialize error", { initialize: "error" }], ["initialize exit", { initialize: "exit" }],
       ["session/new error", { newSession: "error" }], ["session/new exit", { newSession: "exit" }]]) {
       const h = await launch(`1b-${label.replace(/[^a-z]+/g, "-")}`, { scenario });
-      await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.waitMs);
+      // A runner that hasn't started within the start-up bound hasn't failed its handshake: the checks below mean nothing then.
+      if (!r.check(`${label}: the handshake ends in an error or an exit`,
+        await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs),
+        "the agent neither errored nor exited")) continue;
       await sleep(scale(1500));
       const record = h.record();
       r.check(`${label}: no conversation in a launch record`, !record?.nativeRef, `record: ${JSON.stringify(record)}`);
@@ -516,9 +527,21 @@ const cases = {
     const answers = (h) => { const asked = h.sent("session/request_permission")[0];
       return asked ? h.log().filter((e) => e.dir === "in" && e.msg.id === asked.msg.id && !e.msg.method) : []; };
     const outcome = (h) => answers(h)[0]?.msg.result?.outcome;
+    const check = (h, name, ok, detail) => {
+      if (ok) return r.check(name, ok, detail);
+      const asked = h.sent("session/request_permission")[0];
+      const events = [
+        ...(asked ? [{ at: asked.at, event: "request", requestId: asked.msg.id }] : []),
+        ...h.permissionCalls("POST").map((p) => ({ at: p.at, event: p.path.endsWith("/withdraw") ? "withdraw" : "submit", requestId: p.body?.requestId, reason: p.body?.reason })),
+        ...h.permissionCalls("GET").map((p) => ({ at: p.at, event: "read", askId: p.path.split("/").at(-1) })),
+        ...answers(h).map((a) => ({ at: a.at, event: "answer", requestId: a.msg.id, outcome: a.msg.result?.outcome?.outcome })),
+        ...h.hooks("Stop").map((p) => ({ at: p.at, event: "Stop", subtype: p.body?.subtype })),
+      ].sort((a, b) => a.at - b.at).map(({ at, ...event }) => ({ elapsedMs: at - h.startedAt, ...event }));
+      return r.check(name, ok, `${detail}; timeline=${JSON.stringify({ sessionId: h.session, nativeRef: h.record()?.nativeRef, requestId: asked?.msg.id, elapsedMs: Date.now() - h.startedAt, events })}`);
+    };
     const open = async (label, asks, turns = [{ permission: true }, {}]) => {
       const h = await launch(`4b-${label}`, { scenario: { turns }, asks });
-      if (!await ready(h)) { r.check(`${label}: the runner opens its conversation`, false, "no launch record"); return undefined; }
+      if (!await ready(h)) { check(h, `${label}: the runner opens its conversation`, false, "no launch record"); return undefined; }
       h.paste(message(h, "edit the notes"));
       await waitFor(() => h.sent("session/request_permission")[0]);
       return h;
@@ -529,34 +552,34 @@ const cases = {
       const h = await open(label, { answer: { afterMs: 400, state: "answered", optionId } });
       if (!h) continue;
       const submitted = await waitFor(() => submits(h)[0], scale(3000));
-      if (!r.check(`${label}: the request is submitted to /api/activity/permission-requests`, submitted, "no submit")) continue;
+      if (!check(h, `${label}: the request is submitted to /api/activity/permission-requests`, submitted, "no submit")) continue;
       const asked = h.sent("session/request_permission")[0];
       // The submit isn't one of the runner's ordered activity posts, so it can arrive before the accepted prompt does.
       const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0], scale(3000));
       const sent = submitted.body ?? {};
       if (label === "allow") {
-        r.check("the submit passes OpenRig's checks", h.asks.submitted[0]?.problems.length === 0, h.asks.submitted[0]?.problems.join("; "));
-        r.check("it uses the hook token", submitted.token === h.token, "no bearer token");
-        r.check("requestId is the agent's JSON-RPC id", idText(sent.requestId) === String(asked?.msg.id), `requestId=${JSON.stringify(sent.requestId)}`);
-        r.check("turnId is the accepted prompt's", accepted && idText(sent.turnId) === String(accepted.body.turnId), `turnId=${JSON.stringify(sent.turnId)}`);
-        r.check("nativeRef and generation name this conversation and occupant", sent.nativeRef === h.record()?.nativeRef && sent.generation === h.generation,
+        check(h, "the submit passes OpenRig's checks", h.asks.submitted[0]?.problems.length === 0, h.asks.submitted[0]?.problems.join("; "));
+        check(h, "it uses the hook token", submitted.token === h.token, "no bearer token");
+        check(h, "requestId is the agent's JSON-RPC id", idText(sent.requestId) === String(asked?.msg.id), `requestId=${JSON.stringify(sent.requestId)}`);
+        check(h, "turnId is the accepted prompt's", accepted && idText(sent.turnId) === String(accepted.body.turnId), `turnId=${JSON.stringify(sent.turnId)}`);
+        check(h, "nativeRef and generation name this conversation and occupant", sent.nativeRef === h.record()?.nativeRef && sent.generation === h.generation,
           `nativeRef=${sent.nativeRef} generation=${sent.generation}`);
-        r.check("the agent's options are passed on as offered", JSON.stringify((sent.options ?? []).map((o) => o.optionId)) === JSON.stringify(options),
+        check(h, "the agent's options are passed on as offered", JSON.stringify((sent.options ?? []).map((o) => o.optionId)) === JSON.stringify(options),
           JSON.stringify(sent.options));
       }
       const delivered = await waitFor(() => outcome(h), scale(4000));
-      r.check(`${label}: the agent gets the chosen option`, delivered?.outcome === "selected" && delivered.optionId === optionId, `got ${JSON.stringify(delivered)}`);
+      check(h, `${label}: the agent gets the chosen option`, delivered?.outcome === "selected" && delivered.optionId === optionId, `got ${JSON.stringify(delivered)}`);
       await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000));
       await sleep(scale(300));
-      r.check(`${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
+      check(h, `${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
       if (label === "allow") {
-        r.check("OpenRig records the prompt; the runner doesn't post permission_prompt itself", h.hooks("Notification", "permission_prompt").length === 0,
+        check(h, "OpenRig records the prompt; the runner doesn't post permission_prompt itself", h.hooks("Notification", "permission_prompt").length === 0,
           "the runner posted permission_prompt for a created ask");
         const reads = h.permissionCalls("GET");
         // Section 7 bounds the wait at 25 s and no lower; OpenRig's read takes 0 to 25 or none.
-        r.check("each read waits at most 25 s", reads.length > 0 && reads.every((p) => p.query.waitSeconds === undefined || Number(p.query.waitSeconds) <= 25),
+        check(h, "each read waits at most 25 s", reads.length > 0 && reads.every((p) => p.query.waitSeconds === undefined || Number(p.query.waitSeconds) <= 25),
           reads.map((p) => p.query.waitSeconds ?? "(none)").join(", "));
-        r.check("after the answer, the turn's end is reported as usual", h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after delivery");
+        check(h, "after the answer, the turn's end is reported as usual", h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after delivery");
       }
     }
 
@@ -590,20 +613,20 @@ const cases = {
       // and longer when the read got no answer, which a runner may retry a few times before it permits.
       const got = await waitFor(() => outcome(h), label === "unreachable read" ? scale(10000) : opts.waitMs);
       if (!optionId) {
-        r.check(`${label}: the agent gets cancelled`, got?.outcome === "cancelled", `got ${JSON.stringify(got)}`);
-        r.check(`${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000))
+        check(h, `${label}: the agent gets cancelled`, got?.outcome === "cancelled", `got ${JSON.stringify(got)}`);
+        check(h, `${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000))
           && !h.hooks("Notification", "permission_prompt").length, "no Stop/end_turn after the cancel, or the runner posted permission_prompt");
         return;
       }
-      r.check(`${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === optionId, `got ${JSON.stringify(got)}`);
+      check(h, `${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === optionId, `got ${JSON.stringify(got)}`);
       await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000));
       await sleep(scale(300));
-      r.check(`${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
-      r.check(`${label}: the turn's end is reported as usual`, h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after the permit");
-      if (label === "permitted at submit") r.check(`${label}: there's no ask to read`, h.permissionCalls("GET").length === 0,
+      check(h, `${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
+      check(h, `${label}: the turn's end is reported as usual`, h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after the permit");
+      if (label === "permitted at submit") check(h, `${label}: there's no ask to read`, h.permissionCalls("GET").length === 0,
         `${h.permissionCalls("GET").length} reads`);
       // A read that got no answer leaves OpenRig's ask open, so it must not stay in the person's Feed after the turn.
-      if (label === "unreachable read" || label.startsWith("unlisted read")) r.check(`${label}: the ask is still withdrawn at the turn's end`,
+      if (label === "unreachable read" || label.startsWith("unlisted read")) check(h, `${label}: the ask is still withdrawn at the turn's end`,
         await waitFor(() => withdraws(h).some((w) => w.body?.reason === "turn_ended"), scale(3000)), `withdraws: ${JSON.stringify(withdraws(h).map((w) => w.body))}`);
     }));
 
@@ -613,26 +636,26 @@ const cases = {
       const h = await open("pending", { late: { state: "answered", optionId: "allow-once" } });
       if (h) {
         await sleep(scale(1500));
-        r.check("pending: the runner keeps reading the ask", h.permissionCalls("GET").length >= 1, "no read of the ask");
-        r.check("pending: nothing is delivered while no one has answered", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
+        check(h, "pending: the runner keeps reading the ask", h.permissionCalls("GET").length >= 1, "no read of the ask");
+        check(h, "pending: nothing is delivered while no one has answered", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
         const turn = h.hooks("UserPromptSubmit", "accepted").at(-1);
-        r.check("pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
+        check(h, "pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
         h.paste(message(h, "allow it"));
         await sleep(scale(800));
-        r.check("pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
+        check(h, "pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
         const abortedAt = Date.now();
         h.paste("/abort");
         const withdrawn = await waitFor(() => withdraws(h)[0], scale(3000));
-        r.check("pending: /abort withdraws the ask with turn_cancelled", withdrawn?.body?.reason === "turn_cancelled", `withdraw: ${JSON.stringify(withdrawn?.body)}`);
-        r.check("pending: the agent's request is answered cancelled", (await waitFor(() => outcome(h), scale(3000)))?.outcome === "cancelled",
+        check(h, "pending: /abort withdraws the ask with turn_cancelled", withdrawn?.body?.reason === "turn_cancelled", `withdraw: ${JSON.stringify(withdrawn?.body)}`);
+        check(h, "pending: the agent's request is answered cancelled", (await waitFor(() => outcome(h), scale(3000)))?.outcome === "cancelled",
           `got ${JSON.stringify(outcome(h))}`);
         // Once the ask is withdrawn no person is still waiting, so the cancelled turn's own end is reported as usual (the
         // pasted message above runs as the next turn, so only that turn's Stop/cancelled counts). The contract doesn't
         // order the Stop and the withdraw, so the Stop is any after /abort, not only one after the withdraw arrived.
-        r.check("pending: after /abort, the turn's end is reported, holding nothing",
+        check(h, "pending: after /abort, the turn's end is reported, holding nothing",
           await waitFor(() => h.hooks("Stop", "cancelled").some((p) => p.at >= abortedAt), scale(3000)), "no Stop/cancelled after /abort");
         await sleep(scale(1200));
-        r.check("pending: an answer after the withdraw isn't delivered", answers(h).every((a) => a.msg.result?.outcome?.outcome !== "selected"),
+        check(h, "pending: an answer after the withdraw isn't delivered", answers(h).every((a) => a.msg.result?.outcome?.outcome !== "selected"),
           `answers: ${JSON.stringify(answers(h).map((a) => a.msg.result))}`);
       }
     }
@@ -641,7 +664,7 @@ const cases = {
       const h = await open(label.replace(/[^a-z]+/g, "-"), {}, [{ permission }, {}]);
       if (!h) continue;
       const withdrawn = await waitFor(() => withdraws(h)[0], scale(4000));
-      r.check(`${label}: the ask is withdrawn with ${reason}`, withdrawn?.body?.reason === reason, `withdraw: ${JSON.stringify(withdrawn?.body)}`);
+      check(h, `${label}: the ask is withdrawn with ${reason}`, withdrawn?.body?.reason === reason, `withdraw: ${JSON.stringify(withdrawn?.body)}`);
       // The turn's own end: a Stop with the agent's own stop reason, after the agent answered that turn's session/prompt,
       // on either side of the withdraw (the contract doesn't order them). A Stop posted before the turn ended doesn't count.
       if (reason === "turn_ended") {
@@ -651,7 +674,7 @@ const cases = {
           return prompt && h.replyTo(prompt);
         }, scale(4000));
         const stopReason = turnEnd?.msg.result?.stopReason;
-        r.check(`${label}: nothing is held once the ask is withdrawn`,
+        check(h, `${label}: nothing is held once the ask is withdrawn`,
           stopReason && await waitFor(() => h.hooks("Stop", stopReason).some((p) => p.at >= turnEnd.at), scale(3000)),
           `no Stop/${stopReason ?? "(no turn end)"} after the agent ended the turn`);
       }
@@ -705,7 +728,7 @@ const cases = {
     }
     {
       const h = await launch("6-missing", { scenario: { reopenError: "missing" }, env: { OPENRIG_RESUME_REF: "fake-gone" } });
-      const record = await waitFor(() => h.record());
+      const record = await waitFor(() => h.record(), opts.launchWaitMs);
       r.check("missing: the agent's own not-found is reported as error: missing", record?.error === "missing" && !record.nativeRef,
         `record: ${JSON.stringify(record)}`);
       await sleep(scale(800));
@@ -713,7 +736,10 @@ const cases = {
     }
     {
       const h = await launch("6-other", { scenario: { reopenError: "error" }, env: { OPENRIG_RESUME_REF: "fake-elsewhere" } });
-      await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error));
+      const reached = await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs);
+      // Without the reopen call and the agent's error there is nothing to judge: the checks below would pass on an untouched launch.
+      if (!r.check("other failure: the agent is asked to reopen and answers with an error", reached,
+        `no reopen call and agent error within ${opts.launchWaitMs} ms of the launch`)) return r;
       await sleep(scale(2500));
       const record = h.record();
       r.check("other failure: not reported missing or resumed", !record || (record.error && record.error !== "missing" && !record.nativeRef),
@@ -768,9 +794,11 @@ const cases = {
   async "8"() {
     const r = result("8", "Unknown requests from the agent get -32601, and the runner carries on");
     const h = await launch("8", { scenario: { unknownRequest: true } });
+    // The agent sends the unknown request once the conversation is open, so the answer's window starts after start-up.
+    const opened = await ready(h);
     const answer = await waitFor(() => h.answerTo("fake/unknown_method"));
     r.check("the unknown request is answered -32601", answer?.msg.error?.code === -32601, `answer: ${JSON.stringify(answer?.msg ?? null)}`);
-    if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
+    if (!r.check("the runner opens its conversation", opened, "no launch record")) return r;
     h.paste(message(h, "still working?"));
     r.check("the next prompt still goes through", await waitFor(() => h.prompts().length === 1), "no prompt after the unknown request");
     return r;
@@ -784,6 +812,8 @@ const cases = {
     const text = "Read the plan first.\n\n  Then say ready.\n";
     writeFileSync(file, text, { mode: 0o600 });
     const h = await launch("9", { env: { OPENRIG_FIRST_INPUT: file } });
+    // The first prompt follows the conversation opening, so the start-up bound (--launch-wait-ms) is spent before the prompt's.
+    await ready(h);
     const first = await waitFor(() => h.prompts()[0]);
     r.check("the first prompt is the file's bytes, newlines and spaces included", first === text, `got ${JSON.stringify(first)}`);
     if (!opts.keep) rmSync(dir, { recursive: true, force: true });

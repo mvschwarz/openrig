@@ -87,7 +87,7 @@ describe("a Herdr view's writable tile pins its seat before each attach", () => 
     expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
     expect(seat.size()).toBe("160x50"); // watched: unchanged
     expect([seat.option("window-size"), seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["manual", "160", "50"]);
-    expect(seat.hooks()).toEqual(["client-detached[93]", "client-focus-in[93]", "client-focus-out[93]"]);
+    expect(seat.hooks()).toEqual(["client-detached[93]", "client-focus-in[93]", "client-focus-out[93]", "client-resized[93]"]);
 
     tile.focusIn();
     expect(await eventually(seat.size, "100x30")).toBe("100x30"); // typing: it fits the focused tile
@@ -97,6 +97,42 @@ describe("a Herdr view's writable tile pins its seat before each attach", () => 
     expect(await eventually(seat.size, "100x30")).toBe("100x30");
     tile.close();
     expect(await eventually(seat.size, "160x50")).toBe("160x50"); // the tile closed: its own size again
+  });
+
+  it("follows only the focused tile through zoom and unzoom without another focus event", async () => {
+    const seat = seatOn("zoom");
+    const tile = tileOn(seat);
+    const resize = (socket: string, width: string, height: string) =>
+      tmux(socket, ["resize-window", "-t", "tile:", "-x", width, "-y", height]);
+    const observed = "@test-tile-resized";
+    tmux(seat.socket, ["set-hook", "-t", seat.session, "client-resized[94]", "set-option -w " + observed + " 1"]);
+    const expectIgnoredResize = async (socket: string, width: string, height: string, seatSize: string) => {
+      tmux(seat.socket, ["set-option", "-wu", "-t", seat.session, observed]);
+      resize(socket, width, height);
+      expect(await eventually(() => seat.option(observed), "1")).toBe("1");
+      expect(seat.size()).toBe(seatSize);
+    };
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    tile.focusIn();
+    expect(await eventually(seat.size, "100x30")).toBe("100x30");
+    resize(tile.socket, "180", "60");
+    expect(await eventually(seat.size, "180x60")).toBe("180x60");
+    const watching = tileOn(seat, false, false, ["75", "25"]);
+    const both = [seat.session, seat.session].join("\n");
+    expect(await eventually(seat.clients, both)).toBe(both);
+    await expectIgnoredResize(watching.socket, "90", "27", "180x60");
+    resize(tile.socket, "100", "30");
+    expect(await eventually(seat.size, "100x30")).toBe("100x30");
+    resize(tile.socket, "180", "60");
+    tile.focusOut();
+    expect(await eventually(seat.size, "160x50")).toBe("160x50");
+    await expectIgnoredResize(tile.socket, "110", "35", "160x50");
+    tile.focusIn();
+    expect(await eventually(seat.size, "110x35")).toBe("110x35");
+    resize(tile.socket, "100", "30");
+    tile.close();
+    expect(await eventually(seat.size, "160x50")).toBe("160x50");
+    await expectIgnoredResize(watching.socket, "95", "28", "160x50");
   });
 
   // A terminal closing a tile hangs up its pane. A tmux client that exits on a hangup leaves its session before tmux runs
@@ -128,7 +164,7 @@ describe("a Herdr view's writable tile pins its seat before each attach", () => 
     expect(await eventually(seat.clients, seat.session)).toBe(seat.session); // the tile followed it
     expect(seat.size()).toBe("160x50");
     expect([seat.option("window-size"), seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["manual", "160", "50"]);
-    expect(seat.hooks()).toEqual(["client-detached[93]", "client-focus-in[93]", "client-focus-out[93]"]);
+    expect(seat.hooks()).toEqual(["client-detached[93]", "client-focus-in[93]", "client-focus-out[93]", "client-resized[93]"]);
   });
 
   it("stays unpinned once window-size is unset: focus, blur and detach leave the seat to its clients", async () => {

@@ -8,6 +8,7 @@ import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 describe("waiting face names the next action the existing ladder can actually take", () => {
   let db: Database.Database, queue: QueueRepository, sends: string[];
@@ -41,7 +42,7 @@ describe("waiting face names the next action the existing ladder can actually ta
     expect(view(good).nextBackstop).toMatchObject({ mechanism: "queue-stuck-sweep:unclaimed", dueAt: "2026-09-08T01:00:00.000Z" });
     expect(view(failed).nextBackstop).toMatchObject({ owner: "worker@rig", mechanism: "queue-wake-ladder:retry", dueAt: "2026-09-08T00:05:00.000Z" });
     expect(view(failed).laterBackstop?.mechanism).toBe("queue-stuck-sweep:unclaimed");
-    const snapshot = db.serialize(); view(failed); view(failed); expect(db.serialize()).toEqual(snapshot);
+    const snapshot = db.serialize(); view(failed); view(failed); expectSameBytes(db.serialize(), snapshot);
     const before = sends.length; advance(299); expect((await tick()).actions).toEqual([]); expect(sends).toHaveLength(before);
     advance(2); expect((await tick()).actions).toContainEqual({ qitemId: failed, action: "retry", target: "worker@rig" });
     expect(sends).toHaveLength(before + 1);

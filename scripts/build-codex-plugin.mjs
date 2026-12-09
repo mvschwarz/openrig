@@ -20,6 +20,7 @@ export const CODEX_ROOT_FILES = [
   ['skills', 'skills'],
   ['hooks/codex.json', 'hooks/codex.json'],
   ['hooks/scripts/claude-hook-bridge.cjs', 'hooks/scripts/claude-hook-bridge.cjs'],
+  ['hooks/scripts/windows-runtime.cjs', 'hooks/scripts/windows-runtime.cjs'],
   ['assets', 'assets'],
   ['LICENSE', 'LICENSE'],
 ];

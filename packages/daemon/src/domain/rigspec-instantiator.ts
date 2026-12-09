@@ -1,4 +1,5 @@
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
 import { memberPoolBlock, storedPoolAdvisories } from "./seat-pool-spec.js";
@@ -330,13 +331,14 @@ export class RigInstantiator {
 
 import { RigSpecCodec as PodRigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema as PodRigSpecSchema, VALID_EDGE_KINDS, poolAdvisories } from "./rigspec-schema.js";
+import { refreshRigClaudeManagedBlockFile } from "./claude-managed-block-source.js";
 import { rigPreflight, preflightValidatedSpec } from "./rigspec-preflight.js";
-import { resolveAgentRef, type AgentResolverFsOps, agentSpecAdvisoryWarnings } from "./agent-resolver.js";
+import { resolveAgentRef, type AgentResolverFsOps, agentSpecAdvisoryWarnings, specStartupRoot } from "./agent-resolver.js";
 import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type ResolutionResult } from "./profile-resolver.js";
 import { resolveNodeConfigAsync, withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
-import { planProjection, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
+import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { StartupOrchestrator } from "./startup-orchestrator.js";
@@ -1921,7 +1923,7 @@ export class PodRigInstantiator {
         });
         let nodeId: string;
         try {
-          nodeId = createUnit();
+          nodeId = createUnit.immediate();
           // nodeIdMap only AFTER the atomic unit succeeds (Guard contract item 2).
           nodeIdMap[qualifiedId] = nodeId;
         } catch (err) {
@@ -2225,7 +2227,7 @@ export class PodRigInstantiator {
         });
         recordCreated?.(rigId, node.id);
         return node.id;
-      })();
+      }).immediate(); // As createUnit (#4665): addNode reads the pod, then writes; the writer is reserved first.
       nodeIdMap[qualifiedId] = nodeId;
     } catch (err) {
       return { logicalId: qualifiedId, status: "failed", error: (err as Error).message };
@@ -2832,6 +2834,10 @@ export class PodRigInstantiator {
       return { status: "failed", error: configResult.errors.join("; ") };
     }
 
+    // A selection the planner would refuse is refused before the terminal exists: nothing to clean up, and the other seats launch.
+    const unplannable = projectionRejections(configResult.config, resolveResult.collisions);
+    if (unplannable.length > 0) return { status: "failed", error: unplannable.join("; ") };
+
     this.updateNodeResolvedConfig(input.nodeId, configResult.config);
 
     // OPR.0.4.8.3 Seam B: resolve the seat's permission-policy attachment once for this
@@ -3010,30 +3016,42 @@ export class PodRigInstantiator {
     const refusedSeatSkillsRoot = claudeSeatSkillsRoot || codexSeatSkillsRoot ? undefined : refusedSeatSkillsRootForNode(this.db, input.nodeId)?.skillsRoot;
     const claudeSkillTargetRoot = input.member.runtime === "claude-code" ? claudeSeatSkillsRoot ?? refusedSeatSkillsRoot : undefined;
     const codexSkillTargetRoot = input.member.runtime === "codex" ? codexSeatSkillsRoot ?? refusedSeatSkillsRoot : undefined;
-    const planResult = planProjection({
-      config: configResult.config,
-      collisions: resolveResult.collisions,
-      fsOps: this.deps.fsOps,
-      // P17 (finding A2): the conflict detector's resolver, UNINJECTED since the
-      // 4.8 restack dropped the warnings-site threading — without it every entry
-      // classified safe_projection and divergent targets overwrote silently.
-      // #25: a Claude seat's guidance conflict target is the rig's selected file (rig row,
-      // the same source startNode binds for the write). An adapter that writes skills
-      // outside the project tree (OMP's seat agent dir) names its own skill target.
-      resolveTargetPath: (category, effectiveId, cwd, sourcePath) =>
-        input.member.runtime === "codex" && category === "skill"
-          ? nodePath.join(codexSkillTargetRoot ?? nodePath.join(cwd, ".agents", "skills"), effectiveId, "SKILL.md")
-          // OPR.0.7.0.13: a Claude seat's skills are written to its own storage, so an edit there is what to protect.
-          : input.member.runtime === "claude-code" && category === "skill" && claudeSkillTargetRoot
-            ? nodePath.join(claudeSkillTargetRoot, effectiveId, "SKILL.md")
-          : category === "skill" && adapter.skillTargetPath
-            ? adapter.skillTargetPath(launchResult.binding.tmuxSession, effectiveId)
-            : claudeConflictTargetPath(
-              category, effectiveId, cwd, sourcePath,
-              input.member.runtime === "claude-code" ? this.deps.rigRepo.getRigClaudeManagedBlockFile(input.rigId) ?? undefined : undefined,
-            ),
-      lastHashLookup: (targetPath) => projectionManifest.lastHash(targetPath),
-    });
+    // #4547: a Claude seat's destination is resolved once here, from the rig's spec, and the same file goes to the conflict
+    // check below and to startNode's delivery.
+    const claudeManagedBlock = input.member.runtime === "claude-code" ? refreshRigClaudeManagedBlockFile(this.deps.rigRepo, input.rigId) : undefined;
+    if (claudeManagedBlock?.warning) (launchResult.warnings ??= []).push(`${canonicalSessionName}: ${claudeManagedBlock.warning}`);
+    const claudeManagedBlockFile = claudeManagedBlock?.file;
+    let planResult: ReturnType<typeof planProjection>;
+    try {
+      planResult = planProjection({
+        config: configResult.config,
+        collisions: resolveResult.collisions,
+        fsOps: this.deps.fsOps,
+        // P17 (finding A2): the conflict detector's resolver, UNINJECTED since the
+        // 4.8 restack dropped the warnings-site threading — without it every entry
+        // classified safe_projection and divergent targets overwrote silently.
+        // #25: a Claude seat's guidance conflict target is the destination resolved above, the
+        // same file startNode binds for the write. An adapter that writes skills
+        // outside the project tree (OMP's seat agent dir) names its own skill target.
+        resolveTargetPath: (category, effectiveId, cwd, sourcePath) =>
+          input.member.runtime === "codex" && category === "skill"
+            ? nodePath.join(resourceDirectoryPath(codexSkillTargetRoot ?? nodePath.join(cwd, ".agents", "skills"), effectiveId), "SKILL.md")
+            // OPR.0.7.0.13: a Claude seat's skills are written to its own storage, so an edit there is what to protect.
+            : input.member.runtime === "claude-code" && category === "skill" && claudeSkillTargetRoot
+              ? nodePath.join(resourceDirectoryPath(claudeSkillTargetRoot, effectiveId), "SKILL.md")
+            : category === "skill" && adapter.skillTargetPath
+              ? adapter.skillTargetPath(launchResult.binding.tmuxSession, effectiveId)
+              : claudeConflictTargetPath(
+                category, effectiveId, cwd, sourcePath,
+                claudeManagedBlockFile,
+              ),
+        lastHashLookup: (targetPath) => projectionManifest.lastHash(targetPath),
+      });
+    } catch (error) {
+      // The seat is already running. A seat skill target this member can't resolve (a regular file in its place, or two
+      // spellings of its name) throws while planning: report it as the member's failure, never as a lost result.
+      return { status: "failed", error: error instanceof Error ? error.message : String(error), sessionName: canonicalSessionName, ...limitsNotice, warnings: launchResult.warnings };
+    }
     if (!planResult.ok) {
       return { status: "failed", error: planResult.errors.join("; "), sessionName: canonicalSessionName, ...limitsNotice, warnings: launchResult.warnings };
     }
@@ -3054,7 +3072,7 @@ export class PodRigInstantiator {
 
     const resolvedFiles = this.buildResolvedStartupFiles(
       resolveResult.resolved.spec,
-      resolveResult.resolved.sourcePath,
+      specStartupRoot(resolveResult.resolved),
       resolveResult.resolved.spec.profiles[input.member.profile],
       rigLayers,
       input.rigRoot,
@@ -3231,7 +3249,7 @@ export class PodRigInstantiator {
       rigId: input.rigId,
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
-      binding,
+      binding: claudeManagedBlockFile ? { ...binding, claudeManagedBlockFile } : binding,
       adapter,
       plan: planResult.plan,
       resolvedStartupFiles: finalResolvedStartupFiles,

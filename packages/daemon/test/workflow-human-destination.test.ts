@@ -16,6 +16,7 @@ import { setDefaultPerson } from "../src/domain/gateway/participants.js";
 import { makeEnsureStuckExceptionItem } from "../src/domain/workflow-exception-escalation.js";
 import { workflowRoutes } from "../src/routes/workflow.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 // SettingsStore captures its default path at import time. Keep real setting
 // resolution, but bind each caller to this test's registry/config directory.
@@ -250,7 +251,7 @@ describe.each(["serial", "dependency"])("workflow registered-human selection at 
     expect(runtime.exceptionReadiness(id)).toMatchObject({ posture: "advisory", selection: { state: "selected", role: "orch" },
       routes: [{ state: "ready", roleResolution: "capability-match", destinationSession: "dev-orch@rig" },
         { state: "ready", roleResolution: "capability-match", destinationSession: "dev-orch@rig" }] });
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     db.prepare("UPDATE sessions SET status='exited' WHERE id='reader-orch'").run();
     expect(runtime.exceptionReadiness(id)?.routes[0]).toMatchObject({ state: "ready", roleResolution: "no-match", position: "fallback", destinationSession: "owner-one@external" });
     const prepare = db.prepare.bind(db);

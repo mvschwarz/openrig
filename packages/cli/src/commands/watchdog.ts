@@ -96,6 +96,8 @@ export function watchdogCommand(depsOverride?: WatchdogDeps): Command {
     .option("--threshold-mb <n>", "(context-usage-threshold) transcript threshold in decimal MB")
     .option("--threshold-tokens <n>", "(context-usage-threshold) sampled-context token threshold; triggers from the seat's own usage sample")
     .option("--threshold-percent <n>", "(context-usage-threshold) percent of the seat's context window; triggers from the seat's own usage sample; samples without a percentage, including current Pi samples, cannot trigger it (use --threshold-tokens)")
+    .option("--threshold-compactions <n>", "(context-usage-threshold) fire once per occupant when its own observed compactions since its launch reach n (a count of what the daemon observed, a lower bound; Claude and Pi, unknown for others)")
+    .option("--threshold-floor-tokens <n>", "(context-usage-threshold) fire once per occupant when the first context reading after its latest own compaction reaches n absolute tokens (unknown until that reading exists)")
     .option("--watched-file <path>", "(context-usage-threshold) explicit transcript file; recorded context path is the fallback")
     .option("--requires-job <jobId>", "(context-usage-threshold) require this earlier job's receipt for the same occupant")
     .option("--message <text>", "(context-usage-threshold) message delivered when the threshold fires")
@@ -122,6 +124,20 @@ For a person's one-shot watch, use rig queue block --wake-after instead.
 
 Transcript density varies by session shape; do not tune a context threshold near the context wall.
 
+Count and floor watches (context-usage-threshold; off unless you register one):
+  rig watchdog register --policy context-usage-threshold --target-session worker@my-team \\
+    --interval-seconds 300 --registered-by coordinator@my-team --threshold-compactions 3
+  --threshold-compactions N: the watched seat's current occupant has had N compactions the daemon observed (its own, since
+    its launch; a lower bound, and unknown for runtimes that don't report them). --threshold-floor-tokens N: the first
+    context reading after its latest compaction is N absolute tokens or more (may include restore work; unknown until
+    that reading exists). Each acts once per occupant (a notice not yet delivered is tried again on each scan), sends a notice and, if the spec
+    declares a continuity_action, runs that first, and is armed again for the next occupant after a handover. Register it from the owner or orchestrator
+    seat: a watch registered by the watched seat itself ends at that seat's handover.
+    A seat adopted or attached without a recorded OpenRig launch (never launched or handed over by OpenRig) has no launch to count
+    from: the watch tells it so once per occupant and does not act (an OpenRig launch followed by an adoption counts from that launch).
+    A watch registered after N is already reached fires on its first scan. Registering again makes a new watch with no
+    memory of the old one's notice, and rig watchdog update changes a watch's message and interval, not its unit or its spec.
+
 The returned job id can be attached to a deliberate park with: rig queue block <qitemId> --on <blocker> --continuation <what-resumes> --wake-watchdog <jobId>`)
     .action(async (opts: {
       spec?: string;
@@ -135,6 +151,8 @@ The returned job id can be attached to a deliberate park with: rig queue block <
       thresholdMb?: string;
       thresholdTokens?: string;
       thresholdPercent?: string;
+      thresholdCompactions?: string;
+      thresholdFloorTokens?: string;
       watchedFile?: string;
       requiresJob?: string;
       message?: string;
@@ -151,10 +169,11 @@ The returned job id can be attached to a deliberate park with: rig queue block <
       const byteFlagCount =
         Number(opts.thresholdBytes !== undefined) + Number(opts.thresholdMb !== undefined);
       const unitFlagCount =
-        Number(opts.thresholdTokens !== undefined) + Number(opts.thresholdPercent !== undefined);
+        Number(opts.thresholdTokens !== undefined) + Number(opts.thresholdPercent !== undefined) +
+        Number(opts.thresholdCompactions !== undefined) + Number(opts.thresholdFloorTokens !== undefined);
       if (byteFlagCount + unitFlagCount > 1) {
         console.error(
-          "Use only one of --threshold-bytes, --threshold-mb, --threshold-tokens, or --threshold-percent",
+          "Use only one of --threshold-bytes, --threshold-mb, --threshold-tokens, --threshold-percent, --threshold-compactions, or --threshold-floor-tokens",
         );
         process.exitCode = 1;
         return;
@@ -197,15 +216,29 @@ The returned job id can be attached to a deliberate park with: rig queue block <
         process.exitCode = 1;
         return;
       }
+      const thresholdCompactions = opts.thresholdCompactions !== undefined ? Number(opts.thresholdCompactions) : undefined;
+      if (isContextUsageThreshold && thresholdCompactions !== undefined && (!Number.isSafeInteger(thresholdCompactions) || thresholdCompactions <= 0)) {
+        console.error("--threshold-compactions must be a positive whole number of compactions");
+        process.exitCode = 1;
+        return;
+      }
+      const thresholdFloorTokens = opts.thresholdFloorTokens !== undefined ? Number(opts.thresholdFloorTokens) : undefined;
+      if (isContextUsageThreshold && thresholdFloorTokens !== undefined && (!Number.isSafeInteger(thresholdFloorTokens) || thresholdFloorTokens <= 0)) {
+        console.error("--threshold-floor-tokens must be a positive whole number of tokens");
+        process.exitCode = 1;
+        return;
+      }
       if (
         isContextUsageThreshold &&
         !opts.spec &&
         thresholdBytes === undefined &&
         thresholdTokens === undefined &&
-        thresholdPercent === undefined
+        thresholdPercent === undefined &&
+        thresholdCompactions === undefined &&
+        thresholdFloorTokens === undefined
       ) {
         console.error(
-          "Context threshold requires one of --threshold-bytes, --threshold-mb, --threshold-tokens, or --threshold-percent when --spec is omitted",
+          "Context threshold requires one of --threshold-bytes, --threshold-mb, --threshold-tokens, --threshold-percent, --threshold-compactions, or --threshold-floor-tokens when --spec is omitted",
         );
         process.exitCode = 1;
         return;
@@ -230,7 +263,11 @@ The returned job id can be attached to a deliberate park with: rig queue block <
             ? [`  threshold_bytes: ${thresholdBytes}`]
             : thresholdTokens !== undefined
               ? [`  threshold_tokens: ${thresholdTokens}`]
-              : [`  threshold_percent: ${thresholdPercent}`]),
+              : thresholdCompactions !== undefined
+                ? [`  threshold_compactions: ${thresholdCompactions}`]
+                : thresholdFloorTokens !== undefined
+                  ? [`  threshold_floor_tokens: ${thresholdFloorTokens}`]
+                  : [`  threshold_percent: ${thresholdPercent}`]),
           ...(watchedFilePath ? [`  watched_file: ${JSON.stringify(watchedFilePath)}`] : []),
           ...(opts.requiresJob ? [`  requires: ${JSON.stringify(opts.requiresJob)}`] : []),
           "",
@@ -255,6 +292,8 @@ The returned job id can be attached to a deliberate park with: rig queue block <
           thresholdBytes,
           thresholdTokens,
           thresholdPercent,
+          thresholdCompactions,
+          thresholdFloorTokens,
           requiresJobId: opts.requiresJob,
           registeredBySession: opts.registeredBy,
         });

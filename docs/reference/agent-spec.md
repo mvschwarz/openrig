@@ -153,6 +153,7 @@ startup:
 | `description` | string | no | — | Human-readable description. Shown in spec library and review surfaces. |
 | `defaults` | Defaults | no | — | Default runtime, model, and lifecycle settings. Applied when not overridden by the rig spec or profile. |
 | `imports` | Import[] | no | `[]` | Other AgentSpecs to import. Resources from imported specs become available for profile `uses` references. |
+| `wraps` | Wraps | no | — | The one stock AgentSpec this spec extends: it keeps that spec whole and adds resources and profile selections. See "Wrapping a Stock Spec". |
 | `profiles` | map<string, Profile> | no | `{}` | Named profiles. Each profile selects resources and can override startup/lifecycle. The rig spec member's `profile` field selects which profile to use. |
 | `resources` | Resources | no | all empty | Declared resources (skills, guidance, subagents, plugins, runtime resources). These are the available pool that profiles select from via `uses`. |
 | `startup` | StartupBlock | no | `{ files: [], actions: [] }` | Agent-level startup files and actions. Applied to all profiles via the startup layering model. |
@@ -216,6 +217,69 @@ imports:
   declares it. If two imports declare it, the reference is ambiguous and fails: qualify it
 - An imported spec may not have imports of its own, and its `name` may not contain `:`. Two imports that resolve to the
   same spec name are refused, and import cycles are detected
+
+---
+
+## Wrapping a Stock Spec
+
+A spec that wants a stock agent as it is, plus a few skills or runtime resources of its own, can wrap it instead of
+copying it. The stock spec keeps getting its updates.
+
+```yaml
+name: local-builder
+version: "1.0"
+wraps:
+  ref: path:/path/to/specs/agents/development/implementer   # one stock spec; optional exact `version`
+imports:
+  - ref: local:../shared-tools                                # the wrapper's own imports, as for any spec
+resources:
+  skills:
+    - { id: unslop, path: skills/unslop }
+profiles:
+  default:                                                    # must be a profile the stock spec has
+    adds:
+      uses:
+        skills: [unslop, tdd]
+        runtime_resources: [seat-hook]
+```
+
+- **The stock declaration stays whole.** Defaults, every profile with its own selections, preferences and startup,
+  the spec's startup (role orientation included) and the stock spec's own imports are used exactly as the stock spec
+  has them. The member's startup layering is unchanged. A wrapper has no `defaults` or `startup` of its own, and a
+  profile it names can only carry `adds`; anything else is refused.
+- **`adds.uses` only appends.** It takes the same lists as `uses`. A profile the wrapper does not name is the stock
+  profile, untouched. A profile the stock spec does not have is refused at resolution, and so is one the stock spec
+  later drops.
+- **Every resource keeps its origin.** The stock spec's inherited selections resolve in the stock spec's own pool, with
+  its own imports' namespaces and source folders, so adding a resource to the wrapper never changes what an inherited
+  selection means. In `adds`, the wrapper's resources use their plain ids. The stock spec's resources can be named
+  `<stock name>:<id>` (for example `implementer:debug`), and so can the stock spec's imports (`shared:review`). A plain id
+  also reaches a stock or imported resource when no other resource has that id; use the qualified name when two do.
+- **Same-id resources both stay.** When the profile selects a stock resource and the wrapper adds a different resource
+  with the same id, both are kept: the wrapper's under the id its author wrote, the stock spec's under
+  `<stock name>:<id>`, so a skill folder, a guidance block or a saved record for one never replaces the other. A
+  wrapper resource with that id that the profile does not select changes nothing. Selecting the same resource again, by
+  any name, adds nothing. A subagent is written as a file named after its source file; the stock subagents come first,
+  then the wrapper's in the order it selects them, and a wrapper subagent whose file name an earlier one already holds is
+  written as `<its id>.<extension>` instead, or `<wrapper name>-<id>.<extension>` when that name is held too. The file
+  name gains the first unused numeric suffix (`-2`, `-3`, and so on) when both choices are occupied. The file
+  name is saved with the seat's selection, so a restore writes the same files. Claude subagents with duplicate frontmatter
+  `name` values also receive distinct projected names; unique authored names and source files stay unchanged.
+  Two Claude settings fragments that declare one id are
+  merged into one file, the later over the earlier, as for any two fragments. A skill found on disk rather than declared
+  by the stock spec has no stock name to qualify it by, so a selected wrapper skill with the same name is named
+  `<wrapper name>:<id>`. The same name is used when a stock resource's `<stock name>:<id>` is already taken, with the
+  first unused numeric suffix if the wrapper-qualified name is occupied too. Existing stock destinations stay unchanged.
+- **Other clashes are as for any spec.** An unqualified id that two sources declare is the usual "ambiguous" error naming
+  both, and a name nothing declares is "not found"; qualify the first.
+- **One level, one base.** The stock spec must not itself wrap, a wrapper must not share its stock spec's name, and a
+  wrapper cannot be imported.
+- **Identity.** A wrapper's recorded `resolvedSpecName` is its own name and its hash covers the wrapper and the stock
+  spec together, so a change to either is a different identity. An ordinary spec's hash is unchanged. Restore replays
+  saved projection selections, including wrapper additions, rather than picking up changed stock profiles. Resources
+  with `on_restore: follow_source` use today's resolved selection. Skills follow the managed loadout's restore policy.
+- **Packaging.** A bundle vendors the wrapper, the stock spec and each import, and rewrites the `wraps` ref and the
+  stock spec's own import refs to the vendored folders.
 
 ### The Shared Import Pattern
 
@@ -572,6 +636,9 @@ restore behavior, and the distinction between readiness and verified proof.
 10. Resource IDs must be unique within their category, and each `resources.<category>` must be an array.
 11. `runtime_resources` entries require `runtime` and `type` fields.
 11a. An unknown skill `on_restore` value produces an advisory naming the known values and falls back to `keep_saved`.
+11b. `wraps` must be an object with a `ref` (`local:` or `path:`) and optionally an exact `version`; a wrapper may not set
+   `defaults` or `startup`, and its profiles may only set `adds.uses`, which is checked and warned about like `uses`.
+   A wrapper's own name may contain a colon, as an ordinary spec's may.
 12a. `resources.hooks` and `profiles.<name>.uses.hooks` are refused: "removed in plugin-primitive (Phase 3a)". Declare
    a plugin instead.
 12b. A plugin needs a unique non-empty `id`, a `source` object with `kind: local` and a non-empty `path`, and a

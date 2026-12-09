@@ -14,6 +14,8 @@ interface VerdictRow {
   observed_command: string | null;
   matched_layer: number | null;
   session_name: string | null;
+  /** #3895: when the verdict was last written, not last observed. An unchanged verdict is not rewritten, so this can be
+   *  up to VERDICT_REFRESH_MS (5 minutes, seat-identity-reconciler.ts) older than the latest observation that agreed. */
   observed_at: string;
 }
 
@@ -35,6 +37,21 @@ function rowToVerdict(row: VerdictRow): SeatIdentityVerdict {
     sessionName: row.session_name,
     observedAt: row.observed_at,
   };
+}
+
+/** #3895: whether two verdicts say the same thing, every field but observed_at. Absent and null compare equal, as the
+ *  store writes both as NULL. */
+export function sameVerdictContent(a: SeatIdentityVerdict, b: SeatIdentityVerdict): boolean {
+  const n = <T>(v: T | null | undefined): T | null => v ?? null;
+  return a.nodeId === b.nodeId && a.verdict === b.verdict && n(a.evidenceSource) === n(b.evidenceSource)
+    && n(a.reason) === n(b.reason) && n(a.sessionName) === n(b.sessionName)
+    && n(a.evidence.registeredPane) === n(b.evidence.registeredPane)
+    && n(a.evidence.observedPid) === n(b.evidence.observedPid)
+    && n(a.evidence.observedPanePid) === n(b.evidence.observedPanePid)
+    && n(a.evidence.observedPidStartedAt) === n(b.evidence.observedPidStartedAt)
+    && n(a.evidence.observedPanePidStartedAt) === n(b.evidence.observedPanePidStartedAt)
+    && n(a.evidence.observedCommand) === n(b.evidence.observedCommand)
+    && n(a.evidence.matchedLayer) === n(b.evidence.matchedLayer);
 }
 
 /**

@@ -52,8 +52,18 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
 Items addressed to your seat are yours; `rig_queue_list` with `owned` set lists them. For each, claim it
 (`rig_queue_claim`), do it, then close it done with closure reason `no-follow-on` and the answer in `resolution`
 (`rig_queue_update`). The sender reads that answer on the same item, so give one answer per request, on that request.
-The MCP tools don't wake you when an item arrives. A check-in or wake set up for your seat can, so look at your items
-again when one comes, and whenever your person asks.
+Since 0.7.31, while your conversation is running, `rig_queue_wait` waits for new items addressed to your seat and returns
+them without claiming them; call it again with the cursor it returns. It can't wake a conversation that isn't running,
+so a check-in or wake set up for your seat still matters: look at your items again when one comes, and whenever your
+person asks. On a connection whose credential names several seats, call `rig_join` for your seat's handle and pass it
+as `as` on every call. Handles don't expire and work in any chat with the same configuration, so conversations that
+must stay apart need separate grants. After a grant is narrowed to one seat, a conversation still passing an old
+handle acts as that seat without saying so.
+
+To park a row you own while waiting on something outside OpenRig, use `rig_queue_update` with `state: "blocked"` and
+an explicit `blockedOn` such as `external:release-notes`. Use a non-empty gate name without an address. For work held on
+another queue item, use its id if the connection can read it. The park result reports `state: "blocked"` and whether
+this update recorded a timer (`parkTimerRecorded`). An attached app checks its items again through the queue tools.
 
 ## If something seems wrong
 

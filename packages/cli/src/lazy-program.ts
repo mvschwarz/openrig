@@ -39,6 +39,7 @@ export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>(
   ["archive", async () => (await import("./commands/archive.js")).archiveCommand()],
   ["unarchive", async () => (await import("./commands/unarchive.js")).unarchiveCommand()],
   ["host", async () => (await import("./commands/host.js")).hostCommand()],
+  ["claude-context-collector", async () => (await import("./commands/claude-context-collector.js")).claudeContextCollectorCommand()],
   ["ps", async () => (await import("./commands/ps.js")).psCommand()],
   ["roster", async () => (await import("./commands/roster.js")).rosterCommand()],
   ["mcp", async () => (await import("./commands/mcp.js")).mcpCommand()],

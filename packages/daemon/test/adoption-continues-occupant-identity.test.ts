@@ -125,3 +125,25 @@ it("bind and self-attach register the same 'adopt' tenure, and the live occupant
   expect((await sessionStart(s.node.id, s.generationB)).body).toMatchObject({ ok: true, tokenPersisted: true });
   expect((await sessionStart(s.node.id, s.generationA)).body).toMatchObject({ ok: false, code: "generation_mismatch" });
 });
+
+// #4405 round 5: after a failed mint the current generation is UNKNOWN, which is not "no tenure recorded". The seat
+// has registered occupants, so the ledger still refuses a replaced one, a reserved generation that never registered
+// still doesn't move the resume target (#2341), and the newest recorded occupant's own report still writes.
+it("while the generation is unknown after a failed mint, the ledger still decides each Claude report", async () => {
+  const s = handedOver();
+  db.exec("CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;");
+  const marked = setup.sessionRegistry.registerSession(s.node.id, name);
+  setup.sessionRegistry.updateStatus(marked.id, "running");
+  db.exec("DROP TRIGGER fail_mint");
+  expect(setup.sessionRegistry.currentOccupantTenure(s.node.id)).toBeNull();
+  expect(setup.sessionRegistry.isOccupantGenerationUnknown(s.node.id)).toBe(true);
+  const before = resumeTarget(s.node.id);
+  const replaced = await sessionStart(s.node.id, s.generationA);
+  expect(replaced.status).toBe(409);
+  expect(replaced.body).toMatchObject({ ok: false, code: "generation_mismatch", tokenPersisted: false });
+  const reserved = setup.sessionRegistry.reserveOccupantGeneration()!; // a handover that hasn't committed
+  expect((await sessionStart(s.node.id, reserved)).body).toMatchObject({ ok: true, tokenPersisted: false, code: "generation_uncommitted" });
+  expect(resumeTarget(s.node.id)).toBe(before);
+  expect((await sessionStart(s.node.id, s.generationB)).body).toMatchObject({ ok: true, tokenPersisted: true });
+  expect(resumeTarget(s.node.id)).toBe(conversation);
+});

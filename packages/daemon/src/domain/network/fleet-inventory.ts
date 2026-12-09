@@ -46,9 +46,12 @@ const TICK_MS = 15_000;
 export type InventoryRead = "ok" | "unreachable" | "auth-failed" | "unsupported-transport";
 export type InventoryWhy = null | "unreachable" | "auth_failed" | "unsupported_transport" | "partial_read" | "over_cap" | "not_read_yet" | "no_read_route";
 
+/** One seat. `pod` is the pod's id as the rig spec declares it, from the daemon's own record (null for a seat in no pod).
+ *  A pod member's `logicalId` is always `<pod>.<member>`, so its member id is the rest after that prefix; it isn't sent
+ *  separately, which keeps a 1,000-seat snapshot under the byte cap. */
 export interface InventorySeat {
-  node: string; seat: string | null; logicalId: string; kind: "agent" | "service"; runtime: string | null;
-  state: string | null; activity: string | null; lastActivityAt: string | null;
+  node: string; seat: string | null; logicalId: string; pod: string | null; kind: "agent" | "service";
+  runtime: string | null; state: string | null; activity: string | null; lastActivityAt: string | null;
   participant?: { network: string; name: string };
 }
 export interface InventoryRig { rig: string; name: string; seats: InventorySeat[] }
@@ -160,8 +163,9 @@ function seatOf(row: unknown, participants?: Map<string, { network: string; name
   const activity = r.activityState && typeof r.activityState === "object" ? text((r.activityState as Record<string, unknown>).display) : null;
   const service = r.nodeKind === "infrastructure" || (r.nodeKind === undefined && r.runtime === "terminal");
   const found = participants?.get(r.nodeId);
+  const pod = text(r.podNamespace) || null;
   return {
-    node: r.nodeId, seat: text(r.canonicalSessionName), logicalId: r.logicalId, kind: service ? "service" : "agent",
+    node: r.nodeId, seat: text(r.canonicalSessionName), logicalId: r.logicalId, pod, kind: service ? "service" : "agent",
     runtime: text(r.runtime), state: text(r.sessionStatus), activity, lastActivityAt: text(r.lastActivityAt),
     ...(found ? { participant: { network: found.network, name: found.name } } : {}),
   };

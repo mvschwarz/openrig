@@ -2,6 +2,8 @@ import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-m
 import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
+import { homedir } from "node:os";
+import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
 import type { RigRepository } from "./rig-repository.js";
 import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
@@ -76,13 +78,16 @@ export interface SeatStatus {
   previous_occupant: string | null;
   handover_at: string | null;
   restore_outcome: NodeInventoryEntry["restoreOutcome"];
-  /** Claude, Codex and Pi seats: the home (and with it the login) the seat's launches use. Configured, not proof of
-   *  which login a running process holds. `ignored` is a declared value that isn't an absolute path. */
+  /** Claude, Codex and Pi seats: the home (and with it the login) configured for the seat's launches. Configured, not
+   *  proof of which login a running process holds. `ignored` is a declared value that isn't an absolute path;
+   *  `launchWrapper` is present when a wrapper runs around the harness and may override `variable` at launch. */
   runtime_home?: {
     variable: "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "PI_CODING_AGENT_DIR";
     home: string | null;
     source: "member" | "rig" | "account-switch" | "daemon" | "native_default";
     ignored?: { source: "member" | "rig" | "account-switch"; value: string };
+    launchWrapper?: string[];
+    effectiveHome?: "unverified";
   };
   /** A Claude seat's own subscription token: its reference (never the value), and whether the file would give Claude the
    *  token at the next launch. When it wouldn't, Claude starts on the config dir's stored login, and `notice` says so. */
@@ -117,6 +122,7 @@ interface SeatMatch {
 export class SeatStatusService {
   private rigRepo: RigRepository;
   private env: NodeJS.ProcessEnv;
+  private nativeHome: string | undefined;
   private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
   private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
   private seatActivity?: SeatActivityService;
@@ -128,6 +134,10 @@ export class SeatStatusService {
     this.compactionEnforcer = deps.compactionEnforcer;
     this.rigRepo = deps.rigRepo;
     this.env = deps.env ?? process.env;
+    // Production startup pins HOME to os.homedir(), rather than the launching
+    // shell's HOME. Explicit test/environment inputs retain their own roots.
+    this.nativeHome = deps.env === undefined ? homedir()
+      : (process.platform === "win32" ? readPlatformEnv(deps.env, "USERPROFILE") : undefined) || readPlatformEnv(deps.env, "HOME");
   }
 
   getStatus(seatRef: string): SeatStatusResult {
@@ -227,7 +237,7 @@ export class SeatStatusService {
       previous_occupant: entry.previousOccupant,
       handover_at: entry.handoverAt,
       restore_outcome: entry.restoreOutcome,
-      ...this.runtimeHomeStatus(entry.nodeId, entry.runtime),
+      ...this.runtimeHomeStatus(entry.nodeId, entry.runtime, entry.launchWrapper),
       ...this.claudeTokenStatus(entry.nodeId, entry.runtime),
       ...this.guidanceStatus(entry),
       permissions: this.permissionStatus(entry.nodeId, entry.runtime, entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? seatRef),
@@ -300,19 +310,20 @@ export class SeatStatusService {
     return recordedRunner(row?.community_runner);
   }
 
-  private runtimeHomeStatus(nodeId: string, runtime: string | null): Pick<SeatStatus, "runtime_home"> {
+  private runtimeHomeStatus(nodeId: string, runtime: string | null, launchWrapper?: readonly string[]): Pick<SeatStatus, "runtime_home"> {
     if (!runtime || !Object.hasOwn(RUNTIME_HOME_VAR, runtime)) return {};
     const variable = RUNTIME_HOME_VAR[runtime as HomeRuntime];
     const own = seatRuntimeHome(this.rigRepo.db, nodeId, runtime as HomeRuntime);
     const ignored = own.ignored ? { ignored: own.ignored } : {};
-    if (own.home && own.source) return { runtime_home: { variable, home: own.home, source: own.source } };
+    const wrapper = launchWrapper?.length ? { launchWrapper: [...launchWrapper], effectiveHome: "unverified" as const } : {};
+    if (own.home && own.source) return { runtime_home: { variable, home: own.home, source: own.source, ...wrapper } };
     // The daemon's explicit value, as its launches pass it on; else the runtime's native default under HOME.
-    const daemon = runtime === "pi" ? undefined : this.env[variable];
-    if (daemon) return { runtime_home: { variable, home: daemon, source: "daemon", ...ignored } };
-    const home = this.env.HOME;
+    const daemon = runtime === "pi" ? undefined : readPlatformEnv(this.env, variable);
+    if (daemon) return { runtime_home: { variable, home: daemon, source: "daemon", ...ignored, ...wrapper } };
+    const home = this.nativeHome;
     // Unconfigured Pi uses its managed seat directory, not the operator's ~/.pi/agent login.
     const native = home && runtime !== "pi" ? path.join(home, runtime === "codex" ? ".codex" : ".claude") : null;
-    return { runtime_home: { variable, home: native, source: "native_default", ...ignored } };
+    return { runtime_home: { variable, home: native, source: "native_default", ...ignored, ...wrapper } };
   }
 
   /** Report a Claude token's stored reference and file availability without reading its value or verifying the login. */

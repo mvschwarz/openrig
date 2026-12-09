@@ -1,5 +1,6 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonResponseError, DaemonTimeoutError } from "../client.js";
+import { DaemonClient, DaemonResponseError, DaemonTimeoutError, openRigUrlHeaders, openRigUrlRedirectProblem } from "../client.js";
+import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { shellQuote } from "../cross-host-executor.js";
@@ -200,6 +201,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--limit <n>", "Result limit", "100")
     .option("--after <sortKey>", "Cursor pagination — return items after this sort key")
     .option("--include-archived", "Include archived items")
+    .option("--metadata-only", "List metadata without bodies or excerpts (requires a supporting daemon)")
     .option("--json", "JSON output for agents")
     .action(async (opts: {
       source?: string;
@@ -210,6 +212,7 @@ To keep emits passive: rig config set stream.intake off`)
       limit: string;
       after?: string;
       includeArchived?: boolean;
+      metadataOnly?: boolean;
       json?: boolean;
     }) => {
       const deps = getDeps();
@@ -223,8 +226,21 @@ To keep emits passive: rig config set stream.intake off`)
       if (opts.after) params.set("afterSortKey", opts.after);
       if (opts.includeArchived) params.set("includeArchived", "true");
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>(`/api/stream/list?${params.toString()}`);
-        printResult(opts.json ?? false, res.data, res.status);
+        // Do not send an unknown query flag to /list: older daemons ignore it and return bodies.
+        const path = opts.metadataOnly ? "/api/stream/list/metadata" : "/api/stream/list";
+        const unsupported = () => printResult(opts.json ?? false, {
+          error: "stream_metadata_unsupported",
+          message: "This daemon does not support metadata-only stream lists. Upgrade the daemon; no observation bodies were requested.",
+        }, 400);
+        try {
+          const res = await client.get<unknown>(`${path}?${params.toString()}`);
+          if (opts.metadataOnly && res.status === 404) return unsupported();
+          printResult(opts.json ?? false, res.data, res.status);
+        } catch (error) {
+          // Some older daemons return a plain-text 404, which the JSON client rejects.
+          if (opts.metadataOnly && error instanceof DaemonResponseError && error.status === 404) return unsupported();
+          throw error;
+        }
       });
     });
 
@@ -236,12 +252,16 @@ To keep emits passive: rig config set stream.intake off`)
       const deps = getDeps();
       await withClient(deps, async (client) => {
         try {
+          // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
+          const door = openRigUrlHeaders(client.baseUrl);
+          const redirect = redirectWithHeaders(door, undefined);
           const res = await (deps.fetchImpl ?? fetch)(`${client.baseUrl}/api/stream/sse`, {
-            headers: { Accept: "text/event-stream" },
+            headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
           });
           if (!res.ok) {
             void res.body?.cancel().catch(() => {});
-            console.error(`Watch failed (HTTP ${res.status})`);
+            const redirected = openRigUrlRedirectProblem(door, res.status);
+            console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
             process.exitCode = res.status >= 500 ? 2 : 1;
             return;
           }

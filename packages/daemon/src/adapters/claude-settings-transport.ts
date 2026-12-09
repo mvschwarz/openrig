@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { replaceWindowsPrivateTextFile } from "../domain/private-text-file.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 
 export interface ClaudeSettingsSeat { openrigHome?: string | null; session: string }
@@ -40,6 +41,7 @@ function readStagedSettings(value: string, seat: ClaudeSettingsSeat | undefined,
 }
 
 function publishSettings(file: string, value: string): void {
+  if (process.platform === "win32") return replaceWindowsPrivateTextFile(file, value);
   const temporary = `${file}.${randomUUID()}.tmp`;
   const fd = fs.openSync(temporary, "wx", 0o600);
   try {
@@ -100,7 +102,8 @@ export function readSettingsFile(file: string, { followSymlinks = false }: { fol
 
 /** Claude uses the last --settings argument. Compose that one and keep file-backed values out of argv. */
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
-  compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void): string[] {
+  compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void,
+  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void): string[] {
   const selected = entries(args).at(-1);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
@@ -129,6 +132,7 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
     settings = settingsObject(raw);
   } catch {
     warnings.push(`OpenRig kept the original --settings ${fileBacked ? "file" : "value"} because it could not read a settings object.`);
+    onFallback?.("settings_unreadable");
     return fallback;
   }
 
@@ -145,6 +149,7 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
       raw = stageSettings(seat, composed, source ?? (fileBacked ? null : raw));
     } catch {
       warnings.push(`OpenRig kept the original ${fileBacked ? "--settings file" : "launch arguments"} because the composed launch settings could not be staged privately.`);
+      onFallback?.("private_staging_failed");
       return fallback;
     }
   } else raw = composed;
