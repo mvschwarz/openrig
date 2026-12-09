@@ -307,22 +307,36 @@ The returned job id can be attached to a deliberate park with: rig queue block <
     .option("-a, --all", "Include stopped and terminal history")
     .option("--full", "Show complete per-job fields")
     .option("--limit <n>", "Result limit (default: 100 unless --full)", positiveIntArg)
+    .option("--state <states>", "Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon")
+    .option("--target <session>", "Only jobs that target this session, chosen by the daemon")
     .option("--json", "JSON output for agents (compact unless --full)")
     .addHelpText("after", `
 Default: active jobs, compact fields, at most 100 records.
 Use --all for stopped/terminal history and --full for complete per-job fields.
-The pre-0.5.8 complete array remains available with: rig watchdog list --all --full`)
-    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; json?: boolean }) => {
+--state and --target are applied by the daemon, so only the matching jobs are sent; the default asks it for active jobs.
+The pre-0.5.8 complete array remains available with: rig watchdog list --all --full
+The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= returns { jobs, nextAfter }.`)
+    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; state?: string; target?: string; json?: boolean }) => {
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>("/api/watchdog/list");
-        if (res.status >= 400 || !Array.isArray(res.data)) {
+        // The daemon filters, so only matching jobs are sent: the default asks for active ones, and --all with no filter
+        // keeps the complete array. A daemon from before filtering ignores the query and sends every job, which is
+        // filtered here the same way.
+        const states = opts.state ?? (opts.all ? undefined : "active");
+        const query = new URLSearchParams();
+        if (states !== undefined) query.set("state", states);
+        if (opts.target !== undefined) query.set("target", opts.target);
+        const qs = query.toString();
+        const res = await client.get<unknown>(`/api/watchdog/list${qs ? `?${qs}` : ""}`);
+        const page = isRecord(res.data) && Array.isArray(res.data.jobs) ? res.data.jobs : res.data;
+        if (res.status >= 400 || !Array.isArray(page)) {
           printResult(opts.json ?? false, res.data, res.status);
           return;
         }
-        const byState = opts.all
-          ? res.data
-          : res.data.filter((job) => isRecord(job) && job.state === "active");
+        const wanted = states?.split(",").map((s) => s.trim()).filter(Boolean);
+        const byState = page.filter((job) => isRecord(job)
+          && (wanted === undefined || wanted.includes(String(job.state)))
+          && (opts.target === undefined || job.targetSession === opts.target));
         const limit = opts.limit ?? (opts.full ? undefined : 100);
         if (limit !== undefined && byState.length > limit) {
           console.error(
