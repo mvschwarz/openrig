@@ -28,9 +28,17 @@ const listen = (app: Hono, inject: (s: ServerType) => void) => new Promise<numbe
 // That machine's terminal socket: its own token check, a first screen, an echo of each input frame, the geometry frame when
 // asked, and the broker's own close for a seat that isn't running.
 const seen: { authorization: string | undefined; path: string }[] = [];
+// That machine's seat status (#4692 r1): a listed seat known by its address and its tmux session, and an unlisted one.
+const FOUNDER_SEAT = { rig_name: "ops", logical_id: "founder.desk", current_occupant: "ops-founder-tmux" };
+const SEATS: Record<string, Record<string, unknown>> = { "ops-founder-tmux": FOUNDER_SEAT, "founder-desk@ops": FOUNDER_SEAT,
+  "dev-tmux": { rig_name: "lab", logical_id: "dev.impl", current_occupant: "dev-tmux" } };
 async function targetMachine(token: string | null, basePath = ""): Promise<number> {
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+  app.get(`${basePath}/api/seat/status/:ref`, (c) => {
+    const seat = SEATS[decodeURIComponent(c.req.param("ref"))];
+    return seat ? c.json(seat) : c.json({ ok: false, code: "seat_not_found" }, 404);
+  });
   app.get(`${basePath}/api/terminal/:session`, async (c, next) => {
     seen.push({ authorization: c.req.header("authorization"), path: c.req.url.replace(/^https?:\/\/[^/]+/, "") });
     if (token && c.req.header("authorization") !== `Bearer ${token}`) return c.json({ error: "unauthorized" }, 401);
@@ -318,6 +326,31 @@ describe("a listed seat on a registered machine: typing off from this relay (STA
       expect(t.frames.filter((f) => f === OFF_LINE)).toHaveLength(2);
       t.ws.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("sends no typing to a listed seat opened under the other name that machine knows it by, whichever name the list has", async () => {
+    for (const [list, path, screen] of [
+      [["founder-desk@ops"], "/api/terminal/ops-founder-tmux?host=open", "screen of ops-founder-tmux"],
+      [["ops-founder-tmux"], "/api/terminal/founder-desk%40ops?host=open", "screen of founder-desk@ops"],
+    ] as const) {
+      listed([...list]);
+      const t = holdTerminal(path);
+      await t.opened;
+      t.ws.send(frame({ type: "text", text: "private early" }));   // waits for that machine's socket, checked at the flush
+      await t.until(() => t.frames.includes(screen));
+      t.ws.send(frame({ type: "text", text: "private later" }));
+      await t.until(() => t.frames.includes(OFF_LINE));
+      await pause(150);
+      expect(typed(t.frames)).toEqual([]);
+      t.ws.close();
+    }
+  });
+
+  it("still types into an unlisted seat opened by its tmux session name", async () => {
+    listed(["founder-desk@ops"]);
+    const got = await openTerminal("/api/terminal/dev-tmux?host=open", [frame({ type: "text", text: "hi" })], (frames) => typed(frames).length >= 1);
+    expect(typed(got.frames)).toEqual([`typed ${frame({ type: "text", text: "hi" })}`]);
+    expect(got.frames).not.toContain(OFF_LINE);
   });
 
   it("doesn't read an unreadable registry as typing off: input passes as before, and the daemon says it couldn't read the choice", async () => {
