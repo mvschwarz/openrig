@@ -361,10 +361,11 @@ describe("declared watchdog jobs (#4398)", () => {
 
     // a reason that quotes stored text with line breaks stays inside one YAML comment line
     deps.rigRepo.setRigWatchdogs(legacy.id, [
-      { id: "rig-review", policy: "bad\npods: []\n#", target: "ops.optimiser", intervalSeconds: TWO_HOURS, message: "x" } as never]);
+      { id: "rig-review", policy: "bad\npods: []\n#\u0000", target: "ops.optimiser", intervalSeconds: TWO_HOURS, message: "x" } as never]);
     const yaml = await (await createApp(deps).request(`/api/rigs/${legacy.id}/spec`)).text();
     const header = yaml.slice(0, yaml.search(/^[^#]/m)).trimEnd().split("\n");
-    expect(header).toEqual([expect.stringMatching(/^# Watchdogs not carried: stored watchdogs are not valid: .*bad\\npods: \[\]\\n#/)]);
+    expect(header).toEqual([expect.stringMatching(/^# Watchdogs not carried: stored watchdogs are not valid: .*bad\\npods: \[\]\\n#\\u0000/)]);
+    expect(yaml).not.toContain("\u0000");
     expect(parseYaml(yaml)).not.toHaveProperty("pods");
   });
 
