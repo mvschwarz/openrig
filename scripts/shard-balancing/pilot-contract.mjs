@@ -137,11 +137,15 @@ export function measurePilotRun(plan, run, jobs) {
     run.name === "Daemon shard pilot" && run.conclusion === "success", "not a matching successful pilot run");
   const shardNames = Array.from({ length: shardCount }, (_, i) => `daemon-shard-pilot (shard ${i + 1}/${shardCount})`);
   const expected = ["plan", ...shardNames, "daemon-shard-pilot-results"];
-  requirePilot(sameFiles(jobs.map((j) => j.name), expected) && jobs.every((j) => j.conclusion === "success" && j.run_attempt === 1),
+  const smoke = jobs.filter((j) => j.name === "daemon-shard-pilot-smoke");
+  requirePilot(smoke.length <= 1 && smoke.every((j) => j.status === "completed" && j.conclusion === "skipped" && j.run_attempt === 1),
+    "unexpected PR-only smoke execution during timed pilot");
+  const timed = jobs.filter((j) => j.name !== "daemon-shard-pilot-smoke");
+  requirePilot(sameFiles(timed.map((j) => j.name), expected) && timed.every((j) => j.conclusion === "success" && j.run_attempt === 1),
     "missing or unsuccessful pilot jobs");
-  const byName = new Map(jobs.map((j) => [j.name, j]));
+  const byName = new Map(timed.map((j) => [j.name, j]));
   const duration = (j) => (Date.parse(j.completed_at) - Date.parse(j.started_at)) / 1000;
-  const jobSeconds = jobs.map(duration);
+  const jobSeconds = timed.map(duration);
   const shardSeconds = shardNames.map((name) => duration(byName.get(name)));
   const laneSeconds = (Date.parse(byName.get("daemon-shard-pilot-results").completed_at) - Date.parse(run.created_at)) / 1000;
   requirePilot(jobSeconds.every((s) => Number.isFinite(s) && s > 0) && Number.isFinite(laneSeconds) && laneSeconds > 0,

@@ -83,6 +83,10 @@ test("measured times include planning, queueing and aggregation without acceptin
   assert.equal(result.spreadSeconds, 22);
   assert.equal(result.runnerMinutes, 380 / 60);
   assert.equal(result.roundedRunnerMinutes, 11);
+  const smoke = { ...job("daemon-shard-pilot-smoke", 1, 1), status: "completed", conclusion: "skipped" };
+  assert.deepEqual(measurePilotRun(ids, run, [smoke, ...jobs]), result);
+  assert.throws(() => measurePilotRun(ids, run, [smoke, ...jobs, smoke]), /unexpected PR-only smoke/);
+  assert.throws(() => measurePilotRun(ids, run, [{ ...smoke, conclusion: "success" }, ...jobs]), /unexpected PR-only smoke/);
   assert.throws(() => measurePilotRun(ids, run, jobs.slice(1)), /missing or unsuccessful/);
 });
 
