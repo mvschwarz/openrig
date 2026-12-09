@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import { createServer } from "node:net";
@@ -1193,12 +1194,11 @@ describe("Daemon Lifecycle", () => {
 
     tailLogs(deps, { follow: true });
 
-    // Should spawn tail -f on the log file
+    // The installed Node runtime runs the bundled log follower (src/log-tail.ts) without a Unix tail dependency.
     expect(spawnFn).toHaveBeenCalledOnce();
     const [cmd, args] = spawnFn.mock.calls[0]!;
-    expect(cmd).toBe("tail");
-    expect(args).toContain("-f");
-    expect(args).toContain(LOG_FILE);
+    expect(cmd).toBe(process.execPath);
+    expect(args).toEqual([fileURLToPath(new URL("../src/log-tail.js", import.meta.url)), LOG_FILE, "--follow"]);
   });
 
   // Test 17: pid alive + healthz failure -> running with healthy=false, daemon.json preserved

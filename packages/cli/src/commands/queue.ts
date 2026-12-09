@@ -17,6 +17,7 @@ import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
+import { queueRecoveryCommand, quoteQueueRecoveryValue } from "../queue-recovery-command.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-input.js";
@@ -1131,8 +1132,8 @@ async function printQueueItemResult(
     body = {
       ...body,
       hint: `Queue item ${JSON.stringify(qitemId)} was not found on ${daemon}.\n`
-        + `If it came from another host, run rig host list; replace <daemon-url> with its registered daemon URL and run: OPENRIG_URL='<daemon-url>' rig queue show ${shellQuote(qitemId)} --full --json`
-        + (remoteHost ? "" : `\nOr name that host: rig queue show ${shellQuote(qitemId)} --host <host-id> --full --json`),
+        + `If it came from another host, run rig host list; replace <daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<daemon-url>")}`
+        + (remoteHost ? "" : `\nOr name that host: rig queue show ${quoteQueueRecoveryValue(qitemId)} --host <host-id> --full --json`),
     };
   }
   await printWriteResult(client, json, body, status, receipt && remoteHost ? { ...receipt, remoteHost } : receipt, remoteHost !== undefined);
@@ -1966,7 +1967,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // Keep timestamp-based fallback consumers, with 64 random bits so an
         // accidental collision is not mistaken for an intentional retry.
         const qitemId = opts.id ?? `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
-        const show = `rig queue show ${shellQuote(qitemId)} --full --json`;
+        const show = queueRecoveryCommand(qitemId);
         // #3269: a create for a host that receives by pull is staged on the daemon this command reached, never sent there.
         // This CLI's registry is the hint's only evidence; an unreadable registry keeps the ordinary text.
         const remoteToken = hostResolved.hostId && hostResolved.hostId !== "local" ? hostResolved.hostId : undefined;
@@ -1977,7 +1978,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const reconcile = pullReceiver
           ? `This CLI's host registry says destination host ${shellQuote(remoteToken!)} receives by pull. If the daemon this command reached does too, this create is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while ${shellQuote(qitemId)} isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to ${shellQuote(remoteToken!)} instead, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
           : remoteToken
-          ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
+          ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<destination-daemon-url>")}.`
           : `At the same endpoint and OPENRIG_HOME, run: ${show}.`;
         // #3269: a receiving daemon that can't identify this create's sender can't match a retry to it, and delivers each
         // one as its own item.
@@ -1985,7 +1986,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const recovery = (mayDeliverAgain = unknownSender) => {
           const retry = mayDeliverAgain
             ? `${checkFirstCreateRetry(qitemId)} Keep the source, destination, body and options unchanged.`
-            : `If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options.`;
+            : `If retrying, repeat the same create with --id ${quoteQueueRecoveryValue(qitemId)} and unchanged source, destination, body and options.`;
           return `${reconcile} ${retry} A missing row does not rule out a pending commit; retrying without this ID creates new work.`;
         };
         // Keep the ID available if the caller interrupts the wait. Save the
@@ -2133,8 +2134,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           for (const advisory of advisories) {
             if (status < 400 && advisory.code === "shared_channel_correspondence" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
             // #3269: the item is held under another id than this create's on the receiving daemon, or may duplicate other work;
-            // #4345: or may match an item from a host whose id changed (information only).
-            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate" || advisory.code === "possible_match")
+            // #4345: or may match an item from a host whose id changed (information only), or couldn't be checked against an older
+            // row under this host's id.
+            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate" || advisory.code === "possible_match"
+              || advisory.code === "push_origin_unchecked")
               && typeof advisory.message === "string") {
               console.error(`Note: ${advisory.message}`);
             }

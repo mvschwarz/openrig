@@ -15,6 +15,7 @@ export interface NodeBinding extends Binding {
   /** #3766: with a kept pane's `claudeExecutable` (a resolved file), the installation's launcher carried forward from the
    *  running Claude: its launch record, or a reconstruction from its command line and PATH. */
   claudeLauncher?: { path: string; how: string; reconstructed: boolean };
+  claudeScript?: string;
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
   /** Resolved startup selection for the launch, when it can differ from the saved seat. */
   claudeActivitySelected?: boolean;
@@ -200,6 +201,11 @@ export type HarnessLaunchResult = {
     appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation;
     /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
     warnings?: string[];
+    /** With `recovery: "attention_required"`: the conversation identity the launch captured before it failed (a fresh or
+     *  forked thread whose composer could not be verified). The live conversation keeps running, so its identity is
+     *  recorded for resume and inspection. */
+    resumeToken?: string;
+    resumeType?: string;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
     /** The native resume probe's code for the startup gate that stopped the launch (for example `hook_trust_gate`),
      *  when one did. Reporting only: it changes no recovery decision. */

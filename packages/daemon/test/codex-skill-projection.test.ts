@@ -5,6 +5,7 @@ import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import { hashContent } from "../src/domain/conflict-detector.js";
+import { resourceDirectoryPath } from "../src/domain/resource-directory-name.js";
 import { claudeConflictTargetPath, planProjection, projectionConflictWarnings, type ProjectionInput, type ProjectionPlan } from "../src/domain/projection-planner.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 
@@ -17,15 +18,15 @@ const editedText = "# Operator edit\nKeep this local change.\n";
 // Execute the production planning block without constructing an instantiator,
 // opening a database or launching a seat. Unlike a copied resolver, this also
 // catches a wiring change that sends the wrong plan to the adapter.
-const instantiator = fs.readFileSync(new URL("../src/domain/rigspec-instantiator.ts", import.meta.url), "utf8");
-const start = instantiator.indexOf("    const planResult = planProjection({");
+const instantiator = fs.readFileSync(new URL("../src/domain/rigspec-instantiator.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const start = instantiator.indexOf("    try {\n      planResult = planProjection({");
 const end = instantiator.indexOf("    const resolvedFiles = this.buildResolvedStartupFiles(", start);
 if (start < 0 || end < start) throw new Error("Production projection planning block not found");
 const buildPlan = new Function(
-  "planProjection", "claudeConflictTargetPath", "projectionConflictWarnings", "nodePath",
+  "planProjection", "claudeConflictTargetPath", "projectionConflictWarnings", "nodePath", "resourceDirectoryPath",
   "input", "configResult", "resolveResult", "projectionManifest", "launchResult", "canonicalSessionName", "adapter",
   "keptSkillWarnings", "earlyRejections", "claudeSkillTargetRoot", "codexSkillTargetRoot", "claudeManagedBlockFile",
-  instantiator.slice(start, end) + "\nreturn planResult.plan;",
+  "let planResult;\n" + instantiator.slice(start, end) + "\nreturn planResult.plan;",
 );
 
 function fixture(target: "absent" | "identical" | "edited", runtime = "codex", force = false) {
@@ -61,7 +62,7 @@ function fixture(target: "absent" | "identical" | "edited", runtime = "codex", f
   const plan: ProjectionPlan = buildPlan.call(
     { deps: { fsOps } },
     (input: ProjectionInput) => { resolveTargetPath = input.resolveTargetPath!; return planProjection(input); },
-    claudeConflictTargetPath, projectionConflictWarnings, nodePath,
+    claudeConflictTargetPath, projectionConflictWarnings, nodePath, resourceDirectoryPath,
     { member: { runtime }, rigId: "fixture", force }, { config }, { collisions: [] },
     { lastHash: (path: string) => path === codexFile ? hashContent(sourceText) : null },
     // A seat without its own skill storage (OPR.0.7.0.13): its targets stay in the project, as before.
@@ -148,7 +149,7 @@ describe("OMP skill projection in a shared project", () => {
     });
     const plan = (runtime: string, adapter: RuntimeAdapter): ProjectionPlan => buildPlan.call(
       { deps: { fsOps, rigRepo: { getRigClaudeManagedBlockFile: () => null } } },
-      planProjection, claudeConflictTargetPath, projectionConflictWarnings, nodePath,
+      planProjection, claudeConflictTargetPath, projectionConflictWarnings, nodePath, resourceDirectoryPath,
       { member: { runtime }, rigId: "fixture" }, { config: { ...config, runtime } }, { collisions: [] },
       { lastHash: () => null }, { warnings: [], binding: { tmuxSession: seat } }, seat, adapter, [], [],
     );
