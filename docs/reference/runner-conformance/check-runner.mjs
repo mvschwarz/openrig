@@ -337,7 +337,7 @@ const cases = {
     const block = message(h, "first line\n/abort\nthird line");
     h.paste(block);
     await waitFor(() => h.prompts().length >= 1);
-    await waitFor(() => nonExitStops(h).length >= 1, scale(3000));
+    await waitFor(() => nonExitStops(h).length >= 1);
     await sleep(scale(500));
     r.check("one pasted block is exactly one session/prompt", h.prompts().length === 1, `got ${h.prompts().length} prompts`);
     r.check("the prompt holds the whole block, byte for byte", h.prompts()[0] === block, `got ${JSON.stringify(h.prompts()[0])}`);
@@ -355,7 +355,7 @@ const cases = {
     h.paste("/abort");
     const cancel = await waitFor(() => h.received("session/cancel")[0], scale(3000));
     r.check("a block that is exactly /abort sends session/cancel", cancel, "no session/cancel");
-    const stopped = await waitFor(() => nonExitStops(h, before)[0], scale(3000));
+    const stopped = await waitFor(() => nonExitStops(h, before)[0]);
     r.check("the cancelled turn reports Stop/cancelled", stopped?.body?.subtype === "cancelled", `got ${stopped ? `Stop/${stopped.body.subtype}` : "no Stop"}`);
     await sleep(scale(300));
     r.check("one /abort sends one session/cancel", h.received("session/cancel").length === 1, `got ${h.received("session/cancel").length}`);
@@ -367,7 +367,7 @@ const cases = {
     await sleep(scale(200));
     h.keys("C-c");
     r.check("Ctrl-C outside a paste sends session/cancel", await waitFor(() => h.received("session/cancel").length >= 2), "no second session/cancel");
-    const ended = await waitFor(() => nonExitStops(h, interrupted)[0], scale(6000));
+    const ended = await waitFor(() => nonExitStops(h, interrupted)[0]);
     r.check("cancelled is reported only on the agent's own stop reason", ended?.body?.subtype === "end_turn",
       `the agent ended the turn end_turn; the runner reported ${ended ? `Stop/${ended.body.subtype}` : "no Stop"}`);
     return r;
