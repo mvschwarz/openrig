@@ -3241,12 +3241,15 @@ export function queueRoutes(): Hono {
     const side = c.req.query("side");
     if (side !== undefined && side !== "seat" && side !== "relay") return c.json({ error: "invalid_side", message: "side is seat or relay." }, 400);
     const sided = side !== undefined && sender === getSelfHostId();
+    // Every answer to a sided read says which side it applied (null: the sender isn't this host's id, so no side
+    // applies), so a caller can tell this daemon's answer from one by a daemon that ignores `side`.
+    const applied = side !== undefined ? { sideApplied: sided ? side : null } : {};
     const found = senderLocalItem(db, qitemId, sender, sided ? side === "seat" : undefined);
     if (sided && side === "seat" && found && !seatItemProven(db, qitemId, sender, found.localQitemId)) {
-      return c.json({ error: "qitem_not_found", rowUnderId: "unchecked", message: `the item under ${qitemId} here was recorded before this host told a seat's create from a relayed one, so it can't be shown to be this create` }, 404);
+      return c.json({ ...applied, error: "qitem_not_found", rowUnderId: "unchecked", message: `the item under ${qitemId} here was recorded before this host told a seat's create from a relayed one, so it can't be shown to be this create` }, 404);
     }
     if (found?.ambiguousWith) {
-      return c.json({ error: "sender_item_ambiguous", localQitemIds: [found.localQitemId, found.ambiguousWith],
+      return c.json({ ...applied, error: "sender_item_ambiguous", localQitemIds: [found.localQitemId, found.ambiguousWith],
         message: `${sender} has two items under ${qitemId} here (a local create and a relayed one): ${found.localQitemId} and ${found.ambiguousWith}. Neither is assumed; read each by its id.` }, 409);
     }
     if (!found || !found.present) {
@@ -3258,11 +3261,11 @@ export function queueRoutes(): Hono {
       const heldBy = !row ? "none" : sided && itemOrigin(db, qitemId)?.senderHostId === sender
         ? side === "seat" || seatItemProven(db, qitemId, sender, qitemId) ? "other-side" : "unchecked"
         : itemOrigin(db, qitemId) ? "another-sender" : rowCameFromAnotherHost(db, qitemId) ? "cross-host-unrecorded" : "sender-unrecorded";
-      return c.json({ error: "qitem_not_found", message: found
+      return c.json({ ...applied, error: "qitem_not_found", message: found
         ? `${sender}'s item ${qitemId} arrived here as ${found.localQitemId}, which is no longer on this host`
         : `no item ${qitemId} from ${sender} is here`, ...(found ? { localQitemId: found.localQitemId } : { rowUnderId: heldBy }) }, 404);
     }
-    return c.json({ ...getRepo(c).getById(found.localQitemId)!, senderQitemId: qitemId });
+    return c.json({ ...getRepo(c).getById(found.localQitemId)!, senderQitemId: qitemId, ...applied });
   });
 
   app.get("/:qitemId", async (c) => {

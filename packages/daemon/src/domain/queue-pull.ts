@@ -596,10 +596,11 @@ function priorUse(repo: QueueRepository, input: AcceptInput): PriorUse {
   const row = repo.db.prepare(`SELECT qitem_id FROM queue_items WHERE qitem_id = ?`).get(id) as { qitem_id: string } | undefined;
   if (row) {
     const origin = itemOrigin(repo.db, id);
-    // Under this host's own id a pull is on the relay side (#4345 item 10): it is compared only with a relay's own row
-    // kept under the id, as a relay's push is. A seat's row, an unclassified one or a moved item is a neighbour: the
-    // pulled item arrives as its own row, with no conflict.
-    const neighbour = origin !== null && sender !== null && sender === selfHostIdOf(repo.db) && (selfRowKind(repo.db, id, origin.digest) !== "relay"
+    // Under this host's own id a pull is on the relay side (#4345 item 10). A seat's row or a moved item is a neighbour:
+    // the pulled item arrives as its own row, with no conflict. A relay's own row kept under the id is compared, as a
+    // relay's push is. So is an unclassified row (no recorded digest, from an older build): it keeps the earlier rule, so
+    // a different payload is a conflict and erased work under the id isn't stored again.
+    const neighbour = origin !== null && sender !== null && sender === selfHostIdOf(repo.db) && (selfRowKind(repo.db, id, origin.digest) === "seat"
       || !!repo.db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(id, id));
     if (sender !== null && origin?.senderHostId === sender && !neighbour) {
       // Only a row kept under its sender's id is adopted: one a receipt already names (a push moved to this id) keeps it.
@@ -757,9 +758,13 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
       // A relay's row (or a relay's moved item): the seat's create is other work, found by its own receipt or moved below.
       // Beside an older push receipt without a kind and no seat receipt, which create made that receipt isn't known: the
       // create keeps today's answer, the row under its id, and says the match couldn't be checked; nothing new is refused.
+      // So does a pull receipt that adopted this same row under its id (no kind, pointing at the id itself): today the
+      // seat's create is answered by that row, not compared with the pull's payload.
       if (receiptIfTable(db, S, qitemId, true) === null) {
         const older = receiptIfTable(db, S, qitemId);
-        if (older && unkindedPush(older)) return { kind: "as-is", possibleDuplicateOf: [], originUnchecked: true };
+        if (older && (unkindedPush(older) || (older.createKind === null && older.localQitemId === qitemId))) {
+          return { kind: "as-is", possibleDuplicateOf: [], originUnchecked: true };
+        }
       }
     } else {
       // The relay's own row, unless a receipt already maps its id (its earlier copy moved, which the receipt answers).
