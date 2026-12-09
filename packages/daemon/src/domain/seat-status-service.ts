@@ -174,8 +174,11 @@ export class SeatStatusService {
     // A name delivery resolves is the seat delivery reaches. Delivery tries a current binding's exact tmux session first, then
     // the derived address (session-registry.ts resolveCurrentSessionAddress, used by session-transport's resolveSessions). An
     // attached tmux session can keep a name whose "@" part isn't its rig (self-attach keeps the session's own name), which the
-    // member@rig parse below can't place. Registration refuses a tmux name that is another seat's address, so this answers only
-    // where the parse finds nothing or the same seat. No single current match leaves the parse to decide, as before.
+    // member@rig parse below can't place. Registration refuses a tmux name that is another seat's address (pod-member@rig),
+    // but not one spelled like another seat's dotted logical id (pod.member@rig): when a seat's tmux session holds that exact
+    // name, this finds that seat, as delivery does, where the parse found the dotted id's owner. A caller that has already
+    // chosen a node reads it by id (getStatusByNodeId) or names it by its address. No single current match leaves the parse
+    // to decide, as before.
     const current = this.currentSeat(ref);
     if (current) return [{ entry: current }];
     // OPR.0.4.6.MH1 FR-8: the shared parse contract (greedy first-@ rig).
