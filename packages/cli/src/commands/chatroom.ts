@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, openRigUrlHeaders, openRigUrlRedirectProblem, type DaemonResponse } from "../client.js";
+import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, openRigUrlEntranceProblem, openRigUrlHeaders, type DaemonResponse } from "../client.js";
 import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { daemonFetch } from "../daemon-transport.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -231,7 +231,8 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
         });
 
         if (!res.ok || !res.body) {
-          const redirected = openRigUrlRedirectProblem(door, res.status);
+          const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true,
+            ...(res.status === 401 ? { body: await res.text().catch(() => "") } : {}) });
           console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
           process.exitCode = 1;
           return;
