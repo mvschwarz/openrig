@@ -64,7 +64,21 @@ For the window above, there were 35 successful `Tests` executions, of which 25 w
 
 The model projected an improvement for 20 of 21 holdouts. On `07f7a2bc3`, the 24 samples supplied weights for all 1,842 discovered files; the candidate's six sizes were 305/307/306/309/308/307. Neither the model's constant total work in this cohort nor the 108.4 seconds is measured weighted-run evidence.
 
-## Interpret the results
+## First hosted pair
+
+[Native](https://github.com/hyein-cbio/openrig/actions/runs/48216822214) and [weighted](https://github.com/hyein-cbio/openrig/actions/runs/48221352138) both succeeded on experiment commit `4cca63849` with one frozen snapshot from 10 compatible runs. Weighted mode did not fall back. The two runs preserved all 1,843 discovered files and 39,908 assertion rows (identity, status and multiplicity), and both passed the recorded timing-isolation checks.
+
+| Pilot metric | Native | Weighted |
+|---|---:|---:|
+| Slowest shard | 689 s | 559 s |
+| Slowest minus fastest | 258 s | 135 s |
+| Pilot wall time, including plan and aggregation | 777 s | 621 s |
+| Runner-minutes, including plan and aggregation | 51.37 | 51.67 |
+| Individually rounded runner-minutes | 55 | 56 |
+
+This is one measured pair, not a median or p90 estimate. The 130 s reduction in the slowest job and 156 s reduction in full pilot time support further review of the opt-in pilot, not switching the default. The weighted arm used slightly more runner time.
+
+## Interpret the replay
 
 Each holdout uses its own observed costs **only for scoring**. Per phase, the model uses total work divided by workers, bounded below by the longest file (single-file timing phases are serial). It adds the estimated native→weighted work-time change to each job's observed wall time, retaining that job's residual. This is a counterfactual estimate, not a measured speedup or a guarantee about cache effects, test interference, queueing, planner or aggregator overhead. Rounded runner-minutes are computed per job and summed, not billed-cost evidence.
 
