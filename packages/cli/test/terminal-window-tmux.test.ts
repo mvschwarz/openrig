@@ -58,7 +58,7 @@ afterEach(() => {
 it.each([
   ["shared", "80x24"], ["shared", "120x40"], ["separate", "120x40"],
 ])("opens nineteen composed seats on %s servers at configured size %s", async (placement, size) => {
-  const id = randomUUID().slice(0, 12);
+  const id = randomUUID().slice(0, 6);
   const source = tmuxFixtureName(`ws-${id}`);
   const viewer = placement === "shared" ? source : tmuxFixtureName(`wv-${id}`);
   sockets.push(...new Set([source, viewer]));
@@ -111,8 +111,8 @@ it.each([
 
 it.each([false, true])("opens real viewer panes and preserves source processes (one role per window=%s)", async paged => {
   // Short names also fit macOS Unix sockets under CI's existing TMPDIR.
-  const source = tmuxFixtureName(`ws-${randomUUID().slice(0, 12)}`);
-  const viewer = tmuxFixtureName(`wv-${randomUUID().slice(0, 12)}`);
+  const source = tmuxFixtureName(`ws-${randomUUID().slice(0, 6)}`);
+  const viewer = tmuxFixtureName(`wv-${randomUUID().slice(0, 6)}`);
   sockets.push(source, viewer);
   const names = paged ? ["operator", "tui", "advisor"] : ["tui", "advisor", "operator"];
   for (const name of names) tmux(source, ["new-session", "-d", "-s", name, "sleep 60"]);
@@ -148,7 +148,7 @@ it.each([false, true])("opens real viewer panes and preserves source processes (
 
 
 it.each([80, 119, 120, 174])("opens the measured %i-column welcome in an owned viewer without replacing source panes", async columns => {
-  const id = randomUUID().slice(0, 12);
+  const id = randomUUID().slice(0, 6);
   const source = tmuxFixtureName(`ws-${id}`), viewer = tmuxFixtureName(`wv-${id}`);
   sockets.push(source, viewer);
   const names = ["operator", "dashboard", "advisor"];
@@ -225,8 +225,8 @@ describe("#3081 openAllTerminalWindows plain-tmux fallback and launch-failure cl
   });
 
   function setupBulkTmux(rigs: Array<{ rig: string; id?: string; seats: string[] }>) {
-    const id = randomUUID().slice(0, 10);
-    const server = tmuxFixtureName(`bulk-${id}`);
+    const id = randomUUID().slice(0, 6);
+    const server = tmuxFixtureName(`bk-${id}`);
     sockets.push(server);
     for (const r of rigs) {
       for (const s of r.seats) tmux(server, ["new-session", "-d", "-s", `${s}@${r.rig}`, "sleep 60"]);
@@ -685,7 +685,7 @@ describe("#3081 openAllTerminalWindows plain-tmux fallback and launch-failure cl
   });
 
   it("J05: reads top-level rigViewer and skips @openrig_rig_viewer/registration for saved:rig:example and rigViewer:false spoofed rig:* payloads, while rig:alpha registers", async () => {
-    const id = randomUUID().slice(0, 10);
+    const id = randomUUID().slice(0, 6);
     const server = tmuxFixtureName(`j05-${id}`);
     sockets.push(server);
     tmux(server, ["new-session", "-d", "-s", "op@alpha", "sleep 60"]);
@@ -761,7 +761,7 @@ describe("#3081 openAllTerminalWindows plain-tmux fallback and launch-failure cl
   });
 
   it("J14: fails openAllTerminalWindows when /api/terminal/views fails and omits close --all advice when ownership options are unconfirmed", async () => {
-    const server = tmuxFixtureName(`j14-${randomUUID().slice(0, 10)}`);
+    const server = tmuxFixtureName(`j14-${randomUUID().slice(0, 6)}`);
     sockets.push(server);
     tmux(server, ["new-session", "-d", "-s", "op@alpha", "sleep 60"]);
     const badViewsClient = {
@@ -827,7 +827,7 @@ describe("#3081 openAllTerminalWindows plain-tmux fallback and launch-failure cl
   }
 
   function setupMultiPageRigTmux(rig: string, pagesSpec: string[][]) {
-    const id = randomUUID().slice(0, 10);
+    const id = randomUUID().slice(0, 6);
     const server = tmuxFixtureName(`mp-${id}`);
     sockets.push(server);
     for (const seat of pagesSpec.flat()) {

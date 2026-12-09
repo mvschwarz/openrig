@@ -229,7 +229,7 @@ describe("Attach CLI", () => {
   });
 });
 
-const TMUX_SOCKET = tmuxFixtureName("attach-test");
+const TMUX_SOCKET = tmuxFixtureName("attach");
 const tmuxAvailable = spawnSync("tmux", ["-V"]).status === 0;
 
 describe.runIf(tmuxAvailable)("resolveAttachContext against a real tmux server (private socket)", () => {

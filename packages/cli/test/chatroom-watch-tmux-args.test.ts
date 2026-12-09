@@ -40,7 +40,7 @@ describe("chatroom watch --tmux arguments", () => {
   });
 });
 
-const TMUX_SOCKET = tmuxFixtureName("chatroom-test");
+const TMUX_SOCKET = tmuxFixtureName("chat");
 const tmuxAvailable = spawnSync("tmux", ["-V"]).status === 0;
 const names = ["my-rig", "my rig", "it's", 'say "hi"', "$(echo pwned)", "`id`", "a;b", "-rig",
   "a#b", "a##b", "a#{b}", "a#[fg=red]b", "a##[b", "a;", ";"];
