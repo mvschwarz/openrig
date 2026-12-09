@@ -29,6 +29,25 @@ $rig = Join-Path $prefix 'node_modules/@openrig/cli/dist/bin-wrapper.js'
 node $rig --version
 ```
 
+### Optional native installer
+
+To install the built tarball and run setup in one command, use
+`scripts/install-windows.mjs` from the source checkout. Preview the steps first:
+
+```powershell
+node .\scripts\install-windows.mjs --dry-run --package "<absolute-path-to-tarball>"
+```
+
+Omit `--dry-run` to install into npm's global prefix and run
+`rig setup --dry-run`, then `rig setup`. Setup can install dependencies and
+write configuration. Set `npm_config_prefix` to a fresh directory before
+running the command if you need a separate CLI installation. Use a dedicated
+account or VM to isolate harness configuration as well. The installer does
+not sign in to either harness or start a daemon or team.
+
+If the CLI was installed and setup did not complete, address the reported
+problem and run `rig setup` again. Reinstalling the CLI is unnecessary.
+
 ## Run the starter team
 
 Use a fresh local OpenRig home, unique port, and dedicated psmux data directory.
