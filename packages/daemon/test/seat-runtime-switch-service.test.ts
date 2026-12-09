@@ -7,7 +7,7 @@ import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
 import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
 import { createHash } from "node:crypto";
-import { withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { CommunityHarnessRuntimeAdapter, withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
 import { newLaunchAttempt } from "../src/domain/community-harness-launch-result.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -1441,6 +1441,30 @@ profiles:
     } finally {
       if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
     }
+  });
+
+  it("#4719: a first_input harness gets the handover at launch, and nothing is typed into its starting screen", async () => {
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+      "format: 1\nname: cursor\ncommand: node /fixture/cursor.mjs\nmaintainer: test\nfirst_input: true\n", "utf8");
+    const community = new CommunityHarnessRuntimeAdapter("cursor", { tmux: fakeTmux as unknown as TmuxAdapter, presetsDir: () => presetsDir });
+    let given: string | undefined;
+    const launch = vi.spyOn(community, "launchHarness").mockImplementation(async (_binding, opts) => {
+      given = opts.firstInputText;
+      return { ok: true, ...(given !== undefined ? { firstInput: { path: path.join(home, "first-input.txt"), sha256: "x", bytes: given.length, submission: "unconfirmed" as const } } : {}) };
+    });
+    vi.spyOn(community, "checkReady").mockImplementation(checkReady);
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), cursor: community } });
+    onSleep = () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !given?.includes(`--confirm ${row.id}`)) return;
+      svc.confirm({ seatRef: SEAT, switchId: row.id, note: "Ready", actorSession: SEAT, generation: row.successor_generation });
+    };
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "Move to the harness" }))
+      .toMatchObject({ ok: true, changed: true, from: "codex", to: "cursor" });
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(given).toContain("staged for runtime switch");
+    expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toEqual([]);
   });
 
   it.each(["openrig-build-upgrade-1a2b3c4d", "launcher-native-ref-7"])("a switch to a community harness commits the harness and its conversation, and back is accepted (%s)", async nativeRef => {
