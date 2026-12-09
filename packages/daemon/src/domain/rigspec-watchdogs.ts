@@ -54,11 +54,16 @@ export function validateRigSpecWatchdogs(raw: unknown, qualifiedIds: ReadonlySet
     } else if (qualifiedIds && !qualifiedIds.has(target)) {
       errors.push(`${prefix}.target: "${target}" is not a member of this rig`);
     }
-    try {
-      validateCadences({ intervalSeconds: entry["interval_seconds"] as number });
-    } catch (err) {
-      if (!(err instanceof WatchdogJobsError)) throw err;
-      errors.push(`${prefix}.interval_seconds: ${err.message}`);
+    const interval = entry["interval_seconds"];
+    if (interval !== undefined && typeof interval !== "number") {
+      errors.push(`${prefix}.interval_seconds: must be a number of seconds`);
+    } else {
+      try {
+        validateCadences({ intervalSeconds: interval as number });
+      } catch (err) {
+        if (!(err instanceof WatchdogJobsError)) throw err;
+        errors.push(`${prefix}.interval_seconds: ${err.message}`);
+      }
     }
     const message = entry["message"];
     if (message !== undefined && typeof message !== "string") {

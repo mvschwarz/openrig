@@ -71,7 +71,9 @@ export function handleExportYaml(c: Context): Response {
         "re-applying the spec with a pool block that can be used, or clear it with pool: {}.\n"));
     notCarried.push(...exporter.poolEdgesNotCarried(rigId)
       .map(({ from, to, kind }) => `# Not carried: the ${kind} edge from ${from} to ${to}, because it touches a seat pool agent, which an export leaves out.\n`));
-    notCarried.push(...exporter.watchdogsNotCarried(rigId).map((reason) => `# Watchdogs not carried: ${reason}.\n`));
+    // A reason can quote stored text with line breaks; escaped, it stays one comment line.
+    notCarried.push(...exporter.watchdogsNotCarried(rigId)
+      .map((reason) => `# Watchdogs not carried: ${reason.replace(/\r?\n|\r/g, "\\n")}.\n`));
     if (isPodAware) notCarried.push(...exporter.seatStartupTextNotCarried(rigId)
       .map(seat => `# Not carried: ${JSON.stringify(seat)}'s seat-specific startup text; inspect it before importing.\n`));
     const memberStartupOmissions = isPodAware ? exporter.memberStartupNotCarried(rigId)

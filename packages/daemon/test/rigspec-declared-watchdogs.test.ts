@@ -14,6 +14,7 @@ import path from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type Database from "better-sqlite3";
 import { createDaemon } from "../src/startup.js";
+import { createApp } from "../src/server.js";
 import type { AppDeps } from "../src/server.js";
 import type { CmuxTransportFactory } from "../src/terminal/cmux-transport.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
@@ -27,7 +28,7 @@ import { WatchdogPolicyEngine, type DeliveryRequest } from "../src/domain/watchd
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
-import { parseStoredRigWatchdogs } from "../src/domain/rigspec-watchdogs.js";
+import { parseStoredRigWatchdogs, validateRigSpecWatchdogs } from "../src/domain/rigspec-watchdogs.js";
 import { validateRigSpecImport } from "../src/domain/spec-validation-service.js";
 import { PodBundleAssembler, type PodAssemblerFsOps } from "../src/domain/pod-bundle-assembler.js";
 import type { AgentResolverFsOps } from "../src/domain/agent-resolver.js";
@@ -230,6 +231,11 @@ describe("rig spec validate: watchdogs (#4398)", () => {
   it("a stored list with an entry that isn't an object reads as an error instead of throwing", () => {
     expect(parseStoredRigWatchdogs("[null]")).toEqual({ error: expect.stringMatching(/^stored watchdogs are not valid: /) });
     expect(parseStoredRigWatchdogs(JSON.stringify([7, "x"]))).toMatchObject({ error: expect.any(String) });
+    // an interval that isn't a number is reported, not handed to the cadence check (whose message would String() it)
+    expect(validateRigSpecWatchdogs([{ ...REVIEW, interval_seconds: { toString: 0 } }], null))
+      .toEqual(["watchdogs[0].interval_seconds: must be a number of seconds"]);
+    expect(parseStoredRigWatchdogs(JSON.stringify([{ ...REVIEW, intervalSeconds: { toString: 0 } }])))
+      .toEqual({ error: "stored watchdogs are not valid: watchdogs[0].interval_seconds: must be a number of seconds" });
   });
 
   it("a bundle's rig.yaml carries the declaration", () => {
@@ -352,6 +358,14 @@ describe("declared watchdog jobs (#4398)", () => {
       { id: "rig-review", policy: "periodic-reminder", target: "ops.optimiser", intervalSeconds: TWO_HOURS, message: "Run the rig review." }]);
     expect(deps.rigSpecExporter.exportRig(legacy.id)).not.toHaveProperty("watchdogs");
     expect(deps.rigSpecExporter.watchdogsNotCarried(legacy.id)).toEqual(['"rig-review": a rig without pods can\'t carry watchdogs']);
+
+    // a reason that quotes stored text with line breaks stays inside one YAML comment line
+    deps.rigRepo.setRigWatchdogs(legacy.id, [
+      { id: "rig-review", policy: "bad\npods: []\n#", target: "ops.optimiser", intervalSeconds: TWO_HOURS, message: "x" } as never]);
+    const yaml = await (await createApp(deps).request(`/api/rigs/${legacy.id}/spec`)).text();
+    const header = yaml.slice(0, yaml.search(/^[^#]/m)).trimEnd().split("\n");
+    expect(header).toEqual([expect.stringMatching(/^# Watchdogs not carried: stored watchdogs are not valid: .*bad\\npods: \[\]\\n#/)]);
+    expect(parseYaml(yaml)).not.toHaveProperty("pods");
   });
 
   it("a person's stop after rig down keeps the job stopped when its target starts again", async () => {
