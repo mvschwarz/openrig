@@ -617,6 +617,15 @@ Detail reads remain separate; clients need not fetch every body just to label co
   started, and a restart counts again from zero. A job with no quiet decision yet reads `total: 0` and
   `lastReason: null`. Two reads give a rate of quiet decisions; that rate alone doesn't show the scheduler's cadence
   or health, and the loud outcomes stay in `recentHistory`.
+- **Watchdog jobs:** `GET /api/watchdog/list` with no query returns every job as an array, stopped and terminal
+  history included, so on a long-lived daemon it grows with every job ever registered. To read only what you need, add
+  any of `state` (`active`, `stopped` or `terminal`; repeat it or separate several with commas), `target` (a session)
+  and `limit` (1 to 1,000). The answer is then one page, `{ jobs, nextAfter }`, in registration order (then job id),
+  chosen by the database rather than filtered after reading every job. `nextAfter` is a job id: pass it as `after` for
+  the next page. It is `null` when the page completes the selection, so a short page with a `null` `nextAfter` is the
+  whole answer. Without `limit`, the page holds every match. An unknown state or a bad `limit` returns 400 with the
+  reason, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
+  way, and `--state` and `--target` pass through.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
 - **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take

@@ -453,14 +453,55 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(help).toMatch(/margin.*protection/i);
   });
 
-  it("list GETs /api/watchdog/list", async () => {
+  it("list asks the daemon for active jobs by default", async () => {
     const { deps, calls } = makeDeps({
-      routes: { "GET /api/watchdog/list": { status: 200, data: [] } },
+      routes: { "GET /api/watchdog/list?state=active": { status: 200, data: { jobs: [], nextAfter: null } } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();
     await program.parseAsync(["node", "rig", "watchdog", "list", "--json"]);
-    expect(calls.find((c) => c.path === "/api/watchdog/list")).toBeDefined();
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?state=active"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([]);
+  });
+
+  it("list --state and --target are sent to the daemon, and only its matching jobs are shown", async () => {
+    const job = { jobId: "stopped-job", policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m",
+      targetSession: "worker@rig", intervalSeconds: 60, state: "stopped" };
+    const { deps, calls } = makeDeps({
+      routes: { "GET /api/watchdog/list?state=stopped%2Cterminal&target=worker%40rig": { status: 200, data: { jobs: [job], nextAfter: null } } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped,terminal", "--target", "worker@rig", "--full", "--json"]);
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?state=stopped%2Cterminal&target=worker%40rig"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([job]);
+  });
+
+  it("list --all --target asks for that target in every state", async () => {
+    const { deps, calls } = makeDeps({
+      routes: { "GET /api/watchdog/list?target=worker%40rig": { status: 200, data: { jobs: [], nextAfter: null } } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--all", "--target", "worker@rig", "--json"]);
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?target=worker%40rig"]);
+  });
+
+  it("list filters an older daemon's complete array the same way", async () => {
+    const base = { policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m", intervalSeconds: 60 };
+    const jobs = [
+      { ...base, jobId: "a", targetSession: "worker@rig", state: "stopped" },
+      { ...base, jobId: "b", targetSession: "other@rig", state: "stopped" },
+      { ...base, jobId: "c", targetSession: "worker@rig", state: "active" },
+    ];
+    const { deps } = makeDeps({
+      // A daemon from before filtering ignores the query and sends the complete array.
+      routes: { "GET /api/watchdog/list?state=stopped&target=worker%40rig": { status: 200, data: jobs } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped", "--target", "worker@rig", "--full", "--json"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([jobs[0]]);
   });
 
   it("list defaults to at most 100 active compact jobs", async () => {
@@ -484,7 +525,8 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
       state: "stopped",
     });
     const { deps } = makeDeps({
-      routes: { "GET /api/watchdog/list": { status: 200, data: jobs } },
+      // An older daemon's complete array, so the stopped job is filtered here.
+      routes: { "GET /api/watchdog/list?state=active": { status: 200, data: jobs } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();
@@ -515,7 +557,7 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     const job = { jobId: "bad-job", policy: "periodic-reminder", specYaml: "- not\n- a mapping\n", targetSession: "worker@rig",
       intervalSeconds: 60, state: "active" };
     const { deps } = makeDeps({
-      routes: { "GET /api/watchdog/list": { status: 200, data: [{ ...job, invalid }, { ...job, jobId: "good-job" }] } },
+      routes: { "GET /api/watchdog/list?state=active": { status: 200, data: { jobs: [{ ...job, invalid }, { ...job, jobId: "good-job" }], nextAfter: null } } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();

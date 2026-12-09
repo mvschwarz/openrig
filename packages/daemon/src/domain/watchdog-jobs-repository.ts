@@ -72,6 +72,7 @@ export const PHASE_C_POLICIES = PHASE_D_POLICIES;
 export type WatchdogPolicyName = (typeof PHASE_D_POLICIES)[number];
 
 export type WatchdogJobState = "active" | "stopped" | "terminal";
+export const WATCHDOG_JOB_STATES: readonly WatchdogJobState[] = ["active", "stopped", "terminal"];
 
 /** Issue #1180 — watchdog context samples share the compact-display freshness
  *  window (ContextUsageStore.FRESHNESS_THRESHOLD_MS): a seat only samples on a
@@ -817,6 +818,35 @@ export class WatchdogJobsRepository {
       .prepare(`SELECT * FROM watchdog_jobs ORDER BY registered_at ASC`)
       .all() as JobRow[];
     return rows.map(rowToJob);
+  }
+
+  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id), so the work and
+   *  the answer are bounded by the page rather than by every retained job. `after` continues after that job. `nextAfter` is
+   *  the page's last id when more jobs match, and null when this page completes the selection. */
+  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (opts.states && opts.states.length > 0) {
+      where.push(`state IN (${opts.states.map(() => "?").join(", ")})`);
+      args.push(...opts.states);
+    }
+    if (opts.target !== undefined) {
+      where.push("target_session = ?");
+      args.push(opts.target);
+    }
+    if (opts.after !== undefined) {
+      const cursor = this.db.prepare(`SELECT registered_at FROM watchdog_jobs WHERE job_id = ?`).get(opts.after) as { registered_at: string } | undefined;
+      if (!cursor) throw new WatchdogJobsError("job_not_found", `watchdog job not found: ${opts.after} (the page to continue after)`, { jobId: opts.after });
+      where.push("(registered_at > ? OR (registered_at = ? AND job_id > ?))");
+      args.push(cursor.registered_at, cursor.registered_at, opts.after);
+    }
+    const limit = opts.limit;
+    const rows = this.db
+      .prepare(`SELECT * FROM watchdog_jobs${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY registered_at ASC, job_id ASC${limit !== undefined ? " LIMIT ?" : ""}`)
+      .all(...args, ...(limit !== undefined ? [limit + 1] : [])) as JobRow[];
+    const more = limit !== undefined && rows.length > limit;
+    const page = more ? rows.slice(0, limit) : rows;
+    return { jobs: page.map(rowToJob), nextAfter: more ? page[page.length - 1]!.job_id : null };
   }
 
   listActive(): WatchdogJob[] {

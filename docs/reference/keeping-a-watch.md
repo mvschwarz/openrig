@@ -205,7 +205,9 @@ A stopped job stays stopped, so the successor registers again the wakes it still
   no new job, and a second one would fire twice.
 - **List the stopped jobs:** `rig watchdog list --all --full`. This is the whole history: every job stopped by this
   handover and by every earlier one, with the same `terminalReason` and no stop time. Without `--full`, the list
-  returns at most 100 records by default, actionable jobs first, so a stopped job can be left out.
+  returns at most 100 records by default, actionable jobs first, so a stopped job can be left out. To see only the
+  jobs that wake your own seat, add `--target <your session>` (with `--state stopped` for only the stopped ones); the
+  daemon then sends just those jobs.
 - **Decide which of them you still need.** No field says which handover stopped a job. OpenRig doesn't show a successor
   its predecessor's generation, and `registeredAt` is when the job was registered, not when it stopped: if your
   predecessor registered nothing, the newest stopped job is from an older tenure. Jobs that share a
