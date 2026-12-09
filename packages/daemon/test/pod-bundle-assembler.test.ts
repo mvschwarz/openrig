@@ -1669,4 +1669,26 @@ describe("PodBundleAssembler: a member whose agent spec wraps a stock spec", () 
     expect(packaged.resolved.spec.profiles["default"]!.adds).toEqual(original.resolved.spec.profiles["default"]!.adds);
     expect(packaged.resolved.spec.profiles["default"]!.uses).toEqual(original.resolved.spec.profiles["default"]!.uses);
   });
+
+  it("rewrites ref fields rather than an earlier summary mentioning the same outside source", () => {
+    const summary = "summary: Keep path:/elsewhere/stock and path:/elsewhere/extra as provenance.\n";
+    const { written } = assemble({ ...wrapperFiles(),
+      [`${RIG_ROOT}/agents/mine/agent.yaml`]: summary + wrapperFiles()[`${RIG_ROOT}/agents/mine/agent.yaml`]!
+        .replace("local:../stock", "path:/elsewhere/stock").replace("local:../extra", "path:/elsewhere/extra"),
+      "/elsewhere/stock/agent.yaml": wrapperFiles()[`${RIG_ROOT}/agents/stock/agent.yaml`]!,
+      "/elsewhere/stock/skills/base/SKILL.md": "base",
+      "/elsewhere/shared/agent.yaml": wrapperFiles()[`${RIG_ROOT}/agents/shared/agent.yaml`]!,
+      "/elsewhere/shared/skills/shared/SKILL.md": "shared",
+      "/elsewhere/extra/agent.yaml": wrapperFiles()[`${RIG_ROOT}/agents/extra/agent.yaml`]!,
+      "/elsewhere/extra/skills/extra/SKILL.md": "extra",
+    });
+    expect(written["/tmp/staging/agents/mine/agent.yaml"]).toContain(summary.trimEnd());
+    expect(parseYaml(written["/tmp/staging/agents/mine/agent.yaml"]!)).toMatchObject({
+      wraps: { ref: "local:../stock" }, imports: [{ ref: "local:../extra" }],
+    });
+    const packaged = resolveAgentRef("local:agents/mine", "/tmp/staging", {
+      readFile: p => Buffer.from(written[p]!).toString("utf8"), exists: p => p in written,
+    });
+    expect(packaged.ok, JSON.stringify(packaged)).toBe(true);
+  });
 });

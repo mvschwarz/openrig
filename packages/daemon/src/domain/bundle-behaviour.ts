@@ -327,9 +327,13 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
             // Match resolver order: deduplicate origins first, then allocate within each category only.
             for (const category of categories) {
               const selectedHere: Array<{ once: string; name: string; qualified: string }> = [];
+              const discoveredIds = new Set<string>();
               for (const selected of scopes[0]!.uses?.[category] ?? []) {
                 const found = candidatesFor(scopes[0]!.root, scopes[0]!.imports, category, selected);
-                if (found.length !== 1) continue;
+                if (found.length !== 1) {
+                  if (category === "skills" && !found.length) discoveredIds.add(selected);
+                  continue;
+                }
                 const { owner, resource } = found[0]!;
                 const once = `${owner.file}#${category}#${resource.id}`;
                 if (!selectedHere.some(entry => entry.once === once)) selectedHere.push({ once, name: selected, qualified: `${owner.spec.name}:${resource.id}` });
@@ -340,7 +344,7 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
                 const { owner, resource } = found[0]!;
                 const once = `${owner.file}#${category}#${resource.id}`;
                 if (selectedHere.some(entry => entry.once === once)) continue;
-                const taken = (name: string) => selectedHere.some(entry => entry.name === name);
+                const taken = (name: string) => discoveredIds.has(name) || selectedHere.some(entry => entry.name === name);
                 const clash = selectedHere.find(entry => entry.name === selected);
                 const discovered = category === "skills" && (scopes[0]!.uses?.skills ?? []).includes(selected)
                   && !candidatesFor(scopes[0]!.root, scopes[0]!.imports, category, selected).length;

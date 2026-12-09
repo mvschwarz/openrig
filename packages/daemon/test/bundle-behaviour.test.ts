@@ -1,5 +1,7 @@
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { describeBundleBehaviour } from "../src/domain/bundle-behaviour.js";
 import { resolveAgentRef } from "../src/domain/agent-resolver.js";
 import { resolveNodeConfig } from "../src/domain/profile-resolver.js";
@@ -19,7 +21,7 @@ function fixture(runtime = "claude-code") {
 }
 const inspect = (files = fixture(), extra = {}) => describeBundleBehaviour({ files, manifest, generator, digestValid: true, filesVerified: true, ...extra });
 
-function wrapperProjection(files: Map<string, string>) {
+function wrapperProjection(files: Map<string, string>, homedir = "/fixture/empty-home") {
   const store = Object.fromEntries([...files].map(([name, content]) => [`/pkg/${name}`, content]));
   const fsOps = { readFile: (path: string) => { if (!(path in store)) throw new Error(`Not found: ${path}`); return store[path]!; }, exists: (path: string) => path in store };
   const ref = resolveAgentRef("local:agents/mine", "/pkg", fsOps);
@@ -27,7 +29,7 @@ function wrapperProjection(files: Map<string, string>) {
   const member = { id: "worker", agentRef: "local:agents/mine", profile: "default", runtime: "claude-code", cwd: "." };
   const pod = { id: "build", label: "Build", members: [member], edges: [] };
   const config = resolveNodeConfig({ baseSpec: ref.resolved, importedSpecs: ref.imports, collisions: ref.collisions,
-    profileName: "default", member, pod, rig: { version: "0.2", name: "demo", pods: [pod], edges: [] }, homedir: "/fixture/empty-home" });
+    profileName: "default", member, pod, rig: { version: "0.2", name: "demo", pods: [pod], edges: [] }, homedir });
   if (!config.ok) throw new Error(config.errors.join("; "));
   const plan = planProjection({ config: config.config, collisions: ref.collisions, fsOps });
   if (!plan.ok) throw new Error(plan.errors.join("; "));
@@ -36,6 +38,29 @@ function wrapperProjection(files: Map<string, string>) {
 }
 
 describe("wrapper preview agrees with preserved source destinations (#4352)", () => {
+  const homes: string[] = [];
+  afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
+
+  it("reserves both selected discovered skill ids before naming the wrapper addition", () => {
+    const home = mkdtempSync(path.join(tmpdir(), "preview-discovered-")); homes.push(home);
+    for (const id of ["dynamic", "mine:dynamic"]) {
+      const dir = path.join(home, ".claude", "skills", id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${id}\ndescription: Fixture\n---\nFixture\n`);
+    }
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/worker/agent.yaml", "name: worker\nversion: '1'\nprofiles:\n  default:\n    uses:\n      skills: [dynamic, 'mine:dynamic']\n");
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../worker\nresources:\n  skills:\n    - {id: dynamic, path: skills/dynamic}\nprofiles:\n  default:\n    adds:\n      uses:\n        skills: [dynamic]\n");
+    files.set("agents/mine/skills/dynamic/SKILL.md", "Wrapper fixture");
+    const launch = wrapperProjection(files, home);
+    expect(launch).toEqual([".claude/skills/dynamic", ".claude/skills/mine:dynamic", ".claude/skills/mine:dynamic-2"]);
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(view.writes.filter(write => write.kind === "skills").map(write => write.path)).toEqual([".claude/skills/mine:dynamic-2"]);
+    expect(view.toldFiles.filter(file => file.resolution === "host_at_launch").map(file => file.pathOrRef).sort()).toEqual(["dynamic", "mine:dynamic"]);
+  });
+
   it("keeps every selected skill and subagent when both preferred names are occupied", () => {
     const files = fixture();
     files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));

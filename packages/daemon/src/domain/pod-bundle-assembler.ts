@@ -1,5 +1,6 @@
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
+import { isSeq, parseDocument } from "yaml";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema, poolAdvisories } from "./rigspec-schema.js";
 import { assertShippableSubstance, resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
@@ -358,15 +359,21 @@ export class PodBundleAssembler {
   ): void {
     if (!this.fs.exists(vendoredAgentYamlPath)) return;
     const content = this.fs.readFile(vendoredAgentYamlPath);
-    let rewritten = content;
-    for (const mapping of importMappings) {
+    const document = parseDocument(content);
+    const rewrites = new Map(importMappings.map(mapping => {
       // Compute relative path from agent dir to vendored import dir
       const rel = nodePath.relative(agentVendorDir, mapping.vendoredPath).replace(/\\/g, "/");
-      const localRef = `local:${rel}`;
-      // Replace the original ref with the vendored local: ref
-      rewritten = rewritten.replace(mapping.originalRef, localRef);
-    }
-    this.fs.writeFile(vendoredAgentYamlPath, rewritten);
+      return [mapping.originalRef, `local:${rel}`];
+    }));
+    const rewriteRef = (field: Array<string | number>) => {
+      const ref = document.getIn(field);
+      const localRef = typeof ref === "string" ? rewrites.get(ref) : undefined;
+      if (localRef !== undefined) document.setIn(field, localRef);
+    };
+    rewriteRef(["wraps", "ref"]);
+    const imports = document.get("imports");
+    if (isSeq(imports)) imports.items.forEach((_, index) => rewriteRef(["imports", index, "ref"]));
+    this.fs.writeFile(vendoredAgentYamlPath, document.toString());
   }
 
   private rewriteRigSpecRefs(originalYaml: string, refRewrites: Map<string, string>): string {

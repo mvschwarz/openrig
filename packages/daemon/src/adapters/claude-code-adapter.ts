@@ -1205,8 +1205,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  name and the first claimant of a duplicate; reserve later authored names before allocating a duplicate's replacement. */
   private distinctSubagentNames(entries: ProjectionEntry[], warnings: string[]): Map<ProjectionEntry, string> {
     const sources = [];
+    const aliasesBySourceAndFile = new Map<string, ProjectionEntry[]>();
     for (const entry of entries) {
       if (entry.category !== "subagent") continue;
+      const file = entry.fileName ?? nodePath.basename(entry.absolutePath);
+      const key = JSON.stringify([entry.absolutePath, file]);
+      const same = aliasesBySourceAndFile.get(key);
+      if (same) { same.push(entry); continue; }
+      const aliases = [entry];
+      aliasesBySourceAndFile.set(key, aliases);
       try {
         const content = this.fs.readFile(entry.absolutePath);
         const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
@@ -1215,7 +1222,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const name: unknown = document.get("name");
         // Preserve invalid or nameless files as authored; this is name allocation, not a new validation gate.
         if (document.errors.length || typeof name !== "string" || !name) continue;
-        sources.push({ entry, content, frontmatter, document, name });
+        sources.push({ entry, aliases, content, frontmatter, document, name });
       } catch (error) {
         warnings.push(`${entry.effectiveId}: subagent name could not be inspected: ${(error as Error).message}`);
         // projectEntry still reads this source and reports an unreadable file in ProjectionResult.failed.
@@ -1231,7 +1238,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const name = unusedResourceName(preferred, candidate => reserved.has(candidate) || claimed.has(candidate));
       claimed.add(name);
       source.document.set("name", name);
-      changed.set(source.entry, `---\n${source.document.toString()}---\n${source.content.slice(source.frontmatter[0].length)}`);
+      const content = `---\n${source.document.toString()}---\n${source.content.slice(source.frontmatter[0].length)}`;
+      for (const alias of source.aliases) changed.set(alias, content);
     }
     return changed;
   }

@@ -79,6 +79,28 @@ async function launchedCollidingPair(overrides: Record<string, string> = {}) {
 }
 
 describe("a colliding subagent pair's file names survive the saved startup context (#4352)", () => {
+  it("keeps one authored name when two aliases select the same source and destination", async () => {
+    const content = "---\nname: rev\ndescription: shared\n---\nShared body\n";
+    const f = await launchedCollidingPair({
+      [`${root}/stock/agent.yaml`]: "name: implementer\nversion: '1'\nimports:\n  - ref: local:../shared\nprofiles:\n  default:\n    uses:\n      subagents: [rev, shared:rev]\n",
+      [`${root}/shared/agent.yaml`]: "name: shared\nversion: '1'\nresources:\n  subagents:\n    - {id: rev, path: agents/rev.md}\nprofiles: {}\n",
+      [`${root}/shared/agents/rev.md`]: content,
+      [`${root}/agent/agent.yaml`]: `name: local-builder\nversion: '1'\nwraps:\n  ref: path:${root}/stock\nprofiles: {}\n`,
+    });
+    const lifecycle = new SeatLifecycleService({ ...f, db: f.db, tmuxAdapter: f.tmux });
+    const context = lifecycle.readStartupContext(f.node.id, root);
+    if (!context.ok) throw new Error(JSON.stringify(context));
+    const memory = memoryFs(f.files);
+    const replay: ProjectionPlan = { ...context.context.plan, cwd: "/project", entries: context.context.plan.entries.filter(e => e.category === "subagent") };
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmuxAdapter(), fsOps: memory });
+    const binding = { id: "b1", nodeId: f.node.id, tmuxSession: "s", tmuxWindow: null, tmuxPane: null, cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: "/project" };
+    for (let pass = 0; pass < 2; pass++) {
+      expect((await adapter.project(replay, binding)).failed).toEqual([]);
+      expect(Object.fromEntries(Object.entries(memory._store).filter(([file]) => file.startsWith("/project/.claude/agents/"))))
+        .toEqual({ "/project/.claude/agents/rev.md": content });
+    }
+  });
+
   it.each([false, true])("preserves every subagent through saved replay when both preferred files and an optional suffix are occupied (%s)", async suffixTaken => {
     const stock = STOCK.replace("    - { id: rev, path: agents/rev.md }", [
       "    - { id: rev, path: agents/rev.md }",
