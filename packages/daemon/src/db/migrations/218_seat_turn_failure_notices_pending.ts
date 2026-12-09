@@ -7,7 +7,7 @@ import type { Migration } from "../migrate.js";
 // item exists. A later success still ends the episode in the turn-results
 // projection; it does not cancel the pending notice.
 export const seatTurnFailureNoticesPendingSchema: Migration = {
-  name: "210_seat_turn_failure_notices_pending.sql",
+  name: "218_seat_turn_failure_notices_pending.sql",
   sql: `CREATE TABLE seat_turn_failure_notices_pending (
     node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     generation TEXT NOT NULL,

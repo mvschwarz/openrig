@@ -1,7 +1,7 @@
 import type { Migration } from "../migrate.js";
 
 export const turnResultsSchema: Migration = {
-  name: "209_seat_turn_results.sql",
+  name: "217_seat_turn_results.sql",
   sql: `CREATE TABLE seat_turn_results (
     node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     generation TEXT NOT NULL,

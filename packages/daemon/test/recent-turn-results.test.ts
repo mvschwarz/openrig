@@ -1,9 +1,9 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { turnResultsSchema } from "../src/db/migrations/209_seat_turn_results.js";
-import { seatTurnFailureNoticesPendingSchema } from "../src/db/migrations/210_seat_turn_failure_notices_pending.js";
-import { turnResultReporterSchema } from "../src/db/migrations/211_turn_result_reporter.js";
-import { turnResultEntryIdSchema } from "../src/db/migrations/213_turn_result_entry_id.js";
+import { turnResultsSchema } from "../src/db/migrations/217_seat_turn_results.js";
+import { seatTurnFailureNoticesPendingSchema } from "../src/db/migrations/218_seat_turn_failure_notices_pending.js";
+import { turnResultReporterSchema } from "../src/db/migrations/219_turn_result_reporter.js";
+import { turnResultEntryIdSchema } from "../src/db/migrations/221_turn_result_entry_id.js";
 import { piUsageEntriesSchema } from "../src/db/migrations/107_pi_usage_entries.js";
 import { PiTurnResults } from "../src/adapters/pi-turn-results.js";
 import { classifyStopReason, projectTurnResults, readTurnResults, recordTurnResult } from "../src/domain/recent-turn-results.js";

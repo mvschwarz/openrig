@@ -239,7 +239,7 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   };
   const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
     modelObservation: observations?.[i] ?? unknownModelObservation(skipModel ? "not-requested" : "observer-unavailable"),
-    turnResults: currentTurnResults(deps.sessionRegistry, n),
+    turnResults: currentTurnResults(deps.rigRepo.db, n),
     remoteControl: remoteControlOf(n.nodeId),
   }));
   return c.json(nodes);

@@ -5,6 +5,6 @@ import type { Migration } from "../migrate.js";
 // the notice is still owed (queue unavailable, no owner, ambiguous, unavailable)
 // instead of showing an unexplained count.
 export const turnFailureNoticeErrorSchema: Migration = {
-  name: "212_turn_failure_notice_error.sql",
+  name: "220_turn_failure_notice_error.sql",
   sql: `ALTER TABLE seat_turn_failure_notices_pending ADD COLUMN delivery_error TEXT;`,
 };

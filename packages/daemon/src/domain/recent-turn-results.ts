@@ -369,7 +369,7 @@ export function turnResultSeats(registry: SessionRegistry, scope: { type?: strin
 export function turnResultsForHealth(registry: SessionRegistry, scope: { type?: string; id?: string; home?: string; limit: number }) {
   const seats = turnResultSeats(registry, scope);
   return { limit: scope.limit, truncated: seats.length > scope.limit,
-    seats: seats.slice(0, scope.limit).map(seat => ({ ...seat, turnResults: currentTurnResults(registry, seat) })) };
+    seats: seats.slice(0, scope.limit).map(seat => ({ ...seat, turnResults: currentTurnResults(registry.db, seat) })) };
 }
 
 export type HealthTurnResults = ReturnType<typeof turnResultsForHealth>;
@@ -406,7 +406,9 @@ export function currentTurnResultsWindow(db: Database.Database, nodeId: string, 
   return { generation: current?.generationUuid ?? null, bootAt: current?.bootAt ?? null };
 }
 
-export function currentTurnResults(registry: SessionRegistry, seat: { nodeId: string; runtime: string | null }): RecentTurnResults {
-  const { generation, bootAt } = currentTurnResultsWindow(registry.db, seat.nodeId, seat.runtime);
-  return readTurnResults(registry.db, seat.nodeId, generation, bootAt ?? undefined);
+/** The db handle is all this read needs: the nodes route already holds one (createApp guarantees it is the
+ * registry's own), and partial test apps mount nodesRoutes without a session registry at all. */
+export function currentTurnResults(db: Database.Database, seat: { nodeId: string; runtime: string | null }): RecentTurnResults {
+  const { generation, bootAt } = currentTurnResultsWindow(db, seat.nodeId, seat.runtime);
+  return readTurnResults(db, seat.nodeId, generation, bootAt ?? undefined);
 }
