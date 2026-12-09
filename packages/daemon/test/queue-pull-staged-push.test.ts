@@ -56,8 +56,8 @@ function toHome(home: Side, after?: (res: Response) => Response | Promise<Respon
   }) as unknown as typeof fetch;
 }
 
-const PULL_HOME: HostRegistry = { hosts: [], pullReceivers: [{ id: "c4home", hostId: HOME, queue_delivery: "pull" }] };
-const PAIRED_HOME: HostRegistry = { hosts: [{ id: "c4home", transport: "http", url: "http://home:7433", hostId: HOME }], pullReceivers: [] };
+const PULL_HOME: HostRegistry = { hosts: [], pullReceivers: [{ id: "home", hostId: HOME, queue_delivery: "pull" }] };
+const PAIRED_HOME: HostRegistry = { hosts: [{ id: "home", transport: "http", url: "http://home:7433", hostId: HOME }], pullReceivers: [] };
 // The home's own registry: an ssh entry for the machine that it pulls from, used only for the later-pull check.
 const HOME_REGISTRY: HostRegistry = { hosts: [{ id: "office", hostId: MACHINE, transport: "ssh", target: "office.local", queue_pull: true }] };
 
@@ -68,16 +68,16 @@ afterEach(async () => { setSelfHostId(null); await new Promise<void>((r) => setI
 
 const homeRows = () => home.db.prepare("SELECT qitem_id, source_session, destination_session, body, summary, priority FROM queue_items ORDER BY ts_created").all() as
   Array<{ qitem_id: string; source_session: string; destination_session: string; body: string; summary: string | null; priority: string }>;
-const awaiting = () => listStagedPulls(machine.db, { receiver: "c4home", state: "awaiting-pull" }).items.map((i) => i.qitemId);
+const awaiting = () => listStagedPulls(machine.db, { receiver: "home", state: "awaiting-pull" }).items.map((i) => i.qitemId);
 
 async function stageReply(body: string): Promise<string> {
   const res = await as(MACHINE, () => machine.app.request("/api/queue/create", { method: "POST",
-    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev-worker@c4n" },
-    body: JSON.stringify({ sourceSession: "dev-worker@c4n", destinationSession: "orch@home-rig", hostId: HOME, body, summary: `re: ${body}`, priority: "urgent", nudge: false }) }));
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev-worker@laptop" },
+    body: JSON.stringify({ sourceSession: "dev-worker@laptop", destinationSession: "orch@home-rig", hostId: HOME, body, summary: `re: ${body}`, priority: "urgent", nudge: false }) }));
   expect(res.status).toBe(202);
   return ((await res.json()) as { qitemId: string }).qitemId;
 }
-const push = (env: object | undefined = LOCAL, receiver = "c4home") => as(MACHINE, () => machine.app.request("/api/queue/pull/staged/push", { method: "POST",
+const push = (env: object | undefined = LOCAL, receiver = "home") => as(MACHINE, () => machine.app.request("/api/queue/pull/staged/push", { method: "POST",
   headers: { "Content-Type": "application/json" }, body: JSON.stringify({ for: receiver }) }, env));
 /** Sets the provenance a stage recorded for its row's sender, as a stage from that kind of create would. */
 function recordProvenance(qitemId: string, carriedProvenance: string | null) {
@@ -100,8 +100,8 @@ describe("rig queue staged --push: recovering replies staged for a home the mach
       { qitemId: b, outcome: "delivered", sameIdReconciles: true, remoteQitemId: b },
     ]);
     expect(homeRows()).toEqual([
-      { qitem_id: a, source_session: `dev-worker@c4n@${MACHINE}`, destination_session: "orch@home-rig", body: "first reply", summary: "re: first reply", priority: "urgent" },
-      { qitem_id: b, source_session: `dev-worker@c4n@${MACHINE}`, destination_session: "orch@home-rig", body: "second reply", summary: "re: second reply", priority: "urgent" },
+      { qitem_id: a, source_session: `dev-worker@laptop@${MACHINE}`, destination_session: "orch@home-rig", body: "first reply", summary: "re: first reply", priority: "urgent" },
+      { qitem_id: b, source_session: `dev-worker@laptop@${MACHINE}`, destination_session: "orch@home-rig", body: "second reply", summary: "re: second reply", priority: "urgent" },
     ]);
     expect(awaiting()).toEqual([]);
     expect(getStagedPull(machine.db, a)).toMatchObject({ state: "accepted", acceptedLocalQitemId: a });
@@ -180,10 +180,10 @@ describe("rig queue staged --push: recovering replies staged for a home the mach
   });
 
   it.each([
-    ["its registry id", PAIRED_HOME, { version: 1, bindings: {} }, "c4home"],
+    ["its registry id", PAIRED_HOME, { version: 1, bindings: {} }, "home"],
     ["the host id its entry declares", PAIRED_HOME, { version: 1, bindings: {} }, HOME],
-    ["the host id this machine learned for it", { hosts: [{ id: "c4home", transport: "http", url: "http://home:7433" }], pullReceivers: [] },
-      { version: 1, bindings: { c4home: { hostId: HOME, firstObservedAt: "t", lastObservedAt: "t", observedUrl: "http://home:7433" } } }, HOME],
+    ["the host id this machine learned for it", { hosts: [{ id: "home", transport: "http", url: "http://home:7433" }], pullReceivers: [] },
+      { version: 1, bindings: { home: { hostId: HOME, firstObservedAt: "t", lastObservedAt: "t", observedUrl: "http://home:7433" } } }, HOME],
   ] as const)("--for names the receiver by %s: the rows staged under its registry id are sent", async (_case, registry, bindings, receiver) => {
     const a = await stageReply("the reply");
     machine.registry.current = registry as HostRegistry;
@@ -191,7 +191,7 @@ describe("rig queue staged --push: recovering replies staged for a home the mach
     machine.fetchImpl.current = toHome(home);
     const res = await push(LOCAL, receiver);
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ receiver: "c4home", results: [{ qitemId: a, outcome: "delivered", sameIdReconciles: true }] });
+    expect(await res.json()).toMatchObject({ receiver: "home", results: [{ qitemId: a, outcome: "delivered", sameIdReconciles: true }] });
     expect(awaiting()).toEqual([]);
     expect(homeRows()).toHaveLength(1);
   });

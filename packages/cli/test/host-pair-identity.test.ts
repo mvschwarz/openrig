@@ -51,10 +51,10 @@ describe("rig host pair learns the paired host's id", () => {
 
   it("learns the id from the paired daemon's health check and says so, with no separate doctor step", async () => {
     const { d, learned } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
-    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10"]));
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "home", "--timeout", "10"]));
     expect(r.exitCode).toBeUndefined();
-    expect(learned).toEqual([["c4home", "host-91a681c0", "http://127.0.0.1:44100"]]);
-    expect(r.out).toContain("Paired. Host 'c4home' registered");
+    expect(learned).toEqual([["home", "host-91a681c0", "http://127.0.0.1:44100"]]);
+    expect(r.out).toContain("Paired. Host 'home' registered");
     expect(r.out).toContain("Its host id: learned host identity 'host-91a681c0' (first contact)");
     expect(r.out).not.toContain("rig host doctor");
   });
@@ -64,46 +64,46 @@ describe("rig host pair learns the paired host's id", () => {
     ["the health check names no id (an older daemon)", async () => ({ status: 200, body: JSON.stringify({ ok: true }) }), "its health check named no host id"],
   ] as const)("when %s, the pairing stands and the remaining step is said", async (_case, healthz, why) => {
     const { d, learned } = deps(healthz);
-    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10"]));
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "home", "--timeout", "10"]));
     expect(r.exitCode).toBeUndefined();
     expect(learned).toEqual([]);
-    expect(fs.readFileSync(path.join(dir, "hosts.yaml"), "utf8")).toContain("id: c4home");
-    expect(r.out).toContain("Paired. Host 'c4home' registered");
+    expect(fs.readFileSync(path.join(dir, "hosts.yaml"), "utf8")).toContain("id: home");
+    expect(r.out).toContain("Paired. Host 'home' registered");
     expect(r.out).toContain(`Its host id isn't learned yet (`);
     expect(r.out).toContain(why);
-    expect(r.out).toContain("run rig host doctor c4home, so replies that name it resolve here.");
+    expect(r.out).toContain("run rig host doctor home, so replies that name it resolve here.");
   });
 
   it("an entry listed earlier that answers for the learned id keeps the replies: pairing stands and says where they go, with doctor's fix", async () => {
     const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
     d.replyRoute = () => ({ id: "oldhome", transport: "http", url: "http://10.0.0.5:7433", hostId: "host-91a681c0" }) as never;
-    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10"]));
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "home", "--timeout", "10"]));
     expect(r.exitCode).toBeUndefined();
     expect(r.out).toContain("Its host id: learned host identity 'host-91a681c0' (first contact).");
-    expect(r.out).toContain("Replies don't reach this entry yet: replies addressed @host-91a681c0 go to 'oldhome', not 'c4home'");
+    expect(r.out).toContain("Replies don't reach this entry yet: replies addressed @host-91a681c0 go to 'oldhome', not 'home'");
     expect(r.out).toContain("To fix: run rig host doctor oldhome;");
   });
 
   it("--json carries the reply route doctor reported with the learned id", async () => {
     const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
     d.replyRoute = () => ({ id: "oldhome", transport: "http", url: "http://10.0.0.5:7433", hostId: "host-91a681c0" }) as never;
-    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10", "--json"]));
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "home", "--timeout", "10", "--json"]));
     expect(JSON.parse(r.out)).toMatchObject({ ok: true, identity: { learned: true,
       replyRoute: { detail: expect.stringContaining("go to 'oldhome'"), fix: expect.stringContaining("rig host doctor oldhome") } } });
   });
 
   it("when the learned id routes to the new entry, nothing more is said", async () => {
     const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
-    d.replyRoute = () => ({ id: "c4home", transport: "http", url: "http://127.0.0.1:44100" }) as never;
-    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10"]));
-    expect(r.out).toContain("reply hints ending @host-91a681c0 now resolve to 'c4home'");
+    d.replyRoute = () => ({ id: "home", transport: "http", url: "http://127.0.0.1:44100" }) as never;
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "home", "--timeout", "10"]));
+    expect(r.out).toContain("reply hints ending @host-91a681c0 now resolve to 'home'");
     expect(r.out).not.toContain("Replies don't reach this entry yet");
     expect(r.out).not.toContain("rig host doctor");
   });
 
   it("--json carries what the identity check said", async () => {
     const { d } = deps(async () => ({ status: 200, body: JSON.stringify({ ok: true, selfHostId: "host-91a681c0" }) }));
-    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "c4home", "--timeout", "10", "--json"]));
-    expect(JSON.parse(r.out)).toMatchObject({ ok: true, entry: { id: "c4home", transport: "http" }, identity: { learned: true } });
+    const r = await capture(() => run(d, ["pair", "127.0.0.1:44100", "--id", "home", "--timeout", "10", "--json"]));
+    expect(JSON.parse(r.out)).toMatchObject({ ok: true, entry: { id: "home", transport: "http" }, identity: { learned: true } });
   });
 });
