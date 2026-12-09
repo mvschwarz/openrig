@@ -1,6 +1,6 @@
-# Offline evaluation of daemon shard balancing
+# Daemon shard-balancing pilot
 
-This is a read-only experiment for #4472. The ordinary workflow still uses Vitest's native SHA-1 split. Nothing here runs a weighted CI job, downloads other runs during a PR job, or changes the `daemon-ubuntu` check.
+The ordinary workflow still uses Vitest's native SHA-1 split and the required `daemon-ubuntu` check is unchanged. The separate [`Daemon shard pilot`](../../.github/workflows/daemon-shard-pilot.yml) workflow runs only on explicit request. It does not download other runs or need cross-run credentials in CI.
 
 ## Collect and evaluate
 
@@ -28,7 +28,28 @@ node scripts/shard-balancing/plan.mjs /tmp/daemon-discovered.json "$cache" \
   2026-12-08T23:37:00Z '<fingerprint from an accepted run>' > weighted-plan.json
 ```
 
-The planner always uses the current checkout as its reference; it falls back to native if that checkout's configuration does not match the cached evidence. To reproduce the snapshot's weighted plan, run discovery at `07f7a2bc3` and invoke `plan.mjs` by absolute path from that checkout. The plan includes source commit, cutoff, sample IDs, weights and all six lists. It is not a CI execution manifest. A future pilot would need to bind its plan digest, checkout and run/attempt to all six reports and compare each one with its assigned list. An unavailable or invalid published plan should fail rather than let individual jobs silently choose native mode.
+The offline planner always uses the current checkout as its reference; it falls back to native if that checkout's configuration does not match the cached evidence. To reproduce the snapshot's weighted plan, run discovery at `07f7a2bc3` and invoke `plan.mjs` by absolute path from that checkout. Its output is for inspection, not a CI execution manifest.
+
+## Run the opt-in Ubuntu comparison
+
+1. Collect fresh compatible records for the intended test revision, **omitting** the historical reference commit. For each compatibility fingerprint, at least three completed runs are needed. Freeze an operator-reviewed snapshot on the experiment commit only; no old snapshot is bundled with this PR:
+
+   ```sh
+   node scripts/shard-balancing/pilot.mjs snapshot "$cache" "$fingerprint" "$cutoff" \
+     > scripts/shard-balancing/pilot-history.json
+   ```
+
+2. Run the two arms **sequentially on the same commit**, keeping the snapshot unchanged. Use `workflow_dispatch` with `native` then `weighted` where the workflow is registered. On a fork before the workflow exists on its default branch, push the same pilot commit to two explicit refs (use a new suffix for each pair):
+
+   ```sh
+   git push fork "$pilot_sha:refs/heads/ci/daemon-shard-pilot/control-01"
+   # Wait for the control to finish, then:
+   git push fork "$pilot_sha:refs/heads/ci/daemon-shard-pilot/weighted-01"
+   ```
+
+   `weighted` with missing or incompatible history records a **whole-plan native fallback**. It is **not** a weighted measurement. The planner binds the inventory and six lists to the commit and run attempt; shards verify the artifact digest and environment before starting. The weighted sequencer replaces only Vitest membership. The result job checks each report against its own list and bound metadata before the existing merge/completeness/recorded-isolation checks. Start a new run instead of using GitHub's partial rerun; attempts greater than one are refused.
+
+3. Download `daemon-shard-pilot-results-attempt-1` from each run into separate directories and run `node scripts/shard-balancing/pilot.mjs compare CONTROL_DIR WEIGHTED_DIR`. This checks the same commit/environment/snapshot and exact merged file and assertion identity/status multisets. Preserve the GitHub job timestamps: compare each shard's `started_at`→`completed_at`, job spread, runner minutes including the planner and result job, and workflow creation→aggregate completion. Both pilot arms have the same validation plumbing; include the production native lane as a reference for overhead before proposing any default change.
 
 ## Recorded snapshot
 

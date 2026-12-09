@@ -1,0 +1,133 @@
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { daemonProject, nativeShards, shardCount, weightedPlan } from "./model.mjs";
+
+export const requirePilot = (condition, message) => { if (!condition) throw Error(message); };
+export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+export const sameFiles = (a, b) => JSON.stringify(a.toSorted()) === JSON.stringify(b.toSorted());
+const filePattern = /^test\/(?:[^/]+\/)*[^/]+\.test\.ts$/;
+const modes = ["native", "weighted"];
+const hex256 = /^[a-f\d]{64}$/;
+
+export function inventoryOf(rows, root) {
+  requirePilot(Array.isArray(rows), "expected Vitest discovery array");
+  const files = rows.map(({ file, projectName }) => {
+    const relative = path.relative(root, file);
+    requirePilot(filePattern.test(relative) && !relative.includes("\\") && projectName === daemonProject(relative),
+      `unexpected test path/project: ${file} (${projectName})`);
+    return relative;
+  });
+  requirePilot(files.length >= shardCount && new Set(files).size === files.length, "too few or duplicate discovered files");
+  return files.toSorted();
+}
+
+export function fingerprintFor({ version, image, node, vitest, workers, config }) {
+  return ["ubuntu-latest-x64", `ubuntu-${version}@${image}`, node, vitest, "forks", workers, config, "phase-sum-v1"].join("/");
+}
+
+export function coordinates(env) {
+  return { commit: env.GITHUB_SHA, runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT };
+}
+
+function checkCoordinates({ commit, runId, attempt }) {
+  requirePilot(/^[a-f\d]{40}$/.test(commit ?? "") && /^[1-9]\d*$/.test(runId ?? ""), "missing pilot checkout/run identity");
+  // Do not let a partial rerun pick up a stale plan or another shard's result.
+  requirePilot(attempt === "1", "pilot jobs cannot be rerun within an attempt; start a new pilot run");
+}
+
+export function preparePlan({ ids, requested, files, fingerprint, workers, snapshot, historyDigest }) {
+  checkCoordinates(ids);
+  requirePilot(modes.includes(requested), "invalid pilot mode");
+  let result = { mode: "native", shards: nativeShards(files), reason: null, trainingRuns: 0 };
+  if (requested === "weighted") {
+    if (snapshot && snapshot.fingerprint === fingerprint) {
+      requirePilot(snapshot.schema === 1 && Array.isArray(snapshot.runs) &&
+        Number.isFinite(Date.parse(snapshot.cutoff)) && Date.parse(snapshot.cutoff) <= Date.now(), "invalid pilot history snapshot");
+      result = weightedPlan(files, snapshot.runs, { cutoff: snapshot.cutoff, fingerprint, workers });
+    } else {
+      result.reason = snapshot ? "incompatible-history-snapshot" : "missing-history-snapshot";
+    }
+  }
+  const plan = { schema: 1, ...ids, requested, effective: result.mode, reason: result.reason ?? null,
+    fingerprint, historyDigest, cutoff: snapshot?.cutoff ?? null, trainingRuns: result.trainingRuns,
+    inventory: files, shards: result.shards };
+  validatePlan(plan, ids);
+  return plan;
+}
+
+export function validatePlan(plan, ids, expectedFiles = plan.inventory) {
+  checkCoordinates(ids);
+  requirePilot(plan.schema === 1 && plan.commit === ids.commit && plan.runId === ids.runId && plan.attempt === ids.attempt,
+    "plan checkout/run/attempt mismatch");
+  requirePilot(modes.includes(plan.requested) && modes.includes(plan.effective) &&
+    (plan.requested === "weighted" || plan.effective === "native") &&
+    typeof plan.fingerprint === "string" && plan.fingerprint.length > 0, "invalid plan mode or fingerprint");
+  requirePilot(plan.historyDigest === null || hex256.test(plan.historyDigest), "invalid plan history digest");
+  requirePilot(Array.isArray(plan.inventory) && plan.inventory.every((f) => typeof f === "string" && filePattern.test(f) &&
+    f.split("/").every((p) => p !== "." && p !== "..")) && sameFiles(plan.inventory, expectedFiles), "plan discovery mismatch");
+  const native = nativeShards(plan.inventory);
+  requirePilot(Array.isArray(plan.shards) && plan.shards.length === shardCount &&
+    plan.shards.every((shard) => Array.isArray(shard) && shard.length > 0) &&
+    sameFiles(plan.shards.flat(), expectedFiles), "plan is not an exact six-shard partition");
+  for (const [i, files] of plan.shards.entries()) {
+    const relevant = (f) => plan.effective === "native" || daemonProject(f) !== "parallel";
+    requirePilot(sameFiles(files.filter(relevant), native[i].filter(relevant)), `native assignment moved in shard ${i + 1}`);
+  }
+  return plan;
+}
+
+export function loadPlan(filename, digest, ids) {
+  requirePilot(typeof filename === "string" && hex256.test(digest ?? ""), "missing pilot plan path/digest");
+  const bytes = readFileSync(filename);
+  requirePilot(sha256(bytes) === digest, "pilot plan digest mismatch");
+  return validatePlan(JSON.parse(bytes), ids);
+}
+
+export function fileForEvidence(name, root) {
+  requirePilot(typeof name === "string", "missing reported file name");
+  const file = path.relative(root, name);
+  requirePilot(filePattern.test(file) && !file.includes("\\") && !file.split("/").includes(".."), `non-daemon result: ${name}`);
+  return file;
+}
+
+export function shardEvidence(plan, planDigest, index, dir, root) {
+  requirePilot(Number.isSafeInteger(index) && index >= 1 && index <= shardCount, "invalid pilot shard index");
+  const report = readFileSync(path.join(dir, `json/shard-${index}.json`));
+  const blob = readFileSync(path.join(dir, `blobs/shard-${index}.blob`));
+  const data = JSON.parse(report);
+  requirePilot(blob.length > 0 && data.success === true && Array.isArray(data.testResults) &&
+    sameFiles(data.testResults.map(({ name }) => fileForEvidence(name, root)), plan.shards[index - 1]),
+  `shard ${index} report does not match its plan or did not pass`);
+  const { commit, runId, attempt } = plan;
+  return { schema: 1, commit, runId, attempt, index, planDigest, reportDigest: sha256(report), blobDigest: sha256(blob) };
+}
+
+export function verifyEvidence(plan, digest, dir, root) {
+  for (const [folder, extension] of [["json", "json"], ["blobs", "blob"], ["meta", "json"]]) {
+    const expected = Array.from({ length: shardCount }, (_, i) => `shard-${i + 1}.${extension}`);
+    requirePilot(sameFiles(readdirSync(path.join(dir, folder)), expected), `incomplete or extra ${folder} evidence`);
+  }
+  for (let i = 1; i <= shardCount; i++) {
+    const recorded = JSON.parse(readFileSync(path.join(dir, `meta/shard-${i}.json`), "utf8"));
+    requirePilot(JSON.stringify(recorded) === JSON.stringify(shardEvidence(plan, digest, i, dir, root)),
+      `shard ${i} metadata does not match this plan, attempt, and report`);
+  }
+}
+
+const assertKey = ({ ancestorTitles, title, location, status }) => [ancestorTitles, title, location?.line, location?.column, status];
+export function compareReports(native, weighted, nativeRoot, weightedRoot) {
+  function keys(report, root) {
+    requirePilot(report?.success === true && Array.isArray(report.testResults), "paired run is not successful");
+    const files = report.testResults.map(({ name }) => fileForEvidence(name, root));
+    requirePilot(new Set(files).size === files.length, "duplicate merged report file");
+    return report.testResults.flatMap((row, i) => {
+      requirePilot(row.status === "passed" && Array.isArray(row.assertionResults), `non-passing result: ${files[i]}`);
+      const fileRow = JSON.stringify([files[i], row.status]);
+      return [fileRow, ...row.assertionResults.map((assertion) => JSON.stringify([files[i], assertKey(assertion)]))];
+    });
+  }
+  const before = keys(native, nativeRoot);
+  requirePilot(sameFiles(before, keys(weighted, weightedRoot)), "paired report identities/statuses differ");
+  return native.testResults.length;
+}

@@ -1,0 +1,143 @@
+name: Daemon shard pilot
+
+# Explicit per-pair push refs let a fork try this before the new dispatch
+# workflow exists on its default branch. No PR or default push triggers it.
+on:
+  push:
+    branches: ['ci/daemon-shard-pilot/control-*', 'ci/daemon-shard-pilot/weighted-*']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run one comparison arm only
+        required: true
+        default: native
+        type: choice
+        options: [native, weighted]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Discover the checkout and freeze one plan for this run
+        id: plan
+        env:
+          PILOT_MODE: ${{ inputs.mode || (startsWith(github.ref_name, 'ci/daemon-shard-pilot/weighted-') && 'weighted' || 'native') }}
+        run: |
+          set -euo pipefail
+          mkdir -p daemon-shard-pilot-input
+          (cd packages/daemon && ../../node_modules/.bin/vitest list --filesOnly --json) > "$RUNNER_TEMP/daemon-files.json"
+          node scripts/shard-balancing/pilot.mjs prepare "$RUNNER_TEMP/daemon-files.json" \
+            scripts/shard-balancing/pilot-history.json > daemon-shard-pilot-input/plan.json
+          sum=$(sha256sum daemon-shard-pilot-input/plan.json)
+          echo "digest=${sum%% *}" >> "$GITHUB_OUTPUT"
+          jq -r '"Requested: \(.requested); effective: \(.effective); reason: \(.reason // "none"); training runs: \(.trainingRuns)"' \
+            daemon-shard-pilot-input/plan.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daemon-shard-pilot-plan-attempt-${{ github.run_attempt }}
+          path: daemon-shard-pilot-input/plan.json
+          if-no-files-found: error
+
+  shards:
+    name: daemon-shard-pilot (shard ${{ matrix.shard }}/6)
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the real terminal
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes tmux
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: daemon-shard-pilot-plan-attempt-${{ github.run_attempt }}
+          path: daemon-shard-pilot-input/
+      - name: Run the planned shard without ambient credentials or external network
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          PILOT_PLAN_PATH: ${{ github.workspace }}/daemon-shard-pilot-input/plan.json
+          PILOT_PLAN_SHA256: ${{ needs.plan.outputs.digest }}
+        run: bash scripts/shard-balancing/run-pilot-shard.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: daemon-shard-pilot-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: daemon-shard-pilot-out/
+          if-no-files-found: error
+
+  result:
+    name: daemon-shard-pilot-results
+    needs: [plan, shards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: daemon-shard-pilot-plan-attempt-${{ github.run_attempt }}
+          path: daemon-shard-pilot-results/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: daemon-shard-pilot-shard-*-attempt-${{ github.run_attempt }}
+          merge-multiple: true
+          path: daemon-shard-pilot-evidence/
+      - name: Verify actual assignment, merge and retain the normal integrity and isolation checks
+        env:
+          PILOT_PLAN_PATH: ${{ github.workspace }}/daemon-shard-pilot-results/plan.json
+          PILOT_PLAN_SHA256: ${{ needs.plan.outputs.digest }}
+        run: |
+          set -euo pipefail
+          node scripts/shard-balancing/pilot.mjs verify daemon-shard-pilot-evidence daemon-shard-pilot-results \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          root="$PWD"
+          (cd packages/daemon && "$root/node_modules/.bin/vitest" run \
+            --mergeReports="$root/daemon-shard-pilot-evidence/blobs" --reporter=json \
+            --outputFile.json="$root/daemon-shard-pilot-results/vitest.json")
+          node scripts/ci-shard-completeness.mjs \
+            --package-dir "$root/packages/daemon" --shard-count 6 \
+            --merged "$root/daemon-shard-pilot-results/vitest.json" \
+            --shards-dir "$root/daemon-shard-pilot-evidence/json" \
+            --blobs-dir "$root/daemon-shard-pilot-evidence/blobs" \
+            --isolated-file test/ps-summary-stall-red.test.ts \
+            --isolated-file test/runner-conformance-beat.test.ts \
+            --out "$root/daemon-shard-pilot-results/completeness.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daemon-shard-pilot-results-attempt-${{ github.run_attempt }}
+          path: daemon-shard-pilot-results/
+          if-no-files-found: error

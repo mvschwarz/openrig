@@ -9,6 +9,7 @@ import { stripVTControlCharacters, promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { verifyShardCompleteness } from "../ci-shard-completeness.mjs";
 import { daemonProject, evaluateHistory, nativeShards, shardCount, timingFiles } from "./model.mjs";
+import { fingerprintFor } from "./pilot-contract.mjs";
 
 const repository = "mvschwarz/openrig";
 const upstream = `https://github.com/${repository}.git`;
@@ -159,7 +160,8 @@ async function verifyRun(run, cache, localConfig) {
     need(verdict.ok, `recomputed completeness failed: ${verdict.errors[0]}`);
     const wallSeconds = shardJobs.map((j) => (Date.parse(j.completed_at) - Date.parse(j.started_at)) / 1000);
     need(wallSeconds.every((n) => n > 0) && Date.parse(agg.completed_at) > Date.parse(run.created_at), "invalid job times");
-    const fingerprint = ["ubuntu-latest-x64", runner, node, vitest, "forks", workers, localConfig, "phase-sum-v1"].join("/");
+    const [version, image] = runner.slice("ubuntu-".length).split("@");
+    const fingerprint = fingerprintFor({ version, image, node, vitest, workers, config: localConfig });
     const data = { schema: 1, runId: run.id, createdAt: run.created_at, completedAt: agg.completed_at, commit,
       fingerprint, localConfig, workers, artifacts: artifactKey, wallSeconds, costs: shards.flatMap((s) => s.costs) };
     const temp = `${file}.${process.pid}.tmp`;
@@ -203,7 +205,7 @@ async function main([from, through, cacheDir, reference = "HEAD", ...extra]) {
   console.log(JSON.stringify({ from, through, referenceCommit, successfulWorkflowRuns: all.length, candidates: candidates.length,
     accepted: good.map(({ runId, commit, fingerprint }) => ({ runId, commit, fingerprint })).sort((a, b) => a.runId - b.runId),
     rejected: rejected.sort((a, b) => a.runId - b.runId), ...result }, null, 2));
-  if (!result.scores.length) process.exitCode = 1;
+  if (!good.length) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
