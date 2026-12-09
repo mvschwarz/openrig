@@ -1008,8 +1008,9 @@ export interface NodeInventoryEntry {
   latestErrorStage?: string | null;
   /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
   sessionStartedAt?: string | null;
-  /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): Core holds its startup
-   *  context for that. The route still checks the seat is ready (signed in) first. Null when no startup is owed. */
+  /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the seat still has its
+   *  managed terminal on a session that hasn't ended, and Core holds its startup context for that. The route still checks the seat is
+   *  ready (signed in) first. Null when no startup is owed. */
   startupContinuable?: boolean | null;
   /** Why not, when startupContinuable is false. */
   startupContinuableReason?: string;

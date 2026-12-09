@@ -157,9 +157,13 @@ describe("PsProjectionService", () => {
   // session's error from this one's by when the current session began.
   it("says whether the current session's owed startup can be continued, why not, and when the session began", () => {
     const rigId = seedRig("continue");
-    const [owed, kept, ready, relaunched] = ["owed", "kept", "ready", "relaunched"].map((id) => seedNode(rigId, id));
+    const [owed, kept, ready, relaunched, stopped, unbound] = ["owed", "kept", "ready", "relaunched", "stopped", "unbound"].map((id) => seedNode(rigId, id));
     const bus = new EventBus(db);
     const attention = (id: string) => db.prepare("UPDATE sessions SET startup_status = 'attention_required' WHERE id = ?").run(id);
+    // The seat's managed terminal, which the continue route needs first (a binding with a tmux session).
+    const bind = (nodeId: string) => db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES (?, ?, ?, '%1')")
+      .run(`bind-${nodeId}`, nodeId, `tmux-${nodeId}`);
+    for (const nodeId of [owed!, kept!, relaunched!, unbound!]) bind(nodeId);
     const owedSession = seedSession(owed!, "running", "2026-12-09 14:40:01"); attention(owedSession);
     bus.emit({ type: "node.startup_failed", rigId, nodeId: owed!, error: "refused", sessionId: owedSession, stage: "post_delivery_readiness", freshContextPending: true });
     const keptSession = seedSession(kept!, "running"); attention(keptSession);
@@ -171,6 +175,13 @@ describe("PsProjectionService", () => {
     bus.emit({ type: "node.startup_failed", rigId, nodeId: relaunched!, error: "refused", sessionId: earlier, stage: "post_delivery_readiness", freshContextPending: true });
     db.prepare("UPDATE sessions SET status = 'exited' WHERE id = ?").run(earlier);
     attention(seedSession(relaunched!, "running", "2026-12-09 14:44:00"));
+    // Refused at sign-in, then stopped (rig seat stop exits the session and removes its binding), or cleaned (the binding removed):
+    // the startup record stays as it was, and the continue route refuses both, so neither reads as continuable.
+    const stoppedSession = seedSession(stopped!, "exited"); attention(stoppedSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: stopped!, error: "refused", sessionId: stoppedSession, stage: "post_delivery_readiness", freshContextPending: true });
+    const unboundSession = seedSession(unbound!, "running"); attention(unboundSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: unbound!, error: "refused", sessionId: unboundSession, stage: "post_delivery_readiness", freshContextPending: true });
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(unbound!);
 
     const inventory = getNodeInventory(db, rigId);
     const node = (id: string) => inventory.find((entry) => entry.logicalId === id)!;
@@ -180,6 +191,9 @@ describe("PsProjectionService", () => {
     expect(node("ready")).toMatchObject({ startupContinuable: null });
     expect(node("relaunched")).toMatchObject({ startupContinuable: false, startupContinuableReason: "this session has no startup failure of its own on record",
       sessionStartedAt: "2026-12-09T14:44:00.000Z" });
+    const ended = "the seat's session has ended, so there's no startup to continue; launch the seat to start it again";
+    expect(node("stopped")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
+    expect(node("unbound")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
   });
 
   // T1: All nodes running -> status: running
