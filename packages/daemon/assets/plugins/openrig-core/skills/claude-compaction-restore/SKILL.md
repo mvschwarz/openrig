@@ -61,9 +61,12 @@ how far down the list they go.
 
 The tiers are **real context added by the restore**, on top of what the compaction summary leaves (about 60k).
 All budgets and ranked-list targets in this skill use a 1M-token reference window. Scale them from the
-**effective compaction window**, the smaller of the model's context window and the configured compaction
-threshold: default and high-context reads are about 10% and 20% of that window. For example, a seat that
-compacts at 750k gets about **75k / 150k added reads**, plus its inherited summary, even if the model reports 1M.
+**effective compaction window**: the token budget at which Claude or OpenRig starts compaction, whichever
+comes first, capped by the model's context window. Default and high-context reads are about 10% and 20%
+of that budget, plus the inherited summary. For example, if OpenRig's managed threshold is 80% of Claude's
+750k auto-compaction window, use 600k: about **60k / 120k added reads**. If compaction starts at 750k instead,
+use about **75k / 150k**, even if the model reports 1M. Apply a managed percentage to the window its usage
+reading measures, not automatically to the model maximum.
 Scale the bytes ÷ 4 targets by the same factor. File size is a poor guide to that cost: in OpenRig's own runs,
 real context grew 1.7 to 2 times the bytes ÷ 4 estimate,
 because of line numbers on reads, tool output and your own reasoning. So rank to about **50k of bytes ÷ 4 for
