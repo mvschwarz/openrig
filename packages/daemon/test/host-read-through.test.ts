@@ -89,6 +89,9 @@ function withBearerEnv<T>(fn: () => Promise<T>): Promise<T> {
 describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", () => {
   it("matches every allowlisted screen read", () => {
     const positives = [
+      "/api/files/roots", // a paired machine's shared folders, read only
+      "/api/files/list",
+      "/api/files/read",
       "/api/rigs/summary",
       "/api/rigs/factory-fleet/graph",
       "/api/rigs/factory-fleet/nodes",
@@ -118,7 +121,10 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/qitem-123/lineage",
       "/api/queue/sse", // the queue's other single-segment GETs (READ_THROUGH_EXCLUDED)
       "/api/queue/whoami",
-      "/api/files/roots", // local FS discovery
+      "/api/files/asset", // raw bytes — text transport only (the shared-folder reads cross; see below)
+      "/api/files/write", // a write (and refused by the method tooth besides)
+      "/api/files/read/extra", // strict shape: the three reads exactly
+      "/api/files", // the bare prefix is not a read
       "/api/slices/x/proof-asset/img.png", // binary — text transport only
       "/api/specs/library/active-lens/review/extra", // shape mismatch
       "/api/config",
@@ -172,8 +178,74 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
       "/api/rigs/:rigId/nodes/:logicalId/native-sessions", // a paired seat's earlier conversations
       "/api/sessions/:sessionName/generation-record-session", // one earlier session's raw record (terminal-class)
+      "/api/files/roots", // a paired machine's shared folders, read only
+      "/api/files/list",
+      "/api/files/read",
     ]);
   });
+});
+
+// A paired machine's shared folders: roots, a folder's entries and a text file
+// cross the edge; the origin's own allowlist and path checks answer each read
+// verbatim. Writes and raw bytes never cross.
+describe("hostReadThrough — a paired machine's shared folders", () => {
+  it("forwards a file read with its query, answered by the origin", () =>
+    withBearerEnv(async () => {
+      const body = { root: "work", path: "notes/plan.md", content: "# plan", binary: false, truncated: false };
+      const { app, fetchCalls, localHits } = makeApp({
+        fetchResponse: () => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } }),
+      });
+      const res = await app.request("/api/files/read?root=work&path=notes%2Fplan.md&host=vps-a");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(body);
+      expect(fetchCalls.map((call) => call.url)).toEqual(["http://vps-a:7433/api/files/read?root=work&path=notes%2Fplan.md"]);
+      expect(localHits).toHaveLength(0);
+    }));
+
+  it("the origin stays the authority: its own refusal of a path outside its roots comes back verbatim", () =>
+    withBearerEnv(async () => {
+      const refusal = { error: "path_escape", message: "path resolves outside the allowlisted root" };
+      const { app } = makeApp({
+        fetchResponse: () => new Response(JSON.stringify(refusal), { status: 400, headers: { "Content-Type": "application/json" } }),
+      });
+      const res = await app.request("/api/files/read?root=work&path=..%2F..%2Fetc%2Fpasswd&host=vps-a");
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual(refusal);
+    }));
+
+  it("an origin sharing no folders: its own empty roots and hint, verbatim", () =>
+    withBearerEnv(async () => {
+      const none = { roots: [], hint: "No allowlist roots configured. Set OPENRIG_FILES_ALLOWLIST=name1:/abs/path,name2:/abs/path and restart the daemon." };
+      const { app, fetchCalls } = makeApp({
+        fetchResponse: () => new Response(JSON.stringify(none), { status: 200, headers: { "Content-Type": "application/json" } }),
+      });
+      const roots = await app.request("/api/files/roots?host=vps-a");
+      expect(roots.status).toBe(200);
+      expect(await roots.json()).toEqual(none);
+      expect((await app.request("/api/files/list?root=work&path=&host=vps-a")).status).toBe(200);
+      expect(fetchCalls.map((call) => call.url)).toEqual(["http://vps-a:7433/api/files/roots", "http://vps-a:7433/api/files/list?root=work&path="]);
+    }));
+
+  it("a read near the origin's 1 MB cap passes through whole", () =>
+    withBearerEnv(async () => {
+      const text = JSON.stringify({ root: "work", path: "big.log", content: "x".repeat(1_000_000), truncated: false });
+      const { app } = makeApp({ fetchResponse: () => new Response(text, { status: 200, headers: { "Content-Type": "application/json" } }) });
+      const res = await app.request("/api/files/read?root=work&path=big.log&host=vps-a");
+      expect(res.status).toBe(200);
+      expect((await res.text()).length).toBe(text.length);
+    }));
+
+  it("a write never crosses (405 cross_host_write_refused) and raw bytes never cross (asset: 403), before any dial", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp();
+      const write = await app.request("/api/files/write?host=vps-a", { method: "POST", body: "{}", headers: { "Content-Type": "application/json" } });
+      expect(write.status).toBe(405);
+      expect(await write.json()).toMatchObject({ error: "cross_host_write_refused" });
+      const asset = await app.request("/api/files/asset?root=work&path=a.png&host=vps-a");
+      expect(asset.status).toBe(403);
+      expect(await asset.json()).toMatchObject({ error: "read_through_path_not_allowed" });
+      expect(fetchCalls).toHaveLength(0);
+    }));
 });
 
 // A paired seat's history reads cross the edge, and the raw record keeps
