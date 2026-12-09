@@ -2026,7 +2026,7 @@ describe("ClaudeCompactionEnforcer", () => {
         mkdirSync(packetDir, { recursive: true });
         for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md"]) writeFileSync(join(packetDir, f), "x\n");   // what the writer publishes before its summary
         writeFileSync(join(packetDir, "restore-instructions.md"), "restore me\n");
-        writeFileSync(join(packetDir, "restore-summary.json"), `${JSON.stringify({ sessionId: "sid-1" })}\n`);
+        writeFileSync(join(packetDir, "restore-summary.json"), `${JSON.stringify({ sessionId: "sid-1", records: 1 })}\n`);
         mkdirSync(join(claimHome, "compaction", "packet-jobs"), { recursive: true });
         mkdirSync(join(claimHome, "compaction", "restore-pending"), { recursive: true });
         writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.result.json`),

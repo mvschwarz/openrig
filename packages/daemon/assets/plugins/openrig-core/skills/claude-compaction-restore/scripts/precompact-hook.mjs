@@ -162,7 +162,7 @@ function restoreMarker(input, parsed, restoreInstruction, customMessage, jobId) 
     createdAt: nowIso(),
     sessionName: process.env.OPENRIG_SESSION_NAME || process.env.RIGGED_SESSION_NAME || null,
     sessionId: input.session_id || input.sessionId || null,
-    transcriptPath: parsed.jsonlPath || input.transcript_path || null,
+    transcriptPath: input.transcript_path || null,
     cwd: input.cwd || null,
     outputDir: parsed.outputDir,
     restoreInstruction,

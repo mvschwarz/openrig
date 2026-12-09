@@ -881,6 +881,13 @@ fs.createReadStream = (target, ...args) => {
     const result = JSON.parse(readFileSync(join(jobsDir(), names("result.json")[0]!), "utf8"));
     expect(readFileSync(join(result.outputDir, "transcript-narrative.txt"), "utf8")).toContain("original turn");
     expect(readFileSync(join(result.outputDir, "transcript-narrative.txt"), "utf8")).not.toContain("later turn");
+    // The writer's discovered source belongs to the result/keep record, not the hook event's identity.
+    const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit", transcript_path: undefined });
+    expect(bridge.status).toBe(0);
+    expect(bridge.stdout.trim()).not.toBe("");
+    expect(bridgeContextOf(bridge.stdout)).toContain(`Restore packet: ${result.outputDir}`);
+    const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
+    expect(marker.transcriptPath).toBeNull();
   });
 
   it("the bridge takes a claim before it hands over the path, and tells the agent how to release exactly that claim", async () => {
