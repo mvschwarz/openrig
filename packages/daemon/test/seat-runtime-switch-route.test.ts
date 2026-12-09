@@ -83,6 +83,22 @@ describe("the runtime switch routes", () => {
     });
   });
 
+  // #4692 r3: another seat's tmux session can hold this seat's dotted logical-id spelling, and seat status then finds that seat by
+  // that name, as delivery does. The recovery direction names this seat by its address, which no other seat can hold.
+  it("the recovery direction recovers the switching seat, even when another seat's tmux session holds its dotted spelling", async () => {
+    const other = setup.rigRepo.addNode(setup.rigRepo.findRigsByName("seat-rig")[0]!.id, "other.seat", { runtime: "codex", cwd: "/work" }).id;
+    const session = setup.sessionRegistry.registerSession(other, "dev.impl@seat-rig");
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateBinding(other, { attachmentType: "tmux", tmuxSession: "dev.impl@seat-rig", tmuxPane: "%1" });
+    openSwitch();
+    const pending = await post(`set-runtime/${encodeURIComponent(SEAT)}`, { runtime: "claude-code", reason: "Codex limit", dryRun: true });
+    expect(pending.body).toMatchObject({ ok: false, code: "runtime_switch_pending", switchId: "sw1" });
+    const ref = /rig seat set-runtime (\S+) --recover/.exec(JSON.stringify(pending.body))?.[1];
+    expect(ref).toBe(SEAT);
+    const recovered = await post(`set-runtime/${encodeURIComponent(ref!)}/recover`, {});
+    expect(recovered.body).toMatchObject({ switchId: "sw1" });
+  });
+
   it("the seat's status says whether it is switching, and until when", async () => {
     const read = async () => (await (await setup.app.request(`/api/seat/status/${encodeURIComponent(SEAT)}`)).json()) as { runtimeSwitch?: unknown };
     expect((await read()).runtimeSwitch).toBeUndefined();
