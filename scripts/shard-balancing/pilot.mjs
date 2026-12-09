@@ -5,8 +5,8 @@ import { readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
 import path from "node:path";
 import { version } from "vitest/node";
 import { hashedConfig } from "./history.mjs";
-import { compareReports, coordinates, fingerprintFor, inventoryOf, loadPlan, preparePlan, requirePilot,
-  sameFiles, sha256, shardEvidence, verifyEvidence } from "./pilot-contract.mjs";
+import { compareReports, coordinates, fingerprintFor, inventoryOf, loadPlan, measurePilotRun,
+  preparePlan, requirePilot, sameFiles, sha256, shardEvidence, verifyEvidence } from "./pilot-contract.mjs";
 
 const root = realpathSync("packages/daemon");
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" });
@@ -47,7 +47,7 @@ function snapshots(cache, fingerprint, cutoff) {
     ({ runId, completedAt, fingerprint, commit, artifacts, workers, costs }) => ({ runId, completedAt, fingerprint, commit, artifacts, workers, costs })) };
 }
 
-function compare(nativeDir, weightedDir) {
+function compare(nativeDir, weightedDir, repository) {
   const a = json(path.join(nativeDir, "plan.json"));
   const b = json(path.join(weightedDir, "plan.json"));
   requirePilot(a.schema === 1 && b.schema === 1 && a.requested === "native" && a.effective === "native" &&
@@ -60,7 +60,18 @@ function compare(nativeDir, weightedDir) {
   // GitHub names the checkout path after the fork repository, which may be renamed.
   const roots = [nativeDir, weightedDir].map((dir) => json(path.join(dir, "runner.json")).packageRoot ?? ubuntuRoot);
   const count = compareReports(json(path.join(nativeDir, "vitest.json")), json(path.join(weightedDir, "vitest.json")), ...roots);
-  console.log(format({ commit: a.commit, native: a.runId, weighted: b.runId, files: count, sameAssertionRows: true }).trimEnd());
+  const result = { commit: a.commit, native: a.runId, weighted: b.runId, files: count, sameAssertionRows: true };
+  if (repository) {
+    requirePilot(/^[\w.-]+\/[\w.-]+$/.test(repository), "expected a GitHub OWNER/REPO");
+    const get = (endpoint) => JSON.parse(execFileSync("gh", ["api", `repos/${repository}/${endpoint}`], { encoding: "utf8" }));
+    const timing = (plan) => {
+      const run = `actions/runs/${plan.runId}`;
+      const { jobs } = get(`${run}/attempts/1/jobs?per_page=100`);
+      return measurePilotRun(plan, get(run), jobs);
+    };
+    result.measured = { native: timing(a), weighted: timing(b) };
+  }
+  console.log(format(result).trimEnd());
 }
 
 async function main([command, ...args]) {
@@ -91,10 +102,10 @@ async function main([command, ...args]) {
     verifyEvidence(plan, process.env.PILOT_PLAN_SHA256, dir, root);
     writeFileSync(path.join(resultDir, "runner.json"), format({ packageRoot: root }));
     console.log(`Verified six same-attempt artifacts for ${plan.requested} -> ${plan.effective}${plan.reason ? ` (${plan.reason})` : ""}`);
-  } else if (command === "compare" && args.length === 2) {
+  } else if (command === "compare" && [2, 3].includes(args.length)) {
     compare(...args);
   } else {
-    throw Error("usage: pilot.mjs snapshot CACHE FINGERPRINT CUTOFF | prepare INVENTORY SNAPSHOT | mode | attest INDEX DIR | verify DIR RESULTS | compare CONTROL WEIGHTED");
+    throw Error("usage: pilot.mjs snapshot CACHE FINGERPRINT CUTOFF | prepare INVENTORY SNAPSHOT | mode | attest INDEX DIR | verify DIR RESULTS | compare CONTROL WEIGHTED [OWNER/REPO]");
   }
 }
 

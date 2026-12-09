@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { compareReports, inventoryOf, loadPlan, preparePlan, sameFiles, sha256, shardEvidence,
+import { compareReports, inventoryOf, loadPlan, measurePilotRun, preparePlan, sameFiles, sha256, shardEvidence,
   validatePlan, verifyEvidence } from "./shard-balancing/pilot-contract.mjs";
 import { daemonProject, nativeShards, timingFiles, tmuxFiles } from "./shard-balancing/model.mjs";
 
@@ -65,6 +65,22 @@ test("separate pilot is explicitly triggered and the normal workflow does not ca
   const sandbox = readFileSync(path.join(repo, "scripts/shard-balancing/run-pilot-shard.sh"), "utf8");
   assert.match(sandbox, /sudo unshare --net/);
   assert.match(sandbox, /runuser -u .* -- env -i /);
+});
+
+test("measured times include planning, queueing and aggregation without accepting unrelated jobs", () => {
+  const origin = Date.parse("2026-12-08T12:00:00Z");
+  const at = (seconds) => new Date(origin + seconds * 1000).toISOString();
+  const run = { id: 12, head_sha: ids.commit, run_attempt: 1, name: "Daemon shard pilot", conclusion: "success", created_at: at(0) };
+  const job = (name, start, end) => ({ name, started_at: at(start), completed_at: at(end), conclusion: "success", run_attempt: 1 });
+  const jobs = [job("plan", 10, 20), ...[50, 72, 60, 61, 62, 55].map((s, i) => job(`daemon-shard-pilot (shard ${i + 1}/6)`, 25, 25 + s)),
+    job("daemon-shard-pilot-results", 110, 120)];
+  const result = measurePilotRun(ids, run, jobs);
+  assert.equal(result.laneSeconds, 120);
+  assert.equal(result.slowestShardSeconds, 72);
+  assert.equal(result.spreadSeconds, 22);
+  assert.equal(result.runnerMinutes, 380 / 60);
+  assert.equal(result.roundedRunnerMinutes, 11);
+  assert.throws(() => measurePilotRun(ids, run, jobs.slice(1)), /missing or unsuccessful/);
 });
 
 test("real Vitest: native and weighted execute the identical fixture exactly as planned", { timeout: 60_000 }, (t) => {

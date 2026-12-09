@@ -131,3 +131,22 @@ export function compareReports(native, weighted, nativeRoot, weightedRoot) {
   requirePilot(sameFiles(before, keys(weighted, weightedRoot)), "paired report identities/statuses differ");
   return native.testResults.length;
 }
+
+export function measurePilotRun(plan, run, jobs) {
+  requirePilot(String(run.id) === plan.runId && run.head_sha === plan.commit && run.run_attempt === 1 &&
+    run.name === "Daemon shard pilot" && run.conclusion === "success", "not a matching successful pilot run");
+  const shardNames = Array.from({ length: shardCount }, (_, i) => `daemon-shard-pilot (shard ${i + 1}/${shardCount})`);
+  const expected = ["plan", ...shardNames, "daemon-shard-pilot-results"];
+  requirePilot(sameFiles(jobs.map((j) => j.name), expected) && jobs.every((j) => j.conclusion === "success" && j.run_attempt === 1),
+    "missing or unsuccessful pilot jobs");
+  const byName = new Map(jobs.map((j) => [j.name, j]));
+  const duration = (j) => (Date.parse(j.completed_at) - Date.parse(j.started_at)) / 1000;
+  const jobSeconds = jobs.map(duration);
+  const shardSeconds = shardNames.map((name) => duration(byName.get(name)));
+  const laneSeconds = (Date.parse(byName.get("daemon-shard-pilot-results").completed_at) - Date.parse(run.created_at)) / 1000;
+  requirePilot(jobSeconds.every((s) => Number.isFinite(s) && s > 0) && Number.isFinite(laneSeconds) && laneSeconds > 0,
+    "invalid pilot job timestamps");
+  return { shardSeconds, slowestShardSeconds: Math.max(...shardSeconds), spreadSeconds: Math.max(...shardSeconds) - Math.min(...shardSeconds),
+    laneSeconds, runnerMinutes: jobSeconds.reduce((a, b) => a + b, 0) / 60,
+    roundedRunnerMinutes: jobSeconds.reduce((a, b) => a + Math.ceil(b / 60), 0) };
+}
