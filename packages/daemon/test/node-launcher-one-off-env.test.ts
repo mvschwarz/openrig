@@ -4,6 +4,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { TmuxOptionDefaultsApplier } from "../src/domain/tmux-option-defaults.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
@@ -165,6 +166,34 @@ describe("NodeLauncher: a one-off --env stays with the first pane", () => {
     expect(result.warnings?.join("\n")).not.toContain("one-off-secret");
     expect(sessionRegistry.getSessionsForRig(rig.id)).toHaveLength(0);
     expect(rigRepo.getRig(rig.id)!.nodes[0]!.binding).toBeNull();
+  });
+
+  it.each(["removed", "left running"] as const)("a database failure keeps the tmux server-option warning when the new session is %s", async (cleanup) => {
+    const { rig } = seed();
+    if (cleanup === "left running") killSession.mockResolvedValue({ ok: false, code: "guard_target_unknown", message: "Session left running" });
+    const sessionRegistry = new SessionRegistry(db);
+    vi.spyOn(sessionRegistry, "registerSession").mockImplementation(() => { throw new Error("disk full"); });
+    const tmux = {
+      createSession: async () => ({ ok: true as const }),
+      setSessionOption: async (_s: string, option: string) => option === "mouse"
+        ? { ok: false as const, code: "tmux_error", message: "mouse refused" } : { ok: true as const },
+      setServerOption: async (option: string) => option === "set-clipboard"
+        ? { ok: false as const, code: "tmux_error", message: "clipboard refused" } : { ok: true as const },
+      // Another seat's session stays on the same tmux server after this one is removed.
+      killSession, listPanes: async () => [], listSessions: async () => [{ name: "r01-other" }], hasSession: async () => false,
+    } as unknown as TmuxAdapter;
+    const tmuxOptionDefaults = new TmuxOptionDefaultsApplier({ tmuxAdapter: tmux, platform: "linux", hasCommand: () => false });
+    const result = await new NodeLauncher({
+      db, rigRepo, sessionRegistry, eventBus: new EventBus(db), tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/home" },
+      tmuxOptionDefaults,
+    }).launchNode(rig.id, "dev1-impl");
+    expect(result).toMatchObject({ ok: false, code: "db_error" });
+    expect(killSession).toHaveBeenCalledExactlyOnceWith("r01-dev1-impl");
+    // Only a confirmed removal drops the warning about the removed session's own option.
+    expect(result.warnings).toEqual([
+      ...(cleanup === "removed" ? [] : ['tmux "mouse" option not set for r01-dev1-impl: mouse refused']),
+      'tmux "set-clipboard" server option not set: clipboard refused',
+    ]);
   });
 
   it("a selection change before terminal creation reports the folder note without creating a session", async () => {

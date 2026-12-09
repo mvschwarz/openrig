@@ -636,16 +636,16 @@ describe("NodeLauncher", () => {
   describe("tmux option defaults (OPR.0.4.6.02 S1)", () => {
     it("applies option defaults to the created session and folds applier warnings", async () => {
       const { rig } = seedRigWithNode();
-      const applyToFreshSession = vi.fn(async () => ['tmux "mouse" option not set for r01-dev1-impl: boom']);
-      const applier = { applyToFreshSession } as unknown as TmuxOptionDefaultsApplier;
+      const applyToFreshSessionByScope = vi.fn(async () => ({ session: ['tmux "mouse" option not set for r01-dev1-impl: boom'], server: [] }));
+      const applier = { applyToFreshSessionByScope } as unknown as TmuxOptionDefaultsApplier;
 
       const result = await createLauncher(undefined, undefined, applier).launchNode(rig.id, "dev1-impl");
 
       expect(result.ok).toBe(true);
       if (!result.ok) throw new Error("expected ok");
       // Applied exactly once, to the just-created session name (never a pre-existing one).
-      expect(applyToFreshSession).toHaveBeenCalledTimes(1);
-      expect(applyToFreshSession).toHaveBeenCalledWith(result.sessionName);
+      expect(applyToFreshSessionByScope).toHaveBeenCalledTimes(1);
+      expect(applyToFreshSessionByScope).toHaveBeenCalledWith(result.sessionName);
       // The applier's non-fatal warnings ride the launch result.
       expect(result.warnings).toContain('tmux "mouse" option not set for r01-dev1-impl: boom');
     });

@@ -68,6 +68,16 @@ export class TmuxOptionDefaultsApplier {
    * over a cosmetic option).
    */
   async applyToFreshSession(sessionName: string): Promise<string[]> {
+    const { session, server } = await this.applyToFreshSessionByScope(sessionName);
+    return [...session, ...server];
+  }
+
+  /**
+   * #4372: the same apply, with its warnings split by what they are about: `session` for the options set on
+   * `sessionName` alone, `server` for the server-scope defaults, which outlive that session. A launch that then
+   * removes the session keeps the `server` ones: the memo means a later launch won't report them again.
+   */
+  async applyToFreshSessionByScope(sessionName: string): Promise<{ session: string[]; server: string[] }> {
     const warnings: string[] = [];
 
     const mouse = await this.tmuxAdapter.setSessionOption(sessionName, "mouse", "on");
@@ -92,8 +102,9 @@ export class TmuxOptionDefaultsApplier {
       warnings.push(`tmux "detach-on-destroy" option not set for ${sessionName}: ${detach.message}`);
     }
 
-    await this.ensureServerDefaults(warnings);
-    return warnings;
+    const server: string[] = [];
+    await this.ensureServerDefaults(server);
+    return { session: warnings, server };
   }
 
   /**

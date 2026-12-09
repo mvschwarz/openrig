@@ -327,8 +327,11 @@ export class NodeLauncher {
     // + set-clipboard/copy-command server-scope). Touches only this new
     // session, never an existing one (BR-1 never-retro). Option-set failures
     // come back as non-fatal launch warnings.
+    const serverOptionNotes: string[] = [];
     if (this.tmuxOptionDefaults && !opts?.keepPane) {
-      launchWarnings.push(...(await this.tmuxOptionDefaults.applyToFreshSession(sessionName)));
+      const optionWarnings = await this.tmuxOptionDefaults.applyToFreshSessionByScope(sessionName);
+      serverOptionNotes.push(...optionWarnings.server);
+      launchWarnings.push(...optionWarnings.session, ...serverOptionNotes);
     }
 
     // 3b. Start transcript rotation (V1 pre-release CLI/daemon Item 1:
@@ -407,8 +410,9 @@ export class NodeLauncher {
         code: "db_error",
         message: err instanceof Error ? err.message : String(err),
         // #3870: a kept pane stays, and a new session may survive failed cleanup. Only confirmed removal makes its
-        // session-specific warnings irrelevant (#4372).
-        ...failedLaunchWarnings({ warnings: sessionRemoved ? [...coreCopyNotes, ...cwdNotes, ...transcriptNotes] : launchWarnings }),
+        // session-specific warnings irrelevant (#4372); the tmux server, and its server-option warnings, outlive it.
+        ...failedLaunchWarnings({ warnings: sessionRemoved
+          ? [...coreCopyNotes, ...cwdNotes, ...serverOptionNotes, ...transcriptNotes] : launchWarnings }),
       };
     }
 
