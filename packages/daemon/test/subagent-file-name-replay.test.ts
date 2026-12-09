@@ -79,6 +79,43 @@ async function launchedCollidingPair(overrides: Record<string, string> = {}) {
 }
 
 describe("a colliding subagent pair's file names survive the saved startup context (#4352)", () => {
+  it.each(["renamed aliases", "one source with two destinations", "two sources with one destination"])(
+    "projects each source/destination group independently: %s", async scenario => {
+      const stock = "---\nname: rev\ndescription: stock\n---\nStock body\n";
+      const wrapper = "---\nname: rev\ndescription: wrapper\n---\nWrapper body\n";
+      const f = await launchedCollidingPair({
+        [`${root}/stock/agents/rev.md`]: stock, [`${root}/agent/other/rev.md`]: wrapper,
+      });
+      const lifecycle = new SeatLifecycleService({ ...f, db: f.db, tmuxAdapter: f.tmux });
+      const context = lifecycle.readStartupContext(f.node.id, root);
+      if (!context.ok) throw new Error(JSON.stringify(context));
+      const stockEntry = context.context.plan.entries.find(e => e.absolutePath === `${root}/stock/agents/rev.md`);
+      const wrapperEntry = context.context.plan.entries.find(e => e.absolutePath === `${root}/agent/other/rev.md`);
+      if (!stockEntry || !wrapperEntry) throw new Error("The real launch did not preserve both source entries");
+      const entries = scenario === "one source with two destinations"
+        ? [{ ...stockEntry, fileName: "one.md" }, { ...stockEntry, effectiveId: "second", fileName: "two.md" }]
+        : scenario === "two sources with one destination"
+          ? [{ ...stockEntry, fileName: "same.md" }, { ...wrapperEntry, fileName: "same.md" }]
+          : [{ ...stockEntry, fileName: "occupied.md" }, { ...wrapperEntry, fileName: "renamed.md" },
+            { ...wrapperEntry, effectiveId: "wrapper-alias", fileName: "renamed.md" }];
+      const replay: ProjectionPlan = { ...context.context.plan, cwd: "/project", entries };
+      const memory = memoryFs(f.files);
+      const adapter = new ClaudeCodeAdapter({ tmux: mockTmuxAdapter(), fsOps: memory });
+      const binding = { id: "b1", nodeId: f.node.id, tmuxSession: "s", tmuxWindow: null, tmuxPane: null,
+        cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: "/project" };
+      const expected = scenario === "one source with two destinations"
+        ? { "one.md": stock, "two.md": "---\nname: two\ndescription: stock\n---\nStock body\n" }
+        : scenario === "two sources with one destination"
+          ? { "same.md": "---\nname: same\ndescription: wrapper\n---\nWrapper body\n" }
+          : { "occupied.md": stock, "renamed.md": "---\nname: renamed\ndescription: wrapper\n---\nWrapper body\n" };
+      for (let pass = 0; pass < 2; pass++) {
+        expect((await adapter.project(replay, binding)).failed).toEqual([]);
+        expect(Object.fromEntries(Object.entries(memory._store)
+          .filter(([file]) => file.startsWith("/project/.claude/agents/"))
+          .map(([file, content]) => [file.slice("/project/.claude/agents/".length), content]))).toEqual(expected);
+      }
+    });
+
   it("keeps one authored name when two aliases select the same source and destination", async () => {
     const content = "---\nname: rev\ndescription: shared\n---\nShared body\n";
     const f = await launchedCollidingPair({
