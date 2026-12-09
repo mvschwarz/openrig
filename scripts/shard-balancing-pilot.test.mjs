@@ -52,7 +52,10 @@ test("weighted pilot is a single bound plan; absent/incompatible history falls b
 test("separate pilot is explicitly triggered and the normal workflow does not call it", () => {
   const pilot = YAML.parse(readFileSync(path.join(repo, ".github/workflows/daemon-shard-pilot.yml"), "utf8"));
   assert.deepEqual(pilot.on.push.branches, ["ci/daemon-shard-pilot/control-*", "ci/daemon-shard-pilot/weighted-*"]);
-  assert.equal(pilot.on.pull_request, undefined);
+  assert.ok(pilot.on.pull_request.paths.includes("scripts/shard-balancing/**"));
+  assert.doesNotMatch(pilot.on.pull_request.paths.join(" "), /packages\/daemon\/test/);
+  assert.equal(pilot.jobs.smoke.if, "${{ github.event_name == 'pull_request' }}");
+  assert.equal(pilot.jobs.plan.if, "${{ github.event_name != 'pull_request' }}");
   assert.deepEqual(pilot.on.workflow_dispatch.inputs.mode.options, ["native", "weighted"]);
   assert.deepEqual(pilot.permissions, { contents: "read" });
   assert.deepEqual(pilot.jobs.shards.needs, "plan");

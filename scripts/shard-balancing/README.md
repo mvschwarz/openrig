@@ -1,6 +1,6 @@
 # Daemon shard-balancing pilot
 
-The ordinary workflow still uses Vitest's native SHA-1 split and the required `daemon-ubuntu` check is unchanged. The separate [`Daemon shard pilot`](../../.github/workflows/daemon-shard-pilot.yml) workflow runs only on explicit request. It does not download other runs or need cross-run credentials in CI.
+The ordinary workflow still uses Vitest's native SHA-1 split and the required `daemon-ubuntu` check is unchanged. The separate [`Daemon shard pilot`](../../.github/workflows/daemon-shard-pilot.yml) runs the timed comparison only on explicit request. PRs touching its machinery run a small Ubuntu fixture for both arms instead of a timed run. It does not download other runs or need cross-run credentials in CI.
 
 ## Collect and evaluate
 
@@ -47,7 +47,7 @@ The offline planner always uses the current checkout as its reference; it falls 
    git push fork "$pilot_sha:refs/heads/ci/daemon-shard-pilot/weighted-01"
    ```
 
-   `weighted` with missing or incompatible history records a **whole-plan native fallback**. It is **not** a weighted measurement. The planner binds the inventory and six lists to the commit and run attempt; shards verify the artifact digest and environment before starting. The weighted sequencer replaces only Vitest membership. The result job checks each report against its own list and bound metadata before the existing merge/completeness/recorded-isolation checks. Start a new run instead of using GitHub's partial rerun; attempts greater than one are refused.
+   Check that GitHub actually created a run; fork policies can block push-triggered workflows. `weighted` with missing or incompatible history records a **whole-plan native fallback**. It is **not** a weighted measurement. The planner binds the inventory and six lists to the commit and run attempt; shards verify the artifact digest and environment before starting. The weighted sequencer replaces only Vitest membership. The result job checks each report against its own list and bound metadata before the existing merge/completeness/recorded-isolation checks. Start a new run instead of using GitHub's partial rerun; attempts greater than one are refused.
 
 3. Download `daemon-shard-pilot-results-attempt-1` from each run into separate directories and run `node scripts/shard-balancing/pilot.mjs compare CONTROL_DIR WEIGHTED_DIR`. This checks the same commit/environment/snapshot and exact merged file and assertion identity/status multisets. Pass the GitHub `OWNER/REPO` as the last argument to also collect measured job durations, shard spread, runner minutes (including planning and aggregation), and workflow creation→aggregate completion. Both pilot arms have the same validation plumbing; include the production native lane as a reference for overhead before proposing any default change.
 
