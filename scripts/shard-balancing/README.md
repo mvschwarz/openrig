@@ -8,10 +8,10 @@ From the repository root with Node and an authenticated `gh` able to download pu
 
 ```sh
 cache=$(mktemp -d)
-node scripts/shard-balancing/history.mjs 2026-12-08T12:04:00Z 2026-12-08T23:37:00Z "$cache" > history.json
+node scripts/shard-balancing/history.mjs 2026-12-08T12:04:00Z 2026-12-08T23:37:00Z "$cache" 07f7a2bc3 > history.json
 ```
 
-The dates bound workflow **creation times**. This window begins just after Vitest 5.1.2 and #4663 landed. The older 172 successful-run metadata candidates are not a verified training set for this toolchain. For every successful, single-attempt PR/dispatch candidate in this window, the collector:
+The dates bound workflow **creation times**. This window begins just after Vitest 5.1.2 and #4663 landed. The optional reference commit pins the configuration for historical reproduction even after `main` changes. Omit it when collecting records compatible with your current checkout. The older 172 successful-run metadata candidates are not a verified training set for this toolchain. For every successful, single-attempt PR/dispatch candidate in this window, the collector:
 
 - Requires six successful standard GitHub-hosted Ubuntu jobs and a successful aggregate, unique unexpired artifacts from the run, and exact archive SHA-256 digests. Failed checks or missing evidence are reported as rejections, not timing samples. GitHub objects, report truthfulness and archived runtime telemetry are trusted.
 - Reads all six logs for exact tested checkout, Node and runner image. The checkout is the tested merge, not the branch head recorded by the workflow API. It fetches source without executing it, compares the sharding invocation, daemon Vitest config/setup/package to the reference tree, and checks the locked Vitest version.
@@ -28,7 +28,7 @@ node scripts/shard-balancing/plan.mjs /tmp/daemon-discovered.json "$cache" \
   2026-12-08T23:37:00Z '<fingerprint from an accepted run>' > weighted-plan.json
 ```
 
-The plan includes source commit, cutoff, sample IDs, weights and all six lists. It is not a CI execution manifest. A future pilot would need to bind its plan digest, checkout and run/attempt to all six reports and compare each one with its assigned list. An unavailable or invalid published plan should fail rather than let individual jobs silently choose native mode.
+The planner always uses the current checkout as its reference; it falls back to native if that checkout's configuration does not match the cached evidence. To reproduce the snapshot's weighted plan, run discovery at `07f7a2bc3` and invoke `plan.mjs` by absolute path from that checkout. The plan includes source commit, cutoff, sample IDs, weights and all six lists. It is not a CI execution manifest. A future pilot would need to bind its plan digest, checkout and run/attempt to all six reports and compare each one with its assigned list. An unavailable or invalid published plan should fail rather than let individual jobs silently choose native mode.
 
 ## Recorded snapshot
 
@@ -41,7 +41,7 @@ For the window above, there were 35 successful `Tests` executions, of which 25 w
 | Six-job runner-minutes | 45.62 / 49.08 | 45.62 / 49.08 | 0.00 min |
 | Six jobs, individually rounded minutes | 49 / 51 | 49 / 52 | 0 min |
 
-The model projected an improvement for 20 of 21 holdouts. On `07f7a2bc3`, the 24 samples supplied weights for all 1,842 discovered files; the candidate's six sizes were 305/307/306/309/308/307 and the Lean plan check passed. Neither the model's constant total work in this cohort nor the 108.4 seconds is measured weighted-run evidence.
+The model projected an improvement for 20 of 21 holdouts. On `07f7a2bc3`, the 24 samples supplied weights for all 1,842 discovered files; the candidate's six sizes were 305/307/306/309/308/307. Neither the model's constant total work in this cohort nor the 108.4 seconds is measured weighted-run evidence.
 
 ## Interpret the results
 

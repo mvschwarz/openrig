@@ -171,13 +171,14 @@ async function verifyRun(run, cache, localConfig) {
   }
 }
 
-async function main([from, through, cacheDir]) {
-  need(cacheDir && /^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(from ?? "") &&
+async function main([from, through, cacheDir, reference = "HEAD", ...extra]) {
+  need(extra.length === 0 && cacheDir && /^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(from ?? "") &&
     /^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(through ?? "") && from < through,
-  "usage (from repo root): node scripts/shard-balancing/history.mjs FROM_UTC THROUGH_UTC CACHE_DIR");
+  "usage (from repo root): node scripts/shard-balancing/history.mjs FROM_UTC THROUGH_UTC CACHE_DIR [REFERENCE_COMMIT]");
+  const referenceCommit = (await io("git", ["rev-parse", "--verify", "--end-of-options", `${reference}^{commit}`])).trim();
+  const localConfig = await hashedConfig((p) => io("git", ["show", `${referenceCommit}:${p}`]));
   const cache = path.resolve(cacheDir);
   await mkdir(cache, { recursive: true });
-  const localConfig = await hashedConfig((p) => io("git", ["show", `HEAD:${p}`]));
   const pages = JSON.parse(await io("gh", ["api", "--paginate", "--slurp", `repos/${repository}/actions/workflows/tests.yml/runs?status=success&created=${from}..${through}&per_page=100`]));
   const all = pages.flatMap((page) => page.workflow_runs);
   need(new Set(all.map((r) => r.id)).size === all.length && all.length === pages[0].total_count, "incomplete history API window");
@@ -199,7 +200,7 @@ async function main([from, through, cacheDir]) {
     }
   }));
   const result = evaluateHistory(good);
-  console.log(JSON.stringify({ from, through, successfulWorkflowRuns: all.length, candidates: candidates.length,
+  console.log(JSON.stringify({ from, through, referenceCommit, successfulWorkflowRuns: all.length, candidates: candidates.length,
     accepted: good.map(({ runId, commit, fingerprint }) => ({ runId, commit, fingerprint })).sort((a, b) => a.runId - b.runId),
     rejected: rejected.sort((a, b) => a.runId - b.runId), ...result }, null, 2));
   if (!result.scores.length) process.exitCode = 1;
