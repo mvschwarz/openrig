@@ -29,10 +29,11 @@ interface WatchedStreamItem {
 
 async function withClient<T>(
   deps: StreamDeps,
+  json: boolean | undefined,
   fn: (client: DaemonClient) => Promise<T>
 ): Promise<T | undefined> {
   const status = await getDaemonStatus(deps.lifecycleDeps);
-  if (!daemonStatusGuard(status)) return undefined;
+  if (!daemonStatusGuard(status, { json })) return undefined;
   const client = deps.clientFactory(getDaemonUrl(status));
   return fn(client);
 }
@@ -167,7 +168,7 @@ To keep emits passive: rig config set stream.intake off`)
       }
       const deps = getDeps();
       const tags = opts.hintTags ? opts.hintTags.split(",").map((s) => s.trim()).filter(Boolean) : null;
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         const sentAt = Date.now();
         const res = await client.post<Record<string, unknown>>("/api/stream/emit", {
           streamItemId: opts.id,
@@ -225,7 +226,7 @@ To keep emits passive: rig config set stream.intake off`)
       if (opts.limit) params.set("limit", opts.limit);
       if (opts.after) params.set("afterSortKey", opts.after);
       if (opts.includeArchived) params.set("includeArchived", "true");
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         // Do not send an unknown query flag to /list: older daemons ignore it and return bodies.
         const path = opts.metadataOnly ? "/api/stream/list/metadata" : "/api/stream/list";
         const unsupported = () => printResult(opts.json ?? false, {
@@ -250,7 +251,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "Emit one StreamItem JSON object per line")
     .action(async (opts: { json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         try {
           // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
           const door = openRigUrlHeaders(client.baseUrl);
@@ -284,7 +285,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "JSON output for agents")
     .action(async (streamItemId: string, opts: { json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         const res = await client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}`);
         if (res.status >= 400 || !res.data || typeof res.data !== "object") { printResult(opts.json ?? false, res.data, res.status); return; }
         const outcome = await streamOutcome(client, streamItemId)
@@ -299,7 +300,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "JSON output for agents")
     .action(async (streamItemId: string, opts: { json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         const res = await client.post<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/archive`, {});
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -316,7 +317,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "JSON output for agents")
     .action(async (readerSession: string, opts: { tags?: string; type?: string; actor?: string; json?: boolean }) => {
       const hintTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.post<unknown>("/api/stream/subscriptions", { readerSession, hintTags, hintType: opts.type ?? null,
           ...(opts.actor ? { actor: opts.actor } : {}) });
         printResult(opts.json ?? false, res.data, res.status);
@@ -328,7 +329,7 @@ To keep emits passive: rig config set stream.intake off`)
     .description("Remove a reader seat's stream subscription")
     .option("--json", "JSON output for agents")
     .action(async (readerSession: string, opts: { json?: boolean }) => {
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.delete<unknown>(`/api/stream/subscriptions/${encodeURIComponent(readerSession)}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -339,7 +340,7 @@ To keep emits passive: rig config set stream.intake off`)
     .description("List stream subscriptions, each with its unread count and size")
     .option("--json", "JSON output for agents")
     .action(async (opts: { json?: boolean }) => {
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.get<unknown>("/api/stream/subscriptions");
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -358,7 +359,7 @@ To keep emits passive: rig config set stream.intake off`)
         process.exitCode = 1;
         return;
       }
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.post<unknown>("/api/stream/read", { ...(limit ? { limit } : {}), ...(opts.reader ? { reader: opts.reader } : {}) });
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -381,7 +382,7 @@ To keep emits passive: rig config set stream.intake off`)
       }
       const body = opts.work ? { action: "act", workQitemId: opts.work } : opts.decline ? { action: "decline", reason: opts.decline }
         : { action: "duplicate", duplicateOf: opts.duplicate };
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.post<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/act`, { ...body, ...(opts.reader ? { reader: opts.reader } : {}) });
         printResult(opts.json ?? false, res.data, res.status);
       });

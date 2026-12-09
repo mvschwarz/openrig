@@ -18,6 +18,7 @@ import { restoreCommand } from "../src/commands/restore.js";
 import { rigCommand } from "../src/commands/rig.js";
 import { seatCommand } from "../src/commands/seat.js";
 import { skillCommand } from "../src/commands/skill.js";
+import { streamCommand } from "../src/commands/stream.js";
 
 function unreachableDaemonDeps(): LifecycleDeps {
   return {
@@ -61,6 +62,16 @@ const cases: Array<[string, Factory, string[]]> = [
   ["seat runtime-home", seatCommand as Factory, ["seat", "runtime-home", "impl@demo"]],
   ["seat set-resume-token", seatCommand as Factory, ["seat", "set-resume-token", "impl@demo", "--token-stdin", "--reason", "test"]],
   ["skill audit", skillCommand as Factory, ["skill", "audit"]],
+  ["stream emit", streamCommand as Factory, ["stream", "emit", "--source", "impl@demo", "--body", "hello"]],
+  ["stream list", streamCommand as Factory, ["stream", "list"]],
+  ["stream watch", streamCommand as Factory, ["stream", "watch"]],
+  ["stream show", streamCommand as Factory, ["stream", "show", "item-1"]],
+  ["stream archive", streamCommand as Factory, ["stream", "archive", "item-1"]],
+  ["stream subscribe", streamCommand as Factory, ["stream", "subscribe", "impl@demo"]],
+  ["stream unsubscribe", streamCommand as Factory, ["stream", "unsubscribe", "impl@demo"]],
+  ["stream subscriptions", streamCommand as Factory, ["stream", "subscriptions"]],
+  ["stream read", streamCommand as Factory, ["stream", "read"]],
+  ["stream act", streamCommand as Factory, ["stream", "act", "item-1", "--work", "qitem-1"]],
 ];
 
 describe("--json when the daemon cannot be reached", () => {
