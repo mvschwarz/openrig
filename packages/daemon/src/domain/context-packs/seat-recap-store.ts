@@ -24,12 +24,15 @@
 import { accessSync, closeSync, constants, copyFileSync, linkSync, lstatSync, statSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { validateMarkdownAddressability, parseMarkdownSections } from "../markdown-address.js";
 import { parseSessionName } from "../session-name.js";
 import { SettingsStore } from "../user-settings/settings-store.js";
 
 export const RECAP_FILENAME = "RECAP.md";
+export const RECAP_RESERVATION_WAIT_MS = 30_000;
+const RECAP_RESERVATION_RETRY_MS = 50;
 const CHAIN_DIRNAME = "recap-superseded";
 const REBUILD_SNAPSHOTS_DIRNAME = ".recap-rebuilds";
 
@@ -50,7 +53,7 @@ export interface RecapChainEntry {
 }
 
 /** Use SQLite's process-owned reservation without storing any data in the database. */
-function withSeatRecapLock<T>(seatDir: string, work: () => T): T {
+async function withSeatRecapLock<T>(seatDir: string, work: () => T): Promise<T> {
   realDirectory(seatDir);
   const lock = join(seatDir, ".recap-write.sqlite");
   try { closeSync(openSync(lock, "wx", 0o600)); }
@@ -69,16 +72,28 @@ function withSeatRecapLock<T>(seatDir: string, work: () => T): T {
   }
   // Preserve the filesystem permission code used by the local CLI's daemon fallback.
   accessSync(lock, constants.R_OK | constants.W_OK);
-  const db = new Database(lock, { fileMustExist: true });
+  const db = new Database(lock, { fileMustExist: true, timeout: 0 });
   try {
-    // An empty database can start a rollback journal while SQLite initializes its in-memory
-    // header. Keep that journal in memory: the reservation is never committed to disk.
-    db.pragma("journal_mode = MEMORY");
-    // The connection's busy timeout handles short contention. Closing the connection or exiting
-    // the process releases the OS lock. Never unlink this file, even when it looks idle.
-    db.exec("BEGIN IMMEDIATE");
+    const deadline = performance.now() + RECAP_RESERVATION_WAIT_MS;
+    for (;;) {
+      try {
+        // The reservation never commits to disk. An empty database can start a rollback
+        // journal while SQLite initializes its in-memory header, so keep it in memory.
+        db.pragma("journal_mode = MEMORY");
+        db.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (error) {
+        // Retry acquisition only. A failing publication must never get another write.
+        if (!hasCode(error, "SQLITE_BUSY")) throw error;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw new RecapWriteError(`recap reservation at ${seatDir} is still busy after ${RECAP_RESERVATION_WAIT_MS / 1000}s; no recap was written`);
+        await sleep(Math.min(RECAP_RESERVATION_RETRY_MS, remaining));
+      }
+    }
     return work();
   } finally {
+    // Closing the connection or exiting the process releases the OS reservation.
+    // Never unlink this file, even when it looks idle.
     db.close();
   }
 }
@@ -96,7 +111,7 @@ function realDirectory(path: string): void {
 }
 
 /** Give the successor paths with a lifetime independent of the live archive. */
-export function snapshotRecapHistory(seatDir: string, generation: string): RecapChainEntry[] {
+export async function snapshotRecapHistory(seatDir: string, generation: string): Promise<RecapChainEntry[]> {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(generation)) throw new RecapWriteError("invalid recap snapshot generation");
   const chainDir = join(seatDir, CHAIN_DIRNAME);
   return withSeatRecapLock(seatDir, () => {
@@ -139,7 +154,7 @@ export function snapshotRecapHistory(seatDir: string, generation: string): Recap
 }
 
 /** Write a complete new recap, then apply best-effort history retention under the same lock. */
-export function writeSeatRecap(opts: { seatDir: string; content: string; now?: () => number; keepSuperseded?: number }): { superseded: number; warnings: string[] } {
+export async function writeSeatRecap(opts: { seatDir: string; content: string; now?: () => number; keepSuperseded?: number }): Promise<{ superseded: number; warnings: string[] }> {
   const findings = validateMarkdownAddressability(opts.content);
   if (findings.length > 0) {
     throw new RecapWriteError(
@@ -151,7 +166,7 @@ export function writeSeatRecap(opts: { seatDir: string; content: string; now?: (
   const keep = opts.keepSuperseded ?? 0;
   if (!Number.isSafeInteger(keep) || keep < 0) throw new RecapWriteError("superseded recap limit must be an integer >= 0");
   const warnings: string[] = [];
-  const superseded = withSeatRecapLock(opts.seatDir, () => {
+  const superseded = await withSeatRecapLock(opts.seatDir, () => {
     publishSeatRecap(opts);
     if (keep > 0) {
       // A cleanup failure must never look like a write refusal to the local CLI.
@@ -325,11 +340,11 @@ export function resolveSeatRecapDirectory(opts: { topologyRoot: string; rig: str
 }
 
 /** Publish through the same topology address and settings resolver from both the CLI and the daemon. */
-export function writeSeatRecapAt(opts: { topologyRoot: string; rig: string; seat: string; content: string; now?: () => number }): { path: string; superseded: number; warnings?: string[] } {
+export async function writeSeatRecapAt(opts: { topologyRoot: string; rig: string; seat: string; content: string; now?: () => number }): Promise<{ path: string; superseded: number; warnings?: string[] }> {
   const seatDir = resolveSeatRecapDirectory(opts);
   mkdirSync(seatDir, { recursive: true });
   const keepSuperseded = Number(new SettingsStore().resolveOne("retention.recaps_keep").value);
-  const { superseded, warnings } = writeSeatRecap({ seatDir, content: opts.content, now: opts.now, keepSuperseded });
+  const { superseded, warnings } = await writeSeatRecap({ seatDir, content: opts.content, now: opts.now, keepSuperseded });
   return { path: join(seatDir, RECAP_FILENAME), superseded, ...(warnings.length ? { warnings } : {}) };
 }
 

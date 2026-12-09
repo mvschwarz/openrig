@@ -815,7 +815,7 @@ Examples:
     .requiredOption("--file <path>", "Markdown file containing the recap content")
     .action(async (opts: { rig?: string; seat?: string; file: string }) => {
       try {
-        const { writeSeatRecapAt, validateRecapContract } = await import("@openrig/daemon/seat-recap-store");
+        const { writeSeatRecapAt, validateRecapContract, RECAP_RESERVATION_WAIT_MS } = await import("@openrig/daemon/seat-recap-store");
         const content = readFileSync(opts.file, "utf-8");
         const topologyRoot = String(new ConfigStore().resolveWithSource("topology.root").value);
         const sessionName = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME")?.trim();
@@ -832,7 +832,7 @@ Examples:
         }
         let written: { path: string; superseded: number; daemonUrl?: string; warnings?: string[] };
         try {
-          written = writeSeatRecapAt({ topologyRoot, rig: target.rig, seat: target.seat, content });
+          written = await writeSeatRecapAt({ topologyRoot, rig: target.rig, seat: target.seat, content });
         } catch (err) {
           if (!WRITE_REFUSED_CODES.has((err as NodeJS.ErrnoException).code ?? "")) throw err;
           // The daemon owns the topology tree (it primes RECAP.md at the next rebuild): it writes the same recap through
@@ -840,7 +840,10 @@ Examples:
           // that can't be reached is reported with its reason.
           console.error(`Note: this process can't write the topology tree (${(err as Error).message}), so the daemon writes the recap instead.`);
           const client = await getClient();
-          const res = await client.post<{ path?: string; superseded?: number; message?: string; warnings?: string[] }>("/api/context-packs/seat-recap", { rig: target.rig, seat: target.seat, content });
+          const res = await client.post<{ path?: string; superseded?: number; message?: string; warnings?: string[] }>(
+            "/api/context-packs/seat-recap", { rig: target.rig, seat: target.seat, content },
+            { timeoutMs: RECAP_RESERVATION_WAIT_MS + 5_000 },
+          );
           if (res.status !== 200 || typeof res.data.path !== "string") throw new Error(res.data.message ?? `Daemon returned HTTP ${res.status}`);
           written = { path: res.data.path, superseded: res.data.superseded ?? 0, daemonUrl: client.baseUrl, warnings: res.data.warnings };
         }

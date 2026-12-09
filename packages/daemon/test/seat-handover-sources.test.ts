@@ -311,18 +311,18 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       mkdirSync(seatDir, { recursive: true });
       const recap = (n: number) => `## Decisions\nrecap ${n}`;
       const write = (n: number, keepSuperseded = 0) => writeSeatRecap({ seatDir, content: recap(n), now: () => n, keepSuperseded });
-      for (let n = 0; n < 4; n++) write(n);
+      for (let n = 0; n < 4; n++) await write(n);
       rebuildChain.mockImplementation((seatRef: string, generation: string) =>
         buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome: topologyRoot }, generation));
       artifactExists.mockImplementation(existsSync);
       sendText.mockImplementationOnce(async () => {
-        write(4, 1);
+        await write(4, 1);
         expect(listRecapChain(seatDir).map(entry => readFileSync(entry.path, "utf8"))).toEqual([recap(3)]);
         return delivered ? { ok: true } : { ok: false, message: "could not deliver rebuild packet" };
       });
 
       expect(await service.handover({ seatRef: "dev-impl@seat-rig", reason: "recover work", source: "rebuild" })).toMatchObject({ ok: delivered });
-      write(5, 1);
+      await write(5, 1);
       const remaining = listRecapChain(seatDir).map(entry => readFileSync(entry.path, "utf8"));
       expect(remaining).toEqual([recap(4)]);
     } finally {
@@ -338,7 +338,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       mkdirSync(seatDir, { recursive: true });
       const recap = (n: number) => `## Decisions\nrecap ${n}`;
       const write = (n: number, keepSuperseded = 0) => writeSeatRecap({ seatDir, content: recap(n), now: () => n, keepSuperseded });
-      for (let n = 0; n < 4; n++) write(n);
+      for (let n = 0; n < 4; n++) await write(n);
       rebuildChain.mockImplementation((seatRef: string, generation: string) =>
         buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome: topologyRoot }, generation));
       artifactExists.mockImplementation(existsSync);
@@ -353,7 +353,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       for (const artifact of selected) expect(prompt).toContain(artifact.address);
 
       // The successor has received the paths but has not opened them yet.
-      write(4, 1);
+      await write(4, 1);
       expect(listRecapChain(seatDir).map(entry => readFileSync(entry.path, "utf8"))).toEqual([recap(3)]);
       expect(selected.map(artifact => readFileSync(artifact.address, "utf8"))).toEqual([2, 1, 0].map(recap));
     } finally {
@@ -982,8 +982,8 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
     return join(openrigHome, "compaction", "restore-pending", "dev-impl@seat-rig.json");
   }
 
-  function chain(): Array<{ address: string; label: string; optional?: true }> {
-    const result = buildRebuildPrimingChain(SEAT, { topologyRoot, openrigHome });
+  async function chain(): Promise<Array<{ address: string; label: string; optional?: true }>> {
+    const result = await buildRebuildPrimingChain(SEAT, { topologyRoot, openrigHome });
     if (!("artifacts" in result)) throw new Error(`expected artifacts, got: ${JSON.stringify(result)}`);
     return result.artifacts;
   }
@@ -1001,46 +1001,46 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
     rmSync(openrigHome, { recursive: true, force: true });
   });
 
-  it("a valid restore-pending marker's packet is NAMED in the chain — after LEARNED, before the superseded recaps", () => {
+  it("a valid restore-pending marker's packet is NAMED in the chain — after LEARNED, before the superseded recaps", async () => {
     const packetDir = join(openrigHome, "packet-x");
     mkdirSync(packetDir, { recursive: true });
     writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2026-08-27T00:00:00Z", outputDir: packetDir }));
     mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "old recap");
 
-    const addresses = chain().map((artifact) => artifact.address);
+    const addresses = (await chain()).map((artifact) => artifact.address);
     expect(addresses).toEqual([
       join(seatDir, "RECAP.md"),
       join(seatDir, "LEARNED.md"),
       packetDir,
       join(seatDir, "recap-superseded", "RECAP-1000.md"),
     ]);
-    const packet = chain().find((artifact) => artifact.address === packetDir);
+    const packet = (await chain()).find((artifact) => artifact.address === packetDir);
     expect(packet?.label).toContain("restore packet");
   });
 
-  it("a marker whose packet dir is GONE still declares the address (the service records it as a named gap, never silently dropped)", () => {
+  it("a marker whose packet dir is GONE still declares the address (the service records it as a named gap, never silently dropped)", async () => {
     const goneDir = join(openrigHome, "packet-deleted");
     writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: goneDir }));
 
-    const addresses = chain().map((artifact) => artifact.address);
+    const addresses = (await chain()).map((artifact) => artifact.address);
     expect(addresses).toContain(goneDir);
   });
 
-  it("an unparseable marker is named HONESTLY: the marker file itself is declared with an invalid label — never fabricated continuity", () => {
+  it("an unparseable marker is named HONESTLY: the marker file itself is declared with an invalid label — never fabricated continuity", async () => {
     writeFileSync(markerPath(), "{not json");
 
-    const marker = chain().find((artifact) => artifact.address === markerPath());
+    const marker = (await chain()).find((artifact) => artifact.address === markerPath());
     expect(marker, "invalid marker named, not silently skipped").toBeDefined();
     expect(marker?.label.toLowerCase()).toContain("invalid");
   });
 
-  it("REGRESSION: absent marker leaves the existing precedence exactly as shipped (RECAP, LEARNED, superseded newest-first)", () => {
+  it("REGRESSION: absent marker leaves the existing precedence exactly as shipped (RECAP, LEARNED, superseded newest-first)", async () => {
     mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "older");
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-2000.md"), "newer");
 
-    expect(chain().map((artifact) => artifact.address)).toEqual([
+    expect((await chain()).map((artifact) => artifact.address)).toEqual([
       join(seatDir, "RECAP.md"),
       join(seatDir, "LEARNED.md"),
       join(seatDir, "recap-superseded", "RECAP-2000.md"),
@@ -1048,14 +1048,14 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
     ]);
   });
 
-  it("superseded recaps are marked optional; the current recap, LEARNED and the restore packet are not", () => {
+  it("superseded recaps are marked optional; the current recap, LEARNED and the restore packet are not", async () => {
     const packetDir = join(openrigHome, "packet-y");
     mkdirSync(packetDir, { recursive: true });
     writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: packetDir }));
     mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "older");
 
-    expect(chain().map((artifact) => [artifact.address, artifact.optional === true])).toEqual([
+    expect((await chain()).map((artifact) => [artifact.address, artifact.optional === true])).toEqual([
       [join(seatDir, "RECAP.md"), false],
       [join(seatDir, "LEARNED.md"), false],
       [packetDir, false],
@@ -1081,8 +1081,8 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
     return packetDir;
   }
 
-  function packetLabel(packetDir: string): string {
-    const packet = chain().find((artifact) => artifact.address === packetDir);
+  async function packetLabel(packetDir: string): Promise<string> {
+    const packet = (await chain()).find((artifact) => artifact.address === packetDir);
     if (!packet) throw new Error("packet not declared");
     return packet.label;
   }
@@ -1092,18 +1092,18 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
     ["positive offset", "2026-08-27T13:59:59.999+02:00"],
     ["offset without colon", "2026-08-27T07:00:00-0400"],
     ["lowercase z", "2026-08-27t11:00:00z"],
-  ])("a marker strictly earlier than RECAP.md's mtime gets the hint, same place and kind (%s)", (_name, createdAt) => {
+  ])("a marker strictly earlier than RECAP.md's mtime gets the hint, same place and kind (%s)", async (_name, createdAt) => {
     for (const olderRecaps of [false, true]) {
       rmSync(join(seatDir, "recap-superseded"), { recursive: true, force: true });
       const packetDir = seedPacket(createdAt, { olderRecaps });
-      const artifacts = chain();
+      const artifacts = await chain();
       expect(artifacts.map((artifact) => [artifact.address, artifact.optional === true])).toEqual([
         [join(seatDir, "RECAP.md"), false],
         [join(seatDir, "LEARNED.md"), false],
         [packetDir, false],
         ...(olderRecaps ? [[join(seatDir, "recap-superseded", "RECAP-1000.md"), true]] : []),
       ]);
-      expect(packetLabel(packetDir)).toBe(
+      expect(await packetLabel(packetDir)).toBe(
         `latest restore packet from the compaction seam (marker created ${createdAt}) — packet marker predates this recap file's recorded modification time; read if needed`,
       );
     }
@@ -1119,50 +1119,50 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
     ["rolled-over date", "2026-02-30T00:00:00Z"],
     ["non-string", 1_788_000_000_000],
     ["missing", undefined],
-  ])("uncertain, equal or newer times keep the normal label (%s)", (_name, createdAt) => {
+  ])("uncertain, equal or newer times keep the normal label (%s)", async (_name, createdAt) => {
     const packetDir = seedPacket(createdAt);
-    const label = packetLabel(packetDir);
+    const label = await packetLabel(packetDir);
     expect(label.startsWith("latest restore packet from the compaction seam")).toBe(true);
     expect(label).not.toContain("read if needed");
   });
 
-  it("a missing RECAP.md keeps the normal label (no recap time to compare)", () => {
+  it("a missing RECAP.md keeps the normal label (no recap time to compare)", async () => {
     const packetDir = seedPacket("2000-01-01T00:00:00Z", { recap: false });
-    expect(packetLabel(packetDir)).toBe("latest restore packet from the compaction seam (marker created 2000-01-01T00:00:00Z)");
+    expect(await packetLabel(packetDir)).toBe("latest restore packet from the compaction seam (marker created 2000-01-01T00:00:00Z)");
   });
 
-  it.skipIf(process.getuid?.() === 0)("an unreadable RECAP.md keeps the normal label", () => {
+  it.skipIf(process.getuid?.() === 0)("an unreadable RECAP.md keeps the normal label", async () => {
     const packetDir = seedPacket("2000-01-01T00:00:00Z");
     chmodSync(join(seatDir, "RECAP.md"), 0o000);
     try {
-      expect(packetLabel(packetDir)).not.toContain("read if needed");
+      expect(await packetLabel(packetDir)).not.toContain("read if needed");
     } finally {
       chmodSync(join(seatDir, "RECAP.md"), 0o644);
     }
   });
 
-  it("the hint follows file metadata, not content: touching RECAP.md alone flips it", () => {
+  it("the hint follows file metadata, not content: touching RECAP.md alone flips it", async () => {
     const packetDir = seedPacket("2026-08-27T11:00:00Z");
-    expect(packetLabel(packetDir)).toContain("read if needed");
+    expect(await packetLabel(packetDir)).toContain("read if needed");
     // Same bytes, mtime moved before the marker (e.g. a copy with preserved timestamps).
     const earlier = new Date("2026-08-27T10:00:00Z");
     utimesSync(join(seatDir, "RECAP.md"), earlier, earlier);
-    expect(packetLabel(packetDir)).not.toContain("read if needed");
+    expect(await packetLabel(packetDir)).not.toContain("read if needed");
   });
 
-  it("invalid markers and a gone packet dir are unchanged by the hint", () => {
+  it("invalid markers and a gone packet dir are unchanged by the hint", async () => {
     writeFileSync(join(seatDir, "RECAP.md"), "recap");
     writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z" }));
-    expect(chain().find((artifact) => artifact.address === markerPath())?.label).toBe(
+    expect((await chain()).find((artifact) => artifact.address === markerPath())?.label).toBe(
       "restore-pending marker present but INVALID (no packet address) — inspect the marker itself",
     );
     const goneDir = join(openrigHome, "packet-gone");
     writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z", outputDir: goneDir }));
-    expect(chain().map((artifact) => artifact.address)).toEqual([join(seatDir, "RECAP.md"), join(seatDir, "LEARNED.md"), goneDir]);
+    expect((await chain()).map((artifact) => artifact.address)).toEqual([join(seatDir, "RECAP.md"), join(seatDir, "LEARNED.md"), goneDir]);
   });
 
-  it("an unparseable seat ref is a NAMED empty chain, never a guess", () => {
-    const result = buildRebuildPrimingChain("not a canonical ref", { topologyRoot, openrigHome });
+  it("an unparseable seat ref is a NAMED empty chain, never a guess", async () => {
+    const result = await buildRebuildPrimingChain("not a canonical ref", { topologyRoot, openrigHome });
     expect(result).toMatchObject({ emptyReason: expect.stringContaining("did not parse as canonical") });
   });
 });

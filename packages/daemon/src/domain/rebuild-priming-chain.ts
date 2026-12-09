@@ -27,11 +27,11 @@ export type RebuildPrimingChain =
   | { artifacts: Array<{ address: string; label: string; optional?: true }>; historyGap?: string }
   | { emptyReason: string };
 
-export function buildRebuildPrimingChain(
+export async function buildRebuildPrimingChain(
   seatRef: string,
   opts: { topologyRoot: string; openrigHome: string },
   generation?: string | null,
-): RebuildPrimingChain {
+): Promise<RebuildPrimingChain> {
   const parsed = parseSessionName(seatRef);
   if (parsed.kind !== "canonical") {
     return { emptyReason: `seat ref '${seatRef}' did not parse as canonical <seat>@<rig> — no durable chain resolved, never guessed` };
@@ -47,7 +47,7 @@ export function buildRebuildPrimingChain(
   } else if (existsSync(seatDir)) {
     try {
       const checked = resolveSeatRecapDirectory({ topologyRoot: opts.topologyRoot, rig: parsed.rig, seat: parsed.member });
-      history = snapshotRecapHistory(checked, generation);
+      history = await snapshotRecapHistory(checked, generation);
     } catch (error) {
       historyGap = `Superseded recap history could not be snapshotted: ${error instanceof Error ? error.message : String(error)}`;
     }

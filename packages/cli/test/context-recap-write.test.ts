@@ -317,12 +317,14 @@ describe.skipIf(process.getuid?.() === 0)("rig context recap-write when this pro
       chmodSync(rigDir, 0o555);
       const recap = join(tmp, "recap.md");
       writeFileSync(recap, "## Recent Decisions\nnone");
-      const post = vi.fn(async () => { throw new DaemonTimeoutError("Request to /api/context-packs/seat-recap timed out after 5000ms"); });
+      const post = vi.fn(async () => { throw new DaemonTimeoutError("Request to /api/context-packs/seat-recap timed out after 35000ms"); });
 
       const res = await runRecapWrite(["recap-write", "--rig", "r1", "--seat", "s1", "--file", recap],
         { lifecycleDeps: lifecycleDeps(4242), clientFactory: (() => ({ post })) as never });
 
       expect(post).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledWith("/api/context-packs/seat-recap",
+        { rig: "r1", seat: "s1", content: "## Recent Decisions\nnone" }, { timeoutMs: 35_000 });
       expect(res.exitCode).toBe(1);
       expect(res.errLogs.join("\n")).toContain("outcome is UNKNOWN");
     } finally {
