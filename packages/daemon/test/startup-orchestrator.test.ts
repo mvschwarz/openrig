@@ -1818,6 +1818,7 @@ describe("StartupOrchestrator", () => {
       expect(errorsOf(failed)).toEqual([LOGIN.reason, `2 later startup inputs weren't sent. ${CONTINUE}`,
         "After resolving it in r01-impl, run: rig seat continue 'r01-impl'"]);
       expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toMatchObject({ mode: "fresh" });
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)).not.toHaveProperty("notContinuable");
       expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
 
       loggedIn = true;
@@ -1843,6 +1844,8 @@ describe("StartupOrchestrator", () => {
         + "and continuing isn't offered: a one-shot startup action already ran and must not run twice. "
         + "To deliver it, launch the seat fresh: rig seat launch 'r01-impl' --fresh --stop --reason \"<why>\"."]);
       expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
+      // Why not, for a reader that shows the choice (node inventory's startupContinuableReason).
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)?.notContinuable).toBe("a one-shot startup action already ran and must not run twice");
       expect(isRecoverableStartupFailure(db, seed.nodeId, seed.sessionId)).toBe(false); // a later reconcile can't mark it ready
       expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
     });
@@ -1877,6 +1880,7 @@ describe("StartupOrchestrator", () => {
         "1 later startup input wasn't sent. The seat's conversation is kept, but it hasn't read that input; continuing isn't offered for a resumed start."]);
       expect(errorsOf(result).join("\n")).not.toContain("--fresh");
       expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)?.notContinuable).toBe("continuing isn't offered for a resumed start");
       expect(isRecoverableStartupFailure(db, seed.nodeId, seed.sessionId)).toBe(false);
     });
 

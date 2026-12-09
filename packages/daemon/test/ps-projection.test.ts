@@ -152,6 +152,36 @@ describe("PsProjectionService", () => {
     expect(inventory.find((node) => node.logicalId === "relaunched")).toMatchObject({ sessionStatus: "running", startupStatus: "attention_required", latestErrorStage: null });
   });
 
+  // A startup whose first turn the runtime refused (a sign-in screen, say) is owed: Core holds its context for `rig seat continue`.
+  // A reader that offers the choice reads whether this session's startup can be continued, and why not, and tells an earlier
+  // session's error from this one's by when the current session began.
+  it("says whether the current session's owed startup can be continued, why not, and when the session began", () => {
+    const rigId = seedRig("continue");
+    const [owed, kept, ready, relaunched] = ["owed", "kept", "ready", "relaunched"].map((id) => seedNode(rigId, id));
+    const bus = new EventBus(db);
+    const attention = (id: string) => db.prepare("UPDATE sessions SET startup_status = 'attention_required' WHERE id = ?").run(id);
+    const owedSession = seedSession(owed!, "running", "2026-12-09 14:40:01"); attention(owedSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: owed!, error: "refused", sessionId: owedSession, stage: "post_delivery_readiness", freshContextPending: true });
+    const keptSession = seedSession(kept!, "running"); attention(keptSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: kept!, error: "refused", sessionId: keptSession, stage: "post_delivery_readiness",
+      notContinuable: "a one-shot startup action already ran and must not run twice" });
+    db.prepare("UPDATE sessions SET startup_status = 'ready' WHERE id = ?").run(seedSession(ready!, "running"));
+    // An earlier session's owed startup doesn't make the relaunch's own session continuable.
+    const earlier = seedSession(relaunched!, "running", "2026-12-09 14:30:00"); attention(earlier);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: relaunched!, error: "refused", sessionId: earlier, stage: "post_delivery_readiness", freshContextPending: true });
+    db.prepare("UPDATE sessions SET status = 'exited' WHERE id = ?").run(earlier);
+    attention(seedSession(relaunched!, "running", "2026-12-09 14:44:00"));
+
+    const inventory = getNodeInventory(db, rigId);
+    const node = (id: string) => inventory.find((entry) => entry.logicalId === id)!;
+    expect(node("owed")).toMatchObject({ startupContinuable: true, sessionStartedAt: "2026-12-09T14:40:01.000Z" });
+    expect(node("owed")).not.toHaveProperty("startupContinuableReason");
+    expect(node("kept")).toMatchObject({ startupContinuable: false, startupContinuableReason: "a one-shot startup action already ran and must not run twice" });
+    expect(node("ready")).toMatchObject({ startupContinuable: null });
+    expect(node("relaunched")).toMatchObject({ startupContinuable: false, startupContinuableReason: "this session has no startup failure of its own on record",
+      sessionStartedAt: "2026-12-09T14:44:00.000Z" });
+  });
+
   // T1: All nodes running -> status: running
   it("all nodes running -> status: running", () => {
     const rigId = seedRig("full-run");
