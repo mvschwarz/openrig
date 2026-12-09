@@ -3300,6 +3300,15 @@ export class SeatLifecycleService {
     return { entry, nodeId };
   }
 
+  /** #4420 `rig seat move-work`: one seat by canonical session name or logical id, as every seat verb resolves it. */
+  resolveSeatForMove(seatRef: string): import("./seat-move-work.js").SeatResolution {
+    const resolved = this.resolveSeat(seatRef);
+    if (!("entry" in resolved)) return { ok: false, code: resolved.code, message: resolved.message };
+    // A declared seat that has never started has no session yet; its canonical name is the one its first launch takes.
+    return { ok: true, seat: { nodeId: resolved.nodeId, rigName: resolved.entry.rigName, logicalId: resolved.entry.logicalId,
+      canonicalSessionName: resolved.entry.canonicalSessionName ?? deriveCanonicalFromEntry(resolved.entry) } };
+  }
+
   /** The ONE resolution path, mirroring SeatStatusService.findMatches semantics
    *  (seat-status-service.ts) so every seat verb resolves identically: a canonical
    *  `name@rig` ref scopes to that rig's inventory; a bare ref scans all rigs;
