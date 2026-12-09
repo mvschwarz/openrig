@@ -2,9 +2,10 @@
 // malformed request is refused with the field named, only the staged successor (its session and its reserved generation)
 // can confirm, and the summary `rig send` reads says whether the seat is switching. The switch itself is covered with
 // fakes in seat-runtime-switch-service.test.ts.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { SeatRuntimeSwitchService } from "../src/domain/seat-runtime-switch-service.js";
 
 const SEAT = "dev-impl@seat-rig";
 const SUCCESSOR = "0b9d8c7e-successor-generation";
@@ -95,8 +96,12 @@ describe("the runtime switch routes", () => {
     expect(pending.body).toMatchObject({ ok: false, code: "runtime_switch_pending", switchId: "sw1" });
     const ref = /rig seat set-runtime (\S+) --recover/.exec(JSON.stringify(pending.body))?.[1];
     expect(ref).toBe(SEAT);
-    const recovered = await post(`set-runtime/${encodeURIComponent(ref!)}/recover`, {});
-    expect(recovered.body).toMatchObject({ switchId: "sw1" });
+    // What's checked is which seat the route recovers; the recovery itself is covered with fakes in the service test.
+    const recover = vi.spyOn(SeatRuntimeSwitchService.prototype, "recover").mockResolvedValue({ ok: true, outcome: "checked", switchId: "sw1" });
+    try {
+      await post(`set-runtime/${encodeURIComponent(ref!)}/recover`, {});
+      expect(recover).toHaveBeenCalledWith(nodeId);
+    } finally { recover.mockRestore(); }
   });
 
   it("the seat's status says whether it is switching, and until when", async () => {
