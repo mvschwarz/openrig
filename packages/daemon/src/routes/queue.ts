@@ -69,7 +69,7 @@ import { feedPerspective } from "../domain/feed-perspective.js";
 import { waitForQueueItem } from "../domain/queue-read-wait.js";
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
-import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
+import { conversationPluginOffer, type CodexConfigChanges } from "../domain/codex-config-changes.js";
 
 /**
  * Coordination L3 — Queue HTTP routes (PL-004 Phase A).
@@ -459,12 +459,15 @@ export function queueRoutes(): Hono {
   }
   /** What OpenRig changed in a Codex config that no person's conversation has heard yet (CodexConfigChanges): the
    *  conversation's next handover or close carries it, once. OpenRig writes it while starting a Codex seat, and that start
-   *  prints nothing the person's agent reads, as the kernel's own doesn't at `rig daemon start`. */
+   *  prints nothing the person's agent reads, as the kernel's own doesn't at `rig daemon start`. When a changed config records
+   *  no choice about the person's optional conversation plugin, the same message ends with that question for a Codex agent. */
   function codexConfigAdvisory(c: { get: (key: string) => unknown }, isConversation: () => boolean) {
     const changes = c.get("codexConfigChanges") as CodexConfigChanges | undefined;
     if (!changes?.hasPending() || !isConversation()) return null;
+    const unanswered = changes.conversationPluginUnanswered();
     const message = changes.take();
-    return message ? { code: "codex_config_changed", message } : null;
+    if (!message) return null;
+    return { code: "codex_config_changed", message: unanswered.length > 0 ? `${message} ${conversationPluginOffer(unanswered)}` : message };
   }
   /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
    *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the

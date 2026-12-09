@@ -160,14 +160,14 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
     Unless they kept an `openrig` folder (above), offer the step that keeps this conversation, as its own short request
     soon after the install: before the handover if it hasn't happened yet, since the team's first questions follow it. They exit Codex, run `codex resume <id>` with this
-    conversation's id, and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
-    `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
-    `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
-    as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with
-    its own home folder, say), put both in front, each path shell-quoted:
-    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`, and tell them
-    Codex's own exit message will show a shorter `codex resume <id>`, which won't bring the team's replies here, so they
-    use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
+    conversation's id, and trust the hooks when Codex asks. Give them the exact command, `codex resume <id>` (the id is
+    `$CODEX_SESSION_ID` in your shell; `--last` can pick a newer session), with nothing in front of it when the defaults
+    find this install: the hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at `OPENRIG_RIG_BIN`,
+    on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or as that home records
+    it. Only when this install's home or `rig` isn't found that way (OpenRig inside the project with its own home folder,
+    say), put both in front, each path shell-quoted, and say why:
+    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`. In that case only, tell them the
+    `codex resume <id>` that Codex's own exit message shows has no prefix, so it won't bring the team's replies here: they use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
     message: the hooks start with its first turn. Codex's background server (on by default in Codex 0.171.0) keeps the
     environment it started with, so if one was already running before this install, the hooks may not get these two
     values, and the team's results may not come back here by themselves: say so, and that you'll check when they next
