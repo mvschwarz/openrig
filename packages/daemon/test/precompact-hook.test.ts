@@ -45,7 +45,8 @@ const BRIDGE_SCRIPT = resolve(
 );
 const APPEND_MARKER = "Operator-configured post-compaction restore instruction";
 
-function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0): { stdout: string; stderr: string; status: number | null } {
+function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0,
+  eventIdentity: { session_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
   const fixtureRoot = dirname(openrigHome);
   const transcript = join(fixtureRoot, "transcript.jsonl");
   if (withTranscript) writeFileSync(transcript, `${JSON.stringify({
@@ -56,7 +57,7 @@ function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.Pr
   // A larger size extends the file without writing it (a sparse file): the hook only reads its size.
   if (withTranscript && transcriptSize) truncateSync(transcript, transcriptSize);
   const result = spawnSync(process.execPath, [hook], {
-    input: JSON.stringify({ cwd: fixtureRoot, ...(withTranscript ? { transcript_path: transcript } : {}) }),
+    input: JSON.stringify({ cwd: fixtureRoot, ...(withTranscript ? { transcript_path: transcript } : {}), ...eventIdentity }),
     encoding: "utf8",
     env: {
       ...process.env,
@@ -849,6 +850,7 @@ describe("restore-packet claims through the real hook and bridge (#4249)", () =>
     // What a later rebuild is checked against comes from what the build was handed, as the writer received it: the transcript
     // path, the session id the writer found in it, and the --until-byte limit, which is the transcript's size at that moment.
     const transcript = join(dirname(openrigHome), "transcript.jsonl");
+    expect(JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8")).transcriptPath).toBe(transcript);
     expect(keep.transcriptPath).toBe(transcript);
     expect(keep.untilByte).toBe(statSync(transcript).size);
     expect(keep).not.toHaveProperty("transcriptBytes");
@@ -873,7 +875,8 @@ fs.createReadStream = (target, ...args) => {
   return stream(target, ...args);
 };
 `);
-    expect(runHook(openrigHome, false, { NODE_OPTIONS: `--import=${preload}` }).status).toBe(0);
+    expect(runHook(openrigHome, false, { NODE_OPTIONS: `--import=${preload}` }, HOOK_SCRIPT, 0,
+      { session_id: "discovered-session" }).status).toBe(0);
     await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
     const keep = JSON.parse(readFileSync(join(jobsDir(), names("keep.json")[0]!), "utf8"));
     expect(keep).toMatchObject({ transcriptPath: transcript, untilByte: consumed, sessionId: "discovered-session" });
@@ -882,12 +885,21 @@ fs.createReadStream = (target, ...args) => {
     expect(readFileSync(join(result.outputDir, "transcript-narrative.txt"), "utf8")).toContain("original turn");
     expect(readFileSync(join(result.outputDir, "transcript-narrative.txt"), "utf8")).not.toContain("later turn");
     // The writer's discovered source belongs to the result/keep record, not the hook event's identity.
-    const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit", transcript_path: undefined });
+    const wrongSession = runBridge(openrigHome, {
+      hook_event_name: "UserPromptSubmit", transcript_path: undefined, session_id: "another-session",
+    });
+    expect(wrongSession.status).toBe(0);
+    expect(wrongSession.stdout).toBe("");
+    expect(JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8")).deliveryCount).toBe(0);
+    const bridge = runBridge(openrigHome, {
+      hook_event_name: "UserPromptSubmit", transcript_path: undefined, session_id: "discovered-session",
+    });
     expect(bridge.status).toBe(0);
     expect(bridge.stdout.trim()).not.toBe("");
     expect(bridgeContextOf(bridge.stdout)).toContain(`Restore packet: ${result.outputDir}`);
     const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
     expect(marker.transcriptPath).toBeNull();
+    expect(marker.sessionId).toBe("discovered-session");
   });
 
   it("the bridge takes a claim before it hands over the path, and tells the agent how to release exactly that claim", async () => {
