@@ -824,7 +824,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       if (opts.queuePull !== undefined) changes["queue_pull"] = opts.queuePull ? true : "";
       if (opts.queuePullAs !== undefined) changes["queue_pull_as"] = opts.queuePullAs;
       if (opts.notes !== undefined) changes["notes"] = opts.notes;
-      // STAGE: a list in the registry; an empty string clears it, as for the text fields.
+      // typing_off: a list in the registry; an empty string clears it, as for the text fields.
       if (opts.typingOff !== undefined) changes["typing_off"] = opts.typingOff.trim() === "" ? "" : opts.typingOff.split(",").map((s) => s.trim()).filter(Boolean);
 
       const res = updateHostEntry(id.trim(), changes);

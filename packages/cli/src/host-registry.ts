@@ -115,7 +115,7 @@ export interface HttpHostEntry {
   headers_file?: string;
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
-  /** STAGE: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
   typing_off?: string[];
   notes?: string;
 }
@@ -142,7 +142,7 @@ export interface ReverseHostEntry {
   bearer_file?: string;
   /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
   headers_file?: string;
-  /** STAGE: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
   typing_off?: string[];
   notes?: string;
 }
@@ -251,7 +251,7 @@ function registryFileMissing(path: string): boolean {
   }
 }
 
-/** STAGE (Root's O1): the seats on that machine whose input this daemon's relay doesn't send, as that machine names them
+/** typing_off: the seats on that machine whose input this daemon's relay doesn't send, as that machine names them
  *  (`member@rig`). An operator's choice for this relay only: that machine isn't told and doesn't enforce it. */
 function typingOffList(entry: Record<string, unknown>, prefix: string): { ok: true; value?: string[] } | { ok: false; error: string } {
   const raw = entry["typing_off"];

@@ -99,19 +99,19 @@ describe("rig host edit / rig host remove (issue #2128 command path)", () => {
     expect(read("h1")).not.toHaveProperty("headers_file");
   });
 
-  it("STAGE: edit sets typing_off on an http host from a comma list, keeps it through another edit, and an empty string clears it", async () => {
+  it("edit sets typing_off on an http host from a comma list, keeps it through another edit, and an empty string clears it", async () => {
     seed();
     const read = (id: string) => { const loaded = loadHostRegistry(); if (!loaded.ok) throw new Error(loaded.error); return loaded.registry.hosts.find(h => h.id === id) as Record<string, unknown>; };
-    expect((await capture(() => run(["edit", "h1", "--typing-off", "founder-desk@ops, sre-admin@ops"]))).exitCode).toBeUndefined();
-    expect(read("h1")).toMatchObject({ typing_off: ["founder-desk@ops", "sre-admin@ops"], bearer_env: "H1_TOKEN" });
-    expect((await capture(() => run(["edit", "h1", "--notes", "the parent"]))).exitCode).toBeUndefined();
-    expect(read("h1")).toMatchObject({ typing_off: ["founder-desk@ops", "sre-admin@ops"], notes: "the parent" });
+    expect((await capture(() => run(["edit", "h1", "--typing-off", "lead-desk@team, infra-admin@team"]))).exitCode).toBeUndefined();
+    expect(read("h1")).toMatchObject({ typing_off: ["lead-desk@team", "infra-admin@team"], bearer_env: "H1_TOKEN" });
+    expect((await capture(() => run(["edit", "h1", "--notes", "the main machine"]))).exitCode).toBeUndefined();
+    expect(read("h1")).toMatchObject({ typing_off: ["lead-desk@team", "infra-admin@team"], notes: "the main machine" });
     const listed = await capture(() => run(["list", "--json"], { tcpProbe: async () => false }));
-    expect((JSON.parse(listed.out.join("\n")) as Array<Record<string, unknown>>).find((h) => h.id === "h1")).toMatchObject({ typing_off: ["founder-desk@ops", "sre-admin@ops"] });
+    expect((JSON.parse(listed.out.join("\n")) as Array<Record<string, unknown>>).find((h) => h.id === "h1")).toMatchObject({ typing_off: ["lead-desk@team", "infra-admin@team"] });
     expect((await capture(() => run(["edit", "h1", "--typing-off", ""]))).exitCode).toBeUndefined();
     expect(read("h1")).not.toHaveProperty("typing_off");
     // An ssh host relays no input, so it doesn't take the field.
-    const refused = await capture(() => run(["edit", "vm-a", "--typing-off", "founder-desk@ops"]));
+    const refused = await capture(() => run(["edit", "vm-a", "--typing-off", "lead-desk@team"]));
     expect(refused.exitCode).toBe(1);
     expect(refused.err.join(" ")).toContain("typing_off");
   });

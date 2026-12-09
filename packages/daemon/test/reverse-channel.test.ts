@@ -395,14 +395,14 @@ describe("reverse channel: registry", () => {
     expect(projected.find((h) => h.id === "n")).not.toHaveProperty("headers_carried");
   });
 
-  it("projected for the home's own paths, a reverse host's typing_off goes with it, so the relay choice holds over its channel (STAGE)", () => {
+  it("projected for the home's own paths, a reverse host's typing_off goes with it, so the relay choice holds over its channel", () => {
     const base = () => validateHostRegistry({ hosts: [
-      { id: "m", transport: "reverse", bearer_env: "T", typing_off: ["founder-desk@ops"] },
+      { id: "m", transport: "reverse", bearer_env: "T", typing_off: ["lead-desk@team"] },
       { id: "n", transport: "reverse", bearer_env: "T" },
     ] }, "t");
     const loaded = new ReverseChannelHub().registryVia(base)();
     const projected = loaded.ok ? loaded.registry.hosts : [];
-    expect(projected.find((h) => h.id === "m")).toMatchObject({ transport: "http", typing_off: ["founder-desk@ops"] });
+    expect(projected.find((h) => h.id === "m")).toMatchObject({ transport: "http", typing_off: ["lead-desk@team"] });
     expect(projected.find((h) => h.id === "n")).not.toHaveProperty("typing_off");
   });
 

@@ -39,7 +39,7 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
   let openTimer: ReturnType<typeof setTimeout> | null = null;
   const waiting: string[] = [];
   let waitingBytes = 0;
-  // STAGE: for a seat on this registry entry's typing_off list, read for each frame (so turning it off or on applies to this open
+  // typing_off: for a seat on this registry entry's list, read for each frame (so turning it off or on applies to this open
   // socket's next frame), only scroll passes: keys and text get one line to this viewer, and any other frame isn't forwarded.
   // An unreadable registry isn't a confirmed choice, so frames pass as before. Output and geometry from that machine are untouched.
   // The choice follows the seat: the other names that machine knows it by are asked once, as the socket opens (a socket stays on

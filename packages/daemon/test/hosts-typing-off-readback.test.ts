@@ -1,4 +1,4 @@
-// STAGE (Root's O1, D1): GET /api/hosts reads back a machine's typing_off choice as it's configured on this daemon, and says
+// GET /api/hosts reads back a machine's typing_off choice as it's configured on this daemon, and says
 // plainly where it's enforced (this daemon's relay only), never that the machine itself or any deployment enforces it.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -24,9 +24,9 @@ afterEach(() => {
 
 it("reads back each machine's configured seats, and that only this daemon's relay enforces them", async () => {
   writeFileSync(join(home, "hosts.yaml"), JSON.stringify({ hosts: [
-    { id: "parent", transport: "http", url: "http://127.0.0.1:9", typing_off: ["founder-desk@ops", "sre-admin@ops"] },
+    { id: "primary", transport: "http", url: "http://127.0.0.1:9", typing_off: ["lead-desk@team", "infra-admin@team"] },
     { id: "other", transport: "http", url: "http://127.0.0.1:9" },
-    { id: "mini", transport: "reverse", bearer_env: "MINI_T", typing_off: ["founder-desk@ops"] },
+    { id: "laptop", transport: "reverse", bearer_env: "LAPTOP_T", typing_off: ["lead-desk@team"] },
   ] }));
   const app = new Hono();
   app.route("/api/hosts", hostsRoutes());
@@ -34,10 +34,10 @@ it("reads back each machine's configured seats, and that only this daemon's rela
   expect(res.status).toBe(200);
   const body = await res.json() as { hosts: Array<Record<string, any>> };
   const byId = (id: string) => body.hosts.find((h) => h.id === id)!;
-  expect(byId("parent").typing_off).toEqual(["founder-desk@ops", "sre-admin@ops"]);
-  expect(byId("parent").typingOff).toEqual({ seats: ["founder-desk@ops", "sre-admin@ops"], enforcedBy: "this-relay",
+  expect(byId("primary").typing_off).toEqual(["lead-desk@team", "infra-admin@team"]);
+  expect(byId("primary").typingOff).toEqual({ seats: ["lead-desk@team", "infra-admin@team"], enforcedBy: "this-relay",
     detail: expect.stringContaining("That machine isn't told and doesn't enforce it") });
   expect(byId("other")).not.toHaveProperty("typingOff");
   expect(byId("other")).not.toHaveProperty("typing_off");
-  expect(byId("mini").typingOff).toMatchObject({ seats: ["founder-desk@ops"], enforcedBy: "this-relay" });
+  expect(byId("laptop").typingOff).toMatchObject({ seats: ["lead-desk@team"], enforcedBy: "this-relay" });
 });

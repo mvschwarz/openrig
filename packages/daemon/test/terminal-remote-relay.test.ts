@@ -29,9 +29,9 @@ const listen = (app: Hono, inject: (s: ServerType) => void) => new Promise<numbe
 // asked, and the broker's own close for a seat that isn't running.
 const seen: { authorization: string | undefined; path: string }[] = [];
 // That machine's seat status (#4692 r1): a listed seat known by its address and its tmux session, and an unlisted one.
-const FOUNDER_SEAT = { rig_name: "ops", logical_id: "founder.desk", current_occupant: "ops-founder-tmux" };
-const SEATS: Record<string, Record<string, unknown>> = { "ops-founder-tmux": FOUNDER_SEAT, "founder-desk@ops": FOUNDER_SEAT,
-  "dev-tmux": { rig_name: "lab", logical_id: "dev.impl", current_occupant: "dev-tmux" } };
+const LEAD_SEAT = { rig_name: "team", logical_id: "lead.desk", current_occupant: "lead-tmux" };
+const SEATS: Record<string, Record<string, unknown>> = { "lead-tmux": LEAD_SEAT, "lead-desk@team": LEAD_SEAT,
+  "worker-tmux": { rig_name: "team", logical_id: "worker.a", current_occupant: "worker-tmux" } };
 async function targetMachine(token: string | null, basePath = ""): Promise<number> {
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -49,7 +49,7 @@ async function targetMachine(token: string | null, basePath = ""): Promise<numbe
     // One that answers the check but never the upgrade.
     if (c.req.param("session") === "hang" && upgrade) return new Promise<Response>(() => {});
     // One whose upgrade is answered late, so a client's first frames wait on this side.
-    if (c.req.param("session") === "late@ops" && upgrade) await new Promise((r) => setTimeout(r, 400));
+    if (c.req.param("session") === "late@team" && upgrade) await new Promise((r) => setTimeout(r, 400));
     await next();
   }, upgradeWebSocket((c) => ({
     onOpen(_evt, ws) {
@@ -65,7 +65,7 @@ async function targetMachine(token: string | null, basePath = ""): Promise<numbe
 
 let primaryPort = 0;
 let registry: HostRegistry;
-// Set to read a real hosts.yaml (STAGE's cases); otherwise the in-memory registry above.
+// Set to read a real hosts.yaml (the typing_off cases); otherwise the in-memory registry above.
 let registryFile: string | null = null;
 async function primaryDaemon(): Promise<number> {
   const app = new Hono();
@@ -237,7 +237,7 @@ describe("a seat's terminal on a registered machine", () => {
   });
 });
 
-// STAGE (Root's O1, D1-D3): this daemon's registry entry for a machine can list seats there whose input this relay doesn't send.
+// this daemon's registry entry for a machine can list seats there whose input this relay doesn't send.
 // The choice is read for every frame, before a frame waits for that machine's socket and again as it's forwarded.
 const OFF_LINE = "\r\n[OpenRig: typing into this agent is off here. Nothing was sent.]\r\n";
 const frame = (o: unknown) => JSON.stringify(o);
@@ -259,25 +259,25 @@ function holdTerminal(path: string) {
 }
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-describe("a listed seat on a registered machine: typing off from this relay (STAGE)", () => {
+describe("a listed seat on a registered machine: typing off from this relay", () => {
   const listed = (seats: string[]) => useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}`, typing_off: seats }]);
 
   it("sends a listed seat no keys, text or other frame, tells the viewer once, and still passes scroll and the screen", async () => {
-    listed(["founder-desk@ops"]);
-    const got = await openTerminal("/api/terminal/founder-desk%40ops?host=open", [
+    listed(["lead-desk@team"]);
+    const got = await openTerminal("/api/terminal/lead-desk%40team?host=open", [
       frame({ type: "text", text: "private words" }), frame({ type: "keys", keys: ["Enter"] }),
       frame({ type: "resize", cols: 10, rows: 5 }), "not json", frame({ type: "scroll", offset: 3 }),
     ], (frames) => frames.some((f) => typeof f === "string" && f.startsWith("typed ")));
     // The line can come before that machine's first screen: it's this side's answer to the first refused frame.
-    expect(got.frames).toContain("screen of founder-desk@ops");
+    expect(got.frames).toContain("screen of lead-desk@team");
     expect(got.frames.filter((f) => f === OFF_LINE)).toHaveLength(1);
     expect(typed(got.frames)).toEqual([`typed ${frame({ type: "scroll", offset: 3 })}`]);
     expect(JSON.stringify(got.frames)).not.toContain("private words");
   });
 
   it("leaves an unlisted seat on the same machine as it was", async () => {
-    listed(["founder-desk@ops"]);
-    const got = await openTerminal("/api/terminal/dev-impl%40lab?host=open", [frame({ type: "text", text: "hi" })],
+    listed(["lead-desk@team"]);
+    const got = await openTerminal("/api/terminal/worker-a%40team?host=open", [frame({ type: "text", text: "hi" })],
       (frames) => typed(frames).length >= 1);
     expect(typed(got.frames)).toEqual([`typed ${frame({ type: "text", text: "hi" })}`]);
     expect(got.frames).not.toContain(OFF_LINE);
@@ -285,12 +285,12 @@ describe("a listed seat on a registered machine: typing off from this relay (STA
 
   it("doesn't send input that waited for that machine's socket when typing was turned off before it opened", async () => {
     useRegistry([{ id: "open", transport: "http", url: `http://127.0.0.1:${openTarget}` }]);
-    const t = holdTerminal("/api/terminal/late%40ops?host=open");
+    const t = holdTerminal("/api/terminal/late%40team?host=open");
     await t.opened;
     t.ws.send(frame({ type: "text", text: "queued while allowed" }));
     await pause(100);
-    listed(["late@ops"]); // before the late upgrade (400 ms) is answered
-    await t.until(() => t.frames.includes("screen of late@ops"));
+    listed(["late@team"]); // before the late upgrade (400 ms) is answered
+    await t.until(() => t.frames.includes("screen of late@team"));
     await pause(300);
     expect(typed(t.frames)).toEqual([]);
     expect(t.frames).toContain(OFF_LINE);
@@ -309,15 +309,15 @@ describe("a listed seat on a registered machine: typing off from this relay (STA
       const yaml = (seats: string[]) => `hosts:\n  - id: open\n    transport: http\n    url: http://127.0.0.1:${openTarget}\n${seats.length ? `    typing_off: [${seats.join(", ")}]\n` : ""}`;
       writeFileSync(file, yaml([]));
       registryFile = file;
-      const t = holdTerminal("/api/terminal/sre-admin%40ops?host=open");
-      await t.until(() => t.frames.includes("screen of sre-admin@ops"));
+      const t = holdTerminal("/api/terminal/infra-admin%40team?host=open");
+      await t.until(() => t.frames.includes("screen of infra-admin@team"));
       const say = async (text: string) => { t.ws.send(frame({ type: "text", text })); await pause(150); };
       await say("one");                                                                 // on
-      expect(updateHostEntry("open", { typing_off: ["sre-admin@ops"] }, file)).toMatchObject({ ok: true });
+      expect(updateHostEntry("open", { typing_off: ["infra-admin@team"] }, file)).toMatchObject({ ok: true });
       await say("two");                                                                 // off, by the supported update
       expect(updateHostEntry("open", { typing_off: "" }, file)).toMatchObject({ ok: true });
       await say("three");                                                               // on again
-      writeFileSync(`${file}.tmp`, yaml(["sre-admin@ops"])); renameSync(`${file}.tmp`, file);
+      writeFileSync(`${file}.tmp`, yaml(["infra-admin@team"])); renameSync(`${file}.tmp`, file);
       await say("four");                                                                // off, by an atomic hand edit
       writeFileSync(`${file}.tmp`, yaml([])); renameSync(`${file}.tmp`, file);
       await say("five");                                                                // on
@@ -330,8 +330,8 @@ describe("a listed seat on a registered machine: typing off from this relay (STA
 
   it("sends no typing to a listed seat opened under the other name that machine knows it by, whichever name the list has", async () => {
     for (const [list, path, screen] of [
-      [["founder-desk@ops"], "/api/terminal/ops-founder-tmux?host=open", "screen of ops-founder-tmux"],
-      [["ops-founder-tmux"], "/api/terminal/founder-desk%40ops?host=open", "screen of founder-desk@ops"],
+      [["lead-desk@team"], "/api/terminal/lead-tmux?host=open", "screen of lead-tmux"],
+      [["lead-tmux"], "/api/terminal/lead-desk%40team?host=open", "screen of lead-desk@team"],
     ] as const) {
       listed([...list]);
       const t = holdTerminal(path);
@@ -347,18 +347,18 @@ describe("a listed seat on a registered machine: typing off from this relay (STA
   });
 
   it("still types into an unlisted seat opened by its tmux session name", async () => {
-    listed(["founder-desk@ops"]);
-    const got = await openTerminal("/api/terminal/dev-tmux?host=open", [frame({ type: "text", text: "hi" })], (frames) => typed(frames).length >= 1);
+    listed(["lead-desk@team"]);
+    const got = await openTerminal("/api/terminal/worker-tmux?host=open", [frame({ type: "text", text: "hi" })], (frames) => typed(frames).length >= 1);
     expect(typed(got.frames)).toEqual([`typed ${frame({ type: "text", text: "hi" })}`]);
     expect(got.frames).not.toContain(OFF_LINE);
   });
 
   it("doesn't read an unreadable registry as typing off: input passes as before, and the daemon says it couldn't read the choice", async () => {
-    listed(["founder-desk@ops"]);
+    listed(["lead-desk@team"]);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const t = holdTerminal("/api/terminal/founder-desk%40ops?host=open");
-      await t.until(() => t.frames.includes("screen of founder-desk@ops"));
+      const t = holdTerminal("/api/terminal/lead-desk%40team?host=open");
+      await t.until(() => t.frames.includes("screen of lead-desk@team"));
       const dir = mkdtempSync(join(tmpdir(), "typing-off-bad-"));
       writeFileSync(join(dir, "hosts.yaml"), "hosts: [ {");
       registryFile = join(dir, "hosts.yaml");

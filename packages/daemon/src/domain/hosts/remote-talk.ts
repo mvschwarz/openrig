@@ -72,7 +72,7 @@ export interface RemoteSendInput {
 export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = {}): Promise<TalkReply> {
   const target = talkHost(input.host, deps);
   if (!target.ok) return target.reply;
-  // STAGE: a seat on this entry's typing_off list gets no direct typing from this relay, whatever the send's form. Nothing is
+  // typing_off: a seat on this entry's list gets no direct typing from this relay, whatever the send's form. Nothing is
   // sent, and the text isn't echoed. Queue work and actions on work items are other routes, and still pass. The choice follows
   // the seat: when the list names any seat and not this spelling, that machine is asked which other names it knows this seat
   // by, since its transport delivers to the seat under each.

@@ -354,7 +354,7 @@ export class ReverseChannelHub {
         ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}),
         // Its extra headers (a door's pass): every remote path reads the file per request and sends them, as for an http host.
         ...(r.headers_file ? { headers_file: r.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}),
-        // Its relay choice (STAGE): input to these seats isn't sent over the channel either.
+        // Its relay choice: input to these seats isn't sent over the channel either.
         ...(r.typing_off ? { typing_off: r.typing_off } : {}),
       }));
       return { ok: true, registry: { ...loaded.registry, hosts: [...loaded.registry.hosts, ...projected] } };

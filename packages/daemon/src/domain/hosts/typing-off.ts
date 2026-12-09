@@ -1,4 +1,4 @@
-// STAGE (Root's O1, D1-D3): an operator's choice on this daemon's registry entry for a machine, `typing_off: [member@rig, …]`,
+// typing_off: an operator's choice on this daemon's registry entry for a machine, `typing_off: [member@rig, …]`,
 // that input this daemon relays to those seats isn't sent: terminal keys and text, and sends (plain, enveloped,
 // dangerouslyInteract or typeWithoutChecking). It applies to every client of this daemon's relay, not to an authenticated
 // identity. That machine isn't told and doesn't enforce it: its own terminal, its local users and anything that calls its
@@ -6,7 +6,7 @@
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHostEntry } from "./hosts-registry-reader.js";
 import { remoteJsonRequest, type RemoteJsonDeps } from "./remote-daemon-http.js";
 
-/** The line a viewer reads when its typing isn't sent (program-ux's words; no code shown, input never echoed). */
+/** The line a viewer reads when its typing isn't sent (no code shown, input never echoed). */
 export const TYPING_OFF_LINE = "[OpenRig: typing into this agent is off here. Nothing was sent.]";
 /** The HTTP refusal's detail. `protected_target` stays the machine-readable code only. */
 export const TYPING_OFF_DETAIL = "Typing into this agent is off here. Nothing was sent. Give it work through the queue instead.";
