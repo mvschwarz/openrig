@@ -73,7 +73,7 @@ export function handleExportYaml(c: Context): Response {
       .map(({ from, to, kind }) => `# Not carried: the ${kind} edge from ${from} to ${to}, because it touches a seat pool agent, which an export leaves out.\n`));
     // A reason can quote stored text with control characters (YAML refuses NUL); escaped, it stays one comment line.
     notCarried.push(...exporter.watchdogsNotCarried(rigId)
-      .map((reason) => `# Watchdogs not carried: ${escapeControlChars(reason)}.\n`));
+      .map((reason) => `# Not carried: watchdogs: ${escapeControlChars(reason)}.\n`));
     if (isPodAware) notCarried.push(...exporter.seatStartupTextNotCarried(rigId)
       .map(seat => `# Not carried: ${JSON.stringify(seat)}'s seat-specific startup text; inspect it before importing.\n`));
     const memberStartupOmissions = isPodAware ? exporter.memberStartupNotCarried(rigId)
