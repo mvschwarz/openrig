@@ -15,7 +15,7 @@ import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
-import { captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { broadcastToRemoteHost, captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/hosts/remote-talk.js";
 import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
@@ -503,6 +503,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       // OPR.0.4.3.30 — when set, the fan-out wraps each recipient in its own From/To envelope.
       // `rig broadcast` never sets it (raw-to-all, unchanged).
       envelopeSender?: string | null;
+      /** A registered machine to broadcast on: that machine's own broadcast route resolves the target and sends. */
+      host?: string;
     }>();
 
     if (!body.text) {
@@ -533,7 +535,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       envelopeSender = derivedActor ?? UNKNOWN_SENDER_MARKER;
     }
 
-    const target: TargetSpec =
+    const target: Exclude<TargetSpec, { session: string }> =
       body.sessions && body.sessions.length > 0
         ? { sessions: body.sessions }
         : body.pod
@@ -541,6 +543,16 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
           : body.rig
             ? { rig: body.rig }
             : { global: true };
+
+    // A broadcast naming another registered machine is that machine's to resolve and send, with this relay's typing_off
+    // list held. It never falls through to a rig of the same name on this machine.
+    const host = remoteHost(body.host);
+    if (host) {
+      const reply = await broadcastToRemoteHost({ host, target, text: body.text, sender: derivedActor, enveloped: envelopeSender !== undefined,
+        verify: body.verify, force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true }, talkDeps(c));
+      return c.json(reply.body, reply.status);
+    }
 
     const result = await transport.broadcast(target, body.text, {
       verify: body.verify,
