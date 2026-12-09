@@ -1,6 +1,6 @@
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
-import { isSeq, parseDocument } from "yaml";
+import { isAlias, isScalar, isSeq, parseDocument } from "yaml";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema, poolAdvisories } from "./rigspec-schema.js";
 import { assertShippableSubstance, resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
@@ -366,8 +366,9 @@ export class PodBundleAssembler {
       return [mapping.originalRef, `local:${rel}`];
     }));
     const rewriteRef = (field: Array<string | number>) => {
-      const ref = document.getIn(field);
-      const localRef = typeof ref === "string" ? rewrites.get(ref) : undefined;
+      const node = document.getIn(field, true);
+      const ref = isAlias(node) ? node.resolve(document) : node;
+      const localRef = isScalar(ref) && typeof ref.value === "string" ? rewrites.get(ref.value) : undefined;
       if (localRef !== undefined) document.setIn(field, localRef);
     };
     rewriteRef(["wraps", "ref"]);

@@ -1691,4 +1691,39 @@ describe("PodBundleAssembler: a member whose agent spec wraps a stock spec", () 
     });
     expect(packaged.ok, JSON.stringify(packaged)).toBe(true);
   });
+
+  it.each(["stock", "extra"])("rewrites an aliased %s ref without changing its summary anchor", (name) => {
+    const summary = `summary: &${name} path:/elsewhere/${name}\n`;
+    const files: Record<string, string> = { ...wrapperFiles(),
+      [`${RIG_ROOT}/agents/mine/agent.yaml`]: summary + wrapperFiles()[`${RIG_ROOT}/agents/mine/agent.yaml`]!
+        .replace("local:../stock", "path:/elsewhere/stock")
+        .replace("local:../extra", "path:/elsewhere/extra")
+        .replace(`ref: path:/elsewhere/${name}`, `ref: *${name}`),
+      "/elsewhere/stock/agent.yaml": wrapperFiles()[`${RIG_ROOT}/agents/stock/agent.yaml`]!,
+      "/elsewhere/stock/skills/base/SKILL.md": "base",
+      "/elsewhere/shared/agent.yaml": wrapperFiles()[`${RIG_ROOT}/agents/shared/agent.yaml`]!,
+      "/elsewhere/shared/skills/shared/SKILL.md": "shared",
+      "/elsewhere/extra/agent.yaml": wrapperFiles()[`${RIG_ROOT}/agents/extra/agent.yaml`]!,
+      "/elsewhere/extra/skills/extra/SKILL.md": "extra",
+    };
+    const original = resolveAgentRef("local:agents/mine", RIG_ROOT, {
+      readFile: p => files[p]!, exists: p => p in files,
+    });
+    expect(original.ok, JSON.stringify(original)).toBe(true);
+
+    const { written } = assemble(files);
+    const wrapper = written["/tmp/staging/agents/mine/agent.yaml"]!;
+    expect(wrapper).toContain(summary.trimEnd());
+    expect(parseYaml(wrapper)).toMatchObject({
+      summary: `path:/elsewhere/${name}`,
+      wraps: { ref: "local:../stock" }, imports: [{ ref: "local:../extra" }],
+    });
+    const packaged = resolveAgentRef("local:agents/mine", "/tmp/staging", {
+      readFile: p => Buffer.from(written[p]!).toString("utf8"), exists: p => p in written,
+    });
+    expect(packaged.ok, JSON.stringify(packaged)).toBe(true);
+    if (!original.ok || !packaged.ok) return;
+    expect(packaged.imports.map(i => i.spec.name)).toEqual(original.imports.map(i => i.spec.name));
+    expect(packaged.resolved.spec.profiles).toEqual(original.resolved.spec.profiles);
+  });
 });
