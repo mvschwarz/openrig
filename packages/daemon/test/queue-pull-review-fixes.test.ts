@@ -22,7 +22,7 @@ import { RETURN_ROUTE_NOT_CARRIED_TAG } from "../src/domain/return-route.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import {
-  LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, listStagedPulls, pullPayloadDigest, recordItemOrigin, resolvePulledReference, stagePull, stagedPullGroups, type StagedPullPayload,
+  LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, getPullReceipt, holdsReceiptUnder, listStagedPulls, originUncheckedMessage, pullPayloadDigest, recordItemOrigin, resolvePulledReference, senderLocalItem, stagePull, stagedPullGroups, type StagedPullPayload,
 } from "../src/domain/queue-pull.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -792,6 +792,7 @@ describe("one item across push and pull: identity is the sending daemon and its 
     const relayed = (id: string, body = "relayed work") => push(id, { body }, "host-laptop");
     const local = (id: string, body = "local work") => localCreate(id, { "X-OpenRig-Session": "orch@rig-a" }, { body });
     const codes = (out: Created) => out.advisories?.map((a) => a.code) ?? [];
+    const unkindAll = (id: string) => laptop.db.prepare("UPDATE queue_pull_receipts SET create_kind = NULL WHERE remote_qitem_id = ?").run(id);
 
     it("the relay's own retry finds the row it pushed: no second row", async () => {
       const id = "qitem-self-relay-retry";
@@ -817,13 +818,642 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(rows()).toBe(2);
     });
 
-    it("a seat's create after the relay's row keeps today's rule", async () => {
+    it("a relay's row under the id: the seat's create arrives under a new id, and each side's retry finds its own row", async () => {
       const id = "qitem-self-relay-then-local";
       expect((await relayed(id)).status).toBe(201);
       const res = await local(id);
-      // Today's rule for a seat's create under this host's id: the ordinary retry rule against the row under the id.
-      expect(res.status).toBe(409);
+      expect(res.status).toBe(201);
+      const mine = (await res.json()) as Created;
+      expect(mine).toMatchObject({ body: "local work", senderQitemId: id });
+      expect(mine.qitemId).not.toBe(id);
+      expect(codes(mine)).toContain("qitem_id_reassigned");
+      expect(((await (await local(id)).json()) as Created)).toMatchObject({ qitemId: mine.qitemId, body: "local work" });
+      expect(((await (await relayed(id)).json()) as Created)).toMatchObject({ qitemId: id, body: "relayed work" });
       expect(laptop.repo.getById(id)?.body).toBe("relayed work");
+      expect(rows()).toBe(2);
+    });
+
+    // The maintainer's second case: another host holds the id, so both creates move to new ids, each with its own receipt.
+    it.each([["the seat's create", "local"], ["the relay", "relay"]] as const)(
+      "another host holds the id: %s first, then the other; each moves to its own new id, and each retry finds its own row",
+      async (_label, first) => {
+        const id = `qitem-self-behind-other-${first}-first`;
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const send = { local: () => local(id), relay: () => relayed(id) };
+        const second = first === "local" ? "relay" : "local";
+        const a = (await (await send[first]()).json()) as Created;
+        const b = (await (await send[second]()).json()) as Created;
+        const byKind = { [first]: a, [second]: b } as Record<"local" | "relay", Created>;
+        expect(byKind.local).toMatchObject({ body: "local work", senderQitemId: id });
+        expect(byKind.relay).toMatchObject({ body: "relayed work", senderQitemId: id });
+        expect(new Set([id, a.qitemId, b.qitemId]).size).toBe(3);
+        expect(((await (await local(id)).json()) as Created)).toMatchObject({ qitemId: byKind.local.qitemId, body: "local work" });
+        expect(((await (await relayed(id)).json()) as Created)).toMatchObject({ qitemId: byKind.relay.qitemId, body: "relayed work" });
+        expect(laptop.repo.getById(id)?.body).toBe("other host's work");
+        expect(rows()).toBe(3);
+        expect((laptop.db.prepare("SELECT create_kind AS kind FROM queue_pull_receipts WHERE remote_qitem_id = ? ORDER BY kind").all(id) as Array<{ kind: string }>)
+          .map((r) => r.kind)).toEqual(["relay", "seat"]);
+        // A reply from each side to the id maps to that side's own item.
+        const reply = { destinationSession: "human-founder@external", humanIntent: "update", summary: "Status", evidenceRef: "/proof.md", replyTo: id };
+        const relayReply = (await (await push(`${id}-relay-reply`, { ...reply, body: "relay's reply" }, "host-laptop")).json()) as Created & { replyTo: string | null };
+        const seatReply = (await (await localCreate(`${id}-seat-reply`, { "X-OpenRig-Session": "orch@rig-a" }, { ...reply, body: "seat's reply" })).json()) as Created & { replyTo: string | null };
+        expect(relayReply.replyTo).toBe(byKind.relay.qitemId);
+        expect(seatReply.replyTo).toBe(byKind.local.qitemId);
+      },
+    );
+
+    // A pull entry that reports this host's own id (pointed back at this host): its earlier reply waits for the relay's item
+    // under the id, never for a seat's create here.
+    it("a reply pulled from this host's own id waits for the relay's moved item, not the seat's", async () => {
+      const id = "qitem-self-pulled-reply";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const pulled = await outcome(await acceptFrom("dell", "qitem-self-pulled-reply-r", { ...BASE, destinationSession: "human-founder@external",
+        humanIntent: "update", summary: "Status", evidenceRef: "/proof.md", body: "pulled reply", replyTo: id }, "host-laptop"));
+      expect(pulled.outcome).toBe("accepted");
+      const replyTo = () => laptop.repo.getById(pulled.localQitemId!)?.replyTo ?? null;
+      expect(replyTo()).toBeNull();
+      const mine = (await (await local(id)).json()) as Created;
+      expect(mine.qitemId).not.toBe(id);
+      expect(replyTo()).toBeNull();
+      const theirs = (await (await relayed(id)).json()) as Created;
+      expect(theirs.qitemId).not.toBe(mine.qitemId);
+      expect(replyTo()).toBe(theirs.qitemId);
+    });
+
+    // Review of 9ec2b2a7: a retry, a reply and a pull each reach the same side's item.
+    describe("each lookup reaches the same side's item", () => {
+      const reply = { destinationSession: "human-founder@external", humanIntent: "update", summary: "Status", evidenceRef: "/proof.md" };
+      const pulledReply = async (remoteId: string, replyTo: string) => outcome(await acceptFrom("dell", remoteId,
+        { ...BASE, ...reply, body: "pulled reply", replyTo }, "host-laptop"));
+
+      it("a relay whose retry goes to its receipt: its reply goes there too, not to its earlier row", async () => {
+        const id = "qitem-self-relay-receipt-reply";
+        expect((await relayed(id)).status).toBe(201);
+        const digest = (laptop.db.prepare("SELECT digest FROM queue_item_origins WHERE qitem_id = ?").get(id) as { digest: string }).digest;
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        const moved = (await (await relayed(id)).json()) as Created;
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = ? WHERE qitem_id = ?").run(digest, id);
+        expect(((await (await relayed(id)).json()) as Created).qitemId).toBe(moved.qitemId);
+        const answer = (await (await push(`${id}-r`, { ...reply, body: "relay's reply", replyTo: id }, "host-laptop")).json()) as Created & { replyTo: string | null };
+        expect(answer.replyTo).toBe(moved.qitemId);
+      });
+
+      it("a seat's create under the local id of a relay's moved item doesn't take that item", async () => {
+        const id = "qitem-self-moved-relay-id";
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const theirs = (await (await relayed(id)).json()) as Created;
+        const res = await local(theirs.qitemId);
+        expect(res.status).toBe(201);
+        const mine = (await res.json()) as Created;
+        expect(mine).toMatchObject({ body: "local work" });
+        expect(mine.qitemId).not.toBe(theirs.qitemId);
+        expect(laptop.repo.getById(theirs.qitemId)?.body).toBe("relayed work");
+      });
+
+      it("a reply pulled from this host's own id never names a seat's row or a seat's moved item", async () => {
+        const own = "qitem-self-seat-own-row";
+        expect((await local(own)).status).toBe(201);
+        const id = "qitem-self-seat-moved-row";
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = (await (await local(id)).json()) as Created;
+        for (const [remote, parent] of [["qitem-self-pull-r1", own], ["qitem-self-pull-r2", moved.qitemId]] as const) {
+          const out = await pulledReply(remote, parent);
+          expect(out.outcome).toBe("accepted");
+          expect(laptop.repo.getById(out.localQitemId!)?.replyTo ?? null).toBeNull();
+        }
+        expect(await as("host-laptop", () => resolvePulledReference(laptop.db, own, "host-laptop"))).toBeNull();
+        expect(await as("host-laptop", () => resolvePulledReference(laptop.db, moved.qitemId, "host-laptop"))).toBeNull();
+      });
+
+      it("a pull from this host's own id under a seat's row id arrives as its own row, not a conflict", async () => {
+        const id = "qitem-self-pull-beside-seat";
+        expect((await local(id)).status).toBe(201);
+        const out = await outcome(await acceptFrom("dell", id, { ...BASE, body: "pulled work" }, "host-laptop"));
+        expect(out.outcome).toBe("accepted");
+        expect(out.localQitemId).not.toBe(id);
+        expect(laptop.repo.getById(id)?.body).toBe("local work");
+      });
+
+      it("a pulled item under this host's own id is the relay side's, never the seat's", async () => {
+        const id = "qitem-self-pull-only";
+        const out = await outcome(await acceptFrom("dell", id, { ...BASE, body: "pulled work" }, "host-laptop"));
+        expect(out.outcome).toBe("accepted");
+        expect(await as("host-laptop", () => senderLocalItem(laptop.db, id, "host-laptop", true))).toBeNull();
+        expect(await as("host-laptop", () => senderLocalItem(laptop.db, id, "host-laptop", false))).toMatchObject({ localQitemId: out.localQitemId });
+      });
+    });
+
+    // Review of 10364910: a pushed reply or lineage that names only the other create's row here maps to nothing, in
+    // either direction; a relay's reference goes only where the relay's create would.
+    it.each([["a relay's reply, beside a seat's row", "seat"], ["a seat's reply, beside a relay's row", "relay"]] as const)(
+      "%s: the reply stays unresolved and its lineage is qualified, not the other side's row", async (_label, held) => {
+        const id = `qitem-self-other-parent-${held}`;
+        expect((await (held === "seat" ? local(id) : relayed(id))).status).toBe(201);
+        const fields = { destinationSession: "human-founder@external", humanIntent: "update", summary: "Status", evidenceRef: "/proof.md",
+          body: "a reply", replyTo: id, chainOfRecord: [id] };
+        const res = held === "seat"
+          ? await push(`${id}-r`, fields, "host-laptop")
+          : await localCreate(`${id}-r`, { "X-OpenRig-Session": "orch@rig-a" }, fields);
+        expect(res.status).toBe(201);
+        const out = (await res.json()) as Created & { replyTo: string | null; tags: string[]; chainOfRecord: string[] };
+        expect(out.replyTo ?? null).toBeNull();
+        expect(out.tags).toContain(`reply-to-unresolved:${id}`);
+        expect(out.chainOfRecord).toEqual([`pushed:host-laptop:${id}`]);
+      },
+    );
+
+    it("a relay's reference to an unclassified row or to its own moved item goes where its create would: nowhere yet", async () => {
+      const id = "qitem-self-relay-ref-unknown";
+      expect((await relayed(id)).status).toBe(201);
+      laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+      expect(await as("host-laptop", () => senderLocalItem(laptop.db, id, "host-laptop", false))).toBeNull();
+      const other = "qitem-self-relay-ref-moved";
+      expect((await push(other, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const moved = (await (await relayed(other)).json()) as Created;
+      expect(await as("host-laptop", () => senderLocalItem(laptop.db, moved.qitemId, "host-laptop", false))).toBeNull();
+      const created = (await (await relayed(moved.qitemId)).json()) as Created;
+      expect(created.qitemId).not.toBe(moved.qitemId);
+    });
+
+    it("a relay using the local id of a moved push from before receipts had a kind is told the match couldn't be checked", async () => {
+      const id = "qitem-self-legacy-moved";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const moved = (await (await relayed(id)).json()) as Created;
+      unkindAll(id);
+      const res = await relayed(moved.qitemId);
+      expect(res.status).toBe(201);
+      const out = (await res.json()) as Created;
+      expect(out.qitemId).not.toBe(moved.qitemId);
+      expect(codes(out)).toContain("push_origin_unchecked");
+    });
+
+    // Review of 7bc537e4 (attempt 4): another host holds the id and only the other side's receipt is here; an early
+    // reference from this side names nothing yet, in either direction.
+    it.each([["a relay's reply, while only the seat's receipt is here", "local"], ["a seat's reply, while only the relay's receipt is here", "relay"]] as const)(
+      "%s: unresolved, with qualified lineage, not the other host's row", async (_label, first) => {
+        const id = `qitem-self-early-ref-${first}`;
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = (await (await (first === "local" ? local(id) : relayed(id))).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        const fields = { destinationSession: "human-founder@external", humanIntent: "update", summary: "Status", evidenceRef: "/proof.md",
+          body: "an early reply", replyTo: id, chainOfRecord: [id] };
+        const res = first === "local"
+          ? await push(`${id}-r`, fields, "host-laptop")
+          : await localCreate(`${id}-r`, { "X-OpenRig-Session": "orch@rig-a" }, fields);
+        expect(res.status).toBe(201);
+        const out = (await res.json()) as Created & { replyTo: string | null; tags: string[]; chainOfRecord: string[] };
+        expect(out.replyTo ?? null).toBeNull();
+        expect(out.tags).toContain(`reply-to-unresolved:${id}`);
+        expect(out.chainOfRecord).toEqual([`pushed:host-laptop:${id}`]);
+      },
+    );
+
+    it("on a database from before migration 214, a moved push row is unclassified: the seat side takes it, the relay side doesn't", async () => {
+      const db = new Database(":memory:");
+      migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== "214_queue_pull_receipt_kind.sql"));
+      const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      const moved = (await repo.create({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "moved work", nudge: false } as never)).qitemId;
+      db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, 'host-laptop', 'sha256:payload', '2026-12-07T00:00:00.000Z')").run(moved);
+      db.prepare("INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at) VALUES (?, '', 'qitem-original', 'sha256:payload', 'host-laptop', '2026-12-07T00:00:00.000Z')").run(moved);
+      expect(await as("host-laptop", () => senderLocalItem(db, moved, "host-laptop", true))).toMatchObject({ localQitemId: moved });
+      expect(await as("host-laptop", () => senderLocalItem(db, moved, "host-laptop", false))).toBeNull();
+      db.close();
+    });
+
+    // Review of 6ab7223c (attempt 5).
+    it("a reply pulled from this host's own id never names an unclassified row (no digest): unresolved, lineage qualified", async () => {
+      const id = "qitem-self-pull-unknown-parent";
+      expect((await local(id)).status).toBe(201);
+      laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+      const out = await outcome(await acceptFrom("dell", `${id}-r`, { ...BASE, destinationSession: "human-founder@external", humanIntent: "update",
+        summary: "Status", evidenceRef: "/proof.md", body: "pulled reply", replyTo: id, chainOfRecord: [id] }, "host-laptop"));
+      expect(out.outcome).toBe("accepted");
+      const reply = laptop.repo.getById(out.localQitemId!)!;
+      expect(reply.replyTo ?? null).toBeNull();
+      expect(reply.chainOfRecord).toEqual([`pulled:dell:${id}`]);
+    });
+
+    it("a seat's reply to a row with no recorded sender goes where its create goes, even beside a relay's receipt", async () => {
+      const id = "qitem-self-unrecorded-row";
+      await laptop.repo.create({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "local work", nudge: false, qitemId: id } as never);
+      const theirs = (await (await relayed(id)).json()) as Created;
+      expect(theirs.qitemId).not.toBe(id);
+      expect(((await (await local(id)).json()) as Created).qitemId).toBe(id);
+      const res = await localCreate(`${id}-r`, { "X-OpenRig-Session": "orch@rig-a" }, { destinationSession: "human-founder@external", humanIntent: "update",
+        summary: "Status", evidenceRef: "/proof.md", body: "a reply", replyTo: id });
+      expect(res.status).toBe(201);
+      expect(((await res.json()) as { replyTo: string | null }).replyTo).toBe(id);
+    });
+
+    it("a database without the receipt table holds no receipt (the route's other-side check)", () => {
+      const db = new Database(":memory:");
+      migrate(db, ALL_MIGRATIONS.filter((m) => Number(m.name.slice(0, 3)) < 205));
+      expect(holdsReceiptUnder(db, "host-laptop", "qitem-x")).toBe(false);
+      db.close();
+    });
+
+    // Review of 0af6355b (attempt 6): an unknown kind may be the seat's, so the relay side's references to anything an
+    // unclassified record names stay unresolved, and a pull's neighbour that isn't a relay's own row is no conflict.
+    describe("what an unclassified record names, on the relay side", () => {
+      const reply = { destinationSession: "human-founder@external", humanIntent: "update", summary: "Status", evidenceRef: "/proof.md" };
+      // A seat's create moved behind another host's row, its receipt written before receipts had a kind.
+      const legacySeatMove = async (id: string) => {
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = (await (await local(id)).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        unkindAll(id);
+        return moved.qitemId;
+      };
+
+      it("a reply pulled from this host's own id names neither the original id nor the local id of a legacy moved receipt", async () => {
+        const id = "qitem-self-legacy-seat-pulled";
+        const moved = await legacySeatMove(id);
+        for (const [remote, parent] of [[`${id}-r1`, id], [`${id}-r2`, moved]] as const) {
+          const out = await outcome(await acceptFrom("dell", remote, { ...BASE, ...reply, body: "pulled reply", replyTo: parent, chainOfRecord: [parent] }, "host-laptop"));
+          expect(out.outcome).toBe("accepted");
+          const row = laptop.repo.getById(out.localQitemId!)!;
+          expect(row.replyTo ?? null).toBeNull();
+          expect(row.chainOfRecord).toEqual([`pulled:dell:${parent}`]);
+        }
+        // The seat's create retry under the original id still reaches its item, saying the match couldn't be checked.
+        const retry = (await (await local(id)).json()) as Created;
+        expect(retry.qitemId).toBe(moved);
+        expect(codes(retry)).toContain("push_origin_unchecked");
+      });
+
+      it("a relay's reply to the original id of a legacy moved receipt stays unresolved, with qualified lineage", async () => {
+        const id = "qitem-self-legacy-seat-relay-ref";
+        await legacySeatMove(id);
+        const res = await push(`${id}-r`, { ...reply, body: "relay's reply", replyTo: id, chainOfRecord: [id] }, "host-laptop");
+        expect(res.status).toBe(201);
+        const out = (await res.json()) as Created & { replyTo: string | null; tags: string[]; chainOfRecord: string[] };
+        expect(out.replyTo ?? null).toBeNull();
+        expect(out.tags).toContain(`reply-to-unresolved:${id}`);
+        expect(out.chainOfRecord).toEqual([`pushed:host-laptop:${id}`]);
+      });
+
+      it("a relay's receipt for the id beside an unclassified row under it: neither a pulled nor a relay's reply links", async () => {
+        const id = "qitem-self-receipt-beside-unknown";
+        expect((await relayed(id)).status).toBe(201);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        const moved = (await (await relayed(id)).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        const pulled = await outcome(await acceptFrom("dell", `${id}-r1`, { ...BASE, ...reply, body: "pulled reply", replyTo: id }, "host-laptop"));
+        expect(pulled.outcome).toBe("accepted");
+        expect(laptop.repo.getById(pulled.localQitemId!)?.replyTo ?? null).toBeNull();
+        const res = await push(`${id}-r2`, { ...reply, body: "relay's reply", replyTo: id }, "host-laptop");
+        expect(res.status).toBe(201);
+        expect(((await res.json()) as { replyTo: string | null }).replyTo ?? null).toBeNull();
+      });
+
+      it("a reply pulled from this host's own id naming a relay's moved local id stays unresolved", async () => {
+        const id = "qitem-self-relay-moved-pulled-ref";
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = (await (await relayed(id)).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        const out = await outcome(await acceptFrom("dell", `${id}-r`, { ...BASE, ...reply, body: "pulled reply", replyTo: moved.qitemId }, "host-laptop"));
+        expect(out.outcome).toBe("accepted");
+        expect(laptop.repo.getById(out.localQitemId!)?.replyTo ?? null).toBeNull();
+      });
+
+      it("a pull from this host's own id with other content under a relay's moved local id arrives as its own row, not a conflict", async () => {
+        const base = "qitem-self-pull-beside-moved";
+        expect((await push(base, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const id = ((await (await relayed(base)).json()) as Created).qitemId;
+        const before = laptop.repo.getById(id)!.body;
+        const out = await outcome(await acceptFrom("dell", id, { ...BASE, body: "pulled work" }, "host-laptop"));
+        expect(out.outcome).toBe("accepted");
+        expect(out.localQitemId).not.toBe(id);
+        expect(laptop.repo.getById(out.localQitemId!)?.body).toBe("pulled work");
+        expect(laptop.repo.getById(id)?.body).toBe(before);
+      });
+
+      it("a pull from this host's own id with other content under an unclassified row (no digest) keeps the earlier rule: a conflict, nothing stored", async () => {
+        const id = "qitem-self-pull-beside-unknown";
+        expect((await local(id)).status).toBe(201);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        const before = laptop.repo.getById(id)!.body;
+        const count = rows();
+        const out = await outcome(await acceptFrom("dell", id, { ...BASE, body: "pulled work" }, "host-laptop"));
+        expect(out.outcome).toBe("conflict");
+        expect(out.localQitemId).toBe(id);
+        expect(rows()).toBe(count);
+        expect(laptop.repo.getById(id)?.body).toBe(before);
+      });
+
+      it("a pull from this host's own id with the same content as an unclassified relay row (no digest) keeps the earlier rule: a conflict, nothing stored", async () => {
+        const id = "qitem-self-pull-same-unknown";
+        const create = { body: "relayed work", sourceSession: "orch@rig-a" };
+        expect((await push(id, create, "host-laptop")).status).toBe(201);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        const count = rows();
+        const out = await outcome(await acceptFrom("dell", id, { ...PUSHED, ...create, qitemId: id }, "host-laptop"));
+        expect(out.outcome).toBe("conflict");
+        expect(out.localQitemId).toBe(id);
+        expect(rows()).toBe(count);
+        expect(receipts()).toBe(0);
+      });
+
+      it("a seat's create with other text, after a pull adopted the relay's row under this host's own id: answered by that row with the advisory, not refused", async () => {
+        const id = "qitem-self-adopted-then-seat";
+        // The relay's create has the same source and destination as the seat's later one, so only the text differs.
+        const relayedCreate = { body: "relayed work", sourceSession: "orch@rig-a" };
+        expect((await push(id, relayedCreate, "host-laptop")).status).toBe(201);
+        const adopted = await acceptFrom("dell", id, { ...PUSHED, ...relayedCreate, qitemId: id }, "host-laptop");
+        // The entry declares another host, so the adoption also reports that finding; the receipt X->X is what matters.
+        expect(await outcome(adopted)).toMatchObject({ outcome: "already-accepted", localQitemId: id });
+        expect(laptop.db.prepare("SELECT local_qitem_id, remote_qitem_id FROM queue_pull_receipts").all()).toEqual([{ local_qitem_id: id, remote_qitem_id: id }]);
+        const count = rows();
+        const res = await local(id, "the seat's other text");
+        expect(res.status).toBe(201);
+        const out = (await res.json()) as Created;
+        expect(out.qitemId).toBe(id);
+        expect(codes(out)).toContain("push_origin_unchecked");
+        expect(rows()).toBe(count);
+        expect(laptop.repo.getById(id)?.body).toBe("relayed work");
+      });
+
+      it("a seat's create beside a pull receipt under its id that names another row still compares the pull's payload: refused, not answered by the row under the id", async () => {
+        const id = "qitem-self-pull-receipt-elsewhere";
+        const relayedCreate = { body: "relayed work", sourceSession: "orch@rig-a" };
+        expect((await push(id, relayedCreate, "host-laptop")).status).toBe(201);
+        // Another row, and a pull receipt (no kind) for this id that names it: older-build data, seeded directly.
+        expect((await local("qitem-self-pull-receipt-target", "pulled work")).status).toBe(201);
+        laptop.db.prepare(`INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at) VALUES (?, ?, ?, ?, ?, ?)`)
+          .run("qitem-self-pull-receipt-target", "dell", id, "sha256:other", "host-laptop", new Date().toISOString());
+        const count = rows();
+        const res = await local(id, "the seat's other text");
+        expect(res.status).toBe(409);
+        const refused = (await res.json()) as { error?: string; message?: string };
+        expect(refused.error).toBe("pull_receipt_conflict");
+        // The refusal names the row the pull receipt points to, not the row under the id.
+        expect(refused.message).toContain("qitem-self-pull-receipt-target");
+        expect(rows()).toBe(count);
+        expect(laptop.repo.getById(id)?.body).toBe("relayed work");
+      });
+
+      it("a relay's older row under this host's own id (no digest), scrubbed here: a pull of its staged copy is a conflict, and the erased body isn't stored again", async () => {
+        const id = "qitem-self-unclassified-scrubbed";
+        const secret = "erased relay work";
+        expect((await relayed(id, secret)).status).toBe(201);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        expect(receipts()).toBe(0);
+        await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: id, action: "scrub" }] } });
+        expect(laptop.repo.getById(id)?.body).toBe("");
+        const count = rows();
+        const res = await acceptFrom("dell", id, { ...PUSHED, sourceSession: "orch@rig-a@host-sender", body: secret }, "host-laptop");
+        expect(res.status).toBe(409);
+        expect((await outcome(res)).outcome).toBe("conflict");
+        expect(rows()).toBe(count);
+        expect(laptop.db.prepare("SELECT 1 FROM queue_items WHERE body = ?").get(secret)).toBeUndefined();
+      });
+
+      it("without the receipt and origin tables, a seat's update keeps its parent, its own row or another host's (the route)", async () => {
+        const parent = "qitem-old-fixture-parent";
+        expect((await local(parent)).status).toBe(201);
+        // A parent that came from another host: the seat's create wouldn't take it, so the route asks for receipts.
+        const pushed = "qitem-old-fixture-pushed";
+        expect((await push(pushed, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        // An older fixture: before the receipt (205) and origin (206) tables.
+        laptop.db.prepare("DROP TABLE queue_pull_receipts").run();
+        laptop.db.prepare("DROP TABLE queue_item_origins").run();
+        for (const replyTo of [parent, pushed]) {
+          const res = await localCreate(`${replyTo}-r`, { "X-OpenRig-Session": "orch@rig-a" }, { ...reply, body: "a reply", replyTo });
+          expect(res.status).toBe(201);
+          const out = (await res.json()) as { qitemId: string; replyTo: string | null };
+          expect(out.replyTo).toBe(replyTo);
+          expect(laptop.repo.getById(out.qitemId)?.replyTo).toBe(replyTo);
+        }
+        // A relay's update naming that row: the relay side's checks read no receipt or origin table, as on main.
+        const res = await push(`${pushed}-relay-r`, { ...reply, body: "relay's reply", replyTo: pushed }, "host-laptop");
+        expect(res.status).toBe(201);
+        expect(((await res.json()) as { replyTo: string | null }).replyTo).toBe(pushed);
+      });
+
+      it("on a database from before migration 214, a push receipt has no kind: the relay side links nothing for its id", async () => {
+        const db = new Database(":memory:");
+        migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== "214_queue_pull_receipt_kind.sql"));
+        const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+        const moved = (await repo.create({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "moved work", nudge: false } as never)).qitemId;
+        db.prepare("INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at) VALUES (?, '', 'qitem-legacy-original', 'sha256:payload', 'host-laptop', '2026-12-07T00:00:00.000Z')").run(moved);
+        expect(await as("host-laptop", () => resolvePulledReference(db, "qitem-legacy-original", "host-laptop"))).toBeNull();
+        expect(await as("host-laptop", () => senderLocalItem(db, "qitem-legacy-original", "host-laptop", false))).toBeNull();
+        expect(await as("host-laptop", () => senderLocalItem(db, "qitem-legacy-original", "host-laptop", true))).toMatchObject({ localQitemId: moved });
+        db.close();
+      });
+    });
+
+    it("a reference under this host's own id is read on a database from before migration 214", async () => {
+      const db = new Database(":memory:");
+      migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== "214_queue_pull_receipt_kind.sql"));
+      expect(await as("h1", () => resolvePulledReference(db, "qitem-none", "h1"))).toBeNull();
+      db.close();
+    });
+
+    it("a receipt from before migration 214 is still read, and has no seat receipt", () => {
+      const db = new Database(":memory:");
+      migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== "214_queue_pull_receipt_kind.sql"));
+      db.prepare("INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at) VALUES ('l1', '', 'r1', 'd', 'h1', '2026-12-07T00:00:00.000Z')").run();
+      expect(getPullReceipt(db, "h1", "r1")).toMatchObject({ localQitemId: "l1", createKind: null });
+      expect(getPullReceipt(db, "h1", "r1", true)).toBeNull();
+      db.close();
+    });
+
+    // A receipt written before receipts recorded which create made it: it may be the seat's or a relay's. Both creates keep
+    // today's rule against it, with no new refusal, and say the match couldn't be checked.
+    describe("a receipt from before receipts had a kind", () => {
+      const unkind = (id: string) => laptop.db.prepare("UPDATE queue_pull_receipts SET create_kind = NULL WHERE remote_qitem_id = ?").run(id);
+
+      it.each([["the seat's create", "local"], ["the relay", "relay"]] as const)("%s's own retry is answered from it, and says so", async (_label, kind) => {
+        const id = `qitem-self-unkinded-${kind}`;
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const send = kind === "local" ? () => local(id) : () => relayed(id);
+        const moved = (await (await send()).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        unkind(id);
+        const res = await send();
+        expect(res.status).toBe(201);
+        const retry = (await res.json()) as Created;
+        expect(retry.qitemId).toBe(moved.qitemId);
+        expect(codes(retry)).toContain("push_origin_unchecked");
+        expect(rows()).toBe(2);
+      });
+
+      it.each([["the seat's create meets a relay's", "relay", "local"], ["a relay meets a seat's", "local", "relay"]] as const)(
+        "%s: today's rule refuses it as before, the refusal says the match couldn't be checked, and nothing is written",
+        async (_label, made, then) => {
+          const id = `qitem-self-unkinded-${made}-then-${then}`;
+          expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+          const send = { local: () => local(id), relay: () => relayed(id) };
+          expect((await send[made]()).status).toBe(201);
+          unkind(id);
+          const res = await send[then]();
+          expect(res.status).toBe(409);
+          const out = (await res.json()) as { error: string; message: string };
+          expect(out.error).toBe("qitem_id_reuse");
+          expect(out.message).toContain("couldn't be checked");
+          expect(rows()).toBe(2);
+        },
+      );
+
+      // A pull receipt never records a kind, so for a seat's create under this host's id it is an unclassified record too:
+      // the create follows it, as on main, and the answer says the match couldn't be checked, for either payload.
+      it.each([["the same payload: its item, with the advisory", "local work"], ["another payload: main's conflict, with the sentence", "changed work"]] as const)(
+        "a seat's create beside a pull receipt under this host's id, %s", async (_label, body) => {
+          const id = `qitem-self-pull-receipt-${body.split(" ")[0]}`;
+          expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+          const moved = (await (await local(id)).json()) as Created;
+          expect(moved.qitemId).not.toBe(id);
+          laptop.db.prepare("UPDATE queue_pull_receipts SET sender_entry = 'entry-1', create_kind = NULL WHERE remote_qitem_id = ? AND local_qitem_id = ?").run(id, moved.qitemId);
+          const res = await local(id, body);
+          if (body === "local work") {
+            expect(res.status).toBe(201);
+            expect(res.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+            const answer = (await res.json()) as Created;
+            expect(answer.qitemId).toBe(moved.qitemId);
+            expect(codes(answer)).toContain("push_origin_unchecked");
+          } else {
+            expect(res.status).toBe(409);
+            const out = (await res.json()) as { error: string; message: string };
+            expect(out.error).toBe("pull_receipt_conflict");
+            expect(out.message).toContain(originUncheckedMessage(id));
+          }
+          expect(rows()).toBe(2);
+        },
+      );
+
+      // A relay naming this host follows a pull receipt too, as on main, with nothing added: the unchecked note is a seat's.
+      it("a relay beside a pull receipt under this host's id gets its item with no unchecked note", async () => {
+        const id = "qitem-self-pull-receipt-relay";
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = (await (await relayed(id)).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        laptop.db.prepare("UPDATE queue_pull_receipts SET sender_entry = 'entry-1', create_kind = NULL WHERE remote_qitem_id = ? AND local_qitem_id = ?").run(id, moved.qitemId);
+        const res = await relayed(id);
+        expect(res.status).toBe(201);
+        expect(res.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+        const answer = (await res.json()) as Created;
+        expect(answer.qitemId).toBe(moved.qitemId);
+        expect(codes(answer)).not.toContain("push_origin_unchecked");
+        expect(rows()).toBe(2);
+      });
+
+      it("an erased or missing item behind it: the refusal says the match couldn't be checked", async () => {
+        const id = "qitem-self-unkinded-gone";
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = (await (await local(id)).json()) as Created;
+        unkind(id);
+        laptop.db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(moved.qitemId);
+        const res = await local(id);
+        expect(res.status).toBe(409);
+        const out = (await res.json()) as { error: string; message: string };
+        expect(out.error).toBe("pull_receipt_conflict");
+        expect(out.message).toContain("couldn't be checked");
+      });
+    });
+
+    // #4658 review (7510125911): an older receipt beside a relay's row adds no refusal, and a lost create's read-back never
+    // confirms from the other create's row or from a record from before the two were told apart.
+    describe("what an older receipt and a lost create's read-back keep", () => {
+      // A relay's row under the id, and its retry that an earlier build moved to a new id, with a receipt without a kind.
+      const legacyMovedRelay = async (id: string) => {
+        expect((await relayed(id)).status).toBe(201);
+        const digest = (laptop.db.prepare("SELECT digest FROM queue_item_origins WHERE qitem_id = ?").get(id) as { digest: string }).digest;
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        const moved = (await (await relayed(id)).json()) as Created;
+        expect(moved.qitemId).not.toBe(id);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = ? WHERE qitem_id = ?").run(digest, id);
+        unkindAll(id);
+        return moved.qitemId;
+      };
+
+      it.each([["erased", true], ["missing", false]] as const)(
+        "a seat's create beside a relay's row and an older receipt without a kind whose item is %s keeps today's answer, with the note",
+        async (_label, erase) => {
+          const id = `qitem-self-legacy-relay-${erase ? "erased" : "missing"}`;
+          const moved = await legacyMovedRelay(id);
+          if (erase) await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: moved, action: "delete" }] } });
+          else laptop.db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(moved);
+          const before = rows();
+          // Today's answer is the ordinary retry rule against the row under the id: other work there is refused as reuse.
+          const res = await local(id);
+          expect(res.status).toBe(409);
+          const out = (await res.json()) as { error: string; message: string };
+          expect(out.error).toBe("qitem_id_reuse");
+          expect(out.message).toContain("couldn't be checked");
+          expect(laptop.repo.getById(id)?.body).toBe("relayed work");
+          expect(rows()).toBe(before);
+        },
+      );
+
+      it("a seat's reply beside that relay's row and older receipt goes where its create goes: the row under the id", async () => {
+        const id = "qitem-self-legacy-relay-reply";
+        const moved = await legacyMovedRelay(id);
+        const res = await localCreate(`${id}-r`, { "X-OpenRig-Session": "orch@rig-a" }, { destinationSession: "human-founder@external", humanIntent: "update",
+          summary: "Status", evidenceRef: "/proof.md", body: "a reply", replyTo: id });
+        expect(res.status).toBe(201);
+        const reply = (await res.json()) as { replyTo: string | null };
+        expect(reply.replyTo).toBe(id);
+        expect(reply.replyTo).not.toBe(moved);
+      });
+
+      const readBack = (id: string, side?: string) => as("host-laptop", () => laptop.app.request(
+        `/api/queue/by-sender/${id}?sender=host-laptop${side === undefined ? "" : `&side=${side}`}`, {}, LOCAL));
+
+      it("a lost seat create isn't confirmed from a relay's row, nor a lost relay create from a seat's row", async () => {
+        expect((await relayed("qitem-rb-relay-only")).status).toBe(201);
+        expect((await local("qitem-rb-seat-only")).status).toBe(201);
+        for (const [id, other, own] of [["qitem-rb-relay-only", "seat", "relay"], ["qitem-rb-seat-only", "relay", "seat"]] as const) {
+          const refused = await readBack(id, other);
+          expect(refused.status).toBe(404);
+          expect(await refused.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "other-side", sideApplied: other });
+          const mine = await readBack(id, own);
+          expect(mine.status).toBe(200);
+          // The answer says which side it read back, so a caller can tell it from a daemon that ignores `side`.
+          expect(await mine.json()).toMatchObject({ qitemId: id, senderQitemId: id, sideApplied: own });
+        }
+      });
+
+      it("a read-back for either side never confirms from a record from before the two creates were told apart", async () => {
+        expect((await local("qitem-rb-unknown-row")).status).toBe(201);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run("qitem-rb-unknown-row");
+        await legacyMovedRelay("qitem-rb-legacy-receipt");
+        for (const id of ["qitem-rb-unknown-row", "qitem-rb-legacy-receipt"]) {
+          for (const side of ["seat", "relay"]) {
+            const res = await readBack(id, side);
+            expect(res.status).toBe(404);
+            expect(await res.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "unchecked", sideApplied: side });
+          }
+        }
+      });
+
+      it("a read-back that names no side answers as before; an unknown side is refused", async () => {
+        expect((await relayed("qitem-rb-no-side")).status).toBe(201);
+        const res = await readBack("qitem-rb-no-side");
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as Record<string, unknown>;
+        expect(body).toMatchObject({ qitemId: "qitem-rb-no-side" });
+        expect("sideApplied" in body).toBe(false);
+        expect((await readBack("qitem-rb-no-side", "both")).status).toBe(400);
+      });
+
+      it("a read-back with a side for another host's item applies no side, and says so (sideApplied null)", async () => {
+        expect((await push("qitem-rb-other-host")).status).toBe(201);
+        const res = await as("host-laptop", () => laptop.app.request(`/api/queue/by-sender/qitem-rb-other-host?sender=host-sender&side=relay`, {}, LOCAL));
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ qitemId: "qitem-rb-other-host", senderQitemId: "qitem-rb-other-host", sideApplied: null });
+      });
+    });
+
+    it("a seat's own row with no origin digest (an older build's) keeps today's rule for the seat's retry, and says so", async () => {
+      const id = "qitem-self-seat-unknown";
+      expect((await local(id)).status).toBe(201);
+      laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+      const res = await local(id);
+      expect(res.status).toBe(201);
+      const out = (await res.json()) as Created;
+      expect(out).toMatchObject({ qitemId: id, body: "local work" });
+      expect(codes(out)).toContain("push_origin_unchecked");
       expect(rows()).toBe(1);
     });
 
@@ -879,6 +1509,10 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(out.qitemId).not.toBe(id);
       expect(codes(out)).toContain("push_origin_unchecked");
       expect(rows()).toBe(2);
+      // Its retry is answered by its own receipt, which has a kind: the match is checked, and the answer doesn't say otherwise.
+      const retry = (await (await relayed(id)).json()) as Created;
+      expect(retry.qitemId).toBe(out.qitemId);
+      expect(codes(retry)).not.toContain("push_origin_unchecked");
     });
   });
 

@@ -1250,7 +1250,9 @@ describe("queue create scope advisories preserve admission and output", () => {
         const bySender = /^\/api\/queue\/by-sender\/([^?]+)\?/.exec(url);
         if (bySender) {
           const own = target.daemon.deps.queueRepo.getById(decodeURIComponent(bySender[1]!));
-          return own ? { status: 200, data: { ...own, senderQitemId: decodeURIComponent(bySender[1]!) } } : { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
+          // #4345 item 10: a current daemon says which side it read back.
+          const sideApplied = new URLSearchParams(url.split("?")[1]).get("side");
+          return own ? { status: 200, data: { ...own, senderQitemId: decodeURIComponent(bySender[1]!), sideApplied } } : { status: 404, data: { error: "qitem_not_found", rowUnderId: "none", sideApplied } };
         }
         const row = target.daemon.deps.queueRepo.getById(decodeURIComponent(url.slice("/api/queue/".length)));
         return row ? { status: 200, data: row } : { status: 404, data: { error: "not_found" } };
