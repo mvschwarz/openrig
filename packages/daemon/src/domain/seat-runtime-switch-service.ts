@@ -276,7 +276,9 @@ export class SeatRuntimeSwitchService {
         throw error;
       }
     }
-    const seatRef = `${node.logicalId}@${status.status.rig_name}`;
+    // The seat's address (pod-member@rig): every direction below names it, and seat status resolves it to this node. No other
+    // seat can hold it as a tmux name (registration refuses that), unlike the dotted logical-id spelling.
+    const seatRef = `${node.logicalId.replace(/\./g, "-")}@${status.status.rig_name}`;
     const open = this.openSwitch(node.id);
     if (open) {
       return { ...refuse("runtime_switch_pending",

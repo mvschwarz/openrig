@@ -3,6 +3,8 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { REMOTE_TERMINAL_CLOSE, REMOTE_TERMINAL_OPEN_TIMEOUT_MS, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
+import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
+import { seatNamesFor, TYPING_OFF_LINE, typingOffFor } from "../domain/hosts/typing-off.js";
 import {
   TerminalBrokerRegistry,
   type BrokerTmux,
@@ -37,6 +39,31 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
   let openTimer: ReturnType<typeof setTimeout> | null = null;
   const waiting: string[] = [];
   let waitingBytes = 0;
+  // typing_off: for a seat on this registry entry's list, read for each frame (so turning it off or on applies to this open
+  // socket's next frame), only scroll passes: keys and text get one line to this viewer, and any other frame isn't forwarded.
+  // An unreadable registry isn't a confirmed choice, so frames pass as before. Output and geometry from that machine are untouched.
+  // The choice follows the seat: the other names that machine knows it by are asked once, as the socket opens (a socket stays on
+  // one seat), so the list can name either spelling. Until they're known, or if that machine can't say, the name asked decides.
+  const loadRegistry = deps.loadRegistry ?? loadHostRegistry;
+  let names: string[] = [];
+  let told = false;
+  let warnedUnknown = false;
+  const admits = (data: string): boolean => {
+    const off = typingOffFor(hostId, session, loadRegistry, names);
+    if (off === null && !warnedUnknown) {
+      warnedUnknown = true;
+      console.warn(`[terminal] ${session} on ${hostId}: this daemon's registry couldn't be read for its typing_off choice, so input passes as before.`);
+    }
+    if (off !== true) { told = false; return true; }
+    let type: unknown;
+    try { type = (JSON.parse(data) as { type?: unknown } | null)?.type; } catch { type = undefined; }
+    if (type === "scroll") return true;
+    if ((type === "keys" || type === "text") && !told) {
+      told = true;
+      try { client?.send(`\r\n${TYPING_OFF_LINE}\r\n`); } catch { /* closed socket */ }
+    }
+    return false;
+  };
   const settle = (code: number | null, reason: string) => {
     if (settled) return;
     settled = true;
@@ -52,7 +79,9 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
     async onOpen(_evt: unknown, ws: RelaySocket) {
       client = ws;
       try {
-        const reach = await remoteTerminalReach(hostId, session, deps);
+        // Asked before that machine's socket opens, so input waiting for it is checked against the seat's every name at the flush.
+        const [reach, seatNames] = await Promise.all([remoteTerminalReach(hostId, session, deps), seatNamesFor(hostId, session, { ...deps, loadRegistry })]);
+        names = seatNames;
         if (settled) return;
         if (!reach.ok) console.warn(`[terminal] ${session} on ${hostId}: ${reach.why}. ${reach.detail}`);
         // A confirmed outcome stops here. A check with no usable answer still lets the real attempt decide.
@@ -73,7 +102,11 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         openTimer = setTimeout(() => { settle(REMOTE_TERMINAL_CLOSE.unavailable, "unavailable"); }, deps.openTimeoutMs ?? REMOTE_TERMINAL_OPEN_TIMEOUT_MS);
         socket.onopen = () => {
           if (openTimer) { clearTimeout(openTimer); openTimer = null; }
-          while (waiting.length > 0 && socket.readyState === socket.OPEN) socket.send(waiting.shift()!);
+          // Checked again here: input waiting from before typing was turned off isn't sent, and isn't kept.
+          while (waiting.length > 0 && socket.readyState === socket.OPEN) {
+            const next = waiting.shift()!;
+            if (admits(next)) socket.send(next);
+          }
           waitingBytes = 0;
         };
         socket.onmessage = (event) => {
@@ -90,6 +123,7 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
       if (settled) return;
       const data = typeof evt.data === "string" ? evt.data : "";
       if (!data) return;
+      if (!admits(data)) return;
       if (upstream && upstream.readyState === upstream.OPEN) { upstream.send(data); return; }
       const bytes = Buffer.byteLength(data, "utf8");
       if (waiting.length >= MAX_EARLY_TERMINAL_FRAMES || waitingBytes + bytes > MAX_EARLY_TERMINAL_FRAME_BYTES) {
