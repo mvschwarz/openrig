@@ -15,7 +15,7 @@ import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
-import { broadcastToRemoteHost, captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { broadcastToRemoteHost, captureRemoteSeat, sendToRemoteSeat, UNKNOWN_SENDER_RELAYED_NOTICE, type TalkDeps } from "../domain/hosts/remote-talk.js";
 import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
@@ -43,10 +43,6 @@ function talkDeps(c: Context): TalkDeps {
 const UNKNOWN_SENDER_NOTICE =
   "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route), or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
-// The sign-it notice for a send relayed from another host leaves out the declared-sender queue create: run where the notice is
-// read, it would make the task on the caller's host, not the recipient's.
-const UNKNOWN_SENDER_RELAYED_NOTICE =
-  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically, or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
 const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "Held for delivery");

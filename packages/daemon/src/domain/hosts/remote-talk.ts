@@ -157,6 +157,11 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
  *  does, so it gets the local CLI's broadcast deadline (about 150 seats at 2 s each), plus any wait for idle. */
 export const REMOTE_BROADCAST_TIMEOUT_MS = 300_000;
 
+/** The sign-it notice for a send or broadcast relayed from another host leaves out the declared-sender queue create: run where
+ *  the notice is read, it would make the task on the caller's host, not the recipient's. */
+export const UNKNOWN_SENDER_RELAYED_NOTICE =
+  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically, or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
+
 export interface RemoteBroadcastInput {
   host: string;
   /** The broadcast's target as this daemon's route reads it: named seats, or a rig, pod or every seat on that machine. */
@@ -243,7 +248,14 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
   });
   const notSent = leftOut.length > 0 ? { leftOut } : {};
   const payload = res.ok || res.kind === "http" ? res.payload : undefined;
-  const remote = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : null;
+  // That machine's sign-it warning for an unsigned broadcast names a declared-sender queue create, which, run where this answer
+  // is read, would make the task on this machine: it's given in the relayed form, as a relayed send's notice is, keeping that
+  // machine's "Held for delivery" when nothing has arrived there yet.
+  const relayedWarning = (answer: Record<string, unknown>): Record<string, unknown> => input.sender === null && typeof answer.warning === "string"
+    ? { ...answer, warning: answer.warning.startsWith("Held for delivery")
+      ? UNKNOWN_SENDER_RELAYED_NOTICE.replace(/^Delivered/, "Held for delivery") : UNKNOWN_SENDER_RELAYED_NOTICE }
+    : answer;
+  const remote = payload && typeof payload === "object" && !Array.isArray(payload) ? relayedWarning(payload as Record<string, unknown>) : null;
   const unconfirmed = (error: string, remoteStatus?: number): TalkReply => ({ status: 202, body: { ok: false, ...base, ...notSent,
     outcome: "unconfirmed", error, ...(remote ? { remote } : {}), ...(remoteStatus !== undefined ? { remoteStatus } : {}),
     guidance: `The broadcast may still be running on ${input.host}, and some seats may have it. Don't send the whole broadcast `

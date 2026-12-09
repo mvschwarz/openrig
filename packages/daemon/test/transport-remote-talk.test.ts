@@ -427,6 +427,39 @@ it("a relayed broadcast that may have run is unconfirmed, never failed; one that
   expect(local.broadcast).not.toHaveBeenCalled();
 });
 
+// That machine's sign-it warning for an unsigned broadcast names a declared-sender `rig queue create --destination <seat>`.
+// Run where this answer is read, it would make the task on this machine, so the relay gives the relayed form instead, as a
+// relayed send's notice is, keeping "Held for delivery" when nothing has arrived there yet.
+it("an unsigned relayed broadcast's sign-it warning never tells this machine's reader to create the task here", async () => {
+  const signIt = "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way "
+    + "of knowing who sent it. Follow up and sign it: send it as a declared sender, `rig queue create --source <you>@external "
+    + "--destination <seat> --summary \"<one line>\" --body-file <file>`.";
+  const result = (sent: boolean, warning: string) => async () => json(200, { total: 1, sent: sent ? 1 : 0, failed: 0,
+    results: [{ ok: true, sessionName: "worker-a@other", sent }], warning });
+  answer = result(true, signIt);
+  const delivered = await broadcast({ sessions: ["worker-a@other"], text: "hello", host: "box2" });
+  expect(delivered).toMatchObject({ status: 200, data: { host: "box2", sent: 1 } });
+  expect(delivered.data.warning).toMatch(/^Delivered without sender identity/);
+  expect(delivered.data.warning).toContain("rig attach --self");
+  expect(delivered.data.warning).not.toContain("rig queue create");
+
+  answer = result(false, signIt.replace(/^Delivered/, "Held for delivery"));
+  const held = await broadcast({ rig: "other", text: "hello", host: "box2" });
+  expect(held.data.warning).toMatch(/^Held for delivery without sender identity/);
+  expect(held.data.warning).not.toContain("rig queue create");
+
+  // A partial answer rides as `remote` on the unconfirmed path: the same relayed form there.
+  answer = async () => json(500, { error: "fan-out stopped", sent: 1, warning: signIt });
+  const partial = await broadcast({ rig: "other", text: "hello", host: "box2" });
+  expect(partial).toMatchObject({ status: 202, data: { outcome: "unconfirmed", remote: { error: "fan-out stopped" } } });
+  expect(JSON.stringify(partial.data)).not.toContain("rig queue create");
+
+  // A signed broadcast gets no sign-it warning there; any warning it has is that machine's own, left as given.
+  answer = result(true, "Seat worker-a@other was busy; sent after it went idle.");
+  const signed = await broadcast({ sessions: ["worker-a@other"], text: "hello", host: "box2" }, "sender-a@team");
+  expect(signed.data.warning).toBe("Seat worker-a@other was busy; sent after it went idle.");
+});
+
 it("an unknown or ssh-registered machine is refused before any connection; the existing 400s come first", async () => {
   expect(await broadcast({ rig: "other", text: "hello", host: "box9" })).toMatchObject({ status: 404, data: { error: "unknown_host" } });
   expect(await broadcast({ rig: "other", text: "hello", host: "box3" })).toMatchObject({ status: 409, data: { error: "unsupported_transport" } });
