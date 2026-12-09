@@ -3801,7 +3801,11 @@ export class QueueRepository {
     return result;
   }
 
-  async create(input: QueueCreateInput & QueueCreateParkInput, verifyBeforeCreate?: () => void, onCreateOutcome?: (created: boolean) => void): Promise<QueueItem & {
+  async create(
+    input: QueueCreateInput & QueueCreateParkInput,
+    verifyBeforeCreate?: () => void | "retry-scrubbed-local",
+    onCreateOutcome?: (created: boolean) => void,
+  ): Promise<QueueItem & {
     /** Response-only: the retry's changed body was not written. Never stored on the row. */
     createWarning?: { code: "qitem_body_not_saved"; message: string };
     /** Response-only: an absorbed create cannot prove that the stored park matches this retry. */
@@ -3817,12 +3821,13 @@ export class QueueRepository {
     }
 
     let wakeStaged = false;
+    let retryScrubbedLocal = false;
     const startsBlocked = input.blockedOn != null || input.wakeAfterSeconds != null;
     // A row OpenRig creates itself (a sweep finding, an escalation, a health or mode notice) keeps its source for the
     // record, but its wake comes from OpenRig: the seat named as source didn't send it.
     const wakeFrom = input.wakeTrigger === "openrig" && !isOpenRigSender(input.sourceSession) ? OPENRIG_SENDER : input.sourceSession;
     const txn = this.db.transaction(() => {
-      verifyBeforeCreate?.();
+      retryScrubbedLocal = verifyBeforeCreate?.() === "retry-scrubbed-local";
       const late = input.qitemId ? this.lateAnswerForDelivery(input.qitemId) : undefined;
       if (late && (input.identityProvenance !== "transport:v1" && input.identityProvenance !== "principal:v1"
         || input.sourceSession !== late.lead || input.destinationSession !== late.recipient || input.humanIntent !== "update"
@@ -3882,9 +3887,12 @@ export class QueueRepository {
       // caller id-reuse bug — a structured error, never a silent overwrite.
       // Local (non-forwarded) creates that pass an explicit --id keep the same
       // safety for free.
-      if (input.qitemId && isQitemPrimaryKeyConflict(err)) {
+      // The route verified the local retry inside the transaction. Keep the erasure refusal
+      // in the write path and use the same endpoint check for the readback.
+      const scrubbedReadback = retryScrubbedLocal && err instanceof QueueRepositoryError && err.code === "qitem_erased";
+      if (input.qitemId && (isQitemPrimaryKeyConflict(err) || scrubbedReadback)) {
         const existing = this.getById(input.qitemId);
-        if (existing) {
+        if (existing && (!scrubbedReadback || existing.contentErasedAt)) {
           if (
             existing.destinationSession === input.destinationSession &&
             existing.sourceSession === input.sourceSession
@@ -8271,6 +8279,12 @@ export class QueueRepository {
       resolvedBy = transition.actorSession;
       transition = outbound;
     }
+    // A row to a registered shared channel is posted there as a notice (classifyOwnerNotification), people registered
+    // or not: its episode is that notice, its ledger that notice's receipts, as a person's.
+    if (resolvedBy === null && transition.ownerNotificationKind === "human-update" && item.state !== "blocked"
+      && item.destinationSession.endsWith("@external") && this.isSharedChannel(item.destinationSession)) {
+      return { notificationKey: `${item.qitemId}:${transition.transitionId}`, startedAt: transition.ts };
+    }
     const registry = loadRegistry();
     if (!registry.ok) return "inactive";
     // After that fallback the recipient is the human who answered: the row may be an agent's that was parked on them
@@ -8962,7 +8976,7 @@ export class QueueRepository {
       if (!activities.has(session)) activities.set(session, this.ownerActivity(session));
       return activities.get(session) ?? null;
     };
-    return { meaningful: lastMeaningfulTransitionMany(this.db, ids), statements: new WaitingStatements(this.db), activity };
+    return { meaningful: lastMeaningfulTransitionMany(this.db, ids), statements: new WaitingStatements(this.db), activity, escalationOwners: new Map() };
   }
 
   /** listed: the row's owner notifications and ledger, when a listing read them for all its rows. */
@@ -9003,6 +9017,8 @@ export class QueueRepository {
           : this.db.prepare(`SELECT state, ${this.hasHumanIntentColumn ? "human_intent" : "NULL AS human_intent"}, destination_session, last_nudge_result FROM queue_items WHERE qitem_id = ?`).get(qitemId) as { state: QueueItem["state"]; human_intent: QueueItem["humanIntent"]; destination_session: string; last_nudge_result: string | null } | undefined
         : undefined;
       const humanUpdate = !!row && this.isRegisteredHumanUpdate({ state: row.state, humanIntent: row.human_intent, destinationSession: row.destination_session });
+      // A posted notice to a registered shared channel, whatever its intent: a channel never claims or decides (0.7.3).
+      const channelNotice = posted && !!row && row.destination_session.endsWith("@external") && this.isSharedChannel(row.destination_session);
       const noticeOutcome = !posted && !onSteering ? (listed ? listed.ledger?.outcome : this.deliveryOutcomeFor(qitemId)?.outcome) : undefined;
       const localOnly = !!row && !posted && !humanUpdate && noticeOutcome !== "never-posted" && noticeOutcome !== "transport-failed"
         && this.isLocalHumanDecisionWithoutGateway({ state: row.state, humanIntent: row.human_intent, destinationSession: row.destination_session, lastNudgeResult: row.last_nudge_result });
@@ -9013,6 +9029,8 @@ export class QueueRepository {
           ? "none (on Steering and in the Feed for a person with no connector binding; awaiting their decision)"
           : onSteering
           ? "none (on Steering for the human, with no Slack alert; awaiting their decision)"
+          : channelNotice
+          ? `none (${episodeDelivery === "accepted" ? "accepted by the bridge" : "posted to the shared channel"}; a channel notice requires no claim or decision)`
           : humanUpdate
             ? posted
               ? `none (${deliveryPhrase}; informational correspondence requires no claim)`

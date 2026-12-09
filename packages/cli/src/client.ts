@@ -584,7 +584,9 @@ export class DaemonClient {
         try {
           return await this.fetchAttempt(fetchImpl, url, request, {
             timeoutMs: attemptMs,
-            timeoutMessage: timeoutMessage(attemptMs),
+            // The attempt gets whatever is left of the call's deadline, so its timer ends when the deadline does. Either
+            // timer firing first, the person reads the deadline they asked for, not what was left when the attempt began.
+            timeoutMessage: deadlineError.message,
             consumeResponse: async (response) => {
               receivedHeaders = true;
               await consumeResponse?.(response);
