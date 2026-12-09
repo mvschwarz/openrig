@@ -3,10 +3,12 @@
 // safety path — the archive pre-scan and extraction both use it — so re-admitting the advisory band
 // fails a check rather than waiting for someone to run `npm audit`.
 //
-// The band is the one npm reported: every tar <= 7.5.20, including the PAX size-override
-// interpretation differential, the negative-size infinite loop, and the recursion overflow.
+// The band is every tar below 8.0.2. GitHub's advisory database lists 22 advisories that cover the newest
+// 7.x (7.5.24), 21 of them high: PAX header parsing, NUL truncation, decompression limits, link targets
+// and others. Their first patched versions are 8.0.0 and, for one, 8.0.2. The band used to end at
+// 7.5.20 (#3381).
 //
-// The range is read, not just its first number. `^7.5.13`, `<7.5.21` and `^7.5.21 || 7.5.13` all name
+// The range is read, not just its first number. `^7.5.21`, `<8.0.2` and `^8.1.5 || 7.5.23` all name
 // a version at or above the floor first and still admit the band, so the check asks what the range
 // admits at its lowest and compares that with the floor.
 
@@ -15,8 +17,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-const FLOOR = [7, 5, 21];
-const BAND_TOP = [7, 5, 20];
+const FLOOR = [8, 0, 2];
+const BAND_TOP = [8, 0, 1];
 
 const compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 const below = (a, b) => compare(a, b) < 0;
@@ -81,10 +83,10 @@ test("the daemon and the CLI require a tar past the advisory band", () => {
 });
 
 test("the range check rejects the ranges that name a high version and still admit the band", () => {
-  for (const range of ["^7.5.21", ">=7.5.21", "~7.5.21", "7.5.23", ">=7.5.21 <8.0.0", ">7.5.20", ">=7.5.20 >7.5.20"]) {
+  for (const range of ["^8.1.5", ">=8.0.2", "~8.1.5", "8.1.5", ">=8.0.2 <9.0.0", ">8.0.1", ">=8.0.1 >8.0.1"]) {
     assert.ok(!below(lowestAdmitted(range), FLOOR), `${range} is accepted`);
   }
-  for (const range of ["^7.5.13", "7.5.13", ">=7.5.13", "<7.5.21", "*", "latest", "^7.5.21 || 7.5.13", ">=7.5.14 <7.5.20"]) {
+  for (const range of ["^7.5.21", "7.5.24", ">=7.5.21", "^8.0.0", "<8.0.2", "*", "latest", "^8.1.5 || 7.5.23", ">=7.5.14 <8.0.0"]) {
     assert.ok(below(lowestAdmitted(range), FLOOR), `${range} is refused`);
   }
 });

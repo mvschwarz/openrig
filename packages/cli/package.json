@@ -44,7 +44,7 @@
   "scripts": {
     "build": "tsc && node ../../scripts/prepare-workspace-build.mjs cli",
     "postinstall": "node scripts/check-abi.mjs",
-    "prepublishOnly": "bash ../../scripts/build-package.sh",
+    "prepublishOnly": "node ../../scripts/run-package-build.mjs",
     "test": "vitest run",
     "test:watch": "vitest"
   },
@@ -63,7 +63,7 @@
     "jsonc-parser": "^3.3.1",
     "smol-toml": "^1.8.0",
     "string-width": "^8.3.0",
-    "tar": "^7.5.21",
+    "tar": "^8.1.5",
     "ulid": "^2.3.0",
     "ws": "8.20.0",
     "yaml": "^2.8.3",

@@ -52,7 +52,7 @@ interface SeatStatusResponse {
   processLimits?: { state: "applied" | "not_applied" | "unsupported" | "unknown" | "invalid";
     requested?: { tasksMax?: number; memoryMax?: number };
     reason?: string; pidsMax?: string; pidsCurrent?: number; limitHits?: number;
-    memoryMax?: string; memoryCurrent?: number; memoryLimitHits?: number; oomKills?: number; scope?: string; readFrom?: string };
+    memoryMax?: string; memoryCurrent?: number; memoryLimitHits?: number; oomKills?: number; memoryAccounting?: "job_commit"; scope?: string; readFrom?: string };
   typingGuard?: { desired: boolean; effective: boolean; pending: boolean; heldCount: number;
     desiredMode?: string; effectiveMode?: string; desiredLevel?: string; effectiveLevel?: string; };
   terminalPolicy?: {
@@ -327,8 +327,9 @@ function printHuman(status: SeatStatusResponse): void {
   if (status.processLimits) {
     const l = status.processLimits;
     const read = l.pidsMax !== undefined ? ` (pids.max ${l.pidsMax}, current ${l.pidsCurrent ?? "?"}, limit hit ${l.limitHits ?? 0} times)` : "";
-    const readMemory = l.memoryMax !== undefined ? ` (memory.max ${l.memoryMax}, current ${l.memoryCurrent ?? "?"}, at the limit ` +
-      `${l.memoryLimitHits ?? 0} times, OOM kills ${l.oomKills ?? 0})` : "";
+    const readMemory = l.memoryMax === undefined ? "" : l.memoryAccounting === "job_commit"
+      ? ` (Windows Job committed-memory limit ${l.memoryMax} bytes; accounting differs from Linux cgroup memory)`
+      : ` (memory.max ${l.memoryMax}, current ${l.memoryCurrent ?? "?"}, at the limit ${l.memoryLimitHits ?? 0} times, OOM kills ${l.oomKills ?? 0})`;
     const state = l.state === "not_applied" ? "requested, not applied" : l.state === "invalid" ? "stored value invalid" : l.state;
     const asked = askedLimits(l.requested);
     console.log(`Process limits: ${asked}: ${state}${read}${readMemory}${l.reason ? `; ${l.reason}` : ""}${l.readFrom ? ` (read from ${l.readFrom})` : ""}`);
@@ -1085,7 +1086,7 @@ identity remains unverified; a version number alone cannot clear it.
     let res;
     try {
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
-      res = path === "launch" || path === "continue" || path === "restart"
+      res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
@@ -1195,6 +1196,92 @@ identity remains unverified; a version number alone cannot clear it.
       exceptions, rigDefault: opts.rigDefault === true, reason: opts.reason, operator: opts.operator }, opts,
       data => { console.log(String(data["effect"])); console.log(`Read the account: rig seat status ${shellQuote(seat)}`); });
   });
+
+  // #4420: move a seat's open queue rows to a differently named seat on this daemon.
+  cmd
+    .command("move-work")
+    .argument("<source>", "The seat whose open work moves (canonical session name or logical id)")
+    .requiredOption("--to <destination>", "The seat that receives it, on this daemon (another rig is fine)")
+    .option("--dry-run", "Show the plan (each row's state and planned action, and what is left out) and change nothing; with --json, also each row's claim, blocker and wake")
+    .option("--plan <file>", "Move only the rows in this dry run's JSON output; a row that changed since is skipped and reported")
+    .option("--strict", "With --plan: if any row changed since the preview, move nothing")
+    .option("--move-id <id>", "Retry a move whose answer was lost: the same id finishes that move and never moves new work")
+    .option("--reason <text>", "Why the work moves; recorded on each moved row")
+    .option("--operator <address>", "Operator recorded when no session identity is present")
+    .option("--json", "JSON output for agents")
+    .description("Move a seat's open queue rows to another seat on this daemon; the source keeps running and keeps its address")
+    .action(async (source: string, opts: { to: string; dryRun?: boolean; plan?: string; strict?: boolean; moveId?: string; reason?: string; operator?: string; json?: boolean }) => {
+      let plan: unknown;
+      if (opts.plan !== undefined) {
+        try {
+          const parsed = JSON.parse(readFileSync(opts.plan, "utf8")) as { source?: { nodeId?: unknown }; destination?: { nodeId?: unknown }; members?: unknown };
+          if (typeof parsed.source?.nodeId !== "string" || typeof parsed.destination?.nodeId !== "string" || !Array.isArray(parsed.members)) throw new Error("not a dry run");
+          plan = { sourceNodeId: parsed.source.nodeId, destinationNodeId: parsed.destination.nodeId, members: parsed.members };
+        } catch { console.error(`Cannot read a dry run's members from ${opts.plan}; save the output of --dry-run --json and pass that file.`); process.exitCode = 1; return; }
+      }
+      if (opts.strict && plan === undefined) { console.error("--strict needs --plan <file>."); process.exitCode = 1; return; }
+      const moveId = opts.dryRun ? undefined : opts.moveId ?? `move-${randomUUID()}`;
+      // Printed before sending, so an interrupted caller still has it; on stderr in JSON mode, so stdout stays JSON.
+      if (moveId) (opts.json ? console.error : console.log)(`Move id: ${moveId} (if the answer is lost, run the same command with --move-id ${moveId})`);
+      const deps = getDeps();
+      const daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon)) return;
+      const client = deps.clientFactory(getDaemonUrl(daemon));
+      let res;
+      try {
+        res = await client.post<Record<string, unknown>>("/api/seat/move-work", {
+          source, destination: opts.to, dryRun: Boolean(opts.dryRun), ...(moveId ? { moveId } : {}),
+          ...(plan !== undefined ? { plan } : {}), strict: Boolean(opts.strict),
+          ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.operator ? { operator: opts.operator } : {}),
+        }, { timeoutMs: 60_000 });
+      } catch (err) {
+        if (moveId && (err instanceof DaemonTimeoutError || err instanceof DaemonConnectionError || err instanceof DaemonResponseError)) {
+          console.error(`The move's answer was lost (${(err as Error).message}). Its outcome is unknown: run the same command with --move-id ${moveId} to finish it; nothing moves twice.`);
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+      const data = res.data;
+      const refused = data["ok"] !== true || res.status >= 400;
+      if (opts.json) { console.log(JSON.stringify(data, null, 2)); if (refused) process.exitCode = 1; return; }
+      if (refused) {
+        console.error(`${String(data["code"] ?? res.status)}: ${String(data["message"] ?? data["error"] ?? "the daemon refused the move")}`);
+        for (const d of (data["drift"] as Array<{ qitemId: string; change: string }> | undefined) ?? []) console.error(`  ${d.qitemId}: ${d.change}`);
+        process.exitCode = 1;
+        return;
+      }
+      const from = (data["source"] as { session: string }).session;
+      const to = (data["destination"] as { session: string }).session;
+      type Member = { qitemId: string; state: string; action: { kind: string; wake?: string; reason?: string } };
+      type Outcome = { qitemId: string; outcome: string; state?: string; wake?: string; reason?: string; alreadyRecorded?: boolean; reconcile?: string };
+      const omitted = (data["omitted"] as Array<{ qitemId: string; state: string; reason: string }> | undefined) ?? [];
+      const nothing = data["nothingToMove"] as { message: string } | undefined;
+      if (nothing) { console.log(`${nothing.message.charAt(0).toUpperCase()}${nothing.message.slice(1)}. Nothing changed.`); return; }
+      if (data["dryRun"]) {
+        const members = data["members"] as Member[];
+        console.log(`Plan: move ${members.filter(m => m.action.kind === "move").length} of ${members.length} open row(s) from ${from} to ${to}. Nothing changed.`);
+        for (const m of members) console.log(`  ${m.qitemId} (${m.state}): ${m.action.kind === "move" ? `move; ${m.action.wake}` : `skip: ${m.action.reason}`}`);
+        for (const o of omitted) console.log(`  ${o.qitemId} (${o.state}): left out: ${o.reason}`);
+        return;
+      }
+      const outcomes = data["outcomes"] as Outcome[];
+      console.log(`${data["retry"] ? "Retried" : "Moved"} ${outcomes.filter(o => o.outcome === "moved").length} of ${outcomes.length} row(s) from ${from} to ${to} (move ${String(data["moveId"])}).`);
+      for (const o of outcomes) console.log(`  ${o.qitemId}: ${o.outcome}${o.alreadyRecorded ? " (already recorded)" : ""}${o.outcome === "moved" ? `; ${o.wake ?? ""}` : `: ${o.reason ?? ""}`}`);
+      for (const d of (data["drift"] as Array<{ qitemId: string; change: string }> | undefined) ?? []) console.log(`  ${d.qitemId}: changed since the preview: ${d.change}`);
+      const notIncluded = (data["notIncluded"] as string[] | undefined) ?? [];
+      if (notIncluded.length) console.log(`  Not in the plan, so not moved: ${notIncluded.join(", ")}`);
+      for (const o of omitted) console.log(`  ${o.qitemId} (${o.state}): left out: ${o.reason}`);
+      // An in-progress row gets no wake of its own: the move makes one pending row for the destination that lists them.
+      const inProgress = outcomes.filter(o => o.outcome === "moved" && o.reconcile);
+      if (inProgress.length) {
+        console.log(`In progress, moved without a wake of their own; ${to} should check each before continuing:`);
+        for (const o of inProgress) console.log(`  ${o.qitemId}: ${o.reconcile}`);
+      }
+      const notice = data["notice"] as { qitemId: string; alreadyRecorded?: boolean; erased?: boolean } | undefined;
+      if (notice?.alreadyRecorded) console.log(`An earlier try of this move sent ${to} the queue row ${notice.qitemId} that lists them${notice.erased ? "; that row has since been erased" : ""}.`);
+      else if (notice) console.log(`${to} has a new queue row that lists them: ${notice.qitemId}`);
+    });
 
   cmd
     .command("set-permissions")

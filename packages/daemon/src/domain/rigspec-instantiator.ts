@@ -1,4 +1,5 @@
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
 import { memberPoolBlock, storedPoolAdvisories } from "./seat-pool-spec.js";
@@ -3016,30 +3017,37 @@ export class PodRigInstantiator {
     const claudeManagedBlock = input.member.runtime === "claude-code" ? refreshRigClaudeManagedBlockFile(this.deps.rigRepo, input.rigId) : undefined;
     if (claudeManagedBlock?.warning) (launchResult.warnings ??= []).push(`${canonicalSessionName}: ${claudeManagedBlock.warning}`);
     const claudeManagedBlockFile = claudeManagedBlock?.file;
-    const planResult = planProjection({
-      config: configResult.config,
-      collisions: resolveResult.collisions,
-      fsOps: this.deps.fsOps,
-      // P17 (finding A2): the conflict detector's resolver, UNINJECTED since the
-      // 4.8 restack dropped the warnings-site threading — without it every entry
-      // classified safe_projection and divergent targets overwrote silently.
-      // #25: a Claude seat's guidance conflict target is the destination resolved above, the
-      // same file startNode binds for the write. An adapter that writes skills
-      // outside the project tree (OMP's seat agent dir) names its own skill target.
-      resolveTargetPath: (category, effectiveId, cwd, sourcePath) =>
-        input.member.runtime === "codex" && category === "skill"
-          ? nodePath.join(codexSkillTargetRoot ?? nodePath.join(cwd, ".agents", "skills"), effectiveId, "SKILL.md")
-          // OPR.0.7.0.13: a Claude seat's skills are written to its own storage, so an edit there is what to protect.
-          : input.member.runtime === "claude-code" && category === "skill" && claudeSkillTargetRoot
-            ? nodePath.join(claudeSkillTargetRoot, effectiveId, "SKILL.md")
-          : category === "skill" && adapter.skillTargetPath
-            ? adapter.skillTargetPath(launchResult.binding.tmuxSession, effectiveId)
-            : claudeConflictTargetPath(
-              category, effectiveId, cwd, sourcePath,
-              claudeManagedBlockFile,
-            ),
-      lastHashLookup: (targetPath) => projectionManifest.lastHash(targetPath),
-    });
+    let planResult: ReturnType<typeof planProjection>;
+    try {
+      planResult = planProjection({
+        config: configResult.config,
+        collisions: resolveResult.collisions,
+        fsOps: this.deps.fsOps,
+        // P17 (finding A2): the conflict detector's resolver, UNINJECTED since the
+        // 4.8 restack dropped the warnings-site threading — without it every entry
+        // classified safe_projection and divergent targets overwrote silently.
+        // #25: a Claude seat's guidance conflict target is the destination resolved above, the
+        // same file startNode binds for the write. An adapter that writes skills
+        // outside the project tree (OMP's seat agent dir) names its own skill target.
+        resolveTargetPath: (category, effectiveId, cwd, sourcePath) =>
+          input.member.runtime === "codex" && category === "skill"
+            ? nodePath.join(resourceDirectoryPath(codexSkillTargetRoot ?? nodePath.join(cwd, ".agents", "skills"), effectiveId), "SKILL.md")
+            // OPR.0.7.0.13: a Claude seat's skills are written to its own storage, so an edit there is what to protect.
+            : input.member.runtime === "claude-code" && category === "skill" && claudeSkillTargetRoot
+              ? nodePath.join(resourceDirectoryPath(claudeSkillTargetRoot, effectiveId), "SKILL.md")
+            : category === "skill" && adapter.skillTargetPath
+              ? adapter.skillTargetPath(launchResult.binding.tmuxSession, effectiveId)
+              : claudeConflictTargetPath(
+                category, effectiveId, cwd, sourcePath,
+                claudeManagedBlockFile,
+              ),
+        lastHashLookup: (targetPath) => projectionManifest.lastHash(targetPath),
+      });
+    } catch (error) {
+      // The seat is already running. A seat skill target this member can't resolve (a regular file in its place, or two
+      // spellings of its name) throws while planning: report it as the member's failure, never as a lost result.
+      return { status: "failed", error: error instanceof Error ? error.message : String(error), sessionName: canonicalSessionName, ...limitsNotice, warnings: launchResult.warnings };
+    }
     if (!planResult.ok) {
       return { status: "failed", error: planResult.errors.join("; "), sessionName: canonicalSessionName, ...limitsNotice, warnings: launchResult.warnings };
     }

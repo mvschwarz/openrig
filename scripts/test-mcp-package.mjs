@@ -26,12 +26,16 @@ try {
   fs.mkdirSync(path.join(stage, "daemon"));
   fs.cpSync(path.join(root, "packages/daemon/dist"), path.join(stage, "daemon/dist"), { recursive: true });
   // The release ships daemon/assets beside daemon/dist (build-package.sh), and compiled daemon modules import its
-  // top-level runtime modules (for example ../assets/claude-hook-bridge.cjs). Stage those; the plugin folders aren't imported.
+  // top-level runtime modules (for example ../assets/claude-hook-bridge.cjs). Stage those, and the Windows runtime that
+  // compiled daemon modules import from its plugin folder (platform-env.ts, windows-command.ts) on every platform.
   fs.mkdirSync(path.join(stage, "daemon/assets"));
   const daemonAssets = path.join(root, "packages/daemon/assets");
   for (const name of fs.readdirSync(daemonAssets)) {
     if (/\.(cjs|d\.cts)$/.test(name)) fs.copyFileSync(path.join(daemonAssets, name), path.join(stage, "daemon/assets", name));
   }
+  const windowsRuntime = "plugins/openrig/hooks/scripts/windows-runtime.cjs";
+  fs.mkdirSync(path.join(stage, "daemon/assets", path.dirname(windowsRuntime)), { recursive: true });
+  fs.copyFileSync(path.join(daemonAssets, windowsRuntime), path.join(stage, "daemon/assets", windowsRuntime));
   fs.mkdirSync(path.join(stage, "tui"));
   fs.cpSync(path.join(root, "packages/tui/dist"), path.join(stage, "tui/dist"), { recursive: true });
   // Use the actual release import rewrite, including declaration imports, on the staged compiled bytes.

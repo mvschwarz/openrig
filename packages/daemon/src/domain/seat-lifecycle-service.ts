@@ -1,3 +1,4 @@
+import { readPlatformEnv } from "./platform-env.js";
 import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
 import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
@@ -856,7 +857,7 @@ export class SeatLifecycleService {
         warnings.push(`The launch wrapper is saved for future launches and the running process is unchanged. The community preset "${node.runtime}" is unavailable or incompatible, so its launch-wrapper capability is unknown.`);
       }
       try {
-        resolveLaunchWrapperArgv(to, process.env.PATH ?? "", process.cwd());
+        resolveLaunchWrapperArgv(to, readPlatformEnv(process.env, "PATH") ?? "", process.cwd());
       } catch {
         warnings.push(`The wrapper executable ${JSON.stringify(to[0])} is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch.`);
       }
@@ -1147,7 +1148,7 @@ export class SeatLifecycleService {
         if (own === undefined && process.startedAt) {
           const io = { ...defaultInPlaceRestartIo(), ...this.inPlaceRestartIo };
           const facts = await io.readProcess(process.pid);
-          const home = facts?.env.CODEX_HOME ?? (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
+          const home = facts?.env.CODEX_HOME || (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
           own = home ? await io.readThreadId(process.pid, process.startedAt, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
@@ -3298,6 +3299,15 @@ export class SeatLifecycleService {
     const entry = row && getNodeInventory(this.db, row.rig_id).find(candidate => candidate.nodeId === nodeId);
     if (!entry) return { ok: false, code: "seat_not_found", message: `Node "${nodeId}" not found in an active rig.`, guidance: SEAT_LOOKUP_GUIDANCE };
     return { entry, nodeId };
+  }
+
+  /** #4420 `rig seat move-work`: one seat by canonical session name or logical id, as every seat verb resolves it. */
+  resolveSeatForMove(seatRef: string): import("./seat-move-work.js").SeatResolution {
+    const resolved = this.resolveSeat(seatRef);
+    if (!("entry" in resolved)) return { ok: false, code: resolved.code, message: resolved.message };
+    // A declared seat that has never started has no session yet; its canonical name is the one its first launch takes.
+    return { ok: true, seat: { nodeId: resolved.nodeId, rigName: resolved.entry.rigName, logicalId: resolved.entry.logicalId,
+      canonicalSessionName: resolved.entry.canonicalSessionName ?? deriveCanonicalFromEntry(resolved.entry) } };
   }
 
   /** The ONE resolution path, mirroring SeatStatusService.findMatches semantics

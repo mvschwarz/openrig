@@ -39,6 +39,77 @@ function makeDeps(overrides?: Partial<SetupDeps>): SetupDeps {
   };
 }
 
+it.each(["win32", "linux"])("setup capture uses its selected %s configuration platform", async platform => {
+  const base = makeDeps({ platform });
+  const commands: string[] = [];
+  await runSetup({ ...base, exec: (cmd, opts) => { commands.push(cmd); return base.exec(cmd, opts); } }, { herdr: false, ghostty: false });
+  const probe = commands.filter(cmd => cmd.includes("openrig-check-"));
+  expect(probe).toHaveLength(3);
+  expect(probe.every(cmd => cmd.includes(platform === "win32" ? "-f NUL " : "-f /dev/null "))).toBe(true);
+});
+
+it.each(["primary", "rc", "fallback", "explicit", "tilde", "disabled", "empty"])("native setup targets the selected psmux configuration (%s)", async selection => {
+  const home = "C:/synthetic-psmux-home";
+  const files = new Map<string, string>([
+    [`${home}/.tmux.conf`, "# existing fallback\n"],
+    ...(selection === "primary" ? [[`${home}/.psmux.conf`, "# existing primary\n"] as [string, string]] : []),
+    ...(["primary", "rc"].includes(selection) ? [[`${home}/.psmuxrc`, "# existing rc\n"] as [string, string]] : []),
+  ]);
+  const before = new Map(files);
+  const expected = selection === "primary" ? `${home}/.psmux.conf` : selection === "rc" ? `${home}/.psmuxrc`
+    : ["explicit", "tilde"].includes(selection) ? `${home}/custom.conf` : `${home}/.tmux.conf`;
+  const result = await runSetup(makeDeps({ platform: "win32", env: { HOME: "C:/different-msys-home", USERPROFILE: home, ...(selection === "explicit" ? { psmux_config_file: expected } : selection === "tilde" ? { PSMUX_CONFIG_FILE: "~/custom.conf" } : selection === "disabled" ? { PSMUX_CONFIG_FILE: "NUL" } : selection === "empty" ? { PSMUX_CONFIG_FILE: "" } : {}) },
+    exists: file => files.has(file), readFile: file => files.get(file) ?? null, writeFile: (file, content) => { files.set(file, content); } }), { herdr: false, ghostty: false });
+  if (["disabled", "empty"].includes(selection)) {
+    expect(files).toEqual(before);
+    expect(result.steps.find(step => step.id === "tmux_config")?.status).toBe(selection === "empty" ? "warn" : "skipped");
+  } else {
+    expect(files.get(expected)).toContain("# OpenRig managed block");
+    for (const [file, content] of before) if (file !== expected) expect(files.get(file)).toBe(content);
+  }
+});
+
+it("native setup refuses readiness when the required multiplexer is absent", async () => {
+  const base = makeDeps();
+  const exec = vi.fn((cmd: string) => {
+    if (cmd === "tmux -V") throw new Error("'tmux' is not recognized as an internal or external command");
+    return base.exec(cmd);
+  });
+  const result = await runSetup(makeDeps({ platform: "win32", exec }), { herdr: false, ghostty: false });
+  expect(result.steps.find(step => step.id === "tmux_install")).toMatchObject({ status: "fail", fixHint: expect.stringContaining("psmux") });
+  expect(result.ready).toBe(false);
+  expect(exec.mock.calls.some(([cmd]) => cmd.startsWith("brew "))).toBe(false);
+});
+
+it.each([undefined, ""])("native setup resolves USERPROFILE when HOME is %s without a literal tilde path", async homeValue => {
+  const writes = vi.fn(), reads: string[] = [];
+  const profile = "C:/synthetic 用户/profile";
+  const result = await runSetup(makeDeps({
+    platform: "win32", env: { HOME: homeValue, USERPROFILE: profile, XDG_CONFIG_HOME: "C:/synthetic-config" },
+    writeFile: writes, readFile: file => { reads.push(file); return null; },
+  }), { herdr: false, ghostty: false });
+  expect(result.steps.find(step => step.id === "tmux_config")?.status).toBe("applied");
+  expect(writes.mock.calls.some(([file]) => file === `${profile}/.tmux.conf`)).toBe(true);
+  expect(writes.mock.calls.some(([file]) => String(file).startsWith("~"))).toBe(false);
+  expect(reads).toContain(`${profile}/.tmux.conf`);
+  expect(reads).not.toContain("C:/synthetic-config/tmux/tmux.conf");
+  expect(reads).not.toContain("/etc/tmux.conf");
+});
+
+it.each([false, true])("native setup reads copied home/config key variants (blank canonical HOME: %s)", async blankCanonical => {
+  const writes = vi.fn(), reads: string[] = [];
+  const profile = "C:/synthetic 中文/profile", config = "C:/synthetic config";
+  const env = blankCanonical
+    ? { HOME: "", home: "C:/shadowed-home", userprofile: profile, xdg_config_home: config }
+    : { home: "C:/unused-msys-home", userprofile: profile, xdg_config_home: config };
+  await runSetup(makeDeps({ platform: "win32", env, writeFile: writes, readFile: file => { reads.push(file); return null; } }), { herdr: false, ghostty: false });
+  expect(writes.mock.calls.some(([file]) => file === `${profile}/.tmux.conf`)).toBe(true);
+  expect(writes.mock.calls.some(([file]) => String(file).includes("shadowed-home"))).toBe(false);
+  expect(reads).toContain(`${profile}/.tmux.conf`);
+  expect(reads).not.toContain(`${config}/tmux/tmux.conf`);
+  expect(reads).not.toContain("/etc/tmux.conf");
+});
+
 function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCode: number | undefined }> {
   const logs: string[] = [];
   const orig = console.log;
@@ -58,7 +129,7 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCod
 // config.toml otherwise; their trust and the hooks feature stay in config.toml. Setup's list says the same, per home.
 it.each([false, true])("names hooks.json for the activity hooks only when the Codex home already has one: %s", async (hasHooksJson) => {
   const result = await runSetup(makeDeps({ env: { HOME: "/synthetic/home", CODEX_HOME: "/synthetic/codex" },
-    exists: (p: string) => hasHooksJson && p === "/synthetic/codex/hooks.json" }), { dryRun: true });
+    exists: (p: string) => hasHooksJson && p === join("/synthetic/codex", "hooks.json") }), { dryRun: true });
   const config = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
   const hooksJson = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/hooks.json"));
   expect(config).toContain("Codex hooks turned on");
@@ -1049,7 +1120,7 @@ describe("codex_auth — provider-aware Codex readiness (#194)", () => {
       env: opts.env ?? { HOME: "/synthetic/home", CODEX_HOME },
       readFile: (p: string) => {
         reads.push(p);
-        return p === `${CODEX_HOME}/config.toml` ? (opts.config ?? null) : null;
+        return p === join(CODEX_HOME, "config.toml") ? (opts.config ?? null) : null;
       },
       exec: (cmd: string) => {
         commands.push(cmd);
@@ -1077,8 +1148,8 @@ describe("codex_auth — provider-aware Codex readiness (#194)", () => {
     expect(step?.message).toContain("not that the provider accepts it");
     expect(JSON.stringify(result)).not.toContain(TOKEN);
     expect(commands).not.toContain("codex login status");
-    expect(reads).toContain(`${CODEX_HOME}/config.toml`);
-    expect(reads).not.toContain("/synthetic/home/.codex/config.toml");
+    expect(reads).toContain(join(CODEX_HOME, "config.toml"));
+    expect(reads).not.toContain(join("/synthetic/home", ".codex", "config.toml"));
   });
 
   it("fails with the provider's variable named, never its value, when the token is missing or blank", async () => {

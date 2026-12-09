@@ -1,13 +1,43 @@
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { attachTmux, exactSessionTarget, readTmuxServerArgs } from "../src/tmux-attachment.js";
+import { attachTmux, exactSessionTarget, readTmuxAttachCommand, readTmuxServerArgs } from "../src/tmux-attachment.js";
+import { bindNativeSessionName } from "@openrig/daemon/windows-launch";
 
-vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
+vi.mock("node:child_process", async () => ({ ...await vi.importActual("node:child_process"), spawn: vi.fn() }));
 
 afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
 describe("tmux attachment", () => {
+  it.each(["ordinary", "owned|logical"])("preserves the daemon executable and prefix for %s", async session => {
+    const command = ["C:/owned tools/terminal.exe", "--owned-prefix"];
+    const child = new EventEmitter(); vi.mocked(spawn).mockReturnValue(child as ReturnType<typeof spawn>);
+    const result = attachTmux({ session, serverArgs: ["-L", "owned"], command, readOnly: true });
+    const [file, args] = vi.mocked(spawn).mock.calls[0]!;
+    if (process.platform === "win32") {
+      expect(file).toBe(command[0]); expect(args).toEqual([command[1], "-L", "owned", "attach-session", "-r", "-t", exactSessionTarget(bindNativeSessionName(session).physical)]);
+    } else {
+      // POSIX runs a server-starting tmux through the open-file-limit wrapper: the same argv, after the exec line.
+      expect(file).toBe("/bin/sh");
+      expect(args!.slice(2)).toEqual([command[0], command[1], "-L", "owned", "attach-session", "-r", "-t", exactSessionTarget(session)]);
+    }
+    child.emit("exit", 0); await expect(result).resolves.toBe(0);
+  });
+  it.each([null, [], [""], [7], ["tmux", "bad\0arg"], "tmux --flag"])("rejects invalid executable metadata %j", value => {
+    expect(() => readTmuxAttachCommand(value)).toThrow("invalid tmux executable metadata");
+    expect(spawn).not.toHaveBeenCalled();
+  });
+  it.skipIf(process.platform !== "win32").each([false, true])("attaches a mapped native name in this terminal by its physical session (read-only=%s)", async readOnly => {
+    const child = new EventEmitter(); vi.mocked(spawn).mockReturnValue(child as ReturnType<typeof spawn>);
+    const result = attachTmux({ session: "owned|logical", serverArgs: ["-L", "owned-home"], readOnly });
+    const [file, args, options] = vi.mocked(spawn).mock.calls[0]!;
+    const physical = bindNativeSessionName("owned|logical").physical;
+    expect(physical).toMatch(/^openrig-native-v1-[0-9a-f]{64}$/);
+    expect(file).toBe("tmux");
+    expect(args).toEqual(["-L", "owned-home", "attach-session", ...(readOnly ? ["-r"] : []), "-t", exactSessionTarget(physical)]);
+    expect(options).toMatchObject({ stdio: "inherit", windowsHide: true });
+    child.emit("exit", 7); await expect(result).resolves.toBe(7);
+  });
   it.each([false, true])("passes the exact server and session as argv and clears nesting markers (read-only=%s)", async readOnly => {
     vi.stubEnv("TMUX", "/other/server,7,0");
     vi.stubEnv("TMUX_PANE", "%1");
