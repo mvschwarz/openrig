@@ -391,7 +391,6 @@ interface SeatHandoverServiceDeps {
    * topology.root seat layout.
    */
   rebuildPrimingResolver?: (seatRef: string, generation: string | null) => RebuildPrimingChain;
-  releaseRebuildHistory?: (seatRef: string, generation: string) => void;
   /** OPR.0.5.5.5 — filesystem existence check for declared rebuild artifacts
    *  (the session-source-rebuild-resolver seam). Default: node:fs existsSync;
    *  tests inject. */
@@ -416,7 +415,6 @@ export class SeatHandoverService {
   private authoredRecapResolver: SeatHandoverServiceDeps["authoredRecapResolver"] | null;
   private activityOracle: SeatHandoverServiceDeps["activityOracle"] | null;
   private rebuildPrimingResolver: SeatHandoverServiceDeps["rebuildPrimingResolver"] | null;
-  private releaseRebuildHistory: SeatHandoverServiceDeps["releaseRebuildHistory"];
   private rebuildArtifactExists: (path: string) => boolean;
   /** Injectable sleep (tests): also carries the shared paste-then-submit settle in deliverRestorePacket. */
   private sleep: (ms: number) => Promise<void>;
@@ -445,7 +443,6 @@ export class SeatHandoverService {
     this.predecessorRecapResolver = deps.predecessorRecapResolver ?? null;
     this.authoredRecapResolver = deps.authoredRecapResolver ?? null;
     this.rebuildPrimingResolver = deps.rebuildPrimingResolver ?? null;
-    this.releaseRebuildHistory = deps.releaseRebuildHistory;
     this.rebuildArtifactExists = deps.rebuildArtifactExists ?? existsSync;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.appliedLaunchObservations = new AppliedLaunchObservationStore(deps.db);
@@ -2081,14 +2078,6 @@ export class SeatHandoverService {
     if (input.launchWarnings?.length && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), ...input.launchWarnings];
     if (sessionEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), sessionEnvWarning];
     if (snapshotWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), snapshotWarning];
-    if (input.reportedSource.mode === "rebuild" && input.occupantGeneration && input.contextDelivered && this.releaseRebuildHistory && "result" in committed) {
-      // A failed or unconfirmed cutover can still be recovered by generation. Leave that generation's pins intact.
-      try { this.releaseRebuildHistory(input.seatRef, input.occupantGeneration); }
-      catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        committed.result.warnings = [...(committed.result.warnings ?? []), `Rebuild committed; recap history remains protected: ${message}`];
-      }
-    }
     if (input.processLimits && "result" in committed) committed.result.processLimits = input.processLimits;
     return committed;
   }

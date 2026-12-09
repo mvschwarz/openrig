@@ -9,7 +9,7 @@
 // RETENTION (1(b)): superseded-chain versioning — the newest recap is
 // RECAP.md, predecessors stay byte-preserved under recap-superseded/ in the
 // seat directory. Optional count retention runs only after publication,
-// under the same reservation as writers and active history readers.
+// under the same reservation as writers and rebuild history snapshots.
 //
 // Two validation altitudes, deliberately different:
 // - ADDRESSABILITY is the one HARD gate on write: the recap is composed by
@@ -21,16 +21,17 @@
 //   contract's semantic halves (temporal order, derived-values-as-commands)
 //   are not mechanically checkable and are NOT pretended at.
 
-import { closeSync, copyFileSync, linkSync, lstatSync, statSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
+import { accessSync, closeSync, constants, copyFileSync, linkSync, lstatSync, statSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
+import Database from "better-sqlite3";
 import { validateMarkdownAddressability, parseMarkdownSections } from "../markdown-address.js";
 import { parseSessionName } from "../session-name.js";
 import { SettingsStore } from "../user-settings/settings-store.js";
 
 export const RECAP_FILENAME = "RECAP.md";
 const CHAIN_DIRNAME = "recap-superseded";
-const READERS_DIRNAME = ".recap-readers";
+const REBUILD_SNAPSHOTS_DIRNAME = ".recap-rebuilds";
 
 export class RecapWriteError extends Error {
   constructor(message: string) {
@@ -48,28 +49,37 @@ export interface RecapChainEntry {
   sequence: number;
 }
 
-/** One cross-process reservation for publication, pruning and reader registration. Never steal an unknown lock. */
-function withSeatRecapLock<T>(seatDir: string, work: () => T, warn?: (message: string) => void): T {
+/** Use SQLite's process-owned reservation without storing any data in the database. */
+function withSeatRecapLock<T>(seatDir: string, work: () => T): T {
   realDirectory(seatDir);
-  const lock = join(seatDir, ".recap-write.lock");
-  let fd: number;
-  try { fd = openSync(lock, "wx", 0o600); }
+  const lock = join(seatDir, ".recap-write.sqlite");
+  try { closeSync(openSync(lock, "wx", 0o600)); }
   catch (error) {
-    if (hasCode(error, "EEXIST")) throw new RecapWriteError(`recap store busy at ${seatDir}; another write or reader registration owns the lock. Nothing was written; inspect the owner before retrying.`);
-    throw error;
+    if (!hasCode(error, "EEXIST")) throw error;
   }
+  const stat = lstatSync(lock);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 0) {
+    throw new RecapWriteError(`${lock} must be an empty regular file with one link; no recap was written`);
+  }
+  // This store never writes journal data. Don't let SQLite open a pre-existing sidecar in the seat folder.
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    try { lstatSync(lock + suffix); }
+    catch (error) { if (hasCode(error, "ENOENT")) continue; throw error; }
+    throw new RecapWriteError(`unexpected recap reservation sidecar at ${lock + suffix}; no recap was written`);
+  }
+  // Preserve the filesystem permission code used by the local CLI's daemon fallback.
+  accessSync(lock, constants.R_OK | constants.W_OK);
+  const db = new Database(lock, { fileMustExist: true });
   try {
-    try { writeFileSync(fd, `${process.pid}\n`); }
-    finally { closeSync(fd); }
+    // An empty database can start a rollback journal while SQLite initializes its in-memory
+    // header. Keep that journal in memory: the reservation is never committed to disk.
+    db.pragma("journal_mode = MEMORY");
+    // The connection's busy timeout handles short contention. Closing the connection or exiting
+    // the process releases the OS lock. Never unlink this file, even when it looks idle.
+    db.exec("BEGIN IMMEDIATE");
     return work();
-  }
-  finally {
-    try { unlinkSync(lock); }
-    catch (error) {
-      const message = `Could not release recap lock at ${lock}: ${errorMessage(error)}`;
-      if (warn) warn(message);
-      else console.warn(message);
-    }
+  } finally {
+    db.close();
   }
 }
 
@@ -85,15 +95,9 @@ function realDirectory(path: string): void {
   if (!lstatSync(path).isDirectory()) throw new RecapWriteError(`${path} is not a real directory; no link is followed`);
 }
 
-function recapReaderPath(seatDir: string, generation: string): { dir: string; marker: string } {
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(generation)) throw new RecapWriteError("invalid recap reader generation");
-  const dir = join(seatDir, READERS_DIRNAME);
-  return { dir, marker: join(dir, generation) };
-}
-
-/** Called under the same reservation as listing the chain, before its paths enter an active rebuild packet.
- * An unresolved attempt keeps its marker; a successful, delivered cutover releases only its own generation. */
-export function readProtectedRecapHistory(seatDir: string, generation: string): RecapChainEntry[] {
+/** Give the successor paths with a lifetime independent of the live archive. */
+export function snapshotRecapHistory(seatDir: string, generation: string): RecapChainEntry[] {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(generation)) throw new RecapWriteError("invalid recap snapshot generation");
   const chainDir = join(seatDir, CHAIN_DIRNAME);
   return withSeatRecapLock(seatDir, () => {
     let entries: RecapChainEntry[];
@@ -104,24 +108,29 @@ export function readProtectedRecapHistory(seatDir: string, generation: string): 
       if (hasCode(error, "ENOENT")) return [];
       throw error;
     }
-    if (entries.length > 0) protectRecapHistory(seatDir, generation);
-    return entries;
+    if (entries.length === 0) return [];
+    const snapshots = join(seatDir, REBUILD_SNAPSHOTS_DIRNAME);
+    try { mkdirSync(snapshots, { mode: 0o700 }); }
+    catch (error) { if (!hasCode(error, "EEXIST")) throw error; }
+    realDirectory(snapshots);
+    const attempt = join(snapshots, generation);
+    mkdirSync(attempt, { mode: 0o700 });
+    const snapshot = join(attempt, CHAIN_DIRNAME);
+    try {
+      mkdirSync(snapshot, { mode: 0o700 });
+      return entries.map(entry => {
+        const path = join(snapshot, basename(entry.path));
+        copyFileSync(entry.path, path, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+        return { ...entry, path };
+      });
+    } catch (error) {
+      try { rmSync(attempt, { recursive: true, force: true }); }
+      catch (cleanup) {
+        throw new RecapWriteError(`${errorMessage(error)}; could not discard incomplete snapshot at ${attempt}: ${errorMessage(cleanup)}`);
+      }
+      throw error;
+    }
   });
-}
-
-function protectRecapHistory(seatDir: string, generation: string): void {
-  const { dir, marker } = recapReaderPath(seatDir, generation);
-  try { realDirectory(dir); }
-  catch (error) { if (!hasCode(error, "ENOENT")) throw error; mkdirSync(dir); }
-  const fd = openSync(marker, "wx", 0o600);
-  closeSync(fd);
-}
-
-export function releaseRecapHistory(seatDir: string, generation: string): void {
-  const { dir, marker } = recapReaderPath(seatDir, generation);
-  // A writer that has already seen this marker can safely defer pruning until the next write.
-  try { realDirectory(dir); unlinkSync(marker); }
-  catch (error) { if (!hasCode(error, "ENOENT")) throw error; }
 }
 
 /** Write a complete new recap, then apply best-effort history retention under the same lock. */
@@ -145,7 +154,7 @@ export function writeSeatRecap(opts: { seatDir: string; content: string; now?: (
       catch (error) { warnings.push(`Recap written; history cleanup incomplete: ${errorMessage(error)}`); }
     }
     return listRecapChain(opts.seatDir).length;
-  }, message => warnings.push(message));
+  });
   return { superseded, warnings };
 }
 
@@ -244,14 +253,6 @@ function pruneRecapHistory(seatDir: string, keep: number, warnings: string[]): v
   catch (error) { if (hasCode(error, "ENOENT")) return; throw error; }
   const names = readdirSync(chainDir);
   const chain = readRecapChain(chainDir, names);
-  const readers = join(seatDir, READERS_DIRNAME);
-  try {
-    realDirectory(readers);
-    if (chain.length > keep && readdirSync(readers).length > 0) {
-      warnings.push(`Recap written; ${chain.length} predecessors exceed the limit of ${keep} while active or unresolved rebuild/recovery readers remain at ${readers}`);
-      return;
-    }
-  } catch (error) { if (!hasCode(error, "ENOENT")) throw error; }
   const eligible = chain.filter(entry => {
     try {
       const stat = lstatSync(entry.path);

@@ -2,12 +2,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { ConfigStore } from "../../cli/src/config-store.js";
 import { listRecapChain, writeSeatRecap, writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.js";
-import { buildRebuildPrimingChain, releaseRebuildRecapHistory } from "../src/domain/rebuild-priming-chain.js";
+import { buildRebuildPrimingChain } from "../src/domain/rebuild-priming-chain.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
-const fault = vi.hoisted(() => ({ unlink: false, publish: false, overlapping: undefined as (() => void) | undefined }));
+const fault = vi.hoisted(() => ({ unlink: false, publish: false }));
 vi.mock("node:fs", async () => {
   const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
   return { ...fs,
@@ -16,10 +18,7 @@ vi.mock("node:fs", async () => {
       return fs.unlinkSync(...args);
     },
     renameSync: (...args: Parameters<typeof fs.renameSync>) => {
-      if (String(args[1]).endsWith("RECAP.md")) {
-        if (fault.publish) throw new Error("publication failed");
-        fault.overlapping?.();
-      }
+      if (fault.publish && String(args[1]).endsWith("RECAP.md")) throw new Error("publication failed");
       return fs.renameSync(...args);
     },
   };
@@ -32,15 +31,98 @@ function fixture() {
 }
 const content = (n: number) => `## Decisions\nrecap ${n}`;
 const history = (dir: string) => listRecapChain(dir).map(entry => readFileSync(entry.path, "utf8"));
+
+function startWriter(seatDir: string, n: number, keep: number, pause: boolean) {
+  const store = new URL("../src/domain/context-packs/seat-recap-store.ts", import.meta.url).href;
+  const source = `
+    import { existsSync } from "node:fs";
+    import { join } from "node:path";
+    import { writeSeatRecap } from ${JSON.stringify(store)};
+    const [seatDir, content, keep, pause] = process.argv.slice(1);
+    process.send("started");
+    writeSeatRecap({ seatDir, content, keepSuperseded: Number(keep), now() {
+      if (pause === "true") {
+        process.send("archiving");
+        const gate = new Int32Array(new SharedArrayBuffer(4));
+        const deadline = Date.now() + 10000;
+        while (!existsSync(join(seatDir, "continue"))) {
+          if (Date.now() > deadline) throw new Error("test did not release the writer");
+          Atomics.wait(gate, 0, 0, 10);
+        }
+      }
+      return pause === "true" ? 10 : 11;
+    } });
+    process.disconnect();
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source, seatDir, content(n), String(keep), String(pause)],
+    { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  let diagnostics = "";
+  child.stderr?.on("data", chunk => { diagnostics += String(chunk); });
+  const exit = once(child, "exit");
+  const reached = (phase: string) => Promise.race([
+    new Promise<void>(resolve => {
+      child.on("message", function onMessage(message) {
+        if (message !== phase) return;
+        child.off("message", onMessage);
+        resolve();
+      });
+    }),
+    exit.then(() => { throw new Error(`writer exited before ${phase}: ${diagnostics}`); }),
+  ]);
+  return { child, exit, reached, diagnostics: () => diagnostics };
+}
 afterEach(() => {
   fault.unlink = false;
   fault.publish = false;
-  fault.overlapping = undefined;
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe("superseded recap count retention", () => {
+  it.each([0, 1])("allows another writer to finish during ordinary contention (keep %s)", async (keepSuperseded) => {
+    const seatDir = fixture();
+    writeSeatRecap({ seatDir, content: content(0) });
+    const first = startWriter(seatDir, 1, keepSuperseded, true);
+    try {
+      await first.reached("archiving");
+      const second = startWriter(seatDir, 2, keepSuperseded, false);
+      try {
+        await second.reached("started");
+        // Give the second process a chance to contend before releasing the first.
+        await new Promise(resolve => setTimeout(resolve, 150));
+        writeFileSync(join(seatDir, "continue"), "");
+        expect(await first.exit, first.diagnostics()).toEqual([0, null]);
+        expect(await second.exit, second.diagnostics()).toEqual([0, null]);
+        expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(2));
+        expect(history(seatDir)).toEqual((keepSuperseded === 0 ? [0, 1] : [1]).map(content));
+      } finally {
+        second.child.kill();
+        await second.exit;
+      }
+    } finally {
+      first.child.kill();
+      await first.exit;
+    }
+  });
+
+  it.each([0, 1])("can publish after a writer is killed mid-write (keep %s)", async (keepSuperseded) => {
+    const seatDir = fixture();
+    writeSeatRecap({ seatDir, content: content(0) });
+    const interrupted = startWriter(seatDir, 99, keepSuperseded, true);
+    try {
+      await interrupted.reached("archiving");
+    } finally {
+      interrupted.child.kill("SIGKILL");
+      await interrupted.exit;
+    }
+    expect(await interrupted.exit).toEqual([null, "SIGKILL"]);
+    expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(0));
+    writeSeatRecap({ seatDir, content: content(1), keepSuperseded });
+    writeSeatRecap({ seatDir, content: content(2), keepSuperseded });
+    expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(2));
+    expect(history(seatDir)).toEqual((keepSuperseded === 0 ? [0, 1] : [1]).map(content));
+  });
+
   it.each([undefined, 0])("keeps the entire chain when the limit is %s", (keepSuperseded) => {
     const seatDir = fixture();
     for (let n = 0; n < 5; n++) writeSeatRecap({ seatDir, content: content(n), keepSuperseded, now: () => n });
@@ -106,18 +188,6 @@ describe("superseded recap count retention", () => {
     expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(2));
   });
 
-  it("coordinates another writer before changing any current or archive bytes", () => {
-    const seatDir = fixture();
-    writeSeatRecap({ seatDir, content: content(0) });
-    fault.overlapping = () => {
-      fault.overlapping = undefined;
-      expect(() => writeSeatRecap({ seatDir, content: content(99), keepSuperseded: 1 })).toThrow(/busy|another.*write/i);
-    };
-    writeSeatRecap({ seatDir, content: content(1), keepSuperseded: 1 });
-    expect(history(seatDir)).toEqual([content(0)]);
-    expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(1));
-  });
-
   it("keeps unknown files, directories and links, and explains ineligible archives", () => {
     const seatDir = fixture();
     const dir = join(seatDir, "recap-superseded");
@@ -156,41 +226,26 @@ describe("superseded recap count retention", () => {
     expect(history(join(topologyRoot, "rigs", "r", "seats", "s"))).toEqual([content(2)]);
   });
 
-  it("protects the actual declared rebuild history until each registered reader releases it", () => {
+  it("gives each rebuild the history it selected while allowing live retention", () => {
     const topologyRoot = fixture();
     const seatDir = join(topologyRoot, "rigs", "r", "seats", "s");
     mkdirSync(seatDir, { recursive: true });
     for (let n = 0; n < 4; n++) writeSeatRecap({ seatDir, content: content(n), now: () => n });
     const opts = { topologyRoot, openrigHome: topologyRoot };
     const first = buildRebuildPrimingChain("s@r", opts, "reader-one");
-    buildRebuildPrimingChain("s@r", opts, "reader-two");
-    if (!("artifacts" in first)) throw new Error(first.emptyReason);
-    const declared = first.artifacts.filter(a => a.optional).map(a => a.address);
     writeSeatRecap({ seatDir, content: content(4), keepSuperseded: 1 });
-    expect(declared.map(path => readFileSync(path, "utf8"))).toEqual([content(2), content(1), content(0)]);
-    releaseRebuildRecapHistory("s@r", topologyRoot, "reader-one");
+    const second = buildRebuildPrimingChain("s@r", opts, "reader-two");
     writeSeatRecap({ seatDir, content: content(5), keepSuperseded: 1 });
-    expect(history(seatDir)).toHaveLength(5);
-    releaseRebuildRecapHistory("s@r", topologyRoot, "reader-two");
-    writeSeatRecap({ seatDir, content: content(6), keepSuperseded: 1 });
-    expect(history(seatDir)).toEqual([content(5)]);
-  });
-
-  it("never declares unprotected history during a concurrent write", () => {
-    const topologyRoot = fixture();
-    const seatDir = join(topologyRoot, "rigs", "r", "seats", "s");
-    mkdirSync(seatDir, { recursive: true });
-    writeSeatRecap({ seatDir, content: content(0) });
-    fault.overlapping = () => {
-      fault.overlapping = undefined;
-      expect(buildRebuildPrimingChain("s@r", { topologyRoot, openrigHome: topologyRoot }, "reader"))
-        .toMatchObject({ historyGap: expect.stringContaining("busy"), artifacts: expect.any(Array) });
-    };
-    writeSeatRecap({ seatDir, content: content(1), keepSuperseded: 1 });
-    expect(history(seatDir)).toEqual([content(0)]);
+    if (!("artifacts" in first)) throw new Error(first.emptyReason);
+    if (!("artifacts" in second)) throw new Error(second.emptyReason);
+    const readSelected = (artifacts: typeof first.artifacts) => artifacts.filter(a => a.optional).map(a => readFileSync(a.address, "utf8"));
+    expect(readSelected(first.artifacts)).toEqual([2, 1, 0].map(content));
+    expect(readSelected(second.artifacts)).toEqual([content(3)]);
+    expect(history(seatDir)).toEqual([content(4)]);
   });
 
   it("uses the same normal setting, defaults and validation on CLI and daemon", () => {
+    vi.stubEnv("OPENRIG_RETENTION_RECAPS_KEEP", undefined);
     const file = join(fixture(), "settings.json");
     const cli = new ConfigStore(file);
     const daemon = new SettingsStore(file);

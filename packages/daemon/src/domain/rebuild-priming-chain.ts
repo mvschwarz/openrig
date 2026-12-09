@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
-import { listRecapChain, readProtectedRecapHistory, RECAP_FILENAME, releaseRecapHistory, resolveSeatRecapDirectory, type RecapChainEntry } from "./context-packs/seat-recap-store.js";
+import { listRecapChain, RECAP_FILENAME, resolveSeatRecapDirectory, snapshotRecapHistory, type RecapChainEntry } from "./context-packs/seat-recap-store.js";
 import { parseSessionName } from "./session-name.js";
 
 /**
@@ -17,7 +17,8 @@ import { parseSessionName } from "./session-name.js";
  *   4. superseded recap chain, newest first, marked `optional`: the briefing
  *      lists these as history to read only when needed, not as required reading.
  *
- * The builder only DECLARES addresses; the handover service existence-filters
+ * The builder snapshots superseded recaps for an active rebuild and declares
+ * the artifact addresses; the handover service existence-filters
  * them (a declared-but-missing address is recorded as a named GAP, never
  * silently dropped). An unparseable seat ref is a NAMED empty chain, never a
  * guess.
@@ -42,13 +43,13 @@ export function buildRebuildPrimingChain(
   if (generation === undefined) {
     history = listRecapChain(seatDir);
   } else if (generation === null) {
-    if (listRecapChain(seatDir).length > 0) historyGap = "Superseded recap history was omitted because the rebuild could not reserve an occupant generation to protect it.";
+    if (listRecapChain(seatDir).length > 0) historyGap = "Superseded recap history was omitted because the rebuild could not reserve an occupant generation for its history snapshot.";
   } else if (existsSync(seatDir)) {
     try {
       const checked = resolveSeatRecapDirectory({ topologyRoot: opts.topologyRoot, rig: parsed.rig, seat: parsed.member });
-      history = readProtectedRecapHistory(checked, generation);
+      history = snapshotRecapHistory(checked, generation);
     } catch (error) {
-      historyGap = `Superseded recap history could not be protected: ${error instanceof Error ? error.message : String(error)}`;
+      historyGap = `Superseded recap history could not be snapshotted: ${error instanceof Error ? error.message : String(error)}`;
     }
   }
   const artifacts = [
@@ -62,14 +63,6 @@ export function buildRebuildPrimingChain(
     })),
   ];
   return { artifacts, ...(historyGap ? { historyGap } : {}) };
-}
-
-export function releaseRebuildRecapHistory(seatRef: string, topologyRoot: string, generation: string): void {
-  const parsed = parseSessionName(seatRef);
-  if (parsed.kind !== "canonical") return;
-  const seatDir = join(topologyRoot, "rigs", parsed.rig, "seats", parsed.member);
-  if (!existsSync(seatDir)) return;
-  releaseRecapHistory(resolveSeatRecapDirectory({ topologyRoot, rig: parsed.rig, seat: parsed.member }), generation);
 }
 
 /**

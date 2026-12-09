@@ -431,9 +431,11 @@ To bound the files kept on disk, set `rig config set retention.recaps_keep 20`
 for this OpenRig installation. The same limit applies separately to each seat
 after a successful `rig context recap-write`. The default `0` keeps all history.
 The current `RECAP.md` stays outside the limit. Removed history cannot be recovered.
-A rebuild lists the history that remains. Active or unconfirmed rebuilds and
-recovery attempts can keep the count above the limit. If cleanup cannot finish,
-the write still succeeds and reports why it kept the extra history.
+A rebuild takes a separate snapshot of its selected history. Recap writes can
+then prune the live history while the successor reads the snapshot. Snapshots
+stay in the seat's `.recap-rebuilds/` folder outside the live history limit.
+If live history cleanup cannot finish, the write still succeeds and reports
+why it kept the extra history.
 
 For Codex rebuilds, OpenRig also carries a complete supported native permission policy read from the live
 predecessor's own conversation and process, without adding fresh-launch grants. A later recorded seat permission
