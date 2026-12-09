@@ -239,6 +239,17 @@ The audit message asks for a read-depth table and tells you not to conserve toke
    - the connections you could not rebuild, and where you would look;
    - the next authorized step and who authorizes it. If a hold you verified as live covers it, wait on that; do the unaffected work.
 
+4. **Release the packet you were holding.** The restore request, and the hook context before it, may hold the
+   packet for you and give a `rig compaction-packets release ...` command (one per hold). Run each, after the audit
+   and after your last lookup in the packet, never earlier: a released packet can be removed by an operator's
+   packet limit. Run it exactly as given; it is bound to your attempt and occupant, and another seat's hold is not yours to
+   release. If a release fails or you cannot run it, say so in the reconnect note and go on: an unreleased
+   hold only keeps the packet, and the operator can release it with the same command. Without such a command, nothing was held.
+   If you come back to a packet after releasing it (through a map, a note or a quoted path), take a fresh hold before
+   you read it: `rig compaction-packets claim --session <session> --job <jobId> --occupant <occupant>` prints the path and
+   a new release command. If it says the packet is not available, nothing is held: rebuild from the transcript it names,
+   and report a partial recovery when it names none.
+
 The next restore map links this note, which keeps the chain unbroken.
 
 ## Then resume
@@ -269,3 +280,5 @@ unaffected work.
 4. **Map in scratch:** writing the map somewhere that is cleaned before you restore.
 5. **Broken chain:** a map that does not name the previous one, so earlier windows are lost on the second
    compaction.
+6. **Early release:** running the packet's release command before the audit or before your last lookup in the
+   packet, so a later cleanup can remove a packet you still read.
