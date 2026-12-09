@@ -249,6 +249,12 @@ describe("stub CLI journeys", () => {
     const pane = async (seat: string) =>
       String((await cli(["capture", seat, "--lines", "500", "--json"])).content ?? "").replace(/\n/g, "");
     const count = (text: string, marker: string) => text.split(marker).length - 1;
+    // `rig watchdog status` shows only a job's last 20 evaluations, so the complete count of typed deliveries is read
+    // from the history table itself (read-only, as the startup-text case above does).
+    const db = new Database(join(scaffold!.stateDir, "scenario.db"), { readonly: true });
+    const recordedDeliveries = (jobId: string): number => (db.prepare(
+      "SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ? AND outcome = 'sent' AND delivery_status = 'ok'",
+    ).get(jobId) as { n: number }).n;
     const delivered = async (job: { jobId: string; marker: string }) =>
       typed(await status(job.jobId)).length > 0 && count(await pane(target), job.marker) > 0;
     // One deadline for every wait in this case, well inside its 120 s timeout, so a slow run usually fails with its last
@@ -271,8 +277,9 @@ describe("stub CLI journeys", () => {
       jobs.push(subject.jobId);
 
       // One delivery: recorded as typed, its text in the addressed pane and not in the other seat's.
-      await waitFor("the first delivery", () => status(subject.jobId), (s) => typed(s).length > 0);
-      expect(await delivered(subject)).toBe(true);
+      // The send does not ask for render verification, so the pane can trail the history row: wait for both, with the
+      // same deadline as every other wait here, instead of reading the pane once.
+      await waitFor("the first delivery, recorded and in the pane", () => delivered(subject), (seen) => seen);
       // The scheduler's header names the job. Only the id is matched: capture trims a space left at a wrapped line's end.
       expect(await pane(target)).toContain(subject.jobId);
       expect(count(await pane(recipient), subject.marker)).toBe(0);
@@ -298,14 +305,17 @@ describe("stub CLI journeys", () => {
       await waitFor("three deliveries of a running job after the stopped one would be due again", () => status(keeper.jobId),
         (s) => typed(s).filter((h) => Date.parse(h.evaluatedAt) >= dueAgain).length >= 3);
 
-      // No further deliveries: no evaluation since the stop, and the pane holds one copy per recorded delivery. A
-      // delivery already under way at the stop may finish; it is evaluated before the stop, so it counts as before.
+      // No further deliveries: no evaluation since the stop, and the pane holds one copy per recorded delivery, counted
+      // from the complete history rather than status's last 20. A delivery already under way at the stop may finish;
+      // it is evaluated before the stop, so it counts as before.
       const after = await status(subject.jobId);
       expect(after.job.state).toBe("stopped");
       expect(after.recentHistory.filter((h) => Date.parse(h.evaluatedAt) >= stoppedAt)).toEqual([]);
       expect(Date.parse(after.job.lastEvaluationAt ?? "")).toBeLessThan(stoppedAt);
       expect(after.quiet?.total).toBe(quietAtStop);
-      expect(count(await pane(target), subject.marker)).toBe(typed(after).length);
+      const recorded = recordedDeliveries(subject.jobId);
+      expect(recorded).toBeGreaterThan(0);
+      expect(count(await pane(target), subject.marker)).toBe(recorded);
 
       // The control never fired, and the same check that passed for the subject fails for it.
       const control = await status(never.jobId);
@@ -317,6 +327,7 @@ describe("stub CLI journeys", () => {
       for (const jobId of jobs) {
         await runRig(["watchdog", "stop", jobId, "--reason", "watchdog journey cleanup", "--json"], daemon!.readEnv, rigBin, 5_000);
       }
+      db.close();
     }
   }, 120_000);
 });
