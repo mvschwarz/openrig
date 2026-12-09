@@ -28,7 +28,7 @@ export function typingOffReadBack(host: object): { typingOff?: { seats: string[]
   const list = (host as { typing_off?: unknown }).typing_off;
   if (!Array.isArray(list) || list.length === 0) return {};
   return { typingOff: { seats: list as string[], enforcedBy: "this-relay",
-    detail: "Input this daemon relays to these seats isn't sent. That machine isn't told and doesn't enforce it: its own terminal and direct calls to its daemon keep full input." } };
+    detail: "Input this daemon relays to these seats isn't sent. That machine isn't told and doesn't enforce it: its own terminal, and anything that calls its daemon directly (including rig send --host from this machine's command line), keep full input." } };
 }
 
 /** Whether a resolved registry entry lists `session`. */
