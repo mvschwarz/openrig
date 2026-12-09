@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { readPlatformEnv } from "./lib/codex-auth.js";
+import { readPlatformEnv } from "@openrig/daemon/windows-launch";
 
 const warnedKeys = new Set<string>();
 

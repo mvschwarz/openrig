@@ -13,7 +13,7 @@ import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheck
 import { checkClaudeAuth, checkCodexAuth } from "../provider-auth.js";
 import { describeSkillRouterFootprint } from "@openrig/daemon/router-line";
 import { detectTailscaleInterface, resolveBindPlan } from "@openrig/daemon/bind-plan";
-import { readPlatformEnv } from "../lib/codex-auth.js";
+import { readPlatformEnv } from "@openrig/daemon/windows-launch";
 
 export interface SetupStep {
   id: string;
