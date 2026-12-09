@@ -77,6 +77,32 @@ describe("an https OPENRIG_URL through status", () => {
     expect(lines[1]).toMatch(/^  Fix: the pass in OPENRIG_HEADERS_FILE has likely expired/);
   });
 
+  // A real sign-in door refuses an expired pass with 401, not a redirect. The daemon doesn't refuse /healthz
+  // itself, so the daemon behind the door wasn't checked: unverified, by whom when the door marks it, and no restart advice.
+  it("the entrance's 401 leaves the daemon unverified, naming the door when it marks its refusal and both when it doesn't", async () => {
+    fs.writeFileSync(file, "Openrig-Door-Pass: p\n", { mode: 0o600 });
+    vi.stubEnv("OPENRIG_URL", "https://me.example.ts.net:8443");
+    vi.stubEnv("OPENRIG_HEADERS_FILE", file);
+    const door = await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 401, frontDoor: true })));
+    expect(door).toMatchObject({ state: "unverified", entranceRefusal: expect.stringMatching(/^refused \(HTTP 401\) by the sign-in door in front of it; the pass in OPENRIG_HEADERS_FILE may need renewal$/) });
+    expect(door).not.toHaveProperty("healthy");
+    const either = await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 401 })));
+    expect(either).toMatchObject({ state: "unverified", entranceRefusal: expect.stringMatching(/by the sign-in door in front of it or by the daemon behind it/) });
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => { lines.push(line); });
+    try { await daemonCommand(statusDeps(async () => ({ ok: false, status: 401, frontDoor: true }))).parseAsync(["status"], { from: "user" }); }
+    finally { vi.restoreAllMocks(); }
+    expect(lines[0]).toMatch(/^Daemon state UNVERIFIED — \/healthz at OPENRIG_URL was refused \(HTTP 401\) by the sign-in door in front of it/);
+    expect(lines[0]).toContain("NOT evidence the daemon is down");
+    expect(lines[1]).toMatch(/^  Fix: renew the pass in OPENRIG_HEADERS_FILE/);
+    expect(lines.join("\n")).not.toMatch(/restart|UNHEALTHY/i);
+  });
+
+  it("with no headers file a 401 is unchanged: the daemon reads unhealthy as before", async () => {
+    vi.stubEnv("OPENRIG_URL", "https://me.example.ts.net:8443");
+    expect(await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 401, frontDoor: true })))).toMatchObject({ state: "running", healthy: false });
+  });
+
   it("plain http keeps today's host-and-port rebuild, with no origin and no headers", async () => {
     vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7433");
     const probes: Array<{ init?: unknown }> = [];

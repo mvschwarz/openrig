@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
-import { DaemonClient } from "../src/client.js";
+import { DaemonClient, DaemonConnectionError, DaemonResponseError } from "../src/client.js";
 import { waitForKernelReady, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { chatroomCommand } from "../src/commands/chatroom.js";
 import { streamCommand, type StreamDeps } from "../src/commands/stream.js";
@@ -16,6 +16,11 @@ import { startCommand } from "../src/commands/start.js";
 let server: http.Server;
 let base = "";
 let redirect = false;
+// A 401 instead (a real sign-in door refuses an expired pass that way): marked by the door, unmarked, or the daemon's own bearer refusal.
+let refuse: "door" | "plain" | "daemon" | undefined;
+const DAEMON_401 = { error: "unauthorized", message: "Operator bearer auth failed: missing Authorization header", what_failed: "missing Authorization header",
+  why_it_matters: "This route requires the daemon's configured operator bearer token.",
+  what_to_do: "Send the daemon's configured OPENRIG_AUTH_BEARER_TOKEN with `Authorization: Bearer <token>`. This token applies only to routes that check it." };
 // The kernel's state for each status poll, by the pass it carried; unset answers ready.
 let onKernelPoll: ((pass: string | undefined) => string | Record<string, unknown>) | undefined;
 const seen: Array<{ path: string; pass: string | undefined }> = [];
@@ -27,6 +32,10 @@ beforeAll(async () => {
     if (url === "/api/rigs/summary") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify([{ id: "rig-1", name: "my-rig", nodeCount: 1 }])); return; }
     const watched = url.startsWith("/api/kernel/status") || url.startsWith("/api/stream/sse") || url.includes("/chat/watch");
     if (watched && redirect) { res.writeHead(302, { location: "https://login.example/" }); res.end(); return; }
+    if ((watched || url.startsWith("/api/door-test")) && refuse) {
+      res.writeHead(401, { "content-type": "application/json", ...(refuse === "door" ? { "x-openrig-front-door": "closed" } : {}) });
+      res.end(refuse === "daemon" ? JSON.stringify(DAEMON_401) : ""); return;
+    }
     if (url.startsWith("/api/kernel/status")) {
       const state = onKernelPoll ? onKernelPoll(req.headers["openrig-door-pass"] as string | undefined) : "ready";
       res.writeHead(200, { "content-type": "application/json" });
@@ -56,7 +65,7 @@ beforeEach(() => {
   vi.stubEnv("OPENRIG_HOME", path.join(root, "home")); fs.mkdirSync(path.join(root, "home"));
   vi.stubEnv("OPENRIG_TRANSPORT_LOCAL_USER_GUARD", "false");
   vi.stubEnv("OPENRIG_URL", base);
-  seen.length = 0; redirect = false; onKernelPoll = undefined;
+  seen.length = 0; redirect = false; refuse = undefined; onKernelPoll = undefined;
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); fs.rmSync(root, { recursive: true, force: true }); process.exitCode = undefined; });
 
@@ -99,6 +108,53 @@ describe("the requests outside DaemonClient carry OPENRIG_URL's door headers", (
     expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toMatch(/Watch failed: redirected \(HTTP 302\).*may need renewal/);
     expect((await run(chatroomCommand(deps()), ["chatroom", "watch", "my-rig"])).join("\n")).toMatch(/Watch failed: redirected \(HTTP 302\).*may need renewal/);
     expect(seen.some((s) => s.path.includes("login"))).toBe(false);
+  });
+
+  // A real sign-in door refuses an expired pass with HTTP 401, not a redirect. Before this the kernel wait ran to its
+  // deadline and blamed the kernel, and each watch said only "Watch failed (HTTP 401)".
+  it("a door's 401 ends the kernel wait at once, and each watch names the door's refusal and the pass", async () => {
+    door(); refuse = "door";
+    const started = Date.now();
+    const kernel = await waitForKernelReady(base, 5_000, 20);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(kernel).toMatchObject({ ok: false });
+    expect(kernel.entrance).toBe("kernel status refused (HTTP 401) by the sign-in door in front of it; the pass in OPENRIG_HEADERS_FILE may need renewal");
+    expect(passOn("/api/kernel/status")).toHaveLength(1);
+    expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toContain("Watch failed: refused (HTTP 401) by the sign-in door in front of it; the pass in OPENRIG_HEADERS_FILE may need renewal");
+    expect((await run(chatroomCommand(deps()), ["chatroom", "watch", "my-rig"])).join("\n")).toContain("Watch failed: refused (HTTP 401) by the sign-in door in front of it");
+  });
+
+  it("a 401 the door doesn't mark names both as possible; the daemon's own 401 names the token it wants", async () => {
+    door(); refuse = "plain";
+    expect((await waitForKernelReady(base, 5_000, 20)).entrance).toBe("kernel status refused (HTTP 401), by the sign-in door in front of it or by the daemon behind it; if by the door, the pass in OPENRIG_HEADERS_FILE may need renewal");
+    expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toContain("by the sign-in door in front of it or by the daemon behind it");
+    refuse = "daemon";
+    expect((await run(chatroomCommand(deps()), ["chatroom", "watch", "my-rig"])).join("\n")).toContain("Watch failed: refused (HTTP 401) by the daemon itself: Send the daemon's configured OPENRIG_AUTH_BEARER_TOKEN");
+  });
+
+  it("rig start through a door's 401 names the entrance and how to renew the pass, not a kernel deadline", async () => {
+    door(); refuse = "door";
+    const out = (await run(startCommand(deps()), ["start", "--all"])).join("\n");
+    expect(out).toContain("couldn't read the kernel's state through OPENRIG_URL's entrance: kernel status refused (HTTP 401) by the sign-in door in front of it");
+    expect(out).toContain("Fix: renew the pass in OPENRIG_HEADERS_FILE");
+    expect(out).not.toContain("Kernel did not report ready before the deadline");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("DaemonClient names a door's 401 as the door's, and hands the daemon's own 401 to its caller as before", async () => {
+    door(); refuse = "door";
+    await expect(new DaemonClient(base).get("/api/door-test")).rejects.toThrow(DaemonConnectionError);
+    await expect(new DaemonClient(base).get("/api/door-test")).rejects.toThrow(`A request to the OpenRig daemon at ${base} was refused (HTTP 401) by the sign-in door in front of it`);
+    refuse = "daemon";
+    expect(await new DaemonClient(base).get("/api/door-test")).toMatchObject({ status: 401, data: { error: "unauthorized" } });
+  });
+
+  it("with no headers file a 401 changes nothing: the watch says its status, and DaemonClient returns the answer", async () => {
+    refuse = "door";
+    expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toContain("Watch failed (HTTP 401)");
+    expect((await waitForKernelReady(base, 300, 20)).entrance).toBeUndefined();
+    // An empty 401 body reads as an unreadable answer, exactly as before.
+    await expect(new DaemonClient(base).get("/api/door-test")).rejects.toBeInstanceOf(DaemonResponseError);
   });
 
   it("with no headers file nothing changes: no pass is sent", async () => {
