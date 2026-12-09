@@ -72,6 +72,10 @@ export interface PickupReceipt {
  *  (it reads parked, and its wake health is derived separately). */
 const CLOSED_PICKUP_STATES = ["done", "failed", "denied", "canceled", "handed-off"] as const;
 
+export function isTerminalPickupState(state: string): boolean {
+  return (CLOSED_PICKUP_STATES as readonly string[]).includes(state);
+}
+
 /** Threshold, FRESH-READ per call (the terminal.status_bar precedent: a config flip applies
  *  to the next read, no restart). Fail-open to the default on any resolution error. */
 export function resolvePickupThresholdMinutes(): number {
@@ -124,7 +128,7 @@ export function derivePickup(facts: PickupFacts): PickupReceipt {
 
 function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   if (facts.state === "blocked") return { state: "parked" };
-  if ((CLOSED_PICKUP_STATES as readonly string[]).includes(facts.state)) {
+  if (isTerminalPickupState(facts.state)) {
     return { state: "terminal", evidence: `closed (${facts.state})` };
   }
   if (!facts.claimedAt) return { state: "unclaimed" };
