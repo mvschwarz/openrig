@@ -626,6 +626,48 @@ const setPermissionsHandler = async (c: Context) => {
   return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
 };
 seatRoutes.post("/set-permissions/:seatRef", setPermissionsHandler);
+
+// #4420 `rig seat move-work`: move a seat's open queue rows to a differently named seat on this daemon. A dry run reads
+// only; an apply needs the move id the CLI minted, and a retry with that id works on the accepted member list only.
+seatRoutes.post("/move-work", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
+  const actor = transportSenderSession(c) ?? (typeof body?.operator === "string" ? body.operator.trim() : undefined);
+  if (!actor) return c.json({ ok: false, code: "actor_required", message: "Sender identity is required; pass --operator <address> when running outside a managed seat." }, 400);
+  if (typeof body.source !== "string" || typeof body.destination !== "string") {
+    return c.json({ ok: false, code: "seats_required", message: "source and destination are required" }, 400);
+  }
+  // A control that isn't true or false is refused, not read as false: that would run an apply or a lenient move.
+  for (const control of ["dryRun", "strict"] as const) {
+    if (body[control] !== undefined && typeof body[control] !== "boolean") {
+      return c.json({ ok: false, code: "invalid_request", message: `${control} must be true or false` }, 400);
+    }
+  }
+  const queueRepo = c.get("queueRepo" as never) as import("../domain/queue-repository.js").QueueRepository | undefined;
+  if (!queueRepo) return c.json({ ok: false, code: "queue_unavailable", message: "the queue isn't available on this daemon" }, 503);
+  const plan = body.plan as { sourceNodeId?: unknown; destinationNodeId?: unknown; members?: unknown } | undefined;
+  if (plan !== undefined && (typeof plan !== "object" || plan === null || typeof plan.sourceNodeId !== "string"
+    || typeof plan.destinationNodeId !== "string" || !Array.isArray(plan.members))) {
+    return c.json({ ok: false, code: "invalid_plan", message: "plan must be a dry run's sourceNodeId, destinationNodeId and members" }, 400);
+  }
+  const lifecycle = seatLifecycleService(c);
+  const { SeatMoveWorkService } = await import("../domain/seat-move-work.js");
+  const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+  const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(ref),
+    ...(registry ? { admitAddress: (nodeId: string, sessionName: string) => registry.assertAddressAvailable(nodeId, sessionName, true) } : {}) });
+  const result = service.run({
+    source: body.source, destination: body.destination, actor,
+    reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "seat move",
+    dryRun: body.dryRun === true,
+    ...(typeof body.moveId === "string" ? { moveId: body.moveId } : {}),
+    ...(plan !== undefined ? { plan: plan as import("../domain/seat-move-work.js").SeatMovePlan } : {}),
+    strict: body.strict === true,
+  });
+  if (result.ok) return c.json(result, 200);
+  const status = result.code === "seat_not_found" ? 404
+    : result.code === "move_id_reused" || result.code === "plan_changed" || result.code === "plan_seats_mismatch"
+      || result.code === "seat_address_conflict" ? 409 : 400;
+  return c.json(result, status);
+});
 seatRoutes.post("/set-permissions/node/:nodeId", setPermissionsHandler);
 
 // `rig policy apply <name> --seat`: re-point an existing seat's stored permission_policy; the running process is unchanged.
