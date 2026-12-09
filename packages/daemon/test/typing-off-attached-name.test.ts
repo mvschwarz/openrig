@@ -1,5 +1,5 @@
 // #4692 r2: typing_off follows the seat whichever current name a sender uses, through the real resolver. That machine here is a
-// real database with a real self-attached seat whose tmux session keeps a name whose "@" part isn't its rig, served by the real
+// real database with a real self-attached seat whose tmux session keeps a name whose "@" part names no rig, served by the real
 // seat status route; this daemon's real transport routes relay to it. Only that machine's send route is a recorder.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
@@ -36,9 +36,10 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
     const founder = rigs.addNode(ops.id, "founder.desk", { runtime: "terminal" });
     const dev = rigs.addNode(ops.id, "dev.impl", { runtime: "terminal" });
     const context = (tmuxSession: string) => ({ attachmentType: "tmux" as const, tmuxSession, tmuxWindow: "@1", tmuxPane: "%1" });
-    // The tmux sessions keep their own names; "external" and "elsewhere" are no rig here.
-    expect(await attach.attachToNode({ rigId: ops.id, logicalId: founder.logicalId, context: context("founder@external") })).toMatchObject({ ok: true });
-    expect(await attach.attachToNode({ rigId: ops.id, logicalId: dev.logicalId, context: context("dev@elsewhere") })).toMatchObject({ ok: true });
+    // The tmux sessions keep their own names. "elsewhere" and "nowhere" are no rig here, so the member@rig parse can't place them.
+    // (A suffix like "@external" is a virtual domain, which the parse already sends to an every-rig search.)
+    expect(await attach.attachToNode({ rigId: ops.id, logicalId: founder.logicalId, context: context("desk@elsewhere") })).toMatchObject({ ok: true });
+    expect(await attach.attachToNode({ rigId: ops.id, logicalId: dev.logicalId, context: context("dev@nowhere") })).toMatchObject({ ok: true });
 
     sent = [];
     target = new Hono();
@@ -64,31 +65,31 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
   };
 
   it("seat status finds a seat by its attached tmux name whose '@' part isn't its rig, as delivery does", () => {
-    const status = new SeatStatusService({ rigRepo: rigs }).getStatus("founder@external");
-    expect(status).toMatchObject({ ok: true, status: { rig_name: "ops", logical_id: "founder.desk", current_occupant: "founder@external" } });
+    const status = new SeatStatusService({ rigRepo: rigs }).getStatus("desk@elsewhere");
+    expect(status).toMatchObject({ ok: true, status: { rig_name: "ops", logical_id: "founder.desk", current_occupant: "desk@elsewhere" } });
     // Its address still finds the same seat.
     expect(new SeatStatusService({ rigRepo: rigs }).getStatus("founder-desk@ops")).toMatchObject({ ok: true, status: { logical_id: "founder.desk" } });
   });
 
   it("a seat listed by its address gets no relayed send under its attached tmux name", async () => {
     typingOff = ["founder-desk@ops"];
-    expect(await send("founder@external")).toMatchObject({ status: 403, data: { error: "protected_target", sent: false } });
+    expect(await send("desk@elsewhere")).toMatchObject({ status: 403, data: { error: "protected_target", sent: false } });
     expect(sent).toEqual([]);
     // The terminal relay's lookup, through the same route.
-    expect(await seatNamesFor("box", "founder@external", { loadRegistry: registry, fetchImpl })).toContain("founder-desk@ops");
+    expect(await seatNamesFor("box", "desk@elsewhere", { loadRegistry: registry, fetchImpl })).toContain("founder-desk@ops");
   });
 
   it("a seat listed by its attached tmux name gets no relayed send under its address", async () => {
-    typingOff = ["founder@external"];
+    typingOff = ["desk@elsewhere"];
     expect(await send("founder-desk@ops")).toMatchObject({ status: 403, data: { error: "protected_target", sent: false } });
     expect(sent).toEqual([]);
-    expect(await seatNamesFor("box", "founder-desk@ops", { loadRegistry: registry, fetchImpl })).toContain("founder@external");
+    expect(await seatNamesFor("box", "founder-desk@ops", { loadRegistry: registry, fetchImpl })).toContain("desk@elsewhere");
   });
 
   it("an unlisted seat with an attached tmux name, and a name that machine doesn't know, still get the send", async () => {
     typingOff = ["founder-desk@ops"];
-    expect(await send("dev@elsewhere")).toMatchObject({ status: 200 });
-    expect(await send("nobody@external")).toMatchObject({ status: 200 });
-    expect(sent).toEqual([{ session: "dev@elsewhere" }, { session: "nobody@external" }]);
+    expect(await send("dev@nowhere")).toMatchObject({ status: 200 });
+    expect(await send("nobody@elsewhere")).toMatchObject({ status: 200 });
+    expect(sent).toEqual([{ session: "dev@nowhere" }, { session: "nobody@elsewhere" }]);
   });
 });
