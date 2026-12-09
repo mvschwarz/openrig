@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BaseSequencer } from "vitest/node";
-import { extractBlob } from "./shard-balancing/history.mjs";
+import { extractBlob, waitForAll } from "./shard-balancing/history.mjs";
 import { daemonProject, evaluateHistory, median, nativeShards, percentile, timingFiles, tmuxFiles,
   weightedPlan } from "./shard-balancing/model.mjs";
 
@@ -59,6 +59,19 @@ test("history scores only a chronological holdout with enough completed training
   assert.deepEqual(scores.map(({ runId, trainingRuns }) => [runId, trainingRuns]), [[4, 3]]);
   assert.equal(fallbacks.length, 3);
   assert.equal(summary.max.actualMedian, 65);
+});
+
+test("archive batches preserve order and drain pending operations before rejecting", async () => {
+  const slow = Promise.withResolvers();
+  const failure = new Error("invalid archive digest");
+  let rejected = false;
+  const batch = waitForAll([Promise.reject(failure), slow.promise]);
+  void batch.catch(() => { rejected = true; });
+  await new Promise(setImmediate);
+  assert.equal(rejected, false);
+  slow.resolve("download complete");
+  await assert.rejects(batch, failure);
+  assert.deepEqual(await waitForAll([Promise.resolve("report"), Promise.resolve("blob")]), ["report", "blob"]);
 });
 
 // Minimal reference table in the pinned Vitest/blob shape.

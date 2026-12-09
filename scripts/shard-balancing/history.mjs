@@ -81,13 +81,22 @@ function logFingerprint(raw, index) {
   return { commit, runner: `${image[1]}@${image[2]}`, node };
 }
 
+// Drain siblings before propagating an error so the audit's finally block
+// cannot remove the scratch tree while a download or extraction still uses it.
+export async function waitForAll(operations) {
+  const settled = await Promise.allSettled(operations);
+  const failed = settled.find((result) => result.status === "rejected");
+  if (failed) throw failed.reason;
+  return settled.map((result) => result.value);
+}
+
 async function zipMembers(work, artifact, requested) {
   const filename = path.join(work, `${artifact.id}.zip`);
   const bytes = await io("gh", ["api", `repos/${repository}/actions/artifacts/${artifact.id}/zip`], { encoding: "buffer" });
   need(`sha256:${sha256(bytes)}` === artifact.digest, `artifact ${artifact.id} SHA-256 mismatch`);
   await writeFile(filename, bytes, { flag: "wx" });
   const members = (await io("unzip", ["-Z1", filename])).trimEnd().split("\n");
-  return await Promise.all(requested.map((member) => {
+  return waitForAll(requested.map(async (member) => {
     need(members.filter((m) => m === member).length === 1, `artifact ${artifact.id} missing/ambiguous ${member}`);
     return io("unzip", ["-p", filename, member]);
   }));
@@ -102,7 +111,7 @@ export async function hashedConfig(getFile) {
   const runner = workflow.split(/^  daemon-ubuntu-shard:\r?$/m)[1]?.split(/^      - uses: actions\/upload-artifact@/m)[0];
   need(runner?.includes("sudo unshare --net") && runner.includes("env -i HOME=") &&
     !/VITEST_MAX_WORKERS|--maxWorkers|--pool/.test(runner), "different worker/sandbox configuration");
-  return sha256(JSON.stringify([runner, ...await Promise.all(configPaths.map(getFile))]));
+  return sha256(JSON.stringify([runner, ...await waitForAll(configPaths.map(async (file) => getFile(file)))]));
 }
 
 async function verifyRun(run, cache, localConfig) {
@@ -146,7 +155,7 @@ async function verifyRun(run, cache, localConfig) {
     const inventory = (await git("ls-tree", "-rz", "--name-only", commit, "--", "packages/daemon/test")).split("\0")
       .filter((p) => p.endsWith(".test.ts")).map((p) => p.slice("packages/daemon/".length));
     const native = nativeShards(inventory);
-    const shards = await Promise.all(range(async (i) => {
+    const shards = await waitForAll(range(async (i) => {
       const [json, blob] = await zipMembers(work, artifacts[i - 1], [`json/shard-${i}.json`, `blobs/shard-${i}.blob`]);
       const report = JSON.parse(json);
       need(equal(report.testResults.map((r) => filePath(r.name)), native[i - 1]), "JSON membership differs from native shard");
