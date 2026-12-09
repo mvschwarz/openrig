@@ -284,10 +284,12 @@ structural pane cache) are a large share of its tmux traffic: each runs once a s
 The setting `daemon.seat_poll_interval_ms` slows both down, from the 1000 ms default up to
 2000 ms. Set it with `rig config set daemon.seat_poll_interval_ms 2000` (saved in
 `config.json`; `rig config` shows it with its source) or with `OPENRIG_SEAT_POLL_INTERVAL_MS`,
-which overrides the saved value. It is startup-only: the daemon reads it once when it starts,
-so a change takes a daemon restart. `rig config set` refuses a value outside 1000..2000; an
-environment value outside it is dropped with a warning and the daemon keeps the saved value or
-the default.
+which overrides the saved value. A running daemon checks `config.json` about once a second and
+moves both pollers to a changed value, with no restart; `rig ps --resources` shows the saved
+setting beside the cadence the pollers are running at. A value the daemon's environment sets
+stays in force until the daemon restarts without it. `rig config set` refuses a value outside
+1000..2000; an environment value outside it is dropped with a warning and the daemon keeps the
+saved value or the default.
 A slower cadence makes activity and idle changes show up later, and a Codex permission prompt
 can also show up as much as one interval later. Keep the default if a structural sweep of your
 tmux server can take more than about 2 s (about 3 s at the default): past that, a sweep that
@@ -301,7 +303,8 @@ process from tmux, and for some seats the host's process table, to record whethe
 runs the seat's agent. The setting `daemon.identity_poll_interval_ms` slows it down, from the
 5000 ms default up to 30000 ms. Set it with `rig config set daemon.identity_poll_interval_ms 15000`
 or with `OPENRIG_IDENTITY_POLL_INTERVAL_MS`, which overrides the saved value. Like the seat poll
-interval, it is startup-only (a change takes a daemon restart), `rig config set` refuses a value
+interval, a saved change reaches the running daemon within about a second (a sweep under way
+finishes first, and the next one comes one new interval later), `rig config set` refuses a value
 outside 5000..30000, and an environment value outside it is dropped with a warning.
 The cost is staleness. A longer interval can delay the sweep noticing a stopped seat or a changed
 pane process, updating the seat's identity verdict, and revoking the activity grants that go with

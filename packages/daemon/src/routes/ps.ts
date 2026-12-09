@@ -5,6 +5,23 @@ import { projectionLane } from "../domain/projection-lane.js";
 import { availableParallelism, loadavg, platform } from "node:os";
 import type { HostResources } from "../domain/host-resources.js";
 import { getTranscriptCaptureStats } from "../domain/transcript-rotation.js";
+import type { SettingsStore } from "../domain/user-settings/settings-store.js";
+import { SEAT_POLL_INTERVAL_KEY } from "../domain/seat-activity-service.js";
+import { IDENTITY_POLL_INTERVAL_KEY } from "../domain/seat-identity-reconciler.js";
+
+type RunningPoller = { runningIntervalMs(): number | null } | undefined;
+
+/** One poll setting as saved (the daemon's own resolution: environment > config.json > default) beside the cadence the
+ *  poller is actually running at. They differ for a moment after a save, and when a saved value is out of range. */
+function pollCadence(c: { get(key: never): unknown }, key: string, poller: string) {
+  let configuredMs: unknown = null;
+  let source: string | null = null;
+  try {
+    const resolved = (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne(key as never);
+    if (resolved) ({ value: configuredMs, source } = resolved);
+  } catch { /* the running cadence is still reported */ }
+  return { configuredMs, source, runningMs: (c.get(poller as never) as RunningPoller)?.runningIntervalMs() ?? null };
+}
 
 export const psRoutes = new Hono();
 
@@ -25,6 +42,10 @@ psRoutes.get("/resources", async (c) => {
       // measurements must count those running processes as well.
       runningSeats: psService.countRunningSeats(),
       capture: getTranscriptCaptureStats(),
+      polls: {
+        seatActivity: pollCadence(c, SEAT_POLL_INTERVAL_KEY, "seatActivityService"),
+        seatIdentity: pollCadence(c, IDENTITY_POLL_INTERVAL_KEY, "seatIdentityReconciler"),
+      },
       ...(host ?? {}),
     });
   });
