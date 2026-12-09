@@ -177,7 +177,9 @@ const NOT_CURRENT = new Set(["stale_generation", "activity_grant_wrong_seat", "a
   ...(breaks.has("cancel-on-revoked") ? ["activity_grant_revoked"] : [])]);
 let live = null;
 const refuse = (id) => answer(id, { result: { outcome: { outcome: "cancelled" } } });
-const select = (id, optionId) => answer(id, { result: { outcome: { outcome: "selected", optionId } } });
+// With --break no-end-after-answer, a turn whose ask got an option ends without posting its Stop.
+let answeredTurn = 0;
+const select = (id, optionId) => { answeredTurn = turn; return answer(id, { result: { outcome: { outcome: "selected", optionId } } }); };
 const allowOf = (options) => {
   const kinds = breaks.has("prefer-always") ? ["allow_always", "allow_once"] : ["allow_once", "allow_always"];
   for (const kind of kinds) { const option = options.find((o) => o.kind === kind); if (option) return option; }
@@ -305,7 +307,8 @@ async function prompt(text) {
     if (!breaks.has("no-error-post")) await post("Notification", "runtime_error");
   } else {
     const reason = breaks.has("cancelled-always") && cancelSent ? "cancelled" : res.result.stopReason;
-    if ((!attention || breaks.has("stop-while-attention")) && !stoppedEarly) await post("Stop", reason);
+    const answered = breaks.has("no-end-after-answer") && answeredTurn === turn;
+    if ((!attention || breaks.has("stop-while-attention")) && !stoppedEarly && !answered) await post("Stop", reason);
   }
   if (deferredWithdraw) {
     const { askId, reason } = deferredWithdraw;
