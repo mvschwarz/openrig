@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { isAlias, isScalar, isSeq, parseDocument } from "yaml";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema, poolAdvisories } from "./rigspec-schema.js";
-import { assertShippableSubstance, resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
+import { assertShippableSubstance, resolveAgentRef, type AgentResolverFsOps, type ResolvedAgentSpec } from "./agent-resolver.js";
 import { serializePodBundleManifest, type PodBundleManifest, type PodBundleAgentEntry, type PodBundleAgentImportEntry, type BundleProvenance, type BundleCompatibility } from "./bundle-types.js";
 import type { RigSpec, StartupBlock } from "./types.js";
 
@@ -84,6 +84,18 @@ export class PodBundleAssembler {
     const collectedFiles: string[] = [];
     const agentEntries: PodBundleAgentEntry[] = [];
     const resolvedAgentPaths = new Set<string>();
+    const vendorPaths = new Map<string, string>();
+    const usedVendorPaths = new Set<string>();
+    const vendorPathFor = (agent: ResolvedAgentSpec): string => {
+      const existing = vendorPaths.get(agent.sourcePath);
+      if (existing) return existing;
+      const base = `agents/${agent.spec.name}`;
+      let path = base;
+      for (let suffix = 2; usedVendorPaths.has(path); suffix++) path = `${base}-${suffix}`;
+      vendorPaths.set(agent.sourcePath, path);
+      usedVendorPaths.add(path);
+      return path;
+    };
     const unresolvedSkills = new Set<string>();
 
     // 2a. Rig spec — written after ref rewriting (deferred to step 4)
@@ -156,7 +168,7 @@ export class PodBundleAssembler {
         };
 
         // Dedup: skip if already collected (but still record rewrite)
-        const agentVendorPath = `agents/${result.resolved.spec.name}`;
+        const agentVendorPath = vendorPathFor(result.resolved);
         refRewrites.set(member.agentRef, `local:${agentVendorPath}`);
 
         if (resolvedAgentPaths.has(result.resolved.sourcePath)) continue;
@@ -167,7 +179,7 @@ export class PodBundleAssembler {
         const importEntries: PodBundleAgentImportEntry[] = [];
         const wrapped = result.resolved.wrapped;
         for (const imp of result.imports) {
-          const importVendorPath = `agents/${imp.spec.name}`;
+          const importVendorPath = vendorPathFor(imp);
 
           // Vendor files only once (dedup by path), but always record importEntry
           if (!resolvedAgentPaths.has(imp.sourcePath)) {
@@ -189,11 +201,11 @@ export class PodBundleAssembler {
         // #4314: a wrapper's own file points at the stock spec (`wraps`) and at its imports, and the stock spec's file at
         // its imports: each is rewritten to the vendored folders, so an installed bundle resolves them from the archive.
         if (wrapped) {
-          for (const [file, dir] of [["wrapper", agentVendorPath], ["base", `agents/${wrapped.base.spec.name}`]] as const) {
+          for (const [file, dir] of [["wrapper", agentVendorPath], ["base", vendorPathFor(wrapped.base)]] as const) {
             this.rewriteAgentYamlImportRefs(
               nodePath.join(opts.outputDir, dir, "agent.yaml"),
               dir,
-              wrapped.refs.filter((r) => r.file === file).map((r) => ({ originalRef: r.ref, vendoredPath: `agents/${r.spec.spec.name}` })),
+              wrapped.refs.filter((r) => r.file === file).map((r) => ({ originalRef: r.ref, vendoredPath: vendorPathFor(r.spec) })),
             );
           }
         }
@@ -205,7 +217,7 @@ export class PodBundleAssembler {
             agentVendorPath,
             result.imports.map((imp) => ({
               originalRef: this.findOriginalImportRef(result.resolved.spec, imp.spec.name, result.imports),
-              vendoredPath: `agents/${imp.spec.name}`,
+              vendoredPath: vendorPathFor(imp),
             })),
           );
         }
