@@ -1701,6 +1701,26 @@ profiles:
     db.close();
   });
 
+  it("a member whose selection can't be planned is refused before its terminal exists, and the member beside it still launches (#4352)", async () => {
+    const { inst, tmux } = setup({
+      [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl"),
+      // The planner refuses an absolute path after `openrig-home:`; nothing before it does.
+      [`${RIG_ROOT}/agents/qa/agent.yaml`]: `name: qa\nversion: "1.0.0"\nresources:\n  plugins:\n    - id: bad\n      source: { kind: local, path: "openrig-home:/abs/plugin" }\nprofiles:\n  default:\n    uses:\n      plugins: [bad]`,
+    });
+    const result = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec({ pods: [{ id: "dev", label: "Dev", edges: [], members: [
+      { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." },
+      { id: "qa", agentRef: "local:agents/qa", profile: "default", runtime: "claude-code", cwd: "." },
+    ] }] })), RIG_ROOT);
+    expect(result.ok, JSON.stringify(result).slice(0, 600)).toBe(true);
+    if (!result.ok) return;
+    const failed = result.result.nodes.filter((n) => n.status === "failed");
+    expect(failed.map((n) => n.logicalId)).toEqual(["dev.qa"]);
+    expect(failed[0]!.error).toContain("openrig-home: requires a relative path");
+    expect(result.result.nodes.filter((n) => n.status === "launched").map((n) => n.logicalId)).toEqual(["dev.impl"]);
+    // Only the good member got a terminal; the refused one never had one to leave behind.
+    expect(vi.mocked(tmux.createSession).mock.calls.map((call) => call[0])).toEqual(["dev-impl@test-rig"]);
+  });
+
   // T5: same DB handle shared
   it("validates same DB handle", () => {
     const db = createFullTestDb();

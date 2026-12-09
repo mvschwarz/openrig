@@ -2197,7 +2197,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         const pluginLoss = seatSkillsRefused ? seatPluginSkillsLossNote(entry.effectiveId, skippedPluginSkills, seatSkillsRefused) : undefined;
         if (pluginLoss) warnings.push(pluginLoss);
       } else {
-        const destFile = nodePath.join(targetDir, nodePath.basename(entry.absolutePath));
+        const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
         const refusedFile = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, destFile) : undefined;
         if (refusedFile) { warnings.push(`${entry.effectiveId}: ${refusedFile}`); return false; }
         const content = this.fs.readFile(entry.absolutePath);

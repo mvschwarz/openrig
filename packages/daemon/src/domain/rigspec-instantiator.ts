@@ -333,12 +333,12 @@ import { RigSpecCodec as PodRigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema as PodRigSpecSchema, VALID_EDGE_KINDS, poolAdvisories } from "./rigspec-schema.js";
 import { refreshRigClaudeManagedBlockFile } from "./claude-managed-block-source.js";
 import { rigPreflight, preflightValidatedSpec } from "./rigspec-preflight.js";
-import { resolveAgentRef, type AgentResolverFsOps, agentSpecAdvisoryWarnings } from "./agent-resolver.js";
+import { resolveAgentRef, type AgentResolverFsOps, agentSpecAdvisoryWarnings, specStartupRoot } from "./agent-resolver.js";
 import { resolveAdvisorModel, resolveKeepAlive, selectedPluginPaths, type ResolutionResult } from "./profile-resolver.js";
 import { resolveNodeConfigAsync, withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { resolveStartup } from "./startup-resolver.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
-import { planProjection, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
+import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { StartupOrchestrator } from "./startup-orchestrator.js";
@@ -2834,6 +2834,10 @@ export class PodRigInstantiator {
       return { status: "failed", error: configResult.errors.join("; ") };
     }
 
+    // A selection the planner would refuse is refused before the terminal exists: nothing to clean up, and the other seats launch.
+    const unplannable = projectionRejections(configResult.config, resolveResult.collisions);
+    if (unplannable.length > 0) return { status: "failed", error: unplannable.join("; ") };
+
     this.updateNodeResolvedConfig(input.nodeId, configResult.config);
 
     // OPR.0.4.8.3 Seam B: resolve the seat's permission-policy attachment once for this
@@ -3068,7 +3072,7 @@ export class PodRigInstantiator {
 
     const resolvedFiles = this.buildResolvedStartupFiles(
       resolveResult.resolved.spec,
-      resolveResult.resolved.sourcePath,
+      specStartupRoot(resolveResult.resolved),
       resolveResult.resolved.spec.profiles[input.member.profile],
       rigLayers,
       input.rigRoot,

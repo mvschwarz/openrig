@@ -10,6 +10,8 @@ import { claudeMcpArgs } from "../domain/claude-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
+import { parseDocument } from "yaml";
+import { projectedSubagentFile, unusedResourceName } from "../domain/profile-resolver.js";
 import type { SeatIdentityVerdict } from "../domain/types.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { TmuxAdapter } from "./tmux.js";
@@ -259,6 +261,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const warnings: string[] = [];
     const skipped: string[] = [];
     const failed: Array<{ effectiveId: string; error: string }> = [];
+    const subagentContents = this.distinctSubagentNames(plan.entries, warnings);
     for (const entry of plan.entries) {
       try {
         if (entry.classification === "no_op") {
@@ -269,7 +272,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           skipped.push(entry.effectiveId);
           continue;
         }
-        const didProject = this.projectEntry(entry, binding, warnings, plan.skipUnavailableClaudeFragmentSources);
+        const didProject = this.projectEntry(entry, binding, warnings, plan.skipUnavailableClaudeFragmentSources, subagentContents.get(entry));
         if (didProject) {
           projected.push(entry.effectiveId);
         } else {
@@ -1370,7 +1373,50 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   /** A folder reads as present unless the filesystem can say it isn't (insideMissingFolder). */
   private readonly folderPresent = (path: string): boolean => this.fs.folderPresent?.(path) ?? true;
 
-  private projectEntry(entry: ProjectionEntry, binding: NodeBinding, warnings: string[], skipUnavailableFragmentSource = false): boolean {
+  /** Claude identifies subagents by frontmatter name, independently of the destination file. Keep every unique authored
+   *  name and the first claimant of a duplicate; reserve later authored names before allocating a duplicate's replacement. */
+  private distinctSubagentNames(entries: ProjectionEntry[], warnings: string[]): Map<ProjectionEntry, string> {
+    const sources = [];
+    const aliasesBySourceAndFile = new Map<string, ProjectionEntry[]>();
+    for (const entry of entries) {
+      if (entry.category !== "subagent") continue;
+      const file = entry.fileName ?? nodePath.basename(entry.absolutePath);
+      const key = JSON.stringify([entry.absolutePath, file]);
+      const same = aliasesBySourceAndFile.get(key);
+      if (same) { same.push(entry); continue; }
+      const aliases = [entry];
+      aliasesBySourceAndFile.set(key, aliases);
+      try {
+        const content = this.fs.readFile(entry.absolutePath);
+        const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+        if (!frontmatter) continue;
+        const document = parseDocument(frontmatter[1]!, { logLevel: "silent" });
+        const name: unknown = document.get("name");
+        // Preserve invalid or nameless files as authored; this is name allocation, not a new validation gate.
+        if (document.errors.length || typeof name !== "string" || !name) continue;
+        sources.push({ entry, aliases, content, frontmatter, document, name });
+      } catch (error) {
+        warnings.push(`${entry.effectiveId}: subagent name could not be inspected: ${(error as Error).message}`);
+        // projectEntry still reads this source and reports an unreadable file in ProjectionResult.failed.
+      }
+    }
+    const reserved = new Set(sources.map(source => source.name));
+    const claimed = new Set<string>();
+    const changed = new Map<ProjectionEntry, string>();
+    for (const source of sources) {
+      if (!claimed.has(source.name)) { claimed.add(source.name); continue; }
+      const file = source.entry.fileName;
+      const preferred = file ? nodePath.basename(file, nodePath.extname(file)) : projectedSubagentFile(source.entry.effectiveId, "");
+      const name = unusedResourceName(preferred, candidate => reserved.has(candidate) || claimed.has(candidate));
+      claimed.add(name);
+      source.document.set("name", name);
+      const content = `---\n${source.document.toString()}---\n${source.content.slice(source.frontmatter[0].length)}`;
+      for (const alias of source.aliases) changed.set(alias, content);
+    }
+    return changed;
+  }
+
+  private projectEntry(entry: ProjectionEntry, binding: NodeBinding, warnings: string[], skipUnavailableFragmentSource = false, subagentContent?: string): boolean {
     const { cwd, claudeManagedBlockFile: managedBlockFile = DEFAULT_CLAUDE_MANAGED_BLOCK_FILE, seatSkillsRoot, seatSkillsRefused } = binding;
     // A seat folder this machine doesn't have isn't recreated to project into it (insideMissingFolder). A skill in the
     // seat's own skill storage lies outside it and still goes. Activity hooks are reconciled (and reported) by project().
@@ -1457,10 +1503,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (pluginLoss) warnings.push(pluginLoss);
     } else {
       // File-shaped: single file copy (subagents, hooks as YAML files)
-      const destFile = nodePath.join(targetDir, nodePath.basename(entry.absolutePath));
+      const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
       const refusedFile = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, destFile) : undefined;
       if (refusedFile) { warnings.push(`${entry.effectiveId}: ${refusedFile}`); return false; }
-      const content = this.fs.readFile(entry.absolutePath);
+      const content = subagentContent ?? this.fs.readFile(entry.absolutePath);
       if (this.fs.exists(destFile) && hashContent(content) === hashContent(this.fs.readFile(destFile))) {
         this.preserveMode(entry.absolutePath, destFile);
         record(destFile, entry.absolutePath, content);
