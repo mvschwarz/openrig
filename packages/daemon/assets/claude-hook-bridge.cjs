@@ -126,6 +126,14 @@ function acked(answer) {
   return answer.status >= 400 && answer.status < 500 ? false : null;
 }
 
+/** An arm or poll answer that ends this waiter: one that says stop, or a refusal for good (a 4xx with no "try again": its seat
+ *  or occupant is gone, or it speaks for another). An unreachable daemon or a server error isn't one; neither is "try again". */
+function ends(answer) {
+  if (!answer) return false;
+  if (answer.stop) return true;
+  return answer.ok !== true && answer.status >= 400 && answer.status < 500 && !(Number(answer.retryAfterMs) > 0);
+}
+
 /** Returns the exit code: 2 after delivering a batch, 0 otherwise. */
 async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   const call = (route, body) => post(route, body, deps);
@@ -148,8 +156,15 @@ async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   while (now() < deadline) {
     const answer = await call("poll", { armId });
     if (!answer) { await wait(UNREACHABLE_MS); continue; }
-    if (answer.stop || answer.action === "superseded" || answer.action === "stop") return 0;
-    if (answer.action === "rearm") { await call("arm", { hookEvent: "rearm", armId }); continue; }
+    if (ends(answer) || answer.action === "superseded" || answer.action === "stop") return 0;
+    if (answer.action === "rearm") {
+      // The daemon forgot this arm (it restarted). Its answer to the rearm is read like the first arm's: a stop or a refusal
+      // for good ends this waiter, and anything else waits before the next poll, so a rearm that keeps failing never spins.
+      const rearmed = await call("arm", { hookEvent: "rearm", armId });
+      if (ends(rearmed)) return 0;
+      await wait(rearmed && Number(rearmed.retryAfterMs) > 0 ? Math.min(Number(rearmed.retryAfterMs), 5000) : rearmed ? POLL_MS : UNREACHABLE_MS);
+      continue;
+    }
     if (answer.action === "deliver" && Array.isArray(answer.messages) && answer.messages.length) {
       // Only a batch fully written to the hook's output is acked. A failed write isn't: the daemon then names the batch
       // uncertain, never resent, and this waiter doesn't wake Claude.

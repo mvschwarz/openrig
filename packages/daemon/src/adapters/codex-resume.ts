@@ -94,6 +94,13 @@ export class CodexResumeAdapter {
     beforeNativeDispatch?: () => boolean,
     launchWrapper?: readonly string[],
     codexGuidance?: CodexGuidanceObservation,
+    // The seat's node, as the Claude and Pi resume paths pass it: the launch then checks that the session is that node's,
+    // and clears provider keys for a seat with its own account home. TRAILING; absent keeps the previous call.
+    nodeId?: string,
+    // The seat's account home this resume prepares for (seatCodexHome when it's the seat's account home), passed to the launch
+    // as is, as the fresh launch and the Pi resume pass theirs: a selection recorded during preparation then can't move the
+    // launch to a home that wasn't prepared. TRAILING; absent, the launch reads the seat's selection itself, as before.
+    accountHome?: string,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Codex resume not available" };
@@ -182,8 +189,11 @@ export class CodexResumeAdapter {
     ) + ` -C ${shellQuote(cwd)}` + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
 
     const launchEnv = [this.options.launchPath !== undefined ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
+    let correctionWarning: string | undefined;
     const staged = this.options.seatLaunchEnvironment
-      ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { codexCwd: cwd, runtime: "codex", ...((filesystem ? codexHome : seatCodexHome) ? { codexHome: filesystem ? codexHome : seatCodexHome } : {}), ...(wrapped ? { launchWrapper: wrapped } : {}) })
+      // #3703 (Root, 12-08): a failed correction for a selected account home or a wrapper starts with a warning, not a refusal.
+      ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { codexCwd: cwd, runtime: "codex", ...(nodeId ? { nodeId } : {}), ...(accountHome !== undefined ? { accountHome } : {}), ...((filesystem ? codexHome : seatCodexHome) ? { codexHome: filesystem ? codexHome : seatCodexHome } : {}), ...(wrapped ? { launchWrapper: wrapped } : {}),
+          startOnFailedCorrection: (warning: string) => { correctionWarning = warning; } })
       : launchEnv.length ? `env ${launchEnv.join(" ")} ${cmd}` : cmd;
     if (beforeNativeDispatch && !beforeNativeDispatch()) return { ok: false, code: "attention_required", message: "Selected history changed during Codex resume preparation; no native command was sent." };
     const textResult = beforeNativeDispatch
@@ -195,7 +205,7 @@ export class CodexResumeAdapter {
 
     const result = await this.verifyResume(tmuxSessionName);
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut: daemonSupport.kind === "supported" } : appliedLaunch;
-    const notes = [...(policyWarning ? [policyWarning] : []), ...conversationPlugin.notes];
+    const notes = [...(policyWarning ? [policyWarning] : []), ...(correctionWarning ? [correctionWarning] : []), ...conversationPlugin.notes];
     if (result.ok) return { ...result, appliedLaunch: launchFacts, ...(notes.length ? { warnings: notes } : {}) };
     // A resume that didn't complete (such as one held at the hook review an older Codex can't skip) keeps the launch's notes.
     return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;

@@ -22,7 +22,7 @@ import type {
 } from "../domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
-import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner } from "../domain/native-resume-probe.js";
+import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
@@ -142,6 +142,15 @@ function claudeWrappedLookupReason(line: string): string {
 
 export type SharedLegacyCollectorCheck = (cwd: string, path: string, nodeId?: string, projectLaunch?: { paneSession?: string }) => boolean;
 
+type ClaudeLaunch = { binding: NodeBinding; token: string; inPlace?: boolean; committedFork?: boolean; shellInvocation?: string;
+  executable?: string; selectedScript?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess };
+
+function launchMatchesBinding(launch: ClaudeLaunch, binding: NodeBinding): boolean {
+  return launch.binding.id === binding.id && launch.binding.tmuxPane === binding.tmuxPane
+    && launch.binding.tmuxSession === binding.tmuxSession
+    && launch.binding.launchGeneration === binding.launchGeneration;
+}
+
 /**
  * Claude Code runtime adapter. Projects resources to .claude/ targets
  * and delivers startup files via guidance merge, skill install, or tmux send-text.
@@ -163,8 +172,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private autoDriveProviderPrompts: boolean;
   private listProcesses?: NativeProcessLister;
   private readinessTimeoutMs?: number;
-  private autoLaunches = new Map<string, { binding: NodeBinding; token: string; inPlace?: boolean; shellInvocation?: string;
-    executable?: string; selectedScript?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess }>();
+  private autoLaunches = new Map<string, ClaudeLaunch>();
+  private stagedForkLaunches = new Map<string, ClaudeLaunch>();
   readonly claudeManagedLaunch?: ClaudeManagedLaunch;
   private activityRelayPath: string | null;
   private claudeHooksManifestPath: string | null;
@@ -459,7 +468,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
   async launchHarness(
     binding: NodeBinding,
-    opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean },
+    opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean; observeClaudeReopen?: boolean },
   ): Promise<HarnessLaunchResult> {
     binding = { ...binding };
     if (binding.accountHome !== undefined && (!this.claudeManagedLaunch || !this.seatLaunchEnvironment)) {
@@ -470,7 +479,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       try { this.claudeManagedLaunch!.assertAccountHome(binding.nodeId, accountHome, binding.accountHome ? binding.accountToken ?? null : undefined); }
       catch (error) { return { ok: false, error: (error as Error).message }; }
     }
-    this.autoLaunches.delete(binding.nodeId);
+    const launches = this.launchRecords(binding);
+    launches.delete(binding.nodeId);
     opts = { ...opts, ...(opts.forkSource ? { forkSource: { ...opts.forkSource } } : {}) };
     if (!binding.tmuxSession) {
       return { ok: false, error: "No tmux session bound — cannot launch Claude Code harness" };
@@ -494,6 +504,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}),
           session: binding.tmuxSession, pane: binding.tmuxPane, generation: binding.launchGeneration,
           ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome, accountToken: binding.accountHome === null ? binding.accountToken : binding.accountToken ?? null } : {}),
+          ...(opts.forkSource && binding.claudeForkFrom ? { claudeForkFrom: binding.claudeForkFrom } : {}),
           ...(binding.runtimeSwitchFrom ? { runtimeSwitch: { fromRuntime: binding.runtimeSwitchFrom.runtime, session: binding.runtimeSwitchFrom.session,
             pane: binding.runtimeSwitchFrom.pane, generation: binding.runtimeSwitchFrom.generation } } : {}) }, binding.permissionMode);
       } catch (error) { return { ok: false, error: (error as Error).message }; }
@@ -646,7 +657,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // pane's foreground process. Without the record, a Claude that runs as a child of a shell (a launch the pane's shell
       // sources in a subshell, or a claude alias or function) reads as a shell that isn't idle, and readiness waited until
       // it timed out while the fork ran.
-      this.autoLaunches.set(binding.nodeId, {
+      launches.set(binding.nodeId, {
         binding, token: forkSessionId, inPlace: opts.inPlace === true, shellInvocation,
         executable: recordedExecutable, scriptLaunch: recordedIsScript,
       });
@@ -698,23 +709,25 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return { ok: false, error: `Failed to send Enter: ${enterResult.message}` };
     }
 
-    const launch = { binding, token: opts.resumeToken ?? generatedSessionId!,
+    const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
       inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
-      scriptLaunch: recordedIsScript, selectedScript: managed?.selectedScript ?? binding.claudeScript } as
-      { binding: NodeBinding; token: string; inPlace?: boolean; executable?: string; selectedScript?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess };
-    this.autoLaunches.set(binding.nodeId, launch);
+      scriptLaunch: recordedIsScript, selectedScript: managed?.selectedScript ?? binding.claudeScript };
+    launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
       // A launch sent through sendShellCommand (managed, or classic with the seat's launch environment) went as a staged
       // script, run by the line it typed; that line marks this launch in the pane. One typed inline has none.
       const launchLine = managed || this.seatLaunchEnvironment ? this.tmux.stagedLaunchTypedLine?.(binding.tmuxSession) : undefined;
-      const verification = await this.verifyResumeLaunch(binding, launchLine);
+      const verification = await this.verifyResumeLaunch(binding, launchLine, opts.observeClaudeReopen
+        ? { fork: { nativeId: opts.resumeToken, typedLine: managed || this.seatLaunchEnvironment ? launchLine : classicCommand } } : undefined);
       // The process readiness pinned first, if it observed one: the caller records it, not a later read.
       const launchedProcess = launch.process ? { launchedProcess: { ...launch.process } } : {};
       // A launch kept for attention still runs: its notes (such as rules not applied) go with that result too.
       if (!verification.ok) return { ...verification, ...launchedProcess,
         ...(verification.recovery === "attention_required" ? { ...launchNotes(), appliedLaunch: launchApplied } : {}) };
       if (verification.warnings) tokenWarnings.push(...verification.warnings);
-      return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedProcess, ...launchedExecutable, ...launchNotes() };
+      return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied,
+        ...(verification.claudeReopenReady ? { claudeReopenReady: true } : {}),
+        ...launchedProcess, ...launchedExecutable, ...launchNotes() };
     }
 
     // Fresh launches already have an explicit --session-id. A same-name file
@@ -825,8 +838,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return { ready: false, reason: "tmux session not responsive" };
     }
 
-    const paneCommand = await readNamedSessionCommand(this.tmux, binding.tmuxSession);
-    const paneContent = (await this.tmux.capturePaneContent(binding.tmuxSession, 40)) ?? "";
+    const launch = this.launchRecords(binding).get(binding.nodeId);
+    const committedFork = launch?.committedFork && launchMatchesBinding(launch, binding) ? launch : undefined;
+    // A fork can share the canonical session with other panes. Read the bound pane even when it is not selected.
+    const forkPane = committedFork ? binding.tmuxPane : undefined;
+    const paneTarget = forkPane || binding.tmuxSession;
+    const paneCommand = forkPane ? await this.tmux.getPaneCommand(forkPane) : await readNamedSessionCommand(this.tmux, binding.tmuxSession);
+    const paneContent = (await this.tmux.capturePaneContent(paneTarget, 40)) ?? "";
     const listProcesses = options?.observationPass
       ? options.observationPass.lister(this.listProcesses ?? listNativeProcessesOrThrow, this.listProcesses ?? listNativeProcesses)
       : this.listProcesses;
@@ -834,9 +852,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A "No conversation found" above the line that ran the pane's current launch is an earlier launch's (the rule both
     // resume verifiers use), so readiness judges what this launch drew below that line. The tmux adapter keeps that line
     // for whichever adapter staged the launch; with none (an inline launch, or a daemon restart since), the report stands.
-    const typedLine = historyProbe.code === "no_conversation_found" ? this.tmux.stagedLaunchTypedLine?.(binding.tmuxSession) : undefined;
+    const typedLine = historyProbe.code === "no_conversation_found"
+      ? (committedFork ? committedFork.shellInvocation : this.tmux.stagedLaunchTypedLine?.(binding.tmuxSession))
+      : undefined;
     if (typedLine) {
-      const report = noConversationFoundOwner(paneContent, { typedLine, unread: this.tmux.stagedLaunchUnread?.(binding.tmuxSession) === true });
+      const report = noConversationFoundOwner(paneContent, { typedLine,
+        unread: !committedFork && this.tmux.stagedLaunchUnread?.(binding.tmuxSession) === true });
       if (report.owner === "earlier" && report.since !== undefined) {
         historyProbe = await this.assessManagedProbe(binding, paneCommand, report.since, options, listProcesses);
       }
@@ -846,7 +867,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A script-launched Claude reads as `sh` until the script hands over the foreground, so the label alone
     // is not a return to a shell. Say so only for a proven idle shell (the rule Codex's checkReady uses).
     if (probe.code === "returned_to_shell"
-      && !await verifyPaneIdleShell({ target: binding.tmuxSession, tmux: this.tmux, listProcesses })) {
+      && !await verifyPaneIdleShell({ target: paneTarget, tmux: this.tmux, listProcesses })) {
       return {
         ready: false,
         reason: "The pane shows a shell that is not a proven idle shell; a launch script may still be starting Claude.",
@@ -856,17 +877,17 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A proven idle shell showing not-found for the launched Claude says why. It stays a wait: the line may be an earlier
     // launch's, still on screen while this launch's command is dispatched but not yet run.
     const notFound = probe.code === "returned_to_shell"
-      ? claudeNotFoundLine(paneContent, this.autoLaunches.get(binding.nodeId)?.executable ?? binding.claudeExecutable) : null;
+      ? claudeNotFoundLine(paneContent, this.launchRecords(binding).get(binding.nodeId)?.executable ?? binding.claudeExecutable) : null;
     if (notFound) return { ready: false, reason: claudeNotFoundReason(notFound), code: "returned_to_shell" };
     // So does the wrapped launch's refusal of a claude function or alias (#3746).
     const lookup = probe.code === "returned_to_shell" && mayShowWrappedLookupRefusal(paneContent)
-      ? claudeWrappedLookupLine((await this.tmux.capturePaneContent(binding.tmuxSession, 40, { joinWrappedLines: true })) ?? paneContent)
+      ? claudeWrappedLookupLine((await this.tmux.capturePaneContent(paneTarget, 40, { joinWrappedLines: true })) ?? paneContent)
       : null;
     if (lookup) return { ready: false, reason: claudeWrappedLookupReason(lookup), code: "returned_to_shell" };
     // Claude's sideload refusal says why too, read from a joined capture so a wrapped refusal line stays whole. It stays
     // a wait for the same reason.
     const refusal = probe.code === "returned_to_shell" && mayShowSideloadRefusal(paneContent)
-      ? claudeSideloadRefusalLine((await this.tmux.capturePaneContent(binding.tmuxSession, 40, { joinWrappedLines: true })) ?? paneContent)
+      ? claudeSideloadRefusalLine((await this.tmux.capturePaneContent(paneTarget, 40, { joinWrappedLines: true })) ?? paneContent)
       : null;
     if (refusal) return { ready: false, reason: claudeSideloadRefusalReason(refusal), code: "returned_to_shell" };
 
@@ -910,17 +931,31 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
   // -- Private helpers --
 
+  private launchRecords(binding: NodeBinding): Map<string, ClaudeLaunch> {
+    return binding.stagedClaudeFork ? this.stagedForkLaunches : this.autoLaunches;
+  }
+
+  finishStagedClaudeFork(staged: NodeBinding, committed?: NodeBinding): void {
+    const launch = this.stagedForkLaunches.get(staged.nodeId);
+    if (!launch || launch.binding.tmuxSession !== staged.tmuxSession || launch.binding.tmuxPane !== staged.tmuxPane
+      || launch.binding.launchGeneration !== staged.launchGeneration) return;
+    this.stagedForkLaunches.delete(staged.nodeId);
+    if (committed && committed.nodeId === staged.nodeId && committed.tmuxPane === staged.tmuxPane
+      && committed.launchGeneration === staged.launchGeneration) {
+      this.autoLaunches.set(committed.nodeId, { ...launch, binding: committed, committedFork: true });
+    }
+  }
+
   /** An in-place launch keeps the retiree's scrollback. Its readiness requires a current
    * prompt and stable process proof for that exact launch. Missing observations stay inconclusive. */
   private async assessInPlaceProbe(
     binding: NodeBinding,
     historyProbe: ReturnType<typeof assessNativeResumeProbe>,
   ) {
-    const launch = this.autoLaunches.get(binding.nodeId);
+    const launches = this.launchRecords(binding);
+    const launch = launches.get(binding.nodeId);
     if (historyProbe.status !== "resumed" || !launch?.inPlace || !binding.tmuxPane || !binding.tmuxSession
-      || launch.binding.id !== binding.id || launch.binding.tmuxPane !== binding.tmuxPane
-      || launch.binding.tmuxSession !== binding.tmuxSession
-      || launch.binding.launchGeneration !== binding.launchGeneration) return historyProbe;
+      || !launchMatchesBinding(launch, binding)) return historyProbe;
 
     const { shellInvocation } = launch;
     let screen: string | null = null;
@@ -932,7 +967,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // while requiring positive launch evidence before admitting the current prompt below.
     let occupant: "own" | "another" | "unknown" | "absent" = "unknown";
     try { occupant = await this.paneOccupant(binding, false, { positiveConflictOnly: true }); } catch { /* unavailable */ }
-    if (this.autoLaunches.get(binding.nodeId) !== launch) return {
+    if (launches.get(binding.nodeId) !== launch) return {
       status: "inconclusive" as const, code: "awaiting_runtime", detail: "The in-place launch changed during readiness observation.",
     };
     if (occupant === "another") return {
@@ -952,7 +987,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
     // Require the current frame and the same exact, stable process proof as managed headerless readiness.
     const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
-    if (this.autoLaunches.get(binding.nodeId) !== launch) return {
+    if (launches.get(binding.nodeId) !== launch) return {
       status: "inconclusive" as const, code: "awaiting_runtime", detail: "The in-place launch changed during readiness observation.",
     };
     return current;
@@ -980,21 +1015,24 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         detail: "Waiting to confirm the new Claude process in this pane.",
       };
     }
-    const launch = this.autoLaunches.get(binding.nodeId);
+    const launches = this.launchRecords(binding);
+    const launch = launches.get(binding.nodeId);
     // No launch record (this daemon did not launch the seat): the caller's real binding and the seat's recorded
     // conversation are the proof's inputs. A record for another launch keeps today's result below.
     if (!launch) {
       if (options?.requireCurrentLaunch) return probe;
       return await this.proveWithoutLaunch(binding, options, listProcesses) ? { ...verifiedProbe, provedWithoutLaunch: true } : probe;
     }
-    if (!binding.tmuxPane || !binding.tmuxSession
-      || launch.binding.id !== binding.id || launch.binding.tmuxPane !== binding.tmuxPane
-      || launch.binding.tmuxSession !== binding.tmuxSession
-      || launch.binding.launchGeneration !== binding.launchGeneration) return probe;
+    const { tmuxPane, tmuxSession } = binding;
+    if (!tmuxPane || !tmuxSession || !launchMatchesBinding(launch, binding)) return probe;
     try {
-      const panes = await listNamedSessionPanes(this.tmux, binding.tmuxSession);
-      if (panes.length !== 1 || panes[0]?.id !== binding.tmuxPane) return probe;
-      const observation = { target: binding.tmuxPane, tmux: this.tmux,
+      const multiplePanesAllowed = launch.committedFork === true;
+      const hasExpectedPane = async () => {
+        const panes = await listNamedSessionPanes(this.tmux, tmuxSession, multiplePanesAllowed);
+        return (multiplePanesAllowed || panes.length === 1) && panes.some(pane => pane.id === tmuxPane);
+      };
+      if (!await hasExpectedPane()) return probe;
+      const observation = { target: tmuxPane, tmux: this.tmux,
         listProcesses: this.listProcesses, expectedToken: launch.token, selectedExecutable: launch.executable,
         scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript };
       const first = await observeClaudePaneProcess(observation);
@@ -1010,11 +1048,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (!launch.fingerprint && !first.afterScript) pin();
       if (launch.fingerprint !== undefined && first.fingerprint !== launch.fingerprint) return probe;
       const native = await observeClaudePaneProcess(observation);
-      if (native?.fingerprint !== first.fingerprint) return probe;
-      const currentPanes = await listNamedSessionPanes(this.tmux, binding.tmuxSession);
-      if (this.autoLaunches.get(binding.nodeId) !== launch || currentPanes.length !== 1
-        || currentPanes[0]?.id !== binding.tmuxPane
-        || await readNamedSessionPid(this.tmux, binding.tmuxSession) !== native.panePid) return probe;
+      if (native?.fingerprint !== first.fingerprint || !await hasExpectedPane()
+        || await (multiplePanesAllowed ? this.tmux.getPanePid(tmuxPane) : readNamedSessionPid(this.tmux, tmuxSession)) !== native.panePid
+        || launches.get(binding.nodeId) !== launch) return probe;
       if (!launch.fingerprint) pin();
       // Another check of this launch can pin while this one awaits; only the pinned process is verified.
       if (launch.fingerprint !== first.fingerprint) return probe;
@@ -1065,7 +1101,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  process list that can't be read, whatever the screen shows. One process listing serves the Claude observations. */
   private async paneOccupant(binding: NodeBinding, looksReady: boolean,
     options: { positiveConflictOnly?: boolean } = {}): Promise<"own" | "another" | "unknown" | "absent"> {
-    const launch = this.autoLaunches.get(binding.nodeId);
+    const launch = this.launchRecords(binding).get(binding.nodeId);
     if (!binding.tmuxPane || !launch) return looksReady ? "another" : "unknown";
     let rows: Awaited<ReturnType<NativeProcessLister>>;
     try { rows = await (this.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: launch.scriptLaunch === true, frozenExecutable: launch.executable })))(); } catch { return "unknown"; }
@@ -1092,7 +1128,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ? "absent" : "unknown";
   }
 
-  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string, opts?: { autoDrive?: boolean }): Promise<HarnessLaunchResult> {
+  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string, opts?: { autoDrive?: boolean; fork?: { nativeId: string; typedLine?: string } }): Promise<HarnessLaunchResult> {
     const tmuxSession = binding.tmuxSession!;
     // A quick window, then a longer one only while the boot is still in progress, as the Codex adapter does it.
     // The longer one is the readiness setting less the quick window, as a number of polls counted from here; it is per
@@ -1114,6 +1150,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const notFoundOwner = (content: string) => noConversationFoundOwner(content,
       { typedLine: launchLine, unread: this.tmux.stagedLaunchUnread?.(tmuxSession) === true });
 
+    const unread = () => this.tmux.stagedLaunchUnread?.(tmuxSession) === true;
+    const fork = opts?.fork;
+    const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), fork.nativeId)
+      ? { claudeReopenRejected: true as const } : {};
+    const observedReady = async (content: string): Promise<HarnessLaunchResult> => {
+      if (!fork?.typedLine?.trim() || unread()) return { ok: true };
+      const screen = outputAfterStagedLaunch(content, fork.typedLine);
+      if (screen === null) return { ok: true };
+      const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
+      return current.status === "resumed" && !current.foregroundOnly
+        ? { ok: true, claudeReopenReady: true } : { ok: true };
+    };
+
     for (let attempt = 0; attempt < attempts; attempt++) {
       const paneCommand = await this.tmux.getPaneCommand(tmuxSession);
       const paneContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
@@ -1127,6 +1176,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           error: "Claude resume failed: no conversation found for the requested session",
           recovery: "retry_fresh",
           missingConversation: true,
+          ...rejection(paneContent),
         };
       }
       const drawn = report?.owner === "earlier" ? report.since : undefined;
@@ -1138,7 +1188,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // "No conversation found" through the window (and a longer wait, below), and accept it at the final read if that's
       // still all there is.
       if (probe.status === "resumed" && !probe.foregroundOnly) {
-        return { ok: true };
+        return observedReady(paneContent);
       }
 
       // OPR.0.3.4.5: Claude resume-selection prompt -> attention_required,
@@ -1243,7 +1293,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (finalDrawn !== undefined) finalProbe = await this.assessManagedProbe(binding, finalCommand, finalDrawn);
 
     if (finalProbe.status === "resumed") {
-      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] } : { ok: true };
+      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] }
+        : observedReady(finalContent);
     }
     const probeEvidence = await resumeProbeEvidence(finalProbe, finalContent, this.tmux, tmuxSession, "session");
 
@@ -1277,11 +1328,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         error: "Claude resume failed: no conversation found for the requested session",
         recovery: "retry_fresh",
         missingConversation: true,
+        ...rejection(finalContent),
       };
     }
 
     if (await returnedToShell()) {
-      const notFound = claudeNotFoundLine(finalContent, this.autoLaunches.get(binding.nodeId)?.executable ?? binding.claudeExecutable);
+      const notFound = claudeNotFoundLine(finalContent, this.launchRecords(binding).get(binding.nodeId)?.executable ?? binding.claudeExecutable);
       const lookup = notFound || !mayShowWrappedLookupRefusal(finalContent) ? null
         : claudeWrappedLookupLine((await this.tmux.capturePaneContent(tmuxSession, 40, { joinWrappedLines: true })) ?? finalContent);
       const refusal = notFound || lookup || !mayShowSideloadRefusal(finalContent) ? null

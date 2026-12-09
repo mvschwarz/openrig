@@ -13,14 +13,14 @@ import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js
 import { shellQuote } from "./shell-quote.js";
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
 import { claudePostureFlag, claudeClassicRendererEnvPrefix } from "./yolo-mode.js";
-import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInEvidence, claudeResumeSignInMessage, noConversationFoundOwner } from "../domain/native-resume-probe.js";
-import { observeClaudePaneRuntime, verifyClaudePaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
+import { observeClaudePaneRuntime, observeClaudeResumeLaunch, verifyClaudePaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { observeClaudePermission, type AppliedLaunchObservation } from "../domain/permission-drift.js";
 import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
 import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs, type SeatLaunchAdditions } from "../domain/seat-launch-additions.js";
 
-export type ResumeResult =
+export type ResumeResult = { claudeReopenReady?: true; claudeReopenRejected?: true } & (
   // `launchedProcess` (Claude): the process this resume's own identity check observed (#1077).
   | { ok: true; appliedLaunch?: AppliedLaunchObservation; launchedProcess?: ClaudeLaunchedProcess;
     /** Launch notes for the person, such as a seat token that wasn't applied. */
@@ -33,7 +33,7 @@ export type ResumeResult =
     warnings?: string[] }
   | { ok: false; code: string; message: string;
     /** The launch's own notes, kept when it didn't resume (such as a seat held at a startup gate). */
-    warnings?: string[] };
+    warnings?: string[] });
 
 const CLAUDE_TYPES = new Set(["claude_name", "claude_id"]);
 
@@ -99,6 +99,7 @@ export class ClaudeResumeAdapter {
     claudeAutoMode?: ClaudeAutoModeChoice,
     /** The reserved occupant for this restore; the kept tmux pane may still carry its predecessor's value. */
     occupantGeneration?: string,
+    observeClaudeReopen?: boolean,
     script?: string,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
@@ -237,8 +238,10 @@ export class ClaudeResumeAdapter {
     // A launch sent through sendShellCommand (managed, or classic with the seat's launch environment) went as a staged
     // script, run by the line it typed; that line marks this launch in the pane. One typed inline has none.
     const launchLine = managed || this.options.seatLaunchEnvironment ? this.tmux.stagedLaunchTypedLine?.(tmuxSessionName) : undefined;
+    const fork = observeClaudeReopen
+      ? { typedLine: managed || this.options.seatLaunchEnvironment ? launchLine : classicCommand } : undefined;
     const result = await this.verifyResume(tmuxSessionName, resumeToken!, process.platform === "win32"
-      ? managed ?? (executable ? { executable, selectedScript: script } : undefined) : undefined, launchLine).catch((error): ResumeResult => ({
+      ? managed ?? (executable ? { executable, selectedScript: script } : undefined) : undefined, launchLine, fork).catch((error): ResumeResult => ({
       ok: false,
       code: "attention_required",
       message: `Claude resume observation unavailable; launch retained: ${error instanceof Error ? error.message : String(error)}`,
@@ -260,7 +263,8 @@ export class ClaudeResumeAdapter {
       ...(tokenWarnings.length ? { warnings: [...tokenWarnings] } : {}) };
   }
 
-  private async verifyResume(tmuxSessionName: string, resumeToken: string, selected?: { executable: string; selectedScript?: string }, launchLine?: string): Promise<ResumeResult> {
+  private async verifyResume(tmuxSessionName: string, resumeToken: string, selected?: { executable: string; selectedScript?: string }, launchLine?: string,
+    fork?: { typedLine?: string }): Promise<ResumeResult> {
     const pollMs = this.options.pollMs ?? 200;
     const maxWaitMs = this.options.maxWaitMs ?? 5_000;
     const sleepFn = this.options.sleep ?? sleep;
@@ -270,6 +274,21 @@ export class ClaudeResumeAdapter {
     // placed (any, while the launch is unread; one whose typed line isn't in view) keeps polling.
     const notFoundOwner = (content: string) => noConversationFoundOwner(content,
       { typedLine: launchLine, unread: this.tmux.stagedLaunchUnread?.(tmuxSessionName) === true });
+
+    const unread = () => this.tmux.stagedLaunchUnread?.(tmuxSessionName) === true;
+    const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), resumeToken)
+      ? { claudeReopenRejected: true as const } : {};
+    const readyFrame = (content: string) => {
+      if (!fork?.typedLine?.trim() || unread()) return false;
+      const screen = outputAfterStagedLaunch(content, fork.typedLine);
+      return screen !== null && hasClaudeDrawnInput(screen);
+    };
+    const observedReady = async (content: string): Promise<ResumeResult> => {
+      if (!readyFrame(content)) return { ok: true };
+      const process = await observeClaudeResumeLaunch({ target: tmuxSessionName, tmux: this.tmux,
+        listProcesses: this.options.listProcesses, token: resumeToken });
+      return process ? { ok: true, launchedProcess: process, claudeReopenReady: true } : { ok: true };
+    };
 
     for (let attempt = 0; attempt < attempts; attempt++) {
       const paneCommand = await this.tmux.getPaneCommand(tmuxSessionName);
@@ -287,6 +306,7 @@ export class ClaudeResumeAdapter {
             ok: false,
             code: "retry_fresh",
             message: "Claude resume failed: no conversation found for the requested session",
+            ...rejection(paneContent),
           };
         }
         if (report.owner === "earlier" && report.since !== undefined) {
@@ -312,7 +332,7 @@ export class ClaudeResumeAdapter {
       // Claude opens first, such as its trust dialog in a moved folder, is drawn after the process starts) or its
       // "No conversation found", and accept it at the final read below, with its warning, if that's still all there is.
       if (probe.status === "resumed" && !probe.foregroundOnly) {
-        return { ok: true };
+        return observedReady(paneContent);
       }
 
       if (attempt < attempts - 1) {
@@ -332,7 +352,7 @@ export class ClaudeResumeAdapter {
     if (finalProbe.code === "no_conversation_found") {
       const report = notFoundOwner(finalContent);
       if (report.owner === "this") {
-        return { ok: false, code: "retry_fresh", message: "Claude resume failed: no conversation found for the requested session" };
+        return { ok: false, code: "retry_fresh", message: "Claude resume failed: no conversation found for the requested session", ...rejection(finalContent) };
       }
       if (report.owner === "earlier" && report.since !== undefined) {
         finalScreen = report.since;
@@ -351,7 +371,7 @@ export class ClaudeResumeAdapter {
       return { ok: false, code: "attention_required", message: finalProbe.detail, evidence: finalContent.split("\n").slice(-12).join("\n") };
     }
     if (finalProbe.status === "resumed") {
-      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] } : { ok: true };
+      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] } : observedReady(finalContent);
     }
 
     // The exact --resume identity is stronger evidence than a pane command or
@@ -379,7 +399,8 @@ export class ClaudeResumeAdapter {
           // The process this check proved is the launch's record of what it started; the caller
           // keeps it rather than reading the pane again.
           return { ok: true, ...(identity.process.startedAt
-            ? { launchedProcess: { pid: identity.process.pid, startedAt: identity.process.startedAt } } : {}) };
+            ? { launchedProcess: { pid: identity.process.pid, startedAt: identity.process.startedAt },
+              ...(readyFrame(finalContent) ? { claudeReopenReady: true as const } : {}) } : {}) };
         }
       }
     }

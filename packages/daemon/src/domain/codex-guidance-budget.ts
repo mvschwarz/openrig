@@ -1,13 +1,13 @@
-import { accessSync, constants, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { TextDecoder } from "node:util";
 import { z } from "zod";
 
 const DEFAULT_PROJECT_DOC_BYTES = 32 * 1024;
-const fallbackFilenames = z.array(z.string().refine(name => !!name && name !== "." && name !== ".." && basename(name) === name));
 const rootMarkers = z.array(z.string());
 const settingsSchema = z.object({
   project_doc_max_bytes: z.number().int().nonnegative().optional(),
-  project_doc_fallback_filenames: fallbackFilenames.optional(),
+  project_doc_fallback_filenames: z.array(z.string()).optional(),
 });
 const layerSchema = z.object({
   name: z.object({ type: z.string() }),
@@ -16,10 +16,16 @@ const layerSchema = z.object({
 });
 const configReadSchema = z.object({ config: settingsSchema, layers: z.array(layerSchema).nullish() });
 type Settings = { limit: number; fallbacks: string[]; rootMarkers: string[] };
+type InstructionFile = { path: string; bytes: number };
 export type CodexGuidanceSettings = { settings: Settings } | { reason: string };
 export interface CodexGuidanceObservation {
   written?: { path: string; bytes: number };
   configuration?: CodexGuidanceSettings;
+}
+
+function isFallbackFilename(name: string): boolean {
+  return name !== "" && name !== "." && name !== ".." && !name.includes("/") && !name.includes("\0")
+    && (process.platform !== "win32" || (!name.includes("\\") && !name.includes(":")));
 }
 
 export function codexGuidanceSettings(configRead: unknown): CodexGuidanceSettings {
@@ -32,7 +38,7 @@ export function codexGuidanceSettings(configRead: unknown): CodexGuidanceSetting
   const markers = rootMarkers.safeParse(layer?.config?.project_root_markers);
   return { settings: {
     limit: config.project_doc_max_bytes ?? DEFAULT_PROJECT_DOC_BYTES,
-    fallbacks: config.project_doc_fallback_filenames ?? [],
+    fallbacks: (config.project_doc_fallback_filenames ?? []).filter(isFallbackFilename),
     rootMarkers: markers.success ? markers.data : [".git"],
   } };
 }
@@ -57,8 +63,8 @@ function projectDirectories(cwd: string, markers: string[]): string[] {
   }
 }
 
-function selectedInstructions(cwd: string, settings: Settings): Array<{ path: string; bytes: number }> {
-  const filenames = ["AGENTS.override.md", "AGENTS.md", ...settings.fallbacks];
+function selectedInstructions(cwd: string, settings: Settings): InstructionFile[] {
+  const filenames = new Set(["AGENTS.override.md", "AGENTS.md", ...settings.fallbacks]);
   return projectDirectories(cwd, settings.rootMarkers).flatMap(directory => {
     for (const filename of filenames) {
       const path = join(directory, filename);
@@ -69,6 +75,41 @@ function selectedInstructions(cwd: string, settings: Settings): Array<{ path: st
     }
     return [];
   });
+}
+
+function instructionBytesInWindow(path: string, limit: number): number {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("The selected instruction file changed");
+    const buffer = Buffer.allocUnsafe(Math.min(limit, 16 * 1024));
+    // Codex decodes lossily, preserves the BOM and trims Unicode White_Space.
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    let bytes = 0;
+    let hasText = false;
+    while (bytes < limit) {
+      const read = readSync(fd, buffer, { length: Math.min(buffer.length, limit - bytes) });
+      if (read === 0) break;
+      bytes += read;
+      if (!hasText) hasText = /\P{White_Space}/u.test(decoder.decode(buffer.subarray(0, read), { stream: true }));
+    }
+    return hasText || /\P{White_Space}/u.test(decoder.decode()) ? bytes : 0;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function contributingAncestors(files: InstructionFile[], cwd: string, limit: number): InstructionFile[] {
+  const contributing: InstructionFile[] = [];
+  let remaining = limit;
+  for (const file of files) {
+    if (remaining === 0 || dirname(file.path) === cwd) break;
+    if (file.bytes === 0) continue;
+    const bytes = instructionBytesInWindow(file.path, Math.min(file.bytes, remaining));
+    if (bytes === 0) continue;
+    contributing.push({ path: file.path, bytes });
+    remaining -= bytes;
+  }
+  return contributing;
 }
 
 export function recordCodexGuidanceWrite(observation: CodexGuidanceObservation | undefined, path: string, bytes: number | undefined): void {
@@ -86,7 +127,8 @@ export function codexGuidanceWarning({ written, configuration }: CodexGuidanceOb
     if (bytes > DEFAULT_PROJECT_DOC_BYTES) return `${prefix}, but the written file alone exceeds Codex's default 32 KiB limit.`;
     try {
       const defaultFiles = selectedInstructions(cwd, { limit: DEFAULT_PROJECT_DOC_BYTES, fallbacks: [], rootMarkers: [".git"] });
-      const earlierBytes = defaultFiles.filter(file => dirname(file.path) !== cwd).reduce((sum, file) => sum + file.bytes, 0);
+      const earlierBytes = contributingAncestors(defaultFiles, cwd, DEFAULT_PROJECT_DOC_BYTES)
+        .reduce((sum, file) => sum + file.bytes, 0);
       if (bytes + earlierBytes > DEFAULT_PROJECT_DOC_BYTES) {
         return `${prefix}, but the written file plus ${earlierBytes} bytes of earlier project instructions under default discovery exceeds Codex's default 32 KiB limit.`;
       }
@@ -102,8 +144,8 @@ export function codexGuidanceWarning({ written, configuration }: CodexGuidanceOb
     const leaf = selected.find(file => dirname(file.path) === cwd);
     if (leaf && leaf.path !== path) return `${size} Codex selects ${leaf.path} in this directory instead.`;
     if (!leaf || leaf.bytes !== bytes) return unverified("the file changed after OpenRig wrote it");
-    const earlier = selected.filter(file => file.path !== path);
-    const remaining = Math.max(0, settings.limit - earlier.reduce((sum, file) => sum + file.bytes, 0));
+    const earlier = contributingAncestors(selected, cwd, settings.limit);
+    const remaining = settings.limit - earlier.reduce((sum, file) => sum + file.bytes, 0);
     if (bytes <= remaining) return;
     const sources = earlier.length ? ` Earlier project files: ${earlier.map(file => file.path).join(", ")}.` : "";
     return `${size} Codex has ${remaining} bytes left under its ${settings.limit}-byte project_doc_max_bytes limit.${sources} Codex may truncate this guidance.`;

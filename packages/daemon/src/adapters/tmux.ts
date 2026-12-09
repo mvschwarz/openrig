@@ -2216,7 +2216,8 @@ export class TmuxAdapter {
    *  pane, so the seat's session keeps its name and the staging session holds the predecessor. Both memberships are
    *  checked by tmux at the write, and the same exchange undoes an uncommitted one. Requires the seat's lifecycle lease
    *  and the staging session this lease created. */
-  async swapRuntimeSwitchPanes(input: { nodeId: string; stagingSession: string; canonicalSession: string; canonicalPane: string; stagedPane: string }): Promise<TmuxResult> {
+  async swapRuntimeSwitchPanes(input: { nodeId: string; stagingSession: string; canonicalSession: string; canonicalPane: string; stagedPane: string;
+    allowOtherCanonicalPanes?: true; restoreClaudeFork?: true }): Promise<TmuxResult> {
     try {
       const created = this.freshManaged.get(input.stagingSession);
       if (this.deliveryGuard?.maybeTarget(input.stagingSession)) throw new Error("The staging session is now another seat's; nothing was exchanged.");
@@ -2224,19 +2225,24 @@ export class TmuxAdapter {
         throw new Error("A runtime switch exchange requires the seat's lifecycle lease and its own staging pane.");
       }
       if (!/^%\d+$/.test(input.canonicalPane) || !/^%\d+$/.test(input.stagedPane)) throw new Error("Exact pane ids are required.");
-      const canonical = await this.listSessionPanes(input.canonicalSession);
-      const staged = await this.listSessionPanes(input.stagingSession);
-      if (canonical.length !== 1 || canonical[0]!.id !== input.canonicalPane || staged.length !== 1 || staged[0]!.id !== input.stagedPane) {
+      const canonical = await this.listSessionPanes(input.canonicalSession, input.restoreClaudeFork);
+      const staged = await this.listSessionPanes(input.stagingSession, input.restoreClaudeFork);
+      // Recovery already knows the exact exchanged pane. Selection can change after the original swap.
+      const canonicalMatches = input.restoreClaudeFork
+        ? canonical.some(pane => pane.id === input.canonicalPane) && !canonical.some(pane => pane.id === input.stagedPane)
+        : (canonical.find(pane => pane.active) ?? canonical[0])?.id === input.canonicalPane;
+      if ((!input.allowOtherCanonicalPanes && canonical.length !== 1) || !canonicalMatches
+        || staged.length !== 1 || staged[0]?.id !== input.stagedPane) {
         throw new Error("The seat's or the staging session's pane changed; nothing was exchanged.");
       }
-      const sessionId = async (pane: string) => {
-        const argv = ["tmux", "display-message", "-p", "-t", exactTarget(pane), "#{session_id}"];
+      const sessionId = async (target: string) => {
+        const argv = ["tmux", "display-message", "-p", "-t", exactTarget(target), "#{session_id}"];
         const id = (await this.run(argv, posixJoinArgv(argv))).trim();
         if (!/^\$\d+$/.test(id)) throw new Error("A session's identity couldn't be established; nothing was exchanged.");
         return id;
       };
-      const canonicalId = await sessionId(input.canonicalPane);
-      const stagingId = await sessionId(input.stagedPane);
+      const canonicalId = await sessionId(input.restoreClaudeFork ? input.canonicalSession : input.canonicalPane);
+      const stagingId = await sessionId(input.restoreClaudeFork ? input.stagingSession : input.stagedPane);
       this.deliveryGuard?.checkInput(input.nodeId);
       const mismatch = "display-message -p runtime-switch-target-changed";
       const swap = `swap-pane -d -s ${input.stagedPane} -t ${input.canonicalPane}`;
@@ -2791,8 +2797,10 @@ export class TmuxAdapter {
    *  id still names a session on the server it was read from: a replaced server reuses ids for other terminals.
    *  A checked caller's validation may be asynchronous (a fresh process observation); it's awaited right before each
    *  effect, after this method's own reads, and the guard's synchronous check runs after it. `onlyPane` also checks
-   *  the expected pane and the session's window and pane counts in the tmux command that performs each effect. */
-  async killSession(name: string, beforeEffect?: () => void | Promise<void>, options?: { onlyPane: string }): Promise<TmuxResult> {
+   *  the expected pane and the session's window and pane counts in the tmux command that performs each effect.
+   *  An adapter without a delivery guard can use this exact-pane stop for a staging session only. */
+  async killSession(name: string, beforeEffect?: () => void | Promise<void>,
+    options?: { onlyPane: string; staging?: true }): Promise<TmuxResult> {
     let stopPhase: StopPhase = "none";
     if (this.deliveryGuard) {
       const result = await this.guardedInput(name, async (pane, beforeWrite, nodeId) => {
@@ -2820,8 +2828,18 @@ export class TmuxAdapter {
       // #2940: a failure always says how far the stop got, so "no effect" can be proven without a checked stop.
       return beforeEffect || !result.ok ? { ...result, stopPhase } : result;
     }
-    if (beforeEffect || options) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard.", stopPhase };
-    const result = await this.killSessionUnchecked(name, undefined, phase => { stopPhase = phase; });
+    if (beforeEffect || (options && !options.staging)) {
+      return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard.", stopPhase };
+    }
+    if (options && !/^%\d+$/.test(options.onlyPane)) {
+      return { ok: false, code: "guard_target_unknown", message: "An exact staging pane is required.", stopPhase };
+    }
+    const terminal = options ? await this.paneTerminal(options.onlyPane) : null;
+    if (options && terminal?.sessionName !== name) {
+      return { ok: false, code: "guard_target_changed", message: "The staging pane no longer matches the stop target; no session killed.", stopPhase };
+    }
+    const result = await this.killSessionUnchecked(terminal?.sessionId ?? name, undefined,
+      phase => { stopPhase = phase; }, terminal?.server, options?.onlyPane);
     return result.ok ? result : { ...result, stopPhase };
   }
 

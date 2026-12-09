@@ -13,7 +13,9 @@ import { readHostHeaders } from "./host-headers.js";
 import { runReverseChannelDialer, type DialerEvent } from "./reverse-channel.js";
 import { runAttemptDial, type AttemptDialResult } from "./reverse-attempt.js";
 
-export interface DialHomeConfig { homeUrl: string; hostId: string; pairedAt: string; headersFile?: string }
+/** homeHostId: the home's own self id, read from its /healthz when the channel opens, so a reply line naming the home can tell
+ *  that it's this machine's home (reply-route-hint.ts). Absent until the first connection after linking. */
+export interface DialHomeConfig { homeUrl: string; hostId: string; pairedAt: string; headersFile?: string; homeHostId?: string }
 export type DialHomeState =
   | { state: "off" }
   | { state: "linking"; homeUrl: string; code: string | null; since: string; attempt: string }
@@ -25,7 +27,18 @@ export type DialHomeState =
   | { state: "no-token"; homeUrl: string; hostId: string };
 
 const HOME_URL = /^https?:\/\/[^\s/?#@]{1,260}(\/[^\s?#]*)?$/;
+const HOST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 const IDLE_MS = 45_000;   // the home pings every 15 s: three missed pings and this side redials
+
+/** This machine's saved link (dial-home.json under the OpenRig home), or null when there's none or it can't be read. */
+export function loadDialHomeConfig(home: () => string = getOpenRigHome): DialHomeConfig | null {
+  try {
+    const c = JSON.parse(readFileSync(join(home(), "dial-home.json"), "utf8")) as Partial<DialHomeConfig>;
+    return typeof c.homeUrl === "string" && HOME_URL.test(c.homeUrl) && typeof c.hostId === "string" && c.hostId
+      ? { homeUrl: c.homeUrl, hostId: c.hostId, pairedAt: String(c.pairedAt ?? ""), ...(typeof c.headersFile === "string" && isAbsolute(c.headersFile) ? { headersFile: c.headersFile } : {}),
+        ...(typeof c.homeHostId === "string" && HOST_ID.test(c.homeHostId) ? { homeHostId: c.homeHostId } : {}) } : null;
+  } catch { return null; }
+}
 
 /** Where frames from the home are delivered on this machine : OPENRIG_REVERSE_ENTRANCE, which a sign-in door's setup
  *  writes beside OPENRIG_BIND_HOST=127.0.0.1, names the door's own daemon listener (default http://127.0.0.1:9441), so a request from
@@ -57,6 +70,8 @@ export interface HomeDialerDeps {
    *  itself even when the home's frames go through a door (localUrl). Unset: localUrl. */
   ownUrl?: () => string | null;
   now?: () => number;
+  /** For reading the home's /healthz once the channel opens (learnHomeHostId). Unset: the global fetch. */
+  fetch?: typeof fetch;
   dial?: typeof runReverseChannelDialer;
   attemptDial?: typeof runAttemptDial;
   log?: (line: string) => void;
@@ -73,11 +88,26 @@ export class HomeDialer {
   private file() { return join((this.deps.home ?? getOpenRigHome)(), "dial-home.json"); }
 
   config(): DialHomeConfig | null {
+    return loadDialHomeConfig(this.deps.home ?? getOpenRigHome);
+  }
+
+  /** Reads the home's self id from its /healthz once the channel is open, and keeps it in dial-home.json when it's new. The door's
+   *  pass goes with it, a redirect isn't followed, and any failure keeps what was saved: the reply line then stays as sent. */
+  private async learnHomeHostId(ac: AbortController, c: DialHomeConfig): Promise<void> {
     try {
-      const c = JSON.parse(readFileSync(this.file(), "utf8")) as Partial<DialHomeConfig>;
-      return typeof c.homeUrl === "string" && HOME_URL.test(c.homeUrl) && typeof c.hostId === "string" && c.hostId
-        ? { homeUrl: c.homeUrl, hostId: c.hostId, pairedAt: String(c.pairedAt ?? ""), ...(typeof c.headersFile === "string" && isAbsolute(c.headersFile) ? { headersFile: c.headersFile } : {}) } : null;
-    } catch { return null; }
+      const url = new URL("healthz", c.homeUrl.endsWith("/") ? c.homeUrl : `${c.homeUrl}/`);
+      const res = await (this.deps.fetch ?? fetch)(url, { redirect: "manual", signal: AbortSignal.any([ac.signal, AbortSignal.timeout(5_000)]),
+        ...(c.headersFile ? { headers: this.doorHeaders(c.headersFile)() } : {}) });
+      if (!res.ok) return;
+      const id = ((await res.json()) as { selfHostId?: unknown }).selfHostId;
+      if (typeof id !== "string" || !HOST_ID.test(id) || this.running !== ac || ac.signal.aborted) return;
+      const now = this.config();
+      // Only the link this connection belongs to is updated; a newer link or a removal since then is left as it is.
+      if (!now || now.homeUrl !== c.homeUrl || now.hostId !== c.hostId || now.homeHostId === id) return;
+      const tmp = `${this.file()}.${randomBytes(4).toString("hex")}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify({ ...now, homeHostId: id } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmp, this.file());
+    } catch { /* kept as it was: the reply line stays as sent */ }
   }
 
   status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string }; bufferedBytes?: number } {
@@ -99,7 +129,10 @@ export class HomeDialer {
     this.current = { state: "connecting", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
     const onEvent = (e: DialerEvent) => {
       if (this.running !== ac || ac.signal.aborted) return;
-      if (e.kind === "open") this.current = { state: "connected", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
+      if (e.kind === "open") {
+        this.current = { state: "connected", homeUrl: c.homeUrl, hostId: c.hostId, since: this.iso() };
+        void this.learnHomeHostId(ac, c);
+      }
       else if (e.kind === "closed") {
         const next = this.iso(this.now() + e.delayMs);
         this.current = e.refused ? { state: "refused", homeUrl: c.homeUrl, hostId: c.hostId, at: this.iso(), nextDialAt: next }

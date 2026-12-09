@@ -608,8 +608,7 @@ describe("B6 — idle-gate auto-registration default-off / opt-in gate", () => {
 
 // #3634: a parked-owner-consumer job is armed for a rig name while it has an unarchived row or a running seat.
 // Archive and delete retire it in the same act once the name has neither; unarchive and re-creation under the same
-// name put the same job back (id and history kept); an operator-stopped job stays stopped; jobs earlier daemons left
-// active are not cleaned up here.
+// name put the same job back (id and history kept); an operator-stopped job stays stopped.
 describe("#3634 parked-owner-consumer jobs follow archive, unarchive, delete and re-creation", () => {
   const originalNoKernel = process.env.OPENRIG_NO_KERNEL;
   const roots: string[] = [];
@@ -659,12 +658,14 @@ describe("#3634 parked-owner-consumer jobs follow archive, unarchive, delete and
       const job = jobs.register(parkedJob(name));
       jobs.markTerminal(job.jobId, "rig archived");
     }
-    jobs.register(parkedJob("leftover"));
+    const leftover = jobs.register(parkedJob("leftover"));
+    const deleted = jobs.register(parkedJob("deleted"));
+    const manual = jobs.register({ ...parkedJob("manual"), registeredBySession: "operator@ops" });
     const rebornId = ids(seed, "reborn");
     const seatedId = ids(seed, "seated");
     seed.close();
 
-    const { db, eventLoopMonitor } = await boot(dbPath);
+    const { db, deps, eventLoopMonitor } = await boot(dbPath);
     try {
       expect(states(db, "live")).toEqual(["active"]);
       expect(states(db, "never-armed")).toEqual([]);
@@ -674,8 +675,15 @@ describe("#3634 parked-owner-consumer jobs follow archive, unarchive, delete and
       // An archived rig with a running seat is still watched: its retired job comes back at start.
       expect(states(db, "seated")).toEqual(["active"]);
       expect(ids(db, "seated")).toEqual(seatedId);
-      // No one-time cleanup: a job an earlier daemon left active stays as it was.
-      expect(states(db, "leftover")).toEqual(["active"]);
+      expect(parked(db, "leftover")[0]).toMatchObject({
+        jobId: leftover.jobId, state: "terminal", terminalReason: "rig archived",
+      });
+      expect(parked(db, "deleted")[0]).toMatchObject({
+        jobId: deleted.jobId, state: "terminal", terminalReason: "rig deleted",
+      });
+      expect(parked(db, "manual")[0]).toMatchObject({ jobId: manual.jobId, state: "active" });
+      deps.rigRepo.createRig("deleted");
+      expect(parked(db, "deleted")[0]).toMatchObject({ jobId: deleted.jobId, state: "active" });
     } finally {
       eventLoopMonitor.stop();
       db.close();

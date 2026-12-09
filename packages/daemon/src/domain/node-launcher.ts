@@ -401,7 +401,9 @@ export class NodeLauncher {
           sessionName,
         });
       });
-      const event = txn();
+      // #4665's class: the registration reads (the selection, the address) before it writes, so it reserves the writer first. A
+      // write another connection commits in between would otherwise fail this one on a stale snapshot ("database is locked").
+      const event = txn.immediate();
       if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
       persistedEvent = event;
     } catch (err) {

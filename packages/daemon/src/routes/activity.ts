@@ -344,6 +344,10 @@ function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: Acti
   } catch {
     return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
   }
+  // A registered occupant while the current generation is unknown: not known to be replaced, so not stale.
+  if (standing === "unknown") {
+    return c.json({ ok: false, code: "generation_resolver_error", error: `Occupant generation is unavailable; ${outcome}` }, 503);
+  }
   if (standing === "stale") {
     return c.json({ ok: false, code: "activity_grant_stale", error: `This activity grant's launch generation no longer occupies the seat; ${outcome}` }, 409);
   }
@@ -795,14 +799,18 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       }
       // #1524 (a) for Codex, #2768 for Claude, synchronous with the write below (no await between them): a known earlier
       // occupant's hook (its generation is registered for this node and isn't the current one) neither writes nor
-      // publishes. An absent or unregistered generation, no current tenure, or an unreadable ledger keep today's write.
+      // publishes. An absent or unregistered generation, a node with no tenure, or an unreadable ledger keep today's write;
+      // an UNKNOWN current generation (a failed mint) still refuses a generation the ledger shows was replaced.
       // A no-launch adoption (reconcile, bind, self-attach) registers the live process again without replacing it, so
       // an occupant followed only by adoptions is still current; a launch after it is what makes it earlier.
       if (runtime === "codex" || runtime === "claude-code") {
         let generationMismatch = false;
         try {
+          // An UNKNOWN current generation (null: a failed mint) is no proof either way, so it neither skips this check
+          // nor decides it. What proves a report earlier is the ledger: its generation is registered and a launch was
+          // registered after it. A node with no tenure has nothing registered, so it keeps today's write.
           const current = sessionRegistry.currentOccupantTenure(resolved.nodeId);
-          generationMismatch = !!generation && !!current && current.generationUuid !== generation
+          generationMismatch = !!generation && (current === null || current.generationUuid !== generation)
             && sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation)
             && !sessionRegistry.isOccupantContinuedByAdoption(resolved.nodeId, generation);
         } catch { /* an unreadable ledger is no evidence of a mismatch */ }
@@ -834,11 +842,14 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       }
       // #2341: a reserved occupant generation is registered only when its launch or handover commits. Until then, and
       // after a failed handover, its Claude hooks don't move the seat's resume target, which stays the registered
-      // occupant's conversation. An absent generation, no current tenure or an unreadable ledger keep today's write.
+      // occupant's conversation. An absent generation, a node with no tenure or an unreadable ledger keep today's write.
+      // An UNKNOWN current generation (a failed mint) is not "no tenure": the seat has registered occupants, so an
+      // unregistered generation still doesn't move the resume target, as when the previous generation read as current.
       if (runtime === "claude-code" && generation && !currentGeneration) {
         let uncommitted = false;
         try {
-          uncommitted = !!sessionRegistry.currentOccupantTenure(resolved.nodeId)
+          uncommitted = (!!sessionRegistry.currentOccupantTenure(resolved.nodeId)
+              || sessionRegistry.isOccupantGenerationUnknown(resolved.nodeId))
             && !sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation);
         } catch { /* an unreadable ledger is no evidence */ }
         if (uncommitted) {
@@ -1257,12 +1268,16 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
     const resolved = ctx.store.resolveSession({ sessionName: stringOrNull(body.sessionName), nodeId: stringOrNull(body.nodeId) });
     if (!resolved) return c.json({ ok: false, code: "session_not_found", error: "No seat matches this request's sessionName or nodeId." }, 404);
     let current: string | null;
+    const generation = stringOrNull(body.generation);
     try {
       current = ctx.registry.currentOccupantTenure(resolved.nodeId)?.generationUuid ?? null;
+      // A registered occupant while the current generation is unknown isn't known to be replaced: not stale.
+      if (current === null && generation && ctx.registry.isOccupantGenerationRegistered(resolved.nodeId, generation)) {
+        return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable; nothing was asked." }, 503);
+      }
     } catch {
       return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
     }
-    const generation = stringOrNull(body.generation);
     if (!generation || generation !== current) {
       return c.json({ ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant; nothing was asked." }, 409);
     }
