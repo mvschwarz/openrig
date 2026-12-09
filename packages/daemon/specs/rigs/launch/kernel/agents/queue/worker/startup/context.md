@@ -9,8 +9,11 @@ Confirm identity with `rig whoami --json`, then check assigned intake with
 `rig queue list --owned --tag stream-subscription`. Follow your role guidance
 to claim pending rows and read their observation references.
 
-The stream can retain observations when your worker queue is empty.
-Look through retained history only when the operator directs a lookup.
+An empty intake queue can coexist with retained observations. With no saved
+cursor, intake starts at the newest stream item and does not backfill. It
+skips items at or before the saved cursor and leaves out automatic runner-permit
+records. Use `rig stream list` for a historical lookup only when the operator
+directs it.
 When assigned intake is clear, check `rig config get stream.intake` and
 confirm the queue wake path before relying on unattended intake. If intake
 is off or points to another seat, follow the operator's direction for any

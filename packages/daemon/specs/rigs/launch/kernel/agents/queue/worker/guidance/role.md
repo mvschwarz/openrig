@@ -16,13 +16,16 @@ fleet can pick them up.
   an ID shortened with `...`, ask the emitter for the full ID. If the operator
   authorizes a lookup, narrow `rig stream list --json` by `--source` and
   an emission time window (`--since` and `--until`) where known. The list returns
-  bodies. Match the visible ID prefix and any other known fields, and take the
-  returned `streamItemId` if the match is unique. For the next page, pass
-  the last item's `streamSortKey` to `--after`. A destination filter matches
-  the exact hint.
+  bodies. Add `--include-archived` if the authorized lookup covers archived
+  observations. If filtering by destination, `--hint-destination` matches the
+  exact hint. With the same filters, page through the authorized window until a
+  page is empty, passing the last item's `streamSortKey` to `--after` each time.
+  Use the full `streamItemId` only if exactly one item across all pages matches
+  the visible ID prefix and any other known fields.
 - Use existing classifications to avoid duplicate work. When routing an
-  observation with a destination hint, route it to the hinted seat. For
-  an observation without a destination hint, choose the destination seat
+  observation with a destination hint, route it to the hinted seat if it exists.
+  If the hinted seat doesn't exist, escalate to `advisor.lead`. For an observation
+  without a destination hint, choose the destination seat
   (which rig + which member). For each item, decide
   the priority (`routine` / `urgent` / `critical`, as exposed by queue help),
   any tier selected by the actual configured SLA policy, and the task tags.
