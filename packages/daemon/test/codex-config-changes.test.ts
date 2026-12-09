@@ -145,17 +145,35 @@ describe("CodexConfigChanges", () => {
     expect(told(changes)).toBe(`OpenRig changed ${SCOPE}: renewed the trust for 1 hook of openrig-core@openrig.`);
   });
 
-  it("lists the changed config.toml files that record no choice about the conversation plugin, before take() clears them", () => {
-    const changes = new CodexConfigChanges();
+  it("lists a changed config.toml with no conversation-plugin choice in it now, read when the reply is made", () => {
+    const disk = new Map<string, string>();
+    const changes = new CodexConfigChanges((path) => disk.get(path) ?? null);
     const other = "/home/sam/other-codex/config.toml";
-    changes.record(CONFIG, USER, `${USER}\n[features]\nhooks = true\n`);
-    changes.record(other, USER, `${USER}\n[features]\nhooks = true\n\n[plugins."openrig@openrig-app"]\nenabled = false\n`);
+    const written = `${USER}\n[features]\nhooks = true\n`;
+    changes.record(CONFIG, USER, written); disk.set(CONFIG, written);
+    changes.record(other, USER, written); disk.set(other, `${written}\n[plugins."openrig@openrig-app"]\nenabled = false\n`);
     changes.record("/home/sam/.codex/hooks.json", '{"hooks":{}}', '{"hooks":{"Stop":[]}}');
     expect(changes.conversationPluginUnanswered()).toEqual([CONFIG]);
+    // The person chose after OpenRig wrote (a yes with the writes, the plugin installed after the launch).
+    disk.set(CONFIG, `${written}\n[plugins."openrig@openrig-app"]\nenabled = true\n`);
+    expect(changes.conversationPluginUnanswered()).toEqual([]);
+    // A file that can't be read now claims nothing.
+    disk.delete(CONFIG);
+    expect(changes.conversationPluginUnanswered()).toEqual([]);
+    disk.set(CONFIG, written);
     changes.take();
     expect(changes.conversationPluginUnanswered()).toEqual([]);
-    changes.record(CONFIG, USER, null);
+  });
+
+  it("a config OpenRig wrote and then put back isn't listed, even when another file's change is said", () => {
+    const disk = new Map<string, string>([[CONFIG, USER]]);
+    const changes = new CodexConfigChanges((path) => disk.get(path) ?? null);
+    const added = `${USER}\n[features]\nhooks = true\n`;
+    changes.record(CONFIG, USER, added);
+    changes.record(CONFIG, added, USER);
+    changes.record("/home/sam/.codex/hooks.json", '{"hooks":{}}', '{"hooks":{"Stop":[]}}');
     expect(changes.conversationPluginUnanswered()).toEqual([]);
+    expect(changes.take()).not.toContain(CONFIG);
   });
 
   it("a wait held under a key gives way: a newer wait replaces it, clearNote withdraws it, and file changes stay", () => {

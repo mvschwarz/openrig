@@ -25,6 +25,12 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
   let db: Database.Database;
   let repo: QueueRepository;
   let changes: CodexConfigChanges;
+  // What each Codex config holds when a reply is made: the question reads it then.
+  let disk: Map<string, string>;
+  const write = (path: string, before: string | null, after: string | null, owns?: (key: string[]) => boolean) => {
+    changes.record(path, before, after, owns);
+    if (after === null) disk.delete(path); else disk.set(path, after);
+  };
   let app: Hono;
 
   beforeEach(() => {
@@ -34,7 +40,8 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-team', 'team')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-op', 'rig-team', 'lead', 'codex', '/tmp')").run();
     db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-op', 'node-op', ?, 'running', '2026-12-02 18:00:00')").run(SEAT);
-    changes = new CodexConfigChanges();
+    disk = new Map();
+    changes = new CodexConfigChanges((path) => disk.get(path) ?? null);
     app = new Hono();
     app.use("*", async (c, next) => {
       c.set("queueRepo" as never, repo as never); c.set("eventBus" as never, bus as never); c.set("codexConfigChanges" as never, changes as never);
@@ -55,7 +62,7 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
   const told = (reply: Reply) => (reply.advisories ?? []).filter((a) => a.code === "codex_config_changed").map((a) => a.message);
 
   it("the handover's reply carries it once; the conversation's next write doesn't repeat it", async () => {
-    changes.record(CONFIG, "", WRITTEN);
+    write(CONFIG, "", WRITTEN);
     const first = await handover();
     expect(told(first)).toEqual([TOLD]);
     const again = await post("/create", { destinationSession: SEAT, body: "Also: a README line", summary: "more", nudge: false }, first.returnRoute);
@@ -64,7 +71,7 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
 
   it("written after the handover: a seat's own create and close don't take it, and the conversation's next close does, before the plugin cue", async () => {
     const { returnRoute: address } = await handover();
-    changes.record(CONFIG, "", WRITTEN);
+    write(CONFIG, "", WRITTEN);
     const seatTask = await post("/create", { destinationSession: "dev-impl@team", body: "Build it", summary: "build", nudge: false }, SEAT);
     expect(told(seatTask)).toEqual([]);
     const question = await post("/create", { destinationSession: address, body: "Launch the starter team?", summary: "launch?", nudge: false }, SEAT);
@@ -76,7 +83,7 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
   });
 
   it("the conversation plugin's question comes with the changes, once, as its own question, and never decides for them", async () => {
-    changes.record(CONFIG, "", WRITTEN);
+    write(CONFIG, "", WRITTEN);
     const [said] = told(await handover());
     expect(said!.startsWith(CHANGED)).toBe(true);
     expect(said).toContain("Then, if you are Codex and this conversation uses that Codex home: /home/sam/.codex/config.toml has no entry for "
@@ -89,15 +96,21 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
     ["turned on", "true"],
     ["turned down", "false"],
   ])("a config that records the person's choice (the plugin %s) gets the changes without the question", async (_case, enabled) => {
-    changes.record(CONFIG, "", `${WRITTEN}\n[plugins."openrig@openrig-app"]\nenabled = ${enabled}\n`, (key) => key[0] === "mcp_servers");
+    write(CONFIG, "", `${WRITTEN}\n[plugins."openrig@openrig-app"]\nenabled = ${enabled}\n`, (key) => key[0] === "mcp_servers");
     expect(told(await handover())).toEqual([CHANGED]);
   });
 
   it("a hooks.json, or a config whose text can't be read, claims nothing about the plugin", async () => {
-    changes.record("/home/sam/.codex/hooks.json", '{"hooks":{}}', '{"hooks":{"Stop":[]}}');
-    changes.record(CONFIG, "", "[broken");
+    write("/home/sam/.codex/hooks.json", '{"hooks":{}}', '{"hooks":{"Stop":[]}}');
+    write(CONFIG, "", "[broken");
     const [said] = told(await handover());
     expect(said).not.toContain("openrig@openrig-app");
+  });
+
+  it("a choice made after OpenRig's write (the plugin installed after the launch) is read when the reply is made: no question", async () => {
+    write(CONFIG, "", WRITTEN);
+    disk.set(CONFIG, `${WRITTEN}\n[marketplaces.openrig-app]\nsource = "/opt/openrig-codex"\n\n[plugins."openrig@openrig-app"]\nenabled = true\n`);
+    expect(told(await handover())).toEqual([CHANGED]);
   });
 
   it("nothing written, nothing said", async () => {

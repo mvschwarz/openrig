@@ -4,6 +4,7 @@
 // next handover or close carries it once (routes/queue.ts), and the agent tells the person. Only what was written is said:
 // a file's keys compared before OpenRig's first unreported write and after its latest one, and the team plugin step's own
 // line for an install, a skip or a wait.
+import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import nodePath from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -16,6 +17,9 @@ interface FileChanges { before: string | null; after: string | null; keys: Map<s
 export class CodexConfigChanges {
   private files = new Map<string, FileChanges>();
   private notes: Array<{ line: string; key?: string }> = [];
+
+  /** `readNow` reads a config file as it is at that moment (null: it can't be read). */
+  constructor(private readonly readNow: (path: string) => string | null = readTextOrNull) {}
 
   /** One write OpenRig made to a Codex config file (config.toml or hooks.json), with its text before and after (null: it
    *  couldn't be read). `owns` keeps only the keys that write could have made: Codex's own install runs while another Codex
@@ -50,12 +54,15 @@ export class CodexConfigChanges {
   }
 
   /** The changed config.toml files that record no choice about the person's optional conversation plugin (no
-   *  `[plugins."openrig@openrig-app"]` entry, on or off), read before take() clears them. A file whose text can't be read
-   *  isn't listed: nothing is claimed about it. */
+   *  `[plugins."openrig@openrig-app"]` entry, on or off), called before take() clears them. Each file is read as it is
+   *  now, when the reply is made, not as OpenRig left it: the person may have chosen since (a yes with the writes, the
+   *  plugin installed after the launch). Only a file with a change still standing counts (describeFile, as take() says
+   *  it), and one that can't be read now isn't listed: nothing is claimed about it. */
   conversationPluginUnanswered(): string[] {
     return [...this.files].filter(([path, file]) => {
-      if (nodePath.basename(path) !== "config.toml" || file.after === null) return false;
-      const doc = readDoc(path, file.after);
+      if (nodePath.basename(path) !== "config.toml" || describeFile(path, file) === null) return false;
+      const text = this.readNow(path);
+      const doc = text === null ? null : readDoc(path, text);
       return doc !== null && !(isTable(doc.plugins) && doc.plugins[CODEX_CONVERSATION_PLUGIN_KEY] !== undefined);
     }).map(([path]) => path);
   }
@@ -87,6 +94,10 @@ export function conversationPluginOffer(configs: string[]): string {
     + "into this conversation between turns (on a Codex whose codex queue has --resume, such as 0.171.0); without it they wait "
     + "until the person next writes. The rigs skill's writes-and-scope.md (\"When you are Codex\") says what it adds and writes. "
     + "A yes to the team's writes isn't a yes to it: their answer decides, and don't add it without one.";
+}
+
+function readTextOrNull(path: string): string | null {
+  try { return readFileSync(path, "utf8"); } catch { return null; }
 }
 
 function readDoc(path: string, text: string): Doc | null {
