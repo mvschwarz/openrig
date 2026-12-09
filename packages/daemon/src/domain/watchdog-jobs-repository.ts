@@ -1,4 +1,6 @@
 import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import { parseDocument, stringify } from "yaml";
 import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
@@ -218,6 +220,33 @@ function detectWatchdogColumn(db: Database.Database, columnName: string): boolea
   } catch {
     return false;
   }
+}
+
+function scheduleWithoutRecipient(specYaml: string): string | null {
+  try {
+    const document = parseDocument(specYaml);
+    if (document.errors.length || !document.contents) return null;
+    const value = document.toJSON() as Record<string, unknown> | null;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const target = value.target;
+    if (typeof target === "string" || target === undefined || target === null) value.target = null;
+    else if (typeof target === "object" && !Array.isArray(target)) {
+      const otherTargetFacts = { ...(target as Record<string, unknown>) };
+      delete otherTargetFacts.session;
+      value.target = Object.keys(otherTargetFacts).length > 0 ? otherTargetFacts : null;
+    } else return null;
+    return JSON.stringify(value);
+  } catch {
+    return null;
+  }
+}
+
+/** #4420: whether two stored specs are the same apart from the reminder's recipient, as a seat move's retarget leaves
+ *  them (retargetForMove). Not when either is missing or doesn't parse. */
+export function sameSpecApartFromRecipient(left: string | undefined, right: string | undefined): boolean {
+  if (left === undefined || right === undefined) return false;
+  const schedule = scheduleWithoutRecipient(left);
+  return schedule !== null && schedule === scheduleWithoutRecipient(right);
 }
 
 export class WatchdogJobsRepository {
@@ -826,6 +855,50 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
+  /** #4420: move an eligible recipient-only job without replacing its identity or history. The expected hash is the
+   *  accepted manifest's spec identity; the SQL predicate also compares the exact bytes read so a concurrent edit
+   *  cannot be overwritten between verification and the conditional update. */
+  retargetForMove(input: { jobId: string; expectedTargetSession: string; expectedSpecHash: string; destinationSession: string }): boolean {
+    if (!this.hasTargetGenColumn) return false;
+    const row = this.db.prepare(
+      "SELECT spec_yaml, interval_seconds FROM watchdog_jobs WHERE job_id = ? AND state = 'active' AND target_session = ?",
+    ).get(input.jobId, input.expectedTargetSession) as { spec_yaml: string; interval_seconds: number } | undefined;
+    if (!row || createHash("sha256").update(row.spec_yaml).digest("hex") !== input.expectedSpecHash) return false;
+    let specYaml: string;
+    try {
+      const document = parseDocument(row.spec_yaml);
+      if (document.errors.length || !document.contents) return false;
+      // Resolve aliases to independent values before changing the recipient: a target scalar/map may also
+      // be aliased by an artifact-pool path, which must keep its original value.
+      const value = document.toJSON() as Record<string, unknown> | null;
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+      const target = value.target;
+      if (typeof target === "string") value.target = input.destinationSession;
+      else if (target === undefined || target === null) value.target = { session: input.destinationSession };
+      else if (typeof target === "object" && !Array.isArray(target)) {
+        value.target = { ...(target as Record<string, unknown>), session: input.destinationSession };
+      } else return false;
+      specYaml = stringify(value);
+    } catch {
+      return false;
+    }
+    const result = this.db.prepare(
+      `UPDATE watchdog_jobs
+          SET target_session = ?, spec_yaml = ?, target_generation_uuid = NULL
+        WHERE job_id = ? AND state = 'active' AND target_session = ? AND spec_yaml = ?`,
+    ).run(input.destinationSession, specYaml, input.jobId, input.expectedTargetSession, row.spec_yaml);
+    if (result.changes !== 1) return false;
+    const started = this.inFlight.get(input.jobId);
+    const beforeSchedule = scheduleWithoutRecipient(row.spec_yaml);
+    const movedSchedule = scheduleWithoutRecipient(specYaml);
+    if (started?.specYaml === row.spec_yaml && started.intervalSeconds === row.interval_seconds
+      && beforeSchedule !== null && beforeSchedule === movedSchedule) {
+      const replaced = [...(this.updatedFrom.get(input.jobId) ?? []), { specYaml: row.spec_yaml, intervalSeconds: row.interval_seconds }];
+      this.updatedFrom.set(input.jobId, replaced.slice(-8));
+    }
+    return true;
+  }
+
   /** Record the evaluation and attempted fire. A delivery's schedule snapshot
    * advances the due boundary only while the active schedule still matches. */
   recordEvaluation(jobId: string, evaluatedAt: string, fired: boolean,
@@ -910,8 +983,9 @@ export class WatchdogJobsRepository {
     snapshot: Pick<WatchdogJob, "specYaml" | "intervalSeconds">,
   ): boolean {
     if (current.specYaml === snapshot.specYaml && current.intervalSeconds === snapshot.intervalSeconds) return true;
-    return (this.updatedFrom.get(current.jobId) ?? []).some((replaced) =>
-      replaced.specYaml === snapshot.specYaml && replaced.intervalSeconds === snapshot.intervalSeconds);
+    if ((this.updatedFrom.get(current.jobId) ?? []).some((replaced) =>
+      replaced.specYaml === snapshot.specYaml && replaced.intervalSeconds === snapshot.intervalSeconds)) return true;
+    return false;
   }
 
   private writeSchedule(jobId: string, specYaml: string, intervalSeconds: number, lastEvaluationAt: string | null): void {

@@ -1,5 +1,6 @@
 // Real scheduler/transport with inert terminal effects: a receipt cannot suppress a current reminder.
 import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -65,9 +66,14 @@ function fixture(saved?: Buffer) {
   let staged = "";
   const submissions: string[] = [];
   const pastes: string[] = [];
+  const pasteTargets: string[] = [];
   const hooks: { paste?: () => Promise<void>; stage?: () => Promise<void>; pendingStage?: (session: string) => boolean } = {};
   const tmux = new TmuxAdapter(async command => {
-    if (command.includes("paste-buffer")) { await hooks.paste?.(); body = staged; pastes.push(staged); }
+    if (command.includes("paste-buffer")) {
+      const target = /paste-buffer -t '([^']+)'/.exec(command)?.[1];
+      if (target) pasteTargets.push(target);
+      await hooks.paste?.(); body = staged; pastes.push(staged);
+    }
     if (command.includes("send-keys") && command.includes("Enter")) { submissions.push(body ?? ""); history += `${body}\n`; body = ""; }
     return "";
   }, { writeFile: async (_path, text) => { await hooks.stage?.(); staged = text; }, unlink: async () => {}, tmpName: () => "/fixture/draft-input", bufferName: () => "draft-input" });
@@ -86,7 +92,7 @@ function fixture(saved?: Buffer) {
   const deliveryDeps = { sessionTransport: transport, hasPendingPostCompactStage: (session: string) => hooks.pendingStage?.(session) ?? false };
   const deliver = makeWatchdogDeliver(deliveryDeps);
   cleanup.push(async () => { await transport.guardedDelivery!.stop(); db.close(); });
-  return { db, outbox, deliver, transport, submissions, pastes, hooks, hold: () => guard.set("a", { mode: "hold" }, "human@test", "hold input"),
+  return { db, outbox, deliver, transport, guard, submissions, pastes, pasteTargets, hooks, hold: () => guard.set("a", { mode: "hold" }, "human@test", "hold input"),
     setQueueOnly: () => guard.set("a", { mode: "queue-only" }, "human@test", "a person types here"), setInput: (text: string) => { body = text; }, enable: () => guard.set("a", { mode: "draft-aware" }, "human@test", "keep draft") };
 }
 
@@ -1145,6 +1151,19 @@ describe("queue-only seat: a watchdog reminder is never typed (#3076)", () => {
     expect(next.f.submissions).toEqual([]);
   });
 
+  it("an artifact reminder at a queue-only seat becomes its queue row and keeps no occurrence receipt", async () => {
+    const f = fixture();
+    const rows: string[] = [];
+    const deliver = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox, isQueueOnlySeat: name => name === seat,
+      createQueueRow: async (row: Row) => { rows.push(row.qitemId); return { qitemId: row.qitemId, state: "pending" }; } } as never);
+    const result = await deliver({ targetSession: seat, message: "artifact is ready" },
+      { jobId: "artifact-job", policy: "artifact-pool-ready", occurrenceId: "artifact-queue-only" });
+    expect(result).toMatchObject({ status: "ok", code: "queued_as_row" });
+    expect(rows).toEqual(["qitem-watchdog-artifact-queue-only"]);
+    expect(f.outbox.getById("watchdog-occurrence-artifact-queue-only")).toBeFalsy();
+    expect(f.submissions).toEqual([]);
+  });
+
   it("a cold row written just before a restart is recorded as the occurrence's row after it, with no second row", async () => {
     let saved: Buffer | undefined;
     let first!: ReturnType<typeof queueOnly>;
@@ -1213,5 +1232,210 @@ describe("a held watchdog reminder records what held it", () => {
       { targetSession: seat, message: "Still owed" }, { jobId: "p", policy: PARKED_OWNER_POLICY_NAME, occurrenceId: "p1" });
     expect(queueOnly).toMatchObject({ status: "retained" });
     expect(queueOnly).not.toHaveProperty("transportReason");
+  });
+});
+
+
+describe("watchdog delivery while a recipient lease is occupied", () => {
+  it("a move between paste and Enter keeps the attempt at the pasted seat, and the next pass does not deliver it again", async () => {
+    const f = fixture();
+    await f.enable();
+    const jobs = new WatchdogJobsRepository(f.db);
+    const job = jobs.register({ policy: "periodic-reminder", targetSession: seat, intervalSeconds: 600,
+      registeredBySession: "orch@test", specYaml: `target: { session: ${JSON.stringify(seat)} }\nmessage: handoff\n` });
+    let moved = false;
+    f.hooks.paste = async () => {
+      const current = jobs.getByIdOrThrow(job.jobId);
+      moved = jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: seat,
+        expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: "successor@test" });
+    };
+    const occurrenceId = "pasted-before-enter-occurrence";
+    const dispatch = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox,
+      hasPendingPostCompactStage: () => true });
+    const result = await dispatch({ targetSession: seat, message: "finish the source draft" },
+      { jobId: job.jobId, policy: "periodic-reminder", occurrenceId, resolveTarget: () => jobs.getByIdOrThrow(job.jobId).targetSession });
+    const receipt = f.outbox.getById(`watchdog-occurrence-${occurrenceId}`);
+    expect(moved).toBe(true);
+    expect(result).toMatchObject({ status: "ok", targetSession: seat });
+    expect(f.pasteTargets).toEqual(["%1"]);
+    expect(f.submissions).toHaveLength(1);
+    expect(receipt).toMatchObject({ destinationSession: seat, deliveryState: "delivered" });
+    // Input was written, so the attempt did not end as not reached; the next pass for the moved job sends nothing again.
+    const next = await dispatch({ targetSession: "successor@test", message: "finish the source draft" },
+      { jobId: job.jobId, policy: "periodic-reminder", occurrenceId, resolveTarget: () => jobs.getByIdOrThrow(job.jobId).targetSession });
+    expect(next).toMatchObject({ status: "ok", reconciled: true });
+    expect(f.pasteTargets).toEqual(["%1"]);
+    expect(f.submissions).toHaveLength(1);
+  });
+
+  it("a move just before the paste ends the attempt with no input and leaves no held message at the old seat", async () => {
+    const f = fixture();
+    await f.enable();
+    const jobs = new WatchdogJobsRepository(f.db);
+    const job = jobs.register({ policy: "periodic-reminder", targetSession: seat, intervalSeconds: 600,
+      registeredBySession: "orch@test", specYaml: `target: { session: ${JSON.stringify(seat)} }\nmessage: moved before paste\n` });
+    let moved = false;
+    f.hooks.stage = async () => {
+      if (moved) return;
+      const current = jobs.getByIdOrThrow(job.jobId);
+      moved = jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: seat,
+        expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: "successor@test" });
+    };
+    const occurrenceId = "moved-before-paste";
+    const receiptId = `watchdog-occurrence-${occurrenceId}`;
+    const dispatch = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox });
+    const result = await dispatch({ targetSession: seat, message: "moved before paste" },
+      { jobId: job.jobId, policy: "periodic-reminder", occurrenceId, resolveTarget: () => jobs.getByIdOrThrow(job.jobId).targetSession });
+
+    expect(moved).toBe(true);
+    expect(result).toMatchObject({ status: "failed", deferred: true, sent: false, inputPhase: "not_reached" });
+    expect(f.pasteTargets).toEqual([]);
+    expect(f.outbox.getById(receiptId)).toMatchObject({ deliveryState: "pending" });
+    // The transport's own record of the refused send is not a message held for the old seat's draft.
+    expect(f.db.prepare("SELECT outbox_id FROM outbox_entries WHERE outbox_id <> ? AND delivery_state = 'retained'").all(receiptId)).toEqual([]);
+  });
+
+  it("does not apply parked-owner compaction deferral to a periodic reminder", async () => {
+    const f = fixture();
+    await f.enable();
+    const deliver = makeWatchdogDeliver({ sessionTransport: f.transport, hasPendingPostCompactStage: () => true });
+    const result = await deliver({ targetSession: seat, message: "ordinary reminder" },
+      { jobId: "ordinary", policy: "periodic-reminder", occurrenceId: "ordinary-stage", resolveTarget: () => seat });
+    expect(result).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
+  });
+
+  it.each(["queue-only", "standby"] as const)(
+    "a move during the source lease wait ends the attempt with no input, and the next pass delivers to the %s successor once", async (kind) => {
+    const f = fixture();
+    await f.enable();
+    const successor = "successor@test";
+    const rigRepo = new RigRepository(f.db);
+    const sessions = new SessionRegistry(f.db);
+    const node = rigRepo.addNode("rig", "successor", { role: "worker", runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, successor);
+    sessions.updateStatus(session.id, "running");
+    sessions.updateBinding(node.id, { tmuxSession: successor, tmuxPane: "%2" });
+
+    let release!: () => void;
+    let entered = false;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const lease = f.guard.exclusive("a", async () => { entered = true; await gate; });
+    for (let i = 0; i < 100 && !entered; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    expect(entered).toBe(true);
+
+    const jobs = new WatchdogJobsRepository(f.db);
+    const job = jobs.register({ policy: "periodic-reminder", targetSession: seat, intervalSeconds: 600,
+      registeredBySession: "orch@test", specYaml: `target: { session: ${JSON.stringify(seat)} }\nmessage: transfer\n` });
+    const occurrenceId = `lease-${kind}-occurrence`;
+    const source = { jobId: job.jobId, policy: "periodic-reminder", occurrenceId,
+      resolveTarget: () => jobs.getByIdOrThrow(job.jobId).targetSession };
+    const standbyTargets: string[] = [], coldRows: string[] = [];
+    const send = vi.spyOn(f.transport, "send");
+    const dispatch = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox,
+      isQueueOnlySeat: target => target === successor && f.guard.queueOnly(node.id),
+      wakeStandby: target => { standbyTargets.push(target); return undefined; },
+      createQueueRow: async row => { coldRows.push(row.destinationSession); return { qitemId: row.qitemId, state: "pending" }; },
+    });
+    let pending: Promise<unknown> | undefined;
+    let moved = false;
+    try {
+      pending = dispatch({ targetSession: seat, message: "follow this reminder" }, source);
+      for (let i = 0; i < 100 && send.mock.calls.length === 0; i++) await new Promise<void>(resolve => setImmediate(resolve));
+      expect(send).toHaveBeenCalledOnce();
+      const current = jobs.getByIdOrThrow(job.jobId);
+      moved = jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: seat,
+        expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: successor });
+      if (kind === "queue-only") f.guard.set(node.id, { mode: "queue-only" }, "human@test", "queue-only successor");
+    } finally {
+      release();
+      await lease;
+    }
+    const first = await pending;
+
+    // Moved before any input: nothing written at either seat, no attempt spent, the same occurrence still owed.
+    expect(moved).toBe(true);
+    expect(first).toMatchObject({ status: "failed", deferred: true, sent: false, inputPhase: "not_reached" });
+    expect(send).toHaveBeenCalledOnce();
+    expect(f.pasteTargets).toEqual([]);
+    expect(f.submissions).toEqual([]);
+    expect(coldRows).toEqual([]);
+    const receiptId = `watchdog-occurrence-${occurrenceId}`;
+    expect(f.outbox.getById(receiptId)).toMatchObject({ destinationSession: seat, deliveryState: "pending" });
+    expect(JSON.parse((f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id = ?").get(receiptId) as { guard_delivery: string })
+      .guard_delivery).watchdog.attempts).toBe(0);
+
+    // The next pass runs the whole dispatch for the current recipient, once.
+    const next = await dispatch({ targetSession: seat, message: "follow this reminder" }, source);
+    expect(next).toMatchObject({ status: "ok", targetSession: successor });
+    expect(f.outbox.getById(receiptId)).toMatchObject({ destinationSession: successor, deliveryState: "delivered" });
+    if (kind === "queue-only") {
+      expect(coldRows).toEqual([successor]);
+      expect(f.pasteTargets).toEqual([]);
+      expect(f.submissions).toEqual([]);
+    } else {
+      // The standby check ran at the source before the move, and at the successor on the next pass.
+      expect(standbyTargets).toEqual([seat, successor]);
+      expect(coldRows).toEqual([]);
+      expect(f.pasteTargets).toEqual(["%2"]);
+      expect(f.submissions).toHaveLength(1);
+    }
+    expect(f.pasteTargets).not.toContain("%1");
+    const again = await dispatch({ targetSession: successor, message: "follow this reminder" }, source);
+    expect(again).toMatchObject({ status: "ok", reconciled: true });
+    expect(coldRows.length + f.submissions.length).toBe(1);
+  });
+
+  it("a move during the seat lease wait never types to the old seat; the next pass types to the successor", async () => {
+    const f = fixture();
+    await f.enable();
+    const successor = "successor@test";
+    const rigRepo = new RigRepository(f.db);
+    const sessions = new SessionRegistry(f.db);
+    const node = rigRepo.addNode("rig", "successor", { role: "worker", runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, successor);
+    sessions.updateStatus(session.id, "running");
+    sessions.updateBinding(node.id, { tmuxSession: successor, tmuxPane: "%2" });
+
+    let release!: () => void;
+    let entered = false;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const lease = f.guard.exclusive("a", async () => { entered = true; await gate; });
+    for (let i = 0; i < 100 && !entered; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    expect(entered).toBe(true);
+
+    const jobs = new WatchdogJobsRepository(f.db);
+    const job = jobs.register({ policy: "periodic-reminder", targetSession: seat, intervalSeconds: 600,
+      registeredBySession: "orch@test", specYaml: `target: { session: ${JSON.stringify(seat)} }\nmessage: transfer\n` });
+    const source = { jobId: job.jobId, policy: "periodic-reminder", occurrenceId: "lease-move-occurrence",
+      resolveTarget: () => jobs.getByIdOrThrow(job.jobId).targetSession };
+    const send = vi.spyOn(f.transport, "send");
+    const dispatch = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox });
+    let pending: Promise<unknown> | undefined;
+    let targetAtTransport: string | undefined;
+    let moved = false;
+    try {
+      pending = dispatch({ targetSession: seat, message: "follow this reminder" }, source);
+      for (let i = 0; i < 100 && send.mock.calls.length === 0; i++) await new Promise<void>(resolve => setImmediate(resolve));
+      expect(send).toHaveBeenCalledOnce();
+      expect(f.pasteTargets).toEqual([]); // The actual transport call is queued behind the held per-seat lease.
+      targetAtTransport = send.mock.calls[0]?.[0];
+
+      const current = jobs.getByIdOrThrow(job.jobId);
+      moved = jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: seat,
+        expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: successor });
+    } finally {
+      release();
+      await lease;
+      if (pending) await pending.catch(() => undefined);
+    }
+
+    expect(targetAtTransport).toBe(seat);
+    expect(moved).toBe(true);
+    // Never typed to the old seat; the attempt ended before input and the next pass types to the successor.
+    expect(f.pasteTargets).toEqual([]);
+    await dispatch({ targetSession: seat, message: "follow this reminder" }, source);
+    expect(f.pasteTargets).toEqual(["%2"]);
+    expect(f.submissions).toHaveLength(1);
   });
 });

@@ -142,7 +142,7 @@ import {
   USAGE_LIMIT_BLOCKER_TAG,
   type ParkWakeStatus,
 } from "./queue-wake-repository.js";
-import { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
+import { AUTO_REGISTERED_POLICIES, WatchdogJobsRepository, type WatchdogJob } from "./watchdog-jobs-repository.js";
 import { isMap, isNode, isScalar, isSeq, parse as parseYaml, parseDocument, visit, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
 import { parseWatchdogSpec, watchdogJobTarget } from "./watchdog-policy-engine.js";
 import { periodicReminderSpecProblem } from "./policies/periodic-reminder.js";
@@ -347,7 +347,7 @@ export interface SeatMoveMember {
   /** A dry run's digest of this member's facts; a plan member must still match it (seat-move-work.ts). */
   check?: string;
   action:
-    | { kind: "move"; wake: "pending_wake" | "reconcile_note" | "none" | "blocker_follows" | "repeating_wait_follows" | "rearm_one_shot" | "one_shot_used" | "one_shot_uncertain";
+    | { kind: "move"; wake: "pending_wake" | "reconcile_note" | "none" | "blocker_follows" | "repeating_wait_follows" | "watchdog_follows" | "rearm_one_shot" | "one_shot_used" | "one_shot_uncertain";
         deadline?: string; retireOccurrences?: string[];
         /** A re-armed one-shot: a digest of the timer's stored spec, so an edit after the preview (its reminder text, say) is
          *  a change. A plan or manifest from before this has none. */
@@ -368,6 +368,37 @@ export interface SeatMoveNotice {
  *  each with those seats; rows there are taken only when their claim generation is the source node's. */
 export interface SeatMoveSharedAddresses { nodeId: string; addresses: Array<{ address: string; with: string[] }> }
 
+/** #4420: one active watchdog job whose target or live row attachment is relevant to a seat move. */
+export interface SeatMoveJobMember {
+  jobId: string;
+  policy: string;
+  /** Stored watchdog_jobs.target_session used by the conditional writer. */
+  targetSession: string;
+  /** Effective recipient (the spec target except for policies that target the watched seat). */
+  recipientSession: string;
+  specHash: string;
+  attachments: string[];
+  /** A dry run's digest of this job's facts; a plan job must still match it (seat-move-work.ts). */
+  check?: string;
+  action: { kind: "move" } | { kind: "skip"; reason: string };
+}
+
+export interface SeatMoveLastOccurrence {
+  status: "delivered" | "retained" | "indeterminate" | "failed" | "not_yet_due";
+  targetSession?: string;
+  occurrenceId?: string;
+  nextDueAt?: string;
+}
+
+export interface SeatMoveJobOutcome {
+  jobId: string;
+  outcome: "moved" | "skipped";
+  reason?: string;
+  targetSession?: string;
+  lastOccurrence?: SeatMoveLastOccurrence;
+  alreadyRecorded?: boolean;
+}
+
 /** #4420: what a seat move did to one member. */
 export interface SeatMoveOutcome {
   qitemId: string;
@@ -384,6 +415,20 @@ export interface SeatMoveOutcome {
   reconcile?: string;
   /** Proved-unsent occurrences of the old one-shot that the move retired before it re-armed the timer. */
   retiredOccurrences?: string[];
+}
+
+/** What changed in a seat move job: its policy, target, spec, current attachments and eligibility. */
+export function seatMoveJobChange(planned: SeatMoveJobMember, now: SeatMoveJobMember | undefined | null): string | null {
+  // A job the plan keeps stays whatever its owner does to it (a repeating wait rewrites its spec after each delivery):
+  // only a job that would now move is a change.
+  if (planned.action.kind === "skip") return now?.action.kind === "move" ? "eligibility changed" : null;
+  if (!now) return "job is no longer an active candidate or live attachment";
+  if (planned.policy !== now.policy) return `policy changed from ${planned.policy} to ${now.policy}`;
+  if (planned.targetSession !== now.targetSession || planned.recipientSession !== now.recipientSession) return "target changed";
+  if (planned.specHash !== now.specHash) return "spec changed";
+  if (canonicalJson(planned.attachments) !== canonicalJson(now.attachments)) return "attached rows changed";
+  if (canonicalJson(planned.action) !== canonicalJson(now.action)) return "eligibility changed";
+  return null;
 }
 
 /** What changed in a seat move member, read against the same row now, or null when nothing the move depends on did: its
@@ -9036,11 +9081,14 @@ export class QueueRepository {
    * notice, and an unheld escalation about the seat's own prompt. The planned action for a blocked row follows its
    * current wake (QueueWakeRepository.getStatus): a blocker wake and a repeating wait follow the row; an owed one-shot
    * timer is re-armed for the destination with the same deadline; a delivered one stays used; a held one (fired, retained)
-   * or an attached watchdog job makes the move skip the row, with the reason.
+   * makes the move skip the row, with the reason. An attached watchdog job follows the row when the job moves too, and
+   * otherwise the row is skipped. `jobs`: the active watchdog jobs whose recipient is the source, or that wake one of its
+   * selected rows, each with whether it moves and, when it doesn't, why.
    */
   planSeatMove(sourceSession: string, sourceAddresses?: readonly string[], shared?: SeatMoveSharedAddresses):
-    { members: SeatMoveMember[]; omitted: Array<{ qitemId: string; state: string; reason: string }> } {
+    { members: SeatMoveMember[]; jobs: SeatMoveJobMember[]; omitted: Array<{ qitemId: string; state: string; reason: string }> } {
     const addresses = sourceAddresses ? [...sourceAddresses] : this.sessionAddressesOf(sourceSession);
+    const addressSet = new Set(addresses);
     const open = this.listOpenObligations(sourceSession, -1, addresses);
     // #4479 round 3: an address another seat (archived or earlier) also derives doesn't show whose a row is. A row there is
     // the source's only when its claim generation is the source node's; any other is left out, with the reason.
@@ -9060,8 +9108,129 @@ export class QueueRepository {
           : this.isFenced(row.qitem_id) ? "transfer_fenced"
           : isRosterReadyNotice(row) ? "roster_ready_notice" : "own_prompt_escalation",
       }));
-    const members = selected.map((row) => this.seatMoveMemberFacts(row.qitemId)).filter((m): m is SeatMoveMember => m !== null);
-    return { members, omitted };
+    const jobsRepo = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
+    const relevantJobIds = new Set<string>();
+    for (const job of jobsRepo.listActive()) {
+      const recipient = this.seatMoveEffectiveTarget(job);
+      if (addressSet.has(recipient ?? job.targetSession)) relevantJobIds.add(job.jobId);
+    }
+    for (const row of selected) {
+      const wake = this.wakeRepo.getStatus(row.qitemId);
+      if (wake?.kind === "watchdog") relevantJobIds.add(wake.ref);
+    }
+    const jobs = [...relevantJobIds]
+      .map((jobId) => this.seatMoveJobFacts(jobId, addressSet, selectedIds, shared))
+      .filter((job): job is SeatMoveJobMember => job !== null)
+      .sort((a, b) => a.jobId.localeCompare(b.jobId));
+    const jobActions = new Map(jobs.map((job) => [job.jobId, job.action]));
+    const members = selected.map((row) => this.seatMoveMemberFacts(row.qitemId, jobActions)).filter((m): m is SeatMoveMember => m !== null);
+    return { members, jobs, omitted };
+  }
+
+  private seatMoveEffectiveTarget(job: WatchdogJob): string | null {
+    if (job.policy === "context-usage-threshold") return job.targetSession;
+    try {
+      const spec = parseYaml(job.specYaml) as { target?: string | { session?: unknown } } | null;
+      const target = typeof spec?.target === "string" ? spec.target
+        : typeof spec?.target?.session === "string" ? spec.target.session : null;
+      return target ?? job.targetSession;
+    } catch {
+      return null;
+    }
+  }
+
+  private seatMoveJobFacts(jobId: string, sourceAddresses: Set<string>, selectedIds: Set<string>, shared?: SeatMoveSharedAddresses): SeatMoveJobMember | null {
+    const jobsRepo = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
+    const job = jobsRepo.getById(jobId);
+    if (!job) return null;
+    const recipientSession = this.seatMoveEffectiveTarget(job);
+    const recurringRecipientPolicy = job.policy === "periodic-reminder" || job.policy === "artifact-pool-ready" || job.policy === "edge-artifact-required";
+    const attachmentRows = recurringRecipientPolicy
+      ? this.wakeRepo.findCurrentBlockedQitemsByAttachedWatchdog(jobId)
+      : this.wakeRepo.findLiveQitemsByAttachedWatchdog(jobId);
+    // A row a queue transfer relinquished is another host's now: it doesn't hold the job here (as in the round 5 checks).
+    const attachments = attachmentRows.filter((row) => !this.transferFence(row.qitemId)).map((row) => row.qitemId).sort();
+    const reason = this.seatMoveJobSkipReason(job, recipientSession, sourceAddresses, attachments, selectedIds, shared);
+    return {
+      jobId: job.jobId,
+      policy: job.policy,
+      targetSession: job.targetSession,
+      recipientSession: recipientSession ?? job.targetSession,
+      specHash: createHash("sha256").update(job.specYaml).digest("hex"),
+      attachments,
+      action: reason ? { kind: "skip", reason } : { kind: "move" },
+    };
+  }
+
+  private seatMoveJobSkipReason(job: WatchdogJob, recipientSession: string | null, sourceAddresses: Set<string>,
+    attachments: string[], selectedIds: Set<string>, shared?: SeatMoveSharedAddresses): string | null {
+    if (job.state !== "active") return `job is ${job.state}`;
+    if (job.policy === "seat-pool" || job.specYaml.includes("generated_by: continuity-policy-materializer")) return "rig-derived job";
+    if (AUTO_REGISTERED_POLICIES.includes(job.policy)) return "rig-derived auto-registration";
+    if (isQueueWait(job.specYaml)) return "queue-controlled repeating wait";
+    if (this.wakeRepo.hasTimerArm(job.jobId)) return "queue-controlled park timer";
+    if (job.registeredBySession === "daemon@kernel") return "daemon-managed job";
+    if (job.registeredBySession.startsWith("external:") || job.registeredBySession.endsWith("@external")) return "external job";
+    if (recipientSession === null) return "external target could not be resolved from its spec";
+    if (!sourceAddresses.has(recipientSession)) return `external recipient ${recipientSession} does not follow the source seat`;
+    if (["workflow-keepalive", "parked-owner-consumer", "idle-gate-qitem", "delivery-deferral", "delivery-digest-flush"].includes(job.policy)) {
+      return "recipient is computed by the policy";
+    }
+    if (job.policy === "context-usage-threshold") return "job watches the seat's context";
+    if (!(job.policy === "periodic-reminder" || job.policy === "artifact-pool-ready" || job.policy === "edge-artifact-required")) {
+      return "job watches the seat or is not a recipient-only policy";
+    }
+    // #4479 round 3: an address another seat (archived or earlier) also derives doesn't show whose a reminder to it is,
+    // as it doesn't for a row there, and a job has no claim to prove it: the job stays.
+    const sharedWith = shared?.addresses.find((entry) => entry.address === recipientSession);
+    if (sharedWith) return `recipient ${recipientSession} is also derived by ${sharedWith.with.join(", ")}; the job can't be shown to be this seat's`;
+    const outside = attachments.filter((qitemId) => !selectedIds.has(qitemId));
+    if (outside.length > 0) return `job is shared with rows outside the move: ${outside.join(", ")}`;
+    return null;
+  }
+
+  private seatMoveLastOccurrence(job: WatchdogJob): SeatMoveLastOccurrence {
+    const receiptBacked = job.policy === "periodic-reminder" || job.policy === "artifact-pool-ready" || job.policy === "edge-artifact-required";
+    const latestHistory = () => this.db.prepare(
+      `SELECT delivery_target_session, delivery_status, evaluation_notes, evaluated_at FROM watchdog_history
+        WHERE job_id = ? AND delivery_target_session IS NOT NULL AND delivery_status IS NOT NULL
+        ORDER BY evaluated_at DESC, history_id DESC LIMIT 1`,
+    ).get(job.jobId) as { delivery_target_session: string; delivery_status: string; evaluation_notes: string | null; evaluated_at: string } | undefined;
+    const parseNotes = (text: string | null): Record<string, unknown> => {
+      try { return text ? JSON.parse(text) as Record<string, unknown> : {}; } catch { return {}; }
+    };
+    if (receiptBacked && this.hasOutboxTable()) {
+      const row = this.db.prepare(
+        `SELECT outbox_id, destination_session, delivery_state, ts_dispatched FROM outbox_entries
+          WHERE audit_pointer = ? AND substr(outbox_id, 1, 20) = 'watchdog-occurrence-'
+          ORDER BY ts_dispatched DESC, rowid DESC LIMIT 1`,
+      ).get(job.jobId) as { outbox_id: string; destination_session: string; delivery_state: string; ts_dispatched: string } | undefined;
+      // At a queue-only seat the artifact policies keep no receipt (#4420): a later queue row or note made there is in
+      // history alone, untracked by any receipt, and is newer than the receipt of an earlier occurrence.
+      const history = row && job.policy !== "periodic-reminder" ? latestHistory() : undefined;
+      const laterUntracked = !!history && history.evaluated_at >= row!.ts_dispatched
+        && isQueueOnlyDeliveryCode(history.delivery_status) && parseNotes(history.evaluation_notes).outboxIds === undefined;
+      if (row && !laterUntracked) {
+        const status = row.delivery_state === "delivered" ? "delivered"
+          : row.delivery_state === "retained" || row.delivery_state === "retired" ? "retained"
+            : row.delivery_state === "pending" || row.delivery_state === "sending" || row.delivery_state === "indeterminate" ? "indeterminate"
+              : row.delivery_state === "failed" ? "failed" : "not_yet_due";
+        return { status, targetSession: row.destination_session, occurrenceId: row.outbox_id.slice("watchdog-occurrence-".length) };
+      }
+    }
+    if (receiptBacked) {
+      const row = latestHistory();
+      if (row) {
+        const notes = parseNotes(row.evaluation_notes);
+        const status = row.delivery_status === "ok" || ["queued_as_row", "noted_on_parked_row", "noted_on_queued_row"].includes(row.delivery_status)
+          ? "delivered" : row.delivery_status === "retained" ? "retained"
+            : row.delivery_status === "failed" && notes.deliveryInputPhase !== "attempted" && notes.deliveryInputPhase !== "written" ? "failed" : "indeterminate";
+        return { status, targetSession: row.delivery_target_session };
+      }
+    }
+    const since = Date.parse(job.lastEvaluationAt ?? job.registeredAt);
+    const nextDueAt = Number.isFinite(since) ? new Date(since + job.intervalSeconds * 1000).toISOString() : undefined;
+    return { status: "not_yet_due", ...(nextDueAt ? { nextDueAt } : {}) };
   }
 
   private isFenced(qitemId: string): boolean {
@@ -9069,7 +9238,7 @@ export class QueueRepository {
   }
 
   /** One row's facts for a seat move, read now. */
-  private seatMoveMemberFacts(qitemId: string): SeatMoveMember | null {
+  private seatMoveMemberFacts(qitemId: string, jobActions?: ReadonlyMap<string, SeatMoveJobMember["action"]>): SeatMoveMember | null {
     const row = this.db.prepare(
       `SELECT qitem_id, state, destination_session, claimed_at, blocked_on${this.hasClaimedGenColumn ? ", claimed_by_generation_uuid" : ""}
          FROM queue_items WHERE qitem_id = ?`,
@@ -9089,7 +9258,12 @@ export class QueueRepository {
     if (!status) return { ...base, wake, action: { kind: "move", wake: "none" } };
     if (status.kind === "blocker") return { ...base, wake, action: { kind: "move", wake: "blocker_follows" } };
     if (status.kind === "watchdog") {
-      return { ...base, wake, action: { kind: "skip", reason: `attached watchdog job ${status.ref} wakes this row; move or detach it first (moving jobs comes in a later version)` } };
+      const jobAction = jobActions?.get(status.ref);
+      if (!jobAction || jobAction.kind === "skip") {
+        const why = jobAction?.reason ?? "job is not in the accepted move set";
+        return { ...base, wake, action: { kind: "skip", reason: `attached watchdog job ${status.ref} stays (${why}); move its other rows too or detach it from this row, then move again` } };
+      }
+      return { ...base, wake, action: { kind: "move", wake: "watchdog_follows" } };
     }
     const job = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(status.ref);
     if (job && isQueueWait(job.specYaml)) return { ...base, wake, action: { kind: "move", wake: status.live ? "repeating_wait_follows" : "none" } };
@@ -9168,42 +9342,150 @@ export class QueueRepository {
     destinationSession: string;
     reason: string;
     members: SeatMoveMember[];
+    jobs?: SeatMoveJobMember[];
     /** Any accepted member that changed since the accept moves nothing at all. */
     strict?: boolean;
     /** The source's derived address when another seat also derives it (seat-move-work.ts SeatMoveSeatView). */
     shared?: SeatMoveSharedAddresses;
-  }): { outcomes: SeatMoveOutcome[]; notice?: SeatMoveNotice } | { refused: Array<{ qitemId: string; change: string }> } {
+  }): { outcomes: SeatMoveOutcome[]; jobOutcomes: SeatMoveJobOutcome[]; notice?: SeatMoveNotice }
+    | { refused: Array<{ qitemId?: string; jobId?: string; change: string }> } {
     const ts = new Date().toISOString();
     const sourceAddresses = new Set(input.sourceAddresses ?? this.sessionAddressesOf(input.sourceSession));
     const effects: { events: PersistedEvent[]; wakes: string[] } = { events: [], wakes: [] };
-    const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
-    const recorded = this.db.prepare("SELECT outcome, detail_json FROM seat_move_outcomes WHERE move_id = ? AND member_id = ?");
+    const jobsRepo = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
     const record = this.db.prepare(
       "INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at) VALUES (?, ?, ?, ?, ?)",
     );
-    const result = this.db.transaction(() => {
-      const selectable = new Set(this.listOpenObligations(input.sourceSession, -1, [...sourceAddresses]).map((row) => row.qitemId));
-      if (input.strict) {
-        // The whole batch is checked before its first write: a strict move is all of the accepted rows or none.
-        // Every accepted member counts, the ones the plan skips included: strict means the previewed plan still holds.
-        const refused = input.members.filter((m) => !recorded.get(input.moveId, m.qitemId))
-          .flatMap((m) => { const change = this.seatMoveEligibilityChange(m, sourceAddresses, selectable, input.shared); return change ? [{ qitemId: m.qitemId, change }] : []; });
-        if (refused.length > 0) return { refused };
-      }
-      const outcomes: SeatMoveOutcome[] = [];
-      for (const member of input.members) {
-        const prior = recorded.get(input.moveId, member.qitemId) as { outcome: "moved" | "skipped"; detail_json: string } | undefined;
-        if (prior) {
-          outcomes.push({ ...(JSON.parse(prior.detail_json) as SeatMoveOutcome), alreadyRecorded: true });
-          continue;
+    type MoveResult = { outcomes: SeatMoveOutcome[]; jobOutcomes: SeatMoveJobOutcome[]; notice?: SeatMoveNotice }
+      | { refused: Array<{ qitemId?: string; jobId?: string; change: string }> };
+    let result: MoveResult;
+    try {
+      result = this.db.transaction((): MoveResult => {
+        const selectable = new Set(this.listOpenObligations(input.sourceSession, -1, [...sourceAddresses]).map((row) => row.qitemId));
+        // A job's facts read the source's rows as its dry run did: a row at an address another seat also derives counts
+        // only when its claim shows it is the source's (planSeatMove).
+        const jobSelectable = input.shared
+          ? new Set([...selectable].filter((qitemId) => this.sharedAddressUnproven(qitemId, input.shared!) === null)) : selectable;
+        const plannedJobs = input.jobs ?? [];
+        const keys = this.seatMoveOutcomeKeys(input.moveId, input.members.map((member) => member.qitemId), plannedJobs.map((planned) => planned.jobId));
+        const jobActions = new Map<string, SeatMoveJobMember["action"]>();
+        const currentJobs = new Map<string, SeatMoveJobMember | null>();
+        const jobChanges = new Map<string, string | null>();
+        const memberById = new Map(input.members.map((member) => [member.qitemId, member]));
+
+        for (const planned of plannedJobs) {
+          const prior = keys.recordedJob(planned.jobId);
+          if (prior) {
+            const previous = JSON.parse(prior.detail_json) as SeatMoveJobOutcome;
+            currentJobs.set(planned.jobId, this.seatMoveJobFacts(planned.jobId, sourceAddresses, jobSelectable, input.shared));
+            jobActions.set(planned.jobId, previous.outcome === "moved" ? { kind: "move" } : { kind: "skip", reason: previous.reason ?? "job was already skipped" });
+            continue;
+          }
+          const current = this.seatMoveJobFacts(planned.jobId, sourceAddresses, jobSelectable, input.shared);
+          currentJobs.set(planned.jobId, current);
+          const change = seatMoveJobChange(planned, current);
+          jobChanges.set(planned.jobId, change);
+          if (planned.action.kind === "skip") jobActions.set(planned.jobId, planned.action);
+          else if (change) jobActions.set(planned.jobId, { kind: "skip", reason: `changed since the move was accepted: ${change}` });
+          else if (current?.action.kind === "skip") jobActions.set(planned.jobId, current.action);
+          else jobActions.set(planned.jobId, { kind: "move" });
         }
-        const outcome = this.moveOneSeatMember(input, member, sourceAddresses, selectable, ts, jobs, effects);
-        record.run(input.moveId, member.qitemId, outcome.outcome, JSON.stringify(outcome), ts);
-        outcomes.push(outcome);
-      }
-      const notice = this.seatMoveNotice(input, outcomes, effects);
-      return notice ? { outcomes, notice } : { outcomes };
-    })();
+        for (const member of input.members) {
+          if (member.wake?.kind === "watchdog" && !jobActions.has(member.wake.ref)) {
+            jobActions.set(member.wake.ref, { kind: "skip", reason: "job was not in the accepted move set" });
+          }
+        }
+
+        const attachedRowsProblem = (planned: SeatMoveJobMember): string | null => {
+          if (jobActions.get(planned.jobId)?.kind !== "move") return null;
+          const current = currentJobs.get(planned.jobId);
+          if (!current) return "job is no longer active";
+          for (const qitemId of current.attachments) {
+            // A recorded move is already satisfied on retry: its destination is no longer the source, but that must not
+            // make an in-flight multi-row job appear partially detached and strand the remaining accepted rows.
+            if (keys.recordedRow(qitemId)?.outcome === "moved") continue;
+            const member = memberById.get(qitemId);
+            if (!member || member.action.kind === "skip") return `attached row ${qitemId} will not move in this attempt`;
+            const change = this.seatMoveEligibilityChange(member, sourceAddresses, selectable, input.shared, jobActions);
+            if (change) return `attached row ${qitemId} changed: ${change}`;
+          }
+          return null;
+        };
+        for (const planned of plannedJobs) {
+          const problem = attachedRowsProblem(planned);
+          if (problem) jobActions.set(planned.jobId, { kind: "skip", reason: `${problem}; move all attached rows or detach this job, then move again` });
+        }
+
+        if (input.strict) {
+          // The whole batch is checked before its first write: a strict move is all of the accepted rows and jobs or none.
+          // Every accepted member counts, the ones the plan skips included: strict means the previewed plan still holds.
+          const refused: Array<{ qitemId?: string; jobId?: string; change: string }> = input.members.filter((member) => !keys.recordedRow(member.qitemId))
+            .flatMap((member) => {
+              const change = this.seatMoveEligibilityChange(member, sourceAddresses, selectable, input.shared, jobActions);
+              return change ? [{ qitemId: member.qitemId, change }] : [];
+            });
+          for (const planned of plannedJobs) {
+            if (keys.recordedJob(planned.jobId)) continue;
+            const change = jobChanges.has(planned.jobId) ? jobChanges.get(planned.jobId)! : "job is no longer an active candidate or live attachment";
+            if (change) refused.push({ jobId: planned.jobId, change });
+            else if (planned.action.kind === "move") {
+              const action = jobActions.get(planned.jobId);
+              if (action?.kind === "skip") refused.push({ jobId: planned.jobId, change: action.reason });
+            }
+          }
+          if (refused.length > 0) return { refused };
+        }
+
+        const jobOutcomes: SeatMoveJobOutcome[] = [];
+        for (const planned of plannedJobs) {
+          const prior = keys.recordedJob(planned.jobId);
+          if (prior) {
+            jobOutcomes.push({ ...(JSON.parse(prior.detail_json) as SeatMoveJobOutcome), alreadyRecorded: true });
+            continue;
+          }
+          let jobOutcome: SeatMoveJobOutcome;
+          const action = jobActions.get(planned.jobId) ?? { kind: "skip" as const, reason: "job was not in the accepted move set" };
+          if (action.kind === "skip") {
+            jobOutcome = { jobId: planned.jobId, outcome: "skipped", reason: action.reason };
+          } else if (!jobsRepo.retargetForMove({ jobId: planned.jobId, expectedTargetSession: planned.targetSession,
+            expectedSpecHash: planned.specHash, destinationSession: input.destinationSession })) {
+            if (input.strict) {
+              const error = Object.assign(new Error("conditional watchdog retarget missed"), {
+                seatMoveRetargetConflict: true, jobId: planned.jobId, change: "job changed before conditional retarget",
+              });
+              throw error;
+            }
+            const reason = "job changed before conditional retarget; make a new dry run and retry";
+            jobActions.set(planned.jobId, { kind: "skip", reason });
+            jobOutcome = { jobId: planned.jobId, outcome: "skipped", reason };
+          } else {
+            const movedJob = jobsRepo.getByIdOrThrow(planned.jobId);
+            jobOutcome = { jobId: planned.jobId, outcome: "moved", targetSession: input.destinationSession,
+              lastOccurrence: this.seatMoveLastOccurrence(movedJob) };
+          }
+          record.run(input.moveId, keys.jobKey(planned.jobId), jobOutcome.outcome, JSON.stringify(jobOutcome), ts);
+          jobOutcomes.push(jobOutcome);
+        }
+
+        const outcomes: SeatMoveOutcome[] = [];
+        for (const member of input.members) {
+          const prior = keys.recordedRow(member.qitemId);
+          if (prior) {
+            outcomes.push({ ...(JSON.parse(prior.detail_json) as SeatMoveOutcome), alreadyRecorded: true });
+            continue;
+          }
+          const outcome = this.moveOneSeatMember(input, member, sourceAddresses, selectable, ts, jobsRepo, effects, jobActions);
+          record.run(input.moveId, keys.rowKey(member.qitemId), outcome.outcome, JSON.stringify(outcome), ts);
+          outcomes.push(outcome);
+        }
+        const notice = this.seatMoveNotice(input, outcomes, effects);
+        return notice ? { outcomes, jobOutcomes, notice } : { outcomes, jobOutcomes };
+      }).immediate();
+    } catch (err) {
+      const failure = err as Error & { seatMoveRetargetConflict?: boolean; jobId?: string; change?: string };
+      if (failure.seatMoveRetargetConflict) return { refused: [{ jobId: failure.jobId, change: failure.change ?? "job changed before conditional retarget" }] };
+      throw err;
+    }
     if ("refused" in result) return result;
     for (const event of effects.events) this.eventBus.notifySubscribers(event);
     for (const wakeId of effects.wakes) this.deliverWakeIntentAfterCommit(wakeId);
@@ -9259,18 +9541,62 @@ export class QueueRepository {
     return { qitemId: recorded, alreadyRecorded: true, ...(erased ? { erased: true } : {}) };
   }
 
-  /** #4479: a seat move's recorded result, as a retry reports it, when every one of its accepted members has its
+  /** #4479: a seat move's recorded result, as a retry reports it, when every one of its accepted rows and jobs has its
    *  outcome recorded; null while any is unfinished. Reads only. */
-  recordedSeatMove(moveId: string, memberIds: readonly string[]): { outcomes: SeatMoveOutcome[]; notice?: SeatMoveNotice } | null {
-    const read = this.db.prepare("SELECT detail_json FROM seat_move_outcomes WHERE move_id = ? AND member_id = ?");
+  recordedSeatMove(moveId: string, qitemIds: readonly string[], jobIds: readonly string[] = []):
+    { outcomes: SeatMoveOutcome[]; jobOutcomes: SeatMoveJobOutcome[]; notice?: SeatMoveNotice } | null {
+    const keys = this.seatMoveOutcomeKeys(moveId, qitemIds, jobIds);
+    const jobOutcomes: SeatMoveJobOutcome[] = [];
+    for (const jobId of jobIds) {
+      const row = keys.recordedJob(jobId);
+      if (!row) return null;
+      jobOutcomes.push({ ...(JSON.parse(row.detail_json) as SeatMoveJobOutcome), alreadyRecorded: true });
+    }
     const outcomes: SeatMoveOutcome[] = [];
-    for (const memberId of memberIds) {
-      const row = read.get(moveId, memberId) as { detail_json: string } | undefined;
+    for (const qitemId of qitemIds) {
+      const row = keys.recordedRow(qitemId);
       if (!row) return null;
       outcomes.push({ ...(JSON.parse(row.detail_json) as SeatMoveOutcome), alreadyRecorded: true });
     }
     const notice = this.recordedSeatMoveNotice(moveId);
-    return notice ? { outcomes, notice } : { outcomes };
+    return notice ? { outcomes, jobOutcomes, notice } : { outcomes, jobOutcomes };
+  }
+
+  /** #4420: where a seat move keeps each accepted member's outcome. A job's is under `watchdog:<job id>`. A row's is under
+   *  `row:<row id>`, lengthened while that equals another accepted row's id or a job's key, so no two members share one. A
+   *  move accepted before jobs could move kept each row's outcome under the row's own id: a row's outcome is read from
+   *  there too, unless that id is one of this move's job keys. A stored outcome counts only for the row it names. The
+   *  keys follow the accepted order, so every call for one move finds the same ones. */
+  private seatMoveOutcomeKeys(moveId: string, qitemIds: readonly string[], jobIds: readonly string[]) {
+    type Recorded = { outcome: "moved" | "skipped"; detail_json: string };
+    const read = this.db.prepare("SELECT outcome, detail_json FROM seat_move_outcomes WHERE move_id = ? AND member_id = ?");
+    const jobKey = (jobId: string) => `watchdog:${jobId}`;
+    const jobKeys = new Set(jobIds.map(jobKey));
+    const reserved = new Set<string>([...qitemIds, ...jobKeys]);
+    const rowKeys = new Map<string, string>();
+    for (const qitemId of qitemIds) {
+      if (rowKeys.has(qitemId)) continue;
+      let key = `row:${qitemId}`;
+      while (reserved.has(key)) key = `row:${key}`;
+      reserved.add(key);
+      rowKeys.set(qitemId, key);
+    }
+    const rowKey = (qitemId: string) => rowKeys.get(qitemId) ?? `row:${qitemId}`;
+    const rowOutcome = (key: string, qitemId: string): Recorded | undefined => {
+      const candidate = read.get(moveId, key) as Recorded | undefined;
+      if (!candidate) return undefined;
+      try {
+        const detail = JSON.parse(candidate.detail_json) as { qitemId?: unknown; outcome?: unknown };
+        return detail.qitemId === qitemId && detail.outcome === candidate.outcome ? candidate : undefined;
+      } catch { return undefined; }
+    };
+    return {
+      rowKey,
+      jobKey,
+      recordedRow: (qitemId: string): Recorded | undefined => rowOutcome(rowKey(qitemId), qitemId)
+        ?? (jobKeys.has(qitemId) ? undefined : rowOutcome(qitemId, qitemId)),
+      recordedJob: (jobId: string): Recorded | undefined => read.get(moveId, jobKey(jobId)) as Recorded | undefined,
+    };
   }
 
   private hasOutboxTable(): boolean {
@@ -9285,12 +9611,17 @@ export class QueueRepository {
     ts: string,
     jobs: WatchdogJobsRepository,
     effects: { events: PersistedEvent[]; wakes: string[] },
+    jobActions: ReadonlyMap<string, SeatMoveJobMember["action"]>,
   ): SeatMoveOutcome {
     const skipped = (reason: string): SeatMoveOutcome => ({ qitemId: member.qitemId, outcome: "skipped", reason });
     if (member.action.kind === "skip") return skipped(member.action.reason);
-    const change = this.seatMoveEligibilityChange(member, sourceAddresses, selectable, input.shared);
+    if (member.wake?.kind === "watchdog") {
+      const jobAction = jobActions.get(member.wake.ref);
+      if (jobAction?.kind === "skip") return skipped(`attached watchdog job ${member.wake.ref} stays (${jobAction.reason}); move its other rows too or detach it from this row, then move again`);
+    }
+    const change = this.seatMoveEligibilityChange(member, sourceAddresses, selectable, input.shared, jobActions);
     if (change) return skipped(`changed since the move was accepted: ${change}`);
-    const now = this.seatMoveMemberFacts(member.qitemId)!;
+    const now = this.seatMoveMemberFacts(member.qitemId, jobActions)!;
     if (now.action.kind === "skip") return skipped(now.action.reason);
     try {
       this.assertNotFenced(member.qitemId);
@@ -9371,8 +9702,8 @@ export class QueueRepository {
   /** Why an accepted member can't move now, or null: it is gone or closed, it is no longer addressed to the source, it is
    *  fenced by a queue transfer, or a fact the move depends on changed (seatMoveMemberChange). */
   private seatMoveEligibilityChange(member: SeatMoveMember, sourceAddresses: Set<string>, selectable: Set<string>,
-    shared?: SeatMoveSharedAddresses): string | null {
-    const now = this.seatMoveMemberFacts(member.qitemId);
+    shared?: SeatMoveSharedAddresses, jobActions?: ReadonlyMap<string, SeatMoveJobMember["action"]>): string | null {
+    const now = this.seatMoveMemberFacts(member.qitemId, jobActions);
     if (!now) return "the row is gone or no longer open";
     if (!sourceAddresses.has(now.destinationSession)) return `the row is now addressed to ${now.destinationSession}, not the source`;
     // The write point holds the same gate as the planner, read now: a member accepted before (an older selection, or a
