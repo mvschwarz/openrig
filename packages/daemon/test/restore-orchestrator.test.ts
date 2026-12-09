@@ -6084,8 +6084,11 @@ describe("RestoreOrchestrator", () => {
     const action = { type: "send_text", value: "captured text", phase: "after_ready", appliesOn: ["fresh_start", "restore"], idempotent: true };
     db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', ?, 'claude-code')").run(node.id, JSON.stringify([action]));
     const snap = snapshotCapture.captureSnapshot(rig.id, "test");
-    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: action, value: "later replacement" }] };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [{ id: "dev", label: "Dev", members: [
+      { id: "design", agentRef: "local:agents/design", profile: "default", runtime: "claude-code", cwd: "." }], edges: [] }] },
+      startupTextOverrides: [{ before: action, value: "later replacement" }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), node.id);
+    expect(rigRepo.getNodeLaunchRecipe(node.id)).toEqual(recipe); // the later override is really there to be ignored
     sessionRegistry.updateStatus(session.id, "exited");
     db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
     const tmux = mockTmux();

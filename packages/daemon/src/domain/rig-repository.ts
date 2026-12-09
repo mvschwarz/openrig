@@ -170,11 +170,14 @@ function isStoredRigSpec(value: unknown): value is NodeLaunchRecipe["rigSpec"] {
   if (spec.startup !== undefined && !isStoredStartupBlock(spec.startup)) return false;
   if (spec.services !== undefined && !isStoredServices(spec.services)) return false;
   if (spec.workspace !== undefined && !isStoredWorkspace(spec.workspace)) return false;
+  // A seat's recipe holds the seat's own member; another pod may be declared with none (the rig spec allows `members: []`).
+  if (!spec.pods.some((pod) => Array.isArray((pod as { members?: unknown } | null)?.members) && (pod as { members: unknown[] }).members.length > 0)) {
+    return false;
+  }
   return spec.pods.every((pod) => {
     if (pod === null || typeof pod !== "object" || Array.isArray(pod)) return false;
     const candidate = pod as Record<string, unknown>;
-    if (typeof candidate.id !== "string" || typeof candidate.label !== "string"
-      || !Array.isArray(candidate.members) || candidate.members.length === 0) return false;
+    if (typeof candidate.id !== "string" || typeof candidate.label !== "string" || !Array.isArray(candidate.members)) return false;
     if (candidate.continuityPolicy !== undefined && !isStoredContinuityPolicy(candidate.continuityPolicy)) return false;
     if (candidate.startup !== undefined && !isStoredStartupBlock(candidate.startup)) return false;
     return candidate.members.every((member) => {

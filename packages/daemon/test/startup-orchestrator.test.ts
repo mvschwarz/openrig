@@ -149,6 +149,9 @@ describe("StartupOrchestrator", () => {
     });
   }
 
+  // A seat's launch recipe holds its own pod and member; a recipe without one reads as unavailable.
+  const seatPods = [{ id: "dev", label: "Dev", members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }], edges: [] }];
+
   function seedSession(): { rigId: string; nodeId: string; sessionId: string } {
     const rig = rigRepo.createRig("test-rig");
     const node = rigRepo.addNode(rig.id, "impl", { runtime: "claude-code" });
@@ -268,8 +271,9 @@ describe("StartupOrchestrator", () => {
   it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
     const seed = seedSession();
     const old = makeAction({ type: "send_text", value: "snapshot text" });
-    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "newer text" }] };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: seatPods }, startupTextOverrides: [{ before: old, value: "newer text" }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    expect(rigRepo.getNodeLaunchRecipe(seed.nodeId)).toEqual(recipe); // the fixture is a recipe the seat reads
     const result = await createOrchestrator().startNode(makeInput(seed, { snapshotStartupActions: true, startupActions: [old] }));
     expect(result.ok).toBe(true);
     const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
@@ -280,8 +284,9 @@ describe("StartupOrchestrator", () => {
   it("allows an empty replay plan even when a live override exists", async () => {
     const seed = seedSession();
     const old = makeAction({ type: "send_text", value: "original" });
-    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "new" }] };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: seatPods }, startupTextOverrides: [{ before: old, value: "new" }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    expect(rigRepo.getNodeLaunchRecipe(seed.nodeId)).toEqual(recipe); // the fixture is a recipe the seat reads
     const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [] }));
     expect(result.ok).toBe(true);
     expect(result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("stale")]));
@@ -291,8 +296,9 @@ describe("StartupOrchestrator", () => {
     const seed = seedSession();
     const old = makeAction({ type: "send_text", value: "original" });
     const other = { ...old, value: "replacement" };
-    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: other.value }] };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: seatPods }, startupTextOverrides: [{ before: old, value: other.value }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    expect(rigRepo.getNodeLaunchRecipe(seed.nodeId)).toEqual(recipe); // the fixture is a recipe the seat reads
     const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [old, other] }));
     expect(result.ok).toBe(true);
     expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("stale") ]));
