@@ -141,6 +141,7 @@ export class RigInstantiator {
             launchWrapper: specNode.launchWrapper,
             processLimits: effectiveProcessLimits(specNode.processLimits),
             statuslineThrottle: specNode.statuslineThrottle || null,
+            claudeRemoteControl: specNode.claudeRemoteControl ?? null,
             cwd: specNode.cwd,
             surfaceHint: specNode.surfaceHint,
             workspace: specNode.workspace,
@@ -1010,6 +1011,7 @@ export class PodRigInstantiator {
         member: { ...context.member, agentRef: live.agentRef ?? "", profile: live.profile ?? "default", runtime: live.runtime ?? "",
           model: live.model ?? undefined, effort: live.effort ?? undefined, advisor: live.advisor ?? undefined,
           claudeMcp: live.runtime === "claude-code" ? live.claudeMcp ?? undefined : undefined,
+          claudeRemoteControl: live.runtime === "claude-code" ? live.claudeRemoteControl ?? undefined : undefined,
           launchWrapper: isLaunchWrapperRuntime(live.runtime) ? (live.launchWrapper ?? []) : undefined,
           // #3253: a stored value that can't be read is left as stored (undefined keeps it), never cleared ({}): the
           // launch then says it's invalid instead of starting the seat without it.
@@ -1492,7 +1494,7 @@ export class PodRigInstantiator {
     const initialRefusal = eligible();
     if (initialRefusal) return refuse(initialRefusal);
 
-    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "restore_policy", "cold_start", "keep_alive"]);
+    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
     if (Object.keys(memberFragment).some(key => !retainedFields.has(key))) return refuse("Retry accepts only retained member fields; topology and startup overrides require a separate change.");
     const rawSpec = { version: "0.2", name: rig.rig.name, pods: [{ id: podRow.namespace, label: podRow.label, members: [memberFragment], edges: [] }], edges: [] };
     const validation = PodRigSpecSchema.validate(rawSpec);
@@ -1511,7 +1513,8 @@ export class PodRigInstantiator {
     const limitsReadable = !node.processLimitsError;
     if (`${pod.id}.${member.id}` !== node.logicalId || !same(member.agentRef, node.agentRef) || !same(member.profile, node.profile)
       || !same(member.runtime, node.runtime) || !same(member.role, node.role) || !same(member.label, node.label) || !same(member.codexConfigProfile, node.codexConfigProfile)
-      || !same(member.permissionPolicy, node.permissionPolicy) || !same(member.claudeMcp, node.claudeMcp) || !sameLaunchWrapper(member.launchWrapper, node.launchWrapper)
+      || !same(member.permissionPolicy, node.permissionPolicy) || !same(member.claudeMcp, node.claudeMcp)
+      || !same(member.claudeRemoteControl, node.claudeRemoteControl) || !sameLaunchWrapper(member.launchWrapper, node.launchWrapper)
       || (limitsReadable && !sameProcessLimits(member.processLimits, node.processLimits))) return refuse("Member source disagrees with the retained seat identity or policy.");
     const resolved = resolveAgentRef(member.agentRef, rigRoot, this.deps.fsOps);
     if (!resolved.ok) return refuse(resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error);
@@ -1894,6 +1897,7 @@ export class PodRigInstantiator {
             launchWrapper: member.launchWrapper,
             processLimits: effectiveProcessLimits(member.processLimits),
             statuslineThrottle: member.statuslineThrottle || null,
+            claudeRemoteControl: member.claudeRemoteControl ?? null,
             pool: memberPoolBlock(member),
             env: member.env,
             sessionSource: member.sessionSource,
@@ -2329,6 +2333,7 @@ export class PodRigInstantiator {
       launchWrapper: input.member.launchWrapper,
       processLimits: effectiveProcessLimits(input.member.processLimits),
       statuslineThrottle: input.member.statuslineThrottle || null,
+      claudeRemoteControl: input.member.claudeRemoteControl ?? null,
       pool: memberPoolBlock(input.member),
       env: input.member.env,
       sessionSource: input.member.sessionSource,
@@ -2516,6 +2521,7 @@ export class PodRigInstantiator {
       // #3253: an unreadable stored value stays as stored (undefined keeps it, {} would clear it).
       processLimits: node.processLimitsError ? undefined : node.processLimits ? { ...node.processLimits } : {},
       claudeMcp: node.runtime === "claude-code" ? node.claudeMcp ?? undefined : undefined,
+      claudeRemoteControl: node.runtime === "claude-code" ? node.claudeRemoteControl ?? undefined : undefined,
       // #3395: a launch from the recipe never re-applies the recipe's pool block over the one stored since.
       pool: undefined,
       unusablePool: undefined,
@@ -3238,6 +3244,11 @@ export class PodRigInstantiator {
     // Apply the authored selection only after accepting the launch and resolving its startup sources.
     // An already-bound seat, failed tmux launch or unresolved source must keep the previous choice.
     if (input.member.runtime === "claude-code") this.deps.rigRepo.setNodeClaudeMcp(input.nodeId, input.member.claudeMcp ?? null);
+    // #3871: startNode's harness launch reads this, so it is written here, before it. As with claude_mcp, a spec that
+    // leaves the key out clears it, and the launch then sends nothing.
+    if (input.member.runtime === "claude-code") {
+      this.deps.rigRepo.setNodeClaudeRemoteControl(input.nodeId, input.member.claudeRemoteControl ?? null);
+    }
     if (isLaunchWrapperRuntime(input.member.runtime) && input.member.launchWrapper !== undefined) {
       this.deps.rigRepo.setNodeLaunchWrapper(
         input.nodeId,

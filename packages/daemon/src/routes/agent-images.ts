@@ -319,6 +319,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(launchSettings?.processLimits ? { process_limits: processLimitsToSpec(launchSettings.processLimits) } : {}),
       ...(source.runtime === "claude-code" && launchSettings?.statuslineThrottle
         ? { statusline_throttle: launchSettings.statuslineThrottle } : {}),
+      ...(source.runtime === "claude-code" && typeof launchSettings?.claudeRemoteControl === "boolean"
+        ? { claude_remote_control: launchSettings.claudeRemoteControl } : {}),
       ...(launchSettings?.env ? { env: { ...launchSettings.env } } : {}),
       session_source: sessionSource,
     };
