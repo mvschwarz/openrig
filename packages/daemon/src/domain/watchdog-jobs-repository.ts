@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
+import { LAST_DATE_MS } from "./watchdog-due.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -206,6 +207,14 @@ export function validateCadences(input: Pick<RegisterWatchdogJobInput, "interval
   if (scan != null && (!bindable || !Number.isFinite(Number(scan)))) {
     throw new WatchdogJobsError("interval_invalid", `scan_interval_seconds cannot be turned into a cadence (got ${String(scan)})`,
       { field: "scan_interval_seconds", intervalSeconds: scan });
+  }
+  // An interval whose next run a Date can't hold can't be scheduled or shown: a park with one already fails and rolls back,
+  // and an update or registration is refused the same way here, before anything is stored. (A scan interval keeps its
+  // native binding range; a reader shows a due time it can't hold as unknown.)
+  if (Date.now() + input.intervalSeconds * 1000 > LAST_DATE_MS) {
+    throw new WatchdogJobsError("interval_invalid",
+      `interval_seconds is too long to schedule (got ${input.intervalSeconds}): its next run would fall after the latest date a timer can hold`,
+      { field: "interval_seconds", intervalSeconds: input.intervalSeconds });
   }
 }
 
