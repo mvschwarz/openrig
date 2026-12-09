@@ -103,7 +103,10 @@ export function snapshotRecapHistory(seatDir: string, generation: string): Recap
     let entries: RecapChainEntry[];
     try {
       realDirectory(chainDir);
-      entries = readRecapChain(chainDir).filter(entry => lstatSync(entry.path).isFile());
+      entries = readRecapChain(chainDir).filter(entry => {
+        const stat = lstatSync(entry.path);
+        return stat.isFile() && stat.nlink === 1;
+      });
     } catch (error) {
       if (hasCode(error, "ENOENT")) return [];
       throw error;
@@ -114,6 +117,8 @@ export function snapshotRecapHistory(seatDir: string, generation: string): Recap
     catch (error) { if (!hasCode(error, "EEXIST")) throw error; }
     realDirectory(snapshots);
     const attempt = join(snapshots, generation);
+    // An existing generation may already have a reader. Let the caller name the gap
+    // instead of replacing, appending to, or trusting an earlier snapshot.
     mkdirSync(attempt, { mode: 0o700 });
     const snapshot = join(attempt, CHAIN_DIRNAME);
     try {

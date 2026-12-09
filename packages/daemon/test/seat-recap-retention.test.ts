@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -242,6 +242,23 @@ describe("superseded recap count retention", () => {
     expect(readSelected(first.artifacts)).toEqual([2, 1, 0].map(content));
     expect(readSelected(second.artifacts)).toEqual([content(3)]);
     expect(history(seatDir)).toEqual([content(4)]);
+  });
+
+  it("snapshots regular archive files without including links", () => {
+    const topologyRoot = fixture();
+    const seatDir = join(topologyRoot, "rigs", "r", "seats", "s");
+    mkdirSync(seatDir, { recursive: true });
+    writeSeatRecap({ seatDir, content: content(0) });
+    writeSeatRecap({ seatDir, content: content(1) });
+    const outside = join(topologyRoot, "outside.md");
+    writeFileSync(outside, "outside the archive");
+    linkSync(outside, join(seatDir, "recap-superseded", "RECAP-1.md"));
+    symlinkSync(outside, join(seatDir, "recap-superseded", "RECAP-2.md"));
+
+    const result = buildRebuildPrimingChain("s@r", { topologyRoot, openrigHome: topologyRoot }, "reader");
+    if (!("artifacts" in result)) throw new Error(result.emptyReason);
+    const briefed = result.artifacts.filter(artifact => artifact.optional);
+    expect(briefed.map(artifact => readFileSync(artifact.address, "utf8"))).toEqual([content(0)]);
   });
 
   it("uses the same normal setting, defaults and validation on CLI and daemon", () => {

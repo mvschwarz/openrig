@@ -43,6 +43,8 @@ vi.mock("node:fs", async () => {
 import { listRecapChain, writeSeatRecap } from "../src/domain/context-packs/seat-recap-store.js";
 
 let seatDir: string | undefined;
+// The process-owned reservation releases its lock on close, but keeps the same file.
+const publishedSeatFiles = [".recap-write.sqlite", "RECAP.md", "recap-superseded"];
 afterEach(() => { fault.phase = ""; fault.linkCode = ""; if (seatDir) rmSync(seatDir, { recursive: true, force: true }); });
 
 function seed() {
@@ -60,7 +62,7 @@ describe("recap publication durability", () => {
     expect(readFileSync(join(dir, "RECAP.md"), "utf8")).toBe("## Decisions\nnew recap");
     expect(listRecapChain(dir).map(e => readFileSync(e.path, "utf8"))).toEqual(["## Decisions\nfirst recap", "## Decisions\ncurrent recap"]);
     expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(2);
-    expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+    expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
   });
 
   it.each(["fallback-copy", "publish"])("removes an owned fallback archive after %s failure", (phase) => {
@@ -73,7 +75,7 @@ describe("recap publication durability", () => {
     expect(listRecapChain(dir)).toEqual(chain);
     expect(readFileSync(chain[0]!.path, "utf8")).toBe("## Decisions\nfirst recap");
     expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(1);
-    expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+    expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
   });
 
   it("preserves a collided archive when the current source cannot be copied", () => {
@@ -85,7 +87,7 @@ describe("recap publication durability", () => {
     expect(listRecapChain(dir)).toEqual(chain);
     expect(readFileSync(chain[0]!.path, "utf8")).toBe("## Decisions\nfirst recap");
     expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(1);
-    expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+    expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
   });
   for (const phase of ["write", "archive", "link", "publish"]) {
     it(`preserves readable current and prior chain after ${phase} failure`, () => {
@@ -97,7 +99,7 @@ describe("recap publication durability", () => {
       expect(listRecapChain(dir)).toEqual(chain);
       expect(readFileSync(chain[0]!.path, "utf8")).toBe("## Decisions\nfirst recap");
       expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(1);
-      expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+      expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
     });
   }
   it("publishes all new bytes and archives precisely the previous current", () => {
