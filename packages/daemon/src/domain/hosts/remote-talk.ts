@@ -8,7 +8,7 @@ import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
 import { getSelfHostId } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHostEntry } from "./hosts-registry-reader.js";
 import { remoteJsonRequest, requestNeverConnected } from "./remote-daemon-http.js";
-import { listsSeat, TYPING_OFF_DETAIL } from "./typing-off.js";
+import { listsSeat, seatNamesOn, TYPING_OFF_DETAIL } from "./typing-off.js";
 
 /** A send's deadline, as `rig send --host` bounds its own (plus any wait for the seat to go idle). */
 export const REMOTE_SEND_TIMEOUT_MS = 60_000;
@@ -73,8 +73,11 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
   const target = talkHost(input.host, deps);
   if (!target.ok) return target.reply;
   // STAGE: a seat on this entry's typing_off list gets no direct typing from this relay, whatever the send's form. Nothing is
-  // sent, and the text isn't echoed. Queue work and actions on work items are other routes, and still pass.
-  if (listsSeat(target.host, input.session)) {
+  // sent, and the text isn't echoed. Queue work and actions on work items are other routes, and still pass. The choice follows
+  // the seat: when the list names any seat and not this spelling, that machine is asked which other names it knows this seat
+  // by, since its transport delivers to the seat under each.
+  if (target.host.typing_off?.length && (listsSeat(target.host, input.session)
+    || listsSeat(target.host, input.session, await seatNamesOn(target.host, input.session, deps)))) {
     return { status: 403, body: { ok: false, host: input.host, session: input.session, sent: false, outcome: "refused",
       error: "protected_target", detail: TYPING_OFF_DETAIL } };
   }

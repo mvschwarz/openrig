@@ -4,7 +4,7 @@ import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { REMOTE_TERMINAL_CLOSE, REMOTE_TERMINAL_OPEN_TIMEOUT_MS, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
 import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
-import { TYPING_OFF_LINE, typingOffFor } from "../domain/hosts/typing-off.js";
+import { seatNamesFor, TYPING_OFF_LINE, typingOffFor } from "../domain/hosts/typing-off.js";
 import {
   TerminalBrokerRegistry,
   type BrokerTmux,
@@ -42,11 +42,14 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
   // STAGE: for a seat on this registry entry's typing_off list, read for each frame (so turning it off or on applies to this open
   // socket's next frame), only scroll passes: keys and text get one line to this viewer, and any other frame isn't forwarded.
   // An unreadable registry isn't a confirmed choice, so frames pass as before. Output and geometry from that machine are untouched.
+  // The choice follows the seat: the other names that machine knows it by are asked once, as the socket opens (a socket stays on
+  // one seat), so the list can name either spelling. Until they're known, or if that machine can't say, the name asked decides.
   const loadRegistry = deps.loadRegistry ?? loadHostRegistry;
+  let names: string[] = [];
   let told = false;
   let warnedUnknown = false;
   const admits = (data: string): boolean => {
-    const off = typingOffFor(hostId, session, loadRegistry);
+    const off = typingOffFor(hostId, session, loadRegistry, names);
     if (off === null && !warnedUnknown) {
       warnedUnknown = true;
       console.warn(`[terminal] ${session} on ${hostId}: this daemon's registry couldn't be read for its typing_off choice, so input passes as before.`);
@@ -76,7 +79,9 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
     async onOpen(_evt: unknown, ws: RelaySocket) {
       client = ws;
       try {
-        const reach = await remoteTerminalReach(hostId, session, deps);
+        // Asked before that machine's socket opens, so input waiting for it is checked against the seat's every name at the flush.
+        const [reach, seatNames] = await Promise.all([remoteTerminalReach(hostId, session, deps), seatNamesFor(hostId, session, { ...deps, loadRegistry })]);
+        names = seatNames;
         if (settled) return;
         if (!reach.ok) console.warn(`[terminal] ${session} on ${hostId}: ${reach.why}. ${reach.detail}`);
         // A confirmed outcome stops here. A check with no usable answer still lets the real attempt decide.
