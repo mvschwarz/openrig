@@ -2974,11 +2974,6 @@ export class PodRigInstantiator {
     if (input.member.statuslineThrottle !== undefined) {
       this.deps.rigRepo.setNodeStatuslineThrottle(input.nodeId, input.member.statuslineThrottle || null);
     }
-    // #3871: the launch reads the stored choice, so the authored one is written first. As with claude_mcp, the spec
-    // decides: a launch that leaves the key out clears it, and the launch then sends nothing.
-    if (input.member.runtime === "claude-code") {
-      this.deps.rigRepo.setNodeClaudeRemoteControl(input.nodeId, input.member.claudeRemoteControl ?? null);
-    }
     // #3395: the pool block is stored where re-applied settings are; `{}` clears it, a block that can't be used is kept
     // as authored (it holds that pool), and an absent key leaves it unchanged.
     const pool = memberPoolBlock(input.member);
@@ -3249,6 +3244,11 @@ export class PodRigInstantiator {
     // Apply the authored selection only after accepting the launch and resolving its startup sources.
     // An already-bound seat, failed tmux launch or unresolved source must keep the previous choice.
     if (input.member.runtime === "claude-code") this.deps.rigRepo.setNodeClaudeMcp(input.nodeId, input.member.claudeMcp ?? null);
+    // #3871: startNode's harness launch reads this, so it is written here, before it. As with claude_mcp, a spec that
+    // leaves the key out clears it, and the launch then sends nothing.
+    if (input.member.runtime === "claude-code") {
+      this.deps.rigRepo.setNodeClaudeRemoteControl(input.nodeId, input.member.claudeRemoteControl ?? null);
+    }
     if (isLaunchWrapperRuntime(input.member.runtime) && input.member.launchWrapper !== undefined) {
       this.deps.rigRepo.setNodeLaunchWrapper(
         input.nodeId,

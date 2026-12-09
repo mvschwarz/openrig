@@ -235,6 +235,18 @@ describe("a seat's Remote Control choice through rig up, export and restore (#38
     expect(f.sent("dev-worker", "--session-id")).toBe(false);
   });
 
+  it("a launch refused because the seat is already bound keeps the stored choice", async () => {
+    const f = setup();
+    const start = await f.inst.instantiate(JSON.stringify(f.raw), f.root);
+    if (!start.ok) throw Error(JSON.stringify(start));
+    delete f.raw.pods[0]!.members[0]!.claude_remote_control;
+    f.raw.pods[0]!.members[1]!.claude_remote_control = true;
+    await f.inst.launchMaterialized(JSON.stringify(f.raw), f.root, start.result.rigId);
+    const nodes = f.rigRepo.getRig(start.result.rigId)!.nodes;
+    expect(nodes.find(n => n.logicalId === "dev.lead")!.claudeRemoteControl).toBe(true);
+    expect(nodes.find(n => n.logicalId === "dev.worker")!.claudeRemoteControl).toBe(false);
+  });
+
   it("a fresh launch from the saved recipe uses the stored choice", async () => {
     const f = setup();
     const start = await f.inst.materialize(JSON.stringify(f.raw), f.root);

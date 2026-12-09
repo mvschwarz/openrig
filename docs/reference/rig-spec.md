@@ -1966,6 +1966,7 @@ members:
   settings keeps the value it started with. `rig export` and `rig fork` carry the stored value. Applying a spec that
   leaves the key out clears a stored value.
 
+### Seat pool (`pool`)
 
 A `pool` block on a member makes that member the model of a seat pool: extra agents cloned from it, added when its
 work waits and drained when they sit idle.
