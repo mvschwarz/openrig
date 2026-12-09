@@ -105,7 +105,7 @@ import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
 import { physicalSessionName, SessionRegistry } from "./session-registry.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
-import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
+import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
@@ -9748,7 +9748,7 @@ export class QueueRepository {
       needsInput: activity?.needsInput.count,
       needsInputReason: activity?.needsInput.reason,
       backgroundWork: activity?.backgroundWork ?? null,
-      compaction: readPickupCompaction(this.compactionReader, row.destination_session),
+      compaction: isTerminalPickupState(row.state) ? null : readPickupCompaction(this.compactionReader, row.destination_session),
       // Under any of the owner's names, as the hosted check-in status reads it.
       inboxCheckInAt: () => { const checkIn = this.lastInboxCheckIn(row.destination_session); return checkIn.state === "seen" ? checkIn.at : null; },
       claimedAt: row.claimed_at,
