@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runningShippedContextPacksRoot, runningShippedSpecsRoot } from "./builtin-startup-files.js";
+import { homedir, tmpdir } from "node:os";
 
 export interface RestoreReadContext {
   openrigHome: string | null | undefined;
@@ -17,6 +18,8 @@ export interface RestoreReadContext {
   topologyRoot?: string | null;
   /** `context.root`: the context library (with its `system` folder) whose packs the restore's world profile serves. */
   contextRoot?: string | null;
+  /** User home of the selected pane, distinct from provider account/config homes. */
+  userHome?: string;
 }
 
 /** The settings a launch passes so the restore can read the files they name. */
@@ -58,10 +61,28 @@ function chainFileReads(context: RestoreReadContext): string[] {
 /** A preparation attempt's map, and the RESTORED note a restore writes beside it, which the next restore reads. */
 const attemptFiles = (folder: string) => [`${folder}/*/RESTORE-MAP.md`, `${folder}/*/RESTORED-*.md`];
 
-/** The configured extra instruction file as the restore request names it: trimmed, or none when blank. The enforcer's
+/** The configured extra instruction file as the restore request names it: home prefixes expanded, or none when blank. The enforcer's
  *  resolver reads the setting through this too, so the grant and the request name the same file. */
-export function postCompactExtraSetting(value: string | null | undefined): string | null {
-  return value?.trim() || null;
+export function postCompactExtraSetting(value: string | null | undefined, openrigHome?: string | null, userHome = homedir()): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  for (const [prefix, base] of [["~", userHome], ["${OPENRIG_HOME}", openrigHome], ["$OPENRIG_HOME", openrigHome]] as const) {
+    if (base && (trimmed.startsWith(`${prefix}/`) || (process.platform === "win32" && trimmed.startsWith(`${prefix}\\`)))) {
+      return path.join(base, trimmed.slice(prefix.length + 1));
+    }
+  }
+  return trimmed;
+}
+
+/** Read only the selected session's OS user-home variable. Old transports or
+ * unavailable/invalid observations retain the caller's ordinary home default. */
+export async function restoreSessionUserHome(terminal: { getSessionEnv?: (session: string, key: string) => Promise<string | undefined> }, session: string): Promise<string | undefined> {
+  try {
+    const value = await terminal.getSessionEnv?.(session, process.platform === "win32" ? "USERPROFILE" : "HOME");
+    if (value && !/[\0\r\n]/.test(value) && path.isAbsolute(value)
+      && (process.platform !== "win32" || /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+(?:\\|$))/.test(value))) return value;
+  } catch { /* The observation is optional on legacy transports. */ }
+  return undefined;
 }
 
 /** Where Claude's PreCompact hook writes restore packets: the OpenRig home's runtime folder, created owner-only.
@@ -98,7 +119,7 @@ export function compactionPacketLaunchEnv(args: readonly string[], context: { op
 /** Where restore packets went by default before they moved into the OpenRig home. With no OPENRIG_COMPACTION_OUT_ROOT, a
  *  seat whose restore marker still names a packet there keeps reading its own packet's files without a new approval; an
  *  explicit root was used before as it is now. */
-const PREVIOUS_PACKET_ROOT = "/tmp/claude-compaction-restore";
+const PREVIOUS_PACKET_ROOT = process.platform === "win32" ? path.join(tmpdir(), "claude-compaction-restore") : "/tmp/claude-compaction-restore";
 
 // These are permission patterns, not shell arguments. Keep literal path components
 // literal; the attempt/timestamp segment and the packaged Markdown subtree below are wildcards.
@@ -146,7 +167,7 @@ export function withManagedRestoreReads(args: string[], context: RestoreReadCont
 export function managedRestoreReadRules(context: RestoreReadContext): string[] {
   if (!context.openrigHome) return [];
   const seat = context.session.replace(/[^a-zA-Z0-9_.@-]/g, "_");
-  const extra = postCompactExtraSetting(context.extraInstructionFile);
+  const extra = postCompactExtraSetting(context.extraInstructionFile, context.openrigHome, context.userHome);
   const files = [
     // A restore map may name its original installed role file, else the restore stops at a native Read prompt. Read the
     // package's own Markdown specs, the root seats' role paths are re-anchored to (runningShippedSpecsRoot), without moving

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { accountLabelProblem, claudeSeatTokenFileProblem, claudeSeatTokenRefProblem } from "../claude-seat-token.js";
 import { shellWord } from "../../adapters/shell-quote.js";
-import { authList, resolveCodexHome, validateProfileName } from "../codex-auth.js";
+import { authList, codexAuthFileMode, resolveCodexHome, validateProfileName } from "../codex-auth.js";
 import { ProviderAccountAssignmentsRepository } from "./provider-account-assignments.js";
 
 // #3625 (slice 1): the accounts this daemon knows by the operator's label, each with a reference that is local to this
@@ -96,9 +96,10 @@ export function accountRefProblem(input: AccountRefInput): { code: "invalid_refe
   // rig auth switch copies only a 0600 saved login, so a looser one would be refused when it's used. authList has already
   // refused a symlink or hard link here, so this looks at the saved file itself, without reading it.
   const saved = path.join(resolveCodexHome({ CODEX_HOME: input.codexHome }).profileDir, `${input.login}.json`);
-  let savedMode: number;
-  try { savedMode = fs.lstatSync(saved).mode & 0o777; } catch { return unusable(`the saved login ${saved} doesn't exist`); }
-  if (savedMode !== 0o600) return unusable(`the saved login ${saved} must be private (0600), and it is ${savedMode.toString(8).padStart(4, "0")}`);
+  const savedMode = codexAuthFileMode(saved);
+  if (savedMode === null) return unusable(`the saved login ${saved} doesn't exist`);
+  if (savedMode === "unsafe") return unusable(`owner-only Windows access could not be verified for the saved login ${saved}`);
+  if (savedMode !== "600") return unusable(`the saved login ${saved} must be private (0600), and it is ${savedMode.padStart(4, "0")}`);
   return null;
 }
 
@@ -108,6 +109,10 @@ export function accountRefWarnings(input: AccountRefInput): string[] | { problem
   if (input.provider !== "claude" || !("tokenFile" in input)) return [];
   let mode: number;
   try { mode = fs.statSync(input.tokenFile).mode & 0o777; } catch { return { problem: `the token file ${input.tokenFile} doesn't exist` }; }
+  if (process.platform === "win32") {
+    return codexAuthFileMode(input.tokenFile) === "600" ? []
+      : [`owner-only Windows access could not be verified for the token file ${input.tokenFile}`];
+  }
   return (mode & 0o044) !== 0
     ? [`the token file ${input.tokenFile} can be read by group or others (mode ${mode.toString(8).padStart(4, "0")}); 0600 or 0400 is recommended`] : [];
 }

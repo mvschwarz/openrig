@@ -2,7 +2,7 @@ import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
-import { join as pathJoin, isAbsolute as pathIsAbsolute, dirname as pathDirname, resolve as pathResolve } from "node:path";
+import { basename as pathBaseName, join as pathJoin, isAbsolute as pathIsAbsolute, dirname as pathDirname, resolve as pathResolve } from "node:path";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
 import { randomUUID } from "node:crypto";
 import type { ComposerSnapshot } from "../domain/composer-prompts.js";
@@ -13,6 +13,9 @@ import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
 import { isTmuxCredentialEnvKey, withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { addSeatRuntimeDir, seatRuntimeDir } from "../domain/seat-runtime-dir.js";
 import type { TmuxControlExec } from "./tmux-control.js";
+import { isStagedSendName, SEND_SCRIPT_PREFIX, SEND_SCRIPT_SUFFIX } from "./staged-send-name.js";
+import { readPlatformEnv } from "../domain/platform-env.js";
+import { tmuxSessionNameFormat } from "./tmux-format.js";
 import { exactTarget, tmuxOnDaemonServer } from "./tmux-server.js";
 import { TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS, TMUX_SERVER_SESSION_BUS } from "../tmux-server-start.js";
 import { SEAT_SCOPE_SLICE, rigSeatSlice } from "./seat-slice.js";
@@ -45,7 +48,7 @@ export function decodeTmux34Option(value: string, serverVersion: string): string
     : value;
 }
 
-interface TmuxShellCommandOptions {
+export interface TmuxShellCommandOptions {
   /** Pi can send commands within the terminal byte bound directly. */
   stageIfLong?: boolean;
   /** A staged single-executable runner must replace the staging shell. */
@@ -66,7 +69,9 @@ interface TmuxShellCommandOptions {
  * Windows/psmux no POSIX quoting or `/dev/null` redirections to depend on.
  * When absent every method uses the legacy shell-string path unchanged.
  */
-export type ArgvExecFn = (argv: string[]) => Promise<string>;
+export type ArgvExecFn = ((argv: string[], options?: { env?: Readonly<Record<string,string|undefined>> }) => Promise<string>) & {
+  supportsEnvironment?: true;
+};
 
 /**
  * Injectable file/buffer operations for terminal payloads and launch environments.
@@ -84,16 +89,11 @@ export interface TmuxFileOps {
 
 // One source for the staged script's name: the generator (defaultTmuxFileOps) and the matcher
 // (isStagedSendScriptPath) are both built from it.
-const SEND_SCRIPT_PREFIX = "openrig-tmux-send-";
-const SEND_SCRIPT_SUFFIX = ".txt";
-const SEND_SCRIPT_NAME = new RegExp(
-  `^${SEND_SCRIPT_PREFIX}\\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}${SEND_SCRIPT_SUFFIX.replace(".", "\\.")}$`,
-);
 
 /** Whether `path` names a launch script sendShellCommand staged (an absolute path with the name
  *  defaultTmuxFileOps gives it). The script removes itself first, so this is a name check only. */
 export function isStagedSendScriptPath(path: string): boolean {
-  return path.startsWith("/") && SEND_SCRIPT_NAME.test(path.split("/").pop() ?? "");
+  return pathIsAbsolute(path) && isStagedSendName(pathBaseName(path));
 }
 
 /** Where the files tmux and a pane's shell later read or run (launch scripts, environment files, buffers) are staged:
@@ -257,7 +257,7 @@ const WINDOW_FORMAT = [
 // tmux 3.3a replaces tabs with underscores, so tab-delimited rows become
 // unparseable on those versions. EVERY adapter-owned format uses the printable
 // delimiter instead.
-const PANE_FORMAT = [
+export const PANE_FORMAT = [
   "#{pane_id}",
   "#{pane_index}",
   "#{pane_current_path}",
@@ -276,14 +276,14 @@ const CURSOR_FORMAT = [
   "#{pane_height}",
 ].join(TMUX_FIELD_SEPARATOR);
 
-function isNoServerError(err: unknown): boolean {
+export function isNoServerError(err: unknown): boolean {
   const error = tmuxReportedError(err);
   return error instanceof Error && probeShowsNoServer({ state: "transport_unavailable", cause: error.message });
 }
 
 /** The error tmux reported, without the stdout an exec error carries: in a chain that stdout is the earlier panes'
  *  text, which an agent controls. Errors that kept no stderr classify on their message. */
-function tmuxReportedError(err: unknown): unknown {
+export function tmuxReportedError(err: unknown): unknown {
   const stderr = (err as { execStderr?: unknown } | null)?.execStderr;
   return typeof stderr === "string" ? new Error(stderr) : err;
 }
@@ -297,7 +297,7 @@ function isServerMissingError(err: unknown): boolean {
   return isNoServerError(said) || isTmuxTransportAbsentError(said);
 }
 
-function isSessionAbsenceError(err: unknown): boolean {
+export function isSessionAbsenceError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const msg = tmuxDiagnosticStart(err.message).toLowerCase();
   return /^(?:session not found|can't find session|no current target|no sessions?)\b/.test(msg);
@@ -321,7 +321,7 @@ function isWindowAbsenceError(err: unknown): boolean {
 // transport_unavailable — session existence NOT determined, never absence;
 // only Reconciler elects to treat that state as detachable, at its own
 // cold-start call site (OPR.0.5.4.2). Permission errors must remain rethrown.
-function isTmuxTransportAbsentError(err: unknown): boolean {
+export function isTmuxTransportAbsentError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const msg = err.message;
   // Fail-closed: never classify a permission/authorization failure as absence.
@@ -341,7 +341,7 @@ function isTmuxTransportAbsentError(err: unknown): boolean {
   return false;
 }
 
-function classifyWriteError(err: unknown): TmuxResult {
+export function classifyWriteError(err: unknown): TmuxResult {
   if (err instanceof DeliveryGuardError) return { ok: false, code: err.code, message: err.message, ...(err.inputReadFailure ? { inputReadFailure: err.inputReadFailure } : {}) };
   if (!(err instanceof Error)) {
     return { ok: false, code: "unknown", message: String(err) };
@@ -403,7 +403,7 @@ export interface PaneCapture { text: string | null; capturedAt: Date; /** The li
  *  fails and is split in half. */
 export const CAPTURE_BATCH = 24;
 
-function shellQuote(s: string): string {
+export function shellQuote(s: string): string {
   // Replace each ' with '"'"' (end quote, double-quote the apostrophe, resume quote)
   return "'" + s.replace(/'/g, "'\"'\"'") + "'";
 }
@@ -498,7 +498,7 @@ function parseWindowLine(line: string): TmuxWindow | null {
   };
 }
 
-function parsePaneLine(line: string): TmuxPane | null {
+export function parsePaneLine(line: string): TmuxPane | null {
   const parts = line.split(TMUX_FIELD_SEPARATOR);
   if (parts.length < 6) return null;
   const index = parseInt(parts[1]!, 10);
@@ -515,9 +515,9 @@ function parsePaneLine(line: string): TmuxPane | null {
   };
 }
 
-function parseLines<T>(output: string, parser: (line: string) => T | null): T[] {
+export function parseLines<T>(output: string, parser: (line: string) => T | null): T[] {
   return output
-    .split("\n")
+    .split(/\r?\n/)
     .filter((line) => line.trim() !== "")
     .map(parser)
     .filter((result): result is T => result !== null);
@@ -1335,7 +1335,7 @@ export class TmuxAdapter {
    * Keep the configured default-command and default-shell lookup, including rc functions.
    */
   private async scopedLaunchCommand(seatEnv: Record<string, string>, command?: string, warnings: string[] = [],
-    limitsMode: ProcessLimitsMode = "fresh", notices?: ScopeNotices): Promise<string[] | null> {
+    limitsMode: ProcessLimitsMode = "fresh", notices?: ScopeNotices, staged?: (file: string, recoveryEnv?: Record<string,string>) => void): Promise<string[] | null> {
     // #3253: a seat with a limit gets its scope. Where it can't: a fresh launch is not started and says why; a recovery
     // goes ahead without it, with a structured warning, and the request stays stored.
     const lookup = seatEnv.OPENRIG_NODE_ID ? this.seatLimitsLookup(seatEnv.OPENRIG_NODE_ID) : undefined;
@@ -1384,12 +1384,16 @@ export class TmuxAdapter {
     }
     try {
       if (policy instanceof Error) throw policy;
-      if (process.platform === "win32") throw new Error("POSIX launch boundary unavailable");
+      // A native Windows multiplexer supplies its own launch boundary (PsmuxAdapter).
+      const nativeLaunch = process.platform === "win32" ? this.nativeScopedLaunch?.bind(this) : undefined;
+      if (process.platform === "win32" && !nativeLaunch) throw new Error("POSIX launch boundary unavailable");
       let shell = await this.getDefaultShell();
       // tmux reads these options from a running server. The first seat on a new server starts the empty server here,
       // as a first start does, so it gets the same scoped environment as every later seat (#2041).
       if (!shell && (await this.startServer()).ok) shell = await this.getDefaultShell();
       if (!shell) throw new Error("Default shell unavailable");
+      // Stock psmux aliases default-command to default-shell, which already carries its startup arguments.
+      if (command === undefined && nativeLaunch) command = "";
       if (command === undefined) {
         command = (await this.run(["tmux", "show-options", "-gv", "default-command"])).replace(/\r?\n$/, "");
         // The server, not the connecting client, formats option output. If its version is unavailable,
@@ -1410,6 +1414,7 @@ export class TmuxAdapter {
       // A seat's own value (its env:, a one-off name, or a name in update-environment) wins over the runtime directory.
       const selected: Record<string, string | undefined> = { ...baseline, ...seatEnv };
       addSeatRuntimeDir(selected, policy.runtimeDir);
+      if (nativeLaunch) return await nativeLaunch(shell, command, selected, staged);
       const values = Object.entries(selected)
         .filter((entry): entry is [string,string] => entry[1] !== undefined && !["TMUX", "TMUX_PANE", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "SHELL"].includes(entry[0]))
         .map(([key,value]) => {
@@ -1599,16 +1604,25 @@ export class TmuxAdapter {
     try { this.serverObserver?.(observation, startedIn); } catch { /* reporting only */ }
   }
 
+  protected async discardUnstartedScopedBootstrap(file: string | undefined, error: unknown, duplicateSession = false): Promise<void> {
+    if (!file || !(error instanceof Error)) return;
+    const notStarted = (error as NodeJS.ErrnoException).syscall?.startsWith("spawn")
+      || (duplicateSession && error.message.includes("duplicate session"));
+    // A timeout or transport failure may have launched the consumer. Retain
+    // its file; only positive no-start evidence releases this owned bootstrap.
+    if (notStarted) await this.fileOps.unlink(file).catch(() => {});
+  }
+
   private inputGuard?: SeatDeliveryGuard;
   get deliveryGuard(): SeatDeliveryGuard | undefined { return this.inputGuard; }
   set deliveryGuard(guard: SeatDeliveryGuard | undefined) {
     this.inputGuard = guard;
-    guard?.attachInputInspection(async (target, owned) => inspectComposerInput(await this.captureComposerSnapshot(target.pane ?? target.session), null, owned), async target => {
+    guard?.attachInputInspection(async (target, owned) => inspectComposerInput(await (target.pane ? this.captureComposerSnapshot(target.pane) : this.captureSessionComposerSnapshot(target.session)), null, owned), async target => {
       if (!target.pane) return true;
       const probe = await this.probeSession(target.session);
       if (probe.state === "absent") return true;
       if (probe.state !== "present") return false;
-      const panes = await this.listPanes(target.session);
+      const panes = await this.listSessionPanes(target.session);
       return panes.length === 1 && panes[0]!.id === target.pane && await this.isPaneDead(target.pane);
     }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session));
   }
@@ -1634,8 +1648,8 @@ export class TmuxAdapter {
     }
     return latest;
   }
-  private readonly freshProbes = new Map<string, string>();
-  private readonly freshManaged = new Map<string, {nodeId: string; pane: string}>();
+  protected readonly freshProbes = new Map<string, string>();
+  protected readonly freshManaged = new Map<string, {nodeId: string; pane: string}>();
 
   /** Only the private metadata probe uses this door. Success proves allocation,
    * never authority over a pre-existing or registry-managed target. */
@@ -1646,7 +1660,7 @@ export class TmuxAdapter {
     let created: { id: string; at: string } | null;
     try {
       await this.startServerBeforeImplicitStart();
-      const out = await this.exec(this.onServer(`tmux new-session -d -P -F ${shellQuote("#{session_id} #{session_created}")} -s ${shellQuote(name)}${cwd != null ? ` -c ${shellQuote(cwd)}` : ""}`));
+      const out = await this.newProbeSession(name, cwd);
       const match = /^(\$\d+) (\d+)$/.exec(out.trim());
       created = match ? { id: match[1]!, at: match[2]! } : null;
     } catch (err) {
@@ -1655,7 +1669,7 @@ export class TmuxAdapter {
     let message = "New probe pane could not be established; no input written.";
     let pane: string | null = null;
     try {
-      const panes = await this.listPanes(name);
+      const panes = await this.listSessionPanes(name);
       pane = panes.length === 1 ? panes[0]!.id : null;
       // #188: a fresh tmux server reuses pane ids, so a stale seat binding can name the new pane. That
       // probe could not be cleaned up safely later, so it is not used.
@@ -1674,9 +1688,14 @@ export class TmuxAdapter {
     return { ok: false, code: "guard_target_unknown", message };
   }
 
+  /** The probe's create; prints its session id and creation time. */
+  protected async newProbeSession(name: string, cwd?: string): Promise<string> {
+    return this.exec(this.onServer(`tmux new-session -d -P -F ${shellQuote("#{session_id} #{session_created}")} -s ${shellQuote(name)}${cwd != null ? ` -c ${shellQuote(cwd)}` : ""}`));
+  }
+
   /** #188: kill the session this adapter created only while its id still names that session. tmux checks
    *  the name and creation time and kills in one command, so a later server that reuses the id is safe. */
-  private async removeCreatedSession(name: string, created: { id: string; at: string }): Promise<TmuxResult> {
+  protected async removeCreatedSession(name: string, created: { id: string; at: string }): Promise<TmuxResult> {
     const same = `#{&&:#{==:#{session_name},${name}},#{==:#{session_created},${created.at}}}`;
     try {
       const out = await this.exec(this.onServer(`tmux if-shell -F -t ${shellQuote(created.id)} ${shellQuote(same)} ${shellQuote(`kill-session -t '${created.id}'`)} ${shellQuote("display-message -p kept")}`));
@@ -1687,13 +1706,13 @@ export class TmuxAdapter {
     }
   }
 
-  private async guardedInput(target: string, write: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
+  protected async guardedInput(target: string, write: (pane: string, beforeWrite: () => void, nodeId?: string) => Promise<TmuxResult>, allowAbsent = false, inputKind: "control" | "text" | "keys" | "respawn" = "control"): Promise<TmuxResult> {
     const guard = this.deliveryGuard;
     if (!guard) return write(target, () => {});
     try {
       const probePane = this.freshProbes.get(target);
       if (probePane && !guard.maybeTarget(target)) {
-        const panes = await this.listPanes(target);
+        const panes = target === probePane ? await this.listPanes(target) : await this.listSessionPanes(target);
         if (panes.length !== 1 || panes[0]!.id !== probePane) throw new Error("Private probe target changed; no input written.");
         // Awaited so a refusal inside the write (#188: the probe kill) returns as a result, not a throw.
         return await write(probePane, () => {});
@@ -1704,7 +1723,7 @@ export class TmuxAdapter {
         const bound = guard.target(identity);
         const fresh = created?.nodeId === bound.nodeId && guard.ownsLifecycle(bound.nodeId);
         let panes: TmuxPane[];
-        try { panes = await this.listPanes(fresh ? target : bound.session); }
+        try { panes = await this.listSessionPanes(fresh ? target : bound.session); }
         catch (error) {
           guard.checkInput(identity);
           const result = classifyWriteError(error);
@@ -1756,13 +1775,29 @@ export class TmuxAdapter {
   }
 
   constructor(
-    private exec: ExecFn,
-    private fileOps: TmuxFileOps = defaultTmuxFileOps(),
-    private argvExec?: ArgvExecFn,
+    protected exec: ExecFn,
+    protected fileOps: TmuxFileOps = defaultTmuxFileOps(),
+    protected argvExec?: ArgvExecFn,
     serverArgs: readonly string[] = [],
   ) { this.serverArgs = [...serverArgs]; }
 
-  private readonly serverArgs: readonly string[];
+  protected readonly serverArgs: readonly string[];
+
+  /** Whether one listing of every pane is unambiguous (pane ids are server-global). */
+  get supportsPaneProcessBatch(): boolean { return true; }
+
+  /** A native host's own launch boundary, used on Windows instead of the POSIX scope (PsmuxAdapter). */
+  protected nativeScopedLaunch?(shell: string, command: string, selected: Record<string, string | undefined>,
+    staged?: (file: string, recoveryEnv?: Record<string, string>) => void): Promise<string[]>;
+
+  /** A session-named command whose name must not be parsed as target syntax. */
+  protected runNamedSession(argv: string[], _name: string, legacy?: string, _pane = false, _windowIndex?: number): Promise<string> {
+    return this.run(argv, legacy);
+  }
+
+  /** The logical name of a session name the server reported. */
+  protected async observedSessionName(name: string): Promise<string> { return name; }
+
   /** #2710: the "no scope tried" reason is logged once per adapter, not at every server start. */
   private scopeSkipLogged = false;
   /** #3253: a server start in progress, so concurrent callers wait for it, the global environment's bus included. */
@@ -1778,6 +1813,9 @@ export class TmuxAdapter {
     return this.serverArgs.length ? `tmux ${posixJoinArgv([...this.serverArgs])}${command.slice(4)}` : command;
   }
 
+  /** Whether pane commands run in the native Windows multiplexer. */
+  get isNativeWindows(): boolean { return false; }
+
   /**
    * Run a multiplexer command. `argv` is what is EXECUTED on both paths:
    * elements are verbatim (no quoting layer) when argvExec is wired;
@@ -1787,7 +1825,7 @@ export class TmuxAdapter {
    * differently (the `-F "..."` double-quoted formats); pass it ONLY to
    * preserve an exact legacy string, never to smuggle new semantics.
    */
-  private async run(argv: string[], legacy?: string): Promise<string> {
+  protected async run(argv: string[], legacy?: string, _scope?: string): Promise<string> {
     const targeted = this.serverArgs.length ? [argv[0]!, ...this.serverArgs, ...argv.slice(1)] : argv;
     if (this.argvExec) return this.argvExec(targeted);
     return this.exec(legacy ? this.onServer(legacy) : posixJoinArgv(targeted));
@@ -1797,7 +1835,7 @@ export class TmuxAdapter {
    * Values stay in tmux's session environment, including for later panes. No global mutation.
    * A failed/uncertain call retains its private file: it may not have been consumed yet.
    */
-  private async runEnvironmentCommand(argv: string[], legacy?: string, startServer = false): Promise<string> {
+  protected async runEnvironmentCommand(argv: string[], legacy?: string, startServer = false, _scopedLaunch = false): Promise<string> {
     const body = (legacy ?? posixJoinArgv(argv)).slice("tmux ".length) + "\n";
     // #3253: on Linux, a launch that may start the server waits for a start under way, which gives the panes the session
     // bus back before it settles: a pane made before that would keep the unusable address for its whole life. Checked
@@ -1844,7 +1882,7 @@ export class TmuxAdapter {
     return this.serverStarting;
   }
 
-  private async startServerOnce(): Promise<TmuxResult> {
+  protected async startServerOnce(): Promise<TmuxResult> {
     const probeName = `openrig-startup-${randomUUID()}`;
     const serverUp = async () => (await this.probeSession(probeName)).state !== "transport_unavailable";
     const awaitServer = async () => {
@@ -1979,7 +2017,7 @@ export class TmuxAdapter {
       const output = await this.run(["tmux", "list-sessions", "-F", SESSION_FORMAT],
         `tmux list-sessions -F "${SESSION_FORMAT}"`);
       this.noteServer({ reachable: true }, startedIn);
-      return parseLines(output, parseSessionLine);
+      return await Promise.all(parseLines(output, parseSessionLine).map(async session => ({ ...session, name: await this.observedSessionName(session.name) })));
     } catch (err) {
       // Classified from what tmux reported (its stderr when the exec kept it), as probeSession does: the wrapper's
       // "Command failed:" line and stdout never decide it. Unknown and permission errors still throw the original.
@@ -2006,17 +2044,31 @@ export class TmuxAdapter {
     }
   }
 
-  async listPanes(target: string, allWindows = false): Promise<TmuxPane[]> {
+  async listSessionWindows(name: string): Promise<TmuxWindow[]> {
+    const target = "=" + name;
+    const output = await this.runNamedSession(["tmux", "list-windows", "-t", target, "-F", WINDOW_FORMAT], name,
+      `tmux list-windows -t ${shellQuote(target)} -F "${WINDOW_FORMAT}"`);
+    return parseLines(output, parseWindowLine);
+  }
+
+  /** Session identity is explicit, including native names containing target punctuation. */
+  async listSessionPanes(name: string, allWindows = false, windowIndex?: number): Promise<TmuxPane[]> {
+    if (windowIndex !== undefined && (!Number.isSafeInteger(windowIndex) || windowIndex < 0)) throw new Error("Invalid window index");
+    return this.listPanes(name, allWindows, true, windowIndex);
+  }
+
+  async listPanes(target: string, allWindows = false, literalSessionName = false, windowIndex?: number): Promise<TmuxPane[]> {
     // Callers name a session (optionally with a window), or an immutable tmux
     // id. Exact session matching prevents observing a prefix neighbor's pane.
     // A bare leading '=' belongs to the literal session name. Only qualified
     // targets already carry tmux's encoded exact-match syntax.
     const namedTarget = target.includes(":") && target.startsWith("=") ? target : `=${target}`;
-    const exactTarget = /^[%$@]\d+$/.test(target) ? target
+    const exactTarget = literalSessionName ? `=${target}:${windowIndex ?? ""}` : /^[%$@]\d+$/.test(target) ? target
       : namedTarget.includes(":") ? namedTarget : `${namedTarget}:`;
     try {
-      const output = await this.run(["tmux", "list-panes", ...(allWindows ? ["-s"] : []), "-t", exactTarget, "-F", PANE_FORMAT],
-        `tmux list-panes ${allWindows ? "-s " : ""}-t ${shellQuote(exactTarget)} -F "${PANE_FORMAT}"`);
+      const argv = ["tmux", "list-panes", ...(allWindows ? ["-s"] : []), "-t", exactTarget, "-F", PANE_FORMAT];
+      const legacy = `tmux list-panes ${allWindows ? "-s " : ""}-t ${shellQuote(exactTarget)} -F "${PANE_FORMAT}"`;
+      const output = literalSessionName ? await this.runNamedSession(argv, target, legacy, true, windowIndex) : await this.run(argv, legacy);
       return parseLines(output, parsePaneLine);
     } catch (err) {
       if (isNoServerError(err) || isTmuxTransportAbsentError(err)) return [];
@@ -2055,7 +2107,7 @@ export class TmuxAdapter {
       // tab delimiters are malformed across tmux versions.
       // The exact name (never a prefix lookup), with a final ":" so tmux doesn't split it at a "." (see exactTarget).
       const target = `=${name}:`;
-      await this.run(["tmux", "has-session", "-t", target],
+      await this.runNamedSession(["tmux", "has-session", "-t", target], name,
         `tmux has-session -t ${shellQuote(target)}`);
       this.noteServer({ reachable: true }, startedIn);
       return { state: "present" }; // exit 0 = session exists
@@ -2122,18 +2174,35 @@ export class TmuxAdapter {
     return probe.state === "present";
   }
 
-  async createSession(name: string, cwd?: string, env?: Record<string, string>,
-    launchOpts?: { processLimitsMode?: ProcessLimitsMode }): Promise<TmuxResult> {
-    if (this.deliveryGuard && (!env?.OPENRIG_NODE_ID || !this.deliveryGuard.ownsLifecycle(env.OPENRIG_NODE_ID))) {
+  /** An unmanaged CLI watcher: literal child argv, with a creation receipt and native name binding. */
+  async createDetachedCommandSession(name: string, command: readonly string[]): Promise<string> {
+    if (this.deliveryGuard) throw new Error("Unmanaged command launch is unavailable on a guarded runtime adapter");
+    if (!name || !command[0] || [name, ...command].some(word => word.includes("\0"))) throw new Error("Invalid terminal command argv");
+    const output = await this.newDetachedCommandSession(name, command);
+    const receipt = /^(\$\d+) (\d+)$/.exec(output.trim());
+    if (!receipt) throw new Error("Terminal command creation was not confirmed; any created session was retained");
+    return receipt[1]!;
+  }
+
+  /** The watcher's create; prints its session id and creation time. */
+  protected newDetachedCommandSession(name: string, command: readonly string[]): Promise<string> {
+    return this.run(["tmux", "new-session", "-d", "-P", "-F", "#{session_id} #{session_created}",
+      "-s", escapeTmuxCommandSeparator(tmuxSessionNameFormat(name)), ...command.map(escapeTmuxCommandSeparator)]);
+  }
+
+  async createSession(name: string, cwd?: string, env?: Record<string, string>, launchOpts?: { processLimitsMode?: ProcessLimitsMode }): Promise<TmuxResult> {
+    const launchEnv = env === undefined ? undefined : { ...env };
+    const nodeId = readPlatformEnv(launchEnv ?? {}, "OPENRIG_NODE_ID", this.isNativeWindows ? "win32" : "linux");
+    if (this.deliveryGuard && (!nodeId || !this.deliveryGuard.ownsLifecycle(nodeId))) {
       return { ok: false, code: "guard_lease_required", message: "Managed launch requires a lifecycle lease before terminal creation." };
     }
-    const result = await this.createSessionUnchecked(name, cwd, env, launchOpts);
-    if (result.ok && this.deliveryGuard && env?.OPENRIG_NODE_ID) {
+    const result = await this.createSessionUnchecked(name, cwd, launchEnv, launchOpts);
+    if (result.ok && this.deliveryGuard && nodeId) {
       try {
-        const panes = await this.listPanes(name);
+        const panes = await this.listSessionPanes(name);
         if (panes.length === 1) {
-          this.deliveryGuard.noteFreshLifecyclePane(env.OPENRIG_NODE_ID, panes[0]!.id);
-          this.freshManaged.set(name, {nodeId: env.OPENRIG_NODE_ID, pane: panes[0]!.id});
+          this.deliveryGuard.noteFreshLifecyclePane(nodeId, panes[0]!.id);
+          this.freshManaged.set(name, {nodeId, pane: panes[0]!.id});
         }
       } catch { /* no fresh pane proof: subsequent writes remain refused */ }
     }
@@ -2156,8 +2225,8 @@ export class TmuxAdapter {
         throw new Error("A runtime switch exchange requires the seat's lifecycle lease and its own staging pane.");
       }
       if (!/^%\d+$/.test(input.canonicalPane) || !/^%\d+$/.test(input.stagedPane)) throw new Error("Exact pane ids are required.");
-      const canonical = await this.listPanes(input.canonicalSession, input.restoreClaudeFork);
-      const staged = await this.listPanes(input.stagingSession, input.restoreClaudeFork);
+      const canonical = await this.listSessionPanes(input.canonicalSession, input.restoreClaudeFork);
+      const staged = await this.listSessionPanes(input.stagingSession, input.restoreClaudeFork);
       // Recovery already knows the exact exchanged pane. Selection can change after the original swap.
       const canonicalMatches = input.restoreClaudeFork
         ? canonical.some(pane => pane.id === input.canonicalPane) && !canonical.some(pane => pane.id === input.stagedPane)
@@ -2195,9 +2264,9 @@ export class TmuxAdapter {
     try {
       if (this.deliveryGuard && !this.deliveryGuard.ownsLifecycle(input.nodeId)) throw new Error("Runtime switch recovery requires the seat's lifecycle lease.");
       if (this.deliveryGuard?.maybeTarget(input.stagingSession)) throw new Error("The staging session is now another seat's; nothing was touched.");
-      const panes = await this.listPanes(input.stagingSession);
+      const panes = await this.listSessionPanes(input.stagingSession);
       const generation = await this.getSessionEnv(input.stagingSession, "OPENRIG_OCCUPANT_GENERATION");
-      if ((await this.listWindows(input.stagingSession)).length !== 1 || panes.length !== 1 || panes[0]!.id !== input.pane
+      if ((await this.listSessionWindows(input.stagingSession)).length !== 1 || panes.length !== 1 || panes[0]!.id !== input.pane
         || await this.getSessionEnv(input.stagingSession, "OPENRIG_NODE_ID") !== input.nodeId
         || !generation || !input.generations.includes(generation)) {
         throw new Error("The staging session's identity changed; nothing was touched.");
@@ -2230,23 +2299,27 @@ export class TmuxAdapter {
     // An empty per-session value prevents the tmux server's inherited values
     // from pinning an old policy over config.json inside a newly launched seat.
     // Explicit seat settings remain authoritative.
-    const seatEnv = {
+    const seatEnv: Record<string,string> = {
       OPENRIG_TRANSCRIPTS_LINES: "",
       OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS: "",
       ...env,
     };
-    const argv = ["tmux", "new-session", "-d", "-s", name];
-    if (cwd != null) argv.push("-c", cwd);
-    for (const [k, v] of Object.entries(seatEnv)) argv.push("-e", `${k}=${v}`);
-    const legacyParts = ["tmux", "new-session", "-d", "-s", tmuxConfigQuote(name)];
-    if (cwd != null) legacyParts.push("-c", tmuxConfigQuote(cwd));
-    for (const [k, v] of Object.entries(seatEnv)) legacyParts.push("-e", tmuxConfigQuote(`${k}=${v}`));
     const warnings: string[] = [];
-    let scopedCommand: string[] | null;
+    let bootstrap: string | undefined;
     const notices: ScopeNotices = { ...(launchOpts?.failedStart ? { failedStart: launchOpts.failedStart } : {}),
       ...(launchOpts?.groupingFailed ? { groupingFailed: launchOpts.groupingFailed } : {}) };
-    try { scopedCommand = await this.scopedLaunchCommand(seatEnv, undefined, warnings, launchOpts?.processLimitsMode, notices); }
-    catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
+    let scopedCommand: string[] | null;
+    try {
+      scopedCommand = await this.scopedLaunchCommand(seatEnv, undefined, warnings, launchOpts?.processLimitsMode, notices,
+        (file, recoveryEnv) => { bootstrap = file; Object.assign(seatEnv,recoveryEnv); });
+    } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
+    const transportEnv = this.launchTransportEnv(seatEnv, !!scopedCommand);
+    const argv = ["tmux", "new-session", "-d", "-s", name];
+    if (cwd != null) argv.push("-c", cwd);
+    for (const [k, v] of transportEnv) argv.push("-e", `${k}=${v}`);
+    const legacyParts = ["tmux", "new-session", "-d", "-s", tmuxConfigQuote(name)];
+    if (cwd != null) legacyParts.push("-c", tmuxConfigQuote(cwd));
+    for (const [k, v] of transportEnv) legacyParts.push("-e", tmuxConfigQuote(`${k}=${v}`));
     // The pane new-session itself made: an after-new-session hook may select another window. A capped launch also
     // prints, from the same command, the session it made and its server (pid and start time), so a refusal below
     // removes that session and no other: a server that exits and comes back reuses pane and session ids.
@@ -2256,9 +2329,10 @@ export class TmuxAdapter {
     if (scopedCommand) { argv.push(...scopedCommand); legacyParts.push(...scopedCommand.map(tmuxConfigQuote)); }
     let printed: string;
     try {
-      printed = (await this.runEnvironmentCommand(argv, legacyParts.join(" "), true)).trim();
+      printed = (await this.runEnvironmentCommand(argv, legacyParts.join(" "), true, !!scopedCommand)).trim();
     } catch (err) {
       if (notices.marker) await this.fileOps.unlink(notices.marker).catch(() => {});
+      await this.discardUnstartedScopedBootstrap(bootstrap, err, true);
       return classifyWriteError(err);
     }
     // A capped launch reads its pane and identity from the same, first, printed line (a hook may print more after it).
@@ -2326,9 +2400,9 @@ export class TmuxAdapter {
     // and restart the fresh pane so its shell starts without it. The session
     // exists either way, so a failure here is a warning, never a failed launch.
     try {
-      if (await this.excludeParentSessionEnv(exactTarget(name), Object.keys(seatEnv)) && !scopedCommand) {
+      if (await this.excludeParentSessionEnv(exactTarget(name), Object.keys(seatEnv), name) && !scopedCommand) {
         if (!/^%\d+$/.test(created)) throw new Error(`new-session reported no pane id ("${created}"), so no pane was restarted`);
-        const respawn = ["tmux", "respawn-pane", "-k", "-t", created];
+        const respawn = ["tmux", "respawn-pane", "-k", "-t", this.paneAddress(name, created)];
         if (cwd != null) respawn.push("-c", cwd);
         await this.run(respawn, posixJoinArgv(respawn));
       }
@@ -2337,6 +2411,20 @@ export class TmuxAdapter {
       return this.launched([...warnings, parentSessionEnvWarning(name, err)], notices);
     }
   }
+
+  /** The launch environment new-session carries with -e. */
+  protected launchTransportEnv(seatEnv: Record<string, string>, _scoped: boolean): [string, string][] {
+    return Object.entries(seatEnv);
+  }
+
+  /** The address of a pane a command printed for one session (its id: ids are unique on one server). */
+  protected paneAddress(_session: string, pane: string): string { return pane; }
+
+  /** The host's own name for a session; a command given it must run through runResolved. */
+  protected async resolvedSessionName(name: string): Promise<string> { return name; }
+
+  /** Run a command whose targets are already resolvedSessionName names. */
+  protected runResolved(argv: string[], legacy?: string): Promise<string> { return this.run(argv, legacy); }
 
   /** When new-session printed no pane: why the launch can't count as created, or null when the session is there. Only a
    *  found session keeps the launch. A positive "can't find session" says it wasn't created; a probe that couldn't reach or
@@ -2364,12 +2452,15 @@ export class TmuxAdapter {
    * values stay. Returns whether anything was marked. Throws when the global
    * environment can't be read: the caller can't tell whether the seat inherits
    * an identity, so it reports a warning (the launch still goes ahead). */
-  private async excludeParentSessionEnv(sessionTarget: string, keep: readonly string[] = []): Promise<boolean> {
+  private async excludeParentSessionEnv(sessionTarget: string, keep: readonly string[] = [], sessionName?: string): Promise<boolean> {
     const inherited = await this.globalEnvironment();
-    const keys = parentSessionEnvKeys(inherited).filter((key) => !keep.includes(key));
+    const compare = (key: string) => process.platform === "win32" ? key.toUpperCase() : key;
+    const kept = new Set(keep.map(compare));
+    const keys = parentSessionEnvKeys(inherited).filter((key) => !kept.has(compare(key)));
     for (const key of keys) {
       const argv = ["tmux", "set-environment", "-t", sessionTarget, "-r", key];
-      await this.run(argv, posixJoinArgv(argv));
+      if (sessionName !== undefined) await this.runNamedSession(argv, sessionName, posixJoinArgv(argv));
+      else await this.run(argv, posixJoinArgv(argv));
     }
     return keys.length > 0;
   }
@@ -2417,7 +2508,16 @@ export class TmuxAdapter {
     }, false, "text");
   }
 
-  private async sendTextUnchecked(target: string, text: string, beforeWrite: () => void, bracketed = true,
+  /** Launch-only repair of a recognised terminal reply before seat work (PsmuxAdapter on Windows). */
+  prepareWindowsCodexComposer?(target: string): Promise<TmuxResult>;
+
+  /** A host that delivers text to the pane's process itself (Windows console input); null uses tmux buffers. */
+  protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void,
+    _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
+    return null;
+  }
+
+  protected async sendTextUnchecked(target: string, text: string, beforeWrite: () => void, bracketed = true,
     policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult> {
     const path = this.fileOps.tmpName();
     const buffer = this.fileOps.bufferName();
@@ -2426,8 +2526,10 @@ export class TmuxAdapter {
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, policy);
+      if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
-        `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`);
+        `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);
       bufferLoaded = true;
       if (policy) await policy.beforePaste();
       beforeWrite();
@@ -2444,7 +2546,7 @@ export class TmuxAdapter {
         // resident. Best-effort delete to avoid leaking it.
         try {
           await this.run(["tmux", "delete-buffer", "-b", buffer],
-        `tmux delete-buffer -b ${shellQuote(buffer)}`);
+        `tmux delete-buffer -b ${shellQuote(buffer)}`, target);
         } catch { /* best-effort cleanup */ }
       }
       return classifyWriteError(err);
@@ -2470,12 +2572,12 @@ export class TmuxAdapter {
     // ID can also occur in detached bindings after a tmux restart; resolving it
     // again would lose the unambiguous session/node and its existing lease.
     // Each nested write still validates the lease and targets its observed pane.
-    return this.guardedInput(target, () => this.sendShellCommandUnchecked(target, command, beforeInput, options));
+    return this.guardedInput(target, pane => this.sendShellCommandUnchecked(target, command, beforeInput, options, pane));
   }
 
   /** The script sendShellCommand last staged a launch in, per target, with the line it typed to run it, kept after its
    *  shell reads it until the next launch sent to that target replaces it (or goes inline and removes it). */
-  private readonly stagedLaunches = new Map<string, { path: string; typed: string; read: boolean }>();
+  protected readonly stagedLaunches = new Map<string, { path: string; typed: string; read: boolean }>();
 
   /** Whether the shell in `target` has yet to read the launch sendShellCommand last staged there. The script removes
    *  itself as its first step, so while it is still there the shell hasn't started the launch: a new pane's shell can
@@ -2498,7 +2600,7 @@ export class TmuxAdapter {
   }
 
   /** Stage or send a launch while leaving a consumed script's cleanup to the receiving shell. */
-  private async sendShellCommandUnchecked(target: string, command: string, beforeInput: (() => void) | undefined, options: TmuxShellCommandOptions): Promise<TmuxResult> {
+  protected async sendShellCommandUnchecked(target: string, command: string, beforeInput: (() => void) | undefined, options: TmuxShellCommandOptions, _observedPane: string): Promise<TmuxResult> {
     const commandBytes = Buffer.byteLength(command, "utf8");
     // POSIX shells retain subshell isolation; unknown/unreadable panes use sh.
     const paneShell = options.sourceInPane ? (await this.getPaneCommand(target) ?? "").replace(/^-/, "") : "";
@@ -2584,7 +2686,7 @@ export class TmuxAdapter {
     }, false, "keys");
   }
 
-  private async sendKeysUnchecked(target: string, keys: string[]): Promise<TmuxResult> {
+  protected async sendKeysUnchecked(target: string, keys: string[]): Promise<TmuxResult> {
     // Escaped here, at the one place a key argument becomes a tmux argument, so both transports read
     // the same argv and neither can be the one that splits a key into two commands.
     const sent = keys.map(escapeTmuxCommandSeparator);
@@ -2677,7 +2779,7 @@ export class TmuxAdapter {
     // The printed commands name the session by name, always: `=name:`. exactTarget would print an id-shaped name ("%1") bare,
     // and tmux reads that as a pane, so a pasted stop could end another session.
     const look = ` Look with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}:`)}\` and stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\` if it is this launch's.`;
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(this.sessionStopTarget(name))}\` if it is this launch's.`;
     if (!made) return `Its session "${name}" may still be running: tmux didn't print the session it made, so it was not removed.${look}`;
     const removed = await this.killSessionUnchecked(made.session, undefined, undefined, made.server)
       .catch((err: unknown) => classifyWriteError(err));
@@ -2702,7 +2804,7 @@ export class TmuxAdapter {
     let stopPhase: StopPhase = "none";
     if (this.deliveryGuard) {
       const result = await this.guardedInput(name, async (pane, beforeWrite, nodeId) => {
-        if (options && (options.onlyPane !== pane || !/^%\d+$/.test(pane))) {
+        if (options && (options.onlyPane !== pane || !/^%\d+$/.test(this.nativePaneId(pane)))) {
           return { ok: false, code: "guard_target_changed", message: "The expected pane no longer matches the stop target; no session killed." };
         }
         // The session id and its server (pid and start time) in one read, so the effects below can be held to both.
@@ -2712,11 +2814,11 @@ export class TmuxAdapter {
         }
         const { sessionId, server: { pid, start } } = terminal;
         if (nodeId) {
-          const unproven = await this.unprovenSeatSession(name, sessionId, nodeId);
+          const unproven = await this.unprovenSeatSession(name, sessionId, this.sessionIdAddress(pane, sessionId), nodeId);
           if (unproven) return unproven;
         }
         const kill = async () => {
-          const result = await this.killSessionUnchecked(sessionId, beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start }, options?.onlyPane);
+          const result = await this.killSessionUnchecked(this.sessionIdAddress(pane, sessionId), beforeEffect && (async () => { await beforeEffect(); beforeWrite(); }), phase => { stopPhase = phase; }, { pid, start }, options && this.nativePaneId(options.onlyPane));
           if (result.ok) { this.freshProbes.delete(name); this.freshProbes.delete(pane); this.freshManaged.delete(name); }
           return result;
         };
@@ -2762,10 +2864,12 @@ export class TmuxAdapter {
   /** The session a seat's stop would end is the seat's own: every session OpenRig creates for a seat carries its node's
    *  OPENRIG_NODE_ID. One without it (adopted, bound or discovered from outside), or with another seat's, is left
    *  running and named; nothing is detached or killed. */
-  private async unprovenSeatSession(name: string, sessionId: string, nodeId: string): Promise<TmuxResult | null> {
+  /** `address` is `sessionId` as `sessionIdAddress` gives it for the pane it was read from, so the marker is read on that
+   *  session's own server. */
+  private async unprovenSeatSession(name: string, sessionId: string, address: string, nodeId: string): Promise<TmuxResult | null> {
     let marker: string | null = null;
     try {
-      const out = (await this.run(["tmux", "show-environment", "-t", sessionId, "OPENRIG_NODE_ID"])).trim();
+      const out = (await this.run(["tmux", "show-environment", "-t", address, "OPENRIG_NODE_ID"])).trim();
       if (out.startsWith("OPENRIG_NODE_ID=")) marker = out.slice("OPENRIG_NODE_ID=".length);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -2779,7 +2883,7 @@ export class TmuxAdapter {
       + "to be this seat's terminal, and nothing was detached or killed. A session OpenRig didn't create, such as an adopted one, has no marker. "
       // On the daemon's own tmux server: a person's plain `tmux` can reach another server, and a namesake there.
       + `If it is this seat's, look first with \`${tmuxOnDaemonServer()} attach -t ${shellQuote(`=${name}:`)}\`, then stop it with `
-      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\` and run the command again.` };
+      + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(this.sessionStopTarget(name))}\` and run the command again.` };
   }
 
   /** A standby witness names the same pane on the same server, not merely a reusable pane id. */
@@ -2790,8 +2894,8 @@ export class TmuxAdapter {
         "#{session_id}|#{pid}|#{start_time}|#{pane_id}|#{pane_dead}|#{session_name}|#{session_windows}|#{window_panes}"])).trim();
       const [id, pid, start, foundPane, ended, name, windows, panes] = out.split("|");
       if (!id || !/^\$\d+$/.test(id) || !pid || !/^\d+$/.test(pid) || !start || !/^\d+$/.test(start)
-        || foundPane !== pane || ended !== (dead ? "1" : "0") || name !== session || windows !== "1" || panes !== "1"
-        || await this.unprovenSeatSession(session, id, nodeId)) return null;
+        || foundPane !== this.nativePaneId(pane) || ended !== (dead ? "1" : "0") || name !== session || windows !== "1" || panes !== "1"
+        || await this.unprovenSeatSession(session, id, this.sessionIdAddress(pane, id), nodeId)) return null;
       return `${id}|${pid}|${start}|${pane}`;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
@@ -2799,8 +2903,17 @@ export class TmuxAdapter {
     }
   }
 
+  /** The exact `kill-session` target a printed stop names a session by. */
+  protected sessionStopTarget(name: string): string { return `=${name}:`; }
+
+  /** The pane id its own server prints as `#{pane_id}` for a pane address. */
+  protected nativePaneId(pane: string): string { return pane; }
+
+  /** The address of a session id read from one of its panes (ids are unique on one server). */
+  protected sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }
+
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
-  private async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
+  protected async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
     server?: { pid: string; start: string }, onlyPane?: string): Promise<TmuxResult> {
     // The guarded path passes the immutable `$N` id, which stays as it is; a bare name is made exact.
     const session = exactTarget(name);
@@ -2924,8 +3037,9 @@ export class TmuxAdapter {
     // Everything the replacement gets with -e. Only `env` chooses the scope branch below; a seat launch it selects exports
     // all of it, because its `env -i` would otherwise drop the launchEnv values.
     const paneEnv = opts?.env || opts?.launchEnv ? { ...opts.launchEnv, ...opts.env } : undefined;
-    if (paneEnv) for (const [k, v] of Object.entries(paneEnv)) argv.push("-e", `${k}=${v}`);
+    const launchEnv = { ...paneEnv };
     const warnings: string[] = [];
+    let bootstrap: string | undefined;
     let scopedCommand: string[] | null;
     const notices: ScopeNotices = { ...(opts?.failedStart ? { failedStart: opts.failedStart } : {}),
       ...(opts?.groupingFailed ? { groupingFailed: opts.groupingFailed } : {}) };
@@ -2934,11 +3048,12 @@ export class TmuxAdapter {
     try {
       scopedCommand = bareSeat
         ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf))
-        : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices);
+        : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices, (file, recoveryEnv) => { bootstrap = file; Object.assign(launchEnv, recoveryEnv); });
     } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
     // A configured command remains one argument for tmux's shell. An explicit login shell on retry
     // replaces the failed wrapper even when the scoped launch environment could not be prepared.
     const launchArgv = scopedCommand ?? (command ? [command] : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
+    for (const [key, value] of Object.entries(launchEnv)) argv.push("-e", `${key}=${value}`);
     argv.push(...launchArgv);
     const quote = paneEnv && Object.keys(paneEnv).length ? tmuxConfigQuote : shellQuote;
     const legacyRespawn = ["tmux", "respawn-pane", "-t", quote(exact)];
@@ -2954,7 +3069,7 @@ export class TmuxAdapter {
       warnings.push(parentSessionEnvWarning(exact, err));
     }
     try {
-      if (paneEnv && Object.keys(paneEnv).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "));
+      if (paneEnv && Object.keys(paneEnv).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "), false, !!scopedCommand);
       else await this.run(argv, legacyRespawn.join(" "));
       // #3253: a capped respawn counts only once its scope is seen to start. A fresh one that isn't is refused (the pane
       // is not this launch's to remove). A recovery never stops for the limit, also when systemd-run fails at this
@@ -2973,6 +3088,7 @@ export class TmuxAdapter {
       return this.launched(warnings, notices);
     } catch (err) {
       if (notices.marker) await this.fileOps.unlink(notices.marker).catch(() => {});
+      await this.discardUnstartedScopedBootstrap(bootstrap, err);
       return classifyWriteError(err);
     }
   }
@@ -3149,7 +3265,7 @@ export class TmuxAdapter {
       // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
       onAttempt?.();
       if (current && signal !== "HUP") await this.signalForegroundGroup(current.group, signal);
-      if (!current || current.group !== current.rootGroup || signal === "HUP") await this.exec(`kill -${signal} ${pid}`);
+      if (!current || current.group !== current.rootGroup || signal === "HUP") return await this.signalPid(pid, signal);
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);
@@ -3173,7 +3289,7 @@ export class TmuxAdapter {
     const census = await this.standbyProcessCensus(pid).catch(() => null);
     const root = census?.rows.find(row => row.pid === pid);
     if (!census || census.permissionHiddenPids.length > 0 || !root || root.state === "Z"
-      || !Number.isSafeInteger(root.tpgid) || root.tpgid <= 1) return null;
+      || root.pgid === undefined || root.tpgid === undefined || !Number.isSafeInteger(root.tpgid) || root.tpgid <= 1) return null;
     const foreground = census.rows.filter(row => row.pgid === root.tpgid && row.state !== "Z");
     if (!foreground.some(row => row.tpgid === root.tpgid)) return null;
     const children = new Map<number, typeof census.rows>();
@@ -3211,11 +3327,13 @@ export class TmuxAdapter {
   }
 
   /** Get the PID of the foreground process in a pane. Returns null if unavailable. */
-  async getPanePid(paneId: string): Promise<number | null> {
-    const target = exactTarget(paneId);
+  async getSessionPanePid(name: string): Promise<number | null> { return this.getPanePid(name, true); }
+
+  async getPanePid(paneId: string, literalSessionName = false): Promise<number | null> {
+    const target = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
     try {
-      const output = await this.run(["tmux", "display-message", "-p", "-t", target, "#{pane_pid}"],
-        `tmux display-message -p -t ${shellQuote(target)} "#{pane_pid}"`);
+      const argv = ["tmux", "display-message", "-p", "-t", target, "#{pane_pid}"], legacy = `tmux display-message -p -t ${shellQuote(target)} "#{pane_pid}"`;
+      const output = literalSessionName ? await this.runNamedSession(argv, paneId, legacy, true) : await this.run(argv, legacy);
       const trimmed = output.trim();
       const parsed = parseInt(trimmed, 10);
       return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
@@ -3238,11 +3356,13 @@ export class TmuxAdapter {
   }
 
   /** Get the current foreground command in a pane. Returns null if unavailable. */
-  async getPaneCommand(paneId: string): Promise<string | null> {
-    const target = exactTarget(paneId);
+  async getSessionPaneCommand(name: string): Promise<string | null> { return this.getPaneCommand(name, true); }
+
+  async getPaneCommand(paneId: string, literalSessionName = false): Promise<string | null> {
+    const target = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
     try {
-      const output = await this.run(["tmux", "display-message", "-p", "-t", target, "#{pane_current_command}"],
-        `tmux display-message -p -t ${shellQuote(target)} "#{pane_current_command}"`);
+      const argv = ["tmux", "display-message", "-p", "-t", target, "#{pane_current_command}"], legacy = `tmux display-message -p -t ${shellQuote(target)} "#{pane_current_command}"`;
+      const output = literalSessionName ? await this.runNamedSession(argv, paneId, legacy, true) : await this.run(argv, legacy);
       const trimmed = output.trim();
       return trimmed || null;
     } catch {
@@ -3323,7 +3443,7 @@ export class TmuxAdapter {
       `tmux set-environment -t ${shellQuote(target)} ${flag} ${shellQuote(key)}`);
   }
 
-  private async globalEnvironment(): Promise<Record<string, string>> {
+  protected async globalEnvironment(): Promise<Record<string, string>> {
     const global = await this.run(["tmux", "show-environment", "-g"], "tmux show-environment -g");
     const inherited: Record<string, string> = {};
     for (const line of global.split(/\r?\n/)) {
@@ -3430,19 +3550,28 @@ export class TmuxAdapter {
    */
   async capturePanesContent(targets: string[], lines: number = 20, now: () => Date = () => new Date()): Promise<Map<string, PaneCapture> | null> {
     const listing = this.run(["tmux", "list-sessions", "-F", "#{session_name}"], "tmux list-sessions -F '#{session_name}'")
-      .then((output) => new Set(output.split(/\r?\n/).filter(Boolean)), () => null);
+      .then(async output => new Set(await Promise.all(output.split(/\r?\n/).filter(Boolean).map(name => this.observedSessionName(name)))), () => null).catch(() => null);
     const out = new Map<string, PaneCapture>();
     let unlisted = false;
     /** Capture one chunk with a single chained tmux call into `out`; on failure, retry it without the unlisted targets
      *  or split it in half. */
     const captureChunk = async (chunk: string[]): Promise<void> => {
+      // The host's own name for each session; one it can't resolve gets no capture.
+      const bindings = await Promise.all(chunk.map(async logical => {
+        try { return { logical, physical: await this.resolvedSessionName(logical) }; }
+        catch { out.set(logical, { text: null, capturedAt: now() }); return undefined; }
+      }));
+      const known = bindings.filter((binding): binding is { logical: string; physical: string } => binding !== undefined);
+      chunk = known.map(binding => binding.logical);
+      const physical = known.map(binding => binding.physical);
+      if (!chunk.length) return;
       const nonce = randomUUID().replace(/-/g, "");
       const mark = (k: number) => `__openrig_capture_${nonce}_${k}__`;
       // The marker line also names the pane and its process that the capture after it reads, in the same call.
       const header = (k: number) => `${mark(k)} #{pane_id} #{pane_pid}`;
       const argv = ["tmux", ...chunk.flatMap((t, k) => [
         ...(k > 0 ? [";"] : []),
-        "display-message", "-p", "-t", `=${t}:`, header(k), ";", "capture-pane", "-p", "-t", `=${t}:`, "-S", `-${lines}`,
+        "display-message", "-p", "-t", `=${physical[k]}:`, header(k), ";", "capture-pane", "-p", "-t", `=${physical[k]}:`, "-S", `-${lines}`,
       ])];
       const legacy = "tmux " + chunk.map((t, k) =>
         `display-message -p -t ${shellQuote(`=${t}:`)} ${shellQuote(header(k))} \\; capture-pane -p -t ${shellQuote(`=${t}:`)} -S -${lines}`,
@@ -3450,7 +3579,7 @@ export class TmuxAdapter {
       let output: string;
       let capturedAt: Date;
       try {
-        output = await this.run(argv, legacy);
+        output = await this.runResolved(argv, legacy);
         capturedAt = now(); // when THIS chunk's panes were read, not when the sweep ends
       } catch (err) {
         const live = await listing;
@@ -3500,7 +3629,7 @@ export class TmuxAdapter {
           cur = Number(m[1]);
           segments[cur] = [];
           const identity = /^(%\d+) (\d+)$/.exec(m[2] ?? "");
-          panes[cur] = identity ? { id: identity[1]!, pid: Number(identity[2]) } : undefined;
+          panes[cur] = identity ? { id: this.paneAddress(chunk[cur]!, identity[1]!), pid: Number(identity[2]) } : undefined;
         } else if (cur >= 0) {
           segments[cur]!.push(line);
         }
@@ -3518,15 +3647,18 @@ export class TmuxAdapter {
     return unlisted && out.size === 0 ? null : out;
   }
 
-  async capturePaneContent(paneId: string, lines: number = 20, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> {
-    const target = exactTarget(paneId);
+  async captureSessionContent(name: string, lines = 20, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> { return this.capturePaneContent(name, lines, opts, true); }
+
+  async capturePaneContent(paneId: string, lines: number = 20, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }, literalSessionName = false): Promise<string | null> {
+    const target = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
     // `-e` keeps text styling, such as the faint rendering of a suggestion.
     const styled = opts?.escapeSequences === true;
     // Verification can recover mid-word soft wraps without erasing logical newlines.
     const joined = opts?.joinWrappedLines === true;
     try {
-      const output = await this.run(["tmux", "capture-pane", "-p", ...(styled ? ["-e"] : []), ...(joined ? ["-J"] : []), "-t", target, "-S", `-${lines}`],
-        `tmux capture-pane -p${styled ? " -e" : ""}${joined ? " -J" : ""} -t ${shellQuote(target)} -S -${lines}`);
+      const argv = ["tmux", "capture-pane", "-p", ...(styled ? ["-e"] : []), ...(joined ? ["-J"] : []), "-t", target, "-S", `-${lines}`];
+      const legacy = `tmux capture-pane -p${styled ? " -e" : ""}${joined ? " -J" : ""} -t ${shellQuote(target)} -S -${lines}`;
+      const output = literalSessionName ? await this.runNamedSession(argv, paneId, legacy, true) : await this.run(argv, legacy);
       return output || null;
     } catch {
       return null;
@@ -3539,15 +3671,18 @@ export class TmuxAdapter {
    * screen, NOT `-S -<lines>` scrollback: scrollback reintroduces the row drift
    * the absolute-paint seed exists to eliminate.
    */
-  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> {
-    const target = exactTarget(paneId);
+  async captureSessionScreen(name: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> { return this.capturePaneScreen(name, opts, true); }
+
+  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }, literalSessionName = false): Promise<string | null> {
+    const target = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
     const flags = [
       ...(opts?.escapeSequences ? ["-e"] : []),
       ...(opts?.joinWrappedLines ? ["-J"] : []),
     ];
     try {
-      const output = await this.run(["tmux", "capture-pane", "-p", ...flags, "-t", target],
-        ["tmux", "capture-pane", "-p", ...flags, "-t", shellQuote(target)].join(" "));
+      const argv = ["tmux", "capture-pane", "-p", ...flags, "-t", target];
+      const legacy = ["tmux", "capture-pane", "-p", ...flags, "-t", shellQuote(target)].join(" ");
+      const output = literalSessionName ? await this.runNamedSession(argv, paneId, legacy, true) : await this.run(argv, legacy);
       return output || null;
     } catch {
       return null;
@@ -3555,14 +3690,18 @@ export class TmuxAdapter {
   }
 
   /** Cursor movement during capture is an unknown input, never permission to type. */
-  async captureComposerSnapshot(paneId: string): Promise<ComposerSnapshot | null> {
+  async captureSessionComposerSnapshot(name: string): Promise<ComposerSnapshot | null> { return this.captureComposerSnapshot(name, true); }
+
+  async captureComposerSnapshot(paneId: string, literalSessionName = false): Promise<ComposerSnapshot | null> {
     try {
-      const before = await this.getPaneCursorPosition(paneId);
+      const before = literalSessionName ? await this.getSessionCursorPosition(paneId) : await this.getPaneCursorPosition(paneId);
       if (!before) return null;
-      const screen = await this.capturePaneScreen(paneId, { escapeSequences: true });
+      const screen = literalSessionName ? await this.captureSessionScreen(paneId, { escapeSequences: true }) : await this.capturePaneScreen(paneId, { escapeSequences: true });
       if (screen === null) return null;
-      const mode = (await this.run(["tmux", "display-message", "-p", "-t", exactTarget(paneId), "#{pane_in_mode}"])).trim();
-      const after = await this.getPaneCursorPosition(paneId);
+      const target = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
+      const argv = ["tmux", "display-message", "-p", "-t", target, "#{pane_in_mode}"];
+      const mode = (literalSessionName ? await this.runNamedSession(argv, paneId, undefined, true) : await this.run(argv)).trim();
+      const after = literalSessionName ? await this.getSessionCursorPosition(paneId) : await this.getPaneCursorPosition(paneId);
       if (!after || JSON.stringify(before) !== JSON.stringify(after) || !/^\d+$/.test(mode)) return null;
       return { screen, cursor: after, inMode: Number(mode) !== 0 };
     } catch { return null; }
@@ -3574,13 +3713,13 @@ export class TmuxAdapter {
    * out-of-range values (x<0, y<0, width<1, height<1) so a bad read never
    * produces a garbage seed.
    */
-  async getPaneCursorPosition(paneId: string): Promise<TmuxCursorPosition | null> {
-    const exact = exactTarget(paneId);
+  async getSessionCursorPosition(name: string): Promise<TmuxCursorPosition | null> { return this.getPaneCursorPosition(name, true); }
+
+  async getPaneCursorPosition(paneId: string, literalSessionName = false): Promise<TmuxCursorPosition | null> {
+    const exact = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
     try {
-      const output = await this.run(
-        ["tmux", "display-message", "-p", "-t", exact, CURSOR_FORMAT],
-        `tmux display-message -p -t ${shellQuote(exact)} "${CURSOR_FORMAT}"`,
-      );
+      const argv = ["tmux", "display-message", "-p", "-t", exact, CURSOR_FORMAT], legacy = `tmux display-message -p -t ${shellQuote(exact)} "${CURSOR_FORMAT}"`;
+      const output = literalSessionName ? await this.runNamedSession(argv, paneId, legacy, true) : await this.run(argv, legacy);
       const [xRaw, yRaw, widthRaw, heightRaw] = output.trim().split(TMUX_FIELD_SEPARATOR);
       const x = Number.parseInt(xRaw ?? "", 10);
       const y = Number.parseInt(yRaw ?? "", 10);
@@ -3606,13 +3745,16 @@ export class TmuxAdapter {
     // set/show-option take a target-pane even when the option is session-scoped.
     const exact = exactTarget(sessionName);
     try {
-      await this.run(["tmux", "set-option", "-t", exact, key, value],
-        `tmux set-option -t ${shellQuote(exact)} ${shellQuote(key)} ${shellQuote(value)}`);
+      await this.runNamedSession(["tmux", "set-option", "-t", exact, key, value], sessionName,
+        `tmux set-option -t ${shellQuote(exact)} ${shellQuote(key)} ${shellQuote(value)}`, true);
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);
     }
   }
+
+  /** A server option for the one server a session runs on (psmux: one server per session). */
+  setNativeServerOption?(sessionName: string, option: string, value: string): Promise<TmuxResult>;
 
   /**
    * OPR.0.4.6.02 S1 (guard b2): set a SERVER-scoped option via
@@ -3652,8 +3794,8 @@ export class TmuxAdapter {
     // set/show-option take a target-pane even when the option is session-scoped.
     const exact = exactTarget(sessionName);
     try {
-      const output = await this.run(["tmux", "show-option", "-v", "-t", exact, key],
-        `tmux show-option -v -t ${shellQuote(exact)} ${shellQuote(key)}`);
+      const output = await this.runNamedSession(["tmux", "show-option", "-v", "-t", exact, key], sessionName,
+        `tmux show-option -v -t ${shellQuote(exact)} ${shellQuote(key)}`, true);
       return output.trim() || null;
     } catch {
       return null;
@@ -3689,12 +3831,13 @@ export class TmuxAdapter {
       const format = ["#{window_active}", "#{window_activity}", "#{window_width}x#{window_height}:#{pane_id}:#{pane_pid}:#{pane_width}x#{pane_height}:#{history_size}:#{history_bytes}:#{cursor_x},#{cursor_y}", "#{session_name}"].join(TMUX_FIELD_SEPARATOR);
       const output = await this.run(["tmux", "list-windows", "-a", "-F", format], `tmux list-windows -a -F '${format}'`);
       const out = new Map<string, { activity: number; size: string }>();
-      for (const line of output.split("\n")) {
+      // Strip the transport's CRLF boundary, not whitespace in the session name.
+      for (const line of output.split(/\r?\n/)) {
         const f1 = line.indexOf(TMUX_FIELD_SEPARATOR), f2 = line.indexOf(TMUX_FIELD_SEPARATOR, f1 + 1), f3 = line.indexOf(TMUX_FIELD_SEPARATOR, f2 + 1);
         if (f1 < 0 || f2 < 0 || f3 < 0) continue;
         const activity = line.slice(f1 + 1, f2).trim(), session = line.slice(f3 + 1);
         if (!session || line.slice(0, f1) !== "1" || !/^\d+$/.test(activity) || Number(activity) <= 0) continue;
-        out.set(session, { activity: Number(activity), size: line.slice(f2 + 1, f3) });
+        out.set(await this.observedSessionName(session), { activity: Number(activity), size: line.slice(f2 + 1, f3) });
       }
       return out;
     } catch {
@@ -3711,13 +3854,13 @@ export class TmuxAdapter {
       const format = ["#{window_active}", "#{window_activity}", "#{session_name}"].join(TMUX_FIELD_SEPARATOR);
       const output = await this.run(["tmux", "list-windows", "-a", "-F", format], `tmux list-windows -a -F '${format}'`);
       const out = new Map<string, number>();
-      for (const line of output.split("\n")) {
+      for (const line of output.split(/\r?\n/)) {
         const first = line.indexOf(TMUX_FIELD_SEPARATOR), second = line.indexOf(TMUX_FIELD_SEPARATOR, first + 1);
         if (first < 0 || second < 0) continue;
         const active = line.slice(0, first), activity = line.slice(first + 1, second).trim(), session = line.slice(second + 1);
         if (!session || active !== "1" || !/^\d+$/.test(activity)) continue;
         const n = Number(activity);
-        if (Number.isFinite(n) && n > 0) out.set(session, n);
+        if (Number.isFinite(n) && n > 0) out.set(await this.observedSessionName(session), n);
       }
       return out;
     } catch {
@@ -3779,7 +3922,7 @@ export class TmuxAdapter {
     try {
       const output = await this.run(["tmux", "list-clients", "-F", CLIENT_FORMAT],
         `tmux list-clients -F "${CLIENT_FORMAT}"`);
-      return parseLines(output, parseClientLine);
+      return await Promise.all(parseLines(output, parseClientLine).map(async client => ({ ...client, session: await this.observedSessionName(client.session) })));
     } catch (err) {
       if (isNoServerError(err) || isTmuxTransportAbsentError(err)) return [];
       throw err;
@@ -3814,11 +3957,26 @@ export class TmuxAdapter {
   async switchClient(client: string, target: string): Promise<TmuxResult> {
     const exact = exactTarget(target);
     try {
-      await this.run(["tmux", "switch-client", "-c", client, "-t", exact],
+      await this.run(this.switchClientArgv(client, exact),
         `tmux switch-client -c ${shellQuote(client)} -t ${shellQuote(exact)}`);
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);
     }
+  }
+
+  protected switchClientArgv(client: string, target: string): string[] {
+    return ["tmux", "switch-client", "-c", client, "-t", target];
+  }
+
+  /** Retarget an existing view with session identity separate from window syntax. */
+  async switchClientToSession(client: string, name: string, windowIndex?: number): Promise<TmuxResult> {
+    if (windowIndex !== undefined && (!Number.isSafeInteger(windowIndex) || windowIndex < 0)) return { ok: false, code: "invalid_window", message: "Invalid window index" };
+    const target = `=${name}${windowIndex === undefined ? "" : ":" + windowIndex}`;
+    try {
+      const argv = this.switchClientArgv(client, target);
+      await this.runNamedSession(argv, name, `tmux switch-client -c ${shellQuote(client)} -t ${shellQuote(target)}`, windowIndex !== undefined, windowIndex);
+      return { ok: true };
+    } catch (error) { return classifyWriteError(error); }
   }
 }
