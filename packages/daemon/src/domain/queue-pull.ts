@@ -554,7 +554,7 @@ export type PushDecision =
   | { kind: "retry-at"; localQitemId: string; matchUnchecked?: true }
   | { kind: "answer"; localQitemId: string; matchUnchecked?: true }
   | { kind: "retry-scrubbed-local" }
-  | { kind: "reassign"; possibleDuplicateOf: string[]; erasedOther: boolean }
+  | { kind: "reassign"; possibleDuplicateOf: string[]; erasedOther: boolean; originUnchecked?: true }
   | { kind: "refuse"; code: string; message: string; localQitemId?: string; matchUnchecked?: true };
 
 /** Added to what a seat's create is told when an older receipt, which records no kind, decides its answer. */
@@ -632,7 +632,21 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
   }
   // This sender's own row under its id answers first: a proven local create's retry finds its own row even when a relay
   // naming this host moved another item with this id to a receipt.
-  if (S !== null && rowHere && holderHere === S && (holderHere !== sender.selfHostId || sender.provenLocal)) return { kind: "as-is", possibleDuplicateOf: [] };
+  // Under this host's own id, a relay naming this host finds the row it pushed (#4345 item 10): that row's origin carries
+  // the relay's payload digest, which a seat's create never records (the local-create marker). A row recorded without a
+  // digest (an older build's) can't be told: the relay keeps today's rule, and the answer says the match wasn't checked.
+  // The shortcut is only for a row the relay pushed under this id: not when a receipt already maps this sender's id (its
+  // earlier copy moved, which the receipt answers below), nor for a row that is itself a moved item (a seat's moved create
+  // records a payload digest too). A relay that names a seat's moved create by its original id still shares the seat's
+  // receipt and is answered from it, as before; telling those apart needs the receipt kind.
+  let originUnchecked = false;
+  if (S !== null && rowHere && holderHere === S) {
+    const movedHere = !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId);
+    const relayedHere = origin!.digest !== null && origin!.digest !== LOCAL_CREATE_ORIGIN_DIGEST
+      && !movedHere && receiptIfTable(db, S, qitemId) === null;
+    if (holderHere !== sender.selfHostId || sender.provenLocal || relayedHere) return { kind: "as-is", possibleDuplicateOf: [] };
+    if (origin!.digest === null) originUnchecked = true;
+  }
   // This sender's item already here under another local id: by pull, or a push moved to a new id.
   const byReceipt = decideFromReceipt(db, S, qitemId, sender);
   if (byReceipt) return byReceipt;
@@ -669,7 +683,7 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
   // work isn't stored again under a new id, as a pull isn't.
   const erasedPossible = possible.find((localId) => erasedWork(db, localId));
   if (erasedPossible) return erasedDuplicateRefusal(qitemId, erasedPossible);
-  return { kind: "reassign", possibleDuplicateOf: [...new Set(possible)], erasedOther: false };
+  return { kind: "reassign", possibleDuplicateOf: [...new Set(possible)], erasedOther: false, ...(originUnchecked ? { originUnchecked } : {}) };
 }
 
 /**
