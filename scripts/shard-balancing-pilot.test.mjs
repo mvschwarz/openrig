@@ -90,7 +90,21 @@ test("measured times include planning, queueing and aggregation without acceptin
   assert.throws(() => measurePilotRun(ids, run, jobs.slice(1)), /missing or unsuccessful/);
 });
 
-test("real Vitest: native and weighted execute the identical fixture exactly as planned", { timeout: 60_000 }, (t) => {
+function execBefore(deadline, args, options = {}) {
+  // A synchronous child blocks the test runner's timer. Pass the remaining
+  // shared deadline to the child and don't depend on it handling SIGTERM.
+  const timeout = Math.floor(deadline - performance.now());
+  assert.ok(timeout > 0, "Vitest fixture exceeded its deadline");
+  return execFileSync(process.execPath, args, { ...options, timeout, killSignal: "SIGKILL" });
+}
+
+test("the fixture subprocess deadline stops a stalled child", () => {
+  assert.throws(() => execBefore(performance.now() + 250, ["-e", "setInterval(() => {}, 1000)"]), { code: "ETIMEDOUT" });
+});
+
+const fixtureTimeout = 60_000;
+test("real Vitest: native and weighted execute the identical fixture exactly as planned", { timeout: fixtureTimeout }, (t) => {
+  const deadline = performance.now() + fixtureTimeout;
   const dir = mkdtempSync(path.join(tmpdir(), "openrig-pilot-fixture-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = realpathSync(dir);
@@ -109,7 +123,9 @@ test("real Vitest: native and weighted execute the identical fixture exactly as 
   writeFileSync(path.join(root, "weighted.config.mjs"), `import base from './vitest.config.mjs';\nimport { PilotSequencer } from ${JSON.stringify(sequencer)};\n` +
     "export default { ...base, test: { ...base.test, sequence: { sequencer: PilotSequencer } } };\n");
   const vitest = path.join(repo, "node_modules/vitest/vitest.mjs");
-  const exec = (args, env = {}) => execFileSync(process.execPath, [vitest, ...args], { cwd: root, encoding: "utf8", env: { ...process.env, CI: "true", ...env } });
+  const exec = (args, env = {}) => execBefore(deadline, [vitest, ...args], {
+    cwd: root, encoding: "utf8", env: { ...process.env, CI: "true", ...env },
+  });
   const discovered = inventoryOf(JSON.parse(exec(["list", "--filesOnly", "--json"])), root);
   assert.ok(sameFiles(discovered, files));
   const snapshot = sampleSnapshot();
@@ -137,6 +153,13 @@ test("real Vitest: native and weighted execute the identical fixture exactly as 
     }
     verifyEvidence(plan, env.PILOT_PLAN_SHA256, arm, root);
     assert.throws(() => verifyEvidence(plan, "f".repeat(64), arm, root), /metadata does not match/);
+    for (const relative of ["json/shard-1.json", "blobs/shard-1.blob"]) {
+      const artifact = path.join(arm, relative);
+      const original = readFileSync(artifact);
+      writeFileSync(artifact, Buffer.concat([original, Buffer.from("\n")]));
+      assert.throws(() => verifyEvidence(plan, env.PILOT_PLAN_SHA256, arm, root), /metadata does not match/, relative);
+      writeFileSync(artifact, original);
+    }
     const changed = read(path.join(arm, "json/shard-1.json"));
     changed.testResults[0].name = path.join(root, plan.shards[1][0]);
     write(path.join(arm, "json/shard-1.json"), changed);
@@ -145,7 +168,14 @@ test("real Vitest: native and weighted execute the identical fixture exactly as 
     exec(["run", `--mergeReports=${blobs}`, "--reporter=json", `--outputFile.json=${merged}`]);
     reports[requested] = read(merged);
   }
-  assert.equal(compareReports(reports.native, reports.weighted, root, root), files.length);
+  const evidence = (report) => ({ report, root, inventory: discovered });
+  assert.equal(compareReports(evidence(reports.native), evidence(reports.weighted)), files.length);
+  const omit = (report, name) => ({ ...report, testResults: report.testResults.filter((row) => row.name !== name) });
+  const omitted = reports.native.testResults[0].name;
+  const staleNative = evidence(omit(reports.native, omitted));
+  const staleWeighted = evidence(omit(reports.weighted, omitted));
+  assert.throws(() => compareReports(staleNative, staleWeighted), /native merged report does not match its plan/);
+  assert.throws(() => compareReports(evidence(reports.native), staleWeighted), /weighted merged report does not match its plan/);
   reports.weighted.testResults[0].assertionResults[0].title = "replacement";
-  assert.throws(() => compareReports(reports.native, reports.weighted, root, root), /identities\/statuses differ/);
+  assert.throws(() => compareReports(evidence(reports.native), evidence(reports.weighted)), /identities\/statuses differ/);
 });

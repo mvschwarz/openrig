@@ -116,20 +116,21 @@ export function verifyEvidence(plan, digest, dir, root) {
 }
 
 const assertKey = ({ ancestorTitles, title, location, status }) => [ancestorTitles, title, location?.line, location?.column, status];
-export function compareReports(native, weighted, nativeRoot, weightedRoot) {
-  function keys(report, root) {
+export function compareReports(native, weighted) {
+  function keys({ report, root, inventory }, arm) {
     requirePilot(report?.success === true && Array.isArray(report.testResults), "paired run is not successful");
     const files = report.testResults.map(({ name }) => fileForEvidence(name, root));
     requirePilot(new Set(files).size === files.length, "duplicate merged report file");
+    requirePilot(Array.isArray(inventory) && sameFiles(files, inventory), `${arm} merged report does not match its plan inventory`);
     return report.testResults.flatMap((row, i) => {
       requirePilot(row.status === "passed" && Array.isArray(row.assertionResults), `non-passing result: ${files[i]}`);
       const fileRow = JSON.stringify([files[i], row.status]);
       return [fileRow, ...row.assertionResults.map((assertion) => JSON.stringify([files[i], assertKey(assertion)]))];
     });
   }
-  const before = keys(native, nativeRoot);
-  requirePilot(sameFiles(before, keys(weighted, weightedRoot)), "paired report identities/statuses differ");
-  return native.testResults.length;
+  const before = keys(native, "native");
+  requirePilot(sameFiles(before, keys(weighted, "weighted")), "paired report identities/statuses differ");
+  return native.report.testResults.length;
 }
 
 export function measurePilotRun(plan, run, jobs) {

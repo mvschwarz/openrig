@@ -58,8 +58,12 @@ function compare(nativeDir, weightedDir, repository) {
   requirePilot([nativeDir, weightedDir].every((dir) => json(path.join(dir, "completeness.json")).ok === true), "paired completeness did not pass");
   const ubuntuRoot = "/home/runner/work/openrig/openrig/packages/daemon";
   // GitHub names the checkout path after the fork repository, which may be renamed.
-  const roots = [nativeDir, weightedDir].map((dir) => json(path.join(dir, "runner.json")).packageRoot ?? ubuntuRoot);
-  const count = compareReports(json(path.join(nativeDir, "vitest.json")), json(path.join(weightedDir, "vitest.json")), ...roots);
+  const arm = (dir, plan) => ({
+    report: json(path.join(dir, "vitest.json")),
+    root: json(path.join(dir, "runner.json")).packageRoot ?? ubuntuRoot,
+    inventory: plan.inventory,
+  });
+  const count = compareReports(arm(nativeDir, a), arm(weightedDir, b));
   const result = { commit: a.commit, native: a.runId, weighted: b.runId, files: count, sameAssertionRows: true };
   if (repository) {
     requirePilot(/^[\w.-]+\/[\w.-]+$/.test(repository), "expected a GitHub OWNER/REPO");
