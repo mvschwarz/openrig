@@ -136,6 +136,44 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     expect(f.jobs.getByIdOrThrow(job.jobId).lastFireAt).not.toBeNull();
   });
 
+  // #4707 review: an artifact job keeps its receipt for custody only. A refusal before input leaves it active and owed, as
+  // main leaves an artifact job; a reminder refused the same way still ends, as on main.
+  it.each((["artifact-pool-ready", "edge-artifact-required"] as const).flatMap((policy) => [
+    ["a full held-message quota", { ...unavailable, reason: undefined, noInputCode: "retained_quota_full" as const, error: "Held-message quota is full." }],
+    ["a terminal seat", { ...unavailable, reason: undefined, noInputCode: "terminal_seat" as const, error: "A terminal seat cannot take this input." }],
+    ["an unavailable transport", { ...unavailable, reason: "transport_unavailable", error: "This external CLI target has no inbound terminal transport." }],
+  ].map(([cause, refused]) => [policy, cause, refused] as const)))("an %s job refused before input by %s stays active and owed, and is sent at its retry; reminders refused so still end", async (policy, _cause, refused) => {
+    const artifactPolicy = { name: policy, async evaluate(job: { target: { session: string } }) {
+      return { action: "send" as const, target: job.target, message: "artifact ready", conditionReceipt: "manifest:one" };
+    } };
+    const results: SendResult[] = [refused as SendResult];
+    const send = vi.fn(async () => results.shift() ?? delivered);
+    const f = boot(database(), send, false, [artifactPolicy]);
+    const job = f.jobs.register({ policy, specYaml: `target: { session: ${seat} }\nmessage: artifact\n`,
+      targetSession: seat, intervalSeconds: 3600, registeredBySession: "owner@test" });
+    later(3600);
+    await f.scheduler.runTickNow();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(f.jobs.getByIdOrThrow(job.jobId).state).toBe("active");
+    expect(occurrence(f, job.jobId).deliveryState).toBe("failed");
+    later(300); await f.scheduler.runTickNow();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(occurrence(f, job.jobId).deliveryState).toBe("delivered");
+    expect(f.jobs.getByIdOrThrow(job.jobId).state).toBe("active");
+
+    const reminderSend = vi.fn(async () => refused as SendResult);
+    const r = boot(database(), reminderSend), reminder = arm(r);
+    await r.scheduler.runTickNow();
+    expect(r.jobs.getByIdOrThrow(reminder.jobId).state).toBe("terminal");
+    // A digest of reminders refused the same way ends each of its jobs.
+    const d = boot(database(), reminderSend, true);
+    const register = () => d.jobs.register({ policy: "periodic-reminder", specYaml: `message: Check the work\n`,
+      targetSession: seat, intervalSeconds: 3600, registeredBySession: "owner@test" });
+    const members = [register(), register()]; later(3600);
+    await d.scheduler.runTickNow();
+    expect(members.map((member) => d.jobs.getByIdOrThrow(member.jobId).state)).toEqual(["terminal", "terminal"]);
+  });
+
   it("keeps a successful reminder's selected recurrence unchanged", async () => {
     const send = vi.fn(async () => delivered), f = boot(database(), send), job = arm(f);
     await f.scheduler.runTickNow();

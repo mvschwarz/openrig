@@ -208,8 +208,10 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       releaseClaim();
       return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession };
     }
-    const permanent = result.transportReason === "transport_unavailable" || result.code === "terminal_seat"
-      || result.code === "retained_quota_full";
+    // A reminder whose send can't reach its seat ends, as on main. An artifact job keeps its receipt for custody only: a
+    // refusal before input leaves it owed and the job active, as main leaves an artifact job (#4420).
+    const permanent = source.policy === "periodic-reminder" && (result.transportReason === "transport_unavailable"
+      || result.code === "terminal_seat" || result.code === "retained_quota_full");
     const afterLimit = noInput && result.transportReason === "target_needs_input" && beforeLimit ? readLimit(activeRequest.targetSession) : null;
     const memberOutcomes: Record<string, DeliveryOutcome> = {};
     outbox.db.transaction(() => {
