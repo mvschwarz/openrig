@@ -434,6 +434,8 @@ The current `RECAP.md` stays outside the limit. Removed history cannot be recove
 A rebuild takes a separate snapshot of its selected history. Recap writes can
 then prune the live history while the successor reads the snapshot. Snapshots
 stay in the seat's `.recap-rebuilds/` folder outside the live history limit.
+Keep a snapshot while its handover remains recoverable or its conversation can
+be resumed. Prompt submission leaves the snapshot available for a later read.
 If live history cleanup cannot finish, the write still succeeds and reports
 why it kept the extra history.
 

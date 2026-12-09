@@ -1,18 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { linkSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:net";
+import Database from "better-sqlite3";
 import { ConfigStore } from "../../cli/src/config-store.js";
-import { listRecapChain, writeSeatRecap, writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.js";
+import { listRecapChain, snapshotRecapHistory, writeSeatRecap, writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.js";
 import { buildRebuildPrimingChain } from "../src/domain/rebuild-priming-chain.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
-const fault = vi.hoisted(() => ({ unlink: false, publish: false }));
+const fault = vi.hoisted(() => ({ unlink: false, publish: false, failCopyTo: "" }));
 vi.mock("node:fs", async () => {
   const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
   return { ...fs,
+    copyFileSync: (...args: Parameters<typeof fs.copyFileSync>) => {
+      if (String(args[1]) === fault.failCopyTo) throw Object.assign(new Error("snapshot copy failed"), { code: "EIO" });
+      return fs.copyFileSync(...args);
+    },
     unlinkSync: (...args: Parameters<typeof fs.unlinkSync>) => {
       if (fault.unlink && String(args[0]).endsWith(".md")) throw Object.assign(new Error("cleanup denied"), { code: "EACCES" });
       return fs.unlinkSync(...args);
@@ -103,6 +109,7 @@ function startRecapProcess(source: string, args: string[]) {
 afterEach(() => {
   fault.unlink = false;
   fault.publish = false;
+  fault.failCopyTo = "";
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -158,9 +165,9 @@ describe("superseded recap count retention", () => {
     await writeSeatRecap({ seatDir, content: content(1) });
     const snapshot = startSnapshot(seatDir);
     let finished = false;
-    let observedWaiting = false;
+    let ticksWhileWaiting = 0;
     let observedPastFiveSeconds = false;
-    let check: NodeJS.Timeout | undefined;
+    let heartbeat: NodeJS.Timeout | undefined;
     let release: NodeJS.Timeout | undefined;
     try {
       await snapshot.reached("copying");
@@ -168,23 +175,130 @@ describe("superseded recap count retention", () => {
       const write = Promise.resolve()
         .then(() => writeSeatRecap({ seatDir, content: content(2), keepSuperseded: 0 }))
         .finally(() => { finished = true; });
-      check = setTimeout(() => { observedWaiting = !finished; }, 50);
+      heartbeat = setInterval(() => { if (!finished) ticksWhileWaiting++; }, 25);
       release = setTimeout(() => {
         observedPastFiveSeconds = !finished;
         writeFileSync(join(seatDir, "continue"), "");
       }, 5300);
       await Promise.all([expect(write).resolves.toMatchObject({ superseded: 2 }), copied]);
-      expect(observedWaiting).toBe(true);
+      // With SQLite's synchronous five-second wait enabled, fewer than 25 ticks
+      // fit in what's left of this 5.3 s hold. Leave headroom for host scheduling.
+      expect(ticksWhileWaiting).toBeGreaterThan(25);
       expect(observedPastFiveSeconds).toBe(true);
       expect(await snapshot.exit, snapshot.diagnostics()).toEqual([0, null]);
       expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(2));
       expect(history(seatDir)).toEqual([0, 1].map(content));
     } finally {
-      clearTimeout(check);
+      clearInterval(heartbeat);
       clearTimeout(release);
       snapshot.child.kill();
       await snapshot.exit;
     }
+  });
+
+  it("refuses an expired reservation wait without superseding the current recap", async () => {
+    const seatDir = fixture();
+    await writeSeatRecap({ seatDir, content: content(0) });
+    const holder = new Database(join(seatDir, ".recap-write.sqlite"), { fileMustExist: true });
+    holder.pragma("journal_mode = MEMORY");
+    holder.exec("BEGIN IMMEDIATE");
+    const started = performance.now();
+    const clock = vi.spyOn(performance, "now").mockReturnValueOnce(started).mockReturnValue(started + 31_000);
+    const release = setTimeout(() => holder.close(), 150);
+    try {
+      await expect(writeSeatRecap({ seatDir, content: content(1) })).rejects.toThrow(/still busy after 30s; no recap was written/);
+      expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(0));
+      expect(history(seatDir)).toEqual([]);
+    } finally {
+      clock.mockRestore();
+      clearTimeout(release);
+      if (holder.open) holder.close();
+    }
+  });
+
+  it("reports a non-busy SQLite failure without retrying or changing the recap", async () => {
+    const seatDir = fixture();
+    await writeSeatRecap({ seatDir, content: content(0) });
+    const failure = Object.assign(new Error("reservation I/O failure"), { code: "SQLITE_IOERR" });
+    const exec = vi.spyOn(Database.prototype, "exec").mockImplementationOnce(() => { throw failure; });
+    try {
+      await expect(writeSeatRecap({ seatDir, content: content(1) })).rejects.toBe(failure);
+      expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(0));
+      expect(history(seatDir)).toEqual([]);
+    } finally {
+      exec.mockRestore();
+    }
+  });
+
+  it.each(["symlink", "hard link", "non-empty file", "directory", "journal sidecar"] as const)(
+    "refuses a reservation with a planted %s before writing the recap",
+    async (kind) => {
+      const seatDir = fixture();
+      const external = join(fixture(), "outside");
+      writeFileSync(external, "");
+      const lock = join(seatDir, ".recap-write.sqlite");
+      if (kind === "symlink") symlinkSync(external, lock);
+      else if (kind === "hard link") linkSync(external, lock);
+      else if (kind === "non-empty file") writeFileSync(lock, "unexpected contents");
+      else if (kind === "directory") mkdirSync(lock);
+      else symlinkSync(external, lock + "-journal");
+      await expect(writeSeatRecap({ seatDir, content: content(1) })).rejects.toThrow(
+        kind === "journal sidecar" ? /unexpected recap reservation sidecar/ : /empty regular file with one link/,
+      );
+      expect(readdirSync(seatDir)).not.toContain("RECAP.md");
+      expect(readFileSync(external, "utf8")).toBe("");
+      if (kind === "non-empty file") expect(readFileSync(lock, "utf8")).toBe("unexpected contents");
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("refuses an empty socket in place of a reservation file", async () => {
+    const seatDir = fixture();
+    const server = createServer();
+    // A relative path keeps the socket address below the Unix length limit.
+    const socket = relative(process.cwd(), join(seatDir, ".recap-write.sqlite"));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socket, resolve);
+    });
+    try {
+      await expect(writeSeatRecap({ seatDir, content: content(1) })).rejects.toThrow(/empty regular file with one link/);
+      expect(readdirSync(seatDir)).not.toContain("RECAP.md");
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("refuses a rebuild snapshot root that points outside the seat", async () => {
+    const seatDir = fixture();
+    await writeSeatRecap({ seatDir, content: content(0) });
+    await writeSeatRecap({ seatDir, content: content(1) });
+    const external = fixture();
+    symlinkSync(external, join(seatDir, ".recap-rebuilds"));
+    await expect(snapshotRecapHistory(seatDir, "reader")).rejects.toThrow(/not a real directory/);
+    expect(readdirSync(external)).toEqual([]);
+    expect(history(seatDir)).toEqual([content(0)]);
+  });
+
+  it("refuses a generation that would write beside the snapshot root", async () => {
+    const seatDir = fixture();
+    await writeSeatRecap({ seatDir, content: content(0) });
+    await writeSeatRecap({ seatDir, content: content(1) });
+    await expect(snapshotRecapHistory(seatDir, "../outside")).rejects.toThrow(/invalid recap snapshot generation/);
+    expect(readdirSync(seatDir)).not.toContain("outside");
+    expect(history(seatDir)).toEqual([content(0)]);
+  });
+
+  it("discards a partial snapshot if a later archive cannot be copied", async () => {
+    const seatDir = fixture();
+    for (let n = 0; n < 3; n++) await writeSeatRecap({ seatDir, content: content(n), now: () => n });
+    const snapshotRoot = join(seatDir, ".recap-rebuilds");
+    fault.failCopyTo = join(snapshotRoot, "reader", "recap-superseded", "RECAP-000000000000002.md");
+    await expect(snapshotRecapHistory(seatDir, "reader")).rejects.toThrow("snapshot copy failed");
+    expect(readdirSync(snapshotRoot)).toEqual([]);
+    expect(history(seatDir)).toEqual([content(0), content(1)]);
+    fault.failCopyTo = "";
+    const retry = await snapshotRecapHistory(seatDir, "reader");
+    expect(retry.map(entry => readFileSync(entry.path, "utf8"))).toEqual([content(0), content(1)]);
   });
 
   it.each([undefined, 0])("keeps the entire chain when the limit is %s", async (keepSuperseded) => {
