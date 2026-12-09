@@ -29,10 +29,33 @@ NO_CURRENT_BATON_BASIS = (
     "no typed in-progress work (only in-progress rows are considered; a typed row that is "
     "pending or blocked is not current work)"
 )
+# The daemon's refusals that the hook's --unresolved-work-advisory reports as a named gap with broad orientation, not a
+# failed refocus (daemon domain/current-work.ts, deriveCurrentWork). Typed work that did not resolve is unknown (#2582).
+# Work whose every typed row resolved, to more than one work node, is ordinary work across slices (#4260): the daemon
+# rightly refuses to choose, and this names that, never picks one. Conflicting tags (a malformed row), an unreadable
+# answer and any other basis stay a counted gap. The plural text is matched whole, so a changed wording fails toward
+# that counted gap and shows the new text.
+UNRESOLVED_WORK_PREFIX = "typed work did not resolve: "
+DISTINCT_WORK_NODES_BASIS = re.compile(r"[0-9]+ distinct typed work nodes — refusing to guess")
 # The daemon's session-name character set and human-class refs (domain/session-name.ts:
 # validateSessionName, isHumanSeatSessionRef).
 SESSION_CHARS = re.compile(r"[A-Za-z0-9\-_.@]+")
 HUMAN_CLASS_SESSION = re.compile(r"human(?:-[A-Za-z0-9._-]+)?@(?:kernel|host)|[A-Za-z0-9._:-]+@external")
+
+
+def advisory_orientation(basis):
+    """The broad-orientation note for a daemon basis the hook reports as an advisory instead of a failure, or None for a
+    basis that stays a counted gap. See UNRESOLVED_WORK_PREFIX and DISTINCT_WORK_NODES_BASIS."""
+    if not basis:
+        return None
+    if basis.startswith(UNRESOLVED_WORK_PREFIX):
+        return ("typed work could not be resolved. Showing the project-level chain from the work root: "
+                "a broad orientation, not evidence of a current mission")
+    if DISTINCT_WORK_NODES_BASIS.fullmatch(basis):
+        return ("your in-progress work resolves to more than one work node, and OpenRig does not choose between them; "
+                "`rig queue whoami` names each one with its project, mission, slice and folder. Showing the project-level "
+                "chain from the work root: a broad orientation, not evidence of a current mission")
+    return None
 
 
 def rig_output(*args, timeout=10):
@@ -931,11 +954,10 @@ def main():
                 sections.append(render_work(root, root, args.depth, failures, packet=args.packet, fallback=(
                     f"no current typed baton ({args.work_basis}). Showing the project-level chain from the work root: "
                     "a broad orientation, not evidence of a current mission" + unselected)))
-            elif args.unresolved_work_advisory and args.work_basis and args.work_basis.startswith("typed work did not resolve: "):
+            elif args.unresolved_work_advisory and advisory_orientation(args.work_basis):
                 sections.append(f"## WORK TRACE\nTRACE GAP — no single current work node: {args.work_basis}")
-                sections.append(render_work(root, root, args.depth, failures, packet=args.packet, fallback=(
-                    "typed work could not be resolved. Showing the project-level chain from the work root: "
-                    "a broad orientation, not evidence of a current mission")))
+                sections.append(render_work(root, root, args.depth, failures, packet=args.packet,
+                                            fallback=advisory_orientation(args.work_basis)))
             elif args.work_basis:
                 sections.append(gap(f"## WORK TRACE\nTRACE GAP — no single current work node: {args.work_basis}"))
             elif args.unresolved_work_advisory and args.work_unknown and args.work_unknown_timed_out:

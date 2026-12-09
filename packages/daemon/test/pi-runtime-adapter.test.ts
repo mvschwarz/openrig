@@ -13,8 +13,10 @@ import { OmpResumeAdapter } from "../src/adapters/omp-resume.js";
 import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import {
   piSeatPaths, buildPiRunnerCommand, buildPiChildArgs, buildPiChildEnv,
+  PI_ENV_BASELINE_VARS,
   providerFromModel, parsePiRunnerState, buildPendingRunnerState, PI_RUNNER_READY_MARKER,
 } from "../src/adapters/pi-runner-protocol.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 
 const STATE_ROOT = "/openrig-home/state/pi";
 const RUNNER = "/daemon-dist/adapters/pi-runner.js";
@@ -254,6 +256,36 @@ describe("buildPiChildEnv — deny-by-default allowlist (BR-3)", () => {
     expect(env).not.toHaveProperty("ZAI_API_KEY");
     expect(env).not.toHaveProperty("KIMI_API_KEY");
   });
+
+  it("forwards proxy and CA baseline env vars when set, and omits them when unset", () => {
+    const proxyCaEnv = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map((name, i) => [name, `proxy-ca-${i}`]));
+    const withVars = buildPiChildEnv({ ...source, ...proxyCaEnv }, { agentDir: "/a", sessionsDir: "/s" });
+    const withoutVars = buildPiChildEnv(source, { agentDir: "/a", sessionsDir: "/s" });
+    for (const name of SEAT_PROXY_CA_ENV_VARS) {
+      expect(PI_ENV_BASELINE_VARS).toContain(name);
+      expect(withVars[name]).toBe(proxyCaEnv[name]);
+      expect(withoutVars).not.toHaveProperty(name);
+    }
+  });
+
+  it("forwards valid declared seat env keys from OPENRIG_SEAT_ENV_KEYS without overriding isolation or leaking reserved vars", () => {
+    const env = buildPiChildEnv({
+      ...source,
+      [SEAT_ENV_KEYS_VAR]: "CUSTOM_VAR,DECLARED_UNSET,PI_CODING_AGENT_DIR,PI_CODING_AGENT_SESSION_DIR,OPENRIG_ACTIVITY_HOOK_TOKEN,TMUX,TMUX_PANE,bad-key",
+      CUSTOM_VAR: "seat-value",
+      PI_CODING_AGENT_DIR: "/override/agent",
+      PI_CODING_AGENT_SESSION_DIR: "/override/sessions",
+      TMUX: "/some/socket",
+      TMUX_PANE: "%1",
+      UNDECLARED_VAR: "stay-out",
+    }, { agentDir: "/seat/agent", sessionsDir: "/seat/sessions" });
+    expect(env.CUSTOM_VAR).toBe("seat-value");
+    expect(env.PI_CODING_AGENT_DIR).toBe("/seat/agent");
+    expect(env.PI_CODING_AGENT_SESSION_DIR).toBe("/seat/sessions");
+    for (const absent of ["DECLARED_UNSET", "UNDECLARED_VAR", "OPENRIG_ACTIVITY_HOOK_TOKEN", "TMUX", "TMUX_PANE", SEAT_ENV_KEYS_VAR]) {
+      expect(env).not.toHaveProperty(absent);
+    }
+  });
 });
 
 // ── PiRuntimeAdapter ─────────────────────────────────────────────────────────
@@ -280,7 +312,7 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     expect(fs.dirs.has(piSeatPaths(STATE_ROOT, SESSION).sessionsDir)).toBe(true);
   });
 
-  it("passes the seat's effort as --thinking for Pi; no effort => no flag; OMP never", async () => {
+  it("passes the seat's effort as --thinking for Pi and OMP only when selected", async () => {
     const run = async (Adapter: typeof PiRuntimeAdapter, effort?: string) => {
       const fs = memFs();
       const sendShellCommand = vi.fn(async (_t: string, text: string) => {
@@ -293,7 +325,8 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     };
     expect(await run(PiRuntimeAdapter, "high")).toContain("--model 'zai/glm-5.2' --thinking 'high'");
     expect(await run(PiRuntimeAdapter)).not.toContain("--thinking");
-    expect(await run(OmpRuntimeAdapter as never, "high")).not.toContain("--thinking");
+    expect(await run(OmpRuntimeAdapter as never, "medium")).toContain("--thinking 'medium'");
+    expect(await run(OmpRuntimeAdapter as never)).not.toContain("--thinking");
   });
 
   it("OPR.0.7.0.2: --usage-facts only while usage.pi_cost_facts is on, read at each launch; off by default", async () => {
@@ -515,7 +548,7 @@ describe("PiResumeAdapter", () => {
     expect(result).toEqual({ ok: true, appliedLaunch: PI_FLOOR_EFFECT });
   });
 
-  it("resume passes effort as --thinking for Pi; none without; OMP never", async () => {
+  it("resume passes effort as --thinking for Pi and OMP only when selected", async () => {
     const run = async (make: (fs: ReturnType<typeof memFs>, tmux: TmuxAdapter) => PiResumeAdapter, type: string, effort?: string | null) => {
       const fs = memFs({ [SESSION_FILE]: "jsonl" });
       const sendShellCommand = vi.fn(async (_t: string, text: string) => {
@@ -531,7 +564,8 @@ describe("PiResumeAdapter", () => {
     expect(await run(resumeAdapter, "pi_session_file", "high")).toContain("--model 'zai/glm' --thinking 'high' --session");
     expect(await run(resumeAdapter, "pi_session_file")).not.toContain("--thinking");
     expect(await run(resumeAdapter, "pi_session_file", null)).not.toContain("--thinking");
-    expect(await run(omp, "omp_session_file", "high")).not.toContain("--thinking");
+    expect(await run(omp, "omp_session_file", "medium")).toContain("--thinking 'medium' --session");
+    expect(await run(omp, "omp_session_file")).not.toContain("--thinking");
   });
 
   it("fails honestly when the runner reports a DIFFERENT session file than requested", async () => {

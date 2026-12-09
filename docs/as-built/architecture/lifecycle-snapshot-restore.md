@@ -278,8 +278,11 @@ cited here by number with the code that carries them):
   (`up.ts:314–317`). The daemon finds the rig by name, preferring unarchived
   rigs (`packages/daemon/src/routes/up.ts:223–226`), and restores from
   `selectRestoreUsable` (`routes/up.ts:106`), which prefers the newest
-  `auto-pre-down` or `auto-periodic` snapshot, then the newest other usable
-  one (`snapshot-repository.ts:75`).
+  snapshot of an automatic kind (`auto-pre-down`, `auto-periodic`,
+  `runtime-switch`, `fresh-launch` or `handover`), even when a manual one is
+  newer, then the newest other usable one (`snapshot-repository.ts:116-141`).
+  A manual `rig snapshot` therefore doesn't override an older automatic one;
+  `rig launch <rig> <seat> --snapshot-id <id>` names it.
 - `rig up <rig-name> --plan` is a read-only restore preview that never
   captures a snapshot (`routes/up.ts:127`).
 - If no usable snapshot exists, or the chosen one names an older occupant
@@ -505,6 +508,12 @@ cross-runtime v0 standard — Claude Code and Codex transcripts both supported
 via runtime parsers + redaction (`packages/cli/src/restore-packet/`).
 
 ### Shared history inspection
+
+For an OMP seat, the list also returns `recordedHistories` when the seat
+registry holds a well-formed RPC or native OMP session-file token. Each entry
+contains the OpenRig session ID and resume type. This inspection works before a
+compatible snapshot exists and keeps native paths private. Only entries in
+`histories` supply snapshot references for validation.
 
 `GET /api/startup/:rigId/nodes/:nodeId/history` lists captured histories for one durable node in the current, policy-ranked restore snapshot. `POST` to the same path plus `/validate` with exactly `{ "snapshotId": "…", "historySessionId": "…" }` rechecks one listed choice. Both routes use startup's terminal bearer authentication. The CLI exposes the same server decisions with `rig seat history --rig <rig-id> --node-id <node-id> --json`; pass both `--snapshot-id` and `--history-session-id` to validate. These calls perform no snapshot capture, token refresh, launch, or database write.
 

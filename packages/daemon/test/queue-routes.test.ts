@@ -11,13 +11,15 @@ import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { queueTransitionsArchiveSchema } from "../src/db/migrations/054_queue_transitions_archive.js";
 import { archiveIdentityProvenanceSchema } from "../src/db/migrations/082_archive_identity_provenance.js";
+import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
+import { queueTransferActivationSchema } from "../src/db/migrations/191_queue_transfer_activation.js";
+import { queueTransitionsArchiveActorIndexSchema } from "../src/db/migrations/201_queue_transitions_archive_actor_index.js";
 import { watchdogJobsSchema } from "../src/db/migrations/031_watchdog_jobs.js";
 import { inboxEntriesSchema } from "../src/db/migrations/026_inbox_entries.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -33,6 +35,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { expectLimitParsing } from "./helpers/limit-query-cases.js";
 import { noticeRosterReady } from "../src/domain/roster-ready-notice.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function buildApp(opts: {
   eventBus: EventBus;
@@ -85,6 +88,9 @@ describe("queue routes", () => {
       queueItemSummarySchema,
       i3IdentityProvenanceSchema, // P21 §4 era-stamp column on the queue-spine stores (last: needs all 4 tables)
       archiveIdentityProvenanceSchema, // the archive carries the same column, which retention requires
+      missionControlActionsSchema,
+      queueTransferActivationSchema,
+      queueTransitionsArchiveActorIndexSchema,
     ]);
     createWakeContractTable(db);
     bus = new EventBus(db);
@@ -99,6 +105,458 @@ describe("queue routes", () => {
     db.close();
     if (temporaryWorkspace) fs.rmSync(temporaryWorkspace, { recursive: true, force: true });
     temporaryWorkspace = undefined;
+  });
+
+  it("finds candidate transition notes across live and archived review history before applying the limit", async () => {
+    const commit = "a".repeat(40);
+    const add = db.prepare(`INSERT INTO queue_items
+      (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, tags, body, target_repo)
+      VALUES (?, '2020-01-01', '2020-01-01', ?, ?, 'done', 'routine', ?, ?, ?)`);
+    const note = (verdict: string, candidate = commit) =>
+      `{"schema":"aether.review/v1","commit":"${candidate}","verdict":"${verdict}"}`;
+    const live = db.prepare(`INSERT INTO queue_transitions
+      (qitem_id, ts, state, transition_note, actor_session, identity_provenance)
+      VALUES (?, '2026-12-06', 'done', ?, ?, ?)`);
+    const archived = db.prepare(`INSERT INTO queue_transitions_archive
+      (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance, archived_at)
+      VALUES (?, ?, '2020-01-01', 'done', ?, ?, 'transport:v1', '2026-12-07')`);
+    const unrelated = note("PASS", "b".repeat(40));
+    db.transaction(() => {
+      for (let i = 0; i < 4_101; i++) {
+        const id = `other-${i}`;
+        add.run(id, "writer@team", "reviewer@team", '["review"]', "Old unrelated review", "app");
+        live.run(id, unrelated, "reviewer@team", "transport:v1");
+        archived.run(10_000 + i * 2, id, unrelated, "reviewer@team");
+        archived.run(10_001 + i * 2, id, unrelated, "reviewer@team");
+      }
+      add.run("review-pass", "writer@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("review-pass", note("PASS"), "reviewer@team", "transport:v1");
+      add.run("archived-fail", "writer@team", "former@team", '["review"]', "Reused prose row", "app");
+      archived.run(9000, "archived-fail", note("FAIL", "\\u0061" + "a".repeat(39)), "former@team");
+      db.exec(`INSERT INTO queue_transfer_ledger (
+        record_id, side, kind, transfer_id, archive_digest, origin_host_id, origin_minted_at,
+        destination_host_id, authorization_digest, mapping_digest, actor, recorded_at
+      ) VALUES ('activation', 'destination', 'activated', 'transfer', 'archive', 'origin', '2026-12-01',
+        'local', 'authorization', 'mapping', 'operator', '2026-12-06');
+      INSERT INTO queue_transfer_transition_origins
+        (transition_id, record_id, origin_transition_id, origin_host_id, origin_minted_at)
+        VALUES (9000, 'activation', 42, 'origin', '2026-12-01');`);
+      add.run("not-a-match", "writer@other", "reviewer@other", '["review"]', commit, "app");
+      live.run("not-a-match", note("FAIL"), "reviewer@other", "transport:v1");
+      add.run("outside-author", "writer@other", "reviewer@team", '["review"]', commit, "app");
+      live.run("outside-author", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("outside-reviewer", "writer@team", "reviewer@other", '["review"]', commit, "app");
+      live.run("outside-reviewer", note("FAIL"), "reviewer@other", "transport:v1");
+      add.run("other-rig-source", "writer@other@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("other-rig-source", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("other-rig-destination", "writer@team", "reviewer@other@team", '["review"]', commit, "app");
+      live.run("other-rig-destination", note("FAIL"), "reviewer@other@team", "transport:v1");
+      add.run("host-qualified", "writer@team@remote", "reviewer@team@remote", '["review"]', commit, "app");
+      live.run("host-qualified", note("PASS"), "reviewer@team@remote", "transport:v1");
+      add.run("other-repo", "writer@team", "reviewer@team", '["review"]', commit, "other");
+      live.run("other-repo", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("wrong-tag", "writer@team", "reviewer@team", '["review-extra"]', commit, "app");
+      live.run("wrong-tag", note("FAIL"), "reviewer@team", "transport:v1");
+      add.run("names-only", "writer@team", "reviewer@team", '["review"]', commit, "app");
+      live.run("names-only", note("FAIL"), "reviewer@team", null);
+      live.run("names-only", note("FAIL"), "writer@team", "transport:v1");
+    })();
+
+    const query = `/api/queue/commit-transitions?rig=team&targetRepo=app&tag=review&commit=${commit}`;
+    const full = await app.request(query);
+    expect(full.status).toBe(200);
+    const response = await full.json();
+    expect(response).toMatchObject({ rig: "team", targetRepo: "app", tag: "review", commit, truncated: false });
+    expect(response.matches.map((match: { qitemId: string }) => match.qitemId)).toEqual([
+      "archived-fail", "host-qualified", "names-only", "review-pass",
+    ]);
+    expect(response.matches).toEqual(expect.arrayContaining([
+      expect.objectContaining({ qitemId: "review-pass", namesCommit: true, transitionNote: note("PASS") }),
+      expect.objectContaining({ qitemId: "archived-fail", namesCommit: false, transitionId: 9000,
+        transitionNote: note("FAIL", "\\u0061" + "a".repeat(39)), identityProvenance: "transport:v1",
+        importedFrom: { hostId: "origin", mintedAt: "2026-12-01", transitionId: 42 } }),
+      expect.objectContaining({ qitemId: "host-qualified", actorSession: "reviewer@team@remote",
+        transitionNote: note("PASS") }),
+      expect.objectContaining({ qitemId: "names-only", namesCommit: true, transitionNote: null }),
+    ]));
+    expect(response.matches.at(-1)).not.toHaveProperty("importedFrom");
+    const exact = await (await app.request(query + "&limit=4")).json();
+    expect(exact.truncated).toBe(false);
+    expect(exact.matches).toEqual(response.matches);
+    const truncated = await (await app.request(query + "&limit=2")).json();
+    expect(truncated.truncated).toBe(true);
+    expect(truncated.matches).toHaveLength(2);
+    expect((await app.request(query + "&limit=-1")).status).toBe(400);
+    expect((await app.request("/api/queue/commit-transitions?rig=team")).status).toBe(400);
+    for (const malformed of [commit.slice(1), commit.toUpperCase(), "z".repeat(40)]) {
+      const invalid = await app.request(query.replace(commit, malformed));
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: "invalid_commit_transition_scope" });
+    }
+  });
+
+  it("creates a blocked queue row and timer through one create request without an immediate nudge", async () => {
+    const response = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        destinationSession: "worker@rig",
+        body: "Wait for the remote task",
+        blockedOn: "external:remote-task",
+        wakeAfterSeconds: 90,
+      }),
+    });
+
+    expect(response.status).toBe(201);
+    const result = await response.json();
+    expect(result).toMatchObject({ state: "blocked", blockedOn: "external:remote-task", parkWarning: null });
+    expect(result).not.toHaveProperty("parkReceipt");
+    expect(queueRepo.getParkWakeStatus(result.qitemId)).toMatchObject({ kind: "timer", live: true });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM outbox_entries").get()).toMatchObject({ count: 0 });
+  });
+
+  it("creates a timed park without a blocker and reports a typed gate with no wake", async () => {
+    const create = (body: Record<string, unknown>) => app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" }, body: JSON.stringify(body),
+    });
+    const timed = await create({ destinationSession: "worker@rig", body: "Remind me", wakeAfterSeconds: 45, nudge: false });
+    expect(timed.status).toBe(201);
+    const timedRow = await timed.json() as Record<string, any>;
+    expect(timedRow).toMatchObject({ state: "blocked", blockedOn: null, parkWarning: null });
+    expect(timedRow).not.toHaveProperty("parkReceipt");
+
+    const gate = await create({ destinationSession: "worker@rig", body: "Wait for outside event", blockedOn: "external:release", nudge: false });
+    expect(gate.status).toBe(201);
+    expect(await gate.json()).toMatchObject({ state: "blocked", blockedOn: "external:release", parkWarning: null,
+      advisories: [expect.objectContaining({ code: "park_without_wake" })] });
+  });
+
+  it("does not confirm a repeating timer that replaced the one-shot timer before the create response", async () => {
+    // A re-park after the create commits swaps the requested one-shot timer for a repeating one on the same blocker and interval.
+    let replacedWithRepeating = false;
+    bus.subscribe((event) => {
+      if (event.type !== "queue.created" || event.qitemId !== "qitem-create-repeating-timer" || replacedWithRepeating) return;
+      queueRepo.update({ qitemId: event.qitemId, actorSession: "worker@rig", state: "blocked",
+        blockedOn: "external:condition", wakeAfterSeconds: 90, wakeMaxSeconds: 360 });
+      replacedWithRepeating = queueRepo.getParkSnapshot(event.qitemId).wake?.recoveryOwner === "queue-stuck-sweep";
+    });
+
+    const response = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        qitemId: "qitem-create-repeating-timer",
+        destinationSession: "worker@rig",
+        body: "Wait for the timer",
+        blockedOn: "external:condition",
+        wakeAfterSeconds: 90,
+        nudge: false,
+      }),
+    });
+
+    expect(replacedWithRepeating).toBe(true);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ state: "blocked", blockedOn: "external:condition", parkWarning: { code: "qitem_park_not_confirmed" } });
+  });
+
+  it("does not confirm a stopped timer in the create response", async () => {
+    const getParkSnapshot = queueRepo.getParkSnapshot.bind(queueRepo);
+    let suppliedLiveTimer = false;
+    vi.spyOn(queueRepo, "getParkSnapshot").mockImplementationOnce((qitemId) => {
+      const snapshot = getParkSnapshot(qitemId);
+      suppliedLiveTimer = snapshot.wake?.kind === "timer" && snapshot.wake.intervalSeconds === 90 && snapshot.wake.live;
+      return { ...snapshot, wake: snapshot.wake ? { ...snapshot.wake, live: false } : null };
+    });
+
+    const response = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        qitemId: "qitem-create-stopped-timer",
+        destinationSession: "worker@rig",
+        body: "Wait for the timer",
+        blockedOn: "external:condition",
+        wakeAfterSeconds: 90,
+        nudge: false,
+      }),
+    });
+
+    expect(suppliedLiveTimer).toBe(true);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({
+      qitemId: "qitem-create-stopped-timer",
+      state: "blocked",
+      blockedOn: "external:condition",
+      parkWarning: { code: "qitem_park_not_confirmed" },
+    });
+  });
+
+  it("does not combine an earlier blocker with a same-interval re-park timer", async () => {
+    const getParkSnapshot = queueRepo.getParkSnapshot.bind(queueRepo);
+    vi.spyOn(queueRepo, "getParkSnapshot").mockImplementationOnce((qitemId) => {
+      const snapshot = getParkSnapshot(qitemId);
+      expect(snapshot.wake).toMatchObject({ kind: "timer", intervalSeconds: 90, live: true });
+      return {
+        ...snapshot,
+        item: snapshot.item ? { ...snapshot.item, blockedOn: "external:earlier" } : null,
+      };
+    });
+
+    const response = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        qitemId: "qitem-create-repark-same-interval",
+        destinationSession: "worker@rig",
+        body: "Wait for the current blocker",
+        blockedOn: "external:current",
+        wakeAfterSeconds: 90,
+        nudge: false,
+      }),
+    });
+
+    expect(response.status).toBe(201);
+    const reparkBody = await response.json() as { parkWarning?: { code?: string; message?: string } };
+    expect(reparkBody).toMatchObject({
+      qitemId: "qitem-create-repark-same-interval",
+      state: "blocked",
+      blockedOn: "external:earlier",
+      parkWarning: {
+        code: "qitem_park_not_confirmed",
+        message: "The row is blocked, but the requested blocker or timer is not confirmed.",
+      },
+    });
+    expect(reparkBody.parkWarning?.message).not.toContain("The row is live and may start early.");
+  });
+
+  it("same-ID park retries return the saved row and warning without adding a timer", async () => {
+    const create = (body: Record<string, unknown>) => app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" }, body: JSON.stringify(body),
+    });
+    const base = { qitemId: "qitem-park-retry", destinationSession: "worker@rig", body: "Wait", blockedOn: "external:first", wakeAfterSeconds: 60, nudge: false };
+    const first = await create(base);
+    expect(first.status).toBe(201);
+    const firstRow = await first.json() as Record<string, any>;
+    expect(firstRow).toMatchObject({ parkWarning: null, state: "blocked", blockedOn: "external:first" });
+    expect(firstRow).not.toHaveProperty("parkReceipt");
+
+    const exact = await create(base);
+    expect(exact.status).toBe(201);
+    expect(await exact.json()).toMatchObject({
+      qitemId: base.qitemId,
+      state: "blocked",
+      blockedOn: "external:first",
+      parkWarning: {
+        code: "qitem_park_not_confirmed",
+        message: expect.stringContaining("this retry cannot confirm that its original blocker or timer matches the supplied park options"),
+      },
+    });
+
+    const changed = await create({ ...base, blockedOn: "external:second", wakeAfterSeconds: 120 });
+    expect(changed.status).toBe(201);
+    expect(await changed.json()).toMatchObject({ state: "blocked", blockedOn: "external:first", parkWarning: { code: "qitem_park_not_confirmed" } });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM queue_items WHERE qitem_id = ?").get(base.qitemId)).toMatchObject({ count: 1 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM watchdog_jobs WHERE policy = 'periodic-reminder'").get()).toMatchObject({ count: 1 });
+  });
+
+  it("a changed body on a same-ID park retry returns the stored row without another timer", async () => {
+    const create = (body: string) => app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        qitemId: "qitem-park-retry-body",
+        destinationSession: "worker@rig",
+        body,
+        blockedOn: "external:release",
+        wakeAfterSeconds: 60,
+        nudge: false,
+      }),
+    });
+    const first = await create("saved body");
+    expect(first.status).toBe(201);
+    const retry = await create("new body");
+    expect(retry.status).toBe(201);
+    const result = await retry.json() as Record<string, any>;
+    expect(result).toMatchObject({
+      qitemId: "qitem-park-retry-body",
+      body: "saved body",
+      createWarning: { code: "qitem_body_not_saved", message: expect.stringContaining("The supplied body was not saved") },
+      parkWarning: { code: "qitem_park_not_confirmed" },
+    });
+    expect(result).not.toHaveProperty("parkReceipt");
+    expect(db.prepare("SELECT COUNT(*) AS count FROM queue_items WHERE qitem_id = ?").get("qitem-park-retry-body")).toMatchObject({ count: 1 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM watchdog_jobs WHERE policy = 'periodic-reminder'").get()).toMatchObject({ count: 1 });
+  });
+
+  it("keeps a parked create successful when its post-commit snapshot read fails, without adding a timer on retry", async () => {
+    const qitemId = "qitem-park-snapshot-read-fails";
+    const body = {
+      qitemId,
+      destinationSession: "worker@rig",
+      body: "Wait for the release",
+      blockedOn: "external:release",
+      wakeAfterSeconds: 90,
+      nudge: false,
+    };
+    vi.spyOn(queueRepo, "getParkSnapshot").mockImplementationOnce(() => {
+      throw new Error("injected post-commit snapshot read failure");
+    });
+    const create = () => app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify(body),
+    });
+
+    const first = await create();
+    expect(first.status).toBe(201);
+    expect(await first.json()).toMatchObject({
+      qitemId,
+      state: "blocked",
+      blockedOn: "external:release",
+      parkWarning: { code: "qitem_park_not_confirmed" },
+    });
+    expect(await create().then((response) => response.json())).toMatchObject({ parkWarning: { code: "qitem_park_not_confirmed" } });
+    expect(queueRepo.getById(qitemId)).toMatchObject({ state: "blocked", blockedOn: "external:release" });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM queue_items WHERE qitem_id = ?").get(qitemId)).toMatchObject({ count: 1 });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM watchdog_jobs WHERE policy = 'periodic-reminder'").get()).toMatchObject({ count: 1 });
+
+  });
+
+  it("returns the saved row with a warning when the first post-commit row read fails", async () => {
+    const qitemId = "qitem-first-post-commit-read-fails";
+    const original = queueRepo.getById.bind(queueRepo);
+    let injected = false;
+    vi.spyOn(queueRepo, "getById").mockImplementation((id, opts) => {
+      if (id === qitemId && !db.inTransaction && !injected) {
+        injected = true;
+        throw new Error("injected first post-commit row read failure");
+      }
+      return original(id, opts);
+    });
+    const response = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        qitemId, destinationSession: "worker@rig", body: "Wait for release",
+        blockedOn: "external:release", wakeAfterSeconds: 90, nudge: false,
+      }),
+    });
+    expect(response.status).toBe(201);
+    expect(injected).toBe(true);
+    const result = await response.json() as Record<string, any>;
+    expect(result).toMatchObject({
+      qitemId,
+      state: "blocked",
+      blockedOn: "external:release",
+      parkWarning: { code: "qitem_park_not_confirmed", message: expect.stringContaining("could not confirm its current park status") },
+    });
+    expect(result).not.toHaveProperty("parkReceipt");
+    expect(queueRepo.getParkWakeStatus(qitemId)).toMatchObject({ kind: "timer", live: true, intervalSeconds: 90 });
+  });
+
+  it("keeps ordinary same-ID create output free of a park advisory for an existing parked row", async () => {
+    const qitemId = "qitem-ordinary-retry-after-park";
+    const first = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        qitemId, destinationSession: "worker@rig", body: "Wait",
+        blockedOn: "external:release", nudge: false,
+      }),
+    });
+    expect(first.status).toBe(201);
+    const firstRow = await first.json() as Record<string, any>;
+    expect(firstRow.advisories).toEqual(expect.arrayContaining([expect.objectContaining({ code: "park_without_wake" })]));
+    expect(firstRow).toMatchObject({ parkWarning: null });
+    const ordinaryRetry = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({ qitemId, destinationSession: "worker@rig", body: "Wait" }),
+    });
+    expect(ordinaryRetry.status).toBe(201);
+    const result = await ordinaryRetry.json() as Record<string, any>;
+    expect(result.qitemId).toBe(qitemId);
+    expect(result).not.toHaveProperty("parkWarning");
+    expect(result.advisories ?? []).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: "park_without_wake" })]));
+  });
+
+  it("rejects a non-string blockedOn with a field error before creating a row", async () => {
+    const response = await app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({ destinationSession: "worker@rig", body: "Invalid blocker", blockedOn: 42 }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "invalid_blocked_on", field: "blockedOn" });
+    expect(queueRepo.list()).toHaveLength(0);
+  });
+
+  it("rejects empty or whitespace blockedOn at the raw create boundary", async () => {
+    for (const blockedOn of ["", " \t\n"]) {
+      const response = await app.request("/api/queue/create", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+        body: JSON.stringify({ destinationSession: "worker@rig", body: "Invalid blocker", blockedOn }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "invalid_blocked_on", field: "blockedOn" });
+      expect(queueRepo.list()).toHaveLength(0);
+    }
+  });
+
+  describe("#4541: a park on a blank blocker", () => {
+    const post = async (qitemId: string, body: Record<string, unknown>) => {
+      const response = await app.request(`/api/queue/${qitemId}/update`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "worker@rig" }, body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() as Record<string, any> };
+    };
+    const blankAdvisory = (body: Record<string, any>) => (body.advisories ?? []).find((advisory: { code?: string }) => advisory.code === "blank_blocker");
+    const armedTimer = (qitemId: string) => {
+      const wake = db.prepare("SELECT wake_ref FROM queue_transition_wakes WHERE qitem_id = ? AND phase = 'armed' ORDER BY transition_id DESC")
+        .get(qitemId) as { wake_ref: string } | undefined;
+      return wake ? { ref: wake.wake_ref, job: db.prepare("SELECT interval_seconds, state FROM watchdog_jobs WHERE job_id = ?").get(wake.wake_ref) } : undefined;
+    };
+    async function claimed() {
+      const row = await queueRepo.create({ sourceSession: "orch@rig", destinationSession: "worker@rig", body: "Gated", nudge: false });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "worker@rig" });
+      return row.qitemId;
+    }
+
+    it.each([
+      ["", undefined], ["   ", undefined], ["", 600], ["   ", 600],
+    ] as const)("blockedOn %j with wakeAfterSeconds %j parks as sent, registers the timer when asked, and warns", async (blank, wakeAfterSeconds) => {
+      const id = await claimed();
+      const { status, body } = await post(id, { state: "blocked", blockedOn: blank, transitionNote: "parked", ...(wakeAfterSeconds ? { wakeAfterSeconds } : {}) });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ state: "blocked", blockedOn: blank });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "blocked", blockedOn: blank });
+      const advisory = blankAdvisory(body);
+      expect(advisory).toMatchObject({ qitemId: id, blockedOn: blank, message: expect.stringContaining("parked on a blank blocker") });
+      if (wakeAfterSeconds) {
+        const timer = armedTimer(id);
+        expect(timer?.job).toMatchObject({ interval_seconds: 600, state: "active" });
+        expect(advisory.message).toContain(`Its timed wake (watchdog:${timer!.ref}) is due ${body.waiting.nextBackstop.dueAt}`);
+      } else {
+        expect(armedTimer(id)).toBeUndefined();
+        expect(advisory.message).toContain("No timed wake is set");
+      }
+    });
+
+    it("warns on a blank blocker restored from the park before a claim, and an explicit blocker still replaces it", async () => {
+      const id = await claimed();
+      expect((await post(id, { state: "blocked", blockedOn: "   ", transitionNote: "parked" })).status).toBe(200);
+      queueRepo.claim({ qitemId: id, destinationSession: "worker@rig" });
+      expect(queueRepo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+
+      const restored = await post(id, { state: "blocked", transitionNote: "parked again" });
+      expect(restored.status).toBe(200);
+      expect(restored.body).toMatchObject({ state: "blocked", blockedOn: "   " });
+      expect(blankAdvisory(restored.body)).toMatchObject({ blockedOn: "   " });
+
+      const replaced = await post(id, { state: "blocked", blockedOn: "external:vendor-fix", transitionNote: "waiting on the vendor" });
+      expect(replaced.status).toBe(200);
+      expect(replaced.body).toMatchObject({ state: "blocked", blockedOn: "external:vendor-fix" });
+      expect(blankAdvisory(replaced.body)).toBeUndefined();
+    });
   });
 
   it("`POST /:qitemId/fallback` keeps today's behaviour: it passes no guard, moves the row as before, and stages no fallback wake.", async () => {
@@ -1168,6 +1626,219 @@ describe("queue routes", () => {
     });
   });
 
+  describe("GET /:qitemId notes since claim", () => {
+    const create = () => queueRepo.create({ sourceSession: "a@r", destinationSession: "b@r", body: "work", nudge: false });
+    const update = (id: string, actor: string, body: Record<string, unknown>) => app.request(`/api/queue/${id}/update`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": actor },
+      body: JSON.stringify(body),
+    });
+    const show = async (id: string) => {
+      const res = await app.request(`/api/queue/${id}`);
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+
+    it.each(["none", "before claim", "holder only"])("omits the field with %s", async (scenario) => {
+      const row = await create();
+      if (scenario === "before claim") {
+        expect((await update(row.qitemId, "a@r", { transitionNote: "earlier context" })).status).toBe(200);
+        expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+      }
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      if (scenario === "holder only") {
+        expect((await update(row.qitemId, "b@r", { transitionNote: "holder progress" })).status).toBe(200);
+      }
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+    });
+
+    it.each(["claim", "update"])("shows the latest outside note and a full log command after %s", async (pickup) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-19T12:59:00Z"));
+      try {
+        const row = await create();
+        expect((await update(row.qitemId, "a@r", { transitionNote: "before pickup" })).status).toBe(200);
+        if (pickup === "claim") {
+          queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+        } else {
+          expect((await update(row.qitemId, "b@r", { state: "in-progress" })).status).toBe(200);
+        }
+        expect((await update(row.qitemId, "a@r", { transitionNote: "first note" })).status).toBe(200);
+        const latest = ` latest\n${"😀".repeat(120)} `;
+        expect((await update(row.qitemId, "c@r", { transitionNote: latest })).status).toBe(200);
+        expect((await update(row.qitemId, "b@r", { transitionNote: "holder progress" })).status).toBe(200);
+        queueRepo.transitionLog.append({
+          qitemId: row.qitemId, state: "in-progress", actorSession: "system:queue-audit", transitionNote: "internal audit receipt",
+        });
+        const before = queueRepo.listTransitions(row.qitemId);
+        expect(await show(row.qitemId)).toMatchObject({
+          state: "in-progress",
+          notesSinceClaim: {
+            count: 2,
+            latest: { actorSession: "c@r", ts: "2026-11-19T12:59:00.000Z", excerpt: `latest ${"😀".repeat(112)}…` },
+            transitionsCommand: `rig queue transitions '${row.qitemId}' --full`,
+          },
+        });
+        expect(queueRepo.listTransitions(row.qitemId)).toEqual(before);
+        expect(before.find(t => t.actorSession === "c@r")?.transitionNote).toBe(latest);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("starts a new note window when the holder reopens directly to in-progress", async () => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: "old note" })).status).toBe(200);
+      expect((await update(row.qitemId, "b@r", { state: "done", closureReason: "no-follow-on" })).status).toBe(200);
+      expect((await update(row.qitemId, "b@r", { state: "in-progress", reopen: true, transitionNote: "reopen work" })).status).toBe(200);
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+      expect((await update(row.qitemId, "a@r", { transitionNote: "new note" })).status).toBe(200);
+      expect((await show(row.qitemId)).notesSinceClaim).toMatchObject({ count: 1, latest: { excerpt: "new note" } });
+    });
+
+    it("marks receipt-shaped entries as ambiguous without replacing the latest known note", async () => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      const note = `tags added: ["review"]`;
+      const tags = await app.request(`/api/queue/${row.qitemId}/tags`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "a@r" },
+        body: JSON.stringify({ add: ["review"] }),
+      });
+      expect(tags.status).toBe(200);
+      const onlyReceipt = (await show(row.qitemId)).notesSinceClaim;
+      expect(onlyReceipt).toMatchObject({
+        count: 0, ambiguous: { kind: "note-or-receipt", count: 1, latest: { actorSession: "a@r", excerpt: note } },
+      });
+      expect(onlyReceipt).not.toHaveProperty("latest");
+
+      const authored = "Direct answer recorded in the shared notes.";
+      expect((await update(row.qitemId, "a@r", { transitionNote: authored })).status).toBe(200);
+      expect((await update(row.qitemId, "a@r", { summary: "new subject" })).status).toBe(200);
+      expect((await update(row.qitemId, "a@r", { transitionNote: note })).status).toBe(200);
+      expect((await show(row.qitemId)).notesSinceClaim).toMatchObject({
+        count: 1, latest: { actorSession: "a@r", excerpt: authored },
+        ambiguous: { kind: "note-or-receipt", count: 3, latest: { actorSession: "a@r", excerpt: note } },
+      });
+    });
+
+    it.each([
+      ["relay accepted", "relay-owner-notification-accepted "],
+      ["relay failed", "relay-owner-notification-transport-failed "],
+      ["Slack posted", "slack-owner-notification-posted "],
+      ["Slack failed", "slack-owner-notification-transport-failed "],
+    ])("omits a system %s receipt and keeps matching notes ambiguous", async (scenario, prefix) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "b@r", { state: "blocked", blockedOn: "external:approval" })).status).toBe(200);
+      expect((await update(id, "a@r", { transitionNote: "check the revised plan" })).status).toBe(200);
+
+      if (scenario === "relay accepted") {
+        queueRepo.recordRelayOwnerNotificationAccepted({ qitemId: id, notificationKey: "episode", deliveryId: "delivered" });
+      } else if (scenario === "relay failed") {
+        queueRepo.recordRelayOwnerNotificationTransportFailed({
+          qitemId: id, notificationKey: "episode", failureClass: "transport", detail: "closed",
+        });
+      } else {
+        const detail = scenario === "Slack posted"
+          ? "level=NOTICE kind=human-required message_ts=1.0 thread_ts=1.0"
+          : "class=transport error=closed";
+        queueRepo.update({ qitemId: id, actorSession: "daemon@kernel", transitionNote: `${prefix}notification_key=episode ${detail}` });
+      }
+
+      const receipt = queueRepo.listTransitions(id).at(-1)?.transitionNote;
+      expect(receipt).toMatch(new RegExp(`^${prefix}`));
+      expect((await show(id)).notesSinceClaim).not.toHaveProperty("ambiguous");
+      // A real note with the same text still appears, even under a different actor.
+      expect((await update(id, "a@r", { transitionNote: receipt })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({
+        count: 1, latest: { actorSession: "a@r", excerpt: "check the revised plan" },
+        ambiguous: {
+          kind: "note-or-receipt", count: 1,
+          latest: { actorSession: "a@r", excerpt: expect.stringContaining(prefix) },
+        },
+      });
+    });
+
+    it("keeps the latest outside note when the parked item's blocker is handed off", async () => {
+      const row = await create();
+      const blocker = await queueRepo.create({ sourceSession: "a@r", destinationSession: "c@r", body: "blocker", nudge: false });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "b@r", { state: "blocked", blockedOn: blocker.qitemId })).status).toBe(200);
+      expect((await update(row.qitemId, "a@r", { transitionNote: "outside note" })).status).toBe(200);
+      const handoff = await app.request(`/api/queue/${blocker.qitemId}/handoff`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "c@r" },
+        body: JSON.stringify({ toSession: "d@r", transitionNote: "carry on" }),
+      });
+      expect(handoff.status).toBe(201);
+      const { created: { qitemId: next } } = await handoff.json();
+      expect(await show(row.qitemId)).toMatchObject({
+        blockedOn: next,
+        notesSinceClaim: {
+          count: 1, latest: { excerpt: "outside note" },
+          ambiguous: {
+            kind: "note-or-receipt", count: 1,
+            latest: { actorSession: "c@r", excerpt: `blocker custody moved from ${blocker.qitemId} to ${next}` },
+          },
+        },
+      });
+    });
+
+    it.each([
+      ['human-answer-recorded: {"questionId":"choice","optionId":"yes"}'],
+      ["RELAYED answer set returned to the asking seat"],
+      ["Direct correction to a RELAYED answer"],
+      ["Direct reply returned without placing it"],
+      ["RELAYED answer recorded"],
+      ["Direct answer recorded"],
+      ["runner-permission-call-resolved: a tool batch resolved this denied call; no tool completion is claimed."],
+      ["relinquished: ownership moved to host2 for transfer abc (archive 1234567890ab); fenced: awaiting reconciliation"],
+    ])("keeps a possible user note visible when it matches an audit form", async (receipt) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "a@r", { transitionNote: "outside note" })).status).toBe(200);
+      // Seed the legacy text in the claim window, then check a matching user note too.
+      queueRepo.transitionLog.append({ qitemId: id, state: "in-progress", actorSession: "owner@external", transitionNote: receipt });
+      expect((await update(id, "a@r", { transitionNote: receipt })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({
+        count: 1, latest: { excerpt: "outside note" },
+        ambiguous: { kind: "note-or-receipt", count: 2, latest: { actorSession: "a@r", excerpt: receipt } },
+      });
+    });
+
+    it.each(["claim", "update"])("keeps the note window when the holder resumes a blocked item by %s", async (resume) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "a@r", { transitionNote: "first note" })).status).toBe(200);
+      expect((await update(id, "b@r", { state: "blocked", blockedOn: "external:approval" })).status).toBe(200);
+      expect((await update(id, "c@r", { transitionNote: "second note" })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({ count: 2 });
+      const res = resume === "claim"
+        ? await app.request(`/api/queue/${id}/claim`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "b@r" },
+          body: JSON.stringify({ destinationSession: "b@r" }),
+        })
+        : await update(id, "b@r", { state: "in-progress" });
+      expect(res.status).toBe(200);
+      expect(await show(id)).toMatchObject({ state: "in-progress", notesSinceClaim: { count: 2, latest: { excerpt: "second note" } } });
+    });
+
+    it("uses the new claim after unclaim and omits the summary on close", async () => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: "old note" })).status).toBe(200);
+      queueRepo.unclaim(row.qitemId, "b@r", "return");
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+      expect((await update(row.qitemId, "a@r", { transitionNote: "new note" })).status).toBe(200);
+      expect(await show(row.qitemId)).toMatchObject({ notesSinceClaim: { count: 1, latest: { excerpt: "new note" } } });
+      expect((await update(row.qitemId, "b@r", { state: "done", closureReason: "no-follow-on" })).status).toBe(200);
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+    });
+  });
+
   describe("GET /:qitemId closing transition", () => {
     const update = (qitemId: string, body: Record<string, unknown>) => app.request(`/api/queue/${qitemId}/update`, {
       method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "b@r" },
@@ -1881,6 +2552,30 @@ describe("queue routes", () => {
     expect(tlist[0]!.state).toBe("pending");
   });
 
+  it("reads stored transition history without inspecting the owner's live activity", async () => {
+    const item = await queueRepo.create({ sourceSession: "a@r", destinationSession: "b@r", body: "review" });
+    const expected = queueRepo.listTransitions(item.qitemId);
+    const activity = vi.fn(() => null);
+    queueRepo.attachActivityReader(activity);
+
+    const response = await app.request(`/api/queue/${item.qitemId}/transitions`);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(expected);
+    expect(activity).not.toHaveBeenCalled();
+  });
+
+  it("returns a missing history's 404 without inspecting live activity", async () => {
+    const activity = vi.fn(() => null);
+    queueRepo.attachActivityReader(activity);
+
+    const response = await app.request("/api/queue/missing-row/transitions");
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "qitem_not_found" });
+    expect(activity).not.toHaveBeenCalled();
+  });
+
   it("inbox drop / absorb / deny round-trip", async () => {
     const drop = await app.request("/api/queue/inbox/drop", {
       method: "POST",
@@ -2009,6 +2704,38 @@ describe("queue routes", () => {
     const res = await app.request("/api/queue/list?destinationSession=b@r");
     const data = (await res.json()) as unknown[];
     expect(data).toHaveLength(1);
+  });
+
+  it("skips the compaction read for terminal queue listings without changing their response (#3645)", async () => {
+    const states = ["done", "failed", "denied", "canceled", "handed-off"];
+    const claimedAt = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+    const insert = db.prepare(`INSERT INTO queue_items
+      (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, claimed_at)
+      VALUES (?, ?, ?, 'lead@r', 'worker@r', ?, 'work', ?)`);
+    for (const state of states) {
+      for (let i = 0; i < 10; i++) insert.run(`${state}-${i}`, claimedAt, claimedAt, state, claimedAt);
+    }
+    insert.run("open", claimedAt, claimedAt, "in-progress", claimedAt);
+
+    const readCompaction = vi.fn(() => ({ stage: "restore-pending" as const, since: Date.now() }));
+    const listing = `/api/queue/list?state=${states.join(",")}&limit=100`;
+    const urls = [listing, `${listing}&compact=1`];
+    const read = async (url: string) => {
+      const response = await app.request(url);
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const expected = await Promise.all(urls.map(read));
+    expect(expected[0]).toHaveLength(50);
+    expect(expected[1]).toHaveLength(50);
+
+    queueRepo.attachCompactionReader(readCompaction);
+    expect(await Promise.all(urls.map(read))).toEqual(expected);
+    expect(readCompaction).not.toHaveBeenCalled();
+
+    const active = await read("/api/queue/list?state=in-progress");
+    expect(active).toMatchObject([{ qitemId: "open", pickup: { state: "working", grace: "restore-pending" } }]);
+    expect(readCompaction).toHaveBeenCalledExactlyOnceWith("worker@r");
   });
 
   it("issue2728 applies repeated exact tags before the limit and composes existing filters", async () => {
@@ -2188,6 +2915,34 @@ describe("queue routes", () => {
     expect((await ids("attention=1")).length).toBe(1);
     expect(await ids(`attention=1&updatedSince=${encodeURIComponent("2999-01-01T00:00:00Z")}`)).toEqual([]);
     expect(await ids(`attention=1&handedOffFrom=${source}`)).toEqual([]);
+  });
+
+  it("GET /api/queue/list applies an inclusive updatedSince with destination and state before the limit", async () => {
+    const seed = async (destinationSession: string, state: "pending" | "done", time: string, created: string) => {
+      const { qitemId } = await queueRepo.create({ sourceSession: "a@r", destinationSession, body: "time filter", nudge: false });
+      db.prepare("UPDATE queue_items SET ts_updated = ?, ts_created = ?, state = ? WHERE qitem_id = ?")
+        .run(`2026-12-01T05:00:00.${time}Z`, `2026-12-01T00:00:00.${created}Z`, state, qitemId);
+      return qitemId;
+    };
+    const at = await seed("b@r", "pending", "001", "001");
+    const after = await seed("b@r", "pending", "002", "002");
+    await seed("b@r", "pending", "000", "003");
+    await seed("b@r", "done", "003", "004");
+    await seed("c@r", "pending", "004", "005");
+
+    const params = new URLSearchParams({
+      destinationSession: "b@r", state: "pending", updatedSince: "2026-12-01T00:00:00.001-05:00",
+    });
+    const compact = await app.request(`/api/queue/list?${params}&compact=1&limit=1`);
+    expect(compact.headers.get("X-OpenRig-Truncated")).toBe("1");
+    expect(await compact.json()).toMatchObject([{ qitemId: after, tsUpdated: "2026-12-01T05:00:00.002Z" }]);
+
+    const full = await app.request(`/api/queue/list?${params}&limit=2`);
+    expect(full.headers.get("X-OpenRig-Truncated")).toBe("0");
+    expect(await full.json()).toMatchObject([
+      { qitemId: after, tsUpdated: "2026-12-01T05:00:00.002Z" },
+      { qitemId: at, tsUpdated: "2026-12-01T05:00:00.001Z" },
+    ]);
   });
 
   it("GET /api/queue/list?sort=updated picks a bounded window by latest update, so an old item closed last is in it", async () => {
@@ -3064,8 +3819,7 @@ describe("queue routes", () => {
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");
       for (const project of ["alpha", "beta"]) fs.mkdirSync(path.join(temporaryWorkspace, project, "src"), { recursive: true });
       fs.writeFileSync(catalog, "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
-      const seats = createDb();
-      migrate(seats, ALL_MIGRATIONS);
+      const seats = createAllMigrationsTestDb();
       seats.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'r')").run();
       seats.prepare("INSERT INTO nodes (id, rig_id, logical_id, cwd) VALUES ('node-1', 'rig-1', 'bob', ?)")
         .run(path.join(temporaryWorkspace, "beta", "src"));

@@ -58,7 +58,7 @@ export interface ApplyDeps {
   now(): string;
 }
 
-const restartCommand = (seat: string) => `rig seat restart ${shellWord(seat)} --keep-conversation`;
+const restartCommand = (seat: string) => `rig seat restart ${shellWord(seat)} --keep-conversation --reason <text>`;
 
 /** Why no restart command is given for a seat its session name no longer reaches alone (another seat has it, or none does). */
 const NO_NAME = "It has no restart command: a restart reaches a seat by its session name, and that name doesn't reach this seat alone";
@@ -254,7 +254,8 @@ export function switchKind(seat: string, r: ProviderSwitchResult): [AssignmentRe
   switch (r.outcome) {
     case "succeeded":
     case "rebind_in_progress": {
-      const warning = r.seat?.tokenApplied === false ? " The token didn't take effect yet; see the message." : "";
+      const warning = r.seat?.tokenApplied === false ? " The token didn't take effect yet; see the message."
+        : r.seat?.tokenApplied === null ? " Whether the token took effect is unknown; see the message." : "";
       return ["switched", `${message}${warning}`.trim() || r.outcome, undefined];
     }
     case "failed_safely":

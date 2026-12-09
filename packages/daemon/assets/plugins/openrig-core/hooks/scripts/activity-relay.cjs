@@ -89,6 +89,17 @@ function promptBoundaryFields(hookEvent, providerPayload) {
   };
 }
 
+// #3633: Claude Code runs short headless helpers of its own (`claude -p`, such as a conversation summary on Haiku) inside
+// an interactive seat. They inherit the seat's environment and load this plugin, so this relay would post their hooks as
+// the seat, and their transcript is their own `<session id>.jsonl`, so #2702's transcript check lets them through: a
+// helper's SessionStart became the seat's resume target, and its turn read as the seat's activity. Claude Code runs such
+// a process with CLAUDE_CODE_ENTRYPOINT=sdk-cli, where a seat's own interactive Claude runs as `cli` (recorded on Claude
+// Code 2.1.330). For a helper this relay posts nothing: no activity, no session identity, no first-launch marker. An unset
+// or other entrypoint (an older Claude Code, another runtime, an SDK or ACP runner) leaves the relay as it was.
+function isHeadlessClaudeHelper(env = process.env) {
+  return firstString(env.CLAUDE_CODE_ENTRYPOINT) === "sdk-cli";
+}
+
 /** JSON with every object's keys sorted, so the same value reads the same however a harness ordered its keys. */
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -127,6 +138,7 @@ function toolCallFingerprintFields(runtime, hookEvent, providerPayload) {
 // The route this run reports by, so the daemon can count one event once per route: "plugin" for the plugin's hook
 // (started with --from-plugin), "managed" for the settings or managed hook copy.
 function buildOpenRigPayload(providerPayload, env = process.env, now = () => new Date(), argv = process.argv) {
+  if (isHeadlessClaudeHelper(env)) return null;
   const sessionName = firstString(env.OPENRIG_SESSION_NAME, env.RIGGED_SESSION_NAME);
   const nodeId = firstString(env.OPENRIG_NODE_ID, env.RIGGED_NODE_ID);
   const runtime = firstString(env.OPENRIG_RUNTIME, env.RIGGED_RUNTIME);
@@ -415,6 +427,7 @@ function postHookPayload(payload, env = process.env) {
 
 function buildSessionIdentityPayload(providerPayload, env = process.env, now = () => new Date()) {
   if (!providerPayload || typeof providerPayload !== "object") return null;
+  if (isHeadlessClaudeHelper(env)) return null;
   const hookEvent = firstString(
     providerPayload.hookEvent, providerPayload.hookEventName,
     providerPayload.hook_event_name, providerPayload.event, providerPayload.eventName
@@ -490,11 +503,18 @@ function uid() {
 const SETTINGS_RELAY_TAIL = "state/claude-activity-hooks/activity-relay.cjs";
 
 // Keep this finite Node-command grammar in parity with parseManagedClaudeNodeCommand.
-// Canonical POSIX quotes and literal unquoted words only, optionally after one leading `exec` (the shape OpenRig writes
-// since #3416; the one without it is an earlier version's); no expansion or other wrappers.
+// Canonical POSIX quotes, literal words, or Windows PowerShell literal call arguments; no expansion or wrappers.
 function settingsRelayPath(command) {
   if (/[\r\n]/.test(command)) return null;
-  const token = /'(?:[^']|'"'"')*'|[-A-Za-z0-9_./:@%+=,]+/.source;
+  if (process.platform === "win32" && command.trim().startsWith("&")) {
+    const text = command.trim();
+    const token = "'(?:[^']|'')*'";
+    if (!new RegExp(`^&[ \\t]+${token}(?:[ \\t]+${token})+$`).test(text)) return null;
+    const words = text.slice(1).match(new RegExp(token, "g"));
+    command = words.map(word => "'" + word.slice(1, -1).replaceAll("''", "'").replace(/'/g, `'"'"'`) + "'").join(" ");
+  }
+  const literal = process.platform === "win32" ? /[-A-Za-z0-9_./:@%+=,][-A-Za-z0-9_./:@%+=,~]*/.source : /[-A-Za-z0-9_./:@%+=,]+/.source;
+  const token = `'(?:[^']|'"'"')*'|${literal}`;
   const m = new RegExp(`^(${token})[ \t]+(${token})$`).exec(command.trim().replace(/^exec[ \t]+/, ""));
   if (!m) return null;
   const decode = token => token.startsWith("'") ? token.slice(1, -1).split(`'"'"'`).join("'") : token;
@@ -502,16 +522,22 @@ function settingsRelayPath(command) {
   const executable = decode(m[1]);
   const relay = decode(m[2]);
   if (m.slice(1).some(token => token.startsWith("'") && quote(decode(token)) !== token)) return null;
-  if (!path.isAbsolute(relay) || !relay.endsWith(`/${SETTINGS_RELAY_TAIL}`)) return null;
+  const relayPath = path.normalize(relay);
+  const tail = path.sep + SETTINGS_RELAY_TAIL.split("/").join(path.sep);
+  if (!path.isAbsolute(relay) || !(process.platform === "win32"
+    ? relayPath.toLowerCase().endsWith(tail.toLowerCase()) : relayPath.endsWith(tail))) return null;
   if (executable !== "node" && (!path.isAbsolute(executable) || !/^node(?:\.exe)?$/i.test(path.basename(executable)))) return null;
   return { executable, relay };
 }
 
 function interpreterAvailable(executable, env) {
+  const pathKey = process.platform === "win32" ? Object.keys(env).sort().find(key => key.toUpperCase() === "PATH") : "PATH";
+  const searchPath = pathKey === undefined ? undefined : env[pathKey];
   const candidates = executable === "node"
-    ? typeof env.PATH === "string" ? env.PATH.split(path.delimiter).map(dir => path.resolve(dir || ".", "node")) : []
+    ? typeof searchPath === "string" ? searchPath.split(path.delimiter).map(dir => path.resolve((process.platform === "win32" ? dir.replace(/^"(.*)"$/, "$1") : dir) || ".", process.platform === "win32" ? "node.exe" : "node")) : []
     : [executable];
   return candidates.some(candidate => {
+    if (process.platform === "win32" && !/^node\.exe$/i.test(path.basename(candidate))) return false;
     try { fs.accessSync(candidate, fs.constants.X_OK); return fs.statSync(candidate).isFile(); }
     catch { return false; }
   });

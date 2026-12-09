@@ -96,7 +96,7 @@ export function parseCodexJsonl(content: string): StructuredTranscript {
   let messageCount = 0;
   let compactedCount = 0;
 
-  for (const rawLine of content.split("\n")) {
+  for (const rawLine of content.replace(/^\uFEFF/, "").split("\n")) {
     if (!rawLine.trim()) continue;
     lineCount++;
 

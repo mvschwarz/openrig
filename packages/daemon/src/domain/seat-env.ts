@@ -11,9 +11,19 @@ export type SeatEnv = Record<string, string>;
 const NAME = /^[A-Z_][A-Z0-9_]*$/;
 const RESERVED_PREFIX = "OPENRIG_";
 
-/** Tmux session variable listing the declared keys, so the managed Claude `env -i` launch can
- *  forward exactly those variables from the pane shell. Reserved by the OPENRIG_ prefix. */
+/** Tmux session variable listing the declared keys, so deny-by-default launches (`env -i` /
+ *  child allowlists) can forward exactly those variables from the pane shell. Reserved by the
+ *  OPENRIG_ prefix. */
 export const SEAT_ENV_KEYS_VAR = "OPENRIG_SEAT_ENV_KEYS";
+
+/** Network proxy and CA trust variables forwarded across seat launch boundaries so agents
+ *  behind corporate/lab proxies or private CAs can reach their providers and tools. */
+export const SEAT_PROXY_CA_ENV_VARS = [
+  "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+  "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+  "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+  "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY",
+] as const;
 
 export function validateSeatEnvName(name: string): string | null {
   if (!NAME.test(name)) return `"${name}" is not a valid name; names match ^[A-Z_][A-Z0-9_]*$`;
@@ -89,4 +99,25 @@ export function parseStoredSeatEnv(json: string | null | undefined): SeatEnv | n
 export function seatEnvLaunchVars(env: SeatEnv): SeatEnv {
   const keys = Object.keys(env);
   return keys.length > 0 ? { ...env, [SEAT_ENV_KEYS_VAR]: keys.join(",") } : {};
+}
+
+/** Read only valid, non-reserved names from the managed session marker. */
+export function parseSeatEnvKeys(raw: string | undefined): string[] {
+  const keys = (raw ?? "").split(",").filter(key => key !== "TMUX" && key !== "TMUX_PANE" && validateSeatEnvName(key) === null);
+  return [...new Set(keys)];
+}
+
+/** Dropped declarations either reveal the global value or restore a launch-level setting. */
+export function diffSeatEnvKeys(previousKeys: readonly string[], nextEnv: Readonly<SeatEnv>) {
+  const nextDeclaredKeys = parseSeatEnvKeys(nextEnv[SEAT_ENV_KEYS_VAR]);
+  const declared = new Set(nextDeclaredKeys);
+  const remove: string[] = [];
+  const reconcile: SeatEnv = {};
+  for (const key of previousKeys) {
+    if (declared.has(key)) continue;
+    const value = nextEnv[key];
+    if (value === undefined) remove.push(key);
+    else reconcile[key] = value;
+  }
+  return { nextDeclaredKeys, remove, reconcile };
 }

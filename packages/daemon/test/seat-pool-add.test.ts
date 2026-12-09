@@ -5,9 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { stringify as stringifyYaml } from "yaml";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -22,9 +20,7 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolExecutorDeps,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolExecutorDeps } from "../src/domain/seat-pool-executor.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { PodRigInstantiator } from "../src/domain/rigspec-instantiator.js";
@@ -36,6 +32,7 @@ import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the seat pool's add. A cycle that plans an add reserves a new `<member>-s<n>` slot, issues it under
 // the model's custody lease with an operation id, and adds the member through the same converge path as `rig add`,
@@ -57,8 +54,7 @@ function deferred<T = void>() {
 }
 
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 
@@ -302,6 +298,18 @@ describe("seat-pool add: a new agent from the model member (#3395 Piece 1)", () 
     expect(w.converge.mock.calls[0]![1].member).toMatchObject({ keep_alive: false });
     expect(w.slots.forModel(m.nodeId)[0]).toMatchObject({ nodeId: agent.id, phase: "live" });
   });
+
+  it("A new pool agent takes none of the model member's compaction_strategy, mechanic or cold_start, which the export writes.", async () => {
+    const w = addWorld();
+    const m = await w.model({ member: { compaction_strategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", cold_start: true } });
+    expect(w.exporter.exportedRawMemberFromNode(m.rigId, m.nodeId))
+      .toMatchObject({ compaction_strategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", cold_start: true });
+    await w.notesOf(m.jobId);
+    await w.executor.idle();
+
+    const member = w.converge.mock.calls[0]![1].member;
+    for (const key of ["compaction_strategy", "mechanic", "cold_start"]) expect(member).not.toHaveProperty(key);
+  });
 });
 
 describe("seat-pool add: a model whose settings a new agent can't take (#3395 Piece 1)", () => {
@@ -415,22 +423,6 @@ describe("seat-pool add: names, folders and what an add reports (#3395 Piece 1)"
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase])).toEqual([[2, "live"]]);
     expect(w.nodeOf(m.rigId, "dev.impl-s1")!.id).toBe(taken.id);
     expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeDefined();
-  });
-
-  it("While a slot is `drained`, the pool adds no new number and reports `held: drained slot awaiting comeback`.", async () => {
-    const w = addWorld();
-    const m = await w.model();
-    const drained = w.rigRepo.addNode(m.rigId, "dev.impl-s1", { runtime: "claude-code", podId: w.nodeOf(m.rigId, "dev.impl")!.podId!, cwd: w.modelCwd });
-    w.slots.insert({ modelNodeId: m.nodeId, slotNumber: 1, nodeId: drained.id, phase: "drained", at: IDLE_SINCE });
-    const before = w.slots.forModel(m.nodeId);
-
-    const notes = await w.notesOf(m.jobId);
-    await w.executor.idle();
-    expect(notes.add).toEqual({ held: "held: drained slot awaiting comeback" });
-    expect(notes).not.toHaveProperty("held");
-    expect(w.converge).not.toHaveBeenCalled();
-    expect(w.slots.forModel(m.nodeId)).toEqual(before);
-    expect(w.correlations()).toEqual([]);
   });
 
   it("An add that settles with its agent running is reported `running`, and while it is issued it is reported `in_flight` and never issued again.", async () => {

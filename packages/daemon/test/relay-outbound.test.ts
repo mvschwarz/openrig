@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { buildInProcessWire } from "../src/domain/gateway/gateway-subsystem.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { OUTBOUND_OP, type OutboundPostPayload } from "../src/domain/gateway/slack/outbound-driver.js";
@@ -283,6 +285,9 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(envPark).toBeDefined();
     expect(validateRelayOutboundEnvelope(envPark)).toEqual({ ok: true, envelope: envPark });
     expect(envPark.deliveryId).toBe("dec-park-1");
+    // #3844: a bridge acking after its own delivery step can name the row and notification from the envelope alone.
+    expect(envPark.qitemId).toBe("q-park-1");
+    expect(envPark.notificationKey).toBe("q-park-1:7");
     expect(envPark.recipient).toEqual({ handle: "sam_wa" });
     expect(envPark.intent).toBe("decision");
     expect(envPark.outcome).toBe("interrupt");
@@ -337,6 +342,8 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(envUpdate.intent).toBe("update");
     expect(envUpdate.outcome).toBe("notify");
     expect(envUpdate.replyRef).toBeNull();
+    expect(envUpdate.qitemId).toBe("q-upd-1");
+    expect(envUpdate.notificationKey).toBe("q-upd-1:1");
 
     // 3. Multi-item digest -> top-level replyRef is null; per-question refs in items[] prevent one reply from approving several
     const digestDecision: OutboundDecision = {
@@ -475,6 +482,40 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     releaseDeliver();
     await tick();
     expect(findPendingRelayReplyRef(home, offeredRef)).toEqual({ found: false });
+  });
+
+  // A bridge restart closes the idle socket a pooled POST would reuse; Node 22.16's fetch then fails that POST
+  // with "other side closed" before it reaches the bridge (the lost-ACK replay case below, on that version).
+  it("asks the bridge to close each relay POST's connection, so no later POST reuses a socket the bridge may have closed", async () => {
+    const requested: Array<string | undefined> = [];
+    const socketClosed: Array<Promise<void>> = [];
+    const server = createServer((req, res) => {
+      requested.push(req.headers.connection);
+      socketClosed.push(new Promise((resolve) => req.socket.once("close", () => resolve())));
+      req.resume();
+      req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/outbound`;
+    const envelope: RelayOutboundEnvelope = {
+      v: 1,
+      deliveryId: "dec-conn-1",
+      recipient: { handle: "sam_wa" },
+      intent: "decision",
+      outcome: "interrupt",
+      summary: "Deploy v2?",
+      body: "Body",
+      replyRef: null,
+    };
+    try {
+      expect(await postRelayEnvelope({ url, outboundToken: "out-tok-valid-123456", envelope })).toEqual({ ok: true, status: 200 });
+      expect(requested).toEqual(["close"]);
+      // The connection ends after the answer instead of idling in the pool.
+      await socketClosed[0];
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("enforces loopback http endpoint, rejects redirects, bounds timeouts, and sanitizes secret tokens on error", async () => {

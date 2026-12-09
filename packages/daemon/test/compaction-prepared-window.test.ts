@@ -12,7 +12,6 @@
 // Real SessionTransport over a real TmuxAdapter whose tmux commands are recorded instead of run: the input box is a real
 // composer frame, a draft in it is what the adapter reads, and a /compact counts only when it was pasted (the adapter's
 // paste-buffer), never when the fake merely recorded a refused call. No tmux server, no Claude Code.
-import Database from "better-sqlite3";
 import stringWidth from "string-width";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,18 +19,15 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
-import {
-  ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, COMPACTION_RECORD_FILE,
-  RESTART_RECOVERY_WINDOW_MS_DEFAULT,
-} from "../src/domain/claude-compaction-enforcer.js";
+import { ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, COMPACTION_RECORD_FILE, RESTART_RECOVERY_WINDOW_MS_DEFAULT } from "../src/domain/claude-compaction-enforcer.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { DeliveryGuardError, SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { CAPTURE_READABLE_BUDGET_MS, SessionTransport } from "../src/domain/session-transport.js";
 import { TerminalPolicyRefusal } from "../src/domain/terminal-policy.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@test";
 const PREP_TEXT = "automatic compaction preparation is now required";
@@ -56,8 +52,7 @@ function frame(body: string): ComposerSnapshot {
 type Refusal = "draft" | "guard" | "pane" | "terminal-policy" | "uncertain" | null;
 
 async function fixture() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1');
@@ -417,6 +412,25 @@ describe("#2682: a completed map holds its attempt until the window", () => {
     expect(f.compactPastes()).toBe(1);
     expect(f.prepRequests()).toBe(1);
     expect(restarted.getPreparationState(seat)).toMatchObject({ attemptId, status: "compact-sent" });
+  });
+
+  it.each(["recorded", "missing", "invalid"])("a restart preserves the preparation and only uses a trustworthy start for queue grace (%s)", async (clock) => {
+    const f = await fixture();
+    const startedAt = f.now();
+    const id = await preparedBy(f, "draft");
+    const file = f.recordPath();
+    const record = f.readRecord(file);
+    if (clock === "missing") delete record.startedAt;
+    if (clock === "invalid") record.startedAt = "unknown";
+    writeFileSync(file, JSON.stringify(record));
+
+    f.advance(45 * 60_000);
+    f.draft("still typing");
+    const restarted = f.daemon();
+    await restarted.maybeAutoCompact(sample(60));
+    expectPrepared(f, id, restarted);
+    expect(restarted.pickupCompaction(seat)).toEqual(
+      clock === "recorded" ? { stage: "compaction-preparing", since: startedAt } : null);
   });
 
   // Case 8c

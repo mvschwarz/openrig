@@ -134,6 +134,20 @@ describe("RigStatusControl — compact modal-launch button (no inline card)", ()
     });
   }
 
+  it("r3 non-array warnings do not crash the compact control", async () => {
+    routeFetch({ ...RIG_STATUS_UP, status: "down", warnings: {} });
+    renderWithClient(<RigStatusControl rigId="r9" rigName="demo" />);
+    await waitFor(() => expect(screen.getByTestId("rig-status-badge-r9").textContent).toContain("down"));
+    expect(screen.getByTestId("rig-primary-action-r9").textContent).toContain("Restore / launch");
+  });
+
+  it("shows restore pool caveats in the compact status badge tooltip",async()=>{
+    const warning="Restore: the seat pool read failed; restore treats worker-s1 as an ordinary seat.";
+    routeFetch({...RIG_STATUS_UP,status:"down",warnings:[warning]});
+    renderWithClient(<RigStatusControl rigId="r9" rigName="demo" />);
+    await waitFor(()=>expect(screen.getByTestId("rig-status-badge-r9").getAttribute("title")).toContain(warning));
+  });
+
   it("renders compact (no rig-status-card) with the verdict badge + seats + primary button", async () => {
     routeFetch({ ...RIG_STATUS_UP, status: "partial", seatsRunning: 5 });
     renderWithClient(<RigStatusControl rigId="r9" rigName="demo" />);
@@ -172,6 +186,30 @@ describe("RigStatusControl — compact modal-launch button (no inline card)", ()
 });
 
 describe("LaunchRecoveryModal — plan-before-mutation + the LOCK + honesty", () => {
+  it("kept-down restore forecast qualifies fresh guidance without starting excluded seats", async () => {
+    mockFetch.mockImplementation((url: unknown, init?: RequestInit) => {
+      if (String(url).includes("/launch-plan")) {
+        const body = init?.body ? JSON.parse(init.body as string) : {};
+        return jsonResponse({ ...MIXED_PLAN, nodes: [
+          { logicalId: "lead", intendedAction: body.freshLogicalIds ? "fresh-primed" : "resume-original", tokenState: "present", freshRequired: false },
+          { logicalId: "pool.s1", intendedAction: "kept-down", tokenState: "present", freshRequired: false, reason: "drained pool agent, not started" },
+          { logicalId: "outside", intendedAction: "leave-attached", tokenState: "present", freshRequired: false },
+        ] });
+      }
+      return jsonResponse({});
+    });
+    renderWithClient(<LaunchRecoveryModal rigId="rig1" rigName="openrig-delivery" open onOpenChange={() => {}} />);
+    await waitFor(() => expect(screen.getByTestId("launch-plan-table")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("launch-policy-fresh"));
+    await waitFor(() => expect((screen.getByTestId("launch-execute") as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByTestId("launch-execute").textContent).not.toContain("all seats");
+    expect(screen.getByTestId("plan-verdict-pool.s1").textContent).toContain("kept-down");
+    expect(screen.getByTestId("plan-verdict-outside").textContent).toContain("leave-attached");
+    expect(screen.getByText(/Kept-down and attached seats stay as they are/)).toBeTruthy();
+    expect(screen.queryByText(/creates NEW sessions for ALL seats/)).toBeNull();
+    expect(mockFetch.mock.calls.some(call => String(call[0]).endsWith("/up"))).toBe(false);
+  });
+
   beforeEach(() => mockFetch.mockReset());
   afterEach(cleanup);
 
@@ -230,7 +268,7 @@ describe("LaunchRecoveryModal — plan-before-mutation + the LOCK + honesty", ()
     await waitFor(() => {
       const execute = screen.getByTestId("launch-execute") as HTMLButtonElement;
       expect(execute.disabled).toBe(false);
-      expect(execute.textContent).toContain("Fresh-prime all seats");
+      expect(execute.textContent).toContain("Fresh-prime launching seats");
     });
 
     // Execute → posts to /up with per-seat freshLogicalIds (never a global flip).

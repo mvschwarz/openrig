@@ -54,6 +54,12 @@ async function run(args: string[], deps: StatusDeps): Promise<{ logs: string[]; 
   return { logs, exitCode };
 }
 
+// What the daemon's precheck says, before a running Claude seat is touched, when its pane session can't take its token step.
+const PANE_SESSION_WARNING = "This seat's Claude subscription token (forecast): when this was checked, the tmux session has no OpenRig "
+  + "identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's. If that's still so when a "
+  + "relaunch builds its launch, the launch leaves the token step out and Claude starts without the token, on whatever credential it would "
+  + "otherwise receive, which may be another account. The launch checks again and reports what it did; a switch doesn't stop for this.";
+
 describe("rig provider CLI grammar (daemon-backed)", () => {
   let server: http.Server;
   let port: number;
@@ -231,6 +237,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
       }
       if (path === "/api/provider/bindings") return send(200, { bindings: FOUR_BLOCK.bindings });
       if (path === "/api/provider/signals") return send(200, { signals: FOUR_BLOCK.signals });
+      if (path === "/api/provider/precheck" && (req.url ?? "").includes("toAccount=forecast")) return send(200, { safe: true,
+        claude: { label: "forecast", tokenFile: "/synthetic/work.token", checked: [], notChecked: [], warnings: [PANE_SESSION_WARNING] } });
       if (path === "/api/provider/precheck") return send(200, { safe: false, reasons: ["target_needs_reauth"] });
       if (path === "/api/provider/switch") {
         if (body.includes("bad")) return send(400, { error: "invalid target account" });
@@ -243,7 +251,7 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
       }
       return send(500, { error: "not found" });
     });
-    await new Promise<void>((r) => server.listen(0, r));
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     port = (server.address() as { port: number }).port;
   });
   afterAll(() => server.close());
@@ -272,6 +280,13 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(JSON.parse(logs.join("\n"))).toEqual({ safe: false, reasons: ["target_needs_reauth"] });
     // an unsafe precheck exits nonzero so scripts can gate.
     expect(exitCode).toBe(1);
+  });
+
+  it("precheck prints a Claude seat's warning, found before anything is touched, under its safe verdict", async () => {
+    const { logs, exitCode } = await run(["precheck", "--seat", "dev-a@rig", "--to-account", "forecast", "--token-file", "/synthetic/work.token"], runningDeps(port));
+    expect(logs).toContain("SAFE");
+    expect(logs).toContain(`warning: ${PANE_SESSION_WARNING}`);
+    expect(exitCode).toBeFalsy();
   });
 
   it("switch POSTs seat/to-account and --json emits the outcome", async () => {
@@ -564,7 +579,7 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
       { seat: "c3@fleet", runtime: "codex", current: "saved login team (seat registry)", effect: "unchanged", activity: "idle" },
       { seat: "cl@fleet", runtime: "claude-code", current: "the login in /h/.claude", effect: "not_affected", activity: "idle", notes: ["a claude-code seat: a codex assignment doesn't touch it"] },
     ],
-    codexHomes: [{ home: "/homes/a", seats: [{ seat: "c1@fleet", rig: "fleet", effect: "would restart" }, { seat: "p@other", rig: "other", effect: "not restarted; needs rig seat restart p@other" }] }],
+    codexHomes: [{ home: "/homes/a", seats: [{ seat: "c1@fleet", rig: "fleet", effect: "would restart" }, { seat: "p@other", rig: "other", effect: "not restarted; needs rig seat restart p@other --keep-conversation --reason <text>" }] }],
     intent: { label: "team", reference: "the login team saved in /homes/a", requestedBy: "lead@fleet", at: "2026-11-21T07:00:00.000Z" },
     digest: "0123456789ab",
     note: "A plan only: nothing was changed.",
@@ -619,7 +634,7 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
       "cl@fleet: not affected (a claude-code seat: a codex assignment doesn't touch it)",
       "Codex home /homes/a: one switch; every seat on it:",
       "  c1@fleet (rig fleet): would restart",
-      "  p@other (rig other): not restarted; needs rig seat restart p@other",
+      "  p@other (rig other): not restarted; needs rig seat restart p@other --keep-conversation --reason <text>",
       "A plan only: nothing was changed. Apply exactly this plan with: rig provider assign fleet --provider codex --account team --include-overrides --account-home /prepared --apply --plan 0123456789ab",
     ]);
   });

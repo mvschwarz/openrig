@@ -7,8 +7,6 @@ import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import { createDaemon } from "../src/startup.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
-const pluginVendorUrl = "https://github.com/mvschwarz/openrig-plugins/releases/latest/download/openrig-core.tar.gz";
-
 async function createTestDaemon(
   options: Parameters<typeof createDaemon>[0],
 ): Promise<Awaited<ReturnType<typeof createDaemon>>> {
@@ -17,12 +15,11 @@ async function createTestDaemon(
   globalThis.fetch = async (input) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     fetchedUrls.push(url);
-    if (url !== pluginVendorUrl) throw new Error(`unexpected startup fetch: ${url}`);
-    return new Response(null, { status: 404 });
+    throw new Error(`unexpected startup fetch: ${url}`);
   };
   try {
     const daemon = await createDaemon(options);
-    expect(fetchedUrls).toEqual([pluginVendorUrl]);
+    expect(fetchedUrls).toEqual([]);
     return daemon;
   } finally {
     globalThis.fetch = originalFetch;
@@ -174,10 +171,12 @@ describe("SessionTransport stage timing", () => {
         { verify: true },
       );
       expect(result.ok, JSON.stringify({ reason: result.reason, error: result.error }).slice(0, 1000)).toBe(true);
+      // #14: after Enter, one look at the box (this seat's hooks don't report, so it's the only look), then the post capture.
       expect(timer.records.map((record) => record.site)).toEqual([
         "session_transport.pre_capture",
         "session_transport.send_text",
         "session_transport.submit",
+        "session_transport.submit_confirm_capture",
         "session_transport.post_capture",
       ]);
     } finally {

@@ -133,7 +133,7 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
         res.end();
       }
     });
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = (server.address() as { port: number }).port;
   });
   beforeEach(() => {
@@ -152,6 +152,60 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     return prog;
   }
 
+  it.each(["fresh", "stale", "missing", "collector"] as const)("shows launch status with %s samples in human and JSON nodes", async state => {
+    const decision = { decision: "kept_custom", layer: "local", collectorAdded: false };
+    const node = nodeAt("wrapper", state === "missing" ? null : 42, state !== "stale");
+    nodesByRig["rig-1"] = [{ ...node, ...(state === "collector" ? {} : { statusLineDecision: decision }) }];
+    const human = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+    const status = human.logs.filter(line => line.startsWith("Status line ("));
+    if (state === "collector") expect(status).toEqual([]);
+    else {
+      const sample = state === "fresh" ? `samples arriving (fresh as of ${node.contextUsage.sampledAt})`
+        : state === "stale" ? `latest sample stale as of ${node.contextUsage.sampledAt}` : "no samples yet";
+      expect(status).toEqual([`Status line (demo-wrapper): kept custom line (local); collector not added; ${sample}`]);
+      expect(status.join("")).not.toContain("off");
+    }
+    for (const full of [false, true]) {
+      const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", ...(full ? ["--full"] : [])]); });
+      const body = JSON.parse(json.logs.join(""));
+      const entries = Array.isArray(body) ? body : body.entries;
+      if (state === "collector") expect(entries[0]).not.toHaveProperty("statusLineDecision");
+      else {
+        expect(entries[0].statusLineDecision).toEqual(decision);
+        expect(entries[0].contextUsage).toMatchObject({ sampledAt: node.contextUsage.sampledAt, fresh: node.contextUsage.fresh });
+      }
+    }
+  });
+
+  it("allows explicit statusLineDecision field selection", async () => {
+    const decision = { decision: "kept_custom", collectorAdded: false };
+    nodesByRig["rig-1"] = [{ ...nodeAt("wrapper", null), statusLineDecision: decision }];
+    const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--fields", "statusLineDecision,contextUsage"]); });
+    const body = JSON.parse(json.logs.join(""));
+    const entries = Array.isArray(body) ? body : body.entries;
+    expect(entries[0]).toMatchObject({ statusLineDecision: decision, contextUsage: { sampledAt: null } });
+  });
+
+  it("shows the collector-added and unknown decisions in human and JSON nodes", async () => {
+    const added = { decision: "collector_added", collectorAdded: true };
+    const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false };
+    nodesByRig["rig-1"] = [
+      { ...nodeAt("added", 42), statusLineDecision: added },
+      { ...nodeAt("unknown", 42), statusLineDecision: unknown },
+    ];
+    const human = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+    const status = human.logs.filter(line => line.startsWith("Status line ("));
+    expect(status).toEqual([
+      "Status line (demo-added): collector added",
+      "Status line (demo-unknown): couldn't tell (private_staging_failed)",
+    ]);
+    const json = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]); });
+    const body = JSON.parse(json.logs.join(""));
+    const entries = Array.isArray(body) ? body : body.entries;
+    expect(entries[0].statusLineDecision).toEqual(added);
+    expect(entries[1].statusLineDecision).toEqual(unknown);
+  });
+
   it("displays configured budget beside raw usage while filters still use raw usage", async () => {
     nodesByRig["rig-1"] = [{ ...nodeAt("budget", 15), contextUsage: {
       ...nodeAt("budget", 15).contextUsage, source: "claude_statusline_json",
@@ -162,6 +216,23 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     const filtered = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--filter", "contextUsage.percent>=60"]); });
     const body = JSON.parse(filtered.logs.join("\n"));
     expect(Array.isArray(body) ? body : body.entries).toEqual([]);
+  });
+
+  it("shows Claude's compaction figure beside full-window usage, in place of the budget estimate", async () => {
+    const budget = { tokens: 200000, usedPercentage: 90, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" };
+    nodesByRig["rig-1"] = [
+      { ...nodeAt("settings-window", 18), contextUsage: { ...nodeAt("settings-window", 18).contextUsage,
+        source: "claude_statusline_json", configuredBudget: null, compactionUsedPercentage: 69 } },
+      { ...nodeAt("env-window", 18), contextUsage: { ...nodeAt("env-window", 18).contextUsage,
+        source: "claude_statusline_json", configuredBudget: budget, compactionUsedPercentage: 91 } },
+      { ...nodeAt("same-window", 18), contextUsage: { ...nodeAt("same-window", 18).contextUsage,
+        source: "claude_statusline_json", configuredBudget: null, compactionUsedPercentage: 18 } },
+    ];
+    const text = (await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); })).logs.join("\n");
+    expect(text).toMatch(/settings-window[^\n]*\): 18% \/ 69% compaction \(Claude\); sample /);
+    expect(text).toMatch(/env-window[^\n]*\): 18% \/ 91% compaction \(Claude\); configured 200000 tokens from CLAUDE_CODE_AUTO_COMPACT_WINDOW; sample /);
+    expect(text).not.toMatch(/Context \([^)]*same-window/);
+    expect(text).not.toContain("90% budget");
   });
 
   it("keeps unknown budgets out of the compact footer while retaining raw JSON telemetry", async () => {
@@ -234,6 +305,25 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     const env = JSON.parse(logs.join(""));
     const entries = Array.isArray(env) ? env : env.entries;
     expect(entries.map((e: { canonicalSessionName: string }) => e.canonicalSessionName)).toEqual(["demo-alpha"]);
+  });
+
+  it("takes the context state from Claude's compaction figure and leaves contextUsage.percent on the full window", async () => {
+    const near = nodeAt("alpha", 18);
+    const noFullWindow = nodeAt("beta", 40);
+    nodesByRig["rig-1"] = [
+      { ...near, contextUsage: { ...near.contextUsage, compactionUsedPercentage: 85 } },
+      { ...noFullWindow, contextUsage: { ...noFullWindow.contextUsage, usedPercentage: null, compactionUsedPercentage: 90 } },
+      nodeAt("gamma", 30),
+    ];
+    const names = async (filter: string) => {
+      const { logs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--filter", filter]);
+      });
+      const env = JSON.parse(logs.join(""));
+      return (Array.isArray(env) ? env : env.entries).map((e: { canonicalSessionName: string }) => e.canonicalSessionName);
+    };
+    expect(await names("contextUsage.state=critical")).toEqual(["demo-alpha", "demo-beta"]);
+    expect(await names("contextUsage.percent>=80")).toEqual([]);
   });
 
   it("--filter contextUsage.state=unknown picks no-sample seats", async () => {

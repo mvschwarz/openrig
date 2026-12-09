@@ -27,6 +27,10 @@ Claude Code reads this variable from v2.1.280. OpenRig doesn't check the Claude 
 variable, starts normally, and doesn't load these hooks. The behaviour was checked on Claude Code 2.1.296 and not on
 earlier versions.
 A Claude started from inside a seat (its shell or Bash tool) inherits the seat's environment and so loads the plugin as well.
+A seat-scoped tool of your own (an MCP server, a cache) should read `OPENRIG_SEAT_LAUNCH_DIR`. Every seat launched in an
+absolute folder gets it, whatever plugins it selected (see "Launch environment" in [rig-spec.md](rig-spec.md)). Don't use
+`OPENRIG_SEAT_PROJECT_DIR` for this: only this plugin's seats get it, and setting it switches the plugin's hooks on.
+Several agents can share a launch folder, so key per-agent state on `OPENRIG_SESSION_NAME` and use this value only as the folder.
 A seat that loads the plugin is also given `OPENRIG_SEAT_PROJECT_DIR`, its launch project, and the plugin's seat effects (the
 activity and session-identity posts, the compaction hooks, refocus, and the first-launch marker) run only when that Claude's
 `CLAUDE_PROJECT_DIR` names the same folder (compared by real path, so a trailing slash or symlink doesn't matter). A nested
@@ -43,6 +47,20 @@ It keeps explicit disables, refusals, unknown config layers and other plugins' s
 Codex's "continue without trusting" leaves no record: a skip of an otherwise eligible OpenRig-owned update may therefore be superseded on retry.
 OpenRig records its approved bundle in `CODEX_HOME/.openrig-core-hook-trust.json` and leaves Codex's immutable `.hook-trust` baseline untouched.
 Codex 0.164 checks bundle contents when hooks run; a later edit requires native approval again. Older Codex versions enforce their own trust rules.
+**An upgrade waits while a Codex seat runs in that Codex home.** Codex checks each plugin hook against the approvals a
+session loaded when it started, and a running session points its hooks at a newly installed version, so replacing the plugin
+under it turns its refocus and compaction hooks off ("plugin contents changed; hook approval required") until it restarts
+(read from Codex 0.169.0's source, #3385). So OpenRig doesn't replace an installed openrig-core in a Codex home while any
+Codex seat runs there, whether or not it selected the plugin (Codex loads the installed plugin into every session in a home).
+A seat with its own `CODEX_HOME` holds only that home, and a seat whose session or processes can't be read counts as running.
+The running process's home is used: changing its next-launch home does not move the running session. If that home can't
+be read, the warning names the seat and its unreadable home; it holds the upgrade until the process exits or its home can be read.
+Seats started there meanwhile start with the installed version. The daemon log names the seats holding it
+(`codex core plugin deferred: …`) at each daemon start and each Codex start that waits, and a launch or a
+`rig seat restart` that waits lists them in its own warnings too. The upgrade installs at the next Codex start in that home with no other Codex seat running: a fresh launch, a
+resume such as `rig up <rig> --existing`, or `rig seat restart <seat> --keep-conversation`, which installs it after the old
+Codex stops and before the new one starts; a daemon start does it for the daemon's own Codex home. A first install still
+comes only from a daemon start or a fresh start of a seat that selected the plugin.
 The Codex
 column above then applies only to a Codex seat whose plugin selection includes openrig-core: every Codex hook command
 exits 0 before running anything unless OpenRig gave that seat `OPENRIG_SEAT_PROJECT_DIR` and an explicit
@@ -75,13 +93,23 @@ seconds, where they used to stop it at 5; the other OpenRig hooks keep theirs. S
 pass 5 seconds now completes instead of being stopped with nothing delivered, and a hook that hangs outside its lookups
 can hold a prompt for up to those 60 seconds.
 
+For native OMP seats (`runtime: omp-tui`), the wrapper allows 25 seconds. Lookups get at most 23 seconds,
+leaving 1.5 seconds for the issue report and 0.5 seconds for process overhead. If
+`OPENRIG_REFOCUS_BUDGET_MS` exceeds 23000, the seat displays both budgets at session start.
+Refocus stays pending until OMP accepts the custom message into the conversation. If OMP cancels
+or retries prompt preparation, the next preparation can deliver the pending context.
+
 A configured REF resolution failure degrades loudly in the delivered payload while still completing the hook — a
 refocus must never break a seat's turn.
 
-**Overlapping events (unresolved).** Two hook runs for the same seat and occupant are not serialized. If they overlap,
-a `PostCompact` recorded while a prompt is delivering can be lost, and one refocus can be delivered twice. This is
-reproduced between hook processes; whether a harness overlaps these events for one session is not established, so it is
-an open gap, not one shown to be safe.
+**Coordinating events.** Hook runs share a per-occupant pending revision and delivery claim. A new `PostCompact`
+recorded while an earlier refocus is rendering remains due. A live delivery owner is honored even when the next hook
+cannot take the start guard. Before writing context, a coordinated delivery reserves the completion guard; if it is
+busy, that attempt emits no context and leaves the refocus pending for the next submission. An interrupted writer can
+retry, and another compaction in the same turn gets its own refocus. The guard covers the output callback and state
+update, not trace rendering or the daemon health report. These are hook-process controls, not evidence of native
+submission overlap or of the model consuming the output. Unavailable or unwritable coordination retains the existing
+fail-open delivery behavior; it does not guarantee one delivery when coordination fails.
 
 Failed trace or configured-content resolution keeps refocus due. After three
 consecutive failed attempts for the same seat and occupant, the hook emits one

@@ -217,6 +217,17 @@ describe("rig seat runtime-home and record-runtime-home", () => {
     expect(logs.join("\n")).toContain("--expect-occupant gen-1 --expect-original 019a-orig --expect-revision 2");
   });
 
+  it("#4546: notes when a launch_wrapper may override the configured runtime home at launch", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, runtime: "claude-code",
+      variable: "CLAUDE_CONFIG_DIR", home: "/Users/op/.claude-evonomics", source: "daemon_environment",
+      launchWrapper: ["/path/to/claude-profile", "--flag"], effectiveHome: "unverified",
+      occupantGeneration: "gen-1", original: "019a-orig", revision: 0, record: null } }, calls);
+    const { logs } = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "runtime-home", "dev-impl@homes"]).then(() => {}));
+    expect(logs).toContain("dev.impl@homes (claude-code): CLAUDE_CONFIG_DIR=/Users/op/.claude-evonomics from daemon_environment (configured)");
+    expect(logs).toContain('  Launch wrapper: ["/path/to/claude-profile","--flag"] (may override CLAUDE_CONFIG_DIR at launch; actual home unverified)');
+  });
+
   it("sends every expectation, none as null, with an operation id it prints", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, to: "/homes/codex-b",
@@ -246,6 +257,130 @@ describe("rig seat runtime-home and record-runtime-home", () => {
     expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "record_runtime_home_outcome_unknown", message: expect.stringContaining(said),
       guidance: expect.stringContaining("--operation-id op-retry-00002") });
     expect(exitCode).toBe(1);
+  });
+});
+
+describe("rig seat set-launch-wrapper", () => {
+  const args = ["node", "rig", "seat", "set-launch-wrapper", "dev@project"];
+
+  it.each([false, true])("surfaces daemon-returned warnings (json=%s)", async json => {
+    const root = mkdtempSync(join(tmpdir(), "seat-wrapper-")), file = join(root, "wrapper.json");
+    const wrapper = ["wrapper", "--flag"];
+    writeFileSync(file, JSON.stringify(wrapper));
+    const warning = 'The launch wrapper is saved for future launches and the running process is unchanged. With the current community preset "community-cli" (runner without launch_wrapper: true), the next launch will reject it.';
+    const data = { ok: true, from: null, to: wrapper, changed: true, effect: "next_launch", warnings: [warning] };
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { logs, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data }, calls)).parseAsync([
+        ...args, "--argv-file", file, "--reason", "select environment", ...(json ? ["--json"] : []),
+      ]).then(() => {}));
+      expect(calls).toEqual([{ path: "/api/seat/set-launch-wrapper/dev%40project", body: {
+        wrapper, reason: "select environment", operator: undefined,
+      } }]);
+      expect(exitCode).toBeUndefined();
+      if (json) {
+        expect(logs).toHaveLength(1);
+        expect(JSON.parse(logs[0]!)).toEqual(data);
+        expect(warn).not.toHaveBeenCalled();
+      } else {
+        expect(warn).toHaveBeenCalledExactlyOnceWith(`Warning: ${warning}`);
+        expect(logs.join("\n")).toContain("recorded and audited");
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("explains when the saved wrapper is used and that arguments are stored and audited", () => {
+    const command = seatCommand(makeDeps({ status: 200, data: {} }, [])).commands.find(sub => sub.name() === "set-launch-wrapper")!;
+    let help = "";
+    command.configureOutput({ writeOut: output => { help += output; } }).outputHelp();
+    expect(help).toContain("the saved wrapper is used on the next launch, resume, restore or runtime switch");
+    expect(help).toContain("Do not put credentials in the arguments: they are stored and recorded in the audit event.");
+  });
+
+  it("reads the argv file and posts the wrapper, reason and operator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "seat-wrapper-")), file = join(root, "wrapper.json");
+    const wrapper = ["/path with spaces/wrapper", "--flag", "literal 'quotes' and $dollars"];
+    writeFileSync(file, JSON.stringify(wrapper));
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, from: null, to: wrapper, changed: true, effect: "next_launch" } }, calls);
+    try {
+      const { logs, exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([
+        ...args, "--argv-file", file, "--reason", "select environment", "--operator", "operator@project",
+      ]).then(() => {}));
+      expect(calls).toEqual([{ path: "/api/seat/set-launch-wrapper/dev%40project", body: {
+        wrapper, reason: "select environment", operator: "operator@project",
+      } }]);
+      expect(logs.join("\n")).toContain("recorded and audited");
+      expect(logs.join("\n")).toContain("next fresh launch or rebuild handover");
+      expect(logs.join("\n")).toContain("running process is untouched");
+      expect(exitCode).toBeUndefined();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("requires a reason before contacting the daemon", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    await expect(makeCommand(makeDeps({ status: 200, data: {} }, calls)).parseAsync([...args, "--clear"]))
+      .rejects.toThrow(/--reason/);
+    expect(calls).toEqual([]);
+  });
+
+  it.each([[], ["--clear", "--argv-file", "unused.json"]].map(selection => ({ selection })))("requires exactly one selection ($selection)", async ({ selection }) => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const { errors, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: {} }, calls)).parseAsync([
+      ...args, ...selection, "--reason", "select environment",
+    ]).then(() => {}));
+    expect(exitCode).toBe(1);
+    expect(errors.join("\n")).toContain("Choose exactly one");
+    expect(calls).toEqual([]);
+  });
+
+  it.each(["{broken", "null", "{}", '"wrapper"', '["wrapper", 42]'])("rejects an invalid JSON array file %s", async content => {
+    const root = mkdtempSync(join(tmpdir(), "seat-wrapper-")), file = join(root, "wrapper.json");
+    writeFileSync(file, content);
+    const calls: Array<{ path: string; body: unknown }> = [];
+    try {
+      const { exitCode, errors } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: {} }, calls)).parseAsync([
+        ...args, "--argv-file", file, "--reason", "select environment",
+      ]).then(() => {}));
+      expect(exitCode).toBe(1);
+      expect(errors.join("\n")).toContain("Cannot read a JSON array");
+      expect(calls).toEqual([]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("reports an unreadable argv file without contacting the daemon", async () => {
+    const root = mkdtempSync(join(tmpdir(), "seat-wrapper-"));
+    const calls: Array<{ path: string; body: unknown }> = [];
+    try {
+      const { exitCode } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: {} }, calls)).parseAsync([
+        ...args, "--argv-file", join(root, "missing.json"), "--reason", "select environment",
+      ]).then(() => {}));
+      expect(exitCode).toBe(1);
+      expect(calls).toEqual([]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([200, 400, 409, 500])("posts clear and preserves the JSON response (HTTP %s)", async status => {
+    const data = status === 200 ? { ok: true, from: ["wrapper"], to: null, changed: true, effect: "next_launch" }
+      : { ok: false, code: "launch_wrapper_refusal", message: "The wrapper was not changed" };
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const { logs, exitCode } = await captureLogs(() => makeCommand(makeDeps({ status, data }, calls)).parseAsync([
+      ...args, "--clear", "--reason", "remove wrapper", "--json",
+    ]).then(() => {}));
+    expect(calls).toEqual([{ path: "/api/seat/set-launch-wrapper/dev%40project", body: {
+      clear: true, reason: "remove wrapper", operator: undefined,
+    } }]);
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0]!)).toEqual(data);
+    expect(exitCode).toBe(status === 200 ? undefined : status === 500 ? 2 : 1);
+  });
+
+  it.each([true, false])("describes a cleared or unchanged selection (changed=%s)", async changed => {
+    const { logs } = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ok: true, to: null, changed } }, [])).parseAsync([
+      ...args, "--clear", "--reason", "remove wrapper",
+    ]).then(() => {}));
+    expect(logs.join("\n")).toContain(changed ? "cleared and audited" : "unchanged");
   });
 });
 
@@ -311,6 +446,70 @@ describe("rig seat set-cwd", () => {
     expect(errors.join("\n")).toContain("cwd was not committed");
     expect(errors.join("\n")).toContain("inspect and move/merge");
     expect(exitCode).toBe(1);
+  });
+
+  it("forwards --expected-node-id and --expected-cwd in the request body when given", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "planner", rigName: "project" },
+      from: "/srv/shared", to: "/srv/remote/planner", changed: true, effect: "next_launch", warnings: [] } }, calls);
+    const { exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([
+      ...args, "--expected-node-id", "01JNODE123", "--expected-cwd", "/srv/shared", "--json",
+    ]).then(() => {}));
+    expect(calls).toEqual([{ path: "/api/seat/set-cwd/planner%40project", body: {
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedNodeId: "01JNODE123",
+      expectedCwd: "/srv/shared",
+    } }]);
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("omits the other expectation field when only one of --expected-node-id or --expected-cwd is passed", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const okData = { ok: true, seat: { logicalId: "planner", rigName: "project" },
+      from: "/srv/shared", to: "/srv/remote/planner", changed: true, effect: "next_launch", warnings: [] };
+    await captureLogs(() => makeCommand(makeDeps({ status: 200, data: okData }, calls)).parseAsync([
+      ...args, "--expected-node-id", "01JNODE123", "--json",
+    ]).then(() => {}));
+    await captureLogs(() => makeCommand(makeDeps({ status: 200, data: okData }, calls)).parseAsync([
+      ...args, "--expected-cwd", "/srv/shared", "--json",
+    ]).then(() => {}));
+    expect(calls[0]!.body).toEqual({
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedNodeId: "01JNODE123",
+    });
+    expect(calls[1]!.body).toEqual({
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedCwd: "/srv/shared",
+    });
+  });
+
+  it("surfaces a cwd_baseline_changed conflict in JSON and plain output with exit code 1", async () => {
+    const data = {
+      ok: false,
+      code: "cwd_baseline_changed",
+      message: "The seat's node id changed since you inspected it (expected 01JOLD, currently 01JNEW); no directory was created and the cwd was not changed.",
+      guidance: "Re-inspect the seat with: rig ps --nodes --full --json or rig seat status planner@project",
+      expected: { nodeId: "01JOLD" },
+      current: { nodeId: "01JNEW", cwd: "/srv/shared" },
+    };
+    const jsonOut = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, [])).parseAsync([
+      ...args, "--expected-node-id", "01JOLD", "--json",
+    ]).then(() => {}));
+    expect(JSON.parse(jsonOut.logs[0]!)).toEqual(data);
+    expect(jsonOut.exitCode).toBe(1);
+
+    const plainOut = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, [])).parseAsync([
+      ...args, "--expected-node-id", "01JOLD",
+    ]).then(() => {}));
+    expect(plainOut.errors.join("\n")).toContain("no directory was created");
+    expect(plainOut.errors.join("\n")).toContain("rig ps --nodes --full --json");
+    expect(plainOut.exitCode).toBe(1);
   });
 });
 
@@ -516,6 +715,21 @@ describe("rig seat stop", () => {
     expect(exitCode).toBe(1);
     expect(JSON.parse(logs.join(""))).toEqual(refusal);
   });
+
+  it("--json with the daemon stopped prints the guard's JSON on stdout and sends nothing", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true } }, calls);
+    deps.lifecycleDeps.exists = vi.fn(() => false);
+    deps.lifecycleDeps.readFile = vi.fn(() => null);
+    deps.lifecycleDeps.fetch = vi.fn(async () => { throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }); });
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "stop", "dev-impl@seat-rig", "--reason", "x", "--json"]);
+    });
+    expect(JSON.parse(logs.join(""))).toMatchObject({ ok: false, error: { code: "daemon_not_running" } });
+    expect(errors).toEqual([]);
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("rig seat clean", () => {
@@ -609,6 +823,18 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
     childProcesses: [{ pid: 9, name: "node" }], codexHome: "/h/.codex",
     account: { credentialStore: { detail: "File-backed." }, authFile: { detail: "Stat only." }, startupGate: null },
     peers: [{ logicalId: "dev.peer", effect: "Not restarted; account unverified." }], warnings: [],
+  });
+
+  it("--verify's own help line says it goes with --keep-conversation", () => {
+    const restart = makeCommand(makeDeps({ status: 200, data: {} }, [])).commands.find((c) => c.name() === "seat")!
+      .commands.find((c) => c.name() === "restart")!;
+    expect(restart.options.find((option) => option.long === "--verify")?.description).toContain("--keep-conversation");
+    // What `rig seat restart --help` prints, with its line wrapping undone.
+    expect(restart.helpInformation().replace(/\s+/g, " ")).toContain("--verify With --keep-conversation: re-read the last restart's evidence, restarting nothing (Codex: after a real tool-using turn, check whether the restarted seat can be reported as moved)");
+    // #3766: the help covers a Claude Code seat's restart too.
+    const help = restart.helpInformation().replace(/\s+/g, " ");
+    expect(help).toContain("Restart one Codex or Claude Code seat in place");
+    expect(help).toContain("--restart-anyway Claude seats: restart even when the plan finds nothing to change");
   });
 
   it("prints the --no-daemon launch evidence and a named startup gate's kind", async () => {
@@ -733,6 +959,94 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
 });
 
 
+describe("#3766 rig seat restart --keep-conversation, Claude seats", () => {
+  const plan = (over: Record<string, unknown> = {}) => ({
+    ok: true, runtime: "claude-code", planOnly: false, message: "The plan a restart would run.", fingerprint: "f1",
+    seat: { logicalId: "dev.claude", rigName: "r" }, sessionName: "dev-claude@r", pane: "%1", paneShape: "shell_backed",
+    conversation: { requested: "tok", proof: "argv", detail: "Named on its command line." },
+    process: { pid: 200, startedAt: "Mon Oct 12 21:00:00 2026", executable: "/usr/local/bin/claude" },
+    launcher: { launcher: "/usr/local/bin/claude", retained: false, target: "/usr/local/bin/claude", detail: "reconstructed" },
+    versions: { runningBefore: { value: null, detail: "Not recorded." }, target: { executable: "/usr/local/bin/claude", value: "2.1.300", detail: "Read now." } },
+    launch: { cwd: "/work", configDir: { value: null, detail: "Default." }, auth: { reference: "team-sub", kind: "subscription_token", detail: "By name." },
+      model: "opus", effort: null, permissionMode: "auto", options: ["--settings", "--model"], notCarried: ["--future"], wrapper: null },
+    settings: [{ name: "hook_bridge", result: "kept", detail: "No hook bridge, before or after." }],
+    savedNotApplied: [], change: { applies: true, reasons: [], unknown: ["the installation's launcher (reconstructed)"] },
+    activity: { state: "idle", detail: "Idle at the prompt." }, childProcesses: [], oldProcess: { pid: 200, startedAt: null },
+    couldNotSee: [], notVerified: ["Whether Claude saved the conversation."], warnings: [], ...over,
+  });
+  /** The daemon's answers, in order, to each POST. */
+  function sequenced(answers: Array<{ status: number; data: unknown } | Error>, calls: Array<{ path: string; body: unknown }>): StatusDeps {
+    const deps = makeDeps({ status: 200, data: {} }, calls);
+    deps.clientFactory = () => ({
+      post: vi.fn(async (path: string, body: unknown) => {
+        calls.push({ path, body });
+        const next = answers.shift();
+        if (!next) throw new Error("an unexpected extra POST");
+        if (next instanceof Error) throw next;
+        return next;
+      }),
+    }) as never;
+    return deps;
+  }
+
+  it("shows the plan, then sends the run with that plan's fingerprint, once", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = sequenced([{ status: 400, data: { ok: false, code: "plan_required", message: "m", plan: plan() } },
+      { status: 200, data: plan({ outcome: "restarted", message: "Restarted in place.", stop: { path: "forced", detail: "Claude didn't exit within 10.0 s of TERM; pid 201 was killed." } }) }], calls);
+    const output = await captureLogs(() => makeCommand(deps).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "new claude"]).then(() => undefined));
+    expect(calls).toEqual([
+      { path: "/api/seat/restart/dev%40r", body: { reason: "new claude", operator: undefined } },
+      { path: "/api/seat/restart/dev%40r", body: { reason: "new claude", operator: undefined, fingerprint: "f1" } },
+    ]);
+    const text = output.logs.join("\n");
+    expect(text).toContain("plan: dev.claude@r (dev-claude@r, pane %1, shell_backed).");
+    expect(text).toContain("Options sent: --settings --model.");
+    expect(text).toContain("Not carried: --future.");
+    expect(text).toContain("  - unknown: the installation's launcher (reconstructed)");
+    expect(text).toContain("restarted: dev.claude@r");
+    expect(text).toContain("Stop: forced. Claude didn't exit within 10.0 s of TERM; pid 201 was killed.");
+    expect(output.exitCode).toBeUndefined();
+  });
+
+  it("a lost reply to the run is reported as unknown, and is never sent a second time", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = sequenced([{ status: 400, data: { ok: false, code: "plan_required", message: "m", plan: plan() } }, new DaemonTimeoutError("slow")], calls);
+    const output = await captureLogs(() => makeCommand(deps).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x", "--json"]).then(() => undefined));
+    expect(calls).toHaveLength(2);
+    expect(output.exitCode).toBe(1);
+    expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "restart_outcome_unknown" });
+  });
+
+  it("--restart-anyway goes with the fingerprint; nothing_to_change exits 0; plan_changed exits 1 without a third POST", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const required = { status: 400, data: { ok: false, code: "plan_required", message: "m", plan: plan() } };
+    await captureLogs(() => makeCommand(sequenced([required, { status: 200, data: plan({ outcome: "restarted" }) }], calls)).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x", "--restart-anyway"]).then(() => undefined));
+    expect(calls[1]!.body).toMatchObject({ fingerprint: "f1", restartAnyway: true });
+    const none = await captureLogs(() => makeCommand(sequenced([{ ...required }, { status: 200, data: plan({ outcome: "nothing_to_change",
+      change: { applies: false, reasons: [], unknown: [] } }) }], [])).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x"]).then(() => undefined));
+    expect(none.exitCode).toBeUndefined();
+    expect(none.logs.join("\n")).toContain("Nothing to change.");
+    const changedCalls: Array<{ path: string; body: unknown }> = [];
+    const changed = await captureLogs(() => makeCommand(sequenced([{ ...required },
+      { status: 409, data: { ok: false, code: "plan_changed", message: "The seat changed since its plan was shown.", plan: plan({ fingerprint: "f2" }) } }], changedCalls)).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x", "--json"]).then(() => undefined));
+    expect(changedCalls).toHaveLength(2);
+    expect(changed.exitCode).toBe(1);
+  });
+
+  it("--plan posts to restart-plan once and prints the plan", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const output = await captureLogs(() => makeCommand(sequenced([{ status: 200, data: plan() }], calls)).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
+    expect(calls).toEqual([{ path: "/api/seat/restart-plan/dev%40r", body: {} }]);
+    expect(output.logs.join("\n")).toContain("Target version: 2.1.300. Read now.");
+  });
+});
+
 it("set-input-route posts the explicit seat choice and validates unsupported routes locally", async () => {
   const calls: Array<{ path: string; body: unknown }> = [];
   const deps = makeDeps({ status: 200, data: { inputRoute: "typed" } }, calls);
@@ -744,6 +1058,38 @@ it("set-input-route posts the explicit seat choice and validates unsupported rou
   expect(calls).toEqual([]);
 });
 
+
+it("set-wake-window posts whole seconds and the reason, refuses others locally, and wake-window reads the setting", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { ok: true, windowSeconds: 3 } }, calls);
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "3", "--reason", "bursts", "--json"], { from: "user" }));
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "0", "--reason", "off again"], { from: "user" }));
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "wake-window", "dev@rig", "--json"], { from: "user" }));
+  expect(calls).toEqual([
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 3, reason: "bursts" } },
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 0, reason: "off again" } },
+    { path: "/api/seat/wake-window/dev%40rig", body: undefined },
+  ]);
+  calls.length = 0;
+  for (const seconds of ["21", "1.5", "three"]) {
+    const result = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", seconds, "--reason", "no"], { from: "user" }));
+    expect(result.exitCode).toBe(1);
+  }
+  expect(calls).toEqual([]);
+});
+
+it("set-wake-window sets and turns off a window without --reason, posting no reason", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { ok: true, windowSeconds: 3 } }, calls);
+  const set = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "3", "--json"], { from: "user" }));
+  const off = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "0"], { from: "user" }));
+  expect(set.exitCode).not.toBe(1);
+  expect(off.exitCode).not.toBe(1);
+  expect(calls).toEqual([
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 3 } },
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 0 } },
+  ]);
+});
 
 it("seat cancel posts an immutable explicit native target and request ID without a status re-resolution", async () => {
   const calls: Array<{ path: string; body: unknown }> = [];

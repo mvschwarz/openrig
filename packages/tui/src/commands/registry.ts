@@ -23,7 +23,10 @@ export function availableTabs(state: ViewState, snap: FleetSnapshot): ViewTab[] 
 
 function resourceNames(resource: ResourceKind, snap: FleetSnapshot): string[] {
   if (resource === "spec") return snap.specs.map((s) => s.name);
-  if (resource === "host") return snap.hosts.map((h) => h.name);
+  if (resource === "host") {
+    const names = new Set(snap.hosts.map((h) => h.name));
+    return snap.hosts.map((h) => h.pullReceiver && h.id && !names.has(h.id) ? h.id : h.name);
+  }
   const entries: Array<{ name: string; qualified: string }> = [];
   for (const h of snap.hosts) for (const r of h.rigs) {
     if (resource === "rig") entries.push({ name: r.name, qualified: `${h.name}/${r.name}` });
@@ -32,7 +35,9 @@ function resourceNames(resource: ResourceKind, snap: FleetSnapshot): string[] {
       if (resource === "agent") for (const a of p.agents) entries.push({ name: a.name, qualified: `${h.name}/${r.name}/${p.name}/${a.name}` });
     }
   }
-  return entries.map((entry) => entries.filter((e) => e.name === entry.name).length > 1 ? entry.qualified : entry.name);
+  const counts = new Map<string, number>();
+  for (const { name } of entries) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return entries.map(({ name, qualified }) => counts.get(name)! > 1 ? qualified : name);
 }
 
 function workflowArgs(ctx: CompletionContext, packets: boolean): string[] {

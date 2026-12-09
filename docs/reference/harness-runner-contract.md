@@ -49,7 +49,7 @@ the same harness can run in many places, and one place can host many harnesses.
 | | Plain community preset | Runner preset (`runner: true`) | OpenRig-hosted protocol runner (`protocol: pi-rpc`) |
 |---|---|---|---|
 | **What runs in the pane** | The harness's own terminal app | A small program you maintain, *the runner*, which hosts the agent (for example an ACP agent over stdio) | OpenRig's own Pi runner, which starts your binary (`command`) in Pi's RPC mode |
-| **How OpenRig reads activity** | From the screen: a changing screen reads working; a quiet one reads **unknown**, never idle | From the runner's reports: working, idle, needs input | From the Pi runner's reports, through the same channel as built-in Pi; identity is the session file Pi's `get_state` reports |
+| **How OpenRig reads activity** | From the screen: a changing screen reads working; a quiet one reads **unknown**, never idle. A preset that declares the hooks its own script posts (`activity_hooks`) reads from those instead | From the runner's reports: working, idle, needs input | From the Pi runner's reports, through the same channel as built-in Pi; identity is the session file Pi's `get_state` reports |
 | **How input arrives** | Typed into the app's prompt | Typed into the runner, which turns each submitted message into one agent prompt; a message sent mid-turn waits | Pi's input: a submitted block is a prompt, a message sent while busy steers the current turn, `/followup` queues after it and `/abort` cancels it |
 | **Choose it when** | The harness has a usable terminal UI (Cursor, Hermes, OpenClaw examples) | The harness speaks a protocol rather than a screen (ACP, JSON-RPC, stream-JSON), or you can report turn boundaries reliably | Your harness is a Pi fork, or speaks Pi's CLI and JSONL RPC protocol |
 
@@ -160,6 +160,12 @@ host hooks, contained guest grants and install-token Pi usage keep their legacy 
 current bound Pi credential. No native input channel or cancellation capability is implied by this credential.
 
 Post each event to `POST <base>/api/activity/hooks` with `Authorization: Bearer <token>`.
+
+A plain preset needs no runner to report: its harness's own hook script can post on the install-token path, and the preset
+lists the events it posts (`activity_hooks`). Those posts carry the same fields a runner's do, `occurredAt` and an
+increasing `sequence` included, and are ordered the same way; a turn start decides whether its idle holds. See
+[Hook-reporting presets](community-harness-presets.md#hook-reporting-presets-activity_hooks). A runner's preset that also
+declares `activity_hooks` keeps its runner's reports.
 
 The same endpoint accepts an observation-only report from a current run-bound credential:
 
@@ -331,7 +337,7 @@ permission or input handling in existing built-in runtimes or require every poss
 
 ### Optional run-bound native input and wake (version 1)
 
-The optional native-channel implementation uses the launch's `OPENRIG_RUN_ID` and private `OPENRIG_ACTIVITY_HOOK_TOKEN` grant. Give the launch credential to the component that reports this launch's activity. That component can be a runner or the harness's own lifecycle hooks. `GET /api/activity/runner-channel` is run-filtered SSE, and one `POST` resource at that same path carries hello, acceptance, submitted and result messages. There is no command file or global event-feed subscription.
+The optional native-channel implementation uses the launch's `OPENRIG_RUN_ID` and private `OPENRIG_ACTIVITY_HOOK_TOKEN` grant. Give the launch credential to the component that reports this launch's activity. That component can be a runner or the harness's own lifecycle hooks. `GET /api/activity/runner-channel` is run-filtered SSE, and one `POST` resource at that same path carries hello, acceptance, submitted and result messages. An idle stream carries a comment line (`: keepalive`) about every 30 seconds, so skip comment lines as SSE does. After a failed attempt, wait before you dial again, with a random spread and a growing delay, so runners don't redial together. There is no command file or global event-feed subscription.
 
 Hello supplies `{type:"hello", version:1, runId, retained, capabilities:{input,wake,cancel}}`. Capabilities are explicit booleans intersected with the recorded runner kind and Core implementation availability. They describe this live implementation, not native identity or program qualification. Core selects generic recorded runner kinds, never a community app-name whitelist. Builtin Pi/OMP remain kind0, preset-owned runners kind1, and OpenRig-hosted Pi-RPC kind2. A shared protocol or wrapper does not qualify a program or confer another runtime's invocation mapping.
 

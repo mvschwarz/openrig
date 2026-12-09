@@ -39,6 +39,14 @@ describe("statusIndicator", () => {
 });
 
 describe("addProgressRow", () => {
+  it("adds under an existing heading with closing hashes", () => {
+    const original = "## Acceptance ###\n\n- [ ] First\n\n## Next\n";
+    const opts = { section: "Acceptance", text: "Second", status: "done" } as const;
+    const expected = original.replace("First\n", "First\n- [x] Second\n");
+    expect(addProgressRow(original, opts).content).toBe(expected);
+    expect(addProgressRow(expected, opts).changed).toBe(false);
+  });
+
   it("appends a row under an existing section in UI-valid shape", () => {
     const { content, changed } = addProgressRow(SCAFFOLD, {
       section: "Acceptance",
@@ -51,6 +59,19 @@ describe("addProgressRow", () => {
     // Frontmatter + H1 untouched.
     expect(content.startsWith("---\nid: OPR.0.4.0.1\n")).toBe(true);
     expect(content).toContain("# Progress — Example Slice");
+  });
+
+  it.each(["Acceptance", "Rail"])("keeps CRLF when adding to %s", (section) => {
+    const opts = { section, text: "Reviewed", status: "done" } as const;
+    const crlf = SCAFFOLD.replaceAll("\n", "\r\n");
+    const expected = addProgressRow(SCAFFOLD, opts).content.replaceAll("\n", "\r\n");
+    expect(addProgressRow(crlf, opts).content).toBe(expected);
+  });
+
+  it("leaves existing mixed line endings in place", () => {
+    const source = "# Progress\r\n## Rail\n- [ ] Existing\n\n## Notes\r\n";
+    const { content } = addProgressRow(source, { section: "Rail", text: "Reviewed", status: "done" });
+    expect(content).toBe(source.replace("Existing\n", "Existing\n- [x] Reviewed\n"));
   });
 
   it("writes the done/blocked indicators from --status", () => {

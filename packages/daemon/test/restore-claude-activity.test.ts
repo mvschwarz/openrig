@@ -5,6 +5,8 @@ import { runningShippedSpecsRoot } from "../src/domain/builtin-startup-files.js"
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
+import { replaceFile } from "../src/adapters/replace-file.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -67,7 +69,10 @@ describe("contained Claude restore activity resources", () => {
       exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
       writeFile: (p, text) => { writes.push({ file: p, text }); fs.writeFileSync(p, text); },
       mkdirp: p => { fs.mkdirSync(p, { recursive: true }); },
-      copyFile: fs.copyFileSync, statMode: p => fs.statSync(p).mode, chmod: fs.chmodSync,
+      // Match production: the collector requests atomicOnly and verifies the staged regular file before settings.
+      copyFile: replaceFile,
+      regularFileSize: p => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
+      statMode: p => fs.statSync(p).mode, chmod: fs.chmodSync,
       homedir: path.join(root, "home"),
     };
     tmux = {
@@ -171,19 +176,25 @@ describe("contained Claude restore activity resources", () => {
     expect(tmux.sendText).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(cwd, "CLAUDE.md"))).toBe(false);
     if (pod) expect(adapter.launchHarness).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resumeToken: token }));
+    expect(fs.readFileSync(contextCollectorPath(path.join(root, "state")), "utf8")).toBe("// inert collector fixture\n");
+    expect(settings().statusLine.command).toContain(contextCollectorPath(path.join(root, "state")));
     const beforePoll = owned(); const writeCount = writes.filter(w => w.file === settingsPath).length;
     const monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir: path.join(root, "state"), codexHome: path.join(root, "codex") }), adapter);
-    // The collector's status line is already in place, so the poll writes nothing and the hooks stay as they are.
+    // A managed launch owns its collector. Even a stale project setting is left alone by the poll.
+    const staleSettings = JSON.stringify({ ...settings(), statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov" } });
+    fs.writeFileSync(settingsPath, staleSettings);
     await monitor.pollOnce();
     expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount);
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(staleSettings);
+    // Adopting a session in the same folder does refresh its collector, preserving the hooks and user settings.
+    const adopted = rigs.addNode(f.rig.id, "adopted", { runtime: "claude-code", cwd });
+    registry.registerClaimedSession(adopted.id, "adopted@restore");
+    await monitor.pollOnce(); monitor.stop();
+    expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount + 1);
+    expect(settings().statusLine.command).toContain(contextCollectorPath(path.join(root, "state")));
     expect(owned()).toEqual(beforePoll);
     expect(settings().hooks.Stop).toContainEqual(userHook);
     expect(settings().env).toEqual(originalSettings.env);
-    // A poll that does refresh the status line (here a stale collector command) keeps the selected hooks in its write.
-    fs.writeFileSync(settingsPath, JSON.stringify({ ...settings(), statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov" } }));
-    await monitor.pollOnce(); monitor.stop();
-    expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount + 1);
-    expect(owned()).toEqual(beforePoll);
     expect(writes.filter(w => w.file === settingsPath).every(w => owned(JSON.parse(w.text)).length > 0)).toBe(true);
   });
 

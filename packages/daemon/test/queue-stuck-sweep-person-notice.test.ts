@@ -3,13 +3,12 @@
 // It now reaches them as a notice from OpenRig: an update, from the sweep, naming the seat their answer waits for.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { hasLiveHumanGate, QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = { entityId: "person", class: "human", displayName: "Person", address: "person@external",
   connectorBindings: [], prefs: {} } as unknown as HumanFragment;
@@ -20,8 +19,7 @@ describe("stuck sweep: a finding about a person's own row that comes back to the
   let queue: QueueRepository;
   let registryReadable: boolean;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     registryReadable = true;
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
@@ -129,4 +127,15 @@ describe("stuck sweep: a finding about a person's own row that comes back to the
     expect(row.sourceSession).not.toBe("stuck-sweep@system");
     expect(row.humanIntent ?? null).toBeNull();
   });
+  it("routed recovery person notices remain updates without an inherited work route", async () => {
+    const answer = await failedWake("person@external");
+    db.prepare("UPDATE queue_items SET return_route = ?, return_route_basis = ? WHERE qitem_id = ?")
+      .run("conversation-0123456789ab@kernel", "issued", answer.qitemId);
+    await sweep();
+    const notice = findingFor(answer);
+    expect(notice).toMatchObject({ destinationSession: "person@external", sourceSession: "stuck-sweep@system", humanIntent: "update" });
+    expect(notice).not.toHaveProperty("returnRoute");
+    expect(notice).not.toHaveProperty("returnRouteBasis");
+  });
+
 });

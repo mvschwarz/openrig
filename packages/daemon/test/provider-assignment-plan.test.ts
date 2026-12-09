@@ -230,7 +230,7 @@ describe("the daemon's assignment plan", () => {
     expect(planned.plan.codexHomes).toEqual([{ home: codexHome, seats: [
       { seat: "a1@fleet", rig: "fleet", rigId: "rig-a", effect: "would restart" },
       { seat: "a2@fleet", rig: "fleet", rigId: "rig-a", effect: "would restart" },
-      { seat: "b1@fleet", rig: "fleet", rigId: "rig-b", effect: "not restarted; needs rig seat restart b1@fleet" },
+      { seat: "b1@fleet", rig: "fleet", rigId: "rig-b", effect: "not restarted; needs rig seat restart b1@fleet --keep-conversation --reason <text>" },
     ] }]);
 
     // The apply of that plan: one switch of the home, the chosen rig's other seat restarts on it, and the other rig's seat
@@ -241,7 +241,7 @@ describe("the daemon's assignment plan", () => {
     expect(report.results.map((r) => [r.seat, r.kind])).toEqual([["a1@fleet", "switched"], ["a2@fleet", "switched"]]);
     expect(switchSeat.mock.calls.map(([s]) => s)).toEqual(["a1@fleet"]);
     expect(restartPeer.mock.calls.map(([s]) => s)).toEqual(["a2@fleet"]);
-    expect(report.otherRigPeers).toEqual([{ seat: "b1@fleet", rig: "fleet", home: codexHome, command: "rig seat restart b1@fleet --keep-conversation" }]);
+    expect(report.otherRigPeers).toEqual([{ seat: "b1@fleet", rig: "fleet", home: codexHome, command: "rig seat restart b1@fleet --keep-conversation --reason <text>" }]);
   });
 
   it("two rigs with the same name and member on one Codex home: that session name's seat isn't read, switched, moved or restarted", async () => {
@@ -430,7 +430,7 @@ describe("the daemon's assignment plan", () => {
     if (wholeRig) {
       expect(b!.recovery).toBeUndefined();
       expect(b!.detail).toContain(REMOVED);
-    } else expect(b!.recovery).toBe("rig seat restart b@fleet --keep-conversation");
+    } else expect(b!.recovery).toBe("rig seat restart b@fleet --keep-conversation --reason <text>");
     // A removed rig saves no intent and no results (they'd go with it); otherwise only the removed seat's result is missing.
     const assignments = new ProviderAccountAssignmentsRepository(db);
     expect(assignments.results(rigId, "codex").map((r) => [r.seat, r.kind])).toEqual(wholeRig ? [] : [["b@fleet", b!.kind]]);
@@ -457,7 +457,7 @@ describe("the daemon's assignment plan", () => {
     expect(applied.report.results.map((r) => [r.seat, r.kind])).toEqual([["a@fleet", "switched"]]);
     expect(applied.report.otherRigPeers).toEqual([{ seat: "p@other", rig: "other", home: codexHome, ...(removedPeer
       ? { why: "It has no restart command: it was removed while this apply ran, and a restart by its session name could reach another seat later" }
-      : { command: "rig seat restart p@other --keep-conversation" }) }]);
+      : { command: "rig seat restart p@other --keep-conversation --reason <text>" }) }]);
   });
 
   it("an outside peer whose session name a seat in a third rig has, on another home, gets no restart command", async () => {
@@ -513,7 +513,7 @@ describe("the daemon's assignment plan", () => {
     expect(result.plan.rows[0]!.precheck).toMatchObject({ safe: false, reasons: ["seat_restart_refused"] });
     expect(result.plan.codexHomes).toEqual([{ home: codexHome, seats: [
       { seat: "c1@fleet", rig: "fleet", rigId: "rig-fleet", effect: "would restart" },
-      { seat: "p1@other", rig: "other", rigId: "rig-other", effect: "not restarted; needs rig seat restart p1@other" },
+      { seat: "p1@other", rig: "other", rigId: "rig-other", effect: "not restarted; needs rig seat restart p1@other --keep-conversation --reason <text>" },
     ] }]);
   });
 
@@ -591,6 +591,39 @@ describe("GET /api/provider/assignment-plan", () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ ok: false, code: "rig_ambiguous", candidates: ["rig-fleet", "rig-fleet-2"] });
     expect(everything()).toBe(before);
+  });
+
+  it.each(["claude", "codex"] as const)("orders the %s plan and digest by address despite shuffled storage order", async provider => {
+    new ProviderAccountRefsRepository(db).add(provider === "claude"
+      ? { provider, label: "work", tokenFile: privateFile("token") }
+      : { provider, label: "work", codexHome, login: "team" });
+    const ids = ["x", "b", "s", "a"];
+    ids.forEach((id, index) => {
+      seat("fleet", id, provider === "claude" ? "claude-code" : "codex", `${id}@fleet`);
+      db.prepare("UPDATE nodes SET created_at = ? WHERE id = ?").run(`2026-01-01 00:00:0${index}`, id);
+    });
+    if (provider === "codex") {
+      seat("other-b", "peer-b", "codex", "peer@shared");
+      seat("other-a", "peer-a", "codex", "peer@shared");
+    }
+    const url = `/api/provider/assignment-plan?rig=fleet&provider=${provider}&account=work`;
+    const firstResponse = await app().request(url);
+    expect(firstResponse.status).toBe(200);
+    const first = (await firstResponse.json()).plan;
+    expect(first.rows.map((row: { seat: string }) => row.seat)).toEqual(["a@fleet", "b@fleet", "s@fleet", "x@fleet"]);
+    if (provider === "codex") {
+      expect(first.codexHomes[0].seats.map((row: { seat: string; rigId: string }) => [row.seat, row.rigId])).toEqual([
+        ["a@fleet", "rig-fleet"], ["b@fleet", "rig-fleet"],
+        ["peer@shared", "rig-other-a"], ["peer@shared", "rig-other-b"],
+        ["s@fleet", "rig-fleet"], ["x@fleet", "rig-fleet"],
+      ]);
+    }
+    [...ids].reverse().forEach((id, index) => {
+      db.prepare("UPDATE nodes SET created_at = ? WHERE id = ?").run(`2026-01-01 00:00:0${index}`, id);
+    });
+    const secondResponse = await app().request(url);
+    expect(secondResponse.status).toBe(200);
+    expect((await secondResponse.json()).plan).toEqual(first);
   });
 
   it("answers the plan for a rig, and changes nothing: no seat, reference or other row, and no file", async () => {

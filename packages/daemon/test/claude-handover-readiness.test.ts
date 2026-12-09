@@ -2,7 +2,9 @@
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
-import { mkdirSync, writeFileSync } from "node:fs";
+import type { ClaudeLaunchTarget } from "../src/domain/claude-managed-launch.js";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 const observations: unknown[] = [];
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
@@ -14,12 +16,20 @@ import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
-import { observeCodexSandbox } from "../src/domain/permission-drift.js";
+import type { ReadinessResult, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission, observeCodexSandbox } from "../src/domain/permission-drift.js";
+import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
 import { type OccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
+import { ContextMonitor } from "../src/domain/context-monitor.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
+import { autoScreen, binary, rotatedToken, rowsWith, startedAt, token } from "./helpers/claude-sweeper-seat.js";
 
 describe("Claude fresh in-place handover readiness", () => {
   let db: Database.Database;
@@ -95,7 +105,8 @@ describe("Claude fresh in-place handover readiness", () => {
   });
 
   function tmux(): TmuxAdapter {
-    return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand } as unknown as TmuxAdapter;
+    return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand,
+      getSessionEnv: async () => undefined, setSessionEnv: async () => {}, unsetSessionEnv: async () => {} } as unknown as TmuxAdapter;
   }
 
   function codexAdapter(): RuntimeAdapter {
@@ -138,29 +149,433 @@ describe("Claude fresh in-place handover readiness", () => {
     return { rig, node, sessionId };
   }
 
+  it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "cleanup-untouched", "extra-window", "commit-fails", "tenure-write-fails",
+    "swap-lost-before", "swap-lost-after", "swap-lost-unreadable", "reverse-lost-after", "post-commit-failure", "interrupted-exchange",
+    "unaccounted-stage", "transcript-moved", "neighbor-active-before-exchange", "recorded-stage-other-window",
+    "neighbor-unreadable-membership", "neighbor-active-after-exchange",
+    "startup-before-commit", "startup-after-commit", "startup-ambiguous"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
+    const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
+    const seat = "dev-impl@seat-rig";
+    const a = "11111111-1111-4111-8111-111111111111";
+    const b = "22222222-2222-4222-8222-222222222222";
+    const c = "33333333-3333-4333-8333-333333333333";
+    if (!sessionId) throw new Error("No fixture session");
+    sessionRegistry.updateResumeToken(sessionId, "claude_id", a, "scrape");
+    const root = mkdtempSync(join(tmpdir(), "openrig-claude-fork-"));
+    const projects = join(root, "projects", "fixture-project");
+    if (mode !== "unknown") mkdirSync(projects, { recursive: true });
+    if (mode === "unreadable") symlinkSync(`${b}.jsonl`, join(projects, `${b}.jsonl`));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", root);
+    let paneCounter = 0;
+    const panes = new Map([[seat, "%0"]]);
+    const stageEnv = new Map<string, string>();
+    const retired: string[] = [];
+    let locationUnreadable = false;
+    let neighborActive = false;
+    const unreadableMembership = mode === "swap-lost-unreadable" || mode === "neighbor-unreadable-membership";
+    const lostForwardReply = mode === "swap-lost-after" || mode === "neighbor-active-after-exchange" || unreadableMembership;
+    const recordedStage = mode === "interrupted-exchange" || mode === "recorded-stage-other-window";
+    const stageHasNeighbor = () => mode === "extra-window" && paneCounter === 2;
+    const target = tmux();
+    target.listSessions = async () => [...panes.keys()].map(name => ({ name, windows: 1, created: "", attached: false }));
+    target.probeSession = async (name) => ({ state: panes.has(name) ? "present" : "absent" });
+    target.createSession = async (name, _cwd, env) => {
+      expect(panes.has(name)).toBe(false);
+      panes.set(name, `%${++paneCounter}`);
+      stageEnv.clear();
+      for (const [key, value] of Object.entries(env ?? {})) if (value !== undefined) stageEnv.set(key, value);
+      return { ok: true };
+    };
+    target.listPanes = async (name, allWindows) => {
+      if (locationUnreadable && name === seat) throw new Error("fixture tmux observation unavailable");
+      const id = panes.get(name);
+      if (mode === "cleanup-untouched" && paneCounter > 1 && name !== seat && id === "%1") return [];
+      const pane = (id: string, active = true) => ({ id, index: 0, cwd: "/project", width: 80, height: 24, active });
+      if (id && name === seat && neighborActive) {
+        if (mode === "recorded-stage-other-window") return allWindows ? [pane("%98"), pane(id)] : [pane("%98")];
+        return [pane("%98"), pane(id, false)];
+      }
+      return !id ? [] : [pane(id), ...(allWindows && name !== seat && stageHasNeighbor() ? [pane("%99")] : [])];
+    };
+    target.listWindows = async () => [
+      { index: 0, name: "staging", panes: 1, active: true },
+      { index: 1, name: "neighbor", panes: 1, active: false },
+    ];
+    target.setSessionEnv = async (_name, key, value) => { stageEnv.set(key, value); };
+    target.getSessionEnv = async (_name, key) => stageEnv.get(key);
+    target.adoptRuntimeSwitchStaging = async ({ stagingSession, pane }) => panes.get(stagingSession) === pane
+      ? { ok: true } : { ok: false, message: "fixture staging pane changed" };
+    target.swapRuntimeSwitchPanes = async ({ canonicalSession, stagingSession, canonicalPane, stagedPane, restoreClaudeFork }) => {
+      expect(panes.get(canonicalSession)).toBe(canonicalPane);
+      expect(panes.get(stagingSession)).toBe(stagedPane);
+      const forward = paneCounter === 2 && stagedPane === "%2";
+      const lost = { ok: false as const, code: "runtime_switch_target_changed", message: "fixture exchange reply lost" };
+      if (forward && (mode === "swap-lost-before" || mode === "neighbor-active-before-exchange")) return lost;
+      if (!forward && neighborActive && !restoreClaudeFork) {
+        return { ok: false, code: "runtime_switch_target_changed", message: "fixture reverse exchange refused with an active neighbouring pane" };
+      }
+      panes.set(canonicalSession, stagedPane);
+      panes.set(stagingSession, canonicalPane);
+      if (forward && unreadableMembership) locationUnreadable = true;
+      if (forward && mode === "neighbor-active-after-exchange") neighborActive = true;
+      if (forward && lostForwardReply || paneCounter === 2 && stagedPane === "%1"
+        && (mode === "reverse-lost-after" || mode === "neighbor-active-after-exchange")) return lost;
+      return { ok: true };
+    };
+    target.killSession = async (name) => {
+      expect(name).not.toBe(seat);
+      const pane = panes.get(name);
+      retired.push(pane ?? "missing");
+      if (mode === "retirement-fails" && pane === "%1") return { ok: false, message: "fixture cleanup failure" };
+      panes.delete(name);
+      return { ok: true };
+    };
+    target.finishLaunchBinding = () => {};
+    target.setRuntimeSwitchEnvironment = () => {
+      if (mode === "post-commit-failure" && paneCounter === 2) throw new Error("fixture post-commit observation failed");
+      return Promise.resolve({ ok: true });
+    };
+    const committed = mode === "one-turn" || mode === "retirement-fails" || mode === "cleanup-untouched"
+      || mode === "extra-window" || mode === "transcript-moved" || mode === "post-commit-failure";
+    const commitFails = mode === "commit-fails" || mode === "reverse-lost-after" || mode === "tenure-write-fails";
+    let bWritten = false;
+    let missing = false;
+    const native: Pick<RuntimeAdapter, "runtime" | "launchHarness" | "checkReady"> = {
+      runtime: "claude-code",
+      async launchHarness(binding, opts) {
+        expect(binding.tmuxSession).not.toBe(seat);
+        expect(opts.name).toBe(seat);
+        expect(opts.forkSource?.value).toBe(paneCounter === 1 ? a : b);
+        missing = paneCounter > 1 && !bWritten;
+        if (paneCounter > 1 && committed) {
+          writeFileSync(join(projects, `${c}.jsonl`), JSON.stringify({ type: "user", sessionId: c }) + "\n");
+        }
+        if (paneCounter > 1 && mode === "transcript-moved") {
+          writeFileSync(join(projects, `${b}.jsonl`), '{"type":"user","message":"new input"}\n', { flag: "a" });
+        }
+        return { ok: true, resumeType: "claude_id", resumeToken: paneCounter === 1 ? b : c };
+      },
+      async checkReady() { return missing ? { ready: false, reason: "Claude could not reopen the source conversation" } : { ready: true }; },
+    };
+    const handover = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: target, runtimeAdapters: { "claude-code": native as RuntimeAdapter },
+      readinessTimeoutMs: 1, sleep: async () => {} });
+    try {
+      const observationStore = new AppliedLaunchObservationStore(db);
+      const permission = observeClaudePermission("acceptEdits");
+      const oldGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      expect(observationStore.recordGeneration(oldGeneration, permission)).toBe(true);
+
+      let skillCopy: { file: string; bytes: string; manifest: string; manifestBytes: string } | undefined;
+      if (mode === "idle") {
+        vi.stubEnv("OPENRIG_HOME", root);
+        const core = join(root, "plugins", "openrig-core");
+        mkdirSync(join(core, ".claude-plugin"), { recursive: true });
+        writeFileSync(join(core, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "openrig-core", version: "0.7.9" }));
+        mkdirSync(join(core, "skills", "alpha"), { recursive: true });
+        const bytes = "---\nname: alpha\ndescription: The alpha skill.\n---\n\nUse it.\n";
+        writeFileSync(join(core, "skills", "alpha", "SKILL.md"), bytes);
+        db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
+          .run(node.id, JSON.stringify([{ category: "plugin", absolutePath: core }]));
+        const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "claude-code" });
+        ensureSeatSkillPlugin(paths);
+        const loadout = reconcileSkillLoadout({
+          loadout: { catalogRoot: root, catalogRevision: null, catalogDigest: null, projectSelectionDeclared: false, projectSelection: [],
+            entries: resolvePluginSkills({ pluginId: "openrig-core", pluginRoot: core, runtime: "claude-code" }).entries },
+          runtime: "claude-code", cwd: paths.root, apply: true, topologyOwner: seat, location: seatSkillLocation(paths),
+        });
+        expect(loadout.errors).toEqual([]);
+        skillCopy = { file: join(paths.skillsRoot, "alpha", "SKILL.md"), bytes, manifest: paths.manifestPath,
+          manifestBytes: readFileSync(paths.manifestPath, "utf8") };
+      }
+
+      const first = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork A to B" });
+      expect(first).toMatchObject({ ok: true, result: { sourceOutcome: {
+        claudeFork: { source: "reopened", successor: mode === "unknown" || mode === "unreadable" ? "unknown" : "interactive_only" },
+      } } });
+      expect(retired).toEqual(["%0"]);
+      expect(panes.get(seat)).toBe("%1");
+      expect(observationStore.recordGeneration(oldGeneration, permission)).toBe(false);
+      const incumbentGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const incumbentSession = sessionRegistry.findResumeContextByName(seat)?.sessionId;
+      expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(true);
+      const deferred = expect.stringContaining("OpenRig kept its openrig-core skill copies during the staged fork");
+      if (skillCopy) {
+        expect(first).toMatchObject({ result: { warnings: expect.arrayContaining([deferred]) } });
+        expect(readFileSync(skillCopy.file, "utf8")).toBe(skillCopy.bytes);
+        expect(readFileSync(skillCopy.manifest, "utf8")).toBe(skillCopy.manifestBytes);
+      }
+      if (committed || commitFails || lostForwardReply || mode === "swap-lost-before" || mode === "neighbor-active-before-exchange") {
+        writeFileSync(join(projects, `${b}.jsonl`), JSON.stringify({ type: "user", sessionId: b }) + "\n");
+        bWritten = true;
+      }
+      if (mode === "tenure-write-fails") {
+        db.exec(`
+          CREATE TEMP TRIGGER refuse_fixture_tenure BEFORE INSERT ON occupant_tenures
+          BEGIN SELECT RAISE(ABORT, 'fixture tenure write failed'); END;
+        `);
+      } else if (commitFails) {
+        vi.spyOn(sessionRegistry, "registerClaimedSession").mockImplementationOnce(() => { throw new Error("fixture commit failure"); });
+      }
+      neighborActive = mode === "neighbor-active-before-exchange" || mode === "neighbor-unreadable-membership"
+        || mode === "recorded-stage-other-window";
+      if (mode === "startup-before-commit" || mode === "startup-after-commit" || mode === "startup-ambiguous") {
+        const stage = `openrig-fork-${node.id.toLowerCase()}-11111111-1111-4111-8111-111111111111`;
+        const afterCommit = mode === "startup-after-commit";
+        // A crash left the exchange applied. Before commit the database still binds the predecessor.
+        panes.set(seat, afterCommit ? "%1" : "%2");
+        panes.set(stage, afterCommit ? "%0" : "%1");
+        stageEnv.clear();
+        stageEnv.set("OPENRIG_HANDOVER_FORK_STAGE", JSON.stringify({
+          canonical: seat, predecessorSessionId: afterCommit ? sessionId : incumbentSession,
+          predecessorPane: afterCommit ? "%0" : "%1", generation: afterCommit ? incumbentGeneration : "fixture-reserved",
+        }));
+        stageEnv.set("OPENRIG_HANDOVER_FORK_PANE", afterCommit ? "%1" : mode === "startup-ambiguous" ? "%3" : "%2");
+        const warnings = await handover.recoverInterruptedClaudeForks();
+        const ambiguous = mode === "startup-ambiguous";
+        expect(warnings).toEqual(ambiguous ? [expect.stringContaining(stage)] : []);
+        expect(panes.get(seat)).toBe(ambiguous ? "%2" : "%1");
+        expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe("%1");
+        expect(panes.get(stage)).toBe(ambiguous ? "%1" : undefined);
+        expect(sessionRegistry.findResumeContextByName(seat)?.sessionId).toBe(incumbentSession);
+        expect(retired).toEqual(ambiguous ? ["%0"] : ["%0", afterCommit ? "%0" : "%2"]);
+        expect(await handover.recoverInterruptedClaudeForks()).toEqual(warnings);
+        expect(sendText).not.toHaveBeenCalled();
+        expect(respawnPane).not.toHaveBeenCalled();
+        return;
+      }
+      if (recordedStage) {
+        const recorded = sessionRegistry.findResumeContextByName(seat);
+        if (!recorded) throw new Error("No committed fixture fork");
+        // The exchange moved the panes before the seat binding was committed.
+        panes.set(seat, "%2");
+        panes.set(`openrig-fork-${node.id.toLowerCase()}`, "%1");
+        paneCounter = 2;
+        stageEnv.set("OPENRIG_HANDOVER_FORK_STAGE", JSON.stringify({
+          canonical: seat, predecessorSessionId: recorded.sessionId, predecessorPane: "%1", generation: "fixture-reserved",
+        }));
+        stageEnv.set("OPENRIG_HANDOVER_FORK_PANE", "%2");
+      }
+      const oldStage = `openrig-fork-${node.id.toLowerCase()}`;
+      if (mode === "unaccounted-stage") {
+        panes.set(oldStage, "%99");
+        stageEnv.clear();
+      }
+      const second = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork B to C" });
+      expect(second.ok).toBe(committed && mode !== "post-commit-failure");
+      if (mode === "tenure-write-fails") {
+        expect(second).toMatchObject({ ok: false, code: "handover_commit_failed",
+          message: expect.stringContaining("reserved occupant generation could not be registered"),
+          guidance: expect.stringContaining("current conversation and seat binding were kept") });
+        expect(sessionRegistry.findResumeContextByName(seat)?.sessionId).toBe(incumbentSession);
+      }
+      if (second.ok) expect(second).toMatchObject({ result: { sourceOutcome: { claudeFork: { successor: "stored" } } } });
+      if (mode === "post-commit-failure") {
+        expect(second).toMatchObject({ ok: false, guidance: expect.stringContaining("successor is already bound") });
+        expect(sessionRegistry.currentOccupantTenure(node.id)?.generationUuid).not.toBe(incumbentGeneration);
+        expect([...panes.values()]).toContain("%1");
+      }
+      if (mode === "retirement-fails") expect(second).toMatchObject({ result: {
+        sideEffects: { departingProcess: "ended-graceful",
+          stagingCleanup: { state: "leftover", detail: "fixture cleanup failure" } },
+        warnings: expect.arrayContaining([expect.stringContaining("fixture cleanup failure")]),
+      } });
+      if (mode === "cleanup-untouched") expect(second).toMatchObject({ result: { sideEffects: {
+        departingProcess: "not-touched", stagingCleanup: { state: "leftover", detail: expect.stringContaining("changed before cleanup") },
+      } } });
+      if (mode === "extra-window") expect(second).toMatchObject({ result: { sideEffects: {
+        departingProcess: "not-touched", stagingCleanup: { state: "leftover", detail: expect.stringMatching(/%99.*neighbor/) },
+      } } });
+      if (unreadableMembership) {
+        expect(second).toMatchObject({ ok: false, guidance: expect.stringContaining("both panes were left running") });
+        expect([...panes.values()]).toContain("%1");
+      } else if (lostForwardReply || mode === "swap-lost-before" || mode === "neighbor-active-before-exchange" || mode === "reverse-lost-after") {
+        expect(second).toMatchObject({ ok: false, guidance: expect.stringContaining("current conversation and seat binding were kept") });
+      }
+      if (mode === "unaccounted-stage") {
+        expect(panes.get(oldStage)).toBe("%99");
+        expect(second).toMatchObject({ ok: false, message: expect.stringContaining("reopen"),
+          warnings: expect.arrayContaining([expect.stringContaining(`"${oldStage}" (panes: %99)`)]) });
+      }
+      if (mode === "transcript-moved") expect(second).toMatchObject({ result: {
+        warnings: expect.arrayContaining([expect.stringContaining(join(projects, `${b}.jsonl`))]),
+      } });
+      expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(!committed);
+      if (skillCopy) {
+        expect(second).toMatchObject({ ok: false, warnings: expect.arrayContaining([deferred]) });
+        expect(readFileSync(skillCopy.file, "utf8")).toBe(skillCopy.bytes);
+        expect(readFileSync(skillCopy.manifest, "utf8")).toBe(skillCopy.manifestBytes);
+      }
+      expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(committed ? "%2" : "%1");
+      if (!committed) expect(sessionRegistry.currentOccupantTenure(node.id)?.generationUuid).toBe(incumbentGeneration);
+      expect(panes.get(seat)).toBe(committed || unreadableMembership ? "%2" : "%1");
+      expect(retired).toEqual(recordedStage ? ["%0", "%2", "%3"]
+        : mode === "cleanup-untouched" || mode === "extra-window" || unreadableMembership || mode === "post-commit-failure"
+          ? ["%0"] : ["%0", committed ? "%1" : "%2"]);
+      expect(sendText).not.toHaveBeenCalled();
+      expect(respawnPane).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+
+  it.each(["abandon", "commit", "commit-with-neighbor"] as const)("proves wrapped Claude readiness during and after a staged fork (%s)", async outcome => {
+    const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
+    if (!sessionId) throw new Error("No fixture session");
+    const name = "dev-impl@seat-rig";
+    const root = mkdtempSync(join(tmpdir(), "openrig-fork-readiness-"));
+    const panes = new Map([[name, "%0"]]);
+    let canonicalLayout: "single" | "neighbor-active" | "bound-missing" = "single";
+    const slot = (target: string) => target === name && canonicalLayout !== "single" ? "%9"
+      : target.startsWith("%") ? target : panes.get(target);
+    const running = new Set<string>();
+    const target = tmux();
+    target.listSessions = async () => [];
+    target.createSession = async (session) => { panes.set(session, "%1"); return { ok: true }; };
+    target.listPanes = async (session) => {
+      const id = panes.get(session);
+      if (!id) return [];
+      const pane = (id: string, index: number, active: boolean) => ({ id, index, cwd: root, width: 80, height: 24, active });
+      if (session !== name || canonicalLayout === "single") return [pane(id, 0, true)];
+      return [...(canonicalLayout === "bound-missing" ? [] : [pane(id, 0, false)]), pane("%9", 1, true)];
+    };
+    target.setSessionEnv = async () => {};
+    target.killSession = async (session) => { panes.delete(session); return { ok: true }; };
+    target.finishLaunchBinding = () => {};
+    target.getPaneCommand = async (value) => running.has(slot(value) ?? "") ? "sh" : "bash";
+    target.capturePaneContent = target.capturePaneScreen = async (value) => slot(value) === "%9" ? "neighbor$ " : autoScreen;
+    target.getPanePid = async (value) => slot(value) === "%0" ? 100 : 200;
+    target.sendShellCommand = async (session) => {
+      running.add(panes.get(session)!);
+      return { ok: true };
+    };
+    target.sendText = target.sendShellCommand;
+    target.swapRuntimeSwitchPanes = async ({ stagingSession }) => {
+      if (outcome === "abandon") return { ok: false, code: "fixture_failure", message: "fixture exchange refused" };
+      panes.set(name, "%1");
+      panes.set(stagingSession, "%0");
+      return { ok: true };
+    };
+    let successorToken = rotatedToken;
+    let successorStartedAt = startedAt;
+    const listProcesses = async () => [
+      ...(running.has("%0") ? rowsWith({ command: `${binary} --session-id ${token}` }) : []),
+      ...(running.has("%1") ? rowsWith({ command: `${binary} --session-id ${successorToken}`, startedAt: successorStartedAt })
+        .map(row => ({ ...row, pid: row.pid + 100, ppid: row.ppid === 1 ? 1 : row.ppid + 100, pgid: row.pgid + 100, tpgid: row.tpgid + 100 })) : []),
+    ];
+    let nextToken = token;
+    const newAdapter = () => new ClaudeCodeAdapter({ tmux: target, listProcesses, sleep: async () => {}, sessionIdFactory: () => nextToken,
+      claudeManagedLaunch: { accountHome: () => undefined, selectedStatePath: () => undefined,
+        prepare: async () => ({ command: (args: readonly string[]) => args.join(" "),
+        assertCurrent: () => {}, configDir: root, executable: binary, executableIsScript: false }) } as never,
+      fsOps: { exists: () => false, readFile: () => "", writeFile: () => {}, mkdirp: () => {}, copyFile: () => {} } });
+    const adapter = newAdapter();
+    const bound = () => ({ ...sessionRegistry.getBindingForNode(node.id)!, cwd: root,
+      launchGeneration: sessionRegistry.currentOccupantTenure(node.id)!.generationUuid });
+    const monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir: root, codexHomeDir: root }), undefined, undefined,
+      { "claude-code": adapter });
+    const startupStatus = (id: string) =>
+      (db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(id) as { startup_status: string }).startup_status;
+    let duringStage: string | undefined;
+    const checkReady = adapter.checkReady.bind(adapter);
+    const readStaged = vi.spyOn(adapter, "checkReady").mockImplementation(async (binding, options) => {
+      if (binding.tmuxSession !== name && duringStage === undefined) {
+        sessionRegistry.updateStartupStatus(sessionId, "failed");
+        eventBus.emit({ type: "node.startup_failed", rigId: rig.id, nodeId: node.id, sessionId,
+          error: "fixture startup failed", requestedResumeToken: token, requestedResumeType: "claude_id" });
+        await monitor.pollOnce();
+        duringStage = startupStatus(sessionId);
+      }
+      return checkReady(binding, options);
+    });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", root);
+    try {
+      expect(await adapter.launchHarness({ ...bound(), permissionMode: "auto" }, { name })).toMatchObject({ ok: true });
+      sessionRegistry.updateResumeToken(sessionId, "claude_id", token, "scrape");
+      expect(await adapter.checkReady(bound())).toEqual({ ready: true });
+      nextToken = rotatedToken;
+      const handover = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter: target,
+        runtimeAdapters: { "claude-code": adapter }, readinessTimeoutMs: 1, sleep: async () => {} });
+
+      const fork = await handover.handover({ seatRef: name, source: `fork:${name}`, reason: "fixture fork" });
+      expect(fork.ok).toBe(outcome !== "abandon");
+      const current = sessionRegistry.findResumeContextByName(name)!;
+      sessionRegistry.updateStartupStatus(current.sessionId, "attention_required");
+      await monitor.pollOnce();
+      expect({ duringStage, afterStage: startupStatus(current.sessionId) }).toEqual({ duringStage: "ready", afterStage: "ready" });
+      expect(await adapter.checkReady(bound())).toEqual({ ready: true });
+      if (outcome === "commit-with-neighbor") {
+        canonicalLayout = "neighbor-active";
+        expect(await adapter.checkReady(bound())).toEqual({ ready: true });
+        successorToken = token;
+        expect(await adapter.checkReady(bound())).toMatchObject({ ready: false });
+        successorToken = rotatedToken;
+        successorStartedAt = "Mon Oct 19 09:01:00 2026";
+        expect(await adapter.checkReady(bound())).toMatchObject({ ready: false });
+        successorStartedAt = startedAt;
+        canonicalLayout = "bound-missing";
+        expect(await adapter.checkReady(bound())).toMatchObject({ ready: false });
+        canonicalLayout = "single";
+      }
+
+      // An occupant whose daemon restarted has no launch record. Continue must still prove the actual recorded token.
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')")
+        .run(node.id);
+      eventBus.emit({ type: "node.startup_failed", rigId: rig.id, nodeId: node.id, sessionId: current.sessionId,
+        error: "consent needed", freshContextPending: true });
+      const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: target, listProcesses });
+      const lifecycle = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: target,
+        startupOrchestrator, runtimeAdapters: { "claude-code": newAdapter() } });
+      const continued = await lifecycle.continueStartup(name);
+      expect(continued, JSON.stringify(continued)).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(startupOrchestrator.pendingStartupContext(node.id, current.sessionId)).toBeNull();
+    } finally {
+      readStaged.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it.each(["classic-predecessor-history", "screen-without-predecessor-history", "new-runtime-already-ready", "running-before-claude-draws", "retained-header-before-claude-draws", "retained-frame-before-claude-draws", "stale-wrapper-screen-unavailable", "working-wrapper-screen-unavailable", "staged-packet-screen-unavailable", "complete-staged-packet", "same-sized-different-paste", "unverifiable-packet-screen-unavailable", "working-headerless-auto-proof", "working-headerless-auto-unavailable", "working-headerless-accept-edits-unavailable", "working-headerless-bypass-unavailable",
+    "fork-missing-conversation", "fork-resumes", "fork-staged-resumes",
     ...["shell", "script"].flatMap(process => ["prompt", "command"].flatMap(frame =>
       ["readable", "unreadable"].map(listing => `classic-chevron-${process}-${frame}-${listing}`))),
   ])("1544 %s", async mode => {
     const startedAtMs = Date.parse("2026-10-19T21:30:00Z");
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(startedAtMs);
-    const { node } = seedSeat({ runtime: "claude-code" });
+    const { node, sessionId } = seedSeat({ runtime: "claude-code" });
+    const fork = mode.startsWith("fork-");
+    const stagedFork = mode === "fork-staged-resumes";
+    const launchWrapper = ["/fixture/grant-claude", "/fixture/seat-scratch", "--"];
+    if (stagedFork) rigRepo.setNodeLaunchWrapper(node.id, launchWrapper);
+    const parentToken = "11111111-1111-4111-8111-111111111111";
+    const missingConversation = mode === "fork-missing-conversation";
+    if (fork && sessionId) sessionRegistry.updateResumeToken(sessionId, "claude_id", parentToken, "scrape");
     let elapsed = 0, requested = false, packetPasted = false, packetText = "", packetEnterCount = 0;
     const chevron = mode.startsWith("classic-chevron-");
     const script = chevron && mode.includes("-script-");
     const unreadable = chevron && mode.endsWith("-unreadable");
-    const retainedInput = mode.startsWith("retained-");
+    const retainedInput = fork || mode.startsWith("retained-");
     const drawLater = mode === "running-before-claude-draws" || retainedInput;
     const shellPrompt = drawLater ? "❯ claude --permission-mode acceptEdits --session-id 22222222-2222-4222-8222-222222222222 --name dev-impl@seat-rig"
       : chevron ? mode.includes("-command-") ? "❯ /bin/sh fixture-launch.txt" : "❯ " : "operator@host$ ";
+    const stagedInvocation = "/bin/sh '/fixture/openrig-tmux-send-123-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.txt'";
+    let forkCommand = "";
+    const launchLine = () => fork
+      ? `${missingConversation ? "operator@host$ " : "operator@host% "}${stagedFork ? stagedInvocation : forkCommand}`
+      : shellPrompt;
     const headerless = mode.startsWith("working-headerless-");
     const auto = mode.startsWith("working-headerless-auto");
     const bypass = mode === "working-headerless-bypass-unavailable";
-    if (auto || bypass) new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: auto ? "auto" : "bypassPermissions" }, "fixture", "headerless qualification");
+    if (auto || bypass || stagedFork) {
+      const permissionMode = auto ? "auto" : bypass ? "bypassPermissions" : "acceptEdits";
+      new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: permissionMode }, "fixture", "managed launch");
+    }
     const nativeAt = mode === "new-runtime-already-ready" || mode === "working-wrapper-screen-unavailable" || mode === "complete-staged-packet" || headerless || drawLater ? 0 : 500;
-    const drawnAt = drawLater ? 500 : nativeAt;
+    const drawnAt = fork ? 1500 : drawLater ? 500 : nativeAt;
     const unavailable = mode === "stale-wrapper-screen-unavailable" || mode === "working-wrapper-screen-unavailable";
     const identicalFrame = "Claude Code v2.1.303\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on (shift+tab to cycle)";
     const autoFrame = "Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents";
@@ -168,8 +583,8 @@ describe("Claude fresh in-place handover readiness", () => {
     const oldFrame = "Claude Code v2.1.303\n❯ predecessor finished turn\n  ⏵⏵ accept edits on (shift+tab to cycle)";
     const freshFrame = drawLater ? "───────── dev-impl@seat-rig ─\n❯ \n─────────\n  ⏵⏵ accept edits on (shift+tab to cycle)"
       : identicalFrame;
-    const startingFrame = retainedInput
-      ? `${mode === "retained-header-before-claude-draws" ? oldFrame : identicalFrame}\n${shellPrompt}`
+    const startingFrame = () => retainedInput
+      ? `${mode === "retained-header-before-claude-draws" ? oldFrame : identicalFrame}\n${launchLine()}`
       : shellPrompt;
     const emptyComposerFrame = "Claude Code v2.1.303\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)";
     const stagedPacketFrame = () => `Claude Code v2.1.303\n${packetText.split("\n").map((line, index) => index === 0 ? `❯ ${line}` : `  ${line}`).join("\n")}\n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)`;
@@ -178,10 +593,14 @@ describe("Claude fresh in-place handover readiness", () => {
     const completeStagedPacketMode = mode === "complete-staged-packet";
     const sameSizedDifferentPasteMode = mode === "same-sized-different-paste";
     const unverifiablePacketMode = mode === "unverifiable-packet-screen-unavailable";
-    const pane = () => headerless ? identicalFrame + "\n" + headerlessFrame : unavailable ? identicalFrame
-      : stagedPacketMode && requested && elapsed < nativeAt ? oldFrame + "\n" + shellPrompt : requested && elapsed >= drawnAt ? freshFrame
-      : mode === "classic-predecessor-history" || chevron || drawLater ? oldFrame + "\n" + shellPrompt : shellPrompt;
-    getPaneCommand.mockImplementation(async () => (unavailable || headerless) && requested ? "sh" : requested && elapsed >= nativeAt ? "claude" : requested && script ? "sh" : "zsh");
+    const forkExited = () => missingConversation && requested && elapsed >= drawnAt;
+    const pane = () => forkExited() ? `No conversation found with session ID: ${parentToken}\noperator@host$ `
+      : headerless ? identicalFrame + "\n" + headerlessFrame : unavailable ? identicalFrame
+      : stagedPacketMode && requested && elapsed < nativeAt ? oldFrame + "\n" + shellPrompt
+      : requested && elapsed >= drawnAt ? fork ? `${startingFrame()}\n${freshFrame}` : freshFrame
+      : mode === "classic-predecessor-history" || chevron || drawLater ? oldFrame + "\n" + launchLine() : shellPrompt;
+    getPaneCommand.mockImplementation(async () => forkExited() ? "zsh"
+      : (unavailable || headerless) && requested ? "sh" : requested && elapsed >= nativeAt ? "claude" : requested && script ? "sh" : "zsh");
     capturePaneScreen.mockImplementation(async (target: string) => {
       let returnedPane: string | null;
       if (unverifiablePacketMode && packetPasted && packetEnterCount > 0) {
@@ -199,7 +618,7 @@ describe("Claude fresh in-place handover readiness", () => {
       } else if (stagedPacketMode && requested && elapsed < nativeAt) {
         returnedPane = null;
       } else {
-        returnedPane = unavailable ? null : headerless ? headerlessFrame : requested && elapsed < drawnAt ? startingFrame : pane();
+        returnedPane = unavailable ? null : headerless ? headerlessFrame : requested && elapsed < drawnAt ? startingFrame() : pane();
       }
       trace.push({ kind: "current-frame", target, elapsed, returnedPane });
       return returnedPane;
@@ -226,8 +645,30 @@ describe("Claude fresh in-place handover readiness", () => {
       trace.push({ kind: "history", elapsed, lines, returnedPane });
       return returnedPane;
     });
-    const target = { ...tmux(), capturePaneContent, getPanePid: vi.fn(async () => 100),
-      sendShellCommand: async (session: string, text: string) => sendText(session, text) } as unknown as TmuxAdapter;
+    const sendShellCommand: TmuxAdapter["sendShellCommand"] = async (session, text, _beforeInput, options) => {
+      if (stagedFork) options?.onInvocation?.(stagedInvocation);
+      return sendText(session, text);
+    };
+    const target = { ...tmux(), capturePaneContent, getPanePid: vi.fn(async () => 100), sendShellCommand } as unknown as TmuxAdapter;
+    if (fork) {
+      const paneAt = new Map<string, string>([["dev-impl@seat-rig", "%0"]]);
+      target.probeSession = async (session) => ({ state: paneAt.has(session) ? "present" : "absent" });
+      target.createSession = vi.fn(async (session) => { paneAt.set(session, "%1"); return { ok: true }; });
+      target.listPanes = vi.fn(async (session) => {
+        const id = paneAt.get(session);
+        return id ? [{ id, index: 0, cwd: "/project", width: 80, height: 24, active: true }] : [];
+      });
+      target.swapRuntimeSwitchPanes = vi.fn(async ({ canonicalSession, stagingSession, canonicalPane, stagedPane }) => {
+        expect(paneAt.get(canonicalSession)).toBe(canonicalPane);
+        expect(paneAt.get(stagingSession)).toBe(stagedPane);
+        paneAt.set(canonicalSession, stagedPane);
+        paneAt.set(stagingSession, canonicalPane);
+        return { ok: true };
+      });
+      target.killSession = vi.fn(async (session) => { paneAt.delete(session); return { ok: true }; });
+      target.finishLaunchBinding = vi.fn();
+      target.setSessionEnv = vi.fn(async () => {});
+    }
     const fsError = () => { throw new Error("unexpected filesystem access"); };
     const listProcesses = vi.fn(() => {
       // A transient process-read failure can recover once the new runtime starts.
@@ -263,9 +704,13 @@ describe("Claude fresh in-place handover readiness", () => {
     });
     const claude = new ClaudeCodeAdapter({ tmux: target, fsOps: { exists: () => false, readFile: fsError,
       writeFile: fsError, mkdirp: fsError, copyFile: fsError }, listProcesses, sleep: async () => {}, sessionIdFactory: () => successorToken,
-      ...(headerless ? { claudeManagedLaunch: { prepare: async () => ({ command: (args: readonly string[]) => `claude ${args.join(" ")}`,
-        assertCurrent: () => {}, configDir: "/fixture" }) } as never } : {}) });
-    const reads: unknown[] = [];
+      ...(headerless || stagedFork ? { claudeManagedLaunch: {
+        prepare: async (request: ClaudeLaunchTarget) => ({
+          command: (args: readonly string[]) => [...(request.launchWrapper ?? []), "claude", ...args].join(" "),
+          assertCurrent: () => {}, configDir: "/fixture",
+        }),
+      } as never } : {}) });
+    const reads: { elapsed: number; successorRuntimeStarted: boolean; result: ReadinessResult }[] = [];
     const readiness = vi.fn(async (binding) => {
       const result = await claude.checkReady(binding);
       reads.push({ elapsed, successorRuntimeStarted: requested && elapsed >= nativeAt, result });
@@ -274,6 +719,7 @@ describe("Claude fresh in-place handover readiness", () => {
     const successorToken = "22222222-2222-4222-8222-222222222222";
     sendText.mockImplementation(async (session: string, text: string) => {
       if (!requested && text.includes("claude ") && text.includes("--session-id")) {
+        if (fork) forkCommand = text;
         requested = true; trace.push({ kind: "launch-text", elapsed, session, text, nativeAt });
         return { ok: true };
       }
@@ -301,10 +747,35 @@ describe("Claude fresh in-place handover readiness", () => {
       new OutboxHandler(db).retain({ outboxId: "held-1", senderSession: "orch-lead@seat-rig", destinationSession: "dev-impl@seat-rig", body: "Real work for you" },
         { nodeId: node.id, session: "dev-impl@seat-rig", occupant: null, pane: null });
     }
-    const result = await handover.handover({ seatRef: "dev-impl@seat-rig", source: "fresh", reason: "bounded scrollback reproduction" });
+    const seatRef = "dev-impl@seat-rig";
+    const result = await handover.handover({ seatRef, source: fork ? `fork:${seatRef}` : "fresh", reason: "bounded scrollback reproduction" });
     const sessions = db.prepare("SELECT session_name,status,resume_token,startup_status FROM sessions ORDER BY id").all();
     observations.push({ mode, result, trace, reads, listProcessesCalls: listProcesses.mock.calls.length,
       sessions, respawn: respawnPane.mock.calls });
+    if (fork) {
+      if (stagedFork) {
+        expect(forkCommand.startsWith("/fixture/grant-claude /fixture/seat-scratch -- claude ")).toBe(true);
+        expect(forkCommand).toContain(`--resume ${parentToken} --fork-session`);
+      }
+      expect(packetPasted).toBe(false);
+      expect(reads[0]).toMatchObject({ successorRuntimeStarted: true, result: { ready: false } });
+      if (missingConversation) {
+        expect(reads).not.toContainEqual(expect.objectContaining({ result: expect.objectContaining({ ready: true }) }));
+        expect(result).toMatchObject({ ok: false, code: "successor_create_failed", message: expect.stringMatching(/requested session no longer exists/i),
+          guidance: expect.stringContaining("current conversation and seat binding were kept") });
+        expect(sessions).toEqual([expect.objectContaining({ status: "running", resume_token: parentToken })]);
+        expect(target.swapRuntimeSwitchPanes).not.toHaveBeenCalled();
+        expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe("%0");
+      } else {
+        expect(reads.at(-1)).toMatchObject({ result: { ready: true } });
+        expect(reads.at(-1)?.elapsed).toBeGreaterThanOrEqual(drawnAt);
+        expect(result).toMatchObject({ ok: true, result: { currentStatus: { continuityOutcome: "forked", handoverResult: "complete" } } });
+        expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe("%1");
+        expect(sessions).toContainEqual(expect.objectContaining({ status: "running", resume_token: successorToken }));
+      }
+      expect(respawnPane).not.toHaveBeenCalled();
+      return;
+    }
     if (unavailable || (headerless && mode.endsWith("-unavailable"))) {
       expect(result.ok).toBe(false);
       expect(packetPasted).toBe(false);
@@ -348,7 +819,7 @@ describe("Claude fresh in-place handover readiness", () => {
       expect(first.result.ready).toBe(false);
       expect(first.successorRuntimeStarted).toBe(true);
       expect((trace.find((x: any) => x.kind === "packet-paste") as any).elapsed).toBeGreaterThanOrEqual(drawnAt);
-      expect(trace).toContainEqual({ kind: "current-frame", target: "%9", elapsed: 0, returnedPane: startingFrame });
+      expect(trace).toContainEqual({ kind: "current-frame", target: "%9", elapsed: 0, returnedPane: startingFrame() });
     } else if (chevron) {
       expect(first.result.ready).toBe(false);
       expect(first.successorRuntimeStarted).toBe(false);
@@ -376,7 +847,7 @@ describe("Claude fresh in-place handover readiness", () => {
       expect(first.result.ready).toBe(false);
       expect((reads.at(-1) as any).result.ready).toBe(true);
     }
-    expect(trace.find((x: any) => x.kind === "launch-intent")).toMatchObject({ opts: { freshInPlace: true } });
+    expect(trace.find((x: any) => x.kind === "launch-intent")).toMatchObject({ opts: { inPlace: true } });
     if (completeStagedPacketMode) {
       const packetInputs = trace.filter((x: any) => x.kind === "input");
       expect(packetInputs).toHaveLength(2);

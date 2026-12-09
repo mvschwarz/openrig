@@ -1,5 +1,6 @@
-import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, remoteDaemonClient } from "./client.js";
-import { loadHostRegistry, resolveHost, resolveRemoteBearer, bearerAuthHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "./host-registry.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, remoteDaemonClient, requestMayHaveArrived } from "./client.js";
+import { loadHostRegistry, resolveHost, classifyHttpFailedStep, classifyHttpError, hostRequestHeaders, type HttpHostEntry } from "./host-registry.js";
+import { redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { resolveOriginSelfHostId, type LifecycleDeps } from "./daemon-lifecycle.js";
 import type { FailedStep } from "./cross-host-types.js";
 
@@ -29,18 +30,8 @@ export interface RemoteOpResult {
   sender?: string;
 }
 
-// Connection failures that prove the request never reached the target daemon. Codes the kernel can also report on a
-// socket that already sent the request (route loss, an interface going down, a firewall change mid-flow: EHOSTUNREACH,
-// ENETUNREACH, EHOSTDOWN, ENETDOWN, EPERM, EACCES) are left out, so they read as an unknown outcome.
-const NOT_CONNECTED_CODES = new Set([
-  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL",
-]);
-
-export function requestMayHaveArrived(err: unknown): boolean {
-  if (err instanceof DaemonTimeoutError) return true;
-  if (err instanceof DaemonConnectionError) return err.causeCode === undefined || !NOT_CONNECTED_CODES.has(err.causeCode);
-  return true;
-}
+// Preserve the existing imports used by command modules.
+export { requestMayHaveArrived } from "./client.js";
 
 export async function runRemoteHttpOp(
   hostId: string,
@@ -68,17 +59,18 @@ export async function runRemoteHttpOp(
   }
 
   const httpHost = host as HttpHostEntry;
-  const bearerResult = resolveRemoteBearer(httpHost);
-  if (!bearerResult.ok) {
-    return { ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
+  const sent = hostRequestHeaders(httpHost);
+  if (!sent.ok) {
+    return { ok: false, failedStep: sent.failedStep, error: sent.error };
   }
 
   // A4: the SINGLE remote-origin construction for the 8 modules that route through this chokepoint —
   // stamp the origin triple (fail-open to 2-part when the local selfHostId is unavailable / no lifecycleDeps).
   const originSelfHostId = deps.lifecycleDeps ? await resolveOriginSelfHostId(deps.lifecycleDeps) : undefined;
   const client = remoteDaemonClient(deps.clientFactory, httpHost.url, originSelfHostId);
-  const headers = bearerAuthHeaders(bearerResult.token);
-  const requestOptions = opts.timeoutMs !== undefined ? { headers, timeoutMs: opts.timeoutMs } : { headers };
+  const headers = sent.headers;
+  // With the host's extra headers, a redirect isn't followed: it would carry them to another address.
+  const requestOptions = { headers, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}), ...(sent.extra ? { redirect: "manual" as const } : {}) };
 
   try {
     const res = method === "POST"
@@ -86,6 +78,18 @@ export async function runRemoteHttpOp(
       : await client.get<unknown>(apiPath, requestOptions);
 
     const failedStep = classifyHttpFailedStep(res.status);
+    if (sent.extra && res.status >= 300 && res.status < 400) {
+      return { ok: false, failedStep, error: redirectNotFollowed(res.status) };
+    }
+    // 202 unconfirmed (ok false, outcome "unconfirmed"): the daemon's convention for a request that may have arrived with no usable
+    // answer (remote talk; this machine's relay for a machine that dials in, when its channel dropped in flight). It's unconfirmed, as a
+    // thrown error after sending is on the direct path: never success, and read the seat before sending again.
+    const answered = res.data as { ok?: unknown; outcome?: unknown; error?: unknown } | null;
+    if (res.status === 202 && answered?.ok === false && answered.outcome === "unconfirmed") {
+      const sender = await carriedSender(client);
+      return { ok: false, failedStep: "remote-outcome-unknown", error: typeof answered.error === "string" ? answered.error : "the outcome is unconfirmed", data: res.data,
+        outcomeUnknown: true, ...(sender ? { sender } : {}) };
+    }
     if (failedStep !== "none") {
       // Carry the origin response body on failures too (additive): the
       // remote route's own error text is the honest detail a caller
@@ -94,6 +98,11 @@ export async function runRemoteHttpOp(
     }
     return { ok: true, failedStep: "none", data: res.data };
   } catch (err) {
+    // A remote client throws 202 unconfirmed (client.ts RemoteOutcomeUnconfirmedError): unconfirmed, the same result as the answer above.
+    if (err instanceof RemoteOutcomeUnconfirmedError) {
+      const sender = await carriedSender(client);
+      return { ok: false, failedStep: "remote-outcome-unknown", error: err.message, data: err.data, outcomeUnknown: true, ...(sender ? { sender } : {}) };
+    }
     const arrived = requestMayHaveArrived(err);
     const sender = arrived ? await carriedSender(client) : undefined;
     return {

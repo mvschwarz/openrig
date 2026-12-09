@@ -1,3 +1,4 @@
+import { resolveQueueWriterProvenance } from "./queue-writer-runtime.js";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import * as path from "node:path";
@@ -14,7 +15,7 @@ import { declaredProject } from "../domain/workspace/project-read.js";
 import { WorkflowSpecError, type WorkflowSpecCache } from "../domain/workflow-spec-cache.js";
 import { unregisterWorkflowSpecs, WorkflowSpecUnregisterError } from "../domain/workflow-spec-unregister.js";
 import { WorkflowHumanDestinationError } from "../domain/workflow-human-destination.js";
-import { requireSenderIdentity, resolveRecordedProvenance } from "./require-sender-identity.js";
+import { requireSenderIdentity } from "./require-sender-identity.js";
 
 /**
  * Workflow runtime HTTP routes (PL-004 Phase D). Backs `rig workflow` CLI.
@@ -91,7 +92,7 @@ export function workflowRoutes(): Hono {
         : err.code === "lifecycle_identity_invalid" || err.code === "lifecycle_not_eligible" || err.code === "lifecycle_receipt_required" ? 400
         : err.code.startsWith("acceptance_") || err.code === "abort_reason_required" ? 400
         : err.code === "spec_not_cached" || err.code === "current_step_unknown" ? 409
-        : err.code === "no_next_step" || err.code === "next_owner_unresolved" ? 400
+        : err.code === "no_next_step" || err.code === "next_owner_unresolved" || err.code === "next_owner_ambiguous" ? 400
         : err.code === "spec_invalid" || err.code === "entry_owner_unresolved" || err.code === "spec_no_steps" ? 400
         // R3 fix (guard blocker): map allowed_exits projection-time
         // rejection to 400 so the public surface (HTTP API + CLI) is
@@ -319,7 +320,7 @@ export function workflowRoutes(): Hono {
         blockedOn: body.blockedOn,
         closureEvidence: body.closureEvidence,
         actorSession: actor.session,
-        identityProvenance: resolveRecordedProvenance(c, actor),
+        ...resolveQueueWriterProvenance(c, actor),
         nextOwnerSession: body.nextOwnerSession,
       });
       return c.json(result);
@@ -442,7 +443,7 @@ export function workflowRoutes(): Hono {
         packetId: body.packetId,
         toSession: body.toSession,
         actorSession: actor.session,
-        identityProvenance: resolveRecordedProvenance(c, actor),
+        ...resolveQueueWriterProvenance(c, actor),
         reason: body.reason,
       });
       return c.json(result);
@@ -469,7 +470,7 @@ export function workflowRoutes(): Hono {
         decision: body.decision,
         ownerSession: body.ownerSession,
         actorSession: actor.session,
-        identityProvenance: resolveRecordedProvenance(c, actor),
+        ...resolveQueueWriterProvenance(c, actor),
       });
       return c.json(result);
     } catch (err) {
@@ -485,7 +486,7 @@ export function workflowRoutes(): Hono {
     if (!actor.ok) return actor.response;
     try {
       return c.json(await getRuntime(c).abort({ instanceId, reason: body.reason, actorSession: actor.session,
-        identityProvenance: resolveRecordedProvenance(c, actor) }));
+        ...resolveQueueWriterProvenance(c, actor) }));
     } catch (err) {
       return errorResponse(c, err);
     }

@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "./input-read-diagnostic.js";
+import type { PickupCompaction } from "./queue-pickup.js";
 import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
 import { TerminalPolicyRefusal } from "./terminal-policy.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
@@ -6,6 +7,7 @@ import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTr
 import type { ClaudeCompactionPolicy, SettingsStore } from "./user-settings/settings-store.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
 import * as fs from "node:fs";
+import { checkWindowsDirectoryWriteAccess, readWindowsOwnedText } from "./windows-owned-text.js";
 import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -298,7 +300,7 @@ function buildPreCompactPrepPrompt(input: {
       : []),
     "OpenRig will wait for this exact completed map before managed /compact. Normal work and messages remain available. rig compact <session> --cancel ends preparation; --skip-map explicitly skips this prerequisite once.",
   );
-  return pieces.join(" ");
+  return pieces.join("\n");
 }
 
 function sanitizeSessionKey(value: string): string {
@@ -355,6 +357,7 @@ function resolvePostCompactExtra(
   sessionName: string,
   openrigHome: string,
   globalPath: string | null | undefined,
+  userHome?: string,
 ): ResolvedExtra {
   const seatKey = sanitizeSessionKey(sessionName);
   const perSeatPath = path.join(openrigHome, "compaction", "post-compact-extra", `${seatKey}.md`);
@@ -365,7 +368,7 @@ function resolvePostCompactExtra(
     }
     return { filePath: perSeatPath, ignoredWrongSeat: false };
   }
-  const trimmed = postCompactExtraSetting(globalPath);
+  const trimmed = postCompactExtraSetting(globalPath, openrigHome, userHome);
   if (!trimmed) return { filePath: null, ignoredWrongSeat: false };
   const global = readExtraDeclaredSeat(trimmed);
   // Configured-but-absent: keep the path (the operator may populate it before restore;
@@ -390,6 +393,7 @@ export function buildPostCompactRestorePrompt(input: {
   sessionId?: string | null;
   postCompactInstruction?: string | null;
   postCompactInstructionFilePath?: string | null;
+  userHome?: string;
   ignoredWrongSeatExtra?: boolean;
 }): string {
   const markerPath = path.join(
@@ -417,7 +421,7 @@ export function buildPostCompactRestorePrompt(input: {
     pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${compactionPacketRoot(input.openrigHome)}/ for this Claude session.`);
   }
   const inlineInstruction = input.postCompactInstruction?.trim();
-  const instructionFilePath = input.postCompactInstructionFilePath?.trim();
+  const instructionFilePath = postCompactExtraSetting(input.postCompactInstructionFilePath, input.openrigHome, input.userHome);
   if (inlineInstruction) {
     pieces.push(`Operator post-compaction instruction: ${inlineInstruction}`);
   }
@@ -431,7 +435,7 @@ export function buildPostCompactRestorePrompt(input: {
   const restoreMap = input.attemptMapPath ? "this preparation attempt's restore map" : "your newest restore map";
   pieces.push(`Load/read the claude-compaction-restore skill, follow the marker's restoreInstruction and postCompactInstruction when present, read ${restoreMap} and use the restore packet as a lookup, then reply with: restored from packet at <path>; resumed at step <X>.`);
   pieces.push(`During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology and work traces delivered with this restore request, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap. Read required notes and full sources with the native file-read tool; a pointer, compact summary or truncated extract is not a full source read. Name any missing source, the current user outcome, and your next action from the files you actually read, not from the compact summary.`);
-  return pieces.join(" ");
+  return pieces.join("\n");
 }
 
 function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string | null): string {
@@ -449,7 +453,7 @@ function buildPostCompactCompliancePrompt(postRestoreAuditInstruction?: string |
     "Required items are your restore map's ranked entries above your restore class's tier line (with no map: the instruction files and the packet's restore-instructions.md); the other restore packet files and the session JSONL stay lookup-only.",
     "Read every required item that is not FULL in full now, without skimming. Report the final read-depth table and the reconnect note as you resume; don't hold unaffected work for them.",
   );
-  return pieces.join(" ");
+  return pieces.join("\n");
 }
 
 export function buildPostCompactTurnBoundaryPrompt(): string {
@@ -573,6 +577,8 @@ export interface PreparationState {
 /** An open record from before a restart, too old to resume: the seat's restore steps may still be owed. */
 export interface StrandedCompaction { attemptId: string; mapPath: string; phase: string; recordedAt: string }
 interface PreparationAttempt extends PreparationState {
+  /** Older recovered attempts may have no recorded start. */
+  startedAt?: number;
   sends: number;
   policyWasEnabled: boolean;
   /** The explicit preparation root selected when this attempt began; null keeps the default flow. */
@@ -653,12 +659,16 @@ export interface PreparationFailure {
   /** The latest attempt's preparation request was delivered and its map never completed; unset when it sent nothing. */
   delivered?: true;
 }
+/** A preparation notice nobody could receive: no recovery recipient resolved, and OpenRig invents none. */
+export interface PreparationNoticeUnaddressed { unaddressed: string }
 interface PreparationFailureRun {
   occupantGeneration: string;
   sessionId: string | null;
   endedAttempts: number;
   lastAttemptId: string;
   reportedAttempts?: number;
+  /** Why its notice isn't addressed yet, while no recovery recipient resolves; later polls try again. */
+  unaddressed?: string;
 }
 
 interface CompactionRecord {
@@ -675,6 +685,7 @@ interface CompactionRecord {
    *  `compact_uncertain`: the attempt stopped after a /compact whose outcome is unknown, so its restore is owed if it ran.
    *  `done`: the post-restore audit was sent. `ended`: the attempt stopped or was cancelled. */
   phase: "preparing" | PendingPostCompactStage | "compact_uncertain" | "done" | "ended";
+  startedAt?: number;
   /** Diagnostic only; older records may omit the reason an attempt stopped. */
   reason?: string;
   delivery: PreparationState["delivery"];
@@ -829,7 +840,10 @@ export class ClaudeCompactionEnforcer {
     saturationBoundPercentage: number;
   }) => Promise<void> | void;
 
-  private readonly onPreparationFailure?: (failure: PreparationFailure) => Promise<void>;
+  private readonly onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
+  private readonly onHeldNoticesRecheck?: (sessionName: string) => Promise<void> | void;
+  /** Whether each seat read unable at its last held-notice re-check; a seat not polled since this daemon started is absent. */
+  private readonly heldNoticesUnable = new Map<string, boolean>();
   private readonly onRestoreDeliveryFailure?: (failure: RestoreDeliveryFailure) => Promise<void>;
   private readonly onRestoreDeliveryComplete?: (receipt: RestoreDeliveryFailure) => Promise<void>;
   private readonly onCompactionDebtEnded?: (ended: CompactionDebtEnded) => Promise<void> | void;
@@ -839,7 +853,10 @@ export class ClaudeCompactionEnforcer {
     settingsStore: SettingsStore,
     sessionTransport: SessionTransport,
     opts?: {
-      onPreparationFailure?: (failure: PreparationFailure) => Promise<void>;
+      /** Resolves with `unaddressed` when no recovery recipient resolves: the run records why, and later polls try again. */
+      onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
+      /** Re-check the compaction notices a seat holds against its current recovery capacity (`recoveryInability`). */
+      onHeldNoticesRecheck?: (sessionName: string) => Promise<void> | void;
       onRestoreDeliveryFailure?: (failure: RestoreDeliveryFailure) => Promise<void>;
       /** All owed stages landed; independent of the optional post-restore usage sample. */
       onRestoreDeliveryComplete?: (receipt: RestoreDeliveryFailure) => Promise<void>;
@@ -881,6 +898,7 @@ export class ClaudeCompactionEnforcer {
     this.onCompactionDebtEnded = opts?.onCompactionDebtEnded;
     this.restoreUptakeWaitMs = opts?.restoreUptakeWaitMs ?? RESTORE_UPTAKE_WAIT_MS_DEFAULT;
     this.onPreparationFailure = opts?.onPreparationFailure;
+    this.onHeldNoticesRecheck = opts?.onHeldNoticesRecheck;
     this.terminalPolicies = opts?.terminalPolicies;
     this.settingsStore = settingsStore;
     this.sessionTransport = sessionTransport;
@@ -912,6 +930,9 @@ export class ClaudeCompactionEnforcer {
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
     const gated = await this.endedAttemptGate(input);
+    // Every sampled poll of a Claude seat, the gate's too: a seat at its context wall may wait at the gate on every poll.
+    // An unsampled poll re-checks in drainPendingPreparedCompact.
+    if (input.runtime === "claude-code" && input.usedPercentage != null) await this.recheckHeldNotices(input.sessionName);
     if (gated) return gated;
     return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input));
   }
@@ -1006,6 +1027,17 @@ export class ClaudeCompactionEnforcer {
     return this.pendingPostCompactRestore.has(sessionName) ? this.lastAutoCompactAt.get(sessionName) ?? null : null;
   }
 
+  /** The clock for a claimed row's bounded grace. Reading it never drives the controller. */
+  pickupCompaction(sessionName: string): PickupCompaction | null {
+    const owed = this.postCompactStageOwedSince(sessionName);
+    if (owed !== null) return { stage: "restore-pending", since: owed };
+    const attempt = this.pendingPreCompactPrep.get(sessionName);
+    if ((attempt?.status === "sending" || attempt?.status === "waiting") && attempt.startedAt !== undefined) {
+      return { stage: "compaction-preparing", since: attempt.startedAt };
+    }
+    return null;
+  }
+
   /** The first time this daemon reaches a seat (a poll, a manual request, a state read): pick up its record from before a
    *  restart, with the policy's preparation root (`recoverAfterRestart`). */
   recoverSeat(seat: { sessionName: string; cwd?: string | null; runtime: string | null }): void {
@@ -1091,8 +1123,13 @@ export class ClaudeCompactionEnforcer {
     this.recoverSeat(input);
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
-    // #3389: this runs every poll for a seat with no fresh sample, the one that owes a late report's sequence.
-    if (input.runtime === "claude-code") this.reseedIfOwed(input.sessionName);
+    if (input.runtime === "claude-code") {
+      // #3389: this runs every poll for a seat with no fresh sample, the one that owes a late report's sequence.
+      this.reseedIfOwed(input.sessionName);
+      // The held-notice re-check of a sampled poll, on the retained record: a seat at its context wall may take no turn,
+      // so its sample goes stale while it still can't act.
+      await this.recheckHeldNotices(input.sessionName);
+    }
     const attempt = this.pendingPreCompactPrep.get(input.sessionName);
     if (input.runtime !== "claude-code" || attempt?.mode !== "automatic" || attempt.status !== "waiting"
       || attempt.delivery === "pending") return { triggered: false, reason: "no_pending_stage" };
@@ -1255,9 +1292,15 @@ export class ClaudeCompactionEnforcer {
     // hook can predate it: require live readiness, then admit only unknown after two consecutive owed-stage polls.
     const pendingStage = this.pendingPostCompactRestore.get(input.sessionName);
     const attempt = this.pendingPreCompactPrep.get(input.sessionName);
-    const isCurrent = () => this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
-      && this.pendingPreCompactPrep.get(input.sessionName) === attempt;
-    // Owed input uses the ordinary delivery policy, including the operator's explicit draft protection.
+    const stageGen = this.pendingStageGeneration.get(input.sessionName);
+    const isCurrent = () => {
+      const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
+      const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled
+        || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true;
+      return enabled && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
+        && this.pendingPreCompactPrep.get(input.sessionName) === attempt
+        && (stageGen == null || liveGen == null || stageGen === liveGen);
+    };
     const sendOpts = {
       openrigNotice: true as const,
       allowDraftWhileIdle: true as const,
@@ -1289,7 +1332,6 @@ export class ClaudeCompactionEnforcer {
     // ABSENT/unknown tenure on EITHER side is UNKNOWN — the gate is INERT (never treat the captured
     // stale generation as if it were live; the enabled-gate (a) + cutover invalidation (e) remain the
     // fail-closed layers when identity is unknown). Only a KNOWN mismatch refuses + drops the ghost.
-    const stageGen = this.pendingStageGeneration.get(input.sessionName);
     if (stageGen != null) {
       const liveGen = this.resolveOccupantGeneration?.(input.sessionName) ?? null;
       if (liveGen != null && liveGen !== stageGen) {
@@ -1333,7 +1375,9 @@ export class ClaudeCompactionEnforcer {
     if (pendingStage === "restore_prompt") {
       // OPR.0.4.1.09: resolve the extra FOR THIS SEAT (per-seat preferred; the legacy
       // global is refused if it declares a different seat) - never inject wrong-seat state.
-      const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath);
+      const userHome = /^~[\\/]/.test(policy.messageFilePath?.trim() ?? "") ? await this.sessionTransport.restoreUserHome?.(input.sessionName) : undefined;
+      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome);
       const restore = await this.sendRestoreStage(
         input.sessionName,
         buildPostCompactRestorePrompt({
@@ -1705,7 +1749,7 @@ export class ClaudeCompactionEnforcer {
     const occupantGeneration = this.resolveOccupantGeneration?.(input.sessionName)
       ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.occupant ?? null;
     const attempt: PreparationAttempt = {
-      policyActor, attemptId, occupantGeneration, mode, status: "sending", delivery: "pending", compact: "not_sent", sends: 0,
+      policyActor, attemptId, occupantGeneration, mode, startedAt, status: "sending", delivery: "pending", compact: "not_sent", sends: 0,
       deadlineAt: mode === "manual" ? startedAt + this.manualPrepWaitMs : null,
       mapPath: preparationRoot ? path.join(preparationRoot, sanitizeSessionKey(input.sessionName), attemptId, "RESTORE-MAP.md") : fallbackMapPath,
       marker: `<!-- openrig-compaction-complete ${JSON.stringify({ attemptId, session: input.sessionName, occupantGeneration })} -->`,
@@ -1746,17 +1790,24 @@ export class ClaudeCompactionEnforcer {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
           // Reuse only our equivalent, owned regular file; never rewrite it.
           // NONBLOCK also prevents an unexpected FIFO from stalling preparation.
-          const fd = fs.openSync(ignorePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-          try {
-            const stat = fs.fstatSync(fd);
-            if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.size !== 2 || fs.readFileSync(fd, "utf8") !== "*\n") {
+          if (process.platform === "win32") {
+            if (readWindowsOwnedText(ignorePath, 2) !== "*\n") {
               throw new Error("Existing compaction ignore file is not owned and equivalent");
             }
-          } finally { fs.closeSync(fd); }
+          } else {
+            const fd = fs.openSync(ignorePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+            try {
+              const stat = fs.fstatSync(fd);
+              if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.size !== 2 || fs.readFileSync(fd, "utf8") !== "*\n") {
+                throw new Error("Existing compaction ignore file is not owned and equivalent");
+              }
+            } finally { fs.closeSync(fd); }
+          }
         }
         const parent = path.join(preparationRoot ?? path.join(root, "preparation"), sanitizeSessionKey(input.sessionName), attemptId);
         fs.mkdirSync(parent, { recursive: true });
-        fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK);
+        if (process.platform === "win32") checkWindowsDirectoryWriteAccess(parent);
+        else fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK);
         attempt.mapPath = path.join(parent, "RESTORE-MAP.md");
       } catch {
         // An explicit location is a permission choice: never silently move it back into
@@ -2233,7 +2284,7 @@ export class ClaudeCompactionEnforcer {
       ? previous?.preparationFailures : undefined;
     this.records.set(sessionName, { file: path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
       daemon: this.daemonInstance, attemptId: attempt.attemptId, session: sessionName, occupantGeneration: attempt.occupantGeneration, mode: attempt.mode,
-      phase: "preparing", delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
+      phase: "preparing", startedAt: attempt.startedAt, delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
       mapPath: attempt.mapPath, marker: attempt.marker, compactInstruction: attempt.compactInstruction,
       preparationRoot: attempt.preparationRoot, ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(attempt.afterEnded !== undefined ? { afterEnded: attempt.afterEnded, afterEndedSessionId: attempt.afterEndedSessionId ?? null } : {}),
@@ -2366,6 +2417,9 @@ export class ClaudeCompactionEnforcer {
       this.records.set(session, newest);
       this.pendingPreCompactPrep.set(session, {
         policyActor: { source: "openrig" }, attemptId: record.attemptId, occupantGeneration: record.occupantGeneration,
+        // Earlier records lack a start. A later journal update must never renew this attempt's grace.
+        startedAt: typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt <= record.updatedAt
+          ? record.startedAt : undefined,
         mapPath: record.mapPath, marker: record.marker, mode: record.mode,
         status: record.delivery === "not_sent" ? "sending" : "waiting",
         delivery: record.delivery === "pending" ? "uncertain" : record.delivery,
@@ -2429,6 +2483,33 @@ export class ClaudeCompactionEnforcer {
     return `its own managed compaction ended ${run.endedAttempts} automatic attempts without /compact while its context stayed above the compaction threshold (latest attempt ${run.lastAttemptId})`;
   }
 
+  /** The seat's own preparation notice while its run stands (`recoveryInability`), for `rig compact --state`: opened, not
+   *  opened yet, or not addressed because no recovery recipient resolves (none is invented; later polls try again). */
+  getPreparationNotice(session: string): { status: "opened" | "not_opened_yet" | "not_addressed"; failure: string; detail?: string } | null {
+    const failure = this.recoveryInability(session);
+    const run = this.records.get(session)?.record.preparationFailures;
+    if (!failure || !run) return null;
+    if (run.unaddressed) return { status: "not_addressed", failure, detail: run.unaddressed };
+    return { status: run.reportedAttempts === run.endedAttempts ? "opened" : "not_opened_yet", failure };
+  }
+
+  /** D3 follow-through: the compaction notices a seat holds are re-checked on its first poll after a daemon start, on every
+   *  poll while OpenRig records that it can't act (so a capable recipient chosen since then takes them), and once when it
+   *  can act again (so the ones it kept stop saying nobody capable holds them). It rides the seat's existing poll, with a
+   *  fresh usage sample (`maybeAutoCompact`) or without one (`drainPendingPreparedCompact`). */
+  private async recheckHeldNotices(session: string): Promise<void> {
+    if (!this.onHeldNoticesRecheck) return;
+    const unable = this.recoveryInability(session) !== null;
+    if (!unable && this.heldNoticesUnable.get(session) === false) return;
+    try {
+      await this.onHeldNoticesRecheck(session);
+      this.heldNoticesUnable.set(session, unable);
+    } catch (error) {
+      console.warn("[compaction] held-notice re-check failed; the next poll tries again", { sessionName: session,
+        errorClass: error instanceof Error ? error.name : typeof error });
+    }
+  }
+
   /** Count ended attempts, never individual send calls. The current attempt record carries the run across restarts. */
   private async noteEndedPreparation(input: EnforcerInput, policy: ClaudeCompactionPolicy): Promise<void> {
     const current = this.records.get(input.sessionName);
@@ -2465,14 +2546,21 @@ export class ClaudeCompactionEnforcer {
     }
     if (run.endedAttempts < PREPARATION_FAILURE_REPORT_AFTER || run.reportedAttempts === run.endedAttempts || !this.onPreparationFailure) return;
     try {
-      await this.onPreparationFailure({ sessionName: input.sessionName, occupantGeneration: generation,
+      const outcome = await this.onPreparationFailure({ sessionName: input.sessionName, occupantGeneration: generation,
         attemptId: r.attemptId, mapPath: r.mapPath, statePath: current.file, endedAttempts: run.endedAttempts,
         reason: r.reason ?? "send_failed", ...(r.inputBox ? { inputBox: r.inputBox } : {}),
         ...(r.delivery === "delivered" ? { delivered: true as const } : {}),
         context: { usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null } });
+      const unaddressed = (outcome as PreparationNoticeUnaddressed | undefined)?.unaddressed;
       if (this.records.get(input.sessionName) === current && current.record.preparationFailures === run) {
-        run.reportedAttempts = run.endedAttempts;
-        this.persist(input.sessionName, r.attemptId, { preparationFailures: run });
+        // A notice nobody can receive stays owed: the record says why (rig compact --state), and later polls try again.
+        if (unaddressed) {
+          if (run.unaddressed !== unaddressed) { run.unaddressed = unaddressed; this.persist(input.sessionName, r.attemptId, { preparationFailures: run }); }
+        } else {
+          delete run.unaddressed;
+          run.reportedAttempts = run.endedAttempts;
+          this.persist(input.sessionName, r.attemptId, { preparationFailures: run });
+        }
       }
     } catch { /* The same diagnostic stays eligible on existing polls; no input effect or new scheduler. */ }
   }
@@ -2534,7 +2622,7 @@ export class ClaudeCompactionEnforcer {
     this.reconcilePreparations();
     const attempt = this.pendingPreCompactPrep.get(session);
     if (!attempt) return null;
-    const { controller: _controller, sends: _sends, policyWasEnabled: _enabled, preparationRoot: _preparationRoot,
+    const { controller: _controller, sends: _sends, startedAt: _startedAt, policyWasEnabled: _enabled, preparationRoot: _preparationRoot,
       compactInstruction: _instruction, stoppedAt: _stoppedAt, cancelled: _cancelled, belowSince: _belowSince,
       compactInFlight: _inFlight, sessionId: _sessionId, afterEnded: _afterEnded,
       afterEndedSessionId: _afterEndedSessionId, ...state } = attempt;

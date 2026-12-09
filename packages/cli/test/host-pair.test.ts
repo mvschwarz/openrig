@@ -215,6 +215,21 @@ describe("rig host pair (OPR.0.4.6.MH1 FR-6)", () => {
     expect(fs.statSync(tokenPath).mode & 0o777).toBe(0o600);
   });
 
+  it("#3269: an id a pull receiver holds fails at PREFLIGHT — no token file written, target NEVER contacted", async () => {
+    const yaml = "hosts:\n  - id: vps-a\n    queue_delivery: pull\n";
+    fs.writeFileSync(path.join(dir, "hosts.yaml"), yaml);
+
+    const deps = fakeDeps({ poll: [] });
+    const { err, exitCode } = await capture(() => run(deps, ["pair", "vps-a:7433", "--id", "vps-a"]));
+    expect(exitCode).toBe(1);
+    expect(err.join("\n")).toContain("cannot pair as 'vps-a'");
+    expect(err.join("\n")).toContain("duplicate host id 'vps-a'");
+
+    expect(deps.postCalls()).toBe(0);
+    expect(fs.existsSync(path.join(dir, "secrets", "host-vps-a.token"))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, "hosts.yaml"), "utf8")).toBe(yaml);
+  });
+
   it("B1: a pre-existing token file at the derived path rejects the pair before target contact — file untouched", async () => {
     const secretsDir = path.join(dir, "secrets");
     const tokenPath = path.join(secretsDir, "host-vps-a.token");
@@ -317,6 +332,56 @@ describe("rig host pair (OPR.0.4.6.MH1 FR-6)", () => {
 
   // QA2 fixback: the PRD/proof contract spells the verb `rig host ls` —
   // the alias must resolve to the SAME list behavior, --json included.
+  // A target behind a sign-in door admits only a request carrying its pass (Openrig-Door-Pass), kept current in a
+  // headers file by the person's renewer. The file is checked before the target is contacted, read again for each request, sent on
+  // both pairing requests (never after a redirect), and kept on the new entry.
+  it("--headers-file: its headers go on the request and every poll (read each time), no redirect is followed, and the entry keeps it", async () => {
+    const file = path.join(dir, "door.headers");
+    fs.writeFileSync(file, "Openrig-Door-Pass: pass-one\n", { mode: 0o600 });
+    const seen: Array<{ kind: string; headers?: Record<string, string>; redirect?: string }> = [];
+    let polls = 0;
+    const deps: DoctorDeps = {
+      run: async () => ({ ok: true, stdout: "", stderr: "", exitCode: 0 }) as never,
+      tcpProbe: async () => "open" as const,
+      httpPost: async (_url, _body, headers, redirect) => { seen.push({ kind: "post", headers, redirect }); return { status: 200, body: JSON.stringify({ pairId: "p-1", code: "424242" }) }; },
+      httpGet: async (_url, headers, redirect) => {
+        seen.push({ kind: "get", headers, redirect });
+        polls += 1;
+        if (polls === 1) { fs.writeFileSync(file, "Openrig-Door-Pass: pass-two\n"); return { status: 200, body: JSON.stringify({ status: "pending" }) }; }
+        return { status: 200, body: JSON.stringify({ status: "approved", token: "issued-bearer" }) };
+      },
+    };
+    const { err, exitCode } = await capture(() => run(deps, ["pair", "door-a:8443", "--id", "door-a", "--timeout", "10", "--headers-file", file]));
+    expect(exitCode).toBeUndefined(); expect(err).toEqual([]);
+    expect(seen.map((x) => [x.kind, x.headers?.["Openrig-Door-Pass"], x.redirect])).toEqual([["post", "pass-one", "manual"], ["get", "pass-one", "manual"], ["get", "pass-two", "manual"]]);
+    expect(fs.readFileSync(path.join(dir, "hosts.yaml"), "utf8")).toContain(`headers_file: ${file}`);
+  }, 15_000);
+
+  it("--headers-file: a relative path or an unreadable/invalid file is refused before the target is contacted; a redirect stops it with nothing persisted", async () => {
+    const deps = fakeDeps({ poll: [{ status: 200, body: { status: "approved", token: "issued-bearer" } }] });
+    const rel = await capture(() => run(deps, ["pair", "door-a:8443", "--id", "door-a", "--headers-file", "door.headers"]));
+    expect(rel.exitCode).toBe(1); expect(rel.err.join("\n")).toContain("--headers-file needs an absolute path");
+    const missing = await capture(() => run(deps, ["pair", "door-a:8443", "--id", "door-a", "--headers-file", path.join(dir, "nope.headers")]));
+    expect(missing.exitCode).toBe(1); expect(missing.err.join("\n")).toContain("not readable");
+    const bad = path.join(dir, "bad.headers"); fs.writeFileSync(bad, "Authorization: Bearer x\n");
+    const owned = await capture(() => run(deps, ["pair", "door-a:8443", "--id", "door-a", "--headers-file", bad]));
+    expect(owned.exitCode).toBe(1); expect(owned.err.join("\n")).toContain("can't set Authorization");
+    expect(deps.postCalls()).toBe(0);
+    const ok = path.join(dir, "ok.headers"); fs.writeFileSync(ok, "Openrig-Door-Pass: p\n");
+    const redirected: DoctorDeps = { ...fakeDeps({ poll: [] }), httpPost: async () => ({ status: 302, body: "" }) };
+    const r = await capture(() => run(redirected, ["pair", "door-a:8443", "--id", "door-a", "--headers-file", ok]));
+    expect(r.exitCode).toBe(1); expect(r.err.join("\n")).toContain("not followed");
+    expect(fs.existsSync(path.join(dir, "hosts.yaml"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, "secrets", "host-door-a.token"))).toBe(false);
+    // The file goes unreadable while waiting for the approval: it stops at once with the reader's words, never a timeout.
+    const gone = path.join(dir, "gone.headers"); fs.writeFileSync(gone, "Openrig-Door-Pass: p\n");
+    const pollThenGone: DoctorDeps = { ...fakeDeps({ poll: [] }), httpGet: async () => { fs.rmSync(gone); return { status: 200, body: JSON.stringify({ status: "pending" }) }; } };
+    const g = await capture(() => run(pollThenGone, ["pair", "door-a:8443", "--id", "door-a", "--timeout", "600", "--headers-file", gone]));
+    expect(g.exitCode).toBe(1);
+    expect(g.err.join("\n")).toContain("the headers file stopped being usable while waiting");
+    expect(g.err.join("\n")).not.toContain("before the timeout");
+  }, 15_000);
+
   it("rig host ls is a working alias of list (PRD FR-3 contract spelling), --json preserved", async () => {
     const deps = fakeDeps({ poll: [{ status: 200, body: { status: "approved", token: "issued-bearer" } }] });
     await capture(() => run(deps, ["pair", "vps-a:7433", "--id", "vps-a", "--timeout", "10"]));

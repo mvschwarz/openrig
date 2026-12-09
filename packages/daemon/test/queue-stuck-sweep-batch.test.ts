@@ -3,12 +3,11 @@
 // Each batched lookup must answer exactly what the per-row query answers.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, createLinkedSuccessorLookup, hasLinkedSuccessor } from "../src/domain/queue-repository.js";
 import { createRecoveryLookup, findQueueRecovery, recoveryTag } from "../src/domain/queue-recovery.js";
 import { runStuckSweep, STUCK_SWEEP_YIELD_EVERY_ROWS } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
 let repo: QueueRepository;
@@ -35,7 +34,7 @@ const perRowRecovery = (sql: string) => sql.includes("json_each(tags) WHERE valu
 const perRowSuccessor = (sql: string) => sql.includes("s.qitem_id = ? OR s.destination_session = ?");
 
 beforeEach(() => {
-  db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
 });
 afterEach(() => { vi.restoreAllMocks(); db.close(); });
@@ -237,6 +236,8 @@ describe("runStuckSweep: batched reads and a yielding loop", () => {
   }
 
   it("runs the per-row recovery or successor query only to re-check a finding it is about to create", async () => {
+    // Count the fast-index path; slow-build fallback has separate controlled-clock coverage.
+    vi.spyOn(performance, "now").mockReturnValue(0);
     custodyRows(130);
     // first pass: the custody loop reads successors in one batch; each of the 130 new findings re-checks its own
     // source live right before the create, without the batch index (a rebuild scans every chain_of_record): the row's

@@ -5,8 +5,9 @@ import { createRequire } from "node:module";
 import { parse } from "smol-toml";
 import { CODEX_CORE_PLUGIN_KEY, type CodexConfigLayerRead } from "./codex-core-plugin-install.js";
 import { findTomlTable } from "./toml-tables.js";
+import { platformPluginFile } from "./windows-claude-plugin-hooks.js";
 
-const { computeCodexHookTrust } = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/codex-hook-trust.cjs");
+const { computeCodexHookTrust, EVENT_LABELS } = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/codex-hook-trust.cjs");
 // Published openrig-core0.1.17: Codex0.164's native baseline and the complete shipped tree agree.
 const LEGACY_CONTENT = process.platform === "win32" ? "sha256:f94b92a51872b7a5c0ba57d762a8cd68208a10f4e4ffed701220feafab626889" : "sha256:3317076e0df0d10402c17f26a17f26a21264980a6f0b551a1e21a3c0f785efca";
 const LEGACY_DECLARATIONS: Record<string, string> = {
@@ -25,6 +26,16 @@ const readFlags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constant
 
 /** Codex rust-v0.164.0 plugin_fingerprint.rs. Strict comparison also includes entries Codex excludes as generated files. */
 export function codexPluginContentHash(root: string, strict = false): string {
+  return pluginContentHash(root, strict, false);
+}
+
+/** Expected bytes after the shipped openrig-core tree's exact platform projection.
+ * Installed bytes always use codexPluginContentHash, without transformation. */
+export function shippedCodexPluginContentHash(root: string, strict = false): string {
+  return pluginContentHash(root, strict, true);
+}
+
+function pluginContentHash(root: string, strict: boolean, shipped: boolean): string {
   if (!fs.lstatSync(root).isDirectory()) throw new Error("plugin root is not a directory");
   const hash = createHash("sha256").update("codex-plugin-bundle-v1");
   const length = (value: number) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); hash.update(bytes); };
@@ -37,11 +48,20 @@ export function codexPluginContentHash(root: string, strict = false): string {
       hash.update("directory");
       for (const child of fs.readdirSync(file).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) visit(path.join(file, child));
     } else if (before.isFile()) {
-      hash.update("file"); length(before.size);
+      hash.update("file");
       const fd = fs.openSync(file, readFlags);
       try {
         const opened = fs.fstatSync(fd);
         if (!opened.isFile() || opened.ino !== before.ino || opened.dev !== before.dev) throw new Error("plugin file changed while fingerprinting");
+        const relative = path.relative(root, file).replaceAll("\\", "/");
+        if (shipped && process.platform === "win32" && ["hooks/claude.json", "hooks/codex.json"].includes(relative)) {
+          const original = fs.readFileSync(fd);
+          if (original.length !== before.size) throw new Error("plugin file changed while fingerprinting");
+          const projected = Buffer.from(platformPluginFile("openrig-core", relative, original.toString("utf8")));
+          length(projected.length); hash.update(projected);
+          return;
+        }
+        length(before.size);
         const buffer = Buffer.alloc(65536); let total = 0;
         while (total <= before.size) {
           const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, before.size + 1 - total), null);
@@ -56,14 +76,14 @@ export function codexPluginContentHash(root: string, strict = false): string {
   return `sha256:${hash.digest("hex")}`;
 }
 
-function readRecord(file: string): string | undefined {
+export function readOwnedCodexRecord(file: string): string | undefined {
   let fd: number;
   try { fd = fs.openSync(file, readFlags); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   try {
     const info = fs.fstatSync(fd);
     if (!info.isFile() || info.size > 65536 || (process.platform !== "win32" && (info.mode & 0o022) !== 0)
-      || (process.getuid && info.uid !== process.getuid())) throw new Error("unreadable hook approval record");
+      || (process.getuid && info.uid !== process.getuid())) throw new Error("unreadable OpenRig record");
     return fs.readFileSync(fd, "utf8");
   } finally { fs.closeSync(fd); }
 }
@@ -76,7 +96,10 @@ export function codexLegacyPluginTrustPath(configPath: string): string {
   return path.join(path.dirname(configPath), ".hook-trust", hash.digest("hex"));
 }
 
-interface OwnedApproval { schema: 1; plugin: string; contentHash: string; declarations: Record<string, string> }
+/** `mirrors` (P1): the relay keys OpenRig itself set to `enabled = false` to mirror the person's activity-hook choice, each
+ *  with its event. Only these does OpenRig ever undo; an older daemon reading this record ignores the field. */
+// Declaration keys may be a partial first grant. Content renewal still proves all current keys against native state.
+interface OwnedApproval { schema: 1; plugin: string; contentHash: string; declarations: Record<string, string>; mirrors?: Record<string, string> }
 export const ownedCodexApprovalPath = (configPath: string) => path.join(path.dirname(configPath), ".openrig-core-hook-trust.json");
 
 /**
@@ -86,13 +109,15 @@ export const ownedCodexApprovalPath = (configPath: string) => path.join(path.dir
  */
 export function planOwnedCodexContentApproval(input: {
   configPath: string; content: string; layers: CodexConfigLayerRead[]; shipped: string; installed: string; freshGrant?: boolean;
+  /** P1: relay keys OpenRig keeps off as the person's activity choice (this grant's, or the owned record's). */
+  mirrors?: Record<string, string>;
 }): { hashes: Record<string, string>; trustedHashes: Record<string, string>; approval: OwnedApproval } | undefined {
   try {
-    if (codexPluginContentHash(input.shipped, true) !== codexPluginContentHash(input.installed, true)) return;
-    // The trees just matched byte for byte, so approve the shipped bytes rather than a second read of the cache.
-    const contentHash = codexPluginContentHash(input.shipped);
+    if (shippedCodexPluginContentHash(input.shipped, true) !== codexPluginContentHash(input.installed, true)) return;
+    // Approve the expected projected source bytes rather than rereading the cache.
+    const contentHash = shippedCodexPluginContentHash(input.shipped);
     const declarations: Record<string, string> = {};
-    const manifest = JSON.parse(fs.readFileSync(path.join(input.shipped, "hooks/codex.json"), "utf8"));
+    const manifest = JSON.parse(platformPluginFile("openrig-core", "hooks/codex.json", fs.readFileSync(path.join(input.shipped, "hooks/codex.json"), "utf8")));
     for (const [event, groups] of Object.entries(manifest.hooks) as Array<[string, Array<{ matcher?: string; hooks: Array<{ command: string; timeout: number }> }>]> ) {
       groups.forEach((group, groupIndex) => group.hooks.forEach((handler, handlerIndex) => {
         const { key, hash } = computeCodexHookTrust(event, { ...handler, matcher: group.matcher, timeoutSec: handler.timeout,
@@ -115,22 +140,21 @@ export function planOwnedCodexContentApproval(input: {
     const states = doc.hooks?.state ?? {};
     for (const [key, hash] of Object.entries(declarations)) {
       const state = states[key];
-      if (!state || (state.enabled !== undefined && state.enabled !== true) || typeof state.trusted_hash !== "string"
+      const mirrored = !!input.mirrors?.[key] && state?.enabled === false;
+      if (!state || (state.enabled !== undefined && state.enabled !== true && !mirrored) || typeof state.trusted_hash !== "string"
         || Object.keys(state).some(field => !["enabled", "trusted_hash", "trusted_content_hash"].includes(field))
         || findTomlTable(input.content.split("\n"), ["hooks", "state", key]) < 0
         || docs.some(layer => otherChoice(layer.doc, key, layer.path !== input.configPath))) return;
     }
-    const approval: OwnedApproval = { schema: 1, plugin: CODEX_CORE_PLUGIN_KEY, contentHash, declarations };
+    const mirrors = Object.fromEntries(Object.entries(input.mirrors ?? {}).filter(([key]) => states[key]?.enabled === false));
+    const approval: OwnedApproval = { schema: 1, plugin: CODEX_CORE_PLUGIN_KEY, contentHash, declarations,
+      ...(Object.keys(mirrors).length > 0 ? { mirrors } : {}) };
     const hashes = Object.fromEntries(Object.keys(declarations).map(key => [key, contentHash]));
     const changed = Object.entries(declarations).filter(([key, hash]) => states[key].trusted_hash !== hash);
-    const parseRecord = (saved: string): OwnedApproval | undefined => {
-      const previous: OwnedApproval = JSON.parse(saved);
-      return previous.schema === 1 && previous.plugin === CODEX_CORE_PLUGIN_KEY && /^sha256:[a-f0-9]{64}$/.test(previous.contentHash)
-        && Object.keys(previous.declarations).length === 6 ? previous : undefined;
-    };
+    const parseRecord = parseOwnedCodexApproval;
     if (changed.length > 0) {
       // Only OpenRig's own saved record proves these approvals are its earlier grant; the legacy fallback below doesn't.
-      const saved = readRecord(ownedCodexApprovalPath(input.configPath));
+      const saved = readOwnedCodexRecord(ownedCodexApprovalPath(input.configPath));
       const previous = saved === undefined ? undefined : parseRecord(saved);
       if (input.freshGrant || !previous) return;
       for (const key of Object.keys(declarations)) {
@@ -140,9 +164,9 @@ export function planOwnedCodexContentApproval(input: {
     }
     if (input.freshGrant) return { hashes, trustedHashes: {}, approval };
     if (Object.keys(declarations).every(key => states[key].trusted_content_hash === contentHash)) return { hashes: {}, trustedHashes: {}, approval };
-    const baseline = readRecord(codexLegacyPluginTrustPath(input.configPath));
+    const baseline = readOwnedCodexRecord(codexLegacyPluginTrustPath(input.configPath));
     if (Object.keys(declarations).every(key => (states[key].trusted_content_hash ?? baseline) === contentHash)) return { hashes, trustedHashes: {}, approval };
-    const saved = readRecord(ownedCodexApprovalPath(input.configPath));
+    const saved = readOwnedCodexRecord(ownedCodexApprovalPath(input.configPath));
     const previous = saved === undefined ? { schema: 1 as const, plugin: CODEX_CORE_PLUGIN_KEY,
       contentHash: LEGACY_CONTENT, declarations: legacyDeclarations } : parseRecord(saved);
     if (!previous) return;
@@ -153,10 +177,41 @@ export function planOwnedCodexContentApproval(input: {
   } catch { return undefined; } // Unknown ownership or config leaves native review in place.
 }
 
-export function recordOwnedCodexApproval(configPath: string, approval: OwnedApproval): void {
-  const file = ownedCodexApprovalPath(configPath), content = `${JSON.stringify(approval, null, 2)}\n`;
-  if (readRecord(file) === content) return;
+/** Shared owned-record I/O; undefined consumes a record after its native write succeeds. */
+export function writeOwnedCodexRecord(file: string, content: string | undefined): void {
+  if (readOwnedCodexRecord(file) === content) return;
+  if (content === undefined) { fs.unlinkSync(file); return; }
   const temporary = `${file}.${randomUUID()}.tmp`;
   try { fs.writeFileSync(temporary, content, { flag: "wx", mode: 0o600 }); fs.renameSync(temporary, file); }
   finally { try { fs.unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }
+}
+
+/** OpenRig's own approval record, or undefined when it isn't a well-formed record of OpenRig's (unknown ownership). */
+export function parseOwnedCodexApproval(saved: string): OwnedApproval | undefined {
+  const previous: OwnedApproval = JSON.parse(saved);
+  const hash = (value: unknown): value is string => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+  const prefix = CODEX_CORE_PLUGIN_KEY + ":hooks/codex.json:";
+  const declarations = previous?.declarations;
+  if (previous?.schema !== 1 || previous.plugin !== CODEX_CORE_PLUGIN_KEY || !hash(previous.contentHash)
+    || !declarations || typeof declarations !== "object" || Array.isArray(declarations)) return;
+  const entries = Object.entries(declarations);
+  if (entries.length === 0 || entries.length > 6 || !entries.every(([key, value]) => key.startsWith(prefix) && hash(value))) return;
+  const mirrors = previous.mirrors;
+  if (mirrors !== undefined && (!mirrors || typeof mirrors !== "object" || Array.isArray(mirrors)
+    || !Object.entries(mirrors).every(([key, event]) => typeof event === "string"
+      && ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"].includes(event)
+      && key === prefix + EVENT_LABELS[event] + ":0:0" && declarations[key] !== undefined))) return;
+  return previous;
+}
+
+/** P1: OpenRig's owned approval record for this config, or undefined (absent, unreadable or not OpenRig's). */
+export function readOwnedCodexApproval(configPath: string): OwnedApproval | undefined {
+  try { const saved = readOwnedCodexRecord(ownedCodexApprovalPath(configPath)); return saved === undefined ? undefined : parseOwnedCodexApproval(saved); }
+  catch { return undefined; }
+}
+
+export type { OwnedApproval };
+
+export function recordOwnedCodexApproval(configPath: string, approval: OwnedApproval): void {
+  writeOwnedCodexRecord(ownedCodexApprovalPath(configPath), `${JSON.stringify(approval, null, 2)}\n`);
 }

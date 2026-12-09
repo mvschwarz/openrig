@@ -415,7 +415,7 @@ describe("a fresh launch with a limit counts only once its scope is seen to star
     const result = await h.adapter.createSession("impl-a@demo", "/work", A);
     expect(result).toMatchObject({ ok: false, code: "process_limits_unverified", retryable: false,
       processLimits: { possiblyRunning: true, commandStarted: "unknown" } });
-    expect((result as { message: string }).message).toContain("kill-session -t '=impl-a@demo'");
+    expect((result as { message: string }).message).toContain("kill-session -t '=impl-a@demo:'");
     expect(h.tmuxCalls("kill-session")).toEqual([]);
     // a recovery never stops for the limit: the same window stays the plain session_unconfirmed
     const recovery = makeAdapter({ limits: { "node-a": 256 }, printed: "" });
@@ -450,9 +450,18 @@ describe("a fresh launch with a limit counts only once its scope is seen to star
     const message = (result as { message: string }).message;
     expect(message).toContain("whether its terminal is running is unknown");
     expect(message).toContain(`Its session "impl-a@demo" ($3) may still be running: it could not be removed (lost server: timed out)`);
-    expect(message).toContain("kill-session -t '=impl-a@demo'");
+    expect(message).toContain("kill-session -t '=impl-a@demo:'");
     expect(message).not.toContain("retry the launch");
     expect(message).not.toContain("Command failed");
+  });
+
+  it("prints the stop for an id-shaped session name by name (=%1:), never as the pane tmux would read %1 as", async () => {
+    const h = makeAdapter({ limits: { "node-a": 256 }, killError: "Command failed: tmux if-shell -F -t $3\nlost server: timed out" });
+    seen(h, true, "pending\n");
+    const message = ((await h.adapter.createSession("%1", "/work", A)) as { message: string }).message;
+    expect(message).toContain("attach -t '=%1:'");
+    expect(message).toContain("kill-session -t '=%1:'");
+    expect(message).not.toContain("kill-session -t '%1'");
   });
 
   it("a refused fresh launch whose new-session printed no identity removes nothing (never by name) and says so", async () => {
@@ -997,6 +1006,39 @@ describe("a bare respawn that keeps the seat's limit (a restart in place of a se
     expect(respawn.slice(respawn.indexOf("/usr/bin/systemd-run"), sep)).toContain("TasksMax=256");
     expect(normalize(respawn.slice(sep + 1))).toEqual(["/bin/sh", "-c", ': > "$0" && exec "$@"', "/tmp/F",
       "/usr/bin/env", "DBUS_SESSION_BUS_ADDRESS=disabled:", `XDG_RUNTIME_DIR=${RT}`, "/bin/bash", "-c", "codex resume 'T'"]);
+  });
+
+  it("#3328: the launch dir a restart passes is set on the replacement with -e, and the respawn still keeps its scope", async () => {
+    const h = makeAdapter({ limits: { "node-a": 256 }, sessionEnv: "DBUS_SESSION_BUS_ADDRESS=disabled:\n", globalEnv: `XDG_RUNTIME_DIR=${RT}\n` });
+    const result = await h.adapter.respawnPane("%1", "codex resume T",
+      { cwd: "/work/b", keepLimitOf: "node-a", launchEnv: { OPENRIG_SEAT_LAUNCH_DIR: "/work/b" } });
+    expect(result).toEqual({ ok: true });
+    const respawn = h.writes.find(w => w.startsWith("respawn-pane"))!;
+    expect(respawn).toContain("-e 'OPENRIG_SEAT_LAUNCH_DIR=/work/b'");
+    // The kept-scope command, not a seat launch's scoped `env -i` one, which would drop the -e value.
+    expect(respawn).toContain("TasksMax=256");
+    expect(respawn).toContain("'/bin/bash' '-c' 'codex resume T'");
+    expect(respawn).not.toContain("env -i");
+  });
+
+  it("#3328: a bare respawn with a launch dir stays bare: the value is set with -e and nothing else is added", async () => {
+    const h = makeAdapter({});
+    const result = await h.adapter.respawnPane("%1", "codex", { cwd: "/work/b", launchEnv: { OPENRIG_SEAT_LAUNCH_DIR: "/work/b" } });
+    expect(result).toEqual({ ok: true });
+    expect(h.writes.find(w => w.startsWith("respawn-pane"))).toBe("respawn-pane -t '%1' -c '/work/b' -e 'OPENRIG_SEAT_LAUNCH_DIR=/work/b' 'codex'\n");
+  });
+
+  it("#3328: a seat launch given launchEnv as well exports it inside its env -i, and env wins on a shared name", async () => {
+    const h = makeAdapter({});
+    const result = await h.adapter.respawnPane("%1", "codex", { cwd: "/work/b", processLimitsMode: "recovery",
+      env: { OPENRIG_NODE_ID: "node-a", OPENRIG_SEAT_LAUNCH_DIR: "/from/env" },
+      launchEnv: { OPENRIG_SEAT_LAUNCH_DIR: "/from/launch-env", OPENRIG_EXTRA_LAUNCH_META: "/work/b" } });
+    expect(result).toEqual({ ok: true });
+    const exports = h.writes.find(w => w.includes("export OPENRIG_NODE_ID="))!;
+    expect(exports).toContain("export OPENRIG_EXTRA_LAUNCH_META='/work/b'");
+    expect(exports).toContain("export OPENRIG_SEAT_LAUNCH_DIR='/from/env'");
+    expect(exports).not.toContain("/from/launch-env");
+    expect(h.writes.find(w => w.startsWith("respawn-pane"))).toContain("env -i");
   });
 
   it("a session that removed a variable gets it removed, not the server's", async () => {

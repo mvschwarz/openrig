@@ -75,6 +75,19 @@ function deps(overrides: { run?: (h: never, argv: readonly string[], opts?: RunC
 // ---------------------------------------------------------------------------
 
 describe("send --host (cross-host short-circuit)", () => {
+  it("a message that starts with -- reaches the remote as the message: options first, then --", async () => {
+    const captureCalls: { argv?: readonly string[] } = {};
+    const cmd = sendCommand(deps({
+      run: async (_h, argv) => {
+        captureCalls.argv = argv;
+        return { ok: true, failedStep: "none", stdout: "Sent to dev-impl@my-rig\n", stderr: "", remoteExitCode: 0 };
+      },
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--json", "dev-impl@my-rig", "--", "--help me, this text starts with dashes"], { from: "user" });
+    expect(captureCalls.argv).toEqual(["rig", "send", "--from", "origin@rig-a", "--json", "--", "dev-impl@my-rig", "--help me, this text starts with dashes"]);
+    expect(captureCalls.argv!.indexOf("--")).toBe(captureCalls.argv!.length - 3);
+  });
+
   it("happy path: forwards reconstructed argv to the executor and surfaces remote stdout verbatim", async () => {
     const captureCalls: { argv?: readonly string[] } = {};
     const cmd = sendCommand(deps({
@@ -87,7 +100,7 @@ describe("send --host (cross-host short-circuit)", () => {
     // P18: with a resolved origin seat (stubbed above) the reconstruction deterministically appends
     // `--from <derived origin>` from the seat env (never a caller override) — the P23-D1 skew-compat shim
     // for pre-I4 remotes, not a boundary guard. An env-less origin would omit `--from`.
-    expect(captureCalls.argv).toEqual(["rig", "send", "dev-impl@my-rig", "hello world", "--verify", "--from", "origin@rig-a"]);
+    expect(captureCalls.argv).toEqual(["rig", "send", "--verify", "--from", "origin@rig-a", "--", "dev-impl@my-rig", "hello world"]);
     expect(captured.stdoutLines[0]).toBe("[via host=vm-a (vm-a.local)]");
     const stdoutText = captured.stdoutWrites.join("");
     expect(stdoutText).toContain("Verified: yes");
@@ -523,6 +536,43 @@ describe("ps --host (cross-host short-circuit)", () => {
     }));
     await cmd.parseAsync(["--host", "vm-a"], { from: "user" });
     expect(captured.stderrLines.join("\n")).toContain("remote rig command on host=vm-a failed");
+    expect(process.exitCode).toBe(1);
+  });
+
+  // A remote `rig ps --nodes` that couldn't read one rig exits 3 and prints the rest: that partial result is forwarded
+  // with exit 3, as a local partial read does, whichever way its stderr warning gets classified.
+  const PARTIAL_STDOUT = '{"entries":[{"canonicalSessionName":"dev-impl@alpha"}],"totalNodes":1,"truncated":false,"skippedRigs":[{"rigId":"rB","rigName":"beta","error":"HTTP 503"}]}\n';
+  const PARTIAL_STDERR = 'Warning: failed to fetch nodes for rig "beta" (HTTP 503). List rigs with: rig ps\n';
+  it.each(["remote-command-failed", "remote-daemon-unreachable"] as const)("--nodes: a remote partial read (exit 3, %s) is forwarded with exit 3", async (failedStep) => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep, stdout: PARTIAL_STDOUT, stderr: PARTIAL_STDERR, remoteExitCode: 3 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A", "--json"], { from: "user" });
+    expect(captured.stdoutWrites.join("")).toBe(PARTIAL_STDOUT);
+    expect(captured.stdoutLines.join("\n")).not.toContain("cross_host");
+    expect(captured.stderrWrites.join("")).toBe(PARTIAL_STDERR);
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("--nodes: a remote partial read is forwarded in human output too, with exit 3", async () => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep: "remote-command-failed", stdout: "RIG  SESSION\nalpha  dev-impl@alpha\n", stderr: PARTIAL_STDERR, remoteExitCode: 3 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A"], { from: "user" });
+    expect(captured.stdoutLines.join("\n")).toContain("[via host=vm-a");
+    expect(captured.stdoutWrites.join("")).toContain("dev-impl@alpha");
+    expect(captured.stderrWrites.join("")).toBe(PARTIAL_STDERR);
+    expect(captured.stderrLines.join("\n")).not.toContain("remote rig command on host=vm-a failed");
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("--nodes: any other remote failure (exit 2) keeps the cross-host error and exit 1", async () => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep: "remote-command-failed", stdout: "", stderr: "Failed to fetch rig list (HTTP 503)", remoteExitCode: 2 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A", "--json"], { from: "user" });
+    expect(captured.stdoutLines.join("\n")).toContain('"ok":false');
+    expect(captured.stdoutWrites.join("")).toBe("");
     expect(process.exitCode).toBe(1);
   });
 

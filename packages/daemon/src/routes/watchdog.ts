@@ -92,6 +92,8 @@ export function watchdogRoutes(): Hono {
         thresholdBytes?: number;
         thresholdTokens?: number;
         thresholdPercent?: number;
+        thresholdCompactions?: number;
+        thresholdFloorTokens?: number;
         requiresJobId?: string;
       }>()
       .catch(() => ({} as never));
@@ -123,6 +125,18 @@ export function watchdogRoutes(): Hono {
       const specThresholdPercent = typeof context.threshold_percent === "number"
         ? context.threshold_percent
         : null;
+      const specThresholdCompactions = typeof context.threshold_compactions === "number"
+        ? context.threshold_compactions
+        : null;
+      const specThresholdFloorTokens = typeof context.threshold_floor_tokens === "number"
+        ? context.threshold_floor_tokens
+        : null;
+      const thresholdCompactions = isContextUsageThreshold
+        ? (body.thresholdCompactions ?? specThresholdCompactions)
+        : null;
+      const thresholdFloorTokens = isContextUsageThreshold
+        ? (body.thresholdFloorTokens ?? specThresholdFloorTokens)
+        : null;
       const thresholdTokens = isContextUsageThreshold
         ? (body.thresholdTokens ?? specThresholdTokens)
         : null;
@@ -130,7 +144,8 @@ export function watchdogRoutes(): Hono {
         ? (body.thresholdPercent ?? specThresholdPercent)
         : null;
       const byteGated = isContextUsageThreshold &&
-        (body.thresholdBytes ?? specThresholdBytes) != null && thresholdTokens == null && thresholdPercent == null;
+        (body.thresholdBytes ?? specThresholdBytes) != null && thresholdTokens == null && thresholdPercent == null
+        && thresholdCompactions == null && thresholdFloorTokens == null;
       const specRequiresJobId = typeof context.requires === "string"
         ? context.requires
         : null;
@@ -168,6 +183,8 @@ export function watchdogRoutes(): Hono {
           : null,
         thresholdTokens,
         thresholdPercent,
+        thresholdCompactions,
+        thresholdFloorTokens,
         requiresJobId: isContextUsageThreshold
           ? (body.requiresJobId ?? specRequiresJobId)
           : null,
@@ -190,7 +207,13 @@ export function watchdogRoutes(): Hono {
   // Literal path before /:job_id (per Phase A R1 SSE route-order lesson).
   app.get("/list", (c) => {
     const jobs = getJobsRepo(c).listAll();
-    return c.json(jobs);
+    // A job whose stored spec the daemon can't use carries `invalid` (its code, field and message); the others are unchanged.
+    const engine = getPolicyEngine(c);
+    if (!engine) return c.json(jobs);
+    return c.json(jobs.map((job) => {
+      const invalid = engine.invalidSpec(job);
+      return invalid ? { ...job, invalid } : job;
+    }));
   });
 
   // SSE for watchdog.* events. MUST precede /:job_id so the literal
@@ -228,7 +251,9 @@ export function watchdogRoutes(): Hono {
     const recentHistory = getHistoryLog(c).listForJob(jobId, 20);
     // #3643: the quiet count comes from the engine that evaluates the jobs; without one nothing is counted, so it's left out.
     const engine = getPolicyEngine(c);
-    return c.json(engine ? { job, recentHistory, quiet: engine.quietCount(jobId) } : { job, recentHistory });
+    if (!engine) return c.json({ job, recentHistory });
+    const invalid = engine.invalidSpec(job);
+    return c.json({ job, recentHistory, quiet: engine.quietCount(jobId), ...(invalid ? { invalid } : {}) });
   });
 
   app.post("/:job_id/stop", async (c) => {

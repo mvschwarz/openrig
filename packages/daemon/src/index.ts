@@ -1,19 +1,24 @@
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
-import { makeKernelHookReviewReader } from "./domain/kernel-hook-review.js";
+import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain/kernel-hook-review.js";
 import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { networkInterfaces } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
-import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, occupiedPortGuidance } from "./daemon-shutdown.js";
+import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
 import { resolveDaemonDbPath } from "./daemon-db-path.js";
+import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
+import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
-import { resolveBindPlan } from "./domain/bind-plan.js";
+import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
+import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
   resolveStuckSweepIntervalSeconds,
@@ -32,9 +37,7 @@ import {
 import {
   assertBindAuthInvariant,
   detectTailscaleInterface,
-  isLoopbackBind,
-  isTailscaleBind,
-  resolveToIpOrNull,
+  resolveBearerChecks,
 } from "./middleware/auth-bearer-token.js";
 import type { SlowOperationInstrumentation } from "./domain/slow-op-recorder.js";
 import type { ProviderService } from "./domain/provider/provider-service.js";
@@ -174,16 +177,16 @@ export function startQueueRetentionScheduler(deps: {
  *  unclaimed-obligation net and the dangling-closure custody class, on the config-keyed
  *  cadence (`queue.stuck_sweep_interval_seconds`). Findings route as durable rows to the
  *  owning seats; a clean sweep records only the healthz heartbeat; a failing sweep is loud
- *  on that surface and the log, never a silent skip. Boot sweep + interval, retention
- *  pattern. Returns the interval handle (cleared on shutdown), or null when the queue
- *  repository is absent (direct-construction harnesses). */
+ *  on that surface and the log, never a silent skip. Boot sweep + re-armed timeout (so
+ *  config flips apply to the next pass without a restart). Returns a handle with `stop()`
+ *  (cleared on shutdown), or null when the queue repository is absent. */
 export function startStuckSweepScheduler(deps: {
   rigRepo: { db: import("better-sqlite3").Database };
   queueRepo?: import("./domain/queue-repository.js").QueueRepository;
   stuckSweepStatus?: import("./domain/queue-stuck-sweep.js").StuckSweepStatus;
   /** #331: a finding names the seat's latest context sample from here. */
   contextUsageStore?: import("./domain/context-usage-store.js").ContextUsageStore;
-}): ReturnType<typeof setInterval> | null {
+}): { stop(): void } | null {
   const queueRepo = deps.queueRepo;
   if (!queueRepo) return null;
   const status = createStuckSweepStatus();
@@ -195,7 +198,11 @@ export function startStuckSweepScheduler(deps: {
   // interval): one pass at a time, and a tick that finds one still running is skipped.
   let runningSince: string | null = null;
   let skipped = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
   const runOnce = (): void => {
+    if (stopped) return;
+    timer = setTimeout(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
     if (runningSince) {
       // Never silent: a pass that hangs (an awaited send that never settles) shows up here on every tick.
       skipped++;
@@ -212,8 +219,16 @@ export function startStuckSweepScheduler(deps: {
       console.error(`[stuck-sweep] scheduler error: ${err instanceof Error ? err.message : String(err)}`);
     }).finally(() => { runningSince = null; status.pass({ runningSince: null, skippedTicks: skipped }); });
   };
-  runOnce(); // boot sweep (fire-and-forget)
-  return setInterval(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
+  runOnce(); // boot sweep (fire-and-forget); re-arms at the top of each tick
+  return {
+    stop() {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
 }
 
 /** S01 (OPR.0.5.5.1) — start the WAKE-OR-ESCALATE ladder: batons whose wake failed retry
@@ -230,6 +245,7 @@ export function startWakeLadderScheduler(deps: {
   usageLimitJitterSeconds?: number;
   seatActivityService?: Pick<import("./domain/seat-activity-service.js").SeatActivityService, "getSeatState">
     & Partial<Pick<import("./domain/seat-activity-service.js").SeatActivityService, "codexPermissionState">>;
+  seatStructuralActivityService?: Pick<import("./domain/seat-structural-activity-service.js").SeatStructuralActivityService, "getStructuralActivity">;
   agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "getLatestForNode">
     & Partial<Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "findPermissionPromptStart">>;
   tmuxAdapter?: Pick<import("./adapters/tmux.js").TmuxAdapter, "listPanes" | "readAllPaneProcesses" | "capturePaneScreen" | "getPanePid">;
@@ -258,7 +274,12 @@ export function startWakeLadderScheduler(deps: {
       queueRepo,
       status,
       ...(deliveryEngine ? { deliveryEngine } : {}),
-      ...(deps.tmuxAdapter ? { readHookReviews: makeKernelHookReviewReader({ db, tmux: deps.tmuxAdapter }) } : {}),
+      ...(deps.tmuxAdapter ? {
+        readHookReviews: makeKernelHookReviewReader({ db, tmux: deps.tmuxAdapter }),
+        readHookReviewCandidates: () => cachedHookReviewCandidates({ db,
+          getSeatState: nodeId => deps.seatActivityService?.getSeatState(nodeId),
+          getStructuralActivity: session => deps.seatStructuralActivityService?.getStructuralActivity(session) }),
+      } : {}),
       readPermissionPrompts: makePermissionPromptReader({ db,
         getLatestHook: (sessionName, runtime) => deps.agentActivityStore?.getLatestForNode({ sessionName,
           order: runtime === "claude-code" ? "source" : "arrival" }),
@@ -289,34 +310,33 @@ export function startWakeLadderScheduler(deps: {
   return scheduler;
 }
 
-async function isTrustedLocalOrTailnetBind(host: string): Promise<boolean> {
-  if (isLoopbackBind(host)) return true;
-  if (isTailscaleBind(host)) return true;
-  if (!/^[\d.]+$/.test(host) && !host.includes(":")) {
-    const resolvedIp = await resolveToIpOrNull(host);
-    if (resolvedIp) return isLoopbackBind(resolvedIp) || isTailscaleBind(resolvedIp);
-  }
-  return false;
-}
-
 /** A listener that fails to bind ends the process cleanly: one `OPENRIG_LISTEN_FAILED` line and the distinct exit
  *  code, without the shutdown, so it writes no shutdown receipt and records no stop. In a multi-bind, a listener
  *  that came up first may have started the monitors; the exit ends them, as the unhandled error did before. Once a
  *  listener is up, its later server errors keep their usual path. */
+function exitListenFailed(code: string, host: string, port: number, guidance: string): never {
+  const address = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+  // Synchronous: the process exits next, and a supervisor's stderr can be an asynchronous pipe.
+  try { fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`); } catch { /* the exit code still says it */ }
+  process.exit(DAEMON_LISTEN_FAILED_EXIT_CODE);
+}
+
 function exitOnListenFailure(server: ServerType, host: string, port: number, portHint: boolean): void {
   const onError = (error: NodeJS.ErrnoException): void => {
     const code = error.code ?? "UNKNOWN";
-    const address = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
-    const guidance = code === "EADDRINUSE" && portHint ? occupiedPortGuidance(port) : error.message;
-    // Synchronous: the process exits next, and a supervisor's stderr can be an asynchronous pipe.
-    try { fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`); } catch { /* the exit code still says it */ }
-    process.exit(DAEMON_LISTEN_FAILED_EXIT_CODE);
+    exitListenFailed(code, host, port, code === "EADDRINUSE" && portHint ? occupiedPortGuidance(port) : error.message);
   };
   server.once("error", onError);
   server.once("listening", () => server.off("error", onError));
 }
 
-export async function startServer(port?: number) {
+/** `asEntry`: this process is the daemon entry itself, run by `rig daemon start` or by a supervisor (#4101). It then
+ *  checks its port before it opens the database, and, unless its launcher publishes daemon.json, publishes its own
+ *  once every listener is up. A caller that imports startServer keeps its own record. */
+export async function startServer(port?: number, options: { asEntry?: boolean } = {}) {
+  const launcherPublishes = process.env[DAEMON_STATE_BY_LAUNCHER_ENV] === "1";
+  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's marker.
+  delete process.env[DAEMON_STATE_BY_LAUNCHER_ENV];
   const p = port ?? parseInt(readOpenRigEnv("OPENRIG_PORT", "RIGGED_PORT") ?? "7433", 10);
   const guestPort = process.env.OPENRIG_GUEST_ACTIVITY_PORT ? Number(process.env.OPENRIG_GUEST_ACTIVITY_PORT) : undefined;
   if (guestPort !== undefined && (!Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535 || guestPort === p))
@@ -370,74 +390,134 @@ export async function startServer(port?: number) {
   const bearerToken = process.env.OPENRIG_AUTH_BEARER_TOKEN ?? null;
 
   let bindHosts: string[];
-  const terminalTokenEnv = process.env.OPENRIG_TERMINAL_BEARER_TOKEN?.trim();
-  let terminalBearerToken: string | null = terminalTokenEnv || null;
   if (explicitHost) {
     // Operator opt-in path — invariant enforces bearer requirement for
     // genuinely public/LAN binds; loopback/tailscale binds short-circuit.
     await assertBindAuthInvariant({ host: explicitHost, bearerToken });
-    if (!terminalBearerToken && !(await isTrustedLocalOrTailnetBind(explicitHost))) {
-      terminalBearerToken = bearerToken;
-    }
     bindHosts = [explicitHost];
   } else {
     // Default path — the plan already computed loopback + tailscale-when-active.
     bindHosts = bindPlan.hosts;
   }
+  // Without its own token, the terminal check uses the operator token on an explicit bind outside loopback and tailnet.
+  // `bearer.checks` says which, with no token, for this daemon's record (#4181).
+  const bearer = await resolveBearerChecks(process.env, explicitHost);
+  const guestHost = process.env.OPENRIG_GUEST_ACTIVITY_HOST ?? "127.0.0.1";
+  // A port another process holds, on any listener this entry opens, ends this start here, as `rig daemon start` ends it
+  // before spawning: the same line and exit 69, so a supervisor doesn't restart into it, and no database is opened or
+  // seat started first.
+  if (options.asEntry) {
+    for (const endpoint of entryListenEndpoints(bindHosts, p, guestPort === undefined ? undefined : { host: guestHost, port: guestPort })) {
+      if (!(await listenerPortHeld(endpoint.host, endpoint.port))) continue;
+      exitListenFailed("EADDRINUSE", endpoint.host, endpoint.port, endpoint.guest
+        ? `Address already in use (EADDRINUSE) on OPENRIG_GUEST_ACTIVITY_PORT ${endpoint.port}. Inspect the listener, or set another port.`
+        : occupiedPortGuidance(endpoint.port));
+    }
+  }
+  const publishOwnState = (boundPort: number): void => {
+    if (!options.asEntry || launcherPublishes) return;
+    try {
+      const namespace = ownPidNamespace();
+      const record = {
+        pid: process.pid, port: boundPort, host: explicitHost ?? "127.0.0.1", db: dbPath, startedAt: new Date().toISOString(),
+        ...(namespace ? { pidNamespace: namespace } : {}), bearerChecks: bearer.checks,
+      };
+      const outcome = publishDaemonState(OPENRIG_HOME, record);
+      if (outcome.published) {
+        // Only this entry's publication belongs to it, and only a clean exit ends it (see removeOwnDaemonState).
+        const published = JSON.stringify(record, null, 2);
+        process.once("exit", (code) => {
+          try { removeOwnDaemonState(OPENRIG_HOME, published, code); }
+          catch (error) { console.error("[openrig] daemon.json cleanup failed:", error instanceof Error ? error.message : String(error)); }
+        });
+      }
+      console.log(outcome.published
+        ? `[openrig] daemon.json published for pid ${process.pid} on port ${boundPort}${outcome.replacedPid !== undefined ? `, replacing one left by pid ${outcome.replacedPid}` : ""}.`
+        : `[openrig] daemon.json not published: ${outcome.reason}. rig status and rig daemon stop read that record.`);
+    } catch (error) {
+      console.error(`[openrig] daemon.json not published: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const listenerUp = listenerTally(bindHosts, publishOwnState);
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
-  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, wakeRecovery } = await createDaemon({
+  const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, closeWebSocketConnections, closeTerminalSessions, wakeRecovery, walCheckpointer } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
-    bearerToken,
-    terminalBearerToken,
+    bearerToken: bearer.operatorToken,
+    terminalBearerToken: bearer.terminalToken,
     // S20 — the effective bind plan rides the health surface so adoption gates verify
     // listeners from BINDING EVIDENCE (probe each host) instead of config echo.
     bindPlan,
   });
+
+  let lifecycleReady = process.platform !== "win32";
+  deps.startupReady = () => lifecycleReady;
 
   // Multi-bind via N serve() instances sharing the same Hono app.
   // Hono's serve() targets a single host:port; for multi-bind we spawn
   // one per host. The contextMonitor + watchdog scheduler only start
   // once after the first successful bind callback fires.
   let monitorsStarted = false;
+  // On Windows a woken agent reaches the daemon through both its control publication and its HTTP listener, so wake
+  // recovery starts once both are up, whichever comes last.
+  let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
-  let stuckSweepTimer: ReturnType<typeof setInterval> | null = null;
+  let stuckSweepTimer: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeat: LifecycleHeartbeat | null = null;
   const servers: ServerType[] = [];
   if (guestPort !== undefined) {
     const guest = createGuestActivityApp(deps);
     const endGuestBind = beginStartupPhase("bind", "guest");
-    const guestHost = process.env.OPENRIG_GUEST_ACTIVITY_HOST ?? "127.0.0.1";
-    const guestServer = serve({ fetch: guest.fetch, port: guestPort, hostname: guestHost }, () => {
+    const guestServer = serve({ fetch: guest.fetch, port: guestPort, hostname: guestHost }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endGuestBind());
+      // Not in /healthz.listeners, so this line is the only place its exposure shows.
+      const exposure = exposureLogLine("The guest activity listener", info.address, info.port, networkInterfaces(), "OPENRIG_GUEST_ACTIVITY_HOST");
+      if (exposure) console.warn(exposure);
     });
     // The --port remedy names the daemon port, not OPENRIG_GUEST_ACTIVITY_PORT: this line carries the errno message.
     exitOnListenFailure(guestServer, guestHost, guestPort, false);
     trackHttpServerResponses(guestServer);
     servers.push(guestServer);
   }
+  // Only the main daemon HTTP servers serve its API. Read the bound sockets, not the startup plan or guest listener.
+  const firstDaemonServer = servers.length;
+  deps.boundListeners = () => servers.slice(firstDaemonServer).flatMap(server => {
+    const address = server.address();
+    return address && typeof address !== "string" ? [{ address: address.address, port: address.port }] : [];
+  });
   for (const host of bindHosts) {
     const endBind = beginStartupPhase("bind", host === bindHosts[0] ? "primary" : "secondary");
     const srv = serve({ fetch: app.fetch, port: p, hostname: host }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endBind());
       console.log(`OpenRig daemon listening on http://${host}:${info.port}`);
+      // For a daemon a supervisor runs, where nobody runs rig doctor: a public listener is said at bind.
+      const exposure = exposureLogLine("The daemon", info.address, info.port, networkInterfaces(),
+        "OPENRIG_BIND_HOST where the daemon starts, or daemon.host in OpenRig's config file");
+      if (exposure) console.warn(exposure);
+      listenerUp(host, info.port);
       if (!monitorsStarted) {
         monitorsStarted = true;
         contextMonitor.start();
-        // Recovered queue notifications are seat deliveries: they run once listening, never before readiness.
-        wakeRecovery.start();
+        // Recovered queue notifications are seat deliveries: they start once ready. Windows also waits for its control
+        // publication (started below after the listeners), which may finish before or after this bind.
+        if (process.platform !== "win32" || windowsControlPublished) wakeRecovery.start();
         // PL-004 Phase C: start watchdog scheduler. Joins the supervision
         // tree post-bind so the HTTP surface is ready before the first
         // tick (matches contextMonitor pattern).
         deps.watchdogScheduler?.start();
+        deps.seatReaper?.start();
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
         deps.networkConnector?.start();
-        deps.sessionTransport?.guardedDelivery?.recover();
+        // a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
+        deps.homeDialer?.start();
+        // The fleet inventory export on its own timer: with no enrollment it makes no call.
+        deps.fleetInventory?.start();
+        // Guarded-delivery restart recovery runs in createDaemon, before the hook bridge's sweep can take a claim.
         // S10 — start the gateway subsystem's NETWORK services (replay, outbound poll,
         // Socket Mode inbound) post-bind, contextMonitor pattern: the composed wire is
         // already active; only its dial-out half waits for the supervision tree.
@@ -473,13 +553,12 @@ export async function startServer(port?: number) {
         // P7 — lifecycle heartbeat (advances last-seen). A write failure logs and
         // continues (the render degrades to an older last-seen honestly); the
         // store guards not-stopped so a tick can never pass stopped_at.
-        heartbeatTimer = setInterval(() => {
-          try {
-            deps.daemonLifecycleStore.recordHeartbeat(new Date().toISOString());
-          } catch (err) {
-            console.error("[lifecycle-heartbeat] write failed (non-fatal)", err);
-          }
-        }, HEARTBEAT_INTERVAL_MS);
+        // #3895: written from a worker connection once it is ready (main thread until then, or if it can't run).
+        heartbeat = startLifecycleHeartbeat(
+          deps.rigRepo.db,
+          (nowIso) => deps.daemonLifecycleStore.recordHeartbeat(nowIso),
+          HEARTBEAT_INTERVAL_MS,
+        );
       }
     });
     exitOnListenFailure(srv, host, p, true);
@@ -492,28 +571,37 @@ export async function startServer(port?: number) {
   // exit so any in-flight policy evaluation completes (or is awaited).
   // Multi-bind: close every serve() instance in parallel.
   deps.healthDiagnosis?.start();
+  let closeWindowsControl: (() => Promise<void>) | undefined;
   const shutdown = createDaemonShutdown({
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
-      // Nothing is written to sessions: seats that survive stay as they are.
-      ["keep-alive", () => deps.keepAliveSupervisor?.stop()],
+      // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
+      // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
+      ["keep-alive", () => { deps.queueRepo?.beginStoppingWakeWindows(); return deps.keepAliveSupervisor?.stop(); }],
       // While transport still works: let the delivery in flight finish; the rest wait for the next start.
-      ["wake-recovery", () => wakeRecovery.stop()],
+      // Open queue wake windows are cancelled too: their rows stay pending for the next start's recovery. A window's
+      // send already under way is awaited, within the same shutdown budget (#4490).
+      ["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
-      ["timers", () => {
+      ["windows-control", () => closeWindowsControl?.()],
+      ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
         if (retentionTimer) clearInterval(retentionTimer);
-        if (stuckSweepTimer) clearInterval(stuckSweepTimer);
+        if (stuckSweepTimer) stuckSweepTimer.stop();
+        await heartbeat?.stop();
       }],
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
+      ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
       ["watchdog", () => deps.watchdogScheduler?.stop()],
+      ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
-      ["network-connector", () => deps.networkConnector?.stop()],
+      ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
+      ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
       ["draft-delivery", () => deps.sessionTransport?.guardedDelivery?.stop()],
       ["seat-activity", () => deps.seatActivityService?.stop()],
@@ -523,7 +611,14 @@ export async function startServer(port?: number) {
       ["gateway", () => deps.gatewaySubsystem?.stop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
-      ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
+      ["host-cpu-sampler", () => deps.hostResources?.stop()],
+      // Before the connections close: an open queue wait (rig queue wait, a read's waitSeconds) holds its request for up to
+      // 50 s, so it answers now with what's there, and its caller gets an answer rather than a cut connection.
+      ["queue-waits", () => answerOpenQueueWaits()],
+      // HTTP and WebSocket together: an upgraded socket (an open terminal) holds the HTTP server's close until it ends.
+      ["connections", () => Promise.all([...servers.map((srv) => closeHttpServer(srv)), closeWebSocketConnections()])],
+      // Before tmux control closes: each terminal's pipe stops, including one still opening or still detaching.
+      ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
       ["recorder", async () => {
@@ -532,6 +627,8 @@ export async function startServer(port?: number) {
           throw new Error("slow-operation recorder drain incomplete; records may be lost");
         }
       }],
+      // #3895: after the services that write; the connection checkpoints for itself again from here.
+      ["sqlite-checkpointer", () => walCheckpointer?.stop()],
     ],
     // A service failure, open connection, or lost recorder drain is never clean.
     markClean: () => deps.daemonLifecycleStore.recordStop(deps.daemonBootEpoch, new Date().toISOString()),
@@ -540,6 +637,12 @@ export async function startServer(port?: number) {
   disarmStartupSignals();
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
+  if (process.platform === "win32") closeWindowsControl = await startWindowsDaemonControl(OPENRIG_HOME, requestId => shutdown("Windows control", requestId));
+  lifecycleReady = true;
+  if (process.platform === "win32") {
+    windowsControlPublished = true;
+    if (monitorsStarted) wakeRecovery.start();
+  }
 
   // Backward-compatible single-server return (callers that just need a
   // handle reference; multi-bind shutdown is wired via signal handlers).
@@ -547,17 +650,29 @@ export async function startServer(port?: number) {
 }
 
 // Only start the server when this file is executed directly (not imported).
-// pathToFileURL normalizes argv[1] (backslash paths on Windows) into the same
-// shape as import.meta.url — a plain `file://${argv[1]}` never matches on win32,
-// which made the daemon exit silently with code 0.
-const isDirectRun =
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+// Node resolves junctions before loading ESM; argv retains the launch spelling.
+const isDirectRun = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return process.platform === "win32"
+      ? fs.realpathSync.native(fileURLToPath(import.meta.url)) === fs.realpathSync.native(entry)
+      : import.meta.url === pathToFileURL(entry).href;
+  } catch { return false; }
+})();
 
-if (isDirectRun) {
+// The entry takes no arguments: a help or version request is answered before the daemon starts or its database opens;
+// any other argument gets a warning that it was ignored, and the daemon starts as it would without it.
+const entryAnswer = isDirectRun ? daemonEntryArguments(process.argv.slice(2)) : null;
+
+if (entryAnswer?.exit) {
+  process.stdout.write(entryAnswer.stdout);
+  process.exitCode = 0;
+} else if (isDirectRun) {
+  if (entryAnswer) process.stderr.write(entryAnswer.stderr);
   // Before anything spawns: the tmux server this daemon starts passes its
   // environment to every seat, so drop the launching session's identity.
   const removed = removeParentSessionEnv(process.env);
   if (removed.length) console.log(`[openrig] Seats will not inherit the launching session's ${removed.join(", ")}.`);
-  startServer();
+  startServer(undefined, { asEntry: true });
 }

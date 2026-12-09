@@ -27,9 +27,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { scanWorkflowSpecFolder } from "../src/domain/spec-library-workflow-scanner.js";
 import { workflowRoutes } from "../src/routes/workflow.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "workflow-validate-readonly");
 const fixture = (name: string): string => join(FIXTURES, name);
@@ -83,8 +81,7 @@ describe("#2726 workflow validate is read-only", () => {
   const normalized = (body: unknown): unknown => JSON.parse(JSON.stringify(body).split(tmp).join("<TMP>"));
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS); // the shipped schema, like the real daemon
+    db = createAllMigrationsTestDb(); // the shipped schema, like the real daemon
     bus = new EventBus(db);
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-1', 'rig')`).run();
     const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });

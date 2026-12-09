@@ -9,7 +9,7 @@ import { parseStoredPoolBlock, storedPoolText, type SeatPoolNodeBlock, type Stor
 import { validateCodexMemberPermissions } from "./codex-member-permissions.js";
 import type Database from "better-sqlite3";
 import { resolveActiveOccupantRow } from "./active-occupant.js";
-import { decodeStoredSnapshotData } from "./snapshot-repository.js";
+import { completeOccupantResumeIds, decodeStoredSnapshotData } from "./snapshot-repository.js";
 import { posix, resolve } from "node:path";
 import { ulid } from "ulid";
 import { deriveComposeProjectName } from "./compose-project-name.js";
@@ -241,13 +241,16 @@ interface SnapshotRow { id: string; rig_id: string; kind: string; status: string
 /** Shared row → usable-Snapshot mapping (single source of truth for the parse +
  *  the ≥1-resume-token usability rule), used by both the single-rig and the
  *  FS-1 W1.2 all-rigs batched reads so their semantics are byte-identical. */
-function snapshotFromRowIfUsable(row: SnapshotRow): Snapshot | null {
+function snapshotFromRowIfUsable(db: Database.Database, row: SnapshotRow): Snapshot | null {
   let data: SnapshotData;
   try {
     data = decodeStoredSnapshotData(row.data);
   } catch {
     return null;
   }
+  // The same completion a restore's reads apply (#4467): an occupant whose native id was recorded after the snapshot
+  // reads recoverable, as `rig launch` will resume it.
+  completeOccupantResumeIds(db, data);
 
   // OPR.0.5.7.1 — usability is OCCUPANT truth, not any-historical-row truth:
   // a snapshot is usable iff at least one node RESOLVES to an active occupant
@@ -279,7 +282,7 @@ export function findLatestUsableSnapshot(db: Database.Database, rigId: string): 
     "SELECT * FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, id DESC LIMIT 1"
   ).get(rigId) as SnapshotRow | undefined;
   if (!row) return null;
-  return snapshotFromRowIfUsable(row);
+  return snapshotFromRowIfUsable(db, row);
 }
 
 /**
@@ -300,7 +303,7 @@ export function findLatestUsableSnapshotsForAllRigs(db: Database.Database): Map<
   `).all() as SnapshotRow[];
   const out = new Map<string, Snapshot>();
   for (const row of rows) {
-    const snap = snapshotFromRowIfUsable(row);
+    const snap = snapshotFromRowIfUsable(db, row);
     if (snap) out.set(row.rig_id, snap);
   }
   return out;
@@ -407,17 +410,22 @@ export class RigRepository {
    *  Match the verified specs root supplied by daemon startup, not an arbitrary matching path suffix.
    *  A custom spec or absent history is unknown; do not infer a selection from today's runtime mix. */
   getKernelVariantFromBootstrap(rigId: string, builtInSpecsDir: string): string | null {
-    const row = this.db.prepare(
-      "SELECT source_ref FROM bootstrap_runs WHERE rig_id = ? AND source_kind = 'rig_spec' ORDER BY created_at DESC, rowid DESC LIMIT 1"
-    ).get(rigId) as { source_ref: string } | undefined;
-    if (!row) return null;
-    const source = posix.normalize(row.source_ref.replace(/\\/g, "/"));
+    const sourceRef = this.getRigSpecBootstrapSource(rigId);
+    if (!sourceRef) return null;
+    const source = posix.normalize(sourceRef.replace(/\\/g, "/"));
     const root = posix.normalize(builtInSpecsDir.replace(/\\/g, "/"));
     if (!posix.isAbsolute(root) && !/^[A-Za-z]:\//.test(root)) return null;
     const directory = root.replace(/\/+$/, "") + "/rigs/launch/kernel/";
     if (!source.startsWith(directory)) return null;
     const variant = source.slice(directory.length);
     return /^rig(?:-claude-only|-codex-only)?\.yaml$/.test(variant) ? variant : null;
+  }
+
+  getRigSpecBootstrapSource(rigId: string): string | null {
+    const row = this.db.prepare(
+      "SELECT source_ref FROM bootstrap_runs WHERE rig_id = ? AND source_kind = 'rig_spec' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(rigId) as { source_ref: string } | undefined;
+    return row?.source_ref ?? null;
   }
 
   /** Canonical bundle materialization folder, independent of seats' working directories. */
@@ -913,6 +921,13 @@ export class RigRepository {
     this.db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), nodeId);
   }
 
+  /** One node, parsed as `getRig` parses it, without reading the rest of its rig. Throws when this node's own stored
+   *  record can't be read, as `getRig` does for it. */
+  getNode(nodeId: string): Node | undefined {
+    const row = this.db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId) as NodeRow | undefined;
+    return row ? this.rowToNode(row) : undefined;
+  }
+
   /** Return the durable source for rebuilding a pod-aware seat, if available. */
   getNodeLaunchRecipe(nodeId: string): NodeLaunchRecipe | null {
     if (!this.hasNodeColumn("launch_recipe_json")) return null;
@@ -1381,7 +1396,7 @@ export class RigRepository {
     try { processLimits = parseStoredProcessLimits(row.process_limits, `Seat ${row.id} process_limits`); }
     catch (error) { processLimitsError = (error as Error).message; }
     if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
-      throw new Error(`Seat ${row.id} launch_wrapper: only valid when runtime is "pi", "codex", "claude-code" or a supported community harness`);
+      throw new Error(`Seat ${row.id} launch_wrapper: only valid when runtime is "pi", "omp-tui", "codex", "claude-code" or a supported community harness`);
     }
     return {
       id: row.id,

@@ -20,11 +20,12 @@ import { runAsyncSite } from "./sync-site-wrap.js";
 import { isClaudeSidecarFromEarlierProcess, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
 import { observeClaudePaneRuntime, listNativeProcessesOrThrow, listNativeProcesses, type NativeProcessLister } from "./native-process-lineage.js";
 import { validateResumeToken } from "./resume-token-validation.js";
-import { readProcessTable } from "./process-table.js";
+import { readProcessTable, readProcessTableCensusNow } from "./process-table.js";
 import type { HomeRuntime } from "./seat-runtime-home.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { ObservationPass } from "./process-observation-pass.js";
 import { observeSolePane } from "./pane-binding-observation.js";
+import { communityHarnessOf } from "./built-in-runtimes.js";
 
 export interface ResumeRefreshSession {
   /** The seat, when known, so its own runtime home is read. */
@@ -35,6 +36,8 @@ export interface ResumeRefreshSession {
   resumeType: string | null;
   resumeToken: string | null;
   cwd?: string | null;
+  /** The community harness this session was launched for, when one was. */
+  communityHarness?: string | null;
 }
 
 interface ResumeMetadataRefresherDeps {
@@ -166,6 +169,13 @@ export class ResumeMetadataRefresher {
     const captureOpts = { attempts: fillNullOnly ? 1 : undefined, listProcesses: opts?.listProcesses };
     for (const session of sessions) {
       if (this.stopped.signal.aborted) return;
+      const harness = communityHarnessOf(session.communityHarness, session.runtime);
+      if (harness) {
+        // #4551: a launcher that names its conversation only later wrote its record after the launch wait. Only this
+        // session's own launch attempt is read, through the same checks, and only into an empty token.
+        if (!session.resumeToken) this.sessionRegistry.fillLateLaunchRecord(session.sessionId, harness);
+        continue;
+      }
       if (session.runtime === "codex") {
         const sessionCaptureOpts = { ...captureOpts, sessionId: session.sessionId, nodeId: session.nodeId };
         if (session.resumeToken) {
@@ -496,11 +506,12 @@ export async function defaultListProcesses(): Promise<Array<{ pid: number; ppid:
  *  empty SUCCESS for the whole freshness window (r2's discriminator: 0 rows
  *  cached while 520 were live). The lenient variant keeps its contract for
  *  the direct per-call consumers that want best-effort. */
-export async function defaultListProcessesStrict(): Promise<Array<{ pid: number; ppid: number; command: string; startedAt: string }>> {
+export async function defaultListProcessesStrict(opts?: { fresh?: boolean }): Promise<Array<{ pid: number; ppid: number; command: string; startedAt: string }>> {
   // startedAt = the process START TIME — the identity half of pid+start-time
   // (r1's pid-reuse remedy): a reused pid changes it, so a consumer
   // holding last cycle's identity can invalidate without any extra spawn.
-  const rows = await runAsyncSite("resume_metadata.list_processes", readProcessTable);
+  const rows = await runAsyncSite("resume_metadata.list_processes",
+    opts?.fresh ? () => readProcessTableCensusNow().then((census) => census.rows) : readProcessTable);
   return rows.map(({ pid, ppid, startedAt, command }) => ({ pid, ppid, startedAt, command }));
 }
 

@@ -381,6 +381,18 @@ describe("buildRsyncArgv — closed-builder properties (every permutation)", () 
 // ── classification (executor taxonomy minus the daemon class) ───────────────
 
 describe("classifyRsyncResult / runFileCopy", () => {
+  it("does not take transfer counts from itemized filenames", () => {
+    const stdout = [
+      ">f+++++++++ Total transferred file size: 999 bytes",
+      ">f+++++++++ Number of regular files transferred: 99",
+      ">f+++++++++ notes\u2028Total transferred file size: 888 bytes",
+      ">f+++++++++ notes\u2029Number of regular files transferred: 88",
+      "Number of regular files transferred: 2",
+      "Total transferred file size: 17 bytes",
+    ].join("\n");
+    expect(classifyRsyncResult(0, stdout, "")).toMatchObject({ bytesTransferred: 17, filesTransferred: 2 });
+  });
+
   it("exit 0 → ok with --stats parsed", () => {
     const res = classifyRsyncResult(0, "Number of regular files transferred: 1\nTotal transferred file size: 2,048 bytes\n", "");
     expect(res).toMatchObject({ ok: true, failedStep: "none", bytesTransferred: 2048, filesTransferred: 1 });
@@ -467,6 +479,12 @@ catch (error) {
 }
 
 describe("local directory copy semantics", () => {
+  it("passes the current directory's contents to rsync for a bare dot", () => {
+    const planned = planFileCopy(".", "./destination");
+    expect(planned.ok).toBe(true);
+    if (planned.ok) expect(buildRsyncArgv(planned.plan).at(-2)).toBe(path.join(process.cwd(), path.sep));
+  });
+
   it("preserves the trailing slash in the normalized local source and rsync argv", () => {
     const source = "." + path.sep + "copy-source" + path.sep;
     const planned = planFileCopy(source, "." + path.sep + "copy-destination");
@@ -477,7 +495,14 @@ describe("local directory copy semantics", () => {
     expect(buildRsyncArgv(planned.plan).slice(-2)[0]).toBe(expectedSource);
   });
 
-  it.skipIf(!rsyncAvailable).each([false, true])("native rsync preserves source directory trailing slash=%s (requires installed rsync)", async (contentsOnly) => {
+  it("keeps the directory meaning of a remote source ending in /.", () => {
+    const result = planFileCopy("vps-a:/srv/artifacts/.", "./output", { registryLoader: REGISTRY_OK });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(buildRsyncArgv(result.plan).at(-2)).toBe("vps-a.tail.net:/srv/artifacts/");
+  });
+
+  it.skipIf(!rsyncAvailable).each(["", path.sep, path.sep + "."])("native rsync preserves source directory suffix %j", async (suffix) => {
+    const contentsOnly = suffix !== "";
     const root = mkdtempSync(path.join(process.cwd(), "openrig-copy-contents-"));
     try {
       const src = path.join(root, "source");
@@ -486,7 +511,7 @@ describe("local directory copy semantics", () => {
       writeFileSync(path.join(src, "artifact.txt"), "owned test artifact");
       const localSrc = "." + path.sep + path.relative(process.cwd(), src);
       const localDst = "." + path.sep + path.relative(process.cwd(), dst);
-      const planned = planFileCopy(localSrc + (contentsOnly ? path.sep : ""), localDst);
+      const planned = planFileCopy(localSrc + suffix, localDst);
       expect(planned.ok).toBe(true);
       if (!planned.ok) return;
       const result = await runFileCopy(planned.plan);

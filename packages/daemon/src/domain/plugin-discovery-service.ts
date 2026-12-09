@@ -29,8 +29,11 @@
 // (resources.plugins[].id + profile.uses.plugins[]) is exactly what batch 1
 // produces, so post-merge the service continues to work unchanged.
 
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { join, basename } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createPrivateTextFile } from "./private-text-file.js";
+import { replaceWindowsFilePreservingMetadata } from "./windows-owned-text.js";
+import { join, basename, dirname } from "node:path";
+import { randomUUID } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 
 export type PluginRuntime = "claude" | "codex";
@@ -533,18 +536,18 @@ export class PluginDiscoveryService {
 // single-element array (caller passes as cwdScanRoots) or null when
 // the id is not a rig-cwd: id, can't be parsed, or both manifest dir
 // markers are absent. Tolerant of both `/.claude/plugins/` and
-// `/.codex/plugins/` markers (whichever appears first wins; in the
-// canonical id one of them is always present).
+// `/.codex/plugins/` markers. The last marker separates the cwd from the
+// plugin; the cwd itself can live inside another plugin tree.
 const RIG_CWD_PREFIX = "rig-cwd:";
 const CLAUDE_MARKER = "/.claude/plugins/";
 const CODEX_MARKER = "/.codex/plugins/";
 function extractCwdFromRigCwdId(id: string): string[] | null {
   if (!id.startsWith(RIG_CWD_PREFIX)) return null;
   const rest = id.slice(RIG_CWD_PREFIX.length);
-  const claudeIdx = rest.indexOf(CLAUDE_MARKER);
-  const codexIdx = rest.indexOf(CODEX_MARKER);
+  const claudeIdx = rest.lastIndexOf(CLAUDE_MARKER);
+  const codexIdx = rest.lastIndexOf(CODEX_MARKER);
   let cwd: string | null = null;
-  if (claudeIdx >= 0 && (codexIdx < 0 || claudeIdx < codexIdx)) {
+  if (claudeIdx >= 0 && claudeIdx > codexIdx) {
     cwd = rest.slice(0, claudeIdx);
   } else if (codexIdx >= 0) {
     cwd = rest.slice(0, codexIdx);
@@ -691,7 +694,13 @@ function hasHookRegistrations(registry: Record<string, unknown>): boolean {
 }
 
 function writeJsonAtomically(path: string, value: Record<string, unknown>): void {
-  const tempPath = `${path}.openrig-migration-${process.pid}-${Date.now()}.tmp`;
+  const tempPath = join(dirname(path), `.openrig-migration-${process.pid}-${randomUUID()}.tmp`);
+  if (process.platform === "win32" && lstatSync(path).isFile()) {
+    createPrivateTextFile(tempPath, `${JSON.stringify(value, null, 2)}\n`);
+    try { replaceWindowsFilePreservingMetadata(path, tempPath); }
+    finally { try { unlinkSync(tempPath); } catch { /* Published or retained private staging. */ } }
+    return;
+  }
   const mode = statSync(path).mode & 0o777;
   writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { mode });
   renameSync(tempPath, path);

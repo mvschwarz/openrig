@@ -309,7 +309,7 @@ export async function planAssignment(input: AssignmentPlanInput, check: (seat: P
   const codexHomes: AssignmentPlan["codexHomes"] = [];
   const keys = new Map<string, string>();
   for (const home of switching) { const key = input.resolveHome?.(home) ?? home; if (!keys.has(key)) keys.set(key, home); }
-  for (const [key, home] of [...keys].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [key, home] of [...keys].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const onHome = input.seats.filter((s) => s.runtime === "codex" && s.codexHome !== null && (input.resolveHome?.(s.codexHome) ?? s.codexHome) === key);
     // A restart reaches a seat by its session name: one the name doesn't reach alone gets no command.
     const shared = (s: PlanSeatFacts) => (input.restartReaches ? !input.restartReaches(s.session, s.rigId)
@@ -318,7 +318,7 @@ export async function planAssignment(input: AssignmentPlanInput, check: (seat: P
       ...(shared(s) ? { sharedName: true as const } : {}),
       effect: s.rigId === input.rigId ? "would restart"
         : shared(s) ? "not restarted; another seat has its session name, so a restart by that name could reach that one instead"
-        : `not restarted; needs rig seat restart ${shellWord(s.session)}` })) });
+        : `not restarted; needs rig seat restart ${shellWord(s.session)} --keep-conversation --reason <text>` })) });
   }
 
   const plan: Omit<AssignmentPlan, "digest"> = {

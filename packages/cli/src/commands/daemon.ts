@@ -1,18 +1,24 @@
+import { signalProbe, createProcessLiveness, readProcessState } from "../process-liveness.js";
 import { Command } from "commander";
 import fs from "node:fs";
+import path from "node:path";
 import { createServer } from "node:net";
 import { randomUUID } from "node:crypto";
-import { acquireDaemonStartLock, archiveSpentReservation, bootedAtMs, currentBootId, markReservationRetained, processStartToken } from "../daemon-start-lock.js";
+import { requestWindowsDaemonStop } from "@openrig/daemon/daemon-shutdown";
+import { acquireDaemonStartLock, archiveSpentReservation, bootedAtMs, currentBootId, finishStartReservation, markReservationRetained, processStartToken } from "../daemon-start-lock.js";
 import { formatDaemonHostForUrl } from "../client.js";
 import { execFileSync, spawn } from "node:child_process";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
+import { daemonExposure, daemonListenerBearerWarning, daemonListenerLines, interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
+import { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
   stopDaemon,
   getDaemonStatus,
+  pendingStartEndpoint,
   readLogs,
   tailLogs,
   type LifecycleDeps,
@@ -21,6 +27,8 @@ import {
   STATE_FILE,
   resolveBindIntent,
   statusGuardMessage,
+  bearerChecksPhrase,
+  statusBearerChecks,
 } from "../daemon-lifecycle.js";
 
 interface ProcessAliveDeps {
@@ -39,53 +47,16 @@ export function createIsProcessAlive(deps: ProcessAliveDeps): (pid: number) => b
   };
 }
 
-export type SignalOutcome = "sent" | "missing" | "not-permitted";
+export { signalProbe, createProcessLiveness, readProcessState } from "../process-liveness.js";
+export type { SignalOutcome } from "../process-liveness.js";
 
-/** kill(pid, 0) as an outcome. POSIX: kill(pid, 0) fails only with ESRCH (no such process) or EPERM
- *  (the process EXISTS but this shell may not signal it: another user's process, or a sandbox such as
- *  Codex's). Only ESRCH is "missing"; any other error is not evidence of death, so it reads as
- *  "not-permitted" (uninspectable), never as a dead process. */
-export function signalProbe(pid: number, kill: (pid: number, signal: 0) => unknown = process.kill): SignalOutcome {
-  try {
-    kill(pid, 0);
-    return "sent";
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "missing" : "not-permitted";
-  }
-}
-
-/** #275 — three-state liveness for status reads. Only a missing process (ESRCH) or a zombie is
- *  dead. A process that exists but cannot be inspected (EPERM, or `ps` cannot run, as inside
- *  Codex's macOS sandbox) is UNKNOWN, never dead: calling it dead turned a running daemon into
- *  `stale` before any health probe. The boolean createIsProcessAlive (start/stop) is unchanged. */
-export function createProcessLiveness(deps: {
-  signal: (pid: number) => SignalOutcome;
-  readProcessState: (pid: number) => string | null;
-}): (pid: number) => ProcessLiveness {
-  return (pid: number) => {
-    const signal = deps.signal(pid);
-    if (signal === "missing") return "dead";
-    const state = deps.readProcessState(pid)?.trim();
-    if (!state) return "unknown";
-    if (state.startsWith("Z")) return "dead";
-    return signal === "not-permitted" ? "unknown" : "alive";
-  };
-}
-
-type ExecFile = (file: string, args: string[], options: { encoding: "utf-8" }) => string;
-
-// Windows has no ps(1) and no zombie state, so the signal probe alone decides liveness there.
-export function readProcessState(
-  pid: number,
-  platform: NodeJS.Platform = process.platform,
-  run: ExecFile = execFileSync,
-): string | null {
-  if (platform === "win32") return "R";
-  try {
-    return run("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf-8" });
-  } catch {
-    return null;
-  }
+/** A --db value as better-sqlite3 opens it: it trims the name, and an empty name or ":memory:" is an in-memory database.
+ *  Those and an absolute path stay exactly as given. A relative path is anchored at this command's working directory
+ *  without normalizing it, so it names the same file (symlinks and ".." included) from wherever a later start runs. */
+export function databaseFlagPath(db: string, cwd = process.cwd()): string {
+  const opened = db.trim();
+  if (opened === "" || opened === ":memory:" || path.isAbsolute(opened)) return db;
+  return `${cwd}${path.sep}${opened}`;
 }
 
 export function realDeps(): LifecycleDeps {
@@ -97,6 +68,34 @@ export function realDeps(): LifecycleDeps {
     signal: (pid) => signalProbe(pid),
     readProcessState: (pid) => readProcessState(pid),
   });
+
+  // lsof's answer when it exits non-zero: status 1 is an answer (none of those files is open, or the process is gone).
+  const lsofFailure = (error: unknown): false | { failure: string } => {
+    const err = error as { status?: number | null; code?: string; signal?: string | null };
+    if (err.status === 1) return false;
+    return { failure: err.code === "ENOENT" ? "lsof isn't installed" : err.signal ? "lsof timed out" : "lsof failed" };
+  };
+
+  // Whether a process holds a file open, as the daemon's own database-holder check asks lsof (daemon-db-path.ts).
+  const databaseHeldBy = (pid: number, file: string): boolean | { failure: string } => {
+    let real: string;
+    try { real = fs.realpathSync(file); } catch { return { failure: `${file} can't be resolved` }; }
+    if (process.platform === "linux") {
+      // Linux names each open file under /proc without lsof; a listing that can't be read leaves the answer to lsof.
+      let fds: string[] | undefined;
+      try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch { fds = undefined; }
+      if (fds) return fds.some((fd) => { try { return fs.readlinkSync(`/proc/${pid}/fd/${fd}`) === real; } catch { return false; } });
+    }
+    // lsof exits 1 both when nothing it was asked about is found and on an error, so ask for the process's own open files:
+    // a listing answers either way, and no listing is reported as unread, never as "not held".
+    try {
+      const listed = execFileSync("lsof", ["-a", "-p", String(pid), "-Fn"], { encoding: "utf-8", timeout: 2_000, maxBuffer: 1024 * 1024 });
+      return listed.split("\n").some((line) => line.startsWith("n") && (line.slice(1) === real || line.slice(1) === file));
+    } catch (error) {
+      const failure = lsofFailure(error);
+      return failure === false ? { failure: `lsof listed no open files for PID ${pid}` } : failure;
+    }
+  };
 
   // #3953: a process's stdout and stderr, read as the daemon's own database-holder check reads them (lsof, fds 1 and 2).
   const writesOutputTo = (pid: number, file: string): boolean | { failure: string } => {
@@ -114,10 +113,7 @@ export function realDeps(): LifecycleDeps {
       const listed = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "1,2", "-Fn"], { encoding: "utf-8", timeout: 2_000, maxBuffer: 64 * 1024 });
       return listed.split("\n").some((line) => line.startsWith("n") && (line.slice(1) === real || line.slice(1) === file));
     } catch (error) {
-      const err = error as { status?: number | null; code?: string; signal?: string | null };
-      // Exit status 1 is an answer: none of those files is open (or the process is gone).
-      if (err.status === 1) return false;
-      return { failure: err.code === "ENOENT" ? "lsof isn't installed" : err.signal ? "lsof timed out" : "lsof failed" };
+      return lsofFailure(error);
     }
   };
 
@@ -128,6 +124,7 @@ export function realDeps(): LifecycleDeps {
   };
 
   return {
+    requestStop: process.platform === "win32" ? state => requestWindowsDaemonStop(OPENRIG_DIR, state) : undefined,
     processLiveness,
     acquireStartLock: () => {
       const lock = acquireDaemonStartLock(OPENRIG_DIR, { bootId: currentBootId(), bootedAtMs: bootedAtMs(), processLiveness, pidNamespace: pidNamespace() });
@@ -139,14 +136,16 @@ export function realDeps(): LifecycleDeps {
       let body = "";
       // #3957: each health probe on a connection of its own. With `connection: close`, undici closes the socket after the
       // response, so no later probe reuses one the daemon has since closed: a stopped listener reads refused, not reset.
-      const probeInit: RequestInit = { headers: { connection: "close" }, ...(init?.signal ? { signal: init.signal } : {}) };
+      const probeInit: RequestInit = { headers: { ...(init?.headers ?? {}), connection: "close" }, ...(init?.signal ? { signal: init.signal } : {}),
+        ...(init?.redirect ? { redirect: init.redirect } : {}) };
       const res = await fetchWithTimeout(daemonFetch(url, globalThis.fetch), url, probeInit, {
         timeoutMs: 1_500,
         timeoutMessage: `Daemon health probe timed out for ${url}`,
         consumeResponse: async (response) => { body = await response.text(); },
       });
       // Read the finite health body inside the deadline, then expose its cached JSON to lifecycle evidence readers.
-      return { ok: res.ok, json: async () => JSON.parse(body) as unknown };
+      // The status too: an entrance's redirect (not followed) is told apart from the daemon's own failure.
+      return { ok: res.ok, status: res.status, json: async () => JSON.parse(body) as unknown };
     },
     isPortOccupied: (host, port) => new Promise((resolve) => {
       const server = createServer();
@@ -204,6 +203,8 @@ export function realDeps(): LifecycleDeps {
     processStartToken,
     releaseStartReservation: archiveSpentReservation,
     retainStartReservation: markReservationRetained,
+    finishStartReservation,
+    databaseHeldBy,
     writesOutputTo,
   };
 }
@@ -215,7 +216,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
   cmd
     .command("start")
     .description("Start the daemon")
-    .addHelpText("after", "\nStartup reserves this local instance before initialization and verifies the spawned child PID on every required listener.\nMissing/mismatched identity or child exit fails startup; failed publication withdraws only this launch's matching state. Use a matching CLI/daemon installation.\nA concurrent start fails without spawning another child. Inspect daemon-start.lock for launcher/child PIDs after an interrupted start;\nonly archive an abandoned reservation after proving both processes absent. A failed cleanup retains it and reports the child PID.\nA reservation from an earlier boot is archived as daemon-start.lock.abandoned-<time> and the start goes on; so is one from\nthis boot whose recorded launcher and child are both gone in this shell's pid namespace and that no stop retained.\n")
+    .addHelpText("after", "\nStartup reserves this local instance before initialization and verifies the spawned child PID on every required listener.\nMissing/mismatched identity or child exit fails startup; failed publication withdraws only this launch's matching state. Use a matching CLI/daemon installation.\nA concurrent start fails without spawning another child. Inspect daemon-start.lock for launcher/child PIDs after an interrupted start;\nonly archive an abandoned reservation after proving both processes absent. A failed cleanup retains it and reports the child PID.\nA reservation from an earlier boot is archived as daemon-start.lock.abandoned-<time> and the start goes on; so is one from\nthis boot whose recorded launcher and child are both gone in this shell's pid namespace and that no stop retained.\nA start that ended pending (its child left running, its reservation kept) is finished by the next 'rig daemon start' once that\nchild is ready: it checks the child against the reservation, publishes daemon.json for it (or keeps one that already\ndescribes it) and retires that reservation, without starting another daemon.\n")
     .option("--port <port>", "Port to listen on")
     .option("--host <host>", "Host to bind on")
     .option("--db <path>", "Database path")
@@ -236,6 +237,16 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     .option("--wait-for-kernel-ms <ms>", "Override --wait-for-kernel timeout in milliseconds")
     .action(async (opts: { port?: string; host?: string; db?: string; allowDbConflict?: boolean; kernel?: boolean; waitForKernel?: boolean; waitForKernelMs?: string }) => {
       try {
+        if (!depsOverride && process.platform === "win32" && process.env.OPENRIG_DAEMON_BREAKAWAY !== "1") {
+          const { runWindowsBreakawayCommand, windowsDaemonJobNeedsBreakaway } = await import("../windows-daemon-detach.js");
+          if (process.env.SSH_CONNECTION || await windowsDaemonJobNeedsBreakaway()) {
+            const result = await runWindowsBreakawayCommand(process.execPath, process.argv.slice(1));
+            process.stdout.write(result.stdout); process.stderr.write(result.stderr);
+            return;
+          }
+        }
+        // The marker belongs to this one re-exec, never the daemon or its seats.
+        delete process.env.OPENRIG_DAEMON_BREAKAWAY;
         const { ConfigStore } = await import("../config-store.js");
         const { SystemPreflight, quietPreflightExec } = await import("../system-preflight.js");
         const configStore = new ConfigStore();
@@ -272,6 +283,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             exec: quietPreflightExec,
             configStore,
             getDaemonStatus: () => getDaemonStatus(getDeps()),
+            pendingStart: () => pendingStartEndpoint(getDeps()),
             openrigHome: OPENRIG_DIR,
           });
         const preflightResult = await preflight.run({ port: effectivePort, host: effectiveHost });
@@ -291,7 +303,9 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           {
             port: effectivePort,
             host: hostForDaemon,
-            db: opts.db ?? config.db.path,
+            // A relative --db is anchored at this directory, so the child, its reservation and daemon.json name the same file
+            // for a later start from anywhere. db.path and OPENRIG_DB reach SQLite exactly as before.
+            db: opts.db !== undefined ? databaseFlagPath(opts.db) : config.db.path,
             transcriptsEnabled: config.transcripts.enabled,
             transcriptsPath: config.transcripts.path,
             workspaceRoot: config.workspace.root,
@@ -309,7 +323,26 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           },
           getDeps(),
         );
-        console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
+        if (state.finished) {
+          // This start finished an earlier start that ended pending: no new daemon was started. Each part on its own line.
+          const { publication, replacedPid, reservation, readiness } = state.finished;
+          console.log(`Finished the earlier start of daemon pid ${state.pid} on port ${state.port}; no new daemon was started, and this command does not reconfigure the child's port, host or database.`);
+          console.log(publication === "written"
+            ? `  Publication: daemon.json written for pid ${state.pid}${replacedPid !== undefined ? `, replacing one that named pid ${replacedPid}, which isn't running` : ""}.`
+            : `  Publication: daemon.json already described pid ${state.pid}; kept as it was.`);
+          if ("retired" in reservation) console.log(`  Reservation: that start's reservation retired to ${reservation.retired}.`);
+          else console.error(`  Reservation: kept: ${reservation.kept}.`);
+          console.log("verified" in readiness
+            ? `  Readiness: /healthz named pid ${state.pid} on ${readiness.verified.join(", ")}.`
+            : `  Readiness: /healthz named pid ${state.pid} at the launch endpoint; unverified on ${readiness.unverified.join(", ")} (no clear answer, not a refusal).`);
+          // #4181: what that start gave its child, never this command's environment.
+          console.log(state.bearerChecks
+            ? `  Bearer checks, as that start recorded them: ${bearerChecksPhrase(state.bearerChecks)}.`
+            : "  Bearer checks: unknown (that start recorded none).");
+        } else {
+          console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
+          console.log(`Bearer checks, from this start's environment: ${bearerChecksPhrase(state.bearerChecks)}.`);
+        }
         // The daemon leaves a workspace.root that holds a project of its own as it is, and its log says so; so does this
         // output, from the same read-only check.
         const workspace = ensureDefaultWorkspace({ root: config.workspace.root, dryRun: true });
@@ -323,7 +356,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // know whether the kernel itself reached ready. Operators who
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
-          const { waitForKernelReady, skippedKernelMessage } = await import("../daemon-lifecycle.js");
+          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage } = await import("../daemon-lifecycle.js");
           const { attentionLines, checkKernelAttention } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
@@ -337,6 +370,11 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           if (result.ok) {
             console.log(`Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
             for (const line of heldLines) console.log(line);
+          } else if (result.entrance) {
+            // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
+            // (first, since an earlier poll's reading is no longer known).
+            console.error(kernelEntranceMessage(result.entrance));
+            process.exitCode = 1;
           } else if (result.kernelState === "skipped") {
             // Skipped on purpose, so neither a timeout nor an auth problem: say why, and the way back.
             console.error(skippedKernelMessage(result.detail));
@@ -404,6 +442,13 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }
+          for (const line of daemonListenerLines(status.listeners)) console.log(`  ${line}`);
+          console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
+          const warning = daemonListenerBearerWarning(status.listeners, status.bearerChecks);
+          if (warning) console.log(`  ${warning}`);
+          // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
+          const exposure = daemonExposure(status.listeners, interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces()));
+          if (exposure.status === "warn") console.log(`  Warning: ${exposure.message} Fix: ${exposure.fix}`);
           break;
         case "stopped":
           console.log("Daemon stopped");
@@ -429,6 +474,15 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log(unseen.fact);
             console.log(`  ${unseen.consequence}`);
             console.log(`  ${unseen.action}`);
+          } else if (status.entranceRedirect) {
+            // The entrance's own redirect (a sign-in for an expired pass, typically) says nothing about the daemon behind it.
+            console.log(`Daemon state UNVERIFIED — OPENRIG_URL's entrance answered /healthz with a redirect (HTTP ${status.entranceRedirect}), not followed, so the daemon behind it wasn't checked (this is NOT evidence the daemon is down).`);
+            console.log("  Fix: the pass in OPENRIG_HEADERS_FILE has likely expired. Renew it, then run rig daemon status again.");
+          } else if (status.headersFileProblem) {
+            // OPENRIG_URL's entrance wasn't probed: its headers file couldn't be read, and a probe without them would mislead.
+            console.log("Daemon state UNVERIFIED — OPENRIG_HEADERS_FILE couldn't be read, so OPENRIG_URL wasn't checked (this is NOT evidence the daemon is down).");
+            console.log(`  ${status.headersFileProblem}`);
+            console.log("  Fix: make OPENRIG_HEADERS_FILE readable, or renew the credential it holds, then run rig daemon status again.");
           } else if (!status.startPending) {
             // A pending start's probe was refused, not inconclusive; its line above says what is known.
             console.log("Daemon state UNVERIFIED — the probe timed out or was inconclusive (this is NOT evidence the daemon is down).");

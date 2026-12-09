@@ -14,13 +14,25 @@ import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
 import { resolveReadinessTimeoutMs } from "../src/domain/readiness-timeout.js";
 import { claudeCommandSessionToken } from "../src/domain/native-process-lineage.js";
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
-import { CLAUDE_PROCESS_ONLY_RESUME } from "../src/domain/native-resume-probe.js";
+import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
   capture: { lines: expect.any(Number), bytes: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/), columns: null, rows: null },
 });
+
+// The launch these resume tests dispatch (the acceptEdits floor, no auto-mode block): a resume kept
+// for attention now carries it on the result (claude-code-adapter.ts:705), so the exact-result
+// expectations below pin it.
+const keptAppliedLaunch = {
+  runtime: "claude-code",
+  axis: "permission",
+  state: "observed",
+  value: "acceptEdits",
+  reason: "emitted_launch_arguments",
+  claudeAutoMode: null,
+};
 
 function mockTmux(): TmuxAdapter {
   return {
@@ -892,6 +904,23 @@ describe("Claude Code runtime adapter", () => {
     expect(store["/project/.claude/agents/reviewer.yaml"]).toBe("name: reviewer");
   });
 
+  it("projects two subagents whose source files share a name to two files, the added one under its entry's file name (#4352)", async () => {
+    const fs = mockFs({ "/stock/agents/rev.md": "stock rev", "/mine/other/rev.md": "wrapper rev" });
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fs });
+    const plan: ProjectionPlan = {
+      runtime: "claude-code", cwd: "/project",
+      entries: [
+        makeEntry({ category: "subagent", effectiveId: "implementer:rev", absolutePath: "/stock/agents/rev.md", resourcePath: "agents/rev.md" }),
+        makeEntry({ category: "subagent", effectiveId: "rev", absolutePath: "/mine/other/rev.md", resourcePath: "other/rev.md", fileName: "local-builder-rev.md" }),
+      ],
+      startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [],
+    };
+    await adapter.project(plan, makeBinding());
+    const store = (fs as unknown as { _store: Record<string, string> })._store;
+    expect(store["/project/.claude/agents/rev.md"]).toBe("stock rev");
+    expect(store["/project/.claude/agents/local-builder-rev.md"]).toBe("wrapper rev");
+  });
+
   // T9c: file-shaped subagent under PRODUCTION listFiles semantics. The in-memory
   // mockFs above returns [] for a file path, but production wires listFiles to a
   // recursive fs.readdirSync walk (startup.ts), which throws ENOTDIR on a file —
@@ -1090,18 +1119,25 @@ describe("Claude Code runtime adapter", () => {
     );
   });
 
-  it("returns diagnostics from the captured login refusal without changing the timeout outcome", async () => {
+  // A resumed conversation whose latest reply is Claude's login refusal is a seat waiting for its person to sign in: the
+  // launch is kept (attention_required) with the same diagnostics, never "timed out waiting for Claude to become active".
+  it("reports a resumed conversation at Claude's login refusal as waiting for sign-in, with the captured diagnostics", async () => {
     const tmux = mockTmux();
     const content = "❯ fixture-private-prompt\n● Login expired · Please run /login\n\n❯";
     vi.mocked(tmux.capturePaneContent).mockResolvedValue(content);
     vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1", index: 0, cwd: "/project", width: 100, height: 30, active: true }]);
-    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {} });
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, listProcesses: () => [] });
     const result = await adapter.launchHarness(makeBinding(), { name: "dev-impl@test-rig", resumeToken: "abc-123" });
     expect(result).toEqual({
-      ok: false, error: "Claude resume failed: timed out waiting for Claude to become active",
+      ok: false, recovery: "attention_required",
+      error: "The resumed Claude conversation's latest reply is Claude's login refusal (\"Login expired · Please run /login\"). "
+        + "If this seat isn't signed in, open its terminal and run /login there. The conversation was kept, and nothing was typed into it.",
+      evidence: "● Login expired · Please run /login",
       probe: { status: "failed", code: "login_required", loginRefusal: { message: "Login expired · Please run /login", row: "response" },
         capture: { lines: 4, bytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex"), columns: 100, rows: 30 } },
+      appliedLaunch: keptAppliedLaunch,
     });
+    // The refused turn may be the seat's own startup text: the report names the refusal, never the screen around it.
     expect(JSON.stringify(result)).not.toContain("fixture-private-prompt");
   });
 
@@ -1345,6 +1381,7 @@ describe("Claude Code runtime adapter", () => {
         error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
         recovery: "attention_required",
         evidence: "something Claude draws that no probe knows",
+        appliedLaunch: keptAppliedLaunch,
       });
       // The bound: the 30 polls plus the one read after them, not an open-ended wait.
       expect(reads).toBe(31);
@@ -1592,6 +1629,7 @@ describe("Claude Code runtime adapter", () => {
             error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
             recovery: "attention_required",
             evidence: "No conversation found with session ID: abc-123\n",
+            appliedLaunch: keptAppliedLaunch,
           });
           expect(reads).toBe(31);
         });
@@ -1676,8 +1714,9 @@ describe("Claude Code runtime adapter", () => {
         const other = { ...claude, command: "claude --permission-mode acceptEdits --resume some-other-session --name other" };
         expect((await run({ readinessTimeoutMs, rows: () => [{ ...pane, tpgid: 11 }, launchScript, other] })).result)
           .toEqual({ ok: false, probe: probeEvidence, error: "Claude resume failed: timed out waiting for Claude to become active" });
+        // A login refusal waits for sign-in like the gates: the launch is kept for its person (see "waits for sign-in" below).
         expect((await run({ readinessTimeoutMs, rows: () => stuck, screen: () => "● Not logged in · Please run /login" })).result)
-          .toEqual({ ok: false, probe: probeEvidence, error: "Claude resume failed: timed out waiting for Claude to become active" });
+          .toMatchObject({ ok: false, recovery: "attention_required", error: expect.stringMatching(/^The resumed Claude conversation's latest reply is Claude's login refusal /) });
       });
     });
 
@@ -1866,10 +1905,48 @@ describe("Claude Code runtime adapter", () => {
       expect(reads).toBeLessThan(25);
     });
 
-    it("does not wait for a Claude that says it needs a login: timed out as before", async () => {
+    it("does not wait longer for a Claude that says it needs a login: it waits for sign-in", async () => {
       const { result, reads } = await run({ screen: () => "● Not logged in · Please run /login" });
-      expect(result).toEqual({ ok: false, probe: probeEvidence, error: "Claude resume failed: timed out waiting for Claude to become active" });
+      expect(result).toEqual({ ok: false, probe: probeEvidence, recovery: "attention_required",
+        error: claudeResumeSignInMessage({ loginRefusal: { message: "Not logged in · Please run /login", row: "response" } }),
+        evidence: "● Not logged in · Please run /login", appliedLaunch: keptAppliedLaunch });
       expect(reads).toBe(17);
+    });
+
+    // Claude Code 2.1.330, never signed in, resumed to the conversation its login refusal saved (fixtures/claude-login-resume-2.1.330.md).
+    describe("a resume of Claude Code 2.1.330 that was never signed in", () => {
+      const screen = (name: string) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+      const signIn = claudeResumeSignInMessage({ loginRefusal: { message: "Not logged in · Please run /login", row: "result" } });
+
+      it.each(["claude-login-resume-2.1.330.txt", "claude-login-resume-2.1.330-80x24.txt"])("waits for its person to sign in: %s", async (name) => {
+        const { result, tmux } = await run({ paneCommand: "claude", screen: () => screen(name) });
+        expect(result).toEqual({ ok: false, probe: probeEvidence, recovery: "attention_required", error: signIn,
+          evidence: "  ⎿  Not logged in · Please run /login", appliedLaunch: keptAppliedLaunch });
+        expect(signIn).toBe("The resumed Claude conversation's latest reply is Claude's login refusal (\"Not logged in · Please run /login\"). "
+          + "If this seat isn't signed in, open its terminal and run /login there. The conversation was kept, and nothing was typed into it.");
+        // Nothing is typed into the login screen: the launch line and its own Enter are all that's sent.
+        expect(tmux.sendText).toHaveBeenCalledTimes(1);
+        expect(tmux.sendKeys).toHaveBeenCalledExactlyOnceWith("r01-impl", ["Enter"]);
+        // The report names no turn of the conversation.
+        expect(JSON.stringify(result)).not.toContain("hello");
+      });
+
+      it("a conversation whose latest reply came after the refusal resumes as before", async () => {
+        const { result } = await run({ paneCommand: "claude", screen: () => screen("claude-login-resume-later-turn-2.1.330-80x24.txt") });
+        expect(result).toMatchObject({ ok: true });
+      });
+
+      it("another conversation's Claude in the pane keeps today's result", async () => {
+        const other = { ...claude, command: "claude --permission-mode acceptEdits --resume some-other-session --name other" };
+        const { result } = await run({ paneCommand: "claude", rows: () => [{ ...pane, tpgid: 11 }, launchScript, other],
+          screen: () => screen("claude-login-resume-2.1.330.txt") });
+        expect(result).toEqual({ ok: false, probe: probeEvidence, error: "Claude resume failed: timed out waiting for Claude to become active" });
+      });
+
+      it("a pane provably back at its idle shell, under the refusal Claude left, keeps today's result", async () => {
+        const { result } = await run({ paneCommand: "zsh", rows: () => [pane], screen: () => `${screen("claude-login-resume-2.1.330.txt")}\nuser@host:~/project$ ` });
+        expect(result).toMatchObject({ ok: false, recovery: "retry_fresh", error: expect.stringMatching(/^Claude resume failed: /) });
+      });
     });
 
     it("stops waiting as soon as a real prompt appears during the extra wait: a gate won't clear itself", async () => {
@@ -1878,7 +1955,8 @@ describe("Claude Code runtime adapter", () => {
       const { result, reads } = await run({ screen: (read) => (read < 22 ? "" : gate) });
       // The gate waits on a person, so the launch is kept for one, with the probe's reading.
       expect(result).toEqual({ ok: false, probe: probeEvidence, recovery: "attention_required",
-        error: "Claude is waiting for workspace trust approval before the session can become interactive.", evidence: gate });
+        error: "Claude is waiting for workspace trust approval before the session can become interactive.", evidence: gate,
+        appliedLaunch: keptAppliedLaunch });
       expect(reads).toBeLessThan(26);
     });
 

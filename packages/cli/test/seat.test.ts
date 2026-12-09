@@ -148,6 +148,16 @@ describe("seat typing guard commands", () => {
     const json = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
     expect(JSON.parse(json.logs.join("\n")).nativeInput).toEqual(nativeInput);
   });
+  it("shows the served hook-review reason in human and JSON seat status", async () => {
+    const activityState = { display: "needs-input", needsInput: { count: 1, reason: "hook_trust_gate" } };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, activityState } }, []);
+    const human = await captureLogs(() => makeCommand(deps)
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.logs).toContain("Activity: needs-input (hook_trust_gate)");
+    const json = await captureLogs(() => makeCommand(deps)
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]).then(() => undefined));
+    expect(JSON.parse(json.logs.join("\n")).activityState).toEqual(activityState);
+  });
   it.each([
     { name: "a Claude Code seat with no one chosen", data: { runtime: "claude-code", runner: false, permissions_to: null },
       line: "Own permission prompts asked of (with openrig-core loaded): its work's return route, else no one" },
@@ -263,6 +273,20 @@ describe("seat typing guard commands", () => {
     expect(result.logs.join("\n")).not.toContain("the native default");
   });
 
+  it("#4546: shows a wrapped seat's configured runtime home and notes that launch_wrapper may override it", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime_home: {
+      variable: "CLAUDE_CONFIG_DIR",
+      home: "/Users/op/.claude-evonomics",
+      source: "daemon",
+      launchWrapper: ["/path/to/claude-profile", "--flag"],
+      effectiveHome: "unverified",
+    } } }, []);
+    const result = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(result.logs).toContain(
+      'Runtime home (CLAUDE_CONFIG_DIR) for launches: /Users/op/.claude-evonomics (the daemon\'s; configured; launch_wrapper ["/path/to/claude-profile","--flag"] may override CLAUDE_CONFIG_DIR; actual home and running login unverified)',
+    );
+  });
+
   it("#3253: prints where the seat's process limits stand, from the readback", async () => {
     const applied = { state: "applied", requested: { tasksMax: 512 }, pidsMax: "512", pidsCurrent: 37, limitHits: 2,
       scope: "openrig-seat-worker_test-1a2b3c4d.scope" };
@@ -310,6 +334,41 @@ describe("seat typing guard commands", () => {
     const deps = makeDeps({ status: 200, data: { ...STATUS, compaction: { stage: "compacting", detail } } }, []);
     const result = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "worker@test"]).then(() => undefined));
     expect(result.logs).toContain(`Managed compaction (compacting): ${detail}`);
+  });
+
+  it("#4219: prints observed compactions, the Pi lower-bound note (also for none) and the managed attempt as not counted", async () => {
+    const logs = async (observed_compactions: Record<string, unknown>) => (await captureLogs(() => makeCommand(makeDeps({ status: 200,
+      data: { ...STATUS, observed_compactions } }, [])).parseAsync(["node", "rig", "seat", "status", "worker@test"]).then(() => undefined))).logs;
+    const bound = "Pi compaction entries without usage are not counted";
+    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound, occupants: [] }))
+      .toContain(`Observed compactions: current occupant unknown (lower bound: ${bound}); details in --json`);
+    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound,
+      occupants: [{ occupantGeneration: "g1", current: true, count: 2 }] }))
+      .toContain(`Observed compactions: current occupant 2 (lower bound: ${bound}); details in --json`);
+    // the current occupant is its own figure; earlier occupants and reports with no known occupant stay apart
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [
+      { occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: "g1", current: false, count: 3 }, { occupantGeneration: null, current: false, count: 0 }] }))
+      .toContain("Observed compactions: current occupant 1; earlier: 3 (occupant g1); details in --json");
+    // the group with no known occupant is its own line
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: null, current: false, count: 0 }] })).toContain("  unknown occupant: none");
+    // reports that could not be confirmed are named beside the count, never in it; none shows no total
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 2, unresolvedCount: 3 }] }))
+      .toContain("Observed compactions: current occupant 2, 3 unresolved; details in --json");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 0, unresolvedCount: 4, foreignCount: 1 }] }))
+      .toContain("Observed compactions: current occupant none, 4 unresolved, 1 foreign; details in --json");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: null, current: false, count: 0, unresolvedCount: 2 }] }))
+      .toContain("  unknown occupant: none, 2 unresolved");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }] }))
+      .toContain("Observed compactions: current occupant none; details in --json");
+    expect(await logs({ status: "unknown", reason: "codex_signal_not_confirmed" }))
+      .toContain("Observed compactions: unknown (codex_signal_not_confirmed)");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }],
+      managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted" } }))
+      .toEqual(expect.arrayContaining(["Observed compactions: current occupant none; details in --json",
+        "  Managed attempt (compacting, not counted above): being compacted: /compact was submitted"]));
   });
 
   it("keeps the legacy on prefix when status reports hold", async () => {
@@ -660,6 +719,54 @@ describe("rig seat status", () => {
     expect(logs).toContain(expected);
   });
 
+  // Slice 60: a killed agent's shell lived on, and the seat read running. The daemon's agent_liveness shows it beside that.
+  it("shows an agent that isn't verified beside a running session, and says nothing when the daemon serves no reading", async () => {
+    const run = async (extra: Record<string, unknown>) => {
+      const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "hermes", lifecycle_state: "running", ...extra } }, []);
+      return (await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      })).logs;
+    };
+    const shown = await run({ agent_liveness: { state: "not_verified", reason: "shell_foreground", command: "zsh", observedAt: "2026-11-27T12:15:30.000Z" } });
+    expect(shown).toContain("Session: running");
+    expect(shown).toContain("Agent: not verified: the pane's foreground is zsh, not a verified hermes agent (identity check at "
+      + "2026-11-27T12:15:30.000Z). It may have exited to its shell, or run behind a wrapper; rig capture dev-impl@seat-rig shows the pane.");
+    expect((await run({})).some(line => line.startsWith("Agent:"))).toBe(false);
+  });
+
+  // #4443: a ready startup is the runtime; the conversation it was asked to resume is shown beside it until proven.
+  it("shows an unproven conversation beside a ready startup, and says nothing when the daemon serves none", async () => {
+    const run = async (extra: Record<string, unknown>) => {
+      const deps = makeDeps({ status: 200, data: { ...STATUS, runtime: "codex", startup_status: "ready", ...extra } }, []);
+      return (await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      })).logs;
+    };
+    const shown = await run({ conversation_unverified: { since: "2026-12-04T15:00:20Z", detail: "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted." } });
+    expect(shown).toContain("Startup: ready");
+    expect(shown).toContain("Conversation: unverified since 2026-12-04T15:00:20Z: the runtime is ready, but the conversation it was asked to "
+      + "resume isn't proven. A later match in Codex's own records marks it verified. Startup said: Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.");
+    expect((await run({})).some(line => line.startsWith("Conversation:"))).toBe(false);
+  });
+
+  // A seat joined with rig attach runs in someone else's program: OpenRig can't see its process, only what it writes.
+  it.each([
+    [{ at: "2026-11-27T08:00:00.000Z", qitemId: "qitem-1", state: "in-progress" },
+      "  Its own last queue action: in-progress on qitem-1 at 2026-11-27T08:00:00.000Z. Work sent to it waits until that program reads its queue."],
+    [null, "  Its own last queue action: none recorded. Work sent to it waits until that program reads its queue."],
+    // A history OpenRig couldn't read is never "none recorded".
+    [null, "  Its own last queue action: couldn't be read. Work sent to it waits until that program reads its queue.", "unavailable"],
+  ])("says a seat attached from an outside program is attached with liveness unknown, never running or detached (case %#)", async (last, line, read = "read") => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, session_status: "attached", lifecycle_state: "unknown",
+      external_attachment: { liveness: "unknown", lastOwnQueueAction: last, lastOwnQueueActionRead: read } } }, []);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+    expect(logs).toContain("Session: attached from an outside program (rig attach); OpenRig can't see its process, so whether it's running is unknown.");
+    expect(logs).toContain(line);
+    expect(logs.join("\n")).not.toMatch(/Session: (running|detached)/);
+  });
+
   it("returns a nonzero status for an unknown seat", async () => {
     const deps = makeDeps({
       status: 404,
@@ -945,6 +1052,57 @@ describe("rig seat status", () => {
     expect(out).toContain("Process limits: tasks_max 256: requested, not applied");
   });
 
+  it("#3915: a plain handover successor_create_failed prints the warnings the launch raised", async () => {
+    const warning = "Could not read the previous launch environment for impl@seat-rig; dropped environment keys may remain.";
+    const deps = makeDeps({
+      status: 500,
+      data: {
+        ok: false,
+        code: "successor_create_failed",
+        message: "Handover failed at step \"start_agent\": harness not interactive",
+        guidance: "The seat's registry binding is unchanged.",
+        warnings: [warning],
+      },
+    }, []);
+    const { errors } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "impl@seat-rig", "--reason", "context-wall"]);
+    });
+    expect(errors).toContain(`Warning: ${warning}`);
+  });
+
+  it.each([false, true])("#3915: a handover's later failure prints its warnings plainly, and --json carries them alone (json: %s)", async (json) => {
+    const warning = "Could not reconcile EXTRA for %7 before respawn.";
+    const data = { ok: false, code: "context_delivery_failed", message: "Handover failed at step \"deliver-restore-packet\": can't find session",
+      guidance: "The successor candidate was unwound and the seat's binding is unchanged.", warnings: [warning] };
+    const deps = makeDeps({ status: 500, data }, []);
+    const { logs, errors } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "impl@seat-rig", "--reason", "context-wall", ...(json ? ["--json"] : [])]);
+    });
+    if (json) {
+      expect(JSON.parse(logs.join("\n"))).toEqual(data);
+      expect(errors.join("\n")).not.toContain("Warning:");
+    } else {
+      expect(errors).toContain(`Warning: ${warning}`);
+    }
+  });
+
+  it.each([false, true])("#3915: a failed --recover prints its warning once, and --json carries it alone (json: %s)", async (json) => {
+    const warning = "The conversation the successor's process holds now couldn't be read, so the one its launch named is recorded as the seat's resume target.";
+    const data = { ok: false, code: "handover_commit_failed", message: "Handover commit failed: the generation is already registered",
+      guidance: "Inspect the seat with: rig seat status dev-impl@seat-rig", warnings: [warning] };
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 500, data }, [])).parseAsync([
+        "node", "rig", "seat", "handover", "dev-impl@seat-rig", "--recover", "--reason", "adopt", ...(json ? ["--json"] : [])]);
+    });
+    expect(exitCode).toBe(2);
+    if (json) {
+      expect(JSON.parse(logs.join("\n"))).toEqual(data);
+      expect(errors.join("\n")).not.toContain("Warning:");
+    } else {
+      expect(errors.filter(line => line === `Warning: ${warning}`)).toHaveLength(1);
+    }
+  });
+
   it("#3253: a plain handover failure after a recovery launch without the limit names the process-limit notice", async () => {
     const deps = makeDeps({
       status: 500,
@@ -1165,6 +1323,46 @@ describe("rig seat status", () => {
       expect(output).toContain("It was not checked.");
     });
     it.each([
+      ["interactive_only", "No saved conversation file was found"],
+      ["stored", "A conversation file is present"],
+      ["unknown", "Storage for this new fork could not be verified"],
+    ])("a staged Claude fork reports %s storage separately from the prompt", async (successor, evidence) => {
+      const output = await run({ source: { mode: "fork", ref: "dev-parent@seat-rig", raw: "fork:dev-parent@seat-rig" },
+        sourceOutcome: { mode: "fork", forkedFrom: "dev-parent@seat-rig", forkId: "captured",
+          claudeFork: { source: "reopened", successor } } }, "fork:dev-parent@seat-rig");
+      expect(output).toContain("Claude reopened the source and the fork reached its prompt.");
+      expect(output).toContain(evidence);
+      expect(output).not.toContain("successor runs in the same pane");
+    });
+    it.each([
+      ["ended-graceful", "exited without a forced stop"],
+      ["not-touched", "was left untouched"],
+      ["unknown", "process outcome is unknown"],
+    ])("a staged fork reports %s separately from its leftover session", async (departingProcess, phrase) => {
+      const source = "fork:dev-impl@seat-rig";
+      const stagingCleanup = { state: "leftover", session: "openrig-fork-test-attempt", detail: "tmux cleanup failed" };
+      const warnings = [`The fork is bound. Staging session "${stagingCleanup.session}" could not be cleaned up: ${stagingCleanup.detail}`];
+      const data = { ...HANDOVER_RESULT,
+        source: { mode: "fork", ref: "dev-impl@seat-rig", raw: source },
+        sourceOutcome: { mode: "fork", forkedFrom: "dev-impl@seat-rig", forkId: "captured",
+          claudeFork: { source: "reopened", successor: "stored" } },
+        sideEffects: { ...HANDOVER_RESULT.sideEffects, departingProcess, stagingCleanup }, warnings,
+      };
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const output = await run(data, source);
+        expect(output).toContain(phrase);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(stagingCleanup.session));
+        const { logs } = await captureLogs(async () => {
+          await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(
+            ["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--source", source, "--reason", "review", "--json"]);
+        });
+        expect(JSON.parse(logs.join("\n"))).toMatchObject({ sideEffects: { departingProcess, stagingCleanup } });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+    it.each([
       ["delivered", { startupContextDelivered: true }, undefined],
       ["unconfirmed", { startupContextDelivered: false }, { status: "unconfirmed", reason: "the prompt still looked staged in the input box" }],
     ])("a resumed rebuild (%s packet) doesn't say it started a new or fresh conversation", async (_name, side, restorePacket) => {
@@ -1221,6 +1419,26 @@ describe("rig seat status", () => {
     expect(exitCode).toBeUndefined();
     expect(output).toContain(`The captured startup context (restore packet) was typed and submitted to the successor; ${reason}.`);
     expect(output).not.toContain("restore packet) was delivered");
+  });
+
+  it("first-input handover output separates passing the launch file from submission and consumption", async () => {
+    const deps = makeDeps({ status: 200, data: {
+      ...HANDOVER_RESULT_FRESH,
+      restorePacket: { status: "unconfirmed", reason: "passed at launch", consumption: "unconfirmed",
+        firstInput: { path: "/private/first-input/attempt.txt", submission: "unconfirmed" } },
+      sideEffects: { ...HANDOVER_RESULT_FRESH.sideEffects, startupContextDelivered: false },
+    } }, []);
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--source", "fresh", "--reason", "context-wall"]);
+    });
+    const output = logs.join("\n");
+    expect(exitCode).toBeUndefined();
+    expect(output).toContain("Seat handover complete: dev-impl@seat-rig");
+    expect(output).toContain("passed at launch through /private/first-input/attempt.txt; submission and consumption are unconfirmed");
+    expect(output).toContain("Do not resend the packet or repeat the handover");
+    expect(output).not.toContain("before sending the context again");
+    expect(output).not.toContain("restore packet) was delivered");
+    expect(output).not.toContain("OpenRig delivered no startup context");
   });
 
   it("handover fresh human output says an unconfirmed restore packet was sent, not that nothing was delivered", async () => {
@@ -1653,5 +1871,65 @@ describe("seat request deadlines (#260)", () => {
     const output = await run(deps, argv as string[], 5_000);
     expect(output).toHaveProperty("error");
     expect((output as { error: Error }).error.message).toContain("timed out after 5000ms");
+  });
+  it.each([false, true])("tells the operator where to read the expected occupant generation (nested=%s)", nested => {
+    const program = makeCommand(makeDeps({ status: 200, data: {} }, []));
+    const parent = nested ? program.commands.find(command => command.name() === "seat") : program;
+    const command = parent?.commands.find(command => command.name() === "handover");
+    if (!command) throw new Error("The handover command was not registered");
+    expect(command.helpInformation().replace(/\s+/g, " ")).toContain("rig seat runtime-home <seat> --json");
+  });
+
+  it.each([false, true])("#4265 checked request keeps unknown timeout outcome (recover=%s)", async recover => {
+    vi.useFakeTimers();
+    const { deps, fetchImpl } = slowClient(null, () => Response.json({}));
+    const result = captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig",
+      "--reason", "conditional", "--expect-occupant", "18e2bc3c-4498-49f1-bcdc-174ea8ea624c", ...(recover ? ["--recover"] : []), "--json"]).then(() => undefined));
+    await vi.advanceTimersByTimeAsync(recover ? 60_000 : 120_000);
+    const output = await result;
+    expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "handover_outcome_unknown", status: "unknown" });
+    expect(output.logs.join(" ")).not.toContain("noEffect");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+});
+
+
+describe("#4265 checked handover", () => {
+  const generation = "18e2bc3c-4498-49f1-bcdc-174ea8ea624c";
+  afterEach(() => { vi.restoreAllMocks(); process.exitCode = 0; });
+  it.each([false, true])("both command verbs use only the checked route (top-level=%s)", async top => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "occupant_changed", noEffect: true } }, paths, bodies);
+    await makeCommand(deps).parseAsync(["node", "rig", ...(top ? [] : ["seat"]), "handover", "dev-impl@seat-rig",
+      "--reason", "conditional recovery", "--source", "fork:dev-impl@seat-rig", "--expect-occupant", generation, "--json"]);
+    expect(paths).toEqual(["/api/seat/handover/dev-impl%40seat-rig/checked"]);
+    expect(bodies[0]).toMatchObject({ expectOccupant: generation, source: "fork:dev-impl@seat-rig" });
+    expect(output.mock.calls.flat().join(" ")).toContain('"noEffect": true');
+    expect(process.exitCode).toBe(1);
+  });
+  it.each([false, true])("an older daemon's plain-text 404 is a no-effect refusal without fallback (recover=%s)", async recover => {
+    const paths: string[] = [];
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps: StatusDeps = { lifecycleDeps: mockLifecycleDeps(), clientFactory: url => new DaemonClient(url, {
+      fetchImpl: async url => { paths.push(String(url)); return new Response("404 Not Found", { status: 404 }); },
+    }) };
+    await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--reason", "conditional",
+      "--expect-occupant", generation, ...(recover ? ["--recover"] : []), "--json"]);
+    expect(paths).toHaveLength(1);
+    expect(paths[0]).toContain(`/checked${recover ? "/recover" : ""}`);
+    expect(output.mock.calls.flat().join(" ")).toContain('"code": "occupant_check_unavailable"');
+    expect(output.mock.calls.flat().join(" ")).toContain('"noEffect": true');
+    expect(process.exitCode).toBe(1);
+  });
+  it("recovery carries its expectation on the checked recovery request", async () => {
+    const paths: string[] = [], bodies: unknown[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const deps = makeDeps({ status: 409, data: { ok: false, code: "occupant_changed", noEffect: true } }, paths, bodies);
+    await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--reason", "conditional",
+      "--expect-occupant", generation, "--recover", "--json"]);
+    expect(paths).toEqual(["/api/seat/handover/dev-impl%40seat-rig/checked/recover"]);
+    expect(bodies).toEqual([{ reason: "conditional", expectOccupant: generation }]);
   });
 });

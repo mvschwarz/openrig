@@ -89,6 +89,39 @@ describe("current-file reading through real routes and TUI state", () => {
     expect(draw().lines.join("\n")).toContain("read_unavailable");
     expect(draw().lines.join("\n")).not.toContain("CHANGED ON DISK");
   });
+  it("offers a linked spec reference once and still finds a path in the surrounding prose", async () => {
+    writeFileSync(join(root, "story.yaml"), "summary: Read [notes](<meeting notes/docs/minutes.md>) and docs/agenda.md.");
+    view.dispatch({ type: "jump", section: "specs" }); await refresh();
+    view.dispatch({ type: "filter", text: "story" });
+    const index = computeExplorerRows(view.get(), snap).findIndex(row => row.key === "spec:rig:story");
+    view.dispatch({ type: "select", index });
+    view.dispatch({ type: "activate" }); await refresh();
+    const paths = draw(140, 42).contentTargets.flatMap(({ action }) => action.type === "file-open" ? [action.target.path] : []);
+    expect(paths).toEqual(["story.yaml", "meeting notes/docs/minutes.md", "docs/agenda.md"]);
+  });
+
+  it.each([undefined, "guide"])("leaves links in fenced examples as source text (anchor %s)", async anchor => {
+    writeFileSync(join(root, "outline.md"), [
+      "# Guide", "~~~~markdown", "~~~", "[Example](missing.md)", "~~~~", "```inline``` [Chapter](docs/chapter.md)",
+    ].join("\n"));
+    open({ root: "project", path: "outline.md", anchor }); await refresh();
+    const screen = draw(120, 40);
+    expect(screen.lines.join("\n")).toContain("[Example](missing.md)");
+    const paths = screen.contentTargets.flatMap(({ action }) => action.type === "file-open" ? [action.target.path] : []);
+    expect(paths).toContain("docs/chapter.md");
+    expect(paths).not.toContain("missing.md");
+  });
+
+  it("opens a bracketed Markdown destination with spaces and parentheses", async () => {
+    writeFileSync(join(root, "outline.md"), '[Minutes](<docs/Meeting notes (draft).md#decisions> "Read minutes")');
+    writeFileSync(join(root, "docs/Meeting notes (draft).md"), "# Minutes\n## Decisions\nShipped today.\n");
+    open({ root: "project", path: "outline.md" }); await refresh();
+    const link = draw().contentTargets.find(({ action }) => action.type === "file-open" && action.target.anchor === "decisions");
+    expect(link).toBeDefined();
+    view.dispatch(link!.action); await refresh();
+    expect(draw().lines.join("\n")).toContain("Shipped today.");
+  });
+
   it("resolves links from an internal symlink's actual source, never an unrelated root", async () => {
     open({ root: "project", path: "alias.md", anchor: "second-act" }); await refresh();
     const result = snap.fileRead!.result;

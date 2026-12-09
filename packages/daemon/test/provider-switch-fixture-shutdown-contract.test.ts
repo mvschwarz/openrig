@@ -7,9 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { readProcessTable, type ProcessTableRow } from "../src/domain/process-table.js";
@@ -20,6 +18,7 @@ import { seatRuntimeHome } from "../src/domain/seat-runtime-home.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 interface ProviderLaunchRecord {
   pid: number;
@@ -64,8 +63,7 @@ describe.skipIf(process.platform === "win32")("provider-switch synthetic Claude 
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "provider-switch-shutdown-"));
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     registry = new SessionRegistry(db);
     eventBus = new EventBus(db);

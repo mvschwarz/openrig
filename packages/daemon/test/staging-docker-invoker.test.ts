@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { makeRealStagingDocker } from "./helpers/staging-docker-invoker.js";
 
 /** True once no process with this pid exists (an unreaped zombie still counts as alive, so poll
@@ -148,15 +148,31 @@ describe.skipIf(process.platform === "win32")("makeRealStagingDocker — real pr
   it("step timeout kills each side's process group: no descendant still in either group survives", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "staging-invoker-"));
     const pidFiles = [path.join(dir, "consumer-descendant.pid"), path.join(dir, "producer-descendant.pid")];
+    const realSetTimeout = globalThis.setTimeout;
+    let fireTimeout: (() => void) | undefined;
+    // Only this step's 300 ms timer is held. Startup polling and the real-clock tests keep their clocks.
+    const timeout = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, ms, ...args) => {
+      if (ms !== 300) return realSetTimeout(callback, ms, ...args);
+      const timer = realSetTimeout(callback, 30_000, ...args); // hard stop even if startup never completes
+      fireTimeout = () => { clearTimeout(timer); callback(...args); };
+      return timer;
+    });
+    const trigger = () => { const fire = fireTimeout; fireTimeout = undefined; fire?.(); };
+    const step = shInvoker(300)(["-c", descendantScript(pidFiles[0]!)], ["-c", descendantScript(pidFiles[1]!)]);
     try {
-      const docker = shInvoker(300);
-      const res = await docker(["-c", descendantScript(pidFiles[0]!)], ["-c", descendantScript(pidFiles[1]!)]);
+      await waitForPidFiles(pidFiles);
+      for (const file of pidFiles) process.kill(Number(fs.readFileSync(file, "utf8").trim()), 0);
+      expect(fireTimeout).toBeTypeOf("function");
+      trigger();
+      const res = await step;
       expect(res.code).not.toBe(0);
       expect(res.stderr).toContain("timeout");
-      await waitForPidFiles(pidFiles, 1000);
       expect(await reapSurvivors(pidFiles), "descendants that outlived the step").toEqual([]);
     } finally {
-      await reapSurvivors(pidFiles); // a timeout or an earlier failure must not leak them either
+      trigger(); // also stop both groups if a startup assertion failed
+      await step;
+      timeout.mockRestore();
+      await reapSurvivors(pidFiles);
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

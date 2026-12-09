@@ -181,6 +181,18 @@ describe("native resume probe", () => {
       expect(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "2.1.283", paneContent, claudeResumeIdentityVerified: true }))
         .toMatchObject({ status: "resumed", code: "verified_native_identity" });
     });
+
+    // Claude Code 2.1.330, never signed in, resumed to the conversation its login refusal saved (fixtures/claude-login-resume-2.1.330.md).
+    it.each([
+      ["claude-login-resume-2.1.330.txt", "failed"],
+      ["claude-login-resume-2.1.330-80x24.txt", "failed"],
+      // The refusal is followed by a later turn, so it isn't current: the footer alone proves no login blocker.
+      ["claude-login-resume-later-turn-2.1.330-80x24.txt", "resumed"],
+    ])("reads a 2.1.330 resume that was never signed in: %s", (name, status) => {
+      const paneContent = fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+      expect(assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent })).toMatchObject(status === "failed"
+        ? { status, code: "login_required", loginRefusal: { message: "Not logged in · Please run /login", row: "result" } } : { status });
+    });
   });
   describe("issue116 headerless custom status lines", () => {
     const reportedFooter = "  5h 71% left · weekly 24% left · GPT-6-Astra high · Context 81% left";
@@ -237,6 +249,38 @@ describe("native resume probe", () => {
         codexProcessVerified: true,
       }).status).toBe("resumed");
     });
+    it.each([
+      "• Working (3s • esc to interrupt)\n› Continue\n  Daybreak Blue high · /project · main",
+      "› Continue\n  Daybreak Blue medium · /project/subdir…",
+    ])("recognizes a Daybreak conversation only with foreground process proof", (paneContent) => {
+      const input = { runtime: "codex", paneCommand: "sh", paneContent };
+      expect(assessNativeResumeProbe(input).code).toBe("returned_to_shell");
+      expect(assessNativeResumeProbe({ ...input, codexProcessVerified: true })).toMatchObject({
+        status: "resumed", code: "active_runtime",
+      });
+    });
+
+    it.each([
+      "  Daybreak Blue high · /project\n› codex resume",
+      "› Continue\n  Daybreak Blue high priority · /project",
+      "$ echo 'Daybreak Blue high · /project'",
+    ])("rejects misplaced or quoted Daybreak status text", (paneContent) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).code).toBe("returned_to_shell");
+    });
+
+    it.each([
+      [firstLoginPrompt, "login_required"],
+      [currentUpdatePrompt, "update_gate"],
+      ["Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "trust_gate"],
+      ["Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook_trust_gate"],
+      ["› 1. gpt-8-example\n  2. gpt-8-other", "model_selection_gate"],
+    ])("keeps the current gate authoritative after a Daybreak conversation", (panel, code) => {
+      const paneContent = `› Earlier prompt\n  Daybreak Blue high · /project\n${panel}`;
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).code).toBe(code);
+    });
+
     it("recognizes the issue 1764 warning footer after process verification", () => {
       const paneContent = [
         "› ",
@@ -289,6 +333,18 @@ describe("native resume probe", () => {
         "› 1. Yes, continue",
         "  2. No, quit",
         "› Continue",
+        "  Ready · Context 13% used · anthropic/claude-3.5-sonnet         ⚠ 2 warnings · f2 to view",
+      ].join("\n");
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "zsh", paneContent,
+        codexProcessVerified: true,
+      })).toMatchObject({ status: "resumed", code: "active_runtime" });
+    });
+    it("keeps a draft that repeats the trust option text from hiding a live session", () => {
+      const paneContent = [
+        "Do you trust the contents of this directory?",
+        "› 1. Yes, continue",
+        "  2. No, quit",
+        "› Explain Yes, continue",
         "  Ready · Context 13% used · anthropic/claude-3.5-sonnet         ⚠ 2 warnings · f2 to view",
       ].join("\n");
       expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "zsh", paneContent,

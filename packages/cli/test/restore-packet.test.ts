@@ -499,6 +499,13 @@ describe("M2b runtime-detect", () => {
     expect(detectRuntime(content)).toBe(runtime);
   });
 
+  it("keeps the first record in transcripts saved with a UTF-8 BOM", () => {
+    const codex = '{"type":"session_meta","payload":{"cwd":"/work","id":"session-1"}}';
+    const claude = '{"type":"user","message":{"role":"user","content":"first question"}}';
+    expect(parseCodexJsonl("\uFEFF" + codex)).toEqual(parseCodexJsonl(codex));
+    expect(parseClaudeTranscript("\uFEFF" + claude)).toEqual(parseClaudeTranscript(claude));
+  });
+
   it("returns null when JSONL contains only non-object records", () => {
     expect(detectRuntime('null\nfalse\n7\n"text"\n[]')).toBe(null);
   });

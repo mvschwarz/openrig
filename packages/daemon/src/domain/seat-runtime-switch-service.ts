@@ -12,7 +12,7 @@ import { ulid } from "ulid";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
-import { sessionCommunityHarnessSelect } from "./session-registry.js";
+import { seatRecordedCommunityHarness } from "./session-registry.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import type { RuntimeHint } from "./discovery-types.js";
@@ -21,10 +21,10 @@ import type { EventBus } from "./event-bus.js";
 import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { QueueRepository } from "./queue-repository.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import type { RuntimeAdapter } from "./runtime-adapter.js";
+import type { RuntimeAdapter, PreparedInput } from "./runtime-adapter.js";
 import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
-import type { PersistedEvent } from "./types.js";
+import type { Node, PersistedEvent } from "./types.js";
 import { SeatStatusService } from "./seat-status-service.js";
 import { SeatLifecycleService } from "./seat-lifecycle-service.js";
 import { SuccessorSessionLauncher } from "./successor-session-launcher.js";
@@ -37,7 +37,7 @@ import { clearCodexMemberPermissions } from "./codex-member-permissions.js";
 import { validateNativePermissionSelection, type NativePermissionSelection } from "./native-permission-selection.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
 import { validateResumeToken } from "./resume-token-validation.js";
-import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
+import { launchAttemptAt, readLaunchResult, usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { SnapshotCapture } from "./snapshot-capture.js";
 import { SnapshotRepository } from "./snapshot-repository.js";
 import { CheckpointStore } from "./checkpoint-store.js";
@@ -45,9 +45,11 @@ import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
 import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
 import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
+import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
+import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
 
 /**
  * Slice 16: switch one live seat between Codex and Claude Code, successor first (the
@@ -136,9 +138,14 @@ export interface RuntimeSwitchPlan {
   warnings: string[];
 }
 
+type RuntimeSwitchPermissionCheck =
+  | { mode: string; status: "offered" }
+  | { mode: string; status: "not_offered"; blocker: { code: "claude_permission_mode_not_offered"; message: string } }
+  | { mode?: string; status: "unverified"; blocker: { code: "claude_permission_mode_unverified"; message: string } };
+
 export type SetRuntimeResult =
   | RuntimeSwitchRefusal
-  | ({ ok: true; dryRun: true; changed: true } & RuntimeSwitchPlan)
+  | ({ ok: true; dryRun: true; changed: true; permissionCheck?: RuntimeSwitchPermissionCheck } & RuntimeSwitchPlan)
   /** The seat already runs that runtime and no settings were given: nothing to do. */
   | ({ ok: true; dryRun: boolean; changed: false } & Pick<RuntimeSwitchPlan, "seat" | "from" | "to">)
   | ({ ok: true; dryRun: false; changed: true; switchId: string; generation: string; previousGeneration: string;
@@ -154,20 +161,19 @@ interface SwitchRow {
   committed_at: string | null; outcome: string | null; attention: string | null; deadline_at: string; created_at: string;
 }
 
+/** #3870: a committed switch's interim outcome once the seat's session holds the successor's seat-folder values. */
+const SEAT_FOLDER_ENV_COPIED = "committed: the seat's tmux session holds the successor's seat-folder values";
+
 /** What to do about a seat with no pane to switch. */
 const NO_PANE = "it has no bound tmux pane";
 
-/** The community harness a seat was launched for, from its bound session's retained selection. Null when it has none,
- *  or when the schema predates that column.
+/** The community harness a seat was launched for: the newest session selection that records one (#4047: a newer row
+ *  without it doesn't hide it). Null when it has none, or when the schema predates that column.
  *
  *  Ordered by creation, not `updated_at`: a session row has no `updated_at` column (migration 002 creates it with
  *  `created_at` only), so ordering by it threw and the catch below turned every community seat into "no selection". */
 function seatCommunityHarnessSelect(db: Database.Database, nodeId: string): string | null {
-  try {
-    const row = db.prepare(`SELECT ${sessionCommunityHarnessSelect(db)} AS app FROM sessions s
-      WHERE s.node_id = ? ORDER BY s.created_at DESC, s.id DESC LIMIT 1`).get(nodeId) as { app?: string | null } | undefined;
-    return row?.app ?? null;
-  } catch { return null; }
+  try { return seatRecordedCommunityHarness(db, nodeId); } catch { return null; }
 }
 const NO_PANE_GUIDANCE = "If the seat is stopped, start it first, then switch it. If it has never started, there's nothing to switch: "
   + "declare the other runtime for this member in its rig spec and bring the team up again from that spec. That makes a new "
@@ -181,7 +187,7 @@ const COSTS = [
   "A second process runs on the target's account until cutover.",
   "Messages sent to the seat while it switches are held, not typed; rig send says the seat is switching and until when, and they need sending again afterwards.",
   "A failed switch can leave the target runtime's prepared files (its seat storage and projections).",
-  "Codex, Claude Code and Pi runtime switches; single-pane seats only.",
+  "Single-pane seats support Codex, Claude Code, Pi, OMP RPC (omp) and the native OMP UI (omp-tui).",
 ];
 
 const PI_ACCOUNT_COSTS = [
@@ -219,10 +225,13 @@ export class SeatRuntimeSwitchService {
   async setRuntime(input: SetRuntimeInput): Promise<SetRuntimeResult> {
     const refuse = (code: string, message: string, guidance?: string): RuntimeSwitchRefusal => ({ ok: false, code, message, ...(guidance ? { guidance } : {}) });
     // A built-in runtime, or a community harness whose installed preset defines it. Anything else is a typo, not a target.
-    if (input.runtime !== "codex" && input.runtime !== "claude-code" && input.runtime !== "pi" && !isCommunityHarnessRuntime(input.runtime)) {
-      return refuse("invalid_runtime_settings", "Choose --runtime codex, --runtime claude-code, --runtime pi, or the name of an installed community harness (rig community-harness list).");
+    if (input.runtime !== "codex" && input.runtime !== "claude-code" && input.runtime !== "pi" && input.runtime !== "omp" && input.runtime !== "omp-tui" && !isCommunityHarnessRuntime(input.runtime)) {
+      return refuse("invalid_runtime_settings", "Choose --runtime codex, --runtime claude-code, --runtime pi, --runtime omp, --runtime omp-tui, or the name of an installed community harness (rig community-harness list).");
     }
     const target: SwitchRuntime = input.runtime;
+    if ((target === "omp" || target === "omp-tui") && (input.accountHome !== undefined || input.accountToken !== undefined || input.clearAccountHome)) {
+      return refuse("invalid_runtime_settings", "OMP uses its isolated seat home and provider credentials; account-home switching is not supported.");
+    }
     if (input.clearAccountHome !== undefined && typeof input.clearAccountHome !== "boolean") return refuse("invalid_runtime_settings", "clearAccountHome must be true or false.");
     if (input.clearAccountHome && (input.accountHome !== undefined || input.accountToken !== undefined)) return refuse("invalid_runtime_settings", "Choose either an account home/token or clearAccountHome, not both.");
     if (input.accountHome !== undefined) {
@@ -279,8 +288,8 @@ export class SeatRuntimeSwitchService {
     const sourceRuntime: string = node.runtime ?? "";
     const sourceIsCommunity = !!sourceRuntime && isCommunityHarnessRuntime(sourceRuntime)
       && communityHarnessOf(seatCommunityHarnessSelect(db, node.id), sourceRuntime) !== null;
-    if (!sourceIsCommunity && sourceRuntime !== "codex" && sourceRuntime !== "claude-code" && sourceRuntime !== "pi") {
-      return refuse("runtime_switch_unsupported", `${seatRef} runs ${node.runtime ?? "an unknown runtime"}; only Codex, Claude Code, Pi and community-harness seats can change runtime.`);
+    if (!sourceIsCommunity && sourceRuntime !== "codex" && sourceRuntime !== "claude-code" && sourceRuntime !== "pi" && sourceRuntime !== "omp" && sourceRuntime !== "omp-tui") {
+      return refuse("runtime_switch_unsupported", `${seatRef} runs ${node.runtime ?? "an unknown runtime"}; only Codex, Claude Code, Pi, OMP and community-harness seats can change runtime.`);
     }
     if (node.runtime === "pi" && target === "claude-code") {
       try {
@@ -385,9 +394,58 @@ export class SeatRuntimeSwitchService {
       notRun: materials.notRun.map((command) => `startup slash command not run by a switch: ${command}`),
       warnings: materials.warnings,
     };
-    if (input.dryRun) return { ok: true, dryRun: true, changed: true, ...plan };
+    const changesPiRuntime = target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui");
+    const accountBinding = {
+      // Explicit nulls make adapters resolve target defaults without reading a legacy source token.
+      ...(changesPiRuntime ? { accountHome: null, accountToken: null } : {}),
+      ...(input.accountHome !== undefined ? { accountHome: input.accountHome, accountToken: input.accountToken ?? null }
+        : input.clearAccountHome || node.accountHome ? { accountHome: null, ...(node.accountHome ? { accountToken: null } : {}) } : {}),
+    };
+    if (input.dryRun) {
+      const permissionCheck = target === "claude-code"
+        ? await this.previewClaudePermission(node, sourceRuntime, selection, materials.settings.codexConfigProfile.value, accountBinding.accountHome)
+        : undefined;
+      return { ok: true, dryRun: true, changed: true, ...plan, ...(permissionCheck ? { permissionCheck } : {}) };
+    }
     return this.execute({ input: { ...input, reason }, node, seatRef, sessionName: sessionName!, predecessorPane: binding!.tmuxPane!,
-      predecessorGeneration: predecessorGeneration!, target, materials, selection, plan, restorePolicy: running[0]!.restorePolicy ?? node.restorePolicy ?? null });
+      predecessorGeneration: predecessorGeneration!, target, materials, selection, plan, accountBinding, changesPiRuntime });
+  }
+
+  private launchPermission(node: Pick<Node, "id" | "rigId">, target: SwitchRuntime, override: ReturnType<NativePermissionStore["launchOverride"]>) {
+    const { rigRepo } = this.deps;
+    const policyPosture = rigRepo.getNodePolicyProvenance(node.id)?.launchPosture ?? rigRepo.getRigPolicyProvenance(node.rigId)?.launchPosture ?? "floor";
+    const posture = override.launchPosture ?? policyPosture;
+    // Codex has no auto mode; it launches at the floor, as its permission resolution says.
+    const launchPosture = posture === "auto" && target === "codex" ? "floor" : posture;
+    const permissionMode = override.permissionMode ?? (posture === "auto" && target === "claude-code" ? "auto" : undefined);
+    return { launchPosture, permissionMode };
+  }
+
+  private async previewClaudePermission(node: Pick<Node, "id" | "rigId">, sourceRuntime: string,
+    selection: NativePermissionSelection | null, codexProfile: string | null, accountHome?: string | null): Promise<RuntimeSwitchPermissionCheck | undefined> {
+    let mode: string | undefined;
+    let modes: string[] | null | undefined;
+    try {
+      const override = new NativePermissionStore(this.deps.db).launchOverride(node.id, "claude-code", { selection, codexProfile });
+      mode = this.launchPermission(node, "claude-code", override).permissionMode;
+      if (mode === undefined) return undefined;
+      const launch = this.deps.runtimeAdapters?.["claude-code"]?.claudeManagedLaunch;
+      modes = await launch?.runtimeSwitchPermissionModes(node.id, sourceRuntime, accountHome);
+    } catch { /* A preview remains available when capability discovery fails. */ }
+
+    if (mode === undefined || !modes) {
+      return { ...(mode === undefined ? {} : { mode }), status: "unverified", blocker: {
+        code: "claude_permission_mode_unverified",
+        message: mode === undefined ? "Could not verify the Claude permission mode for the successor."
+          : `Could not verify whether the successor's installed Claude offers permission mode '${mode}'.`,
+      } };
+    }
+    try {
+      validateNativePermissionSelection("claude-code", mode, modes);
+      return { mode, status: "offered" };
+    } catch (error) {
+      return { mode, status: "not_offered", blocker: { code: "claude_permission_mode_not_offered", message: (error as Error).message } };
+    }
   }
 
   /** The staged successor's confirmation: only that switch's reserved generation, at the seat it names. */
@@ -411,11 +469,11 @@ export class SeatRuntimeSwitchService {
   private async execute(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; seatRef: string; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan; restorePolicy: string | null;
+    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
+    accountBinding: { accountHome?: string | null; accountToken?: ClaudeSeatTokenRef | null }; changesPiRuntime: boolean;
   }): Promise<SetRuntimeResult> {
     const { db, rigRepo, sessionRegistry, tmuxAdapter: tmux } = this.deps;
-    const { node, sessionName, target, materials } = ctx;
-    const changesPiRuntime = target !== node.runtime && (target === "pi" || node.runtime === "pi");
+    const { node, sessionName, target, materials, changesPiRuntime } = ctx;
     const failed = (message: string, guidance?: string): RuntimeSwitchRefusal => ({ ok: false, code: "runtime_switch_failed", committed: false, message,
       guidance: guidance ?? `${ctx.seatRef} is unchanged on ${node.runtime}. Correct the cause and try again.` });
     // Refuse unreadable target settings before an active switch can hold sends to the current occupant.
@@ -464,11 +522,7 @@ export class SeatRuntimeSwitchService {
     };
 
     // 1. The successor, on the target runtime, beside the predecessor.
-    const policyPosture = rigRepo.getNodePolicyProvenance(node.id)?.launchPosture ?? rigRepo.getRigPolicyProvenance(node.rigId)?.launchPosture ?? "floor";
-    const posture = override.launchPosture ?? policyPosture;
-    // Codex has no auto mode; it launches at the floor, as its permission resolution says.
-    const launchPosture = posture === "auto" && target === "codex" ? "floor" : posture;
-    const permissionMode = override.permissionMode ?? (posture === "auto" && target === "claude-code" ? "auto" : undefined);
+    const { launchPosture, permissionMode } = this.launchPermission(node, target, override);
     const targetNode = { id: node.id, runtime: target };
     const corePluginDir = seatCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
     const codexCorePluginDir = seatCodexCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
@@ -515,11 +569,8 @@ export class SeatRuntimeSwitchService {
           ? retireSeatCoreSkillCopies(materials.seatSkills, corePluginDir, { namesKept: false }) : [];
         return materials.prepare(binding, adapter).then((notes) => [...coreCopyNotes, ...notes]);
       },
-        binding: { ...materials.bindingAdditions(),
-          // Explicit nulls make adapters resolve target defaults without reading a legacy source token.
-          ...(changesPiRuntime ? { accountHome: null, accountToken: null } : {}),
-          ...(ctx.input.accountHome !== undefined ? { accountHome: ctx.input.accountHome, accountToken: ctx.input.accountToken ?? null }
-          : ctx.input.clearAccountHome || node.accountHome ? { accountHome: null, ...(node.accountHome ? { accountToken: null } : {}) } : {}), runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration } } },
+        binding: { ...materials.bindingAdditions(), ...ctx.accountBinding,
+          runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration } } },
     });
     stagedLimits = launch.processLimits;
     if (!launch.ok) {
@@ -554,10 +605,7 @@ export class SeatRuntimeSwitchService {
     const claudeSuccessor = target === "claude-code";
     const drawnPane = successorPane;
     if (claudeSuccessor && drawnPane) await waitForClaudeInputBox(() => tmux.capturePaneScreen(drawnPane), this.sleep);
-    const typed = await tmux.sendText(row.staging_session, packet);
-    if (!typed.ok) return abandon(`The handover couldn't be typed to the successor: ${typed.message}.`);
-    await this.sleep(200);
-    const entered = await tmux.sendKeys(row.staging_session, ["Enter"]);
+    const entered = await this.sendRuntimeInput(row.staging_session, packet, target);
     if (!entered.ok) return abandon(`The handover couldn't be submitted to the successor: ${entered.message}.`);
     if (claudeSuccessor) await this.submitStagedHandover(row.staging_session, packet);
 
@@ -586,7 +634,8 @@ export class SeatRuntimeSwitchService {
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
       committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, appliedLaunch: launch.appliedLaunch,
-        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null });
+        launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null,
+        ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_failed");
       const back = await tmux.swapRuntimeSwitchPanes({ nodeId: node.id, stagingSession: row.staging_session, canonicalSession: sessionName,
@@ -620,9 +669,13 @@ export class SeatRuntimeSwitchService {
   private commit(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan; restorePolicy: string | null;
+    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
+    /** #4551: the community launch's result file when its launcher hadn't reported within the launch wait. */
+    launchResultFile?: string;
+    /** The handover packet carried an earlier-session recap. */
+    packetHasRecap?: boolean;
   }) {
     const { db, rigRepo, sessionRegistry, eventBus } = this.deps;
     const { node, materials, target } = ctx;
@@ -646,26 +699,30 @@ export class SeatRuntimeSwitchService {
           target === "pi" && node.runtime === "pi" && ctx.input.effort === undefined ? readSeatEffort(db, node.id)?.choice ?? null : null, materials.settings.advisor.value, materials.settings.codexConfigProfile.value,
           ...(spec ? [spec.name, spec.version, spec.hash, spec.restorePolicy] : []), ctx.sessionName, at, node.id);
       db.prepare("UPDATE nodes SET account_home = ?, claude_token_ref = CASE WHEN ? THEN ? ELSE claude_token_ref END WHERE id = ?")
-        .run(ctx.input.accountHome ?? null, ctx.input.accountHome !== undefined || node.accountHome || (target !== node.runtime && (target === "pi" || node.runtime === "pi")) ? 1 : 0,
+        .run(ctx.input.accountHome ?? null, ctx.input.accountHome !== undefined || node.accountHome || (target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui")) ? 1 : 0,
           ctx.input.accountToken ? JSON.stringify(ctx.input.accountToken) : null, node.id);
       new NativePermissionStore(db).write(node.id, ctx.selection, ctx.input.requestedBy?.trim() || ctx.sessionName, ctx.input.reason);
       // One explicit Codex choice: the switch's mode replaces the seat's envelope here, and the event says so.
       const replaced = target === "codex" && ctx.selection ? clearCodexMemberPermissions(db, node.id) : undefined;
       db.prepare(`INSERT OR REPLACE INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)`)
-        .run(node.id, JSON.stringify(materials.plan.entries.map((e) => ({ category: e.category, effectiveId: e.effectiveId, sourceSpec: e.sourceSpec, sourcePath: e.sourcePath,
-          resourcePath: e.resourcePath, absolutePath: e.absolutePath, resourceType: e.resourceType, mergeStrategy: e.mergeStrategy, target: e.target }))),
+        .run(node.id, JSON.stringify(materials.plan.entries.map(savedProjectionEntry)),
           JSON.stringify(materials.files), JSON.stringify(materials.actions), target);
       db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status NOT IN ('superseded', 'detached', 'exited')").run(node.id);
       db.prepare("UPDATE bindings SET tmux_pane = ?, tmux_window = NULL, updated_at = datetime('now') WHERE node_id = ?").run(ctx.successorPane, node.id);
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
-      db.prepare("UPDATE sessions SET origin = 'launched', restore_policy = ? WHERE id = ?").run(ctx.restorePolicy, successor.id);
+      db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+      // A new runtime is a fresh native session (migration 210). A commit comes only after the successor confirmed the
+      // handover packet it was asked to read, so a recap in that packet was consumed.
+      sessionRegistry.setContinuity(successor.id, "fresh");
+      sessionRegistry.setRecap(successor.id, ctx.packetHasRecap ? "consumed" : "none");
       // A successor on a community harness keeps that fact on its session, as a fresh launch and a restore both record it:
       // without it a relaunch or restore can't resolve the harness, and switching back is refused.
       if (isCommunityHarnessRuntime(target)) {
         const found = loadCommunityHarnessPreset(target);
         sessionRegistry.recordCommunityHarnessSelection(successor.id, target,
-          found.ok ? (found.preset.protocol === "pi-rpc" ? "pi-rpc" : found.preset.runner) : undefined);
+          found.ok ? (found.preset.protocol === "pi-rpc" ? "pi-rpc" : found.preset.runner) : undefined, found.ok ? found.preset.activityHooks : undefined);
+        if (ctx.launchResultFile) sessionRegistry.recordLaunchResultFile(successor.id, ctx.launchResultFile);
       }
       // The successor was launched in the seat's saved folder (stageSuccessor's node.cwd).
       sessionRegistry.recordLaunchedCwd(successor.id, node.cwd);
@@ -684,12 +741,18 @@ export class SeatRuntimeSwitchService {
         const token = communityToken ?? (isCommunityHarnessRuntime(target) ? null : validateResumeToken(target, nativeId));
         if (token?.ok) sessionRegistry.updateResumeToken(successor.id, token.resumeType, token.token, hookedToken ? "hook" : "scrape");
       }
+      // #4551: a launcher that names its conversation at its first prompt (the handover) may have written its record after
+      // the launch wait but before the confirmation. Read that attempt now, so the snapshot below carries it.
+      if (ctx.launchResultFile) {
+        const late = readLaunchResult(launchAttemptAt(ctx.launchResultFile), target);
+        if (late.ok) sessionRegistry.fillLauncherReportedToken(successor.id, `community:${target}`, late.nativeRef);
+      }
       const observations = new AppliedLaunchObservationStore(db);
       observations.invalidateGeneration(ctx.predecessorGeneration);
       if (ctx.appliedLaunch) observations.recordGeneration(ctx.successorGeneration, ctx.appliedLaunch);
       // The claims stay with the seat: moved to the successor before ordinary invalidation could release them.
       claimsMoved = this.deps.queueRepo?.transferClaimsByGeneration(ctx.predecessorGeneration, ctx.successorGeneration,
-        `moved: the seat's runtime switch ${ctx.id} (${node.runtime} → ${target}) committed; the claim is the successor's`) ?? 0;
+        `moved: the seat's runtime switch ${ctx.id} (${node.runtime} → ${target}) committed; the claim is the successor's`, ctx.sessionName) ?? 0;
       this.deps.occupantInvalidator?.invalidateRetiringOccupant({ retiringSessionName: ctx.sessionName, successorSessionName: ctx.sessionName,
         retiringGeneration: ctx.predecessorGeneration });
       db.prepare("UPDATE discovered_sessions SET status = 'vanished', claimed_node_id = NULL WHERE claimed_node_id = ?").run(node.id);
@@ -734,11 +797,33 @@ export class SeatRuntimeSwitchService {
     }
   }
 
+  /** A tmux paste is not proof the OMP composer has received it. */
+  private async sendRuntimeInput(session: string, text: string, runtime: string): Promise<{ ok: boolean; message?: string }> {
+    let received: PreparedInput | undefined;
+    let submitting = false;
+    try {
+      if (runtime === "omp-tui") {
+        const adapter = this.deps.runtimeAdapters?.["omp-tui"];
+        if (!adapter?.prepareInput) throw new Error("OMP input acknowledgement unavailable; no text was sent.");
+        received = adapter.prepareInput(session, text);
+      }
+      const pasted = await this.deps.tmuxAdapter.sendText(session, text);
+      if (!pasted.ok) return pasted;
+      if (received) await received();
+      else await this.sleep(200);
+      submitting = true;
+      return await this.deps.tmuxAdapter.sendKeys(session, ["Enter"]);
+    } catch (error) {
+      return { ok: false, message: `${(error as Error).message} ${submitting ? "Submission was not confirmed" : "Enter was withheld"}; inspect staged input before retrying.` };
+    } finally { received?.cancel?.(); }
+  }
+
   /** After the commit: retire the predecessor (in the staging session), carry the successor's runtime on the seat's
    *  session, and tell the successor it holds the seat. Idempotent enough for recovery to call again. */
   private async finishCommitted(row: Pick<SwitchRow, "id" | "node_id" | "canonical_session" | "staging_session" | "to_runtime" | "from_runtime" | "successor_generation">): Promise<{ ok: true } | { ok: false; message: string }> {
     const { db, tmuxAdapter: tmux } = this.deps;
     const problems: string[] = [];
+    const folderWarning = await this.successorFolderEnvNote(row);
     const retired = await this.retireStaging(row.staging_session, row.node_id, "Predecessor", row.from_runtime);
     if (!retired.ok) problems.push(`the ${row.from_runtime} predecessor couldn't be retired (${retired.message})`);
     const env = await tmux.setRuntimeSwitchEnvironment(row.canonical_session, row.to_runtime, row.successor_generation);
@@ -748,19 +833,59 @@ export class SeatRuntimeSwitchService {
       // Held messages are never replayed, so the activation tells the successor of them, as a started seat is told (#2431).
       const held = heldMessagesNotice(db, row.node_id, row.canonical_session);
       const text = `OpenRig: runtime switch ${row.id} committed. You now hold ${row.canonical_session} on ${row.to_runtime}; the ${row.from_runtime} occupant has retired. Carry on from the handover: the seat's queue rows and claims are yours.${held ? ` ${held}` : ""}`;
-      const typed = await tmux.sendText(row.canonical_session, text);
-      const entered = typed.ok ? (await this.sleep(200), await tmux.sendKeys(row.canonical_session, ["Enter"])) : typed;
+      const entered = await this.sendRuntimeInput(row.canonical_session, text, row.to_runtime);
       if (!entered.ok) problems.push(`the activation message couldn't be delivered (${entered.message})`);
     }
     const at = this.now().toISOString();
     if (problems.length === 0) {
       db.prepare("UPDATE seat_runtime_switches SET phase = 'finished', outcome = ?, attention = NULL, updated_at = ? WHERE id = ? AND committed_at IS NOT NULL")
-        .run(`committed: the seat runs ${row.to_runtime}; the ${row.from_runtime} predecessor retired`, at, row.id);
+        .run(`committed: the seat runs ${row.to_runtime}; the ${row.from_runtime} predecessor retired${folderWarning ? `. ${folderWarning}` : ""}`, at, row.id);
       return { ok: true };
     }
-    const message = `${problems.join("; ")}.`;
+    // The folder note rides along without being a problem: a recovery may skip that step once the staging session is gone.
+    const message = `${problems.join("; ")}.${folderWarning ? ` ${folderWarning}` : ""}`;
     db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at, row.id);
     return { ok: false, message };
+  }
+
+  /** #3870: copy the successor's seat-folder values to the seat's session, and return the note the finish reports, if any.
+   *  Runs before the staging session is retired, so its values can still be read. A copy that worked is recorded in the
+   *  row's outcome until the finish replaces it, so a later finish that finds the staging session gone (a recovery) knows
+   *  it was done. When it's gone, the note is the failure an earlier attempt noted in the attention, nothing after a
+   *  recorded copy, and otherwise that the copy couldn't be confirmed: the predecessor may have exited, taking the staging
+   *  session with it, before any finish ran (the daemon was down). Never a refusal or a hold. */
+  private async successorFolderEnvNote(row: Pick<SwitchRow, "id" | "canonical_session" | "staging_session">): Promise<string | undefined> {
+    const db = this.deps.db;
+    const folder = await this.recordSuccessorFolderEnv(row);
+    if (folder.ran) {
+      db.prepare("UPDATE seat_runtime_switches SET outcome = ?, updated_at = ? WHERE id = ?")
+        .run(folder.warning ? null : SEAT_FOLDER_ENV_COPIED, this.now().toISOString(), row.id);
+      return folder.warning;
+    }
+    const earlier = db.prepare("SELECT attention, outcome FROM seat_runtime_switches WHERE id = ?").get(row.id) as
+      { attention: string | null; outcome: string | null } | undefined;
+    const noted = seatFolderEnvWarningIn(earlier?.attention);
+    if (noted) return noted;
+    if (earlier?.outcome === SEAT_FOLDER_ENV_COPIED) return undefined;
+    return `Could not confirm that tmux session "${row.canonical_session}" holds the successor's seat-folder values: the staging `
+      + "session was already gone. A later restart in place or a new pane in that session may start with an earlier launch's folder.";
+  }
+
+  /** The seat's session takes the successor's seat-folder values, so a later bare respawn (a Codex restart in place) or a
+   *  new pane there doesn't start from the predecessor's folder. The values are the ones the staging launch used, read
+   *  from the staging session, whose environment its launch set (it holds the predecessor's pane only after the
+   *  exchange). A name the successor didn't get is unset. `ran` is false when the staging session is gone. */
+  private async recordSuccessorFolderEnv(row: Pick<SwitchRow, "canonical_session" | "staging_session">): Promise<{ ran: boolean; warning?: string }> {
+    const tmux = this.deps.tmuxAdapter;
+    const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
+    if (probe.state === "absent") return { ran: false };
+    const values: Record<string, string | undefined> = {};
+    try {
+      for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await tmux.getSessionEnv(row.staging_session, name);
+    } catch {
+      return { ran: true, warning: seatFolderEnvWarning(row.canonical_session, SEAT_FOLDER_ENV_NAMES) };
+    }
+    return { ran: true, warning: seatFolderEnvWarning(row.canonical_session, await recordSeatFolderEnvInSession(tmux, row.canonical_session, values)) };
   }
 
   /** Terminate and remove a staging session this switch created (holding either the uncommitted successor or, after the
@@ -801,7 +926,10 @@ export class SeatRuntimeSwitchService {
       for (const grant of pending) grants.revoke({ grantId: grant.grantId }, "interrupted_cutover_abandoned");
     }
     const at = () => this.now().toISOString();
-    const stuck = (message: string) => {
+    const stuck = (problem: string) => {
+      // #3870: a folder note an earlier finish left stays, since a later finish may no longer be able to redo that update.
+      const folderNote = seatFolderEnvWarningIn(row.attention);
+      const message = folderNote && !problem.includes(folderNote) ? `${problem} ${folderNote}` : problem;
       db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at(), row.id);
       return { ok: false as const, code: "runtime_switch_pending", message, switchId: row.id };
     };

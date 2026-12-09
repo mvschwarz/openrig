@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest";
 import http from "node:http";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "../src/long-request-fetch.js";
@@ -8,6 +8,7 @@ import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "../src/long-request-fet
 describe("a request allowed 300 s or more", () => {
   let server: http.Server;
   let baseUrl: string;
+  afterEach(() => { vi.unstubAllEnvs(); });
   const seen: Array<{ method?: string; path?: string; session?: string; body: string }> = [];
 
   beforeAll(async () => {
@@ -93,11 +94,25 @@ describe("a request allowed 300 s or more", () => {
     }
   });
 
+  // An attempt gets whatever is left of the call's deadline, so its own timer ends when the deadline does, and its message
+  // names that deadline too. It named the time left when the attempt began, never the deadline asked for (148ms on a macOS
+  // run of the test above), and which of the two timers fired first decided what the person read.
+  it("an attempt's own timeout names the call's deadline, not the time left when the attempt began", async () => {
+    for (const client of [new DaemonClient(baseUrl), new DaemonClient(baseUrl, { fetchImpl: nodeHttpFetch })]) {
+      const attempt = vi.spyOn(client as unknown as { fetchAttempt: (...args: unknown[]) => Promise<Response> }, "fetchAttempt");
+      await client.post("/stall", {}, { timeoutMs: 150 }).catch(() => undefined);
+      expect(attempt.mock.calls.map((call) => (call[3] as { timeoutMessage: string }).timeoutMessage))
+        .toEqual([expect.stringContaining("timed out after 150ms")]);
+    }
+  });
+
   it("refuses a body it can't send, rather than sending none", async () => {
     await expect(nodeHttpFetch(`${baseUrl}/empty`, { method: "POST", body: new Uint8Array([1, 2]) })).rejects.toThrow(TypeError);
   });
 
   it("a refused connection keeps its code, so it reads as not connected", async () => {
+    // One attempt: this checks the error's code, not the retry's jittered waits against a real refused port.
+    vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
     const closed = http.createServer();
     await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
     const port = (closed.address() as { port: number }).port;

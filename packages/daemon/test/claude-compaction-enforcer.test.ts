@@ -14,9 +14,6 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vites
 import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { reportRestoreDeliveryFailure, settleCompactionNotices } from "../src/domain/compaction-restore-notice.js";
@@ -28,6 +25,7 @@ import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, uti
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 const fixtureHomes: string[] = [];
 // The home these tests pass explicitly (and assert in prompt text). A fixed path such as
 // /tmp/openrig-test-home accumulates files across runs and fails when that path is a file,
@@ -223,6 +221,35 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  // #4084: Claude Code collapses a long one-line paste to a count-less label that draft-aware delivery won't submit
+  // when it is drawn late (#3462). Each managed request is sent as lines; the /compact command stays one line.
+  it("sends the preparation, restore and audit requests as lines and keeps /compact on one line", async () => {
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport, {
+      dedupWindowMs: 60_000,
+      postCompactRestoreCooldownMs: 0,
+      openrigHome: TEST_HOME,
+    });
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const tick = (usedPercentage: number) => enforcer.maybeAutoCompact({
+      sessionName: "claude-seat@rig", runtime: "claude-code", usedPercentage, transcriptPath: "/tmp/claude.jsonl" });
+    expect(await tick(90)).toEqual({ triggered: true });
+    now += 30_000;
+    expect(await tick(95)).toEqual({ triggered: true });
+    for (let i = 0; i < 3; i++) expect(await tick(20)).toEqual({ triggered: true });
+    const sent = send.mock.calls.map(call => String(call[1]));
+    const preparation = sent.find(text => text.includes("OpenRig automatic compaction preparation"))!;
+    const restore = sent.find(text => text.includes("restoring this Claude session after compaction"))!;
+    const audit = sent.find(text => text.includes("Now audit your compaction restore"))!;
+    const compact = sent.find(text => text.startsWith("/compact"))!;
+    for (const request of [preparation, restore, audit]) {
+      expect(request.split("\n").length).toBeGreaterThan(1);
+      expect(request).not.toMatch(/\n\s*\n/);
+    }
+    expect(compact).not.toContain("\n");
+  });
+
   it("HG-4: repeated high usage stays suppressed until usage drops below threshold and re-arms after post-compact compliance prompt", async () => {
     const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
     const { transport, send } = makeSessionTransport();
@@ -306,7 +333,7 @@ describe("ClaudeCompactionEnforcer", () => {
   });
 
   it.each([false, true])("resolves the same restore notice only after all owed stages, even without a usage sample (cancel=%s)", async (cancel) => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     try {
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
       const { transport } = makeSessionTransport();
@@ -362,7 +389,7 @@ describe("ClaudeCompactionEnforcer", () => {
     const seat = "claude-seat@rig";
     const settled = () => new Promise(resolve => setImmediate(resolve));
     async function withQueue(opts: Record<string, unknown> = {}) {
-      const db = createDb(); migrate(db, ALL_MIGRATIONS);
+      const db = createAllMigrationsTestDb();
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
       const ended = vi.fn(async (end: CompactionDebtEnded) => settleCompactionNotices(queue, end));
       const { transport } = makeSessionTransport();

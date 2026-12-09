@@ -13,7 +13,7 @@
 // packages/daemon/test/hosts-registry-parity.test.ts, the same discipline as
 // the scope-audit CLI/daemon twins.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { getDefaultOpenRigPath } from "../../openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "../session-name.js";
@@ -32,6 +32,12 @@ export interface SshHostEntry {
   transport: "ssh";
   target: string;
   user?: string;
+  /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `target`. */
+  queue_delivery?: "pull";
+  /** #3269: `rig queue pull` on this side pulls the queue rows the host at `target` staged for this one. */
+  queue_pull?: true;
+  /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
+  queue_pull_as?: string;
   notes?: string;
 }
 
@@ -43,18 +49,62 @@ export interface HttpHostEntry {
   url: string;
   bearer_env?: string;
   bearer_file?: string;
+  /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
+   *  service token), read at call time and sent on every request to `url`, never to another origin. */
+  headers_file?: string;
+  /** Not a hosts.yaml field: a reverse host projected as http (registryVia) names the only headers its channel carries from
+   *  headers_file, so another name in that file is left out with a warning when read, rather than dropped on the way unsaid
+   *  (readHostHeaders). */
+  headers_carried?: readonly string[];
+  /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
+  queue_delivery?: "pull";
   notes?: string;
 }
 
 export type HostEntry = SshHostEntry | HttpHostEntry;
 
+/** A host that receives queue rows by pulling them (#3269): no address, because it is never called. */
+export interface PullReceiverEntry {
+  id: string;
+  /** The observed self-id of the receiving host (the join key). See SshHostEntry.hostId. */
+  hostId?: string;
+  queue_delivery: "pull";
+  notes?: string;
+}
+
+/** Any entry hosts.yaml holds: a transport entry or an address-less pull receiver. */
+export type RegistryEntry = HostEntry | PullReceiverEntry | ReverseHostEntry;
+
+/** A machine with no route in that dials THIS daemon and holds a channel (reverse-channel.ts). Never called, so no address. Its
+ *  bearer is the pairing token: what the machine presents when it dials, and what this daemon sends with each request over the
+ *  channel. Kept out of `hosts`, as pull receivers are, so no transport consumer ever sees an entry it cannot call; reverse-channel.ts
+ *  projects them in at their reserved address. The CLI's twin (packages/cli/src/host-registry.ts) holds the same shape. */
+export interface ReverseHostEntry {
+  id: string;
+  hostId?: string;
+  transport: "reverse";
+  bearer_env?: string;
+  bearer_file?: string;
+  /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
+  headers_file?: string;
+  notes?: string;
+}
+
 export interface HostRegistry {
   hosts: HostEntry[];
+  /** `transport: reverse` entries, in file order. */
+  reverseHosts?: ReverseHostEntry[];
+  /** #3269: address-less `queue_delivery: pull` entries, in file order. Kept out of `hosts` so no
+   *  transport consumer ever sees an entry it cannot call. The validator always sets it; optional so
+   *  a registry literal of transport entries alone still type-checks. */
+  pullReceivers?: PullReceiverEntry[];
 }
 
 export type HostRegistryLoadResult =
   | { ok: true; registry: HostRegistry }
-  | { ok: false; error: string };
+  /** `missing` is set only when the file is known to be absent (ENOENT): this machine declares no hosts. Any other
+   *  failure (permission, a read or parse error, an invalid entry) leaves it unset, so the registry's state is unknown. */
+  | { ok: false; error: string; missing?: true };
 
 export type HostResolution =
   | { ok: true; host: HostEntry }
@@ -69,6 +119,12 @@ export const RESERVED_HOST_IDS = new Set(["kernel", "host", "local", ...VIRTUAL_
 
 const KNOWN_TRANSPORTS = new Set(["ssh", "http"]);
 
+/** #3269: the address keys a pull receiver refuses: it is never called, so an address belongs on an ssh or http entry. */
+const PULL_RECEIVER_ADDRESS_FIELDS = ["target", "url", "user", "bearer_env", "bearer_file"] as const;
+
+/** #3269: the pull runs over ssh, so only an ssh entry may opt into pulling from its host. */
+const SSH_ONLY_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+
 export function defaultHostRegistryPath(): string {
   return getDefaultOpenRigPath("hosts.yaml");
 }
@@ -79,7 +135,8 @@ export function loadHostRegistry(path: string = defaultHostRegistryPath()): Host
   if (!existsSync(path)) {
     return {
       ok: false,
-      error: `host registry not found at ${path}. Create it with a 'hosts:' array; transport: ssh (target + user) or http (url; optional bearer_env or bearer_file — omit both for a tokenless daemon).`,
+      error: `host registry not found at ${path}. Create it with a 'hosts:' array; transport: ssh (target + user) or http (url; optional bearer_env or bearer_file — omit both for a tokenless daemon), or no transport with queue_delivery: pull for a host that receives queue rows by pull.`,
+      ...(registryFileMissing(path) ? { missing: true as const } : {}),
     };
   }
   let raw: string;
@@ -97,6 +154,17 @@ export function loadHostRegistry(path: string = defaultHostRegistryPath()): Host
   return validateHostRegistry(parsed, path);
 }
 
+/** `existsSync` is false for any failed check, a permission error included; only ENOENT on the path itself says the
+ *  file is absent. A dangling link or an unreadable directory isn't proof, so it reads as unknown. */
+function registryFileMissing(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
 export function validateHostRegistry(parsed: unknown, sourcePath: string): HostRegistryLoadResult {
   if (parsed === null || typeof parsed !== "object") {
     return { ok: false, error: `host registry at ${sourcePath} must be a YAML object with a 'hosts' array` };
@@ -109,6 +177,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
   const seenIds = new Set<string>();
   const validated: HostEntry[] = [];
+  const pullReceivers: PullReceiverEntry[] = [];
+  const reverseHosts: ReverseHostEntry[] = [];
   for (let i = 0; i < hosts.length; i++) {
     const raw = hosts[i];
     const prefix = `host registry at ${sourcePath}: hosts[${i}]`;
@@ -139,11 +209,19 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       };
     }
     seenIds.add(id);
+    // #3269: `queue_delivery: pull` stages this host's queue rows here for it to pull. With no
+    // transport the entry is a pull receiver: no address, because nothing ever calls it.
+    const queueDelivery = entry["queue_delivery"];
+    if (queueDelivery !== undefined && queueDelivery !== "pull") {
+      return { ok: false, error: `${prefix}.queue_delivery: optional, but if present must be "pull" (got ${JSON.stringify(queueDelivery)})` };
+    }
     const transport = entry["transport"];
-    if (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport)) {
+    const isPullReceiver = transport === undefined && queueDelivery === "pull";
+    const isReverse = transport === "reverse";
+    if (!isPullReceiver && !isReverse && (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport))) {
       return {
         ok: false,
-        error: `${prefix}.transport: must be one of ${[...KNOWN_TRANSPORTS].sort().join(", ")} (got ${JSON.stringify(transport)})`,
+        error: `${prefix}.transport: must be one of ${[...KNOWN_TRANSPORTS].sort().join(", ")} (got ${JSON.stringify(transport)})${transport === undefined ? "; a host that receives queue rows by pull has no transport and sets queue_delivery: pull instead" : ""}`,
       };
     }
     const notes = entry["notes"];
@@ -171,7 +249,60 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
-    if (transport === "ssh") {
+    if (isReverse) {
+      // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: a reverse host dials this daemon and is never called, so it takes no ${key}` };
+        }
+      }
+      const bearerEnv = entry["bearer_env"];
+      const bearerFile = entry["bearer_file"];
+      if ((bearerEnv === undefined) === (bearerFile === undefined)) {
+        return { ok: false, error: `${prefix}: a reverse host needs exactly one of bearer_env or bearer_file (the credential it presents when it dials in)` };
+      }
+      const value = bearerEnv ?? bearerFile;
+      if (typeof value !== "string" || value.trim() === "") {
+        return { ok: false, error: `${prefix}.${bearerEnv !== undefined ? "bearer_env" : "bearer_file"}: must be a non-empty string` };
+      }
+      // Extra headers for the requests this home sends it over its channel (a door in front of that machine's daemon, which admits a
+      // request carrying its Openrig-Door-Pass): the file is read per request, as for an http host; never an address.
+      const reverseHeadersFile = entry["headers_file"];
+      if (reverseHeadersFile !== undefined && (typeof reverseHeadersFile !== "string" || reverseHeadersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
+      reverseHosts.push({
+        id,
+        ...(hostId !== undefined ? { hostId: hostId as string } : {}),
+        transport: "reverse",
+        ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
+        ...(reverseHeadersFile !== undefined ? { headers_file: reverseHeadersFile as string } : {}),
+        ...(notes !== undefined ? { notes: notes as string } : {}),
+      });
+      continue;
+    }
+    if (isPullReceiver) {
+      for (const key of PULL_RECEIVER_ADDRESS_FIELDS) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: a pull receiver (queue_delivery: pull, no transport) has no address, because it is never called. An address belongs on an ssh or http entry.` };
+        }
+      }
+    }
+    if (transport !== "ssh") {
+      for (const key of SSH_ONLY_QUEUE_FIELDS) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: only an ssh entry can pull queue rows from its host (the pull runs over ssh)` };
+        }
+      }
+    }
+    if (isPullReceiver) {
+      pullReceivers.push({
+        id,
+        ...(hostId !== undefined ? { hostId: hostId as string } : {}),
+        queue_delivery: "pull",
+        ...(notes !== undefined ? { notes: notes as string } : {}),
+      });
+    } else if (transport === "ssh") {
       const target = entry["target"];
       if (typeof target !== "string" || target.trim() === "") {
         return { ok: false, error: `${prefix}.target: required non-empty string (an ssh target)` };
@@ -180,12 +311,42 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (user !== undefined && (typeof user !== "string" || user.trim() === "")) {
         return { ok: false, error: `${prefix}.user: optional, but if present must be a non-empty string` };
       }
+      // `queue_pull: false` says the same as no key, so it is dropped rather than written back.
+      const queuePull = entry["queue_pull"];
+      if (queuePull !== undefined && typeof queuePull !== "boolean") {
+        return { ok: false, error: `${prefix}.queue_pull: optional, but if present must be true or false` };
+      }
+      // queue_pull_as names this host on the sender, so it earns the same rules as a host id.
+      const queuePullAs = entry["queue_pull_as"];
+      if (queuePullAs !== undefined) {
+        if (queuePull !== true) {
+          return { ok: false, error: `${prefix}.queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)` };
+        }
+        if (typeof queuePullAs !== "string" || queuePullAs.trim() === "") {
+          return { ok: false, error: `${prefix}.queue_pull_as: optional, but if present must be a non-empty string` };
+        }
+        if (RESERVED_HOST_IDS.has(queuePullAs)) {
+          return {
+            ok: false,
+            error: `${prefix}.queue_pull_as: '${queuePullAs}' is a reserved host id (reserved set: ${[...RESERVED_HOST_IDS].sort().join(", ")}). It names this host as a pull receiver, so it can never be one of these.`,
+          };
+        }
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(queuePullAs)) {
+          return {
+            ok: false,
+            error: `${prefix}.queue_pull_as: '${queuePullAs}' is not a valid host id. Allowed: letters, digits, dot, underscore, dash (starting with a letter or digit).`,
+          };
+        }
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
         transport: "ssh",
         target,
         ...(user !== undefined ? { user: user as string } : {}),
+        ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
+        ...(queuePull === true ? { queue_pull: true as const } : {}),
+        ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {
@@ -209,6 +370,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (hasFile && (typeof bearerFile !== "string" || bearerFile.trim() === "")) {
         return { ok: false, error: `${prefix}.bearer_file: must be a non-empty file path` };
       }
+      const headersFile = entry["headers_file"];
+      if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -216,11 +381,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         url: url as string,
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
+        ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
+        ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     }
   }
-  return { ok: true, registry: { hosts: validated } };
+  return { ok: true, registry: { hosts: validated, pullReceivers, ...(reverseHosts.length > 0 ? { reverseHosts } : {}) } };
 }
 
 /** Resolve a host id for placement. Unknown id names the requested id and
@@ -252,6 +419,37 @@ export function resolveHost(
     ok: false,
     error: `unknown host id '${id}'.${idsHint}`,
   };
+}
+
+/** #3269: true for an address-less pull receiver, false for an ssh or http entry. */
+export function isPullReceiverEntry(entry: RegistryEntry): entry is PullReceiverEntry {
+  return !("transport" in entry);
+}
+
+/** True for a `transport: reverse` entry. */
+export function isReverseEntry(entry: RegistryEntry): entry is ReverseHostEntry {
+  return "transport" in entry && entry.transport === "reverse";
+}
+
+/** #3269: every entry in the order a rewrite writes it back: transport entries, then pull receivers. */
+export function allRegistryEntries(registry: HostRegistry): RegistryEntry[] {
+  // Reverse entries too, so a rewrite (`rig host add/edit/remove`) keeps them and an id they hold is taken.
+  return [...registry.hosts, ...(registry.pullReceivers ?? []), ...(registry.reverseHosts ?? [])];
+}
+
+/** #3269: the registry entry a queue destination host token names when that host receives queue rows by pull.
+ *  Matches id, then hostId, across pull receivers and hosts with queue_delivery: "pull". null when the token
+ *  names no such entry (an ordinary entry or an unknown id). */
+export function resolvePullReceiver(
+  registry: HostRegistry,
+  token: string,
+): { id: string; hostId?: string; entry: PullReceiverEntry | HostEntry } | null {
+  // resolveHost's order: an `id` match across every entry before any join key. The first match decides,
+  // so a token that names an ordinary entry stays that entry's and is never staged for a pull.
+  const all = allRegistryEntries(registry);
+  const match = all.find((e) => e.id === token) ?? all.find((e) => e.hostId === token);
+  if (!match || isReverseEntry(match) || match.queue_delivery !== "pull") return null;
+  return { id: match.id, ...(match.hostId !== undefined ? { hostId: match.hostId } : {}), entry: match };
 }
 
 /** FR-4: placement requires a transport that can carry remote-up. v0 that is

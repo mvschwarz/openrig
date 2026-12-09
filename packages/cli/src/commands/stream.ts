@@ -1,11 +1,13 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonResponseError, DaemonTimeoutError } from "../client.js";
+import { DaemonClient, DaemonResponseError, DaemonTimeoutError, openRigUrlHeaders, openRigUrlRedirectProblem } from "../client.js";
+import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { streamOutcome } from "./stream-outcome.js";
+import { reportProseInputError, resolveProseInput } from "../prose-input.js";
 
 /**
  * `rig stream` — coordination primitive L1 commands (PL-004 Phase A).
@@ -120,7 +122,8 @@ export function streamCommand(depsOverride?: StreamDeps): Command {
     .command("emit")
     .description("Append a stream item")
     .requiredOption("--source <session>", "Source session (e.g. dev-build@starter)")
-    .requiredOption("--body <text>", "Stream item body")
+    .option("--body <text>", "Stream item body (this or --body-file is required)")
+    .option("--body-file <path>", "Read the stream item body from a file path (use - for stdin; mutually exclusive with --body). The file's text is never parsed by a shell")
     .option("--hint-destination <session>", "Hint at intended destination seat (the queue worker routes by this hint)")
     .option("--hint-type <type>", "Hint type (e.g. review, handoff, idea)")
     .option("--hint-urgency <urgency>", "Hint urgency (routine, urgent, critical)")
@@ -136,7 +139,8 @@ gets an intake row for each item, which wakes it, or a note on its intake row st
 To keep emits passive: rig config set stream.intake off`)
     .action(async (opts: {
       source: string;
-      body: string;
+      body?: string;
+      bodyFile?: string;
       hintDestination?: string;
       hintType?: string;
       hintUrgency?: string;
@@ -146,6 +150,21 @@ To keep emits passive: rig config set stream.intake off`)
       id?: string;
       json?: boolean;
     }) => {
+      let body: string | undefined;
+      try {
+        body = await resolveProseInput({ inline: opts.body, file: opts.bodyFile }, { inline: "--body", file: "--body-file", noun: "body" });
+      } catch (err) {
+        reportProseInputError(err, Boolean(opts.json));
+        return;
+      }
+      if (body === undefined) {
+        reportProseInputError(Object.assign(new Error("--body or --body-file is required."), {
+          code: "body_required",
+          fact: "Neither --body nor --body-file was passed, so there is nothing to emit.",
+          consequence: "The command did not run; the daemon was not contacted.",
+          action: "Pass the body with --body <text> or --body-file <path|->." }), Boolean(opts.json));
+        return;
+      }
       const deps = getDeps();
       const tags = opts.hintTags ? opts.hintTags.split(",").map((s) => s.trim()).filter(Boolean) : null;
       await withClient(deps, async (client) => {
@@ -153,7 +172,7 @@ To keep emits passive: rig config set stream.intake off`)
         const res = await client.post<Record<string, unknown>>("/api/stream/emit", {
           streamItemId: opts.id,
           sourceSession: opts.source,
-          body: opts.body,
+          body,
           ...(opts.format ? { format: opts.format } : {}),
           hintDestination: opts.hintDestination ?? null,
           hintType: opts.hintType ?? null,
@@ -182,6 +201,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--limit <n>", "Result limit", "100")
     .option("--after <sortKey>", "Cursor pagination — return items after this sort key")
     .option("--include-archived", "Include archived items")
+    .option("--metadata-only", "List metadata without bodies or excerpts (requires a supporting daemon)")
     .option("--json", "JSON output for agents")
     .action(async (opts: {
       source?: string;
@@ -192,6 +212,7 @@ To keep emits passive: rig config set stream.intake off`)
       limit: string;
       after?: string;
       includeArchived?: boolean;
+      metadataOnly?: boolean;
       json?: boolean;
     }) => {
       const deps = getDeps();
@@ -205,8 +226,21 @@ To keep emits passive: rig config set stream.intake off`)
       if (opts.after) params.set("afterSortKey", opts.after);
       if (opts.includeArchived) params.set("includeArchived", "true");
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>(`/api/stream/list?${params.toString()}`);
-        printResult(opts.json ?? false, res.data, res.status);
+        // Do not send an unknown query flag to /list: older daemons ignore it and return bodies.
+        const path = opts.metadataOnly ? "/api/stream/list/metadata" : "/api/stream/list";
+        const unsupported = () => printResult(opts.json ?? false, {
+          error: "stream_metadata_unsupported",
+          message: "This daemon does not support metadata-only stream lists. Upgrade the daemon; no observation bodies were requested.",
+        }, 400);
+        try {
+          const res = await client.get<unknown>(`${path}?${params.toString()}`);
+          if (opts.metadataOnly && res.status === 404) return unsupported();
+          printResult(opts.json ?? false, res.data, res.status);
+        } catch (error) {
+          // Some older daemons return a plain-text 404, which the JSON client rejects.
+          if (opts.metadataOnly && error instanceof DaemonResponseError && error.status === 404) return unsupported();
+          throw error;
+        }
       });
     });
 
@@ -218,11 +252,16 @@ To keep emits passive: rig config set stream.intake off`)
       const deps = getDeps();
       await withClient(deps, async (client) => {
         try {
+          // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
+          const door = openRigUrlHeaders(client.baseUrl);
+          const redirect = redirectWithHeaders(door, undefined);
           const res = await (deps.fetchImpl ?? fetch)(`${client.baseUrl}/api/stream/sse`, {
-            headers: { Accept: "text/event-stream" },
+            headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
           });
           if (!res.ok) {
-            console.error(`Watch failed (HTTP ${res.status})`);
+            void res.body?.cancel().catch(() => {});
+            const redirected = openRigUrlRedirectProblem(door, res.status);
+            console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
             process.exitCode = res.status >= 500 ? 2 : 1;
             return;
           }

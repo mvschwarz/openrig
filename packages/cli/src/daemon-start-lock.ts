@@ -2,6 +2,66 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { BearerChecks } from "@openrig/daemon/bind-plan";
+
+/** Read-only observation of the existing JSON-lines startup reservation. */
+export interface StartReservationObservation {
+  pid?: number;
+  since?: string;
+  host?: string;
+  port?: number;
+  liveness: "alive" | "dead" | "unknown";
+}
+
+/** Shared with daemon status: prefer the launcher, then the child, unless positively dead.
+ * A partial/unreadable reservation is unknown; reading it never archives or releases it. */
+export function observeStartReservation(deps: {
+  home: string;
+  readFile: (file: string) => string | null;
+  processLiveness: (pid: number) => StartReservationObservation["liveness"];
+  /** This boot's ID. A reservation recording another boot's ID is from before a reboot: `rig daemon start` archives
+   *  it whatever its PIDs say, since they may now name unrelated processes, so it is no pending start. */
+  bootId?: string;
+}): StartReservationObservation | undefined {
+  let raw: string | null;
+  try { raw = deps.readFile(path.join(deps.home, "daemon-start.lock")); }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : { liveness: "unknown" };
+  }
+  if (raw === null) return undefined;
+  let launcherPid: number | undefined;
+  let childPid: number | undefined;
+  let incomplete = false;
+  let recordedBoot: string | undefined;
+  const result: StartReservationObservation = { liveness: "unknown" };
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line) as Record<string, unknown>;
+      const validPid = (pid: unknown): pid is number => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
+      if (validPid(rec.launcherPid)) launcherPid = rec.launcherPid;
+      if (validPid(rec.childPid)) childPid = rec.childPid;
+      if (typeof rec.startedAt === "string") result.since = rec.startedAt;
+      if (typeof rec.bootId === "string" && rec.bootId) recordedBoot = rec.bootId;
+      if (typeof rec.host === "string") result.host = rec.host;
+      if (typeof rec.port === "number" && Number.isInteger(rec.port) && rec.port > 0 && rec.port <= 65535) result.port = rec.port;
+    } catch { incomplete = true; /* retain earlier evidence, but a missing child may still be live */ }
+  }
+  // The start's recorded-boot-ID branch: every line readable, a start time and a recorded PID.
+  const earlierBoot = deps.bootId !== undefined && recordedBoot !== undefined && recordedBoot !== deps.bootId
+    && !incomplete && Number.isFinite(Date.parse(result.since ?? "")) && (launcherPid !== undefined || childPid !== undefined);
+  if (earlierBoot) return { ...result, liveness: "dead" };
+  const pids = [launcherPid, childPid].filter((pid): pid is number => pid !== undefined);
+  for (const pid of pids) {
+    let liveness: StartReservationObservation["liveness"];
+    try { liveness = deps.processLiveness(pid); } catch { liveness = "unknown"; }
+    if (liveness !== "dead") return { ...result, pid, liveness };
+  }
+  // The launcher can die after spawning but before recording its child. As with stale-lock
+  // takeover, only a complete launcher-and-child pair can establish that the start is gone.
+  return { ...result, liveness: launcherPid !== undefined && childPid !== undefined && !incomplete ? "dead" : "unknown" };
+}
+import { readWindowsProcessStartToken } from "@openrig/daemon/windows-launch";
 
 /** #3315 — what the child record carries so a later stop can confirm the reservation still names that process. */
 export interface ReservedChildIdentity {
@@ -12,6 +72,12 @@ export interface ReservedChildIdentity {
   /** Where the child was told to listen (the launch's health endpoint). */
   host: string;
   port: number;
+  /** The database the child was told to open (OPENRIG_DB), so a later start can publish this launch. Absent on
+   *  reservations an older CLI wrote. */
+  db?: string;
+  /** #4181: what each bearer check has in the environment the child was given, never a token, so a later start that
+   *  publishes this launch records them, not its own. Absent on reservations an older CLI wrote. */
+  bearerChecks?: BearerChecks;
 }
 
 export interface DaemonStartLock {
@@ -124,7 +190,7 @@ export function currentBootId(): string | undefined {
 
 /** Archives an abandoned reservation (see `acquireDaemonStartLock`) and returns the archive's path: one from an
  * earlier boot, or one from this boot whose recorded launcher and child are both positively dead in this shell's
- * pid namespace. Anything unreadable stays where it is, and so does one naming a PID that isn't positively dead.
+ * pid namespace. Incomplete records need earlier-boot evidence; a read failure or unknown boot keeps the reservation.
  * One launch wins, through `claimAndArchive`. */
 function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undefined {
   let text: string;
@@ -144,6 +210,9 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
     fs.closeSync(fd);
   }
   const pids: number[] = [];
+  let incomplete = false;
+  let namesCurrentBoot = false;
+  let hasCurrentStart = false;
   let startedAtMs = Number.NaN;
   let lockBootId: string | undefined;
   let hasLauncher = false;
@@ -157,20 +226,41 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
     try {
       record = JSON.parse(line);
     } catch {
-      return undefined;
+      incomplete = true;
+      continue;
+    }
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      incomplete = true;
+      continue;
     }
     if (validPid(record.launcherPid)) { pids.push(record.launcherPid); hasLauncher = true; }
     if (validPid(record.childPid)) { pids.push(record.childPid); hasChild = true; }
-    if (typeof record.startedAt === "string") startedAtMs = Date.parse(record.startedAt);
-    if (typeof record.bootId === "string" && record.bootId) lockBootId = record.bootId;
+    if (typeof record.startedAt === "string") {
+      const at = Date.parse(record.startedAt);
+      if (Number.isFinite(at)) {
+        startedAtMs = at;
+        if (Number.isFinite(stale.bootedAtMs) && at >= stale.bootedAtMs) hasCurrentStart = true;
+      } else incomplete = true;
+    }
+    if (typeof record.bootId === "string" && record.bootId) {
+      lockBootId = record.bootId;
+      if (record.bootId === stale.bootId) namesCurrentBoot = true;
+    }
     if (typeof record.pidNamespace === "string" && record.pidNamespace) recordedNamespace = record.pidNamespace;
     if (record.retainedBy !== undefined) retainedByStop = true;
   }
-  if (!Number.isFinite(startedAtMs) || pids.length === 0) return undefined;
+  incomplete ||= !Number.isFinite(startedAtMs) || pids.length === 0;
   const allDead = (): boolean => pids.every((pid) => stale.processLiveness(pid) === "dead");
-  const earlierBoot = lockBootId && stale.bootId
-    ? lockBootId !== stale.bootId
-    : Math.max(startedAtMs, inspected.mtimeMs) < stale.bootedAtMs && allDead();
+  const earlierBoot = incomplete
+    ? !namesCurrentBoot && !hasCurrentStart && (lockBootId && stale.bootId
+      ? lockBootId !== stale.bootId
+      : Number.isFinite(stale.bootedAtMs)
+        && Math.max(Number.isFinite(startedAtMs) ? startedAtMs : inspected.mtimeMs, inspected.mtimeMs) < stale.bootedAtMs
+        && (pids.length === 0 || allDead()))
+    : lockBootId && stale.bootId
+      ? lockBootId !== stale.bootId
+      : Math.max(startedAtMs, inspected.mtimeMs) < stale.bootedAtMs && allDead();
+  if (incomplete && !earlierBoot) return undefined;
   if (!earlierBoot) {
     // This boot: only a launch whose launcher and recorded child are both positively gone, numbered in this shell's
     // pid namespace, and that no stop retained. A pending or unknown child keeps today's refusal.
@@ -178,9 +268,9 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
     if (retainedByStop || !(hasLauncher && hasChild && sameNamespace && allDead())) return undefined;
   }
   stale.afterInspect?.();
-  const stamp = new Date(startedAtMs).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const stamp = new Date(Number.isFinite(startedAtMs) ? startedAtMs : inspected.mtimeMs).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const target = `${file}.abandoned-${stamp}-${inspected.ino}`;
-  if (!claimAndArchive(file, inspected, text, target)) return undefined;
+  if (!claimAndArchive(file, inspected, text, target, undefined, incomplete)) return undefined;
   if (!earlierBoot) {
     // Say that a start archived it, and why: the reservation itself only records the launch.
     try {
@@ -199,8 +289,10 @@ function archiveIfAbandoned(file: string, stale: StaleLockCheck): string | undef
  * claim to append it, so none lands between this check and the move) keeps the reservation
  * where it is. While the claim exists no other remover can remove `file`, so the winner never removes another
  * launch's lock, whichever archive name each would use. The claim goes once the move is done. A remover that dies
- * holding the claim leaves it, and later removals of that inode refuse until it's cleared by hand. */
-function claimAndArchive(file: string, inspected: fs.Stats, text: string, target: string): boolean {
+ * holding the claim leaves it, and later removals of that inode refuse until it's cleared by hand.
+ * `underClaim` runs after the content check and before the move, still under the claim: a start finishing this launch
+ * publishes there. When it throws, nothing moves and its error is the caller's. */
+function claimAndArchive(file: string, inspected: fs.Stats, text: string, target: string, underClaim?: () => void, sameMtime = false): boolean {
   const claim = `${file}.claim-${inspected.ino}`;
   try {
     fs.linkSync(file, claim);
@@ -208,14 +300,31 @@ function claimAndArchive(file: string, inspected: fs.Stats, text: string, target
     return false;
   }
   try {
-    const claimed = fs.statSync(claim);
-    if (claimed.dev !== inspected.dev || claimed.ino !== inspected.ino) return false;
-    if (fs.readFileSync(claim, "utf8") !== text) return false;
-    fs.linkSync(file, target);
-    fs.unlinkSync(file);
-    return true;
-  } catch {
-    return false;
+    try {
+      const claimed = fs.statSync(claim);
+      if (claimed.dev !== inspected.dev || claimed.ino !== inspected.ino) return false;
+      // An incomplete reservation can use mtime as its boot evidence; a touch invalidates that observation too.
+      if (sameMtime && claimed.mtimeMs !== inspected.mtimeMs) return false;
+      if (fs.readFileSync(claim, "utf8") !== text) return false;
+    } catch {
+      return false;
+    }
+    underClaim?.();
+    try {
+      try {
+        fs.linkSync(file, target);
+      } catch (error) {
+        if (code(error) !== "EEXIST") throw error;
+        // A previous attempt may have linked the archive but failed to unlink the reservation.
+        // Resume that move only for the same inode, never another archive or a symlink to this file.
+        const archived = fs.lstatSync(target);
+        if (archived.dev !== inspected.dev || archived.ino !== inspected.ino) return false;
+      }
+      fs.unlinkSync(file);
+      return true;
+    } catch {
+      return false;
+    }
   } finally {
     try { fs.unlinkSync(claim); } catch { /* already gone */ }
   }
@@ -331,7 +440,7 @@ export function processStartToken(pid: number): string | undefined {
       const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
       return ticks && /^\d+$/.test(ticks) ? `linux:${ticks}` : undefined;
     }
-    if (process.platform === "win32") return undefined;
+    if (process.platform === "win32") return readWindowsProcessStartToken(pid);
     const start = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { ...process.env, LC_ALL: "C" } })
       .trim().replace(/\s+/g, " ");
     return start ? `lstart:${start}` : undefined;
@@ -345,6 +454,20 @@ export function processStartToken(pid: number): string | undefined {
  *  replaces an existing name, and only the winner removes the old name, so a concurrent stop or a reservation that
  *  changed meanwhile is left alone. Returns the archive's path, or undefined when nothing was released. */
 export function archiveSpentReservation(file: string, expected: string): string | undefined {
+  return archiveExpected(file, expected, "stopped");
+}
+
+/** A later `rig daemon start` finishes a start that ended pending (its child became ready after the deadline): only
+ *  while the reservation still holds exactly `expected`, under the removers' claim on its inode, `publish` writes or
+ *  confirms that launch's daemon.json, and then the reservation is archived as `<file>.finished-<inode>`. Returns the
+ *  archive's path, or undefined when the reservation stayed: it changed, another operation holds its claim, or it
+ *  couldn't be moved (the caller knows whether `publish` ran). An error from `publish` reaches the caller, and nothing
+ *  moves. */
+export function finishStartReservation(file: string, expected: string, publish: () => void): string | undefined {
+  return archiveExpected(file, expected, "finished", publish);
+}
+
+function archiveExpected(file: string, expected: string, kind: "stopped" | "finished", underClaim?: () => void): string | undefined {
   let fd: number;
   try {
     fd = fs.openSync(file, "r");
@@ -362,7 +485,7 @@ export function archiveSpentReservation(file: string, expected: string): string 
     fs.closeSync(fd);
   }
   if (text !== expected) return undefined;
-  const target = `${file}.stopped-${inspected.ino}`;
+  const target = `${file}.${kind}-${inspected.ino}`;
   // Left for the operator when the claim or the move fails; the caller warns that the reservation was not released.
-  return claimAndArchive(file, inspected, text, target) ? target : undefined;
+  return claimAndArchive(file, inspected, text, target, underClaim) ? target : undefined;
 }

@@ -31,8 +31,8 @@ export function blockedConnectionGuidance(
   const blocked = `This machine blocked the connection (${code}), so the daemon may still be running.`;
   if (env.CODEX_SANDBOX_NETWORK_DISABLED === "1") {
     return {
-      consequence: `${blocked} This shell runs in a Codex sandbox with network access off, which blocks the local OpenRig daemon (#275). The seat cannot change its own sandbox.`,
-      action: `Do not start another daemon. Tell the user this seat cannot reach OpenRig from its sandbox; whether it gets network access is their choice. See ${guide}.`,
+      consequence: `${blocked} This shell runs in a Codex sandbox with network access off, which blocks the local OpenRig daemon (#275). This session can't lift its own sandbox; only the user can, for one command or for the session.`,
+      action: `Do not start another daemon. Tell the user this session cannot reach OpenRig from its sandbox; whether it runs this outside the sandbox or gets network access is their choice. See ${guide}.`,
     };
   }
   return {
@@ -48,7 +48,8 @@ export function blockedConnectionGuidance(
  *  itself. Pure: `exists` is injected. */
 export function resolveOfflineHelpPath(baseDir: string, exists: (p: string) => boolean): string | undefined {
   const bundled = path.resolve(baseDir, "../daemon/docs/reference/help.md");
-  const installed = path.resolve(baseDir).split(path.sep).includes("node_modules");
+  const installed = path.resolve(baseDir).split(path.sep)
+    .some(part => (process.platform === "win32" ? part.toLowerCase() : part) === "node_modules");
   const candidates = installed ? [bundled] : [path.resolve(baseDir, "../../../docs/reference/help.md"), bundled];
   return candidates.find((candidate) => exists(candidate));
 }

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import { createServer } from "node:net";
@@ -21,6 +22,8 @@ import {
   daemonNotRunningError,
   printDaemonNotRunning,
   daemonStatusGuard,
+  bearerChecksPhrase,
+  statusBearerChecks,
   STATE_FILE,
   LOG_FILE,
   OPENRIG_DIR,
@@ -454,6 +457,33 @@ describe("Daemon Lifecycle", () => {
     expect(state.startedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
+  // `rig daemon start --port 0` gave the child port 0 and probed :0, so it never saw its own child ready and kept the
+  // start reservation, while the child listened on a port nothing recorded.
+  it("start: port 0 uses one free port for the child, the readiness probe and daemon.json", async () => {
+    const pickFreePort = vi.fn(async () => 41234);
+    const deps = startableDeps({ pickFreePort });
+    const result = await startDaemon({ port: 0, db: "test.sqlite" }, deps);
+
+    expect(pickFreePort).toHaveBeenCalledWith("127.0.0.1");
+    const [, , opts] = (deps.spawn as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(opts.env.OPENRIG_PORT).toBe("41234");
+    expect(deps.fetch).toHaveBeenCalledWith("http://127.0.0.1:41234/healthz");
+    expect((deps.fetch as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[0])).not.toContainEqual(expect.stringContaining(":0/"));
+    expect(result.port).toBe(41234);
+    expect(writtenState(deps).port).toBe(41234);
+  });
+
+  it("start: port 0 without an injected picker gets a free port from the OS", async () => {
+    const deps = startableDeps();
+    const result = await startDaemon({ port: 0, db: "test.sqlite" }, deps);
+
+    expect(result.port).toBeGreaterThan(0);
+    const [, , opts] = (deps.spawn as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(opts.env.OPENRIG_PORT).toBe(String(result.port));
+    expect(deps.fetch).toHaveBeenCalledWith(`http://127.0.0.1:${result.port}/healthz`);
+    expect(writtenState(deps).port).toBe(result.port);
+  });
+
   // Test 4: start already running -> error
   it("start: already running -> throws error", async () => {
     const deps = mockDeps({
@@ -507,6 +537,19 @@ describe("Daemon Lifecycle", () => {
     expect(deps.writeFile).not.toHaveBeenCalled();
     expect(deps.openForAppend).not.toHaveBeenCalled();
     expect(deps.kill).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["resets the connection", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })],
+    ["is blocked", Object.assign(new Error("connect EPERM"), { code: "EPERM" })],
+  ])("start: a no-state probe that %s on an occupied port refuses before any initialization", async (_case, failure) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const deps = mockDeps({ fetch: vi.fn(async () => { throw failure; }), isPortOccupied: vi.fn(async () => true) });
+    const outcome = await startDaemon({ port: 17433, host: "127.0.0.2" }, deps).catch((error) => error as Error);
+    expect((outcome as Error).message).toMatch(/EADDRINUSE.*port 17433/);
+    expect(deps.isPortOccupied).toHaveBeenCalledWith("127.0.0.2", 17433);
+    expect(deps.spawn).not.toHaveBeenCalled();
+    expect(deps.openForAppend).not.toHaveBeenCalled();
   });
 
   it("start: an immediate connection refusal does not bind-probe the port", async () => {
@@ -1151,12 +1194,11 @@ describe("Daemon Lifecycle", () => {
 
     tailLogs(deps, { follow: true });
 
-    // Should spawn tail -f on the log file
+    // The installed Node runtime runs the bundled log follower (src/log-tail.ts) without a Unix tail dependency.
     expect(spawnFn).toHaveBeenCalledOnce();
     const [cmd, args] = spawnFn.mock.calls[0]!;
-    expect(cmd).toBe("tail");
-    expect(args).toContain("-f");
-    expect(args).toContain(LOG_FILE);
+    expect(cmd).toBe(process.execPath);
+    expect(args).toEqual([fileURLToPath(new URL("../src/log-tail.js", import.meta.url)), LOG_FILE, "--follow"]);
   });
 
   // Test 17: pid alive + healthz failure -> running with healthy=false, daemon.json preserved
@@ -1662,6 +1704,10 @@ describe("startDaemon env sanitization", () => {
 });
 
 describe("buildDaemonEnv", () => {
+  it("tells the child this launcher publishes daemon.json, so the daemon doesn't publish its own (#4101)", () => {
+    expect(buildDaemonEnv({}, { port: 7433, db: "/tmp/test.db" })["OPENRIG_DAEMON_STATE_BY_LAUNCHER"]).toBe("1");
+  });
+
   it("preserves only CODEX_HOME because it is topology/config-root state", () => {
     const result = buildDaemonEnv({
       CODEX_HOME: "/Users/tester/.codex-custom",
@@ -3119,6 +3165,19 @@ describe("#3315 — archiveSpentReservation", () => {
   beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), "spent-reservation-")); });
   afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
+  it.each(["same inode", "other file", "symlink"])("resumes a partial stop archive only for the same inode: %s", (kind) => {
+    const file = path.join(home, "daemon-start.lock");
+    const raw = "a\nb\n";
+    fs.writeFileSync(file, raw);
+    const archive = `${file}.stopped-${fs.statSync(file).ino}`;
+    if (kind === "same inode") fs.linkSync(file, archive);
+    else if (kind === "symlink") fs.symlinkSync(file, archive);
+    else fs.writeFileSync(archive, "other");
+    expect(archiveSpentReservation(file, raw)).toBe(kind === "same inode" ? archive : undefined);
+    expect(fs.existsSync(file)).toBe(kind !== "same inode");
+    expect(fs.readFileSync(archive, "utf8")).toBe(kind === "other file" ? "other" : raw);
+  });
+
   it("archives the reservation under its inode only while it holds exactly the expected bytes, and only once", () => {
     const file = path.join(home, "daemon-start.lock");
     fs.writeFileSync(file, "a\nb\n");
@@ -3154,5 +3213,122 @@ describe("#3315 — realDeps fetch forwards the caller's abort signal", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+// #4181: the bearer checks a daemon started with, recorded from the environment its launcher gave it, and shown only
+// for the daemon a record describes. The token values are disposable, distinct, and must appear in nothing written.
+describe("#4181 — the bearer checks a start records and status shows", () => {
+  const OPERATOR = `op-${Math.random().toString(36).slice(2)}-4181`;
+  const TERMINAL = `term-${Math.random().toString(36).slice(2)}-4181`;
+  const KEYS = ["OPENRIG_AUTH_BEARER_TOKEN", "OPENRIG_TERMINAL_BEARER_TOKEN", "OPENRIG_BIND_HOST", "OPENRIG_URL"] as const;
+  let saved: Record<string, string | undefined>;
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    for (const key of KEYS) delete process.env[key];
+  });
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  async function startWith(env: Partial<Record<(typeof KEYS)[number], string>>, host?: string) {
+    Object.assign(process.env, env);
+    const recordChild = vi.fn();
+    const deps = startableDeps({ acquireStartLock: () => ({ recordChild, release: vi.fn() }) });
+    await startDaemon({ port: 7433, ...(host ? { host } : {}), db: "/tmp/test-4181.db" }, deps);
+    const written = (deps.writeFile as ReturnType<typeof vi.fn>).mock.calls.map((call) => String(call[1])).join("\n");
+    const reserved = JSON.stringify(recordChild.mock.calls);
+    for (const token of [OPERATOR, TERMINAL]) {
+      expect(written, "a token reached daemon.json").not.toContain(token);
+      expect(reserved, "a token reached the start reservation").not.toContain(token);
+    }
+    return { state: writtenState(deps), reservedChild: recordChild.mock.calls[0]![1] as Record<string, unknown> };
+  }
+
+  it.each([
+    ["no token", {}, undefined, { operator: "absent", terminal: "absent" }],
+    ["the operator token on the default bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, undefined, { operator: "configured", terminal: "absent" }],
+    ["an empty operator token", { OPENRIG_AUTH_BEARER_TOKEN: "" }, undefined, { operator: "empty", terminal: "absent" }],
+    ["both tokens", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_TERMINAL_BEARER_TOKEN: TERMINAL }, "127.0.0.1", { operator: "configured", terminal: "configured" }],
+    ["the operator token on an explicit loopback bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "127.0.0.1", { operator: "configured", terminal: "absent" }],
+    ["the operator token on an explicit bind outside loopback and tailnet", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "0.0.0.0", { operator: "configured", terminal: "operator" }],
+    ["the operator token and an OPENRIG_BIND_HOST the child inherits", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_BIND_HOST: "0.0.0.0" }, undefined, { operator: "configured", terminal: "operator" }],
+  ] as const)("with %s, records the checks in daemon.json and the reservation, and no token", async (_case, env, host, checks) => {
+    const { state, reservedChild } = await startWith(env, host);
+    expect(state.bearerChecks).toEqual(checks);
+    expect(reservedChild.bearerChecks).toEqual(checks);
+  });
+
+  const running = (state: DaemonState, health: Record<string, unknown> | null) => mockDeps({
+    exists: vi.fn((p: string) => p === STATE_FILE),
+    readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(state) : null)),
+    isProcessAlive: vi.fn(() => true),
+    fetch: vi.fn(async () => (health ? { ok: true, json: async () => health } : { ok: true })),
+  });
+  const RECORDED = { operator: "configured", terminal: "operator" } as const;
+  const record = (extra: Partial<DaemonState> | Record<string, unknown> = {}): DaemonState =>
+    ({ pid: 4181, port: 7433, db: "x.db", startedAt: "2026-11-29T18:00:00Z", bearerChecks: RECORDED, ...extra }) as DaemonState;
+
+  it("status shows a record's checks when /healthz names that record's PID", async () => {
+    const status = await getDaemonStatus(running(record(), { pid: 4181 }));
+    expect(status).toMatchObject({ state: "running", pid: 4181, healthy: true, bearerChecks: RECORDED });
+    expect(bearerChecksPhrase(statusBearerChecks(status))).toBe("operator configured, terminal uses the operator token");
+  });
+
+  it.each([
+    ["/healthz names another PID", record(), { pid: 9999 }],
+    ["/healthz names no PID", record(), null],
+    ["the record predates the field", record({ bearerChecks: undefined }), { pid: 4181 }],
+    ["the record's value isn't one of the labels", record({ bearerChecks: { operator: "yes", terminal: "absent" } }), { pid: 4181 }],
+  ] as const)("status reads unknown, not absent, when %s", async (_case, state, health) => {
+    const status = await getDaemonStatus(running(state as DaemonState, health));
+    expect(status.state).toBe("running");
+    expect(status.bearerChecks).toBeUndefined();
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    expect(bearerChecksPhrase(statusBearerChecks(status))).toMatch(/^unknown/);
+  });
+
+  it.each([
+    "http://127.0.0.1:7433",
+    "http://localhost:7433",
+    "http://[::1]:7433",
+  ])("status shows the recorded checks for %s when the port and PID match", async (url) => {
+    process.env.OPENRIG_URL = url;
+    const status = await getDaemonStatus(running(record(), { pid: 4181 }));
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual(RECORDED);
+  });
+
+  it.each([
+    ["the port differs", "http://127.0.0.1:9999", { pid: 4181 }],
+    ["the URL uses the HTTP default port instead of the recorded port", "http://127.0.0.1", { pid: 4181 }],
+    ["the PID differs", "http://127.0.0.1:7433", { pid: 9999 }],
+    ["the health response omits the PID", "http://127.0.0.1:7433", {}],
+    ["the URL is remote", "http://daemon.example:7433", { pid: 4181 }],
+  ] as const)("explicit URL status leaves the checks unknown when %s", async (_case, url, health) => {
+    process.env.OPENRIG_URL = url;
+    const deps = running(record(), health);
+    const status = await getDaemonStatus(deps);
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    if (url === "http://daemon.example:7433") expect(deps.readFile).not.toHaveBeenCalled();
+  });
+
+  it("explicit loopback status leaves the checks unknown without a local record", async () => {
+    process.env.OPENRIG_URL = "http://127.0.0.1:7433";
+    const deps = mockDeps({ fetch: vi.fn(async () => ({ ok: true, json: async () => ({ pid: 4181 }) })) });
+    const status = await getDaemonStatus(deps);
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+  });
+
+  it("says a check with no token lets its routes' requests through this check, and names an empty operator token", () => {
+    expect(bearerChecksPhrase({ operator: "absent", terminal: "absent" }))
+      .toBe("operator not configured, terminal not configured (a check with no token lets its routes' requests through this check)");
+    expect(bearerChecksPhrase({ operator: "configured", terminal: "configured" })).toBe("operator configured, terminal configured");
+    expect(bearerChecksPhrase({ operator: "empty", terminal: "configured" })).toBe("operator set to an empty value, terminal configured");
   });
 });

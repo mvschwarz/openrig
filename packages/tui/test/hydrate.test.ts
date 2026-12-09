@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import { describe, expect, it } from "vitest";
+import { completeCommand } from "../src/commands/completion.js";
 import { DaemonClient } from "../src/daemon-client.js";
+import { parseCommand } from "../src/grammar.js";
 import { hydrateSnapshot } from "../src/hydrate.js";
 import { renderScreen } from "../src/render.js";
-import { createViewState } from "../src/state.js";
+import { computeExplorerRows, createViewState } from "../src/state.js";
 import { rowStatusGlyph, statusGlyph } from "../src/topology/glyphs.js";
 import { displayTime } from "../src/time.js";
 
@@ -48,6 +50,11 @@ const FIXTURES: Record<string, unknown> = {
   ],
   "/api/rigs/01JDOWN/nodes": [],
   "/api/rigs/01JDOWN/spec.json": { schemaVersion: 1, name: "downrig", version: "0.1.0", nodes: [], edges: [] },
+  // myrig reads running, but one of its seats doesn't: the TUI reads its rig-status for seats restore keeps down.
+  "/api/rigs/01JRIG/status": {
+    rigId: "01JRIG", rigName: "myrig", isKernel: false, status: "running", seatsTotal: 2, seatsRunning: 1,
+    recoverable: false, perSeat: [], src: [],
+  },
   "/api/rigs/01JDOWN/status": {
     rigId: "01JDOWN", rigName: "downrig", isKernel: false, status: "down", seatsTotal: 2, seatsRunning: 0,
     recoverable: true, perSeat: [], src: ["ps: 0/2 running · lifecycle=recoverable"],
@@ -201,6 +208,230 @@ function expectIncompleteNeedsTruth(snap: Awaited<ReturnType<typeof hydrateSnaps
 }
 
 describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
+  it("kept-down restore forecast tolerates non-array pool warning metadata", async () => {
+    const baseline = FIXTURES["/api/rigs/01JDOWN/status"] as Record<string, unknown>;
+    const snap = await hydrateSnapshot(fixtureClient({}, { "/api/rigs/01JDOWN/status": { ...baseline, warnings: {} } }));
+    expect(snap.hostsDown.find(row => row.hostId === "rig:downrig")?.error).toBe("0/2 seats running");
+  });
+
+  it.each([false,true])("carries rig-status restore caveats into the TUI detail: %s",async withWarning=>{
+    const warning="Restore: the seat pool read failed; restore treats worker-s1 as an ordinary seat.";
+    const baseline=FIXTURES["/api/rigs/01JDOWN/status"] as Record<string,unknown>;
+    const snap=await hydrateSnapshot(fixtureClient({}, {"/api/rigs/01JDOWN/status":{
+      ...baseline,...(withWarning?{warnings:[warning]}:{}),
+    }}));
+    const row=snap.hostsDown.find(row=>row.hostId==="rig:downrig");
+    expect(row?.error).toBe("0/2 seats running"+(withWarning?"\n"+warning:""));
+  });
+
+  it("names what restore keeps down on a seat that isn't running, from rig-status's plan, on a rig that reads running (#3395)", async () => {
+    const node = (FIXTURES["/api/rigs/01JRIG/nodes"] as Array<Record<string, unknown>>)[0]!;
+    const seat = (logicalId: string, extra: Record<string, unknown> = {}) =>
+      ({ ...node, logicalId, nodeId: `n-${logicalId}`, canonicalSessionName: `${logicalId.replace(".", "-")}@myrig`, ...extra });
+    const down = { lifecycleState: "recoverable", sessionStatus: "exited", startupStatus: null, needsAttention: null, agentActivity: null, activityState: null, terminalActive: null };
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, {
+      "/api/rigs/01JRIG/nodes": [
+        seat("dev.live"),
+        seat("dev.pw-s2", down),
+        seat("dev.ns", { ...down, lifecycleState: "attention_required", startupStatus: "attention_required", intentionallyStopped: true }),
+        seat("dev.idle", down),
+      ],
+      "/api/rigs/01JRIG/status": {
+        rigId: "01JRIG", rigName: "myrig", status: "running", seatsTotal: 4, seatsRunning: 1, perSeat: [
+          { logicalId: "dev.live", intendedAction: "kept-down", reason: "a running seat keeps its own state" },
+          { logicalId: "dev.pw-s2", intendedAction: "kept-down", reason: "drained pool agent, not started" },
+          { logicalId: "dev.ns", intendedAction: "kept-down", reason: "stopped before its first start, not started. Start it with: rig launch myrig dev.ns" },
+          { logicalId: "dev.idle", intendedAction: "resume-original" },
+        ],
+      },
+    }, calls));
+    const agents = myrig(snap).pods.flatMap((pod) => pod.agents);
+    const agent = (name: string) => agents.find((a) => a.name === name)!;
+    expect(calls).toContain("/api/rigs/01JRIG/status");
+    expect(agent("dev.pw-s2")).toMatchObject({ status: "kept-down", keptDown: "drained pool agent, not started" });
+    expect(agent("dev.ns")).toMatchObject({ status: "kept-down", keptDown: "stopped before its first start, not started. Start it with: rig launch myrig dev.ns" });
+    expect(agent("dev.live").status).not.toBe("kept-down");
+    expect(agent("dev.live").keptDown).toBeUndefined();
+    expect(agent("dev.idle").keptDown).toBeUndefined();
+  });
+
+  // A drilled rig: a running seat, a drained pool agent, a seat stopped before its first start, and an ordinary seat that
+  // needs attention and isn't kept down (#3395).
+  const keptDownRig = () => {
+    const node = (FIXTURES["/api/rigs/01JRIG/nodes"] as Array<Record<string, unknown>>)[0]!;
+    const down = { sessionStatus: "exited", needsAttention: null, agentActivity: null, activityState: null, terminalActive: null };
+    const attention = { ...down, lifecycleState: "attention_required", startupStatus: "attention_required" };
+    const seat = (logicalId: string, extra: Record<string, unknown>) =>
+      ({ ...node, ...extra, logicalId, nodeId: `n-${logicalId}`, canonicalSessionName: `${logicalId.replace(".", "-")}@myrig` });
+    return {
+      "/api/rigs/01JRIG/nodes": [node, seat("dev.pw-s2", { ...down, lifecycleState: "recoverable", startupStatus: null }),
+        seat("dev.ns", attention), seat("dev.other", attention)],
+      "/api/rigs/01JRIG/status": { rigId: "01JRIG", rigName: "myrig", status: "running", seatsTotal: 4, seatsRunning: 1, perSeat: [
+        { logicalId: node.logicalId, intendedAction: "resume-original" },
+        { logicalId: "dev.pw-s2", intendedAction: "kept-down", reason: "drained pool agent, not started" },
+        { logicalId: "dev.ns", intendedAction: "kept-down", reason: "stopped before its first start, not started. Start it with: rig launch myrig dev.ns" },
+        { logicalId: "dev.other", intendedAction: "awaiting-decision", reason: "no token available" },
+      ] },
+    };
+  };
+  const drilledRig = async (tab: "table" | "overview", responses: Record<string, unknown>) => {
+    const full = await hydrateSnapshot(fixtureClient({}, responses));
+    const view = createViewState({ instanceId: "t", getSnapshot: () => full });
+    view.dispatch({ type: "drill", resource: "rig", name: "myrig" });
+    if (tab !== "table") view.dispatch({ type: "tab", tab });
+    const { section, viewTab, drill: segments } = view.get();
+    expect(viewTab).toBe(tab);
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, "myrig", { section, viewTab, drill: segments });
+    const page = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    page.dispatch({ type: "drill", resource: "rig", name: "myrig" });
+    if (tab !== "table") page.dispatch({ type: "tab", tab });
+    return { snap, calls, screen: renderScreen(page.get(), snap, { cols: 180, rows: 80 }).lines.join("\n") };
+  };
+
+  it("a drilled rig's Table tab, its default view, reads rig-status and names each kept-down seat's reason (#3395)", async () => {
+    const { snap, calls, screen } = await drilledRig("table", keptDownRig());
+    expect(calls).toContain("/api/rigs/01JRIG/status");
+    const agents = myrig(snap).pods.flatMap((pod) => pod.agents);
+    const agent = (name: string) => agents.find((a) => a.name === name)!;
+    expect(agent("dev.pw-s2")).toMatchObject({ status: "kept-down", keptDown: "drained pool agent, not started" });
+    expect(agent("dev.ns")).toMatchObject({ status: "kept-down", keptDown: "stopped before its first start, not started. Start it with: rig launch myrig dev.ns" });
+    // Controls: the ordinary seat needing attention and the running seat keep their own state.
+    expect(agent("dev.other")).toMatchObject({ status: "attention_required" });
+    expect(agent("dev.other").keptDown).toBeUndefined();
+    expect(agents[0]!.keptDown).toBeUndefined();
+    expect(agents[0]!.status).not.toBe("kept-down");
+    expect(screen).toContain("pw-s2 kept down: drained pool agent, not started");
+    expect(screen).toContain("ns kept down: stopped before its first start, not started. Start it with: rig launch myrig dev.ns");
+    expect(screen).not.toContain("other kept down");
+    // Only the ordinary seat needs attention; the two kept-down seats don't.
+    expect(/(\d+) need attention/.exec(screen)?.[1]).toBe("1");
+  });
+
+  it("this host's Table tab reads each rig's status too, so a kept-down seat reads kept down, not needs you (#3395)", async () => {
+    const responses = keptDownRig();
+    const full = await hydrateSnapshot(fixtureClient({}, responses));
+    const host = full.hosts.find((h) => h.id === "local")!;
+    const view = createViewState({ instanceId: "t", getSnapshot: () => full });
+    view.dispatch({ type: "drill", resource: "host", name: host.name });
+    const { section, viewTab, drill: segments } = view.get();
+    expect([viewTab, segments.at(-1)?.kind]).toEqual(["table", "host"]);
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, undefined, { section, viewTab, drill: segments });
+    expect(calls).toContain("/api/rigs/01JRIG/status");
+    const page = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    page.dispatch({ type: "drill", resource: "host", name: host.name });
+    const rows = renderScreen(page.get(), snap, { cols: 200, rows: 80 }).lines;
+    const row = (seat: string) => rows.find((line) => new RegExp(`[○◐✕·?●] ${seat}\\b`).test(line)) ?? "";
+    expect(row("ns")).toContain("kept down");
+    expect(row("ns")).not.toContain("needs you");
+    expect(row("pw-s2")).toContain("kept down");
+    // The control: an ordinary seat that needs attention still says so.
+    expect(row("other")).toContain("needs you");
+  });
+
+  it.each([
+    { alias: "laptop", navigationName: "pull:laptop", label: "laptop (pull receiver)" },
+    { alias: "mm2-openrig1", navigationName: "pull:mm2-openrig1", label: "mm2-openrig1 (pull)" },
+  ])("shows pull receiver $alias without probing its rigs or showing it as reachable", async ({ alias, navigationName, label }) => {
+    const responses = {
+      "/api/hosts": {
+        ownName: "localhost", selected: "local", hosts: [{ id: "team", status: "reachable" }],
+        pullReceivers: [{ id: alias, hostId: "host-laptop", queue_delivery: "pull" }],
+      },
+    };
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, undefined, {
+      section: "topology", viewTab: "table", drill: [{ kind: "host", name: navigationName }],
+    });
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch({ type: "drill", resource: "host", name: navigationName });
+    const screen = renderScreen(view.get(), snap, { cols: 180, rows: 80 }).lines.join("\n");
+
+    expect(snap.hosts.filter((host) => host.name === navigationName)).toEqual([
+      { id: alias, name: navigationName, reachable: null, pullReceiver: true, rigs: [] },
+    ]);
+    expect(snap.hosts.find((host) => host.id === "local")).toMatchObject({ name: "mm2-openrig1", reachable: true });
+    expect(snap.hosts.find((host) => host.name === "team")?.reachable).toBe(true);
+    expect(screen).toContain(label);
+    expect(screen).toContain(`${alias} · pull receiver`);
+    expect(screen).toContain("Queue items wait here for this receiver to pull.");
+    expect(calls).toContain("/api/hosts");
+    expect(calls.some((path) => path.includes("?host="))).toBe(false);
+  });
+
+  it("keeps an open pull receiver drill when health recovers with the same local host ID", async () => {
+    const responses = {
+      "/api/hosts": { ownName: "localhost", selected: "local", hosts: [], pullReceivers: [{ id: "laptop" }] },
+      "/healthz": { ok: true, selfHostId: "laptop" },
+    };
+    const calls: string[] = [];
+    let snap = await hydrateSnapshot(fixtureClient({ "/healthz": { status: 503 } }, responses, calls));
+    expect(snap.hosts[0]).toMatchObject({ id: "local", name: "local" });
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch({ type: "jump", section: "topology" });
+    const receiver = computeExplorerRows(view.get(), snap).find((row) => row.label.includes("laptop (pull receiver)"));
+    expect(receiver).toBeDefined();
+    view.dispatch(receiver!.action);
+    expect(renderScreen(view.get(), snap, { cols: 180, rows: 80 }).lines.join("\n")).toContain("laptop · pull receiver");
+
+    const { section, viewTab, drill } = view.get();
+    snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, undefined, {
+      section, viewTab, drill,
+    });
+
+    expect(snap.hosts[0]).toMatchObject({ id: "local", name: "laptop" });
+    const lines = renderScreen(view.get(), snap, { cols: 180, rows: 80 }).lines;
+    const screen = lines.join("\n");
+    expect(screen).toContain("laptop · pull receiver");
+    expect(screen).toContain("Queue items wait here for this receiver to pull.");
+    expect(lines.at(-1)).toContain("topology · laptop");
+    expect(calls.some((path) => new URL(path, "http://x").searchParams.has("host"))).toBe(false);
+  });
+
+  it.each([
+    { selfHostId: "mm2-openrig1", typedKey: "pull:laptop", candidates: ["laptop", "mm2-openrig1"] },
+    { selfHostId: "laptop", typedKey: "laptop", candidates: ["laptop", "pull:laptop"] },
+  ])("preserves host command aliases with local ID $selfHostId", async ({ selfHostId, typedKey, candidates }) => {
+    const snap = await hydrateSnapshot(fixtureClient({}, {
+      "/healthz": { ok: true, selfHostId },
+      "/api/hosts": { ownName: "localhost", selected: "local", hosts: [], pullReceivers: [{ id: "laptop" }] },
+      "/api/queue/attention-aggregate": { items: [], hosts: [] },
+    }));
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch(parseCommand("host laptop"));
+    expect(view.get().drill).toEqual([{ kind: "host", name: typedKey }]);
+    expect(completeCommand("host ", { state: view.get(), snapshot: snap }).candidates).toEqual(candidates);
+
+    view.dispatch(parseCommand("host pull:laptop"));
+    expect(view.get().drill).toEqual([{ kind: "host", name: "pull:laptop" }]);
+  });
+
+  it("keeps one passive pull receiver when the attention aggregate also names it", async () => {
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, {
+      "/api/hosts": { ownName: "localhost", selected: "local", hosts: [], pullReceivers: [{ id: "laptop" }] },
+      "/api/queue/attention-aggregate": { items: [], hosts: [{ hostId: "laptop", status: "ok" }] },
+    }, calls));
+
+    expect(calls).toContain("/api/queue/attention-aggregate");
+    expect(snap.hosts.filter((host) => host.id === "laptop")).toEqual([
+      { id: "laptop", name: "pull:laptop", reachable: null, pullReceiver: true, rigs: [] },
+    ]);
+  });
+
+  it("a drilled rig's Overview reads rig-status too, so its pod states say kept-down, not attention (#3395)", async () => {
+    const responses = keptDownRig();
+    responses["/api/rigs/01JRIG/nodes"] = responses["/api/rigs/01JRIG/nodes"].slice(0, 3);
+    const { calls, screen } = await drilledRig("overview", responses);
+    expect(calls).toContain("/api/rigs/01JRIG/status");
+    const podLine = screen.split("\n").find((line) => /\bdev\s+\d+ agents\b/.test(line)) ?? "";
+    expect(podLine).toContain("3 agents");
+    expect(podLine).toContain("kept-down");
+    expect(podLine).not.toContain("attention_required");
+  });
+
   it("hydrates the execution projection through the existing generic view route", async () => {
     const snap = await hydrateSnapshot(fixtureClient());
     expect(snap.execution).toMatchObject({ view: "execution", mission: "release-0.5.8" });
@@ -726,6 +957,28 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(output.lines.find((line) => /\bmismatch\s/.test(line))).not.toContain("run ▸");
     expect(output.lines.find((line) => /\bmissing\s/.test(line))).not.toContain("run ▸");
   });
+  // #4042: a seat joined with rig attach runs in an outside program. OpenRig can't start it (its launch refuses a bound seat),
+  // so the TUI never offers run for it, whatever its session reads; a tmux seat that's gone still offers it.
+  it("offers no run action for a seat attached from an outside program, whose liveness is unknown", async () => {
+    const base = (FIXTURES["/api/rigs/01JRIG/nodes"] as Array<Record<string, unknown>>)[0]!;
+    const quiet = { terminalActive: null, agentActivity: null, activityState: null, needsAttention: false };
+    const nodes = [
+      { ...base, ...quiet, logicalId: "dev.desk", attachmentType: "external_cli", sessionStatus: "attached", lifecycleState: "unknown" },
+      { ...base, ...quiet, logicalId: "dev.ended", attachmentType: "external_cli", sessionStatus: "exited", lifecycleState: "detached" },
+      { ...base, ...quiet, logicalId: "dev.gone", attachmentType: "tmux", sessionStatus: "detached", lifecycleState: "detached" },
+    ];
+    const snap = await hydrateSnapshot(fixtureClient({}, { "/api/rigs/01JRIG/nodes": nodes }));
+    const byName = Object.fromEntries(myrig(snap).pods[0]!.agents.map((agent) => [agent.name, agent]));
+    expect(byName["dev.desk"]).toMatchObject({ status: "attached", live: false, canRun: false });
+    expect(byName["dev.ended"]?.canRun).toBe(false);
+    expect(byName["dev.gone"]?.canRun).toBe(true);
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch({ type: "drill", resource: "rig", name: "myrig" });
+    const output = renderScreen(view.get(), snap, { cols: 140, rows: 34 });
+    expect(output.lines.find((line) => /\bdesk\s/.test(line))).not.toContain("run ▸");
+    expect(output.lines.find((line) => /\bgone\s/.test(line))).toContain("run ▸");
+  });
+
   it("shows a quiet seat the daemon reads as unknown as unknown, never idle, for a community harness and a built-in runtime alike", async () => {
     const base = (FIXTURES["/api/rigs/01JRIG/nodes"] as Array<Record<string, unknown>>)[0]!;
     const quiet = { startupStatus: "ready", sessionStatus: "running", terminalActive: false, agentActivity: { state: "unknown" },
@@ -756,6 +1009,8 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
       { ...base, ...running, logicalId: "dev.served-idle", terminalActive: false, activityState: served("idle") },
       { ...base, ...running, logicalId: "dev.served-working", terminalActive: false, activityState: served("working") },
       { ...base, ...running, logicalId: "dev.unknown-moving", terminalActive: true, activityState: served("unknown") },
+      { ...base, ...running, logicalId: "dev.limit-moving", runtime: "codex", terminalActive: true,
+        activityState: { ...served("unknown"), decidedBy: "window-sampling", usageLimit: { rung: "window-sampling", observedAt: "2026-12-04T07:30:00.000Z", resetsAt: null } } },
       { ...base, ...running, logicalId: "dev.legacy-quiet", terminalActive: false, activityState: undefined },
     ];
     const snap = await hydrateSnapshot(fixtureClient({}, { "/api/rigs/01JRIG/nodes": nodes }));
@@ -764,6 +1019,7 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
       "dev.served-idle": "idle",
       "dev.served-working": "active",
       "dev.unknown-moving": "active",
+      "dev.limit-moving": "unknown",
       "dev.legacy-quiet": "idle",
     });
   });

@@ -8,6 +8,7 @@ import { resumeMetadataSchema } from "../src/db/migrations/006_resume_metadata.j
 import { nodeSpecFieldsSchema } from "../src/db/migrations/007_node_spec_fields.js";
 import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_cli_attachment.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { launchFenceVerdict } from "../src/domain/claude-launch-fence.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
 function setupDb(): Database.Database {
@@ -35,6 +36,12 @@ describe("SessionRegistry", () => {
     db = setupDb();
     registry = new SessionRegistry(db);
     seedRig(db);
+  });
+
+  it.each(["relaunch_fresh", "checkpoint_only", "resume_if_possible", null])("new registrations retain declared restore policy %s", policy => {
+    db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = 'node-1'").run(policy);
+    expect(registry.registerSession("node-1", "r99-worker").restorePolicy).toBe(policy ?? "resume_if_possible");
+    expect(registry.registerClaimedSession("node-1", "adopted-worker").restorePolicy).toBe(policy ?? "resume_if_possible");
   });
 
   afterEach(() => {
@@ -532,6 +539,304 @@ describe("SessionRegistry — atom-B occupant tenures", () => {
     expect(registry.currentOccupantTenure("node-2")!.generationOrdinal).toBe(1);
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, role, runtime) VALUES ('node-3','rig-1','dev1-x','worker','claude-code')").run();
     expect(registry.currentOccupantTenure("node-3")).toBeNull();
+  });
+});
+
+// A failed tenure mint must not leave the previous occupant's generation reading as current. The registration
+// still succeeds (a handover completes, as upstream pins), but the node's generation reads as UNKNOWN (null)
+// until a later registration mints. The row is inserted marked and a successful mint clears it, so a failed
+// mint needs no second write. Only a db without the ledger (pre-060) registers with no mark.
+describe("SessionRegistry — tenure mint failure with the ledger present", () => {
+  let db: Database.Database;
+  let registry: SessionRegistry;
+  let warn: ReturnType<typeof vi.spyOn>;
+  const failMints = () => db.exec(
+    "CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;",
+  );
+  const sessionCount = () => (db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE node_id = 'node-1'").get() as { c: number }).c;
+  beforeEach(() => {
+    db = createFullTestDb();
+    registry = new SessionRegistry(db);
+    seedRig(db);
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => { warn.mockRestore(); db.close(); });
+
+  it.each(["registerSession", "registerClaimedSession"] as const)(
+    "%s still registers, marks the session, and the generation reads as unknown, not the previous one", (verb) => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.currentOccupantTenure("node-1")).not.toBeNull();
+      failMints();
+      const s = verb === "registerSession"
+        ? registry.registerSession("node-1", "r01-dev1-impl", "fresh")
+        : registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+      expect(sessionCount()).toBe(2);
+      expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      expect(registry.currentOccupantGenerationForSession("r01-dev1-impl")).toBeNull();
+    });
+
+  it("the next successful registration mints and the generation is known again", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    db.exec("DROP TRIGGER fail_mint");
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2, kind: "handover" });
+  });
+
+  it("a failed mint needs no second write: registration succeeds even when every write to the mark fails", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    db.exec("CREATE TRIGGER fail_mark BEFORE UPDATE OF occupant_tenure_unknown ON sessions BEGIN SELECT RAISE(ABORT, 'mark refused'); END;");
+    const s = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    expect(sessionCount()).toBe(2);
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+    expect(registry.currentOccupantTenure("node-1")).toBeNull();
+    // Inside a caller's own transaction the registration commits too.
+    db.transaction(() => {
+      const t = registry.registerSession("node-1", "r01-dev1-impl", "fresh");
+      registry.updateStatus(t.id, "running");
+    })();
+    expect(sessionCount()).toBe(3);
+  });
+
+  it("a successful mint clears the mark; a failed clear leaves it (unknown) and never fails the registration", () => {
+    const first = registry.registerSession("node-1", "r01-dev1-impl");
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(first.id) as { u: number }).u).toBe(0);
+    db.exec("CREATE TRIGGER fail_clear BEFORE UPDATE OF occupant_tenure_unknown ON sessions BEGIN SELECT RAISE(ABORT, 'clear refused'); END;");
+    const s = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    expect(sessionCount()).toBe(2);
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+    expect(registry.currentOccupantTenure("node-1")).toBeNull();
+  });
+
+  it("a reserved generation that is already the node's newest tenure is not unknown (handover recovery)", () => {
+    const gen = "11111111-2222-4333-8444-555555555555";
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover", gen);
+    // Re-registration carrying the same reserved generation: the mint fails on generation_uuid UNIQUE.
+    const again = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover", gen);
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(again.id) as { u: number }).u).toBe(0);
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationUuid: gen, generationOrdinal: 1 });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("a reserved generation in the ledger that is NOT the newest tenure stays unknown", () => {
+    const gen = "11111111-2222-4333-8444-555555555555";
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover", gen);
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover"); // a newer generation
+    const stale = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover", gen);
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(stale.id) as { u: number }).u).toBe(1);
+    expect(registry.currentOccupantTenure("node-1")).toBeNull();
+  });
+
+  it("a mark that can't be READ on a migrated schema is an error: not unknown, not 'no tenure', not the previous generation", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    const prepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes("newest_session_mark")) throw new Error("disk I/O error");
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      expect(() => registry.currentOccupantTenure("node-1")).toThrow("disk I/O error");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(registry.currentOccupantTenure("node-1")).not.toBeNull();
+  });
+
+  /** Registers once with every statement containing `probe` (other than an INSERT) throwing, as a schema read on a failing disk would. */
+  function registerWithProbeError(probe: string) {
+    const prepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes(probe) && !sql.includes("INSERT")) throw new Error("disk I/O error");
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      return registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("a COLUMN probe that errors inserts without the column; a failed mint then marks the row, so the generation is unknown", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    const s = registerWithProbeError("pragma_table_info");
+    expect(sessionCount()).toBe(2);
+    // The INSERT never named the column, but it exists here: the failed mint marks the row after the fact (#4405 review).
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+    expect(registry.currentOccupantTenure("node-1")).toBeNull();
+  });
+
+  it("a COLUMN probe that errors and a SUCCESSFUL mint leave the row unmarked: its own tenure is current", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    const s = registerWithProbeError("pragma_table_info");
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(0);
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2 });
+  });
+
+  it("a COLUMN probe that errors and a failed mint on a pre-209 schema still register (the late mark has no column)", () => {
+    db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    expect(() => registerWithProbeError("pragma_table_info")).not.toThrow();
+    expect(sessionCount()).toBe(2);
+  });
+
+  it("a COLUMN probe that errors on a pre-209 schema still registers (the INSERT names no missing column)", () => {
+    db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");
+    registry.registerSession("node-1", "r01-dev1-impl");
+    registerWithProbeError("pragma_table_info");
+    expect(sessionCount()).toBe(2);
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2 });
+  });
+
+  it("a LEDGER probe that errors once the column is confirmed still inserts the row marked", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    const s = registerWithProbeError("sqlite_master");
+    expect(sessionCount()).toBe(2);
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+    expect(registry.currentOccupantTenure("node-1")).toBeNull();
+  });
+
+  // #4405 review (CodeRabbit 12-07 21:19Z): an UNKNOWN generation must not retire the launch fence; only a KNOWN
+  // different generation does. Otherwise a delayed report from the earlier process of the same occupant meets no fence.
+  describe("the launch fence while the generation is unknown", () => {
+    const markNewest = (unknown: 0 | 1) => db.prepare(
+      "UPDATE sessions SET occupant_tenure_unknown = ? WHERE rowid = (SELECT MAX(rowid) FROM sessions WHERE node_id = 'node-1')",
+    ).run(unknown);
+
+    it("is kept while the generation is unknown, so a report still meets the fence", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      const gen = registry.currentOccupantTenure("node-1")!.generationUuid;
+      registry.enterLaunchFence("node-1", gen);
+      expect(registry.launchFence("node-1")).toMatchObject({ state: "pending", generation: gen });
+      markNewest(1);
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      const kept = registry.launchFence("node-1");
+      expect(kept).toMatchObject({ state: "pending", generation: gen });
+      // With the fence kept, a report is held for retry, not accepted as an unfenced seat's would be.
+      expect(launchFenceVerdict(kept, 4242, { pid: 4242, startedAt: "x" })).toMatchObject({ ok: false, retry: true });
+      expect(launchFenceVerdict(null, 4242, { pid: 4242, startedAt: "x" })).toEqual({ ok: true });
+    });
+
+    it("is retired by a KNOWN different generation", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      registry.enterLaunchFence("node-1", registry.currentOccupantTenure("node-1")!.generationUuid);
+      registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover"); // a new occupant, minted
+      expect(registry.currentOccupantTenure("node-1")!.generationOrdinal).toBe(2);
+      expect(registry.launchFence("node-1")).toBeNull();
+    });
+
+    it("is kept for the matching known generation (the normal process check applies)", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      const gen = registry.currentOccupantTenure("node-1")!.generationUuid;
+      registry.enterLaunchFence("node-1", gen);
+      markNewest(1); markNewest(0);
+      expect(registry.launchFence("node-1")).toMatchObject({ state: "pending", generation: gen });
+    });
+  });
+
+  // #4405 round 5: callers must tell an UNKNOWN generation on a seat with tenures from a genuinely unrecorded one.
+  describe("isOccupantGenerationUnknown", () => {
+    it("is true after a failed mint on a seat with tenures, and false once a mint succeeds again", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+      failMints();
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(true);
+      db.exec("DROP TRIGGER fail_mint");
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+    });
+
+    it("is false on a seat with no tenure at all, even when its newest session is marked", () => {
+      failMints();
+      registry.registerSession("node-1", "r01-dev1-impl"); // marked, and the ledger has nothing for this node
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+    });
+
+    it("is false on a schema known to lack the mark (pre-209), where nothing can be marked", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");
+      expect(registry.isOccupantGenerationUnknown("node-1")).toBe(false);
+    });
+
+    it("throws on any other ledger fault, so callers keep their resolver-error answer", () => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      db.exec("DROP TABLE occupant_tenures");
+      expect(() => registry.isOccupantGenerationUnknown("node-1")).toThrow();
+    });
+  });
+
+  describe("the newest mark is chosen by insertion order (rowid), not the clock or the id", () => {
+    const setCreatedAt = (id: string, at: string) => db.prepare("UPDATE sessions SET created_at = ? WHERE id = ?").run(at, id);
+
+    // Every row's created_at is pinned: a row left at the real time would be "newest by clock" by accident.
+    it("clock stepped back before a MARKED registration: it is still the newest, so the generation is unknown", () => {
+      const older = registry.registerSession("node-1", "r01-dev1-impl");
+      failMints();
+      const newer = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover"); // mint fails: marked
+      setCreatedAt(older.id, "2026-12-04 12:00:00");
+      setCreatedAt(newer.id, "2026-12-04 11:00:00"); // later registration, earlier clock
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+    });
+
+    it("clock stepped back before an UNMARKED registration: its own tenure is current, not unknown", () => {
+      const first = registry.registerSession("node-1", "r01-dev1-impl");
+      failMints();
+      const marked = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+      db.exec("DROP TRIGGER fail_mint");
+      const newest = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover"); // mints generation 2, unmarked
+      setCreatedAt(first.id, "2026-12-04 10:00:00");
+      setCreatedAt(marked.id, "2026-12-04 12:00:00");
+      setCreatedAt(newest.id, "2026-12-04 11:00:00");
+      expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2 });
+    });
+
+    it("a restart with the clock set back (a later MARKED row with a LOWER id) is still the newest", () => {
+      // The ULID factory is monotonic only within one process: after a restart with the clock set back, a new
+      // registration can get an id below an older session's. Modelled by inserting the later, marked row directly
+      // with an id that sorts below the earlier one's.
+      const older = registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.currentOccupantTenure("node-1")).not.toBeNull();
+      const lowerId = "00000000000000000000000000";
+      expect(lowerId < older.id).toBe(true);
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, occupant_tenure_unknown) VALUES (?, ?, ?, 1)")
+        .run(lowerId, "node-1", "r01-dev1-impl");
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+    });
+
+    it("equal timestamps: the later registration decides, in both directions", () => {
+      const first = registry.registerSession("node-1", "r01-dev1-impl");
+      failMints();
+      const marked = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+      setCreatedAt(first.id, "2026-12-04 12:00:00");
+      setCreatedAt(marked.id, "2026-12-04 12:00:00");
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      db.exec("DROP TRIGGER fail_mint");
+      const known = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+      setCreatedAt(known.id, "2026-12-04 12:00:00");
+      expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2 });
+    });
+  });
+
+  it("a db without migration 209 registers and reads the newest tenure as before", () => {
+    db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");
+    registry.registerSession("node-1", "r01-dev1-impl");
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    expect(sessionCount()).toBe(2);
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2 });
+  });
+
+  it("a db WITHOUT the ledger still registers with no mark (pre-060 behaviour kept)", () => {
+    db.exec("DROP TABLE occupant_tenures");
+    const s = registry.registerSession("node-1", "r01-dev1-impl");
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(0);
   });
 });
 

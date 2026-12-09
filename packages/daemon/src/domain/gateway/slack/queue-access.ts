@@ -6,7 +6,7 @@
 //   - reads are unbounded (the B5 lesson: a default limit silently truncates a large backlog).
 
 import { createHash } from "node:crypto";
-import type { QueueRepository, QueueItem as RepoQueueItem } from "../../queue-repository.js";
+import { ANSWER_NOT_RETURNED_PREFIX, humanAnswerId, isTerminalState, type QueueRepository, type QueueItem as RepoQueueItem } from "../../queue-repository.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, type LoadResult, type HumanFragment } from "../human-registry.js";
 import { sharedChannelAddresses } from "../participants.js";
 import { SLACK_ATTACHMENTS_HEADINGS, SLACK_ATTACHMENTS_TAG_PREFIX } from "./inbound.js";
@@ -39,6 +39,40 @@ export interface QueueItem {
   notificationKey?: string | null;
   ownerNotificationKind?: string | null;
   ownerNotificationLevel?: OwnerNotificationLevel | null;
+  /** #4401: owed to its person although its sender closed it first (message.ts QitemLike.closedNotice). */
+  closedNotice?: { by: string; at: string; resolution: string | null } | null;
+  /** #4400: the same unanswered question asked again of the same person (message.ts QitemLike.reminder). */
+  reminder?: { askedAt: string } | null;
+}
+
+/** How far back a sender's close of an unposted row is still delivered as a closed notice: several sweeps and a restart,
+ *  never the retained archive (nothing older is offered, so an upgrade replays nothing). */
+export const CLOSED_NOTICE_WINDOW_MS = 60 * 60_000;
+
+/** #4400: the ask as posted (summary, body and questions), recorded on its post receipt as `content=<key>`. A re-entry is
+ *  the same question only when its key equals the one its previous episode's receipt recorded; a receipt without one
+ *  (posted before this) never establishes that. */
+export function askContentKey(q: Pick<QueueItem, "summary" | "body" | "humanQuestions">): string {
+  return createHash("sha256").update(JSON.stringify([q.summary ?? null, q.body ?? null, q.humanQuestions ?? null])).digest("hex").slice(0, 16);
+}
+
+/** #4400: whether a later park asks the same person again what an earlier episode (`from`) asked, unanswered. Between the
+ *  two (`to` is the later park): nothing closed the row or resolved its decision, no registered person acted on it, and the
+ *  park's own timer fired, and no answer was kept on the ask (the daemon's note when the asker's rig isn't known here; the
+ *  same trust rule as QueueRepository.answerNotReturned). And no typed answer was written for the earlier episode: a typed
+ *  answer is its own row (one per ask, or per parked episode) and leaves no mark on the ask. The reminder and the "Asked again" label both decide with this,
+ *  and each checks the person itself. */
+export function askedAgainUnanswered(qitemId: string, history: readonly QueueTransition[], from: number, to: number,
+  facts: { isPerson: (actor: string) => boolean; hasAnswerRow: (answerId: string) => boolean }): boolean {
+  const prior = history[from];
+  if (!prior || from < 0 || to <= from) return false;
+  const between = history.slice(from + 1, to);
+  const keptAnswer = (t: QueueTransition) => t.actorSession === "daemon@system" && t.identityProvenance === null
+    && (t.transitionNote ?? "").startsWith(ANSWER_NOT_RETURNED_PREFIX);
+  if (between.some((t) => isTerminalState(t.state) || t.ownerNotificationKind === "human-decision-resolved" || facts.isPerson(t.actorSession)
+    || keptAnswer(t))) return false;
+  if (!between.some((t) => (t.transitionNote ?? "").startsWith("park wake fired: watchdog "))) return false;
+  return !facts.hasAnswerRow(prior.state === "blocked" ? humanAnswerId(qitemId, `${qitemId}:${prior.transitionId}`) : humanAnswerId(qitemId));
 }
 
 export interface AlertFilterOpts {
@@ -49,7 +83,8 @@ export interface AlertFilterOpts {
 export function filterHumanAlerts(items: QueueItem[], opts: AlertFilterOpts): QueueItem[] {
   const active = new Set(["pending", "in-progress", "blocked"]);
   return items.filter((q) => {
-    if (q.state && !active.has(q.state)) return false;
+    // A closed notice is the one closed row that still posts: its sender closed it before its post (#4401).
+    if (q.state && !active.has(q.state) && !q.closedNotice) return false;
     // An ask posts only when its asker marked it alert-worthy: a human-required ask at RECORD is on Steering whatever
     // the posting dial says (the dial governs updates and notices).
     if (q.ownerNotificationKind === "human-required" && q.ownerNotificationLevel === "RECORD") return false;
@@ -238,10 +273,51 @@ export function makeQueuePorts(
     const slackPeople = people.filter((person) => person.connectorBindings.length > 0);
     const episodes = queueRepo.transitionLog.activeOwnerNotificationEpisodes(includePosted);
     return episodes.flatMap(({ qitemId, transition, posted }) => {
-      const row = queueRepo.getById(qitemId);
+      const row = queueRepo.getById(qitemId, { waiting: false });
       if (!row) return [];
       const item = project(row, transition, slackPeople, channels);
-      return item ? [{ item, posted }] : [];
+      if (item?.sharedChannel && queueRepo.isBoundLateAnswerDelivery(qitemId)) return [];
+      if (!item) return [];
+      const reminder = posted ? null : reminderFor(row, transition, item, people);
+      return [{ item: reminder ? { ...item, reminder } : item, posted }];
+    });
+  };
+  /** #4400: a park on a person that asks again what this row's previous episode asked that same person, unanswered, as
+   *  its receipt recorded it. Anything the record can't establish posts in full, as before. */
+  const reminderFor = (row: RepoQueueItem, transition: QueueTransition, item: QueueItem, people: readonly HumanFragment[]): { askedAt: string } | null => {
+    if (transition.state !== "blocked" || transition.ownerNotificationKind !== "human-required" || item.sharedChannel) return null;
+    const history = queueRepo.transitionLog.listForQitem(row.qitemId);
+    const at = history.findIndex((t) => t.transitionId === transition.transitionId);
+    let previous = -1;
+    for (let i = at - 1; i >= 0; i--) if (history[i]!.ownerNotificationKind) { previous = i; break; }
+    const prior = history[previous];
+    if (at < 0 || !prior || prior.ownerNotificationKind !== "human-required") return null;
+    const priorPerson = resolveRegisteredHumanAddress(prior.state === "blocked" ? prior.closureTarget : row.destinationSession, people);
+    if (!item.destinationSession || priorPerson !== item.destinationSession) return null;
+    // Answered, closed or acted on by the person in between, or a resume with no timer wake (it can carry an answer from
+    // elsewhere): a new question, posted in full.
+    if (!askedAgainUnanswered(row.qitemId, history, previous, at, { isPerson: (actor) => resolveRegisteredHumanAddress(actor, people) !== null,
+      hasAnswerRow: (answerId) => Boolean(queueRepo.getById(answerId)) })) return null;
+    const key = `notification_key=${row.qitemId}:${prior.transitionId}`;
+    const receipt = history.slice(previous + 1).find((t) => (t.transitionNote ?? "").startsWith("slack-owner-notification-posted ")
+      && (t.transitionNote ?? "").split(/\s+/).includes(key));
+    const content = receipt?.transitionNote?.split(/\s+/).find((field) => field.startsWith("content="))?.slice("content=".length);
+    return content && content === askContentKey(item) ? { askedAt: transition.ts } : null;
+  };
+  /** #4401: rows their sender closed before they were posted, still owed to their person as closed notices. */
+  const closedNotices = (): QueueItem[] => {
+    const people = registeredPeople((opts.loadHumanRegistry ?? (() => loadHumanRegistry()))());
+    if (!people) return [];
+    const channels = (opts.sharedChannels ?? (() => sharedChannelAddresses()))();
+    const slackPeople = people.filter((person) => person.connectorBindings.length > 0);
+    const since = new Date(Date.now() - CLOSED_NOTICE_WINDOW_MS).toISOString();
+    return queueRepo.transitionLog.senderClosedUnpostedEpisodes(since).flatMap(({ qitemId, transition, closing }) => {
+      const row = queueRepo.getById(qitemId, { waiting: false });
+      if (!row) return [];
+      // The person's own answer on the row is theirs: such a row was never only a sender's close.
+      if (queueRepo.getHumanAnswer(qitemId, row.destinationSession)) return [];
+      const item = project(row, transition, slackPeople, channels);
+      return item ? [{ ...item, closedNotice: { by: closing.actorSession, at: closing.ts, resolution: row.resolution ?? null } }] : [];
     });
   };
   return {
@@ -287,7 +363,7 @@ export function makeQueuePorts(
       return (created as unknown as { qitemId: string }).qitemId;
     },
     async listHumanAlerts(filter: AlertFilterOpts): Promise<QueueItem[]> {
-      return filterHumanAlerts((currentEpisodes(false) ?? []).map(({ item }) => item), filter);
+      return filterHumanAlerts([...(currentEpisodes(false) ?? []).map(({ item }) => item), ...closedNotices()], filter);
     },
     /** Every open ask (a human-required episode, posted or not, at any level), each marked posted and eligible. */
     async listOpenAsks(filter: AlertFilterOpts): Promise<OpenAskEpisode[]> {

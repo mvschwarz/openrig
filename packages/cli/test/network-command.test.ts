@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Command } from "commander";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
@@ -30,10 +30,10 @@ const accountFetch = async (url: string, init: { method: string; body: string })
   const participants = (body.participants ?? []).map((name) => (listed.has(name) ? { name, state: "connected" } : (listed.add(name), { name, state: "connected", bearer: `bear-${name}` })));
   return reply(200, { participants, mcp: "https://account.example/mcp", rig: "acct" });
 };
-const routesWith = (bearerToken: string | null) => {
+const routesWith = (bearerToken: string | null, fetchFromAccount: typeof accountFetch = accountFetch) => {
   const next = new Hono();
   next.use("*", async (c, n) => { c.set("rigRepo" as never, rigs as never); await n(); });
-  next.route("/api/network", networkRoutes({ home, bearerToken, accountFetch, selfHostId: () => "host-a" }));
+  next.route("/api/network", networkRoutes({ home, bearerToken, accountFetch: fetchFromAccount as never, selfHostId: () => "host-a" }));
   return next;
 };
 beforeEach(() => {
@@ -48,7 +48,7 @@ beforeEach(() => {
 });
 afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); vi.restoreAllMocks(); vi.unstubAllEnvs(); process.exitCode = undefined; });
 
-function cli(tokenFile: Record<string, string> = {}) {
+function cli(tokenFile: Record<string, string> = {}, extra: Partial<NetworkDeps> = {}) {
   const lifecycleDeps: LifecycleDeps = {
     spawn: vi.fn(), fetch: vi.fn(async () => ({ ok: true })), kill: vi.fn(),
     readFile: (p) => p === STATE_FILE ? JSON.stringify({ pid: 123, port: 19731, db: "/fixture/test.sqlite", startedAt: new Date().toISOString() }) : null,
@@ -65,9 +65,71 @@ function cli(tokenFile: Record<string, string> = {}) {
       return call("POST", url, body, options?.headers);
     } }) as never,
     readTokenFile: (path) => { if (!(path in tokenFile)) throw new Error("no such file"); return tokenFile[path]!; },
+    ...extra,
   };
   return new Command().exitOverride().addCommand(networkCommand(deps));
 }
+
+const CODE = "ec1.page";
+const SITE = ["--site", "https://account.example"];
+/** Everything the CLI printed, to check the code never shows up in it. */
+const printed = (...spies: Array<{ mock: { calls: unknown[][] } }>) => spies.flatMap((spy) => spy.mock.calls.flat()).map(String).join("\n");
+
+it.each([
+  ["--code-file", (readStdin: () => Promise<string>) => ({ readCodeFile: (path: string) => { if (path !== "/code") throw new Error("no such file"); return CODE; }, readStdin }), ["--code-file", "/code"]],
+  ["--code-stdin", (readStdin: () => Promise<string>) => ({ readStdin }), ["--code-stdin"]],
+] as const)("enrolls with the one-time code from %s, as with the argument, without the code on the command line or in output", async (flag, deps, args) => {
+  listed.clear();
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const readStdin = vi.fn(async () => `${CODE}\n`);
+  const argv = ["node", "rig", "network", "enroll", ...args, ...SITE];
+  await cli({}, deps(readStdin)).parseAsync(argv);
+  expect(process.exitCode).toBeUndefined();
+  // The account stub enrolls only for this exact code, so enrolling proves the read code reached the enrollment body.
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect/);
+  expect(posts.map((p) => p.url)).toEqual(["/api/network/installations"]);
+  expect(readStdin).toHaveBeenCalledTimes(flag === "--code-stdin" ? 1 : 0);
+  expect(argv.join(" ")).not.toContain(CODE);
+  expect(printed(out, err)).not.toContain(CODE);
+});
+
+it("reads --code-file from disk with the default reader, trimmed, and notes a file others can read without showing it", async () => {
+  listed.clear();
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const file = join(home, "code.txt");
+  writeFileSync(file, `${CODE}\n`);
+  chmodSync(file, 0o644); // whatever the umask, so the note is exercised
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--code-file", file, ...SITE]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\//);
+  expect(String(err.mock.calls[0]?.[0])).toBe(`Note: ${file} can be read by other users of this machine.`);
+  expect(printed(out, err)).not.toContain(CODE);
+});
+
+it("refuses a missing, doubled or unreadable code before contacting the daemon, and never falls back to another source", async () => {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const readStdin = vi.fn(async () => `${CODE}\n`);
+  const readCodeFile = (path: string) => { if (path === "/empty") return ""; throw new Error("no such file"); };
+  const run = async (args: string[], extra: Partial<NetworkDeps> = { readCodeFile, readStdin }) => {
+    process.exitCode = undefined;
+    await cli({}, extra).parseAsync(["node", "rig", "network", "enroll", ...args, ...SITE]);
+    return { exitCode: process.exitCode, message: String(err.mock.calls.at(-1)?.[0]) };
+  };
+  expect(await run([])).toEqual({ exitCode: 1, message: "Give the one-time code: as the argument, with --code-file <path>, or with --code-stdin." });
+  for (const doubled of [[CODE, "--code-file", "/code"], [CODE, "--code-stdin"], ["--code-file", "/code", "--code-stdin"]]) {
+    expect(await run(doubled)).toEqual({ exitCode: 1, message: "Give the one-time code once: as the argument, with --code-file <path>, or with --code-stdin." });
+  }
+  expect(await run(["--code-file", "/missing"])).toEqual({ exitCode: 1, message: "Can't read the code file: no such file" });
+  expect(await run(["--code-file", "/empty"])).toEqual({ exitCode: 1, message: "The code file /empty is empty." });
+  expect(await run(["--code-stdin"], { readStdin: async () => " \n" })).toEqual({ exitCode: 1, message: "Standard input held no code." });
+  expect(await run(["--code-stdin"], { readStdin: async () => { throw new Error("stdin closed"); } })).toEqual({ exitCode: 1, message: "Can't read the code from standard input: stdin closed" });
+  // Standard input is read only when asked for, and a failed read never falls back to another source.
+  expect(readStdin).not.toHaveBeenCalled();
+  expect(posts).toEqual([]);
+  expect(printed(err)).not.toContain(CODE);
+});
 
 it("connects a seat with its token file, shows it in status without the token, and disconnects it", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -134,7 +196,7 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   await cli().parseAsync(["node", "rig", "network", "enroll", "ec1.page", "--site", "https://account.example"]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nConnect a seat with rig network connect <seat> --as <name>\.$/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect <seat> --as <name>\.$/);
 
   await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team"]);
   expect(process.exitCode).toBe(1);
@@ -147,7 +209,9 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   await cli().parseAsync(["node", "rig", "network", "status"]);
   const status = String(out.mock.calls.at(-1)?.[0]).split("\n");
   expect(status[0]).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-/);
-  expect(status[1]).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> alpha@acct at https:\/\/account\.example\/mcp/);
+  // Under the enrollment, its sharing choice as it is now (CodeRabbit on #4394), then the connection.
+  expect(status[1]).toMatch(/^  Fleet inventory: not shared unless you choose to/);
+  expect(status[2]).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> alpha@acct at https:\/\/account\.example\/mcp/);
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
   expect(String(out.mock.calls.at(-1)?.[0])).not.toMatch(/oik1_|bear-alpha/);
 
@@ -159,6 +223,126 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   // Every network write waits past the daemon's 30 s account deadline, so the account's own answer is what's shown.
   expect(posts.map((p) => p.url)).toEqual(["/api/network/installations", "/api/network/bindings", expect.stringMatching(/^\/api\/network\/bindings\/.+\/disconnect$/)]);
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);
+});
+
+it("with two networks: enroll names each, connect takes --network, status names it, and unenroll says what the account confirmed", async () => {
+  // An account that names the code's network and can end an installation (until it's switched off below).
+  const networks: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "Beta" },
+  };
+  const installs = new Map<string, { network: { id: string; handle: string; label: string }; names: Set<string> }>();
+  let unenrollOffered = false;
+  const twoNetworks = async (url: string, init: { method: string; body: string; headers?: Record<string, string> }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string; participants?: string[] };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    if (path === "/api/connector/enroll") {
+      const network = networks[body.code ?? ""];
+      if (!network) return reply(400, { error: "code_not_current" });
+      installs.set(`oik1_${network.id}_key`, { network, names: new Set() });
+      return reply(200, { installation: { id: `inst-${network.id}`, name: "lab" }, key: `oik1_${network.id}_key`, network });
+    }
+    const install = installs.get(init.headers?.Authorization?.replace(/^Bearer /, "") ?? "");
+    if (!install) return reply(401, { error: "not_enrolled" });
+    if (path === "/api/connector/unenroll") return unenrollOffered ? reply(200, { ok: true }) : reply(404, { error: "not_found" });
+    const participants = (body.participants ?? []).map((name) => (install.names.has(name) ? { name, state: "connected" } : (install.names.add(name), { name, state: "connected", bearer: `bear-${name}` })));
+    return reply(200, { participants, mcp: `https://account.example/n/${install.network.handle}/mcp`, rig: `n-${install.network.id}`, network: install.network });
+  };
+  app = routesWith(null, twoNetworks as never);
+  const node = rigs.addNode(rigs.listRigs().find((r) => r.name === "lab")!.id, "qa", { runtime: "claude-code" });
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s2', ?, 'dev-qa@lab', 'running')").run(node.id);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const last = (spy: typeof out) => String(spy.mock.calls.at(-1)?.[0]);
+
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  expect(last(out)).toMatch(/^Enrolled at https:\/\/account\.example\/ in Alpha \(hhalpha\) as installation lab \(neti-[0-9a-f]{20}\)\n/);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  expect(last(out)).toMatch(/^Enrolled at https:\/\/account\.example\/ in Beta \(hhbeta\) as installation lab \(neti-/);
+
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha"]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toMatch(/Name the network with --network <network>: Alpha \(hhalpha\): hhalpha; Beta \(hhbeta\): hhbeta\. \(network_selection_needed\)$/);
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha", "--network", "hhalpha"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> alpha@n-netalpha at https:\/\/account\.example\/n\/hhalpha\/mcp  in Alpha \(hhalpha\)  no contact yet\n/);
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-qa@lab", "--as", "beta", "--network", "Beta"]);
+  expect(last(out)).toContain("-> beta@n-netbeta at https://account.example/n/hhbeta/mcp");
+
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const status = last(out).split("\n");
+  expect(status.filter((l) => l.startsWith("Enrolled at")).map((l) => l.replace(/\(neti-[0-9a-f]{20}\)/, "(neti)"))).toEqual([
+    "Enrolled at https://account.example/ in Alpha (hhalpha) as installation lab (neti)",
+    "Enrolled at https://account.example/ in Beta (hhbeta) as installation lab (neti)",
+  ]);
+  expect(status.find((l) => l.includes("dev-impl@lab"))).toContain("at https://account.example/n/hhalpha/mcp  in Alpha (hhalpha)");
+
+  // An account that can't end an installation yet: the seat is disconnected here, and the account page is the remedy.
+  await cli().parseAsync(["node", "rig", "network", "unenroll", "hhalpha"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Unenrolled Alpha \(hhalpha\) at https:\/\/account\.example\/ \(neti-[0-9a-f]{20}\)\.\nDisconnected 1 seat:\n  netb-[0-9a-f]{20}  dev-impl@lab as alpha\nThe account couldn't confirm it ended the installation \(this account doesn't offer ending an installation from here yet\): remove it on the account page\.$/);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const after = last(out);
+  expect(after).not.toContain("in Alpha (hhalpha) as installation");
+  expect(after).toContain("couldn't confirm the account dropped alpha: its network was unenrolled here, so remove it on the account page");
+  expect(after).toMatch(/dev-qa@lab -> beta@n-netbeta at https:\/\/account\.example\/n\/hhbeta\/mcp  in Beta \(hhbeta\)/);
+
+  unenrollOffered = true;
+  await cli().parseAsync(["node", "rig", "network", "unenroll", "Beta"]);
+  expect(last(out)).toMatch(/\nThe account ended the installation, so its names are dropped there\.$/);
+  expect(posts.filter((p) => p.url.endsWith("/unenroll")).every((p) => (p.timeoutMs ?? 0) >= 45_000)).toBe(true);
+});
+
+it("--replace stays a plain flag: today's `enroll --replace <code>` keeps its code, and --network names which of several to replace", async () => {
+  // Each code is a new installation in its network; ending one always succeeds.
+  const networks: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "a.2": { id: "netalpha", handle: "hhalpha", label: "Alpha" },
+    "a.3": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "Beta" },
+  };
+  const ended: string[] = [];
+  app = routesWith(null, (async (url: string, init: { method: string; body: string; headers?: Record<string, string> }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string; participants?: string[] };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    if (path === "/api/connector/enroll") {
+      const network = networks[body.code ?? ""];
+      return network ? reply(200, { installation: { id: `inst-${body.code}`, name: "lab" }, key: `oik1_${body.code}_key`, network }) : reply(400, { error: "code_not_current" });
+    }
+    if (path === "/api/connector/unenroll") { ended.push(init.headers?.Authorization ?? ""); return reply(200, { ok: true }); }
+    return reply(200, { participants: [], mcp: "https://account.example/mcp", rig: "" });
+  }) as never);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const last = (spy: typeof out) => String(spy.mock.calls.at(-1)?.[0]);
+  const installationIds = async () => ((await (await app.request("/api/network/bindings")).json()) as { installations: Array<{ installationId: string }> })
+    .installations.map((i) => i.installationId);
+
+  // One enrollment, today's argument order: the word after --replace is the code, not a network.
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.2", ...SITE]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Enrolled at https:\/\/account\.example\/ in Alpha \(hhalpha\) as installation lab \(neti-[0-9a-f]{20}\)\nThe account ended the old installation/);
+  expect(ended).toEqual(["Bearer oik1_a.1_key"]);
+  expect(await installationIds()).toEqual(["inst-a.2"]);
+
+  // Two enrollments: a bare --replace lists them, naming --network; --network picks one, in either order.
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.3", ...SITE]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toMatch(/Name the network with --replace --network <network>: Alpha \(hhalpha\): hhalpha; Beta \(hhbeta\): hhbeta\. \(network_selection_needed\)$/);
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.3", ...SITE, "--network", "hhalpha"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(ended).toEqual(["Bearer oik1_a.1_key", "Bearer oik1_a.2_key"]);
+  expect((await installationIds()).sort()).toEqual(["inst-a.3", "inst-b.1"]);
+
+  // --network alone is refused before anything is sent: a code enrolls in its own network.
+  const sent = posts.length;
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.3", ...SITE, "--network", "hhbeta"]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toBe("--network names the enrollment to replace, so it goes with --replace. A new code enrolls in the network it was made for.");
+  expect(posts.length).toBe(sent);
 });
 
 it("sends the operator bearer on its writes, so a daemon with one configured takes them", async () => {
@@ -206,7 +390,7 @@ it("shows provider removal pending and superseded distinctly without credentials
 });
 
 // The hub's rig_team lists the asking participant too; `peers` leaves out exactly the binding's own hub seat.
-function hubPeers(seats: Array<{ session: string; label?: string }>, hostedMembers?: Array<{ session: string; label?: string }>) {
+function hubPeers(seats: Array<{ session: string; label?: string; unavailable?: string; caveat?: string | null }>, hostedMembers?: typeof seats) {
   app = new Hono();
   app.get("/api/network/bindings/:id/peers", (c) => c.json({ bindingId: c.req.param("id"), hubSeat: "alex@team",
     team: { rig: { name: "team" }, lead: { session: "lead@team" }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}) } }));
@@ -224,6 +408,28 @@ it("lists the hub's peers without the asking seat itself, in text and JSON", asy
   expect(json.team.seats.map((p: { session: string }) => p.session)).toEqual(["lead@team", "alex@team-2"]);
   expect(json.team.hostedMembers.map((p: { session: string }) => p.session)).toEqual(["helper@team"]);
   expect(json).toMatchObject({ bindingId: "netb-fixture", hubSeat: "alex@team", team: { rig: { name: "team" }, lead: { session: "lead@team" }, leadNote: "send work here" } });
+  expect(process.exitCode).toBeUndefined();
+});
+
+
+it.each([
+  ["unavailable", { unavailable: "Not connected since December 3, 2026. Requests wait until its person reconnects it.", caveat: "Fallback caveat." },
+    "Not connected since December 3, 2026. Requests wait until its person reconnects it."],
+  ["caveat only", { caveat: "Not connected now: requests wait until its person reconnects it." },
+    "Not connected now: requests wait until its person reconnects it."],
+  ["neither", {}, undefined],
+] as const)("shows the hub's peer explanation (%s) in both peer lists", async (_kind, fields, explanation) => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const seat = { session: "lead@team", label: "the team lead", ...fields };
+  const member = { session: "helper@team", label: "a helper", ...fields };
+  hubPeers([seat], [member]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  const note = explanation ? "  " + explanation : "";
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    "Peers alex@team can send to:", "  lead@team  the team lead" + note, "  helper@team  a helper" + note,
+  ].join("\n"));
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).team).toMatchObject({ seats: [seat], hostedMembers: [member] });
   expect(process.exitCode).toBeUndefined();
 });
 
@@ -313,5 +519,89 @@ it("shows the binding or seat as optional in each verb's usage", () => {
   const network = networkCommand();
   const usage = (name: string) => network.commands.find((c) => c.name() === name)!.helpInformation().split("\n")[0];
   expect(usage("peers")).toBe("Usage: network peers [options] [binding-or-seat]");
-  expect(usage("request")).toBe("Usage: network request [options] [binding-or-seat] <peer>");
+  expect(usage("request")).toBe("Usage: network request [options] [binding-or-seat] [peer]");
+});
+
+ it("sends requesterOf instead of a peer name, through the own seat or explicit binding", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  for (const positional of [[], ["netb-fixture"]]) {
+    await cli().parseAsync(["node", "rig", "network", "request", ...positional, "--requester-of", "work-1", "--id", "question-1", "--body-file", ask, "--json"]);
+    const value = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
+    expect(value).toMatchObject({ ref: positional[0] ?? "dev-impl@lab", requesterOf: "work-1", requestId: "question-1", body: "Which audience?" });
+    expect(value).not.toHaveProperty("peer");
+  }
+});
+
+
+it.each(["", "   "])("CR rejects supplied blank requesterOf %j without sending a peer request", async (value) => {
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  const before = posts.length;
+  await expect(cli().parseAsync(["node", "rig", "network", "request", "lead@team", `--requester-of=${value}`, "--id", "blank-requester", "--body-file", ask])).rejects.toThrow();
+  expect(posts).toHaveLength(before);
+});
+
+it("enroll --share-inventory chooses to share, and rig network sharing shows and changes the choice", async () => {
+  listed.clear();
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE, "--share-inventory"]);
+  expect(process.exitCode).toBeUndefined();
+  const enrolledText = String(out.mock.calls.at(-1)?.[0]);
+  const id = /\((neti-[0-9a-f]{20})\)/.exec(enrolledText)![1]!;
+  expect(enrolledText).toContain(`\nFleet inventory: shared with this network, so its account page shows this machine's registered machines, rigs and seats. To stop: rig network sharing ${id} off.`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", id]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("Fleet inventory: shared with this network");
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "off"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(posts.at(-1)?.url).toBe(`/api/network/installations/${id}/sharing`);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/not shared with this network, as you chose[\s\S]*asked to delete what it holds for this machine/);
+  // rig network status shows the choice as it is now under the enrollment (CodeRabbit on #4394).
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`(${id})\n  Fleet inventory: not shared with this network, as you chose. To share it: rig network sharing ${id} on.`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "auto"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("not shared unless you choose to, except on a network you own");
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "maybe"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("'maybe' isn't a choice: use on, off or auto.");
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "sharing", "nope"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("No enrollment here is 'nope'");
+});
+
+it("rig network sharing names an enrollment as the daemon does: its id, its network's id or handle, then a label only one has", async () => {
+  // Two networks at one site: Alpha's handle is the other's label, and both are labelled "Shared".
+  const nets: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "beta", label: "Shared" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "beta" },
+  };
+  const named = async (url: string, init: { method: string; body: string }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    const network = nets[body.code ?? ""];
+    if (path === "/api/connector/enroll" && network) return reply(200, { installation: { id: `inst-${network.id}`, name: "lab" }, key: `oik1_${network.id}_key`, network });
+    return reply(404, { error: "not_found" });
+  };
+  app = routesWith(null, named as never);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  // "beta" is Alpha's handle and Beta's label: the handle wins, as in the daemon.
+  await cli().parseAsync(["node", "rig", "network", "sharing", "beta"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in Shared \(beta\)[\s\S]*rig network sharing neti-[0-9a-f]{20} on\./);
+  await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in Shared \(beta\)[\s\S]*rig network sharing neti-[0-9a-f]{20} on\./);
+  nets["b.1"]!.label = "Shared";
+  db.prepare("UPDATE network_installations SET network_label = 'Shared'").run();
+  await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
 });

@@ -12,9 +12,6 @@ import path from "node:path";
 import { Hono } from "hono";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
@@ -27,12 +24,13 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import { abandonOpenHandoverAttempt, openHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
+import { abandonOpenHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SessionAddressConflict } from "../src/domain/session-registry.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const relay = createRequire(import.meta.url)(path.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs")) as {
   buildSessionIdentityPayload(p: unknown, env: Record<string, string>): Record<string, unknown> | null;
@@ -97,6 +95,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       sendKeys: vi.fn(async (...a: unknown[]) => { calls.sendKeys(...a); return { ok: true }; }),
       capturePaneScreen: vi.fn(async () => requested ? freshFrame : `${oldFrame}\n❯ `),
       capturePaneContent: vi.fn(async () => requested ? freshFrame : `${oldFrame}\n❯ `),
+      getSessionEnv: async () => undefined,
       getDefaultShell: vi.fn(async () => "/bin/zsh"),
       getPaneCommand: vi.fn(async () => running() ? "claude" : "zsh"),
       getPanePid: vi.fn(async () => 100),
@@ -172,8 +171,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(startedAtMs);
     for (const fn of Object.values(calls)) fn.mockReset();
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     discoveryRepo = new DiscoveryRepository(db);
@@ -247,6 +245,21 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     expect(await sessionStart(generation)).toMatchObject({ ok: true, tokenPersisted: true });
     // And there is nothing left to recover.
     expect(await service().recover({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: false, code: "no_handover_to_recover" });
+  });
+
+  // The adopted successor's generation goes into the seat's tmux session, so a later pane or relaunch there starts
+  // as it. A failed write is a warning on the committed recovery, which stands.
+  it.each([true, false])("the recovery names the adopted successor's generation in the seat's session (write ok: %s)", async (ok) => {
+    const generation = await failedHandover();
+    const write = vi.fn(async () => ok ? { ok: true as const } : { ok: false as const, code: "tmux_error", message: "tmux unavailable" });
+    (tmuxRef as unknown as { setRuntimeSwitchEnvironment: typeof write }).setRuntimeSwitchEnvironment = write;
+    const result = await service().recover({ seatRef: SEAT, reason: "adopt the running successor" });
+    expect(result).toMatchObject({ ok: true });
+    expect(write).toHaveBeenCalledExactlyOnceWith(SEAT, "claude-code", generation);
+    if (!result.ok || !("result" in result)) throw new Error("expected a committed recovery");
+    const warned = (result.result.warnings ?? []).some((w) => w.includes("still names the previous occupant (tmux unavailable)"));
+    expect(warned).toBe(!ok);
+    expect(sessionRegistry.currentOccupantTenure(nodeId)).toMatchObject({ generationUuid: generation });
   });
 
   // CodeRabbit on #3044 (the activity grant): only a Claude successor is adopted, and the Claude launch issues no
@@ -695,7 +708,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         node: db.prepare("SELECT tmux_session, tmux_pane FROM bindings WHERE node_id = ?").get(parentNodeId),
         tenure: sessionRegistry.currentOccupantTenure(parentNodeId),
       });
-      /** A fork handover that fails after its successor is ready (a live owner's claim on the pane, as in #2861 item
+      /** An older daemon's in-place fork handover that failed after its successor was ready (as in #2861 item
        *  2), whose owner then goes, so the attempt is left to recover. The pane's Claude then carries a fork's argv, as the
        *  adapter launches it: `--resume <forkedFrom> --fork-session` (default: the parent's conversation at launch; null:
        *  a wrapper that left no parent in the argv; `equals`: the `--resume=<id>` form). */
@@ -710,9 +723,19 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         sessionRegistry.updateStatus(ownerSession.id, "running");
         const row = discoveryRepo.upsertDiscoveredSession({ tmuxSession: SEAT, tmuxPane: "%9", runtimeHint: "claude-code", confidence: "high" });
         discoveryRepo.markClaimed(row.id, owner.id);
-        const result = await service().handover({ seatRef: SEAT, source, reason: "context-wall" });
-        expect(result).toMatchObject({ ok: false, code: "discovered_not_active" });
-        expect(openHandoverAttempt(db, nodeId)).toMatchObject({ failedStep: "finalize", sourceOutcome: { mode: "fork", forkId: "captured" } });
+        const successorGeneration = sessionRegistry.reserveOccupantGeneration();
+        if (!successorGeneration) throw new Error("No reserved fixture generation");
+        recordFailedHandoverAttempt(db, {
+          nodeId, canonicalSession: SEAT, pane: "%9", runtime: "claude-code", successorGeneration,
+          predecessorGeneration: sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
+          predecessorSessionId: sessionId, sourceRaw: source, reason: "context-wall", operator: null,
+          resumeType: "claude_id", resumeToken: successorToken, contextDelivery: "not_sent",
+          departingProcess: "ended-graceful", launchAdditionNotes: [], startedWithoutRequired: [],
+          appliedLaunch: null, executable: null, executableIsScript: false, failedStep: "finalize",
+          failureCode: "discovered_not_active",
+          sourceOutcome: { mode: "fork", forkedFrom: source.slice("fork:".length), forkId: "captured" },
+        });
+        requested = true;
         sessionRegistry.updateStatus(ownerSession.id, "exited");
         rigRepo.archiveRig(otherRig.id);
         if (parentAtLaunch) {
@@ -1328,6 +1351,23 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       if (!result.ok || !("result" in result)) throw new Error(`expected a committed recovery: ${JSON.stringify(result)}`);
       expect(resumeTarget()).toBe(successorToken);
       expect(result.result.warnings).toEqual([expect.stringContaining("couldn't be read")]);
+    });
+
+    it("#3915: a recovery whose commit fails returns its own warning, and not the failed attempt's", async () => {
+      const earlier = "Could not reconcile EXTRA for %9 before respawn.";
+      (tmuxRef.respawnPane as ReturnType<typeof vi.fn>).mockImplementationOnce(async (...a: unknown[]) => {
+        calls.respawnPane(...a); return { ok: true, warnings: [earlier] };
+      });
+      const generation = await failedHandover();
+      expect(calls.respawnPane).toHaveBeenCalledTimes(1);   // the failed attempt's launch raised `earlier`
+      // The generation is taken elsewhere, so the recovery's commit fails and rolls back.
+      const rig = rigRepo.createRig("other-rig");
+      const other = rigRepo.addNode(rig.id, "dev.other", { runtime: "claude-code", cwd: "/other" });
+      sessionRegistry.mintOccupantTenure(other.id, "adopt", null, generation);
+      // No session file for the successor's process, so its current conversation is unread: the recovery's own warning.
+      const result = await service().recover({ seatRef: SEAT, reason: "adopt" });
+      expect(result).toMatchObject({ ok: false, code: "handover_commit_failed", warnings: [expect.stringContaining("couldn't be read")] });
+      expect(JSON.stringify(result)).not.toContain(earlier);
     });
 
     // The maintainer's review (:1050): a session file that can't be read and one that confirms the launch's conversation

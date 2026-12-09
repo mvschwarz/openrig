@@ -1,6 +1,10 @@
+import { readPlatformEnv } from "./platform-env.js";
+import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
 import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { communityLaunchWrapperCompatibility, isLaunchWrapperRuntime, sameLaunchWrapper, validateLaunchWrapper } from "./launch-wrapper.js";
+import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
@@ -10,6 +14,7 @@ import { parseTerminalPolicy, TerminalPolicyRefusal, TerminalPolicyStore, type T
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import type { CurrentModelReader } from "./model-divergence/current-model-reader.js";
 import type Database from "better-sqlite3";
+import { clearStartupTextOverride, editSavedStartupText, inspectSavedStartupText, type StartupTextLayer } from "./seat-startup-text.js";
 import type { RigRepository } from "./rig-repository.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -45,26 +50,38 @@ import { planCwdPreparation } from "./seat-cwd-preparation.js";
 import { resolvePermissionPolicyAttachment, validatePermissionPolicyRef } from "./permission-policy/policy-ref.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { PaneCutoverTiming } from "./pane-cutover.js";
+import { terminatePaneInPlace } from "./pane-cutover.js";
 import {
-  effortPrecedence, emittedEffortFromArgv, readNativeEffort, readSeatEffort, resolveSeatEffort, unknownLevelWarning,
+  effortPrecedence, emittedEffortFromArgv, readLaunchedEffort, readNativeEffort, readSeatEffort, resolveSeatEffort, unknownLevelWarning,
   type EffortResolution, type NativeEffortObservation,
 } from "./seat-effort.js";
 import {
-  claudeCommandSessionToken, codexProcessArgv, codexProcessResumeToken, observeClaudePaneRuntime, observeCodexPaneProcess, processArgv,
+  claudeCommandSessionToken, codexProcessResumeToken, processArgv,
 } from "./native-process-lineage.js";
 import { defaultInPlaceRestartIo } from "./seat-restart-in-place.js";
 import nodePath from "node:path";
+import { readNodeStartupSnapshot } from "./restore-guidance.js";
+import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 import {
   CodexInPlaceRestart, type InPlaceCodexLauncher, type InPlaceRestartIo, type InPlaceRestartRefusal,
   type InPlaceRestartReport, type InPlaceRestartTarget, type InPlaceVerifyResult,
 } from "./seat-restart-in-place.js";
+import {
+  ClaudeInPlaceRestart, type ClaudeRestartIo, type ClaudeRestartRefusal, type ClaudeRestartReport, type ClaudeRestartTarget,
+  type ClaudeRestartVerifyResult, type ClaudeSiblingReads, type FleetIdleCheck, type InPlaceClaudeLauncher,
+} from "./claude-restart-in-place.js";
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
-import { sessionCommunityHarnessSelect } from "./session-registry.js";
+import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
+import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
 import { readProcessTable, readProcessTableCensusNow, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { runtimeOfRow, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
+import { SnapshotCapture } from "./snapshot-capture.js";
+import { SnapshotRepository } from "./snapshot-repository.js";
+import { CheckpointStore } from "./checkpoint-store.js";
 import { applySelectedHome, readRuntimeHomeState, recordRuntimeHome, revertSelectedHome, RECORDABLE_HOME_RUNTIMES, type RecordRuntimeHomeResult, type RuntimeHomeRecordRef,
   type RuntimeHomeState, type SelectedHomePlan } from "./seat-runtime-home-record.js";
 
@@ -128,6 +145,7 @@ export interface SeatLifecycleDeps {
   readProcessCensus?: () => Promise<ProcessTableCensus>;
   nodeLauncher?: NodeLauncher;
   startupOrchestrator?: StartupOrchestrator;
+  inspectStartupActions?: (rigId: string, nodeId: string) => Promise<import("./types.js").StartupAction[] | null>;
   /** Arms the seat's continuity notice (its `managed-compaction` or `apprentice-handover` jobs) for the occupant a fresh launch just
    *  started, reconciled by the seat's stable address. Resolves to a warning to report, or null. A failure never fails the launch. */
   armContinuity?: (rigId: string, nodeId: string) => Promise<string | null>;
@@ -136,7 +154,11 @@ export interface SeatLifecycleDeps {
   activityOracle?: { declareOccupantSwap(nodeId: string, generation: string): void; getSeatState?(nodeId: string): ArbitratedSeatState | null };
   /** Test seams for the in-place restart's OS reads and stop timing; production uses the defaults. */
   inPlaceRestartIo?: Partial<InPlaceRestartIo>;
+  /** #3766: the Claude restart's process and file reads; injectable for tests. */
+  claudeRestartIo?: Partial<ClaudeRestartIo>;
   inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
+  /** The hook bridge: a Claude in-place restart ends the seat's in-memory waiter arm before its stop (#3766). */
+  hookBridge?: { retireArm(nodeId: string): void } | null;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
   transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPath(threadId: string): string | null };
@@ -159,6 +181,7 @@ export interface SeatRefusal {
   code:
     | "terminal_policy_refused"
     | "terminal_policy_unavailable"
+    | "not_claude"
     | "seat_ref_required"
     | "seat_not_found"
     | "seat_ambiguous"
@@ -166,10 +189,16 @@ export interface SeatRefusal {
     | "missing_model"
     | "missing_cwd"
     | "invalid_cwd"
+    | "invalid_expectation"
+    | "cwd_baseline_changed"
     | "cwd_check_failed"
     | "cwd_persistence_failed"
     | "cwd_configuration_changed"
     | "cwd_destination_conflict"
+    | "invalid_launch_wrapper"
+    | "launch_wrapper_unsupported_runtime"
+    | "launch_wrapper_configuration_changed"
+    | "launch_wrapper_persistence_failed"
     | "missing_reason"
     | "permission_selection_refused"
     | "no_session"
@@ -190,6 +219,7 @@ export interface SeatRefusal {
     | "attention_required"
     | "runtime_identity_unverified"
     | "not_codex"
+    | "not_claude"
     | "typing_guard_enabled"
     | "missing_effort"
     | "invalid_effort"
@@ -218,8 +248,21 @@ export interface SeatRefusal {
   processLimits?: SeatProcessLimitsProblem;
 }
 
-export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | SeatRefusal;
-export type VerifyRestartInPlaceResult = InPlaceVerifyResult | SeatRefusal;
+/** #3766 fleet: what a fleet run adds to one Claude seat's restart. A single-seat restart passes neither. */
+export interface FleetRestartOptions {
+  /** The run's handle, recorded on the seat's restart events so a later per-seat result can't pass for this run's. */
+  fleetRun?: string;
+  /** Under the lease, after the plan comparison and before any effect: the run's cancel, and with --wait-for-idle one
+   *  pane-only readiness reading. */
+  idleCheck?: () => Promise<FleetIdleCheck>;
+  /** A fleet plan only: its reads of the other Claude seats, shared by its seats' plans (each sibling read once per plan). */
+  siblingReads?: ClaudeSiblingReads;
+}
+
+export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | SeatRefusal;
+/** The Codex restart's results only: what a caller that restarts Codex seats alone (the provider switch) gets. */
+export type CodexRestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | SeatRefusal;
+export type VerifyRestartInPlaceResult = InPlaceVerifyResult | ClaudeRestartVerifyResult | SeatRefusal;
 
 export interface SeatDescriptor {
   rigId: string;
@@ -239,14 +282,27 @@ export type SetPermissionsToResult =
 export type SetCwdResult =
   | { ok: true; seat: SeatDescriptor; from: string | null; to: string; changed: boolean;
       effect: "next_launch"; warnings: string[] }
-  | (SeatRefusal & { warnings?: string[] });
+  | (SeatRefusal & { warnings?: string[]; expected?: { nodeId?: string; cwd?: string }; current?: { nodeId: string; cwd: string | null } });
 
 interface SetCwdInput {
   seatRef: string;
   cwd: string;
   reason: string;
   operator?: string | null;
+  expectedNodeId?: unknown;
+  expectedCwd?: unknown;
 }
+
+export type SetLaunchWrapperResult =
+  | { ok: true; seat: SeatDescriptor; from: string[] | null; to: string[] | null; changed: boolean;
+      effect: "next_launch"; warnings: string[] }
+  | SeatRefusal;
+
+type SetLaunchWrapperInput = SeatSettingTarget & {
+  argv: unknown;
+  reason: string;
+  operator?: string | null;
+};
 
 export type SetPolicyResult =
   | { ok: true; seat: SeatDescriptor; from: string | null; to: string; launchPosture: "floor" | "full_bypass" | "auto"; changed: boolean; effect: string }
@@ -303,6 +359,9 @@ export type StopSeatResult =
   | { ok: true; seat: SeatDescriptor; sessionName: string; sessionId: string; paneOnly?: boolean;
     /** #2940: a keep_alive seat whose session was already gone; the stop is recorded so it stays down. */
     alreadyDown?: true; message?: string }
+  /** A seat that has never started: the stop is recorded and nothing is killed. */
+  | { ok: true; seat: SeatDescriptor; sessionName: null; sessionId: null; beforeFirstStart: true; alreadyRecorded?: true; message: string;
+    paneOnly?: undefined; alreadyDown?: undefined }
   | (SeatRefusal & { partialEffect?: boolean; stopPhase?: StopPhase });
 
 /** The narrow identity reviewed before an optional checked stop. */
@@ -348,6 +407,8 @@ export type LaunchFreshResult =
       advisor?: string | null;
       startupPolicyHash: string;
       supersededSessionIds: string[];
+      /** With `recap`, what was seen of the earlier session's recap sent to this one (see SessionRecap). */
+      recap?: SessionRecap | "unknown";
       warnings?: string[];
     }
   | (SeatRefusal & {
@@ -387,6 +448,7 @@ export interface ParsedStartupContext {
 
 export class SeatLifecycleService {
   private readonly db: Database.Database;
+  private readonly inspectStartupActions: SeatLifecycleDeps["inspectStartupActions"];
   private readonly rigRepo: RigRepository;
   private readonly sessionRegistry: SessionRegistry;
   private readonly eventBus: EventBus;
@@ -401,6 +463,8 @@ export class SeatLifecycleService {
   private readonly occupantInvalidator: OccupantInvalidator | null;
   private readonly activityOracle: SeatLifecycleDeps["activityOracle"] | null;
   private readonly inPlaceRestartIo?: Partial<InPlaceRestartIo>;
+  private readonly claudeRestartIo?: Partial<ClaudeRestartIo>;
+  private readonly hookBridge?: { retireArm(nodeId: string): void } | null;
   private readonly inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
   private readonly inPlaceRestartDaemonStartedAt?: Date;
   private readonly transcripts: SeatLifecycleDeps["transcripts"] | null;
@@ -412,6 +476,7 @@ export class SeatLifecycleService {
     if (deps.db !== deps.sessionRegistry.db) throw new Error("SeatLifecycleService: sessionRegistry must share the same db handle");
     if (deps.db !== deps.eventBus.db) throw new Error("SeatLifecycleService: eventBus must share the same db handle");
     this.db = deps.db;
+    this.inspectStartupActions = deps.inspectStartupActions;
     this.rigRepo = deps.rigRepo;
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
@@ -426,6 +491,8 @@ export class SeatLifecycleService {
     this.occupantInvalidator = deps.occupantInvalidator ?? null;
     this.activityOracle = deps.activityOracle ?? null;
     this.inPlaceRestartIo = deps.inPlaceRestartIo;
+    this.claudeRestartIo = deps.claudeRestartIo;
+    this.hookBridge = deps.hookBridge;
     this.inPlaceRestartTiming = deps.inPlaceRestartTiming;
     this.inPlaceRestartDaemonStartedAt = deps.inPlaceRestartDaemonStartedAt;
     this.transcripts = deps.transcripts ?? null;
@@ -609,12 +676,54 @@ export class SeatLifecycleService {
     if (to === path.parse(to).root) {
       return { ok: false, code: "invalid_cwd", message: "Choose a project directory, not a filesystem root, for managed startup files." };
     }
+    let expectedNodeId: string | undefined;
+    if (input.expectedNodeId !== undefined) {
+      if (typeof input.expectedNodeId !== "string" || !input.expectedNodeId.length || /\s/.test(input.expectedNodeId) || input.expectedNodeId.includes("\0")) {
+        return { ok: false, code: "invalid_expectation", message: "expectedNodeId must be a nonempty node id without whitespace." };
+      }
+      expectedNodeId = input.expectedNodeId;
+    }
+    let expectedCwd: string | undefined;
+    if (input.expectedCwd !== undefined) {
+      if (typeof input.expectedCwd !== "string" || !input.expectedCwd.trim() || !path.isAbsolute(input.expectedCwd) || input.expectedCwd.includes("\0")) {
+        return { ok: false, code: "invalid_expectation", message: "expectedCwd must be an absolute working directory on the daemon's host." };
+      }
+      expectedCwd = input.expectedCwd;
+    }
     const resolved = this.resolveSeat(input.seatRef);
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const node = this.rigRepo.getRig(seat.rigId)?.nodes.find(candidate => candidate.id === seat.nodeId);
     if (!node) return { ok: false, code: "seat_not_found", message: "The seat no longer exists.", guidance: SEAT_LOOKUP_GUIDANCE };
     const from = node.cwd;
+    if (expectedNodeId !== undefined || expectedCwd !== undefined) {
+      const canonical = (dir: string): string => {
+        const resolvedPath = path.resolve(dir);
+        try { return fs.realpathSync(resolvedPath); } catch { return resolvedPath; }
+      };
+      const nodeMismatch = expectedNodeId !== undefined && node.id !== expectedNodeId;
+      const cwdMismatch = expectedCwd !== undefined && (
+        from === null || !path.isAbsolute(from) || canonical(from) !== canonical(expectedCwd)
+      );
+      if (nodeMismatch || cwdMismatch) {
+        const detail = nodeMismatch && cwdMismatch
+          ? `node id and saved working directory changed since you inspected it (expected node ${expectedNodeId} and cwd ${expectedCwd}; currently node ${node.id} and cwd ${from ?? "none"})`
+          : nodeMismatch
+            ? `node id changed since you inspected it (expected ${expectedNodeId}, currently ${node.id})`
+            : `saved working directory changed since you inspected it (expected ${expectedCwd}, currently ${from ?? "none"})`;
+        return {
+          ok: false,
+          code: "cwd_baseline_changed",
+          message: `The seat's ${detail}; no directory was created and the cwd was not changed.`,
+          guidance: `Re-inspect the seat with: rig ps --nodes --full --json or rig seat status ${input.seatRef}`,
+          expected: {
+            ...(expectedNodeId !== undefined ? { nodeId: expectedNodeId } : {}),
+            ...(expectedCwd !== undefined ? { cwd: expectedCwd } : {}),
+          },
+          current: { nodeId: node.id, cwd: from },
+        };
+      }
+    }
     try {
       fs.mkdirSync(to, { recursive: true });
       to = fs.realpathSync(to);
@@ -628,7 +737,7 @@ export class SeatLifecycleService {
       return { ok: false, code: "startup_context_runtime_mismatch", message: "The saved startup context belongs to a different runtime." };
     }
     // Resolved as launch resolves it, so a recorded community harness finds its adapter too.
-    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, this.latestSession(node.id)?.community_harness);
+    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, seatRecordedCommunityHarness(this.db, node.id));
     if (!adapter) return { ok: false, code: "runtime_adapter_missing", message: "The configured runtime adapter is unavailable." };
 
     const warnings: string[] = [];
@@ -697,6 +806,65 @@ export class SeatLifecycleService {
     return { ok: true, seat, from, to, changed, effect: "next_launch", warnings };
   }
 
+  /** Save only this seat's wrapper and audit event; its running occupant is untouched. */
+  async setLaunchWrapper(input: SetLaunchWrapperInput): Promise<SetLaunchWrapperResult> {
+    const required = this.requireReason(input.reason);
+    if (required) return required;
+    const resolved = this.resolveSettingTarget(input);
+    if ("code" in resolved) return resolved;
+    const seat = this.describe(resolved);
+    const node = this.rigRepo.getRig(seat.rigId)?.nodes.find(candidate => candidate.id === seat.nodeId);
+    if (!node) return { ok: false, code: "seat_not_found", message: "The seat no longer exists.", guidance: SEAT_LOOKUP_GUIDANCE };
+    let argv: string[];
+    try {
+      argv = validateLaunchWrapper(input.argv);
+    } catch (error) {
+      return { ok: false, code: "invalid_launch_wrapper", message: (error as Error).message };
+    }
+    if (!isLaunchWrapperRuntime(node.runtime)) {
+      return { ok: false, code: "launch_wrapper_unsupported_runtime", message: "A launch wrapper requires a pi, codex, claude-code or supported community-harness seat." };
+    }
+    const from = node.launchWrapper ?? null;
+    const to = argv.length > 0 ? argv : null;
+    const changed = !sameLaunchWrapper(from, to);
+    let persisted: PersistedEvent | null = null;
+    try {
+      const refusal = this.db.transaction((): SeatRefusal | null => {
+        const current = this.resolveSettingTarget(input);
+        const currentNode = this.rigRepo.getRig(seat.rigId)?.nodes.find(candidate => candidate.id === node.id);
+        if ("code" in current || current.nodeId !== node.id || !currentNode
+          || currentNode.runtime !== node.runtime || !sameLaunchWrapper(currentNode.launchWrapper, from)) {
+          return { ok: false, code: "launch_wrapper_configuration_changed", message: "The seat's configuration changed; the launch wrapper was not changed." };
+        }
+        if (changed) {
+          if (!this.rigRepo.setNodeLaunchWrapper(node.id, to)) throw new Error("No node row was updated.");
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.launch_wrapper_changed", rigId: seat.rigId,
+            nodeId: node.id, logicalId: seat.logicalId, from, to, reason: input.reason.trim(), operator: input.operator ?? null });
+        }
+        return null;
+      })();
+      if (refusal) return refusal;
+    } catch (error) {
+      return { ok: false, code: "launch_wrapper_persistence_failed", message: `The launch wrapper was not changed: ${(error as Error).message}` };
+    }
+    if (persisted) this.eventBus.notifySubscribers(persisted);
+    const warnings: string[] = [];
+    if (to) {
+      const compatibility = communityLaunchWrapperCompatibility(node.runtime);
+      if (compatibility === "incompatible") {
+        warnings.push(`The launch wrapper is saved for future launches and the running process is unchanged. With the current community preset "${node.runtime}" (runner without launch_wrapper: true), the next launch will reject it.`);
+      } else if (compatibility === "unknown") {
+        warnings.push(`The launch wrapper is saved for future launches and the running process is unchanged. The community preset "${node.runtime}" is unavailable or incompatible, so its launch-wrapper capability is unknown.`);
+      }
+      try {
+        resolveLaunchWrapperArgv(to, readPlatformEnv(process.env, "PATH") ?? "", process.cwd());
+      } catch {
+        warnings.push(`The wrapper executable ${JSON.stringify(to[0])} is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch.`);
+      }
+    }
+    return { ok: true, seat, from, to, changed, effect: "next_launch", warnings };
+  }
+
   /** The runtime home a seat's next launch uses, with the occupant, original conversation and revision a recording is
    *  made against (rig seat runtime-home). Read only. */
   runtimeHome(seatRef: string): ({ ok: true; seat: SeatDescriptor } & RuntimeHomeState) | SeatRefusal {
@@ -761,8 +929,8 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi") {
-      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${this.settingTargetLabel(input)}" runs ${runtime}; reasoning effort applies to claude-code, codex and pi seats only.` };
+    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui") {
+      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${this.settingTargetLabel(input)}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp and omp-tui seats only.` };
     }
 
     const from = this.readEffort(seat.nodeId);
@@ -858,8 +1026,8 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi") {
-      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${seatRef}" runs ${runtime}; reasoning effort applies to claude-code, codex and pi seats only.` };
+    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui") {
+      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${seatRef}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp and omp-tui seats only.` };
     }
     const saved = this.readEffort(seat.nodeId);
     if (!saved) {
@@ -876,23 +1044,23 @@ export class SeatLifecycleService {
     if (!session || TERMINAL_SESSION_STATUSES.has(session.status) || !target) {
       emitted = { state: "unknown", detail: "The seat has no running session, so no launch to read." };
       observed = { state: "not_verified", detail: "The seat has no running session." };
+    } else if (runtime === "omp" || runtime === "omp-tui") {
+      emitted = { state: "unknown", detail: "OMP effort is saved for the next managed continuation; launch argv has not been verified." };
+      observed = { state: "not_verified", detail: runtime === "omp-tui" ? "Use /effort in OMP to inspect or change this live session's level." : "OMP RPC does not report the effort applied to the live turn." };
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {
-      const observe = runtime === "claude-code" ? observeClaudePaneRuntime : observeCodexPaneProcess;
-      const process = (await observe({ target, tmux: this.tmuxAdapter, ...(runtime === "codex" ? { requireArgv: true } : {}),
-        ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) }))?.process;
-      if (!process) {
+      const launch = await readLaunchedEffort({ runtime, target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+      if (!launch) {
         emitted = { state: "unknown", detail: `No single ${runtime === "claude-code" ? "Claude" : "Codex"} process could be read in the seat's pane.` };
         observed = { state: "not_verified", detail: "The running process could not be read, so no turn can be tied to its launch." };
       } else {
-        const argv = runtime === "codex" ? codexProcessArgv(process) : processArgv(process.command);
-        if (!argv) {
+        const { process } = launch;
+        if (!launch.emitted) {
           emitted = { state: "unknown", detail: "The running Codex's exact arguments could not be read, so its launch effort is unknown." };
           observed = { state: "not_verified", detail: "The running Codex's exact arguments could not be read, so no native turn can be tied to its launch." };
         } else {
-          const flag = emittedEffortFromArgv(runtime, argv);
-          const value = flag.flag === "present" ? flag.value : null;
+          const { value } = launch.emitted;
           emitted = { state: "observed", value, pid: process.pid, startedAt: process.startedAt ?? null, matchesSaved: value === saved.effective };
           // Native effort is attributed only from the transcript of the conversation this process is on.
           const joined = await this.joinedTranscript(runtime, session, process);
@@ -980,7 +1148,7 @@ export class SeatLifecycleService {
         if (own === undefined && process.startedAt) {
           const io = { ...defaultInPlaceRestartIo(), ...this.inPlaceRestartIo };
           const facts = await io.readProcess(process.pid);
-          const home = facts?.env.CODEX_HOME ?? (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
+          const home = facts?.env.CODEX_HOME || (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
           own = home ? await io.readThreadId(process.pid, process.startedAt, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
@@ -1059,7 +1227,8 @@ export class SeatLifecycleService {
               nodeId: seat.nodeId, from, to, actor: input.actor.trim(), reason: input.reason.trim(), effect: "future_launches_only" });
           }
           return { ok: true as const, seat, from, to, changed,
-            effect: "Rules apply at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore these rules; check rollback compatibility and preserve restrictions before downgrading." };
+            effect: "Rules apply at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore these rules; check rollback compatibility and preserve restrictions before downgrading."
+              + (to.ask ? " An older OpenRig without ask rules refuses to launch a seat whose rules include ask. Before downgrading, record this seat's rules without ask with the same command; this audit keeps the asks." : "") };
         })();
         if (persisted) this.eventBus.notifySubscribers(persisted);
         return result;
@@ -1302,9 +1471,15 @@ export class SeatLifecycleService {
   }
 
   /** Stop one managed seat; an explicit expected tuple activates strict identity checks. `recheck` (in-process only, with
-   *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe. */
+   *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe.
+   *  `retryable` (in-process only, with `expected`; a seat pool's own stop) puts this stop's request back after a failure
+   *  proven to have had no effect also when the session was already exited, so the caller can try again.
+   *  `recordBeforeFirstStart: false` (in-process only; a seat pool's own stop) records no stop for a seat that has never
+   *  started: the seat is refused as before (`no_session`, or `session_not_live` for a session already gone), because a
+   *  pool's `drained` phase is its own hold and that record would hold the agent down after the pool brings it back. */
   async stopSeat(input: {
-    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null;
+    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
+    recordBeforeFirstStart?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1322,7 +1497,10 @@ export class SeatLifecycleService {
 
     const session = this.latestSession(resolved.nodeId);
     if (!session) {
-      return { ok: false, code: "no_session", message: `Seat "${input.seatRef}" has no session to stop (checked: latest sessions row for node ${seat.logicalId}).` };
+      if (input.recordBeforeFirstStart === false) {
+        return { ok: false, code: "no_session", message: `Seat "${input.seatRef}" has no session to stop (checked: latest sessions row for node ${seat.logicalId}).` };
+      }
+      return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
     }
     if (session.origin === "claimed") {
       return this.earlierHandoverRefusal(resolved.nodeId, session, "stop refuses to kill it") ?? {
@@ -1342,6 +1520,10 @@ export class SeatLifecycleService {
       if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
         return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator);
       }
+      // No session of this seat ever reached ready, and none is current: the seat has never started.
+      if (input.recordBeforeFirstStart !== false && neverStarted(this.db, resolved.nodeId)) {
+        return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+      }
       return {
         ok: false,
         code: "session_not_live",
@@ -1355,7 +1537,8 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null }, expected: StopPrecondition,
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean;
+      recordBeforeFirstStart?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (!guard) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard." };
@@ -1368,11 +1551,22 @@ export class SeatLifecycleService {
     };
     const initial = selection();
     if (initial) return initial;
-    if (expected.sessionId === null) return { ok: false, code: "no_session", message: "The selected seat has no session to stop." };
+    if (expected.sessionId === null && input.recordBeforeFirstStart === false) {
+      return { ok: false, code: "no_session", message: "The selected seat has no session to stop." };
+    }
+    // The caller's own refusal, read after the lease and the probe, like the live stop's: a stop it withdrew isn't recorded.
+    const recordIfStillWanted = (seat: SeatDescriptor): StopSeatResult =>
+      input.recheck?.() ?? this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
     try {
       return await guard.lifecycle([expected.nodeId], async () => {
         const stale = selection();
         if (stale) return stale;
+        // The selection still names a seat with no session: there is no occupant to end, so only the stop is recorded.
+        if (expected.sessionId === null) {
+          const current = this.resolveSeat(input.seatRef);
+          if ("code" in current) return { ok: false, code: "selection_changed", message: "The selected seat changed." };
+          return recordIfStillWanted(this.describe(current));
+        }
         guard.checkInput(expected.nodeId);
         const resolved = this.resolveSeat(input.seatRef);
         if ("code" in resolved) return { ok: false, code: "selection_changed", message: "The selected seat changed." };
@@ -1388,11 +1582,12 @@ export class SeatLifecycleService {
           if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
             return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator, selection);
           }
+          if (input.recordBeforeFirstStart !== false && neverStarted(this.db, resolved.nodeId)) return recordIfStillWanted(seat);
           return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
         }
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
-          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}) });
+          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) });
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -1400,6 +1595,18 @@ export class SeatLifecycleService {
         : code === "typing_guard_enabled" || code === "draft_aware_lifecycle" ? "typing_guard_enabled" : "tmux_probe_failed",
       message: (error as Error).message };
     }
+  }
+
+  /** A seat that has never started has no occupant for a stop to end. The stop is recorded, so
+   *  restore, `rig start` and queued work leave the seat down until it's started explicitly. Nothing is killed, and a
+   *  missing session row says nothing about processes OpenRig didn't record. A repeated stop keeps the first record. */
+  private recordStopBeforeFirstStart(seat: SeatDescriptor, reason: string, operator?: string | null): StopSeatResult {
+    const recorded = recordStopBeforeStart(this.db, seat.nodeId, reason.trim(), operator ?? null);
+    if (!recorded) return { ok: false, code: "no_session", message: `Seat "${seat.logicalId}" has no session to stop, and this database has no record for a stop before a seat's first start.` };
+    return { ok: true, seat, sessionName: null, sessionId: null, beforeFirstStart: true, ...(recorded.alreadyRecorded ? { alreadyRecorded: true as const } : {}),
+      message: `${recorded.alreadyRecorded ? `Stop already recorded at ${recorded.stop.recordedAt}` : "Stop recorded"}: `
+        + "no managed session of this seat has started, so no process was stopped. Restore, rig start and queued work leave it down. "
+        + `Start it with: rig launch ${seat.rigName} ${seat.logicalId}` };
   }
 
   async cleanSeat(input: { seatRef: string; reason: string; operator?: string | null }): Promise<CleanSeatResult> {
@@ -1521,7 +1728,12 @@ export class SeatLifecycleService {
     if (!pane.ok || pane.pane !== binding.tmuxPane) return { ok: false as const, code: "binding_changed", message: "The managed terminal binding changed; context was not delivered." };
     const adapter = seatAdapter(this.runtimeAdapters, node.runtime, session.community_harness);
     if (!adapter) return { ok: false as const, code: "runtime_adapter_missing", message: "The configured runtime adapter is unavailable." };
-    const ready = await adapter.checkReady({ ...binding, cwd: node.cwd ?? "." });
+    const generation = node.runtime === "claude-code" ? this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid : undefined;
+    const currentBinding = { ...binding, cwd: node.cwd ?? ".", ...(generation ? { launchGeneration: generation } : {}) };
+    const evidence = node.runtime === "claude-code" ? this.sessionRegistry.claudeReadinessOptions(session.id) : undefined;
+    const ready = evidence
+      ? await adapter.checkReady(currentBinding, evidence)
+      : await adapter.checkReady(currentBinding);
     if (!ready.ready) return { ok: false as const, code: "attention_required", message: ready.reason ?? "Resolve the native prerequisite first." };
     const startup = this.readStartupContext(node.id, node.cwd ?? ".");
     if (!startup.ok) return startup.refusal;
@@ -1529,16 +1741,23 @@ export class SeatLifecycleService {
     // Recheck after the asynchronous native observation; startNode immediately
     // records pending before its first await, consuming the retained permission.
     if (this.latestSession(node.id)?.id !== session.id || this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane !== pane.pane
+      || (generation && this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== generation)
       || !this.stillPending(node.id, session.id, pending)) return { ok: false as const, code: "continuation_unavailable", message: "Startup changed during the readiness check. Refresh." };
+    // #4547: a Claude conversation already loaded the file it was launched with; one pinned there when the rig's
+    // setting changed keeps that file and its pin.
+    const claudePin = node.runtime === "claude-code" ? readNodeStartupSnapshot(this.db, node.id)?.guidanceFile : undefined;
     const result = await this.startupOrchestrator.startNode({
       rigId: seat.rigId, nodeId: node.id, sessionId: session.id,
-      binding: { ...binding, cwd: node.cwd ?? ".", model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
+      binding: { ...currentBinding, model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
+        ...(claudePin ? { guidanceFile: claudePin, claudeManagedBlockFile: nodePath.basename(claudePin) as ClaudeManagedBlockFile } : {}),
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
         ...(pending.mode === "fresh" && pending.guidanceLaunchInstructions ? { guidanceFile: null, guidanceLaunchInstructions: true } : {}) },
       adapter, plan: startup.context.plan, resolvedStartupFiles: startup.context.resolvedStartupFiles,
       startupActions: startup.context.startupActions, isRestore: pending.mode === "fork" && pending.isRestore,
       sessionName: session.session_name, skipHarnessLaunch: true, continueFreshStartup: pending.mode === "fresh", includeDurableObligations: true, allowFreshFallback: false,
       ...(pending.mode === "fork" ? { forkSource: { kind: "native_id" as const, value: pending.parentToken } } : {}),
+      // The earlier session's recap the first attempt held without typing: this continuation types it once.
+      ...(pending.mode === "fresh" && pending.predecessorRecap ? { predecessorRecap: pending.predecessorRecap } : {}),
     });
     return { ...result, message: result.ok ? "Configured context delivered to the existing conversation." : result.errors.join("; ") };
   }
@@ -1569,7 +1788,9 @@ export class SeatLifecycleService {
         message: `Persisted startup context runtime '${startup.context.runtime}' does not match current node runtime '${node.runtime ?? "missing"}'.`,
       };
     }
-    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, this.latestSession(node.id)?.community_harness);
+    // The harness the seat was last launched for, even when a newer session lost the selection (#4047: a restore launch
+    // that couldn't tell the harness left a bare shell's row on top), so this fresh launch is how such a seat recovers.
+    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, seatRecordedCommunityHarness(this.db, node.id));
     if (!adapter) {
       return {
         ok: false as const,
@@ -1701,6 +1922,21 @@ export class SeatLifecycleService {
    * Errors are reduced to safe codes;
    * startup text, credentials and process output are not included in the response.
    */
+  /** The earlier session a fresh launch's recap would come from: the seat's newest session with a recorded Claude Code or
+   *  Codex native id, and whether its record is still in the seat's runtime home. */
+  private freshRecapSource(nodeId: string): { nativeId: string; runtime: "claude-code" | "codex"; record: string } | { unavailable: string } {
+    const row = this.db.prepare(
+      "SELECT resume_type, resume_token, agent_app FROM sessions WHERE node_id = ? AND resume_token IS NOT NULL AND resume_token != '' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(nodeId) as { resume_type: string | null; resume_token: string; agent_app: string | null } | undefined;
+    if (!row) return { unavailable: "no earlier session of this seat has a recorded native id" };
+    const runtime = runtimeOfRow(row.resume_type, row.agent_app);
+    if (runtime !== "claude-code" && runtime !== "codex") return { unavailable: `a ${runtime ?? "unknown"} session's record isn't read for a recap` };
+    const record = seatNativeRecord(this.db, nodeId, runtime, row.resume_token);
+    if (record === "absent") return { unavailable: "the earlier session's record is no longer in the seat's runtime home" };
+    if (record === "unknown") return { unavailable: "the earlier session's record couldn't be looked for" };
+    return { nativeId: row.resume_token, runtime, record };
+  }
+
   async planFresh(input: { seatRef: string; fresh: boolean; stop?: boolean }) {
     const refusal = (error: SeatRefusal) => ({
       ...error, planOnly: true as const, complete: error.code !== "tmux_probe_failed", launchable: false as const,
@@ -1763,6 +1999,10 @@ export class SeatLifecycleService {
       startup: { projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
+      // What `recap: true` would give this launch: the earlier session's recap, read from its record. Its presence says
+      // this daemon takes `recap`.
+      recap: (() => { const source = this.freshRecapSource(node.id); return "unavailable" in source
+        ? { available: false as const, reason: source.unavailable } : { available: true as const, runtime: source.runtime }; })(),
     };
   }
 
@@ -1779,6 +2019,8 @@ export class SeatLifecycleService {
     reason: string;
     stop?: boolean;
     operator?: string | null;
+    /** Give the new session the recap of the seat's earlier session, read from its record. A fresh session stays fresh. */
+    recap?: boolean;
   }): Promise<LaunchFreshResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1798,6 +2040,9 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
+    // Chosen before the new session's row exists, so it's always an earlier session.
+    const recapSource = input.recap === true ? this.freshRecapSource(node.id) : null;
+    const recapWarnings = recapSource && "unavailable" in recapSource ? [`No earlier-session recap: ${recapSource.unavailable}.`] : [];
     const historyRefusal = await this.validateFreshHistory(seat, canonicalSessionName, input.seatRef);
     if (historyRefusal) return historyRefusal;
     // #3253: an explicit fresh launch that can't get the seat's limit says so before anything is probed, stopped,
@@ -2070,15 +2315,17 @@ export class SeatLifecycleService {
       plan: startup.plan,
       resolvedStartupFiles: startup.resolvedStartupFiles,
       startupActions: startup.startupActions,
+      startupActionsSource: "saved",
       isRestore: false,
       refreshClaudeFragments: true,
       includeDurableObligations: true,
       sessionName: canonicalSessionName,
       allowFreshFallback: false,
+      ...(recapSource && !("unavailable" in recapSource) ? { predecessorRecap: { nativeId: recapSource.nativeId, runtime: recapSource.runtime } } : {}),
     });
 
-    const warnings = launchWarnings.length || viewWarnings.length
-      ? [...launchWarnings, ...(startupResult.warnings ?? []), ...viewWarnings] : startupResult.warnings;
+    const warnings = launchWarnings.length || viewWarnings.length || recapWarnings.length
+      ? [...launchWarnings, ...recapWarnings, ...(startupResult.warnings ?? []), ...viewWarnings] : startupResult.warnings;
 
     if (!startupResult.ok && startupResult.startupStatus === "failed") {
       const compensation = await this.compensateFailedFreshLaunch({
@@ -2174,6 +2421,20 @@ export class SeatLifecycleService {
         resultWarnings = [...(warnings ?? []), `continuity policy was not armed for ${seat.logicalId}: ${(error as Error).message}`];
       }
     }
+    // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
+    // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
+    try {
+      const harness = communityHarnessOf(seatRecordedCommunityHarness(this.db, node.id), node.runtime);
+      if (harness) this.sessionRegistry.fillLateLaunchRecord(launch.session.id, harness);
+    } catch { /* the periodic refresh reads it later */ }
+    // The newest default restore describes the new occupant, as a runtime switch's does: an older automatic snapshot would
+    // resume the conversation this launch replaced.
+    try {
+      new SnapshotCapture({ db: this.db, rigRepo: this.rigRepo, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus,
+        snapshotRepo: new SnapshotRepository(this.db), checkpointStore: new CheckpointStore(this.db) }).captureSnapshot(seat.rigId, "fresh-launch");
+    } catch (error) {
+      resultWarnings = [...(resultWarnings ?? []), `No snapshot was taken after this fresh launch (${(error as Error).message}). Until the next one is taken, a launch can resume the conversation this launch replaced.`];
+    }
 
     if (attentionRequired) {
       return {
@@ -2202,8 +2463,15 @@ export class SeatLifecycleService {
       advisor: node.advisor ?? undefined,
       startupPolicyHash: startup.hash,
       supersededSessionIds,
+      ...(input.recap === true ? { recap: this.sessionRecap(launch.session.id) } : {}),
       warnings: resultWarnings,
     };
+  }
+
+  private sessionRecap(sessionId: string): SessionRecap | "unknown" {
+    try {
+      return ((this.db.prepare("SELECT recap FROM sessions WHERE id = ?").get(sessionId) as { recap: SessionRecap | null } | undefined)?.recap) ?? "unknown";
+    } catch { return "unknown"; }
   }
 
   /**
@@ -2212,7 +2480,12 @@ export class SeatLifecycleService {
    * needs input) and child processes are reported for the operator to judge, not refused. Identity, typing
    * guard, adopted sessions, unreadable tmux and settings drift are named refusals before any signal.
    */
-  async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string }): Promise<RestartInPlaceResult> {
+  restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string; codexOnly: true }): Promise<CodexRestartInPlaceResult>;
+  restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
+    /** #3766, Claude seats: the plan the CLI showed, and whether to restart when there's nothing to change. */
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult>;
+  async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
+    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean } & FleetRestartOptions): Promise<RestartInPlaceResult> {
     if (!input.plan) {
       const required = this.requireReason(input.reason ?? "");
       if (required) return required;
@@ -2233,6 +2506,14 @@ export class SeatLifecycleService {
     if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
       return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was restarted.` };
     }
+    const fleet = input.fleetRun !== undefined || input.idleCheck !== undefined;
+    const runtime = fleet || !input.codexOnly ? this.seatRuntime(resolved) : null;
+    // #3766 fleet: a fleet run plans Claude seats only, and its fingerprint and idle check are a Claude restart's. A seat
+    // whose runtime changed by its turn is refused here, before either restart path; a single-seat request is unchanged.
+    if (fleet && runtime !== "claude-code") {
+      return { ok: false, code: "not_claude", message: `${input.seatRef} isn't a Claude Code seat now (${runtime ?? "runtime unknown"}); a fleet run restarts Claude Code seats only, so nothing was restarted.` };
+    }
+    if (!input.codexOnly && runtime === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2252,13 +2533,76 @@ export class SeatLifecycleService {
   }
 
   /** `--verify`: report `moved` only with a completed tool turn since the restart and account-specific evidence. */
-  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null }): Promise<VerifyRestartInPlaceResult> {
+  async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null; /** #3766 fleet: verify this run's restart only. */ fleetRun?: string;
+    /** #3766 fleet: the node it restarted. A name that now reaches another seat, several or none is refused as the restart
+     *  refuses it (#3625); without one the name is read, as before. */ nodeId?: string }): Promise<VerifyRestartInPlaceResult> {
     const resolved = this.resolveSeat(input.seatRef);
-    if ("code" in resolved) return resolved;
+    if (input.nodeId !== undefined && "code" in resolved && resolved.code === "seat_ambiguous") {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names more than one seat, not only the one this restart was for; nothing was verified.` };
+    }
+    // No seat by the name, or the node gone by the time its target is read: the same as the restart's `gone`.
+    const gone = <T,>(r: T | SeatRefusal): T | SeatRefusal => input.nodeId !== undefined && typeof r === "object" && r !== null
+      && "code" in r && r.code === "seat_not_found"
+      ? { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" no longer names the seat this restart was for, or any seat; nothing was verified.` }
+      : r;
+    if ("code" in resolved) return gone(resolved);
+    if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was verified.` };
+    }
+    if (this.seatRuntime(resolved) === "claude-code") {
+      const claude = this.claudeRestarter();
+      if ("code" in claude) return claude;
+      const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
+      return "code" in target ? target : claude.verify(target, input.fleetRun !== undefined ? { fleetRun: input.fleetRun } : {});
+    }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
-    const target = await this.inPlaceTarget(resolved, input.seatRef);
+    const target = gone(await this.inPlaceTarget(resolved, input.seatRef));
     return "code" in target ? target : prepared.verify(target, { expectAccount: input.expectAccount ?? null });
+  }
+
+  private seatRuntime(resolved: ResolvedSeat): string | null {
+    const seat = this.describe(resolved);
+    return this.rigRepo.getRig(seat.rigId)?.nodes.find((candidate) => candidate.id === seat.nodeId)?.runtime ?? null;
+  }
+
+  /** #3766: a Claude seat's in-place restart. The plan is read-only; a restart takes the plan's fingerprint and runs
+   *  under the seat's lifecycle lease, where the plan is observed again and compared before any effect. */
+  private async restartClaudeInPlace(resolved: ResolvedSeat, input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null;
+    fingerprint?: string | null; restartAnyway?: boolean } & FleetRestartOptions, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
+    const prepared = this.claudeRestarter();
+    if ("code" in prepared) return prepared;
+    if (input.plan) {
+      const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
+      return "code" in target ? target : prepared.plan(target, input.siblingReads ? { siblingReads: input.siblingReads } : {});
+    }
+    // Recorded before waiting for the lease: a restart that ran meanwhile refuses this one.
+    const seenStartedSeq = prepared.latestStartedSeq(resolved.nodeId);
+    const run = async (): Promise<RestartInPlaceResult> => {
+      const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
+      if ("code" in target) return target;
+      return prepared.execute(target, { reason: input.reason ?? "", operator: input.operator ?? null, seenStartedSeq,
+        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true,
+        ...(input.fleetRun ? { fleetRun: input.fleetRun } : {}), ...(input.idleCheck ? { idleCheck: input.idleCheck } : {}) });
+    };
+    const guard = this.tmuxAdapter.deliveryGuard;
+    return guard && !guard.ownsLifecycle(resolved.nodeId) ? guard.lifecycle([resolved.nodeId], run) : run();
+  }
+
+  private claudeRestarter(): ClaudeInPlaceRestart | SeatRefusal {
+    const adapter = this.runtimeAdapters["claude-code"] as (RuntimeAdapter & Partial<InPlaceClaudeLauncher>) | undefined;
+    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections) {
+      return { ok: false, code: "runtime_adapter_missing", message: "The Claude runtime adapter with in-place restart is unavailable in this daemon." };
+    }
+    const activity = this.activityOracle?.getSeatState ? this.activityOracle as { getSeatState(nodeId: string): ArbitratedSeatState | null } : null;
+    return new ClaudeInPlaceRestart({
+      db: this.db, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus, tmux: this.tmuxAdapter,
+      claude: adapter as InPlaceClaudeLauncher, activity, listProcesses: this.listProcesses,
+      ...(this.claudeRestartIo ? { io: this.claudeRestartIo } : {}),
+      ...(this.hookBridge ? { hookBridge: this.hookBridge } : {}),
+      ...(this.inPlaceRestartTiming ? { timing: this.inPlaceRestartTiming } : {}),
+      ...(this.inPlaceRestartDaemonStartedAt ? { daemonStartedAt: this.inPlaceRestartDaemonStartedAt } : {}),
+    });
   }
 
   private inPlaceRestarter(): CodexInPlaceRestart | SeatRefusal {
@@ -2274,13 +2618,43 @@ export class SeatLifecycleService {
     });
   }
 
-  /** The shared seat refusals, then the binding the relaunch is built from (the handover's posture rules). */
-  private async inPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<InPlaceRestartTarget | SeatRefusal> {
+  /** #3766: a Claude seat's target: the shared refusals, then its binding with the seat's own permission selection (which
+   *  decides the managed or classic launch shape, as for any launch of it). Saved choices are carried to be shown only. */
+  private async claudeInPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<ClaudeRestartTarget | SeatRefusal> {
+    const shared = await this.inPlaceSeat(resolved, seatRef, "claude-code");
+    if ("code" in shared) return shared;
+    const { seat, node, session, binding } = shared;
+    let applied: NodeBinding;
+    try {
+      applied = new NativePermissionStore(this.db).apply({ ...binding, cwd: node.cwd ?? ".",
+        ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}) }, "claude-code");
+    } catch (error) {
+      return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
+    }
+    const savedEffort = resolveSeatEffort(node);
+    return {
+      seat, sessionId: session.id, sessionName: session.session_name,
+      // The saved permission selection as the Claude mode its next ordinary launch would start in.
+      saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
+        posture: (() => {
+          try {
+            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode);
+            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag.replace(/^--permission-mode /, "");
+          } catch { return applied.permissionMode ?? null; }
+        })() },
+      binding: applied,
+    };
+  }
+
+  /** The refusals every in-place restart shares: the seat's runtime, typing protection, a live launched session and its
+   *  bound pane. */
+  private async inPlaceSeat(resolved: ResolvedSeat, seatRef: string, runtime: "codex" | "claude-code"): Promise<SeatRefusal
+    | { seat: SeatDescriptor; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; session: LatestSessionRow; binding: NonNullable<ReturnType<SessionRegistry["getBindingForNode"]>> }> {
     const seat = this.describe(resolved);
     const node = this.rigRepo.getRig(seat.rigId)?.nodes.find((candidate) => candidate.id === seat.nodeId);
     if (!node) return { ok: false, code: "seat_not_found", message: `Seat "${seatRef}" no longer exists.`, guidance: SEAT_LOOKUP_GUIDANCE };
-    if (node.runtime !== "codex") {
-      return { ok: false, code: "not_codex", message: `Seat "${seatRef}" runs ${node.runtime ?? "an unknown runtime"}; in-place restart supports Codex seats only.` };
+    if (node.runtime !== runtime) {
+      return { ok: false, code: runtime === "codex" ? "not_codex" : "not_claude", message: `Seat "${seatRef}" runs ${node.runtime ?? "an unknown runtime"}; in-place restart supports Codex and Claude Code seats only.` };
     }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) {
       return { ok: false, code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat; nothing was restarted." };
@@ -2307,6 +2681,14 @@ export class SeatLifecycleService {
     if (!binding?.tmuxSession || binding.tmuxSession !== session.session_name || !binding.tmuxPane) {
       return { ok: false, code: "session_not_live", message: `Seat "${seatRef}" has no bound tmux pane for session "${session.session_name}".` };
     }
+    return { seat, node, session, binding };
+  }
+
+  /** The shared seat refusals, then the binding the Codex relaunch is built from (the handover's posture rules). */
+  private async inPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<InPlaceRestartTarget | SeatRefusal> {
+    const shared = await this.inPlaceSeat(resolved, seatRef, "codex");
+    if ("code" in shared) return shared;
+    const { seat, node, session, binding } = shared;
     let permissionOverride: ReturnType<NativePermissionStore["launchOverride"]>;
     try {
       permissionOverride = new NativePermissionStore(this.db).launchOverride(node.id, "codex");
@@ -2319,11 +2701,18 @@ export class SeatLifecycleService {
       ?? "floor";
     // OPR.0.7.0.7: an in-place restart is a managed continuation, so it relaunches with the seat's saved effort.
     const savedEffort = resolveSeatEffort(node);
+    // The relaunch runs as the seat's current occupant, not as the one the tmux session's environment names. A handover
+    // writes its successor there when it commits (#4225), but that write is best-effort (a failed one is a warning), and
+    // a seat handed over in place by a daemon from before it still names its predecessor there. A relaunch as that one
+    // has its identity hooks refused as an earlier occupant's. An unreadable ledger keeps the session's.
+    let launchGeneration: string | undefined;
+    try { launchGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid; } catch { /* the session's */ }
     return {
       seat, sessionId: session.id, sessionName: session.session_name,
       saved: { model: node.model ?? null, effort: savedEffort.effective, codexConfigProfile: node.codexConfigProfile ?? null, effortSource: savedEffort.source },
       binding: {
         ...binding, cwd: node.cwd ?? ".",
+        ...(launchGeneration ? { launchGeneration } : {}),
         ...(node.model ? { model: node.model } : {}),
         ...(savedEffort.effective ? { effort: savedEffort.effective } : {}),
         ...(node.codexConfigProfile ? { codexConfigProfile: node.codexConfigProfile } : {}),
@@ -2346,7 +2735,9 @@ export class SeatLifecycleService {
     recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
       /** Fresh evidence observed right before each effect, after the adapter's own reads; the selection follows it. */
-      prove?: () => Promise<SeatRefusal | null> },
+      prove?: () => Promise<SeatRefusal | null>;
+      /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
+      retryable?: boolean },
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
@@ -2357,6 +2748,17 @@ export class SeatLifecycleService {
       if (changed) refuse(changed);
       checked.guard.checkInput(resolved.nodeId);
     });
+    // Only the checked daemon reaper requests standby. Ordinary operator stops still close the pane.
+    const standby = checked && operator === "daemon:seat-reaper" && reason === "idle_reap";
+    const binding = standby ? this.sessionRegistry.getBindingForNode(resolved.nodeId) : null;
+    const target = binding?.attachmentType === "tmux" && binding.tmuxSession === session.session_name && binding.tmuxPane
+      ? { session: session.session_name, pane: binding.tmuxPane, nodeId: resolved.nodeId } : null;
+    const standbyPane = target ? await this.tmuxAdapter.standbyPaneIdentity(target, false) : null;
+    if (standby && (!standbyPane || !this.db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ?
+      AND COALESCE(n.restore_policy, s.restore_policy, 'resume_if_possible') = 'resume_if_possible'
+      AND length(trim(s.resume_token)) > 0 AND s.resume_type <> 'none'`).get(session.id))) {
+      return { ok: false, code: "selection_changed", message: "Standby requires the exact bound pane and a resumable conversation." };
+    }
     // #2940: a supported stop records its request durably before the first step that stops anything, after the target
     // was resolved under the lifecycle lease. A daemon lost after this point leaves a pending stop, which the startup
     // reconcile confirms once the session is gone; it is never read as a fall.
@@ -2373,10 +2775,14 @@ export class SeatLifecycleService {
     }
     // Only a failure proven to have had no effect (nothing was detached or killed) puts back this attempt's request. The
     // revert is refused when the row changed meanwhile (another stop recorded its own attempt, or confirmed one): that
-    // request stays recorded, and the result says so.
-    const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev);
+    // request stays recorded, and the result says so. A seat pool's own stop (`retryable`) puts it back whatever the row's
+    // status, an already exited one included, so the pool can try again.
+    const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev,
+      checked?.retryable ? { retryable: true } : undefined);
     const keptNote = " The stop request stays recorded: the row changed meanwhile, so this attempt's request couldn't be put back.";
-    const kill = checked
+    const kill = target && standbyPane
+      ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
+      : checked
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
     // #2940: a keep_alive seat whose session ended before the kill reached it is gone either way. Its stop is confirmed,
@@ -2389,7 +2795,11 @@ export class SeatLifecycleService {
         const kept = !partialEffect && !undoRequest();
         return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
       }
-      if (!partialEffect && kill.code !== "session_not_found") {
+      // A seat pool's own stop that found the session already gone before any effect had no effect either: its request
+      // goes back too. The absence is reported as `tmux_probe_failed` on purpose, not as a confirmed absence: tmux's
+      // "no server running" also reads as session_not_found here, and the pool's next evaluation confirms the absence
+      // with its own liveness probe.
+      if (!partialEffect && (kill.code !== "session_not_found" || checked.retryable)) {
         const kept = !undoRequest();
         return { ok: false, code: "tmux_probe_failed", message: `${kill.message}${kept ? keptNote : ""}` };
       }
@@ -2426,7 +2836,7 @@ export class SeatLifecycleService {
         // An internal replacement stop or an unconfirmed kill must still affect health.
         this.sessionRegistry.updateStatus(session.id, "exited");
       }
-      this.sessionRegistry.clearBinding(resolved.nodeId);
+      if (!standbyPane) this.sessionRegistry.clearBinding(resolved.nodeId);
       persisted = this.eventBus.persistWithinTransaction({
         type: "session.stopped",
         rigId: seat.rigId,
@@ -2435,6 +2845,7 @@ export class SeatLifecycleService {
         sessionName: session.session_name,
         reason: reason.trim(),
         operator: operator ?? null,
+        ...(standbyPane ? { standbyPane } : {}),
       });
       return null;
     });
@@ -2455,6 +2866,37 @@ export class SeatLifecycleService {
     }
     return { ok: true, seat, sessionName: session.session_name, sessionId: session.id,
       ...(communityHarnessOf(session.community_harness, (this.db.prepare("SELECT runtime FROM nodes WHERE id=?").get(resolved.nodeId) as { runtime: string | null } | undefined)?.runtime) ? { paneOnly: true } : {}) };
+  }
+
+  private async stopStandbyPane(target: { session: string; pane: string; nodeId: string }, identity: string,
+    beforeEffect?: () => Promise<void>): Promise<import("../adapters/tmux.js").TmuxResult> {
+    let began = false;
+    try {
+      const processes = await this.tmuxAdapter.observeStandbyProcesses(target.pane);
+      if (!processes) return { ok: false, code: "standby_unconfirmed", message: "The pane's foreground runner could not be observed." };
+      // The exit check reads every observation this stop accepted before signalling, not just the first: a runner
+      // first seen in a later pre-signal look is still required to be gone (only looks after the last signal are out of scope).
+      const accepted = [processes];
+      const result = await terminatePaneInPlace(this.tmuxAdapter, target.pane,
+        { pollMs: 100, timeoutMs: 3_000, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), ...this.inPlaceRestartTiming },
+        "Standby process", target.nodeId, undefined, { witness: { target, identity, processes, observations: accepted },
+          processesGone: async () => {
+            for (const observed of accepted) if (!await this.tmuxAdapter.standbyProcessesGone(observed)) return false;
+            return true;
+          }, beforeEffect: async () => {
+          if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) {
+            throw Object.assign(new Error("The standby pane changed before stop."), { code: "selection_changed" });
+          }
+          await beforeEffect?.();
+          began = true;
+        } });
+      if (result.ok && await this.tmuxAdapter.standbyPaneIdentity(target, true) === identity) return { ok: true };
+      return { ok: false, code: "standby_unconfirmed", message: result.ok ? "The stopped pane could not be verified." : result.message, stopPhase: "kill_attempted" };
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return { ok: false, code: "code" in error && typeof error.code === "string" ? error.code : "standby_unconfirmed",
+        message: error.message, stopPhase: began ? "kill_attempted" : "none" };
+    }
   }
 
   /** #2940: whether the session row still carries a stop request. */
@@ -2570,6 +3012,7 @@ export class SeatLifecycleService {
         || !hasStrings(raw, ["effectiveId", "sourceSpec", "sourcePath", "resourcePath", "absolutePath"])
         || !isOptionalString(raw["resourceType"])
         || !isOptionalString(raw["target"])
+        || !isOptionalString(raw["fileName"])
         || !isOptionalOneOf(raw["mergeStrategy"], ["managed_block", "append"] as const)
         || !isOptionalOneOf(raw["pluginType"], ["claude", "codex", "auto"] as const)) {
         return this.malformedStartupContext(nodeId, "projection_entries_json contains an invalid entry");
@@ -2589,6 +3032,7 @@ export class SeatLifecycleService {
         ...(typeof raw["resourceType"] === "string" ? { resourceType: raw["resourceType"] } : {}),
         ...(typeof raw["mergeStrategy"] === "string" ? { mergeStrategy: raw["mergeStrategy"] as ProjectionEntry["mergeStrategy"] } : {}),
         ...(typeof raw["target"] === "string" ? { target: raw["target"] } : {}),
+        ...(typeof raw["fileName"] === "string" ? { fileName: raw["fileName"] } : {}),
         ...(typeof raw["pluginType"] === "string" ? { pluginType: raw["pluginType"] as ProjectionEntry["pluginType"] } : {}),
         ...(raw["onRestore"] === "follow_source" ? { onRestore: "follow_source" as const } : {}),
       }));
@@ -2705,12 +3149,14 @@ export class SeatLifecycleService {
     const tx = this.db.transaction(() => {
       if (stopped) {
         this.sessionRegistry.updateStatus(input.launch.session.id, "exited");
+        this.sessionRegistry.setContinuity(input.launch.session.id, "failed");
         this.sessionRegistry.clearBinding(input.seat.nodeId);
         this.db.prepare(
           "UPDATE nodes SET occupant_lifecycle = 'unknown', continuity_outcome = 'failed' WHERE id = ?",
         ).run(input.seat.nodeId);
       } else {
         this.sessionRegistry.updateStartupStatus(input.launch.session.id, "attention_required");
+        this.sessionRegistry.setContinuity(input.launch.session.id, "fresh");
         this.db.prepare(
           "UPDATE nodes SET occupant_lifecycle = 'active', continuity_outcome = 'fresh' WHERE id = ?",
         ).run(input.seat.nodeId);
@@ -2789,6 +3235,26 @@ export class SeatLifecycleService {
       seatProcessOwner(resolveSeatKind(this.sessionRegistry.getBindingForNode(seat.nodeId)?.attachmentType)) === "external");
   }
 
+  async setStartupText(input: { seatRef: string; inspect?: boolean; clearOverride?: boolean; overrideIndex?: unknown; layer: unknown; recipeIndex: unknown; contextIndex: unknown; value: unknown; expectedRevision?: unknown }): Promise<ReturnType<typeof editSavedStartupText> | ReturnType<typeof inspectSavedStartupText> | ReturnType<typeof clearStartupTextOverride> | SeatRefusal | { ok: false; code: string; message: string }> {
+    if (!input.inspect && ((!input.clearOverride && (!(["rig", "pod", "member", "context"] as unknown[]).includes(input.layer)
+      || !Number.isInteger(input.recipeIndex) || (input.recipeIndex as number) < 0 || typeof input.value !== "string" || !input.value))
+      || (input.clearOverride && input.overrideIndex !== undefined ? !Number.isInteger(input.overrideIndex) || (input.overrideIndex as number) < 0 : !Number.isInteger(input.contextIndex) || (input.contextIndex as number) < 0)
+      || (input.expectedRevision !== undefined && (typeof input.expectedRevision !== "string" || !input.expectedRevision)))) {
+      return { ok: false as const, code: "invalid_startup_text", message: "Supply a layer, two nonnegative action indexes, nonempty text, and an expected revision when applying." };
+    }
+    const resolved = this.resolveSeat(input.seatRef);
+    if ("code" in resolved) return resolved;
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (guard && !guard.ownsLifecycle(resolved.nodeId)) return guard.lifecycle([resolved.nodeId], () => this.setStartupText(input));
+    if (input.inspect) return inspectSavedStartupText(this.db, resolved.nodeId, resolved.entry.logicalId,
+      await this.inspectStartupActions?.(resolved.entry.rigId, resolved.nodeId));
+    if (input.clearOverride) return clearStartupTextOverride(this.db, { nodeId: resolved.nodeId, logicalId: resolved.entry.logicalId,
+      contextIndex: input.contextIndex as number, ...(typeof input.overrideIndex === "number" ? { overrideIndex: input.overrideIndex } : {}), ...(typeof input.expectedRevision === "string" ? { expectedRevision: input.expectedRevision } : {}) });
+    return editSavedStartupText(this.db, { nodeId: resolved.nodeId, logicalId: resolved.entry.logicalId,
+      layer: input.layer as StartupTextLayer, recipeIndex: input.recipeIndex as number, contextIndex: input.contextIndex as number,
+      value: input.value as string, ...(typeof input.expectedRevision === "string" ? { expectedRevision: input.expectedRevision } : {}) });
+  }
+
   private describe(resolved: ResolvedSeat): SeatDescriptor {
     return {
       rigId: resolved.entry.rigId,
@@ -2835,6 +3301,15 @@ export class SeatLifecycleService {
     const entry = row && getNodeInventory(this.db, row.rig_id).find(candidate => candidate.nodeId === nodeId);
     if (!entry) return { ok: false, code: "seat_not_found", message: `Node "${nodeId}" not found in an active rig.`, guidance: SEAT_LOOKUP_GUIDANCE };
     return { entry, nodeId };
+  }
+
+  /** #4420 `rig seat move-work`: one seat by canonical session name or logical id, as every seat verb resolves it. */
+  resolveSeatForMove(seatRef: string): import("./seat-move-work.js").SeatResolution {
+    const resolved = this.resolveSeat(seatRef);
+    if (!("entry" in resolved)) return { ok: false, code: resolved.code, message: resolved.message };
+    // A declared seat that has never started has no session yet; its canonical name is the one its first launch takes.
+    return { ok: true, seat: { nodeId: resolved.nodeId, rigName: resolved.entry.rigName, logicalId: resolved.entry.logicalId,
+      canonicalSessionName: resolved.entry.canonicalSessionName ?? deriveCanonicalFromEntry(resolved.entry) } };
   }
 
   /** The ONE resolution path, mirroring SeatStatusService.findMatches semantics

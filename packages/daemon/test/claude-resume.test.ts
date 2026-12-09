@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
@@ -165,7 +166,8 @@ describe("ClaudeResumeAdapter", () => {
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "/native tools/claude", undefined, wrapper, undefined, undefined, "successor-generation");
 
     if (managed) {
-      expect(prepare).toHaveBeenCalledWith({ nodeId: "node", cwd: "/repo", session: "seat@rig", executable: "/native tools/claude", launchWrapper: wrapper, generation: "successor-generation" }, "acceptEdits");
+      // A resume asks for its token step's record, which it reads once Claude has started.
+      expect(prepare).toHaveBeenCalledWith({ nodeId: "node", cwd: "/repo", session: "seat@rig", executable: "/native tools/claude", launchWrapper: wrapper, generation: "successor-generation", recordToken: true }, "acceptEdits");
       expect(command).not.toHaveBeenCalled();
     } else {
       expect(command).toHaveBeenCalledWith("seat@rig", expect.stringContaining("exec '/wrapper' '--' '/native tools/claude'"), {
@@ -294,7 +296,9 @@ describe("ClaudeResumeAdapter", () => {
       const sendShellCommand = vi.fn(async (_target: string, _command: string) => ({ ok: true as const }));
       const command = vi.fn(async (_target: string, text: string, options: { claudeTokenStep?: string }) => `${options.claudeTokenStep}; ${text}`);
       const adapter = new ClaudeResumeAdapter({ ...mockTmux(), sendShellCommand }, {
-        claudeManagedLaunch: { seatTokenLaunch: () => ({ step, ref: { label: "work", tokenFile: "/fixture/work.token" }, warnings: ["fixture token warning"] }) } as never,
+        // Its token step recorded that it applied the token, so the resume adds nothing to the launch's own warning.
+        claudeManagedLaunch: { seatTokenLaunch: () => ({ step, ref: { label: "work", tokenFile: "/fixture/work.token" }, warnings: ["fixture token warning"] }),
+          tokenLaunchWarnings: () => [] } as never,
         seatLaunchEnvironment: { command } as never,
       });
       const result = await adapter.resume("seat@rig", "claude_id", "conversation", "/repo", undefined, undefined, undefined, "node",
@@ -446,6 +450,33 @@ describe("ClaudeResumeAdapter", () => {
         .toMatchObject({ ok: false, code: "attention_required", message: expect.stringContaining("observation unavailable") });
     });
 
+    // The older resume path reports a conversation resumed to Claude's login refusal as the managed resume does, under its
+    // gate evidence: no pane provably back at an idle shell, and no other conversation's Claude in it. Otherwise the launch is
+    // kept with the qualified report. Either way it names the refusal row, never the screen (its refused turn may be startup text).
+    describe("a conversation resumed to Claude's login refusal", () => {
+      const startedAt = "Sat Jan  1 12:00:00 2000";
+      const shell = { pid: 4321, ppid: 1, pgid: 4321, tpgid: 4321, command: "-zsh", executableName: "zsh", startedAt };
+      const claudeRunning = (token: string) => [{ ...shell, tpgid: 4400 },
+        { pid: 4400, ppid: 4321, pgid: 4400, tpgid: 4400, command: `claude --permission-mode acceptEdits --resume ${token} --name worker`, executableName: "claude", startedAt }];
+      const screen = fs.readFileSync(new URL("./fixtures/claude-login-resume-2.1.330.txt", import.meta.url), "utf8");
+      const signIn = "The resumed Claude conversation's latest reply is Claude's login refusal (\"Not logged in · Please run /login\"). "
+        + "If this seat isn't signed in, open its terminal and run /login there. The conversation was kept, and nothing was typed into it.";
+      const qualified = "Claude resume could not be verified; launch retained: Claude is running but cannot continue until the user logs in.";
+      it.each([
+        ["this launch's own Claude holds the pane", "claude", screen, async () => claudeRunning("retained-history"), signIn],
+        ["the process table can't be read, so nothing rules it out", "claude", screen, async () => { throw new Error("ps unavailable"); }, signIn],
+        ["the pane is provably back at an idle shell under the refusal Claude left", "zsh", `${screen}\nuser@host:~/project$ `, async () => [shell], qualified],
+        ["another conversation's Claude holds the pane", "claude", screen, async () => claudeRunning("some-other-conversation"), qualified],
+      ])("keeps the launch and reports the refusal row when %s", async (_case, command, content, listProcesses, message) => {
+        const adapter = new ClaudeResumeAdapter(mockTmux({ getPaneCommand: async () => command, capturePaneContent: async () => content,
+          getPanePid: async () => 4321 }), { pollMs: 0, maxWaitMs: 0, listProcesses });
+        const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
+        expect(result).toEqual({ ok: false, code: "attention_required", message, evidence: "  ⎿  Not logged in · Please run /login",
+          appliedLaunch: { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null } });
+        expect(JSON.stringify(result)).not.toContain("hello");
+      });
+    });
+
     it.each([
       ["No conversation found", "retry_fresh"],
       ["How would you like to resume?\n❯ Resume from summary\n  Resume full session as-is", "attention_required"],
@@ -456,6 +487,29 @@ describe("ClaudeResumeAdapter", () => {
       }), { pollMs: 0, maxWaitMs: 0 });
       expect(await adapter.resume("worker", "claude_id", "retained-history", "/repo"))
         .toMatchObject({ ok: false, code });
+    });
+
+    it.each(["visible", "scrolled out", "unavailable"])("keeps fork reopen evidence tied to the launch marker (%s)", async (marker) => {
+      const nativeId = "11111111-1111-4111-8111-111111111111";
+      const tmux = mockTmux({ getPanePid: async () => 4321,
+        capturePaneContent: async () => marker === "visible" ? `$ ${typedLaunch}\n${DRAWN_CLAUDE}` : DRAWN_CLAUDE });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      tmux.stagedLaunchUnread = () => false;
+      tmux.stagedLaunchTypedLine = () => marker === "unavailable" ? undefined : typedLaunch;
+      const startedAt = "Sat Jan 1 12:00:00 2000";
+      const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 0,
+        seatLaunchEnvironment: { command: async (_session: string, command: string) => command } as never,
+        listProcesses: async () => [
+          { pid: 4321, ppid: 1, pgid: 4321, tpgid: 4400, command: "-zsh", executableName: "zsh", startedAt },
+          { pid: 4400, ppid: 4321, pgid: 4400, tpgid: 4400, command: `claude --resume ${nativeId}`, executableName: "claude", startedAt },
+        ] });
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = ["worker", "claude_id", nativeId, "/repo"];
+      args[22] = true; // observeClaudeReopen
+      const result = await adapter.resume(...args);
+
+      expect(result.ok).toBe(true);
+      if (marker === "visible") expect(result).toMatchObject({ claudeReopenReady: true });
+      else expect(result).not.toHaveProperty("claudeReopenReady");
     });
 
     it("retains positive returned-to-shell refusal", async () => {

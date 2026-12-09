@@ -92,6 +92,29 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     };
   }
 
+  it.each(["pending", "canceled"])("identifies an existing %s request without creating or waking it again", async (state) => {
+    const desk = await connectAs(DESK);
+    const impl = await connectAs(IMPL);
+    const args = { qitemId: "qitem-existing-create", destination: IMPL, body: "Keep this original request." };
+    const first = await desk("rig_queue_create", args);
+    expect(first.isError).toBe(false);
+    expect((first.data.advisories ?? []).some((a: { code?: string }) => a.code === "qitem_already_exists")).toBe(false);
+    if (state === "canceled") {
+      expect((await impl("rig_queue_update", { qitemId: args.qitemId, state: "canceled" })).isError).toBe(false);
+    }
+    const transitions = db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id = ?").get(args.qitemId);
+    const retried = await desk("rig_queue_create", args);
+    expect(retried.isError).toBe(false);
+    expect(retried.data).toMatchObject({ qitemId: args.qitemId, state });
+    const advisory = expect.objectContaining({ code: "qitem_already_exists",
+      message: expect.stringContaining(`existing row (state: ${state}); this call created nothing and scheduled no new wake`) });
+    expect(retried.data.advisories).toEqual(expect.arrayContaining([advisory]));
+    expect(retried.structured).toMatchObject({ qitemId: args.qitemId, state, advisories: expect.arrayContaining([advisory]) });
+    expect(retried.contentCount).toBe(1);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE qitem_id = ?").get(args.qitemId)).toEqual({ n: 1 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id = ?").get(args.qitemId)).toEqual(transitions);
+  });
+
   it("lets a compact MCP list display a body-only request without a show call", async () => {
     const desk = await connectAs(DESK);
     const impl = await connectAs(IMPL);
@@ -133,6 +156,24 @@ describe("MCP queue tools on the daemon's queue routes", () => {
 
     const mine = await desk("rig_queue_list", { mine: true, all: true });
     expect(JSON.stringify(mine.data)).toContain(qitemId);
+  });
+
+  it("tells a seat whose note lands on another agent seat's open row that the note doesn't wake its owner", async () => {
+    // impl is a seat in an active rig, so a note desk adds to impl's row is a note on another agent seat's row.
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-team', 'team')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-impl', 'rig-team', 'impl', 'claude-code', '/tmp')").run();
+    const desk = await connectAs(DESK);
+    const impl = await connectAs(IMPL);
+    const qitemId = (await desk("rig_queue_create", { destination: IMPL, body: "Name the stale fixture." })).data.qitemId as string;
+    const noted = await desk("rig_queue_update", { qitemId, note: "Answer to your question: fixtures/old.json." });
+    expect(noted.isError).toBe(false);
+    const advisory = expect.objectContaining({ code: "note_without_wake", owner: IMPL,
+      message: expect.stringContaining(`This note does not wake ${IMPL}.`) });
+    expect(noted.data.advisories).toEqual([advisory]);
+    expect(noted.structured).toMatchObject({ qitemId, state: "pending", advisories: [advisory] });
+    const own = await impl("rig_queue_update", { qitemId, note: "Looking at it." });
+    expect(own.isError).toBe(false);
+    expect(own.data.advisories).toBeUndefined();
   });
 
   it("keeps the assignee's answer as the item's resolution, reopens the item only deliberately, and names queue errors by their code", async () => {
@@ -407,6 +448,8 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(decided.structuredContent).toMatchObject({ ok: true, state: "answered", optionId: "allow",
       native: { answeredAs: "relayed", by: first.askedOf, reported: "yes",
         message: `Allowed once: ${first.askedOf} relayed this as the person's answer (unconfirmed: OpenRig didn't get this answer from them). ${first.askedOf} reports they said: "yes"` } });
+    // The seat's hook reads that decision on the ask itself: no row, and so no wake, goes back to the seat for it.
+    expect((db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE reply_to = ?").get(first.askId) as { n: number }).n).toBe(0);
     // Another conversation's server can't take this conversation's address: it decides as before, outside a seat.
     const second = await ask("invocation-2");
     expect((await other.callTool({ name: "rig_seat_decide_permission", arguments: { askId: second.askId, option: "deny", reason: "not this one" } })).structuredContent)
@@ -452,6 +495,20 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(repo.getById(question.qitemId)).toMatchObject({ state: "done", resolution: "Yes, exclude all four" });
     expect(repo.listTransitions(question.qitemId).slice(-2).map((t) => t.actorSession)).toEqual([address, address]);
     expect(repo.getById(work.qitemId)?.state).toBe("pending");
+    // That release is the seat's return: no row is added beside it.
+    const answersTo = (id: string) => repo.list({ limit: 100 }).filter((row) => row.replyTo === id);
+    expect(answersTo(question.qitemId)).toHaveLength(0);
+
+    // A question nothing waits on goes back to the seat that asked, as one row with the words it was closed with, when the
+    // conversation closes it with the same tools.
+    const unparked = await repo.create({ sourceSession: "dev-build@team", destinationSession: address, body: "Which author should the commit use?" });
+    expect((await mine.callTool({ name: "rig_queue_claim", arguments: { qitemId: unparked.qitemId } })).isError).toBeFalsy();
+    expect((await mine.callTool({ name: "rig_queue_update",
+      arguments: { qitemId: unparked.qitemId, state: "done", closureReason: "no-follow-on", resolution: "Sam Rivera" } })).isError).toBeFalsy();
+    const [reply, ...more] = answersTo(unparked.qitemId);
+    expect(more).toHaveLength(0);
+    expect(reply).toMatchObject({ sourceSession: address, destinationSession: "dev-build@team", state: "pending" });
+    expect(reply!.body!.split("\n\n---\n")[0]).toBe("Sam Rivera");
   });
 
   /** The plugin's stdio server in a conversation whose key is `key`, as `rig mcp serve` derives it. */
@@ -576,5 +633,67 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     const question = await repo.create({ sourceSession: IMPL, destinationSession: issued.returnRoute!, body: "Which one?" });
     await mine.callTool({ name: "rig_queue_update", arguments: { qitemId: question.qitemId, state: "done", closureReason: "no-follow-on", resolution: "This one" } });
     expect(repo.listTransitions(question.qitemId).map((t) => t.actorSession)).not.toContain(issued.returnRoute);
+  });
+
+  // A seatless entry in an app that isn't Claude Code or Codex (Claude Desktop's chat) has no conversation key, so nothing
+  // records its issued address under one. Its ask still gets that address as the task's sender and return route, and the
+  // seat's question comes back there; the person's answer through the same server closes it, as that address.
+  it("lets a seatless stdio server with no conversation key answer a question sent to the address its own create was issued", async () => {
+    delete process.env.OPENRIG_SESSION_NAME;
+    const mine = await conversationServer(null);
+    const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const created = await mine.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: "Report alpha or beta", returnRoute: "auto" } });
+    expect(created.isError).toBeFalsy();
+    const work = repo.getById(createdId(created))!;
+    expect(work).toMatchObject({ returnRouteBasis: "issued-actor" });
+    const address = work.returnRoute!;
+    expect(address).toMatch(/^conversation-[0-9a-f]{12}@kernel$/);
+    expect(work.sourceSession).toBe(address);
+    const question = await repo.create({ sourceSession: "dev-build@team", destinationSession: address, body: "Which word: alpha or beta?" });
+    repo.update({ qitemId: work.qitemId, actorSession: "dev-build@team", state: "blocked", blockedOn: question.qitemId });
+
+    const claim = await mine.callTool({ name: "rig_queue_claim", arguments: { qitemId: question.qitemId } });
+    expect(claim.isError, JSON.stringify(claim.content)).toBeFalsy();
+    const answer = await mine.callTool({ name: "rig_queue_update",
+      arguments: { qitemId: question.qitemId, state: "done", closureReason: "no-follow-on", resolution: "beta" } });
+    expect(answer.isError, JSON.stringify(answer.content)).toBeFalsy();
+    expect(repo.getById(question.qitemId)).toMatchObject({ state: "done", resolution: "beta" });
+    // Who answered, and through which route: the conversation's issued address, as the plugin's server records it.
+    expect(repo.listTransitions(question.qitemId).slice(-2).map((t) => t.actorSession)).toEqual([address, address]);
+    expect(repo.getById(work.qitemId)?.state).toBe("pending");
+  });
+
+  it("keeps today's refusal for any other item, for another server's issued address, and for a server that isn't a conversation", async () => {
+    delete process.env.OPENRIG_SESSION_NAME;
+    const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const mine = await conversationServer(null);
+    const other = await conversationServer(null);
+    const created = await mine.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: "Report alpha or beta", returnRoute: "auto" } });
+    const address = repo.getById(createdId(created))!.returnRoute!;
+    const question = await repo.create({ sourceSession: "dev-build@team", destinationSession: address, body: "Which word?" });
+    const elsewhere = await repo.create({ sourceSession: "dev-build@team", destinationSession: DESK, body: "For the desk" });
+    const close = { state: "done", closureReason: "no-follow-on", resolution: "beta" };
+
+    // An item addressed to a seat, not to this conversation's address: refused as before, and unchanged.
+    const notMine = await mine.callTool({ name: "rig_queue_update", arguments: { qitemId: elsewhere.qitemId, ...close } });
+    expect(notMine.isError).toBe(true);
+    expect(JSON.stringify(notMine.content)).toContain("actor_required");
+    expect(repo.getById(elsewhere.qitemId)?.state).toBe("pending");
+    // Another server process wasn't issued that address.
+    expect((await other.callTool({ name: "rig_queue_update", arguments: { qitemId: question.qitemId, ...close } })).isError).toBe(true);
+    // A server that isn't a conversation's own (an HTTP server passes no conversation key) issues the address on create
+    // but never acts as it.
+    const shared = createMcpServer(new DaemonClient(url));
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const http = new Client({ name: "shared", version: "1.0.0" });
+    await shared.connect(serverTransport);
+    await http.connect(clientTransport);
+    closers.push(async () => { await http.close(); await shared.close(); });
+    const sharedCreate = await http.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: "From a shared server", returnRoute: "auto" } });
+    const sharedAddress = repo.getById(createdId(sharedCreate))!.returnRoute!;
+    const sharedQuestion = await repo.create({ sourceSession: "dev-build@team", destinationSession: sharedAddress, body: "Which?" });
+    expect((await http.callTool({ name: "rig_queue_update", arguments: { qitemId: sharedQuestion.qitemId, ...close } })).isError).toBe(true);
+    expect(repo.getById(question.qitemId)?.state).toBe("pending");
+    expect(repo.getById(sharedQuestion.qitemId)?.state).toBe("pending");
   });
 });

@@ -449,12 +449,18 @@ describe("local startup reservation", () => {
       fs.utimesSync(file, later, later);
       expect(() => acquireDaemonStartLock(home, { bootedAtMs, processLiveness: dead })).toThrow(/already reserved/);
     }));
-    it("stays when it can't be read as a reservation", () => withHome((home) => {
+    it("archives an unreadable earlier-boot reservation using its observed mtime", () => withHome((home) => {
       const file = path.join(home, "daemon-start.lock");
       fs.writeFileSync(file, "not json\n");
-      fs.utimesSync(file, new Date(bootedAtMs - 60_000), new Date(bootedAtMs - 60_000));
-      expect(() => acquireDaemonStartLock(home, { bootedAtMs, processLiveness: dead })).toThrow(/already reserved/);
-      expect(fs.readFileSync(file, "utf8")).toBe("not json\n");
+      const observedAt = new Date(bootedAtMs - 60_000);
+      fs.utimesSync(file, observedAt, observedAt);
+      const stamp = observedAt.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+      const archive = archiveOf(file, stamp);
+      const lock = acquireDaemonStartLock(home, { bootedAtMs, processLiveness: dead });
+      try {
+        expect(lock.archived).toBe(archive);
+        expect(fs.readFileSync(archive, "utf8")).toBe("not json\n");
+      } finally { lock.release(); }
     }));
     it("is archived when it records an earlier boot's ID, even if a recorded PID is now someone else's", () => withHome((home) => {
       const file = leftover(home, "2026-11-10T20:50:00.000Z", "boot-a"), archive = archiveOf(file, "20261110T205000Z");
@@ -526,6 +532,25 @@ describe("local startup reservation", () => {
       fs.utimesSync(file, written, written);
       return file;
     };
+    it.each(["same inode", "other file", "symlink"])("resumes a partial abandoned archive only for the same inode: %s", (kind) => withHome((home) => {
+      const file = sameBoot(home, { bootId: "boot-b", pidNamespace: NS }), archive = abandonedOf(file);
+      const raw = fs.readFileSync(file, "utf8");
+      if (kind === "same inode") fs.linkSync(file, archive);
+      else if (kind === "symlink") fs.symlinkSync(file, archive);
+      else fs.writeFileSync(archive, "other");
+      const acquire = () => acquireDaemonStartLock(home, { bootId: "boot-b", bootedAtMs, processLiveness: dead, pidNamespace: NS });
+      if (kind === "same inode") {
+        const lock = acquire();
+        expect(lock.archived).toBe(archive);
+        expect(fs.readFileSync(archive, "utf8")).toContain(raw);
+        lock.release();
+      } else {
+        expect(acquire).toThrow(/already reserved/);
+        expect(fs.readFileSync(file, "utf8")).toBe(raw);
+        expect(fs.readFileSync(archive, "utf8")).toBe(kind === "other file" ? "other" : raw);
+      }
+    }));
+
     it("is archived when it records this boot's ID and both its launcher and child are dead in this shell's pid namespace", () => withHome((home) => {
       const file = sameBoot(home, { bootId: "boot-b", pidNamespace: NS }), archive = abandonedOf(file), liveness = vi.fn(dead);
       const lock = acquireDaemonStartLock(home, { bootId: "boot-b", bootedAtMs, processLiveness: liveness, pidNamespace: NS });

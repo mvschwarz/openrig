@@ -1,4 +1,5 @@
 import { writeFileSync, renameSync } from "node:fs";
+export { requestWindowsDaemonStop, startWindowsDaemonControl } from "./windows-daemon-control.js";
 
 export const DAEMON_SHUTDOWN_TIMEOUT_MS = 10_000;
 export const DAEMON_STOP_WAIT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS + 2_000;
@@ -25,6 +26,9 @@ export const daemonStopping: Promise<void> = new Promise((resolve) => { markDaem
 // `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line, so a supervisor can tell a failed bind, which needs a
 // look before another start, from a crash. It skips the shutdown: no shutdown receipt and no recorded stop.
 export const DAEMON_LISTEN_FAILED_EXIT_CODE = 69;
+/** Set by `rig daemon start` in its child's environment: that launcher publishes daemon.json once it has verified the
+ *  child ready. A daemon run as the entry without it (a supervisor's foreground daemon) publishes its own (#4101). */
+export const DAEMON_STATE_BY_LAUNCHER_ENV = "OPENRIG_DAEMON_STATE_BY_LAUNCHER";
 /** The guidance for a held daemon port, shared by `rig daemon start` and the daemon's own listen-failure line. */
 export function occupiedPortGuidance(port: number): string {
   return `Address already in use (EADDRINUSE) on port ${port}. Inspect the listener before stopping it, or run 'rig daemon start --port <unused-port>'.`;
@@ -38,6 +42,7 @@ export interface DaemonShutdownReceipt {
   outcome: "clean" | "failed" | "timed-out";
   phase: string;
   failures: Array<{ phase: string; error: string }>;
+  requestId?: string;
 }
 
 interface ServerShutdownHandle {
@@ -126,6 +131,37 @@ export function closeHttpServer(server: ServerShutdownHandle, graceMs = DAEMON_H
   });
 }
 
+interface WebSocketServerShutdownHandle {
+  clients: Iterable<{ close(code?: number, reason?: string): void; terminate(): void }>;
+  close(callback: (error?: Error) => void): unknown;
+}
+
+/** Stop accepting WebSocket upgrades and give every connected client a normal going-away close (1001); terminate the
+ *  clients still open after the grace period. Settles once every client is gone. An upgraded socket isn't one of the
+ *  HTTP server's idle connections, so without this an open terminal holds the connections phase until the budget ends. */
+export function closeWebSocketServer(server: WebSocketServerShutdownHandle, graceMs = DAEMON_HTTP_CONNECTION_GRACE_MS): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const terminateTimer = setTimeout(() => {
+      for (const client of server.clients) {
+        try { client.terminate(); } catch { /* already gone */ }
+      }
+    }, graceMs);
+    try {
+      server.close((error) => {
+        clearTimeout(terminateTimer);
+        if (error) reject(error);
+        else resolve();
+      });
+      for (const client of server.clients) {
+        try { client.close(1001, "daemon shutting down"); } catch { /* already closing */ }
+      }
+    } catch (error) {
+      clearTimeout(terminateTimer);
+      reject(error as Error);
+    }
+  });
+}
+
 /** One budget for the existing sequential cleanup, including its first await.
  * ponytail: this bounds asynchronous shutdown only; a synchronous event-loop
  * wedge still needs identity-checked operator recovery, not another supervisor. */
@@ -136,9 +172,9 @@ export function createDaemonShutdown(options: {
   timeoutMs?: number;
   exit?: (code: number) => void;
   log?: (message: string) => void;
-}): (signal: string) => void {
+}): (signal: string, requestId?: string) => void {
   let started = false;
-  return (signal) => {
+  return (signal, requestId) => {
     if (started) return;
     started = true;
     markDaemonStopping();
@@ -162,6 +198,7 @@ export function createDaemonShutdown(options: {
         schema: "openrig.daemon-shutdown/v1", pid: process.pid, startedAt,
         completedAt: new Date().toISOString(), outcome,
         phase: outcome === "clean" ? "complete" : phase, failures,
+        ...(requestId ? { requestId } : {}),
       };
       try {
         const temp = `${options.receiptPath}.${process.pid}.tmp`;

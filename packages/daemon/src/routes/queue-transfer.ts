@@ -13,6 +13,7 @@ import { QueueTransferStaging } from "../domain/queue-transfer-staging.js";
 import { SelfHostIdentityStore } from "../domain/seat-identity-store.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { requireSenderIdentity, resolveRecordedProvenance } from "./require-sender-identity.js";
+import { queueWriterRuntime } from "./queue-writer-runtime.js";
 
 const invalidBody = () => new QueueTransferOperationError("invalid_body", 400);
 async function readBody(c: Context): Promise<Record<string, unknown>> {
@@ -84,7 +85,9 @@ export function queueTransferRoutes({ db, repo, bearerToken }: {
       const identity = requireSenderIdentity(c, { verb: `queue transfer ${verb}`, bodyClaim: body.actor });
       if (!identity.ok) return identity.response;
       if (!repo) return c.json({ error: "queue_repository_unavailable" }, 500);
-      return c.json(run(body, { actorSession: identity.session, identityProvenance: resolveRecordedProvenance(c, identity) }, repo));
+      const identityProvenance = resolveRecordedProvenance(c, identity);
+      return c.json(run(body, { actorSession: identity.session, identityProvenance,
+        writerRuntime: queueWriterRuntime(c, identity.session, identityProvenance, db) }, repo));
     });
   }
   write("relinquish", relinquishBody, (body, actor, queue) => new QueueTransferSource(queue).relinquish({

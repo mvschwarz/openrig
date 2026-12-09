@@ -42,22 +42,34 @@ in the case named:
 | `databaseWarnings` | When the daemon opened its database with warnings. |
 | `semver`, `commit`, `dirty`, `builtAt` | On a stamped (released) build; a development run has none. |
 | `selfHostId`, `selfHostIdSource` | After the boot reconcile has set this host's id. |
-| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs` and `healthy`. |
-| `routeTimings` | With `eventLoop`. |
+| `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs`, `healthy` and `recent`. `lagMeanMs`, `lagP99Ms` (event-loop delay, in ms) and `utilization` accumulate over the monitor's run, from when the daemon started it; `recent` is the last few minutes (below). `utilization` is event-loop utilization, the share of time the loop was busy, not CPU use. If the monitor is stopped and started again, the utilization baseline resets at the start but the delay histogram isn't reset. `lastTickAgeMs` is the time since the monitor's last tick (it ticks every 250 ms) at the moment of the read, so it grows while the loop is blocked. `healthy` means `lagMeanMs` is under 250 and `lastTickAgeMs` is under 1,000; it doesn't read `recent`. `recent` describes the last 600 seconds from the monitor's own 250 ms ticks, and reading it resets nothing and doesn't change what another poller sees. `windowMs` is 600000; `ageMs` is how long the monitor has run, up to `windowMs`; `warmingUp` is `true` until it has run that long; `observedMs` is how much of the window was seen, from the tick intervals that lie wholly inside it, so it is below `windowMs` after a start or restart. `maxGapMs` is the longest finished interval between ticks that ended inside the window, at its full length (it can exceed `windowMs`), and `recent.utilization` is the busy share over the observed part. Both are `null`, not 0, when there is nothing to report. A block that hasn't ended yet is in neither (`lastTickAgeMs` shows it); it becomes a gap when the loop ticks again. While the loop is blocked `/healthz` can't answer, so `recent` helps only the next poll that gets through. |
+| `routeTimings` | With `eventLoop`, for the routes the recorder names only: `GET /api/ps`, `GET /api/rigs`, `GET /api/rigs/summary`, `GET /api/rigs/:id/graph` and `GET /api/rigs/:id/nodes`. For each, `lastMs` is the duration of the last observed request, and `maxMs` and `count` accumulate since the daemon started. A route with no request yet has no entry. |
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
-| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. |
+| `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
+| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
+## Node detail
+
+`GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.
+
 ## Bearer tokens
+
+`OPENRIG_AUTH_BEARER_TOKEN` is not a global authentication layer. Only routes that explicitly apply a bearer
+check require that check's configured token. Other routes can have their own requirements, including the
+[Browser access](browser-access.md) boundary and Core app credentials; absence from the list below does not
+mean a route has no checks.
 
 The daemon reads these two bearer-token settings from its environment at start:
 
 - **`OPENRIG_AUTH_BEARER_TOKEN`** checks Mission Control's write routes (`POST /api/mission-control/action` and
   `/notifications/test`), the `/api/hosts` writes (`add`, `update`, `remove`, `pair`, `pair-decision`) and `GET /api/hosts/pair/<pairId>`, the `/api/rig-mode`
-  binding writes, the `/api/network` writes (`POST /bindings`, `POST /installations` and `POST /bindings/<id>/disconnect`;
-  `GET /bindings` checks no token), `POST /api/apps/v1/credentials` and `DELETE /api/apps/v1/credentials/<id>`, and
+  binding writes, every `POST /api/queue-transfer` route, the `/api/network` writes (`POST /bindings`,
+  `POST /installations`, `POST /installations/<id>/unenroll`, `PATCH /bindings/<id>` and `POST /bindings/<id>/credential`,
+  `/disconnect` and `/requests`;
+  `GET /bindings` checks no bearer token), `POST /api/apps/v1/credentials` and `DELETE /api/apps/v1/credentials/<id>`, and
   `POST /api/gateway/slack/forwarded`, a shared Slack app's relay. The other `/api/apps/v1` routes take a Core app
   credential instead; see [Core app](core-app.md). `rig host pair` hands this token to the paired machine, so a daemon
   that will be paired with needs it set (see `rig host pair` in [the command reference](../as-built/cli-reference.md)).
@@ -65,11 +77,42 @@ The daemon reads these two bearer-token settings from its environment at start:
   /api/terminal/follow`, `/viewer/ensure`, `/open-all` and `/close-all`, and every `GET /api/terminal/<name>` route, the terminal websocket
   included. It also checks these seat routes:
   - `GET /api/rigs/<rigId>/nodes/<logicalId>/preview` and `POST /api/rigs/<rigId>/nodes/<logicalId>/open-cmux`;
-  - under `/api/sessions/<session>`: `GET /preview`, `/generation-record` and `/generation-record-expected`, and `POST
+  - under `/api/sessions/<session>`: `GET /preview`, `/generation-record`, `/generation-record-expected` and `/generation-record-session`, and `POST
     /reconcile`, `/repair-missing-pane`, `/clear-attention`, `/resume-token` and `/unclaim`.
 
   When the daemon is bound to an explicit address (`rig daemon start --host`) that isn't loopback or a tailnet
   address, and this token isn't set, these routes check `OPENRIG_AUTH_BEARER_TOKEN` instead.
+
+Whatever starts the daemon gives it these settings: a supervisor's unit, or the shell that runs `rig daemon start`
+(or `rig up`, `rig start` or `rig context` when one of them starts the daemon). A daemon started another way than
+before can have different checks. `rig daemon start` and `rig daemon status` say what the running daemon's checks
+had when it started, and so does `daemon.bearerChecks` in `rig status --json`, never a token:
+
+- `operator` is `configured`, `empty` or `absent`. `empty` means `OPENRIG_AUTH_BEARER_TOKEN` is set to an empty or
+  blank value: the check still runs, so a request with no bearer gets 401;
+- `terminal` is `configured`, `operator` (it checks the operator token, as above) or `absent`;
+- either is `unknown` when no `daemon.json` record of them is confirmed for that daemon: one an earlier version
+  wrote, one whose PID `/healthz` doesn't name, a `/healthz` that didn't answer, or a daemon reached through
+  `OPENRIG_URL`.
+
+`/healthz` and `/api/views` check neither token, so a request to them that succeeds says nothing about these checks.
+
+By default, the daemon binds to loopback and the tailnet address when Tailscale is active. An operator-selected
+bind (`rig daemon start --host`, the file's `daemon.host` setting or `OPENRIG_BIND_HOST`) can expose it on
+other networks. Startup requires a non-empty operator bearer token for an explicit bind outside loopback and
+tailnet (including hostnames that resolve outside them). Satisfying that startup check does not add bearer checks to other routes.
+
+**Keep the daemon off the internet.** Anyone who can reach a listener can use every route that checks neither token,
+such as `/api/queue`, `/api/files` and `/api/config`. Keep the default binds, and use Tailscale ACLs to decide which
+machines reach the tailnet address. When the daemon listens on a public address, or on `0.0.0.0` or `::` on a machine
+with a public interface address, `rig doctor` (check `daemon_exposure`), `rig daemon status` and the daemon's log at
+startup say so and name the address. The log does the same for the guest activity listener when
+`OPENRIG_GUEST_ACTIVITY_HOST` widens it, because `/healthz` doesn't report that listener. To fix it, run
+`rig config reset daemon.host` (or `rig config set daemon.host 127.0.0.1` for this machine only), unset
+`OPENRIG_BIND_HOST` (or `OPENRIG_GUEST_ACTIVITY_HOST`) where the daemon starts, then restart the daemon. These checks
+read address ranges only. Firewalls, NAT and port forwards aren't visible to them, and a tunnel or reverse proxy
+(cloudflared, Tailscale Serve or Funnel, `ssh -R`) delivers outside traffic from loopback, so a clean result doesn't
+show that the internet can't reach the daemon.
 
 The `/api/transcripts` routes (`GET /api/transcripts/<session>/tail`, `/grep` and `/full`) do not check either
 of these bearer tokens. On the default binds (loopback, and the tailnet address when Tailscale is active),
@@ -97,6 +140,56 @@ The `GET /api/terminal/<name>` routes, the websocket included, answer `{ "error"
 for a well-formed but unaccepted Host. It cannot pass a malformed Host or a refused Origin; see
 [Browser access](browser-access.md).
 
+The terminal WebSocket API is available even when `ui.enabled` is false. That setting controls Core's own
+web UI pages and assets, so a separate UI or client can use terminals while those remain off. The existing
+terminal bearer and [Browser access](browser-access.md) rules still apply.
+
+## Bearer tokens for another machine
+
+A host entry in `hosts.yaml` records where the token for THAT machine comes from, never the token itself. Whichever process sends the request reads the pointer: the daemon reads it for its own requests to another machine, and a `rig` command that reaches another host reads it from the shell it runs in (`resolveRemoteBearer` in `packages/cli/src/host-registry.ts`). For an `http` entry the two pointer fields are optional and mutually exclusive:
+
+- **`bearer_env`** names an environment variable the sending process reads, so `bearer_env: HUB_SECRET` sends the value of `$HUB_SECRET`;
+- **`bearer_file`** names a file the sending process reads, so `bearer_file: /home/me/.openrig/secrets/host-hub.token` sends that file's trimmed contents.
+
+With neither field the entry is anonymous: no `Authorization` header is sent, which is what a daemon with no bearer configured needs. `rig host pair` fills in the second form with the token the other machine handed over, at `$OPENRIG_HOME/secrets/host-<id>.token`.
+
+A pointer's name or location does not say whose credential it is. The person running the daemon chooses where that token lives, and it may sit outside `$OPENRIG_HOME`, behind a link, or in a variable with any name. The field to read is the entry's `url`: the pointer should hold the token of the daemon listening there.
+
+The value behind the pointer is sent as `Authorization: Bearer <token>` on every cross-host read and write, so a pointer and a `url` belong together. Never put a token value in `hosts.yaml`. The registry holds pointers, and a value there would put the secret in plain text in a file the rig reads and may copy.
+
+### Extra request headers for one machine
+
+When a machine's daemon sits behind something that needs its own headers, such as an access gateway's service token, an `http` entry can name **`headers_file`**. Set it with `rig host add --headers-file <path>` or `rig host edit <id> --headers-file <path>`; an empty string clears it.
+- **The file:** one `Name: value` header per line, with blank lines skipped. It can't set `Authorization`, `Host`, `Content-Type`, `Content-Length` or OpenRig's own `X-OpenRig-*` headers, since the request sets those itself.
+- **Reading:** the sending process reads it for each request, as it reads `bearer_file`. A file that's missing, empty or malformed stops the request before anything is sent, and the error names the file and line, never a value.
+- **Where the headers go:** to that entry's `url` only, on registered-host HTTP requests: the daemon's reads, writes and forwards, its terminal relay and the socket's handshake, and the CLI's `--host` commands. Pairing from a pasted URL (`rig host pair <url>`) does not read a registered host's headers file.
+- **Redirects:** with these headers, a redirect isn't followed, because fetch would carry them to the new address. A JSON request reports `redirected (HTTP <n>); not followed`, and a raw read passes the redirect response through as the machine sent it.
+- **Permissions:** keep the file `0600`. `rig host doctor <id>` warns when other users can read it; nothing refuses it.
+
+## Conditional terminal input
+
+`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity` and an optional `expectedActivity`.
+Use the event's `seq` and `activity.generation` from the daemon's event stream as `expectedActivity.eventSeq` and
+`expectedActivity.occupantGeneration`. The node detail exposes the latest stored hook's identity as
+`agentActivity.eventSeq` when it can read that hook.
+
+The daemon checks the accepted activity at the last tmux checks before the paste and Enter. A known newer event
+returns HTTP 409 with `reason: "expected_activity_superseded"`. `inputPhase: "not_reached"` means nothing was
+pasted. `inputPhase: "written"` means the paste went in and the daemon withheld Enter. If the paste's outcome
+is unknown, `inputPhase: "attempted"` records that uncertainty. Inspect the composer before acting in either
+case where the paste may be present. Activity-bound sends do not automatically paste again or press Enter again.
+
+A matched condition appears as `activityCondition: "matched"`. If the event is missing, too old, unreadable,
+or ambiguous, the ordinary conversation, occupant and input checks still apply. The result then includes
+`activityCondition: "unchecked"` and a warning. The native input channel cannot perform this tmux timing check
+and reports it as unchecked. A confirmed event for a former occupant fails the existing identity check. Omitting
+`expectedActivity` keeps the ordinary conditional send. An activity-bound delivery ID retains its condition even
+if a later request leaves it out. A held activity-bound send stays available for explicit inspection, and an ID
+that may already have written input cannot start a second attempt.
+
+The check covers activity the daemon accepted by that point. A hook can still arrive after the final check.
+See the [Claude server error recovery recipe](claude-stopfailure-recovery/README.md) for an opt-in client.
+
 ## Event streams
 
 All of them are server-sent events (`text/event-stream`):
@@ -108,12 +201,13 @@ All of them are server-sent events (`text/event-stream`):
   `?replay=all`, no `replay`, or any other value sends the whole log first. A `Last-Event-ID` header (what
   `EventSource` sends when it reconnects) sends the events after that id instead, whatever `replay` says.
   Live events that arrive during the replay follow it, without duplicates.
-  When a person clicks an answer on an ask with questions (in Steering, the Feed, Slack or an MCP client), the stream
+  When a person clicks an answer on an ask with questions (in Steering, the Feed, Slack or an MCP client), or answers
+  one of its questions in their own words through the Mission Control answer action, the stream
   carries `queue.answer_recorded`: `{ qitemId, actorSession, questionId, answered, questions, complete, summary }`.
   `complete: false` means the set is still partial: the ask stays open, and its answers haven't gone back yet. The
   event carries ids and counts, not the choice; read the ask for its `humanAnswers`. A click that changes nothing (the
-  same option again) has no event, and neither does a typed reply, which settles the ask through its own
-  `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
+  same option again) has no event, and neither does a typed reply that closes the whole ask (a Slack thread reply,
+  `closeAsk`, or words with no question named on a one-question ask), which settles it through its own `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
   client that re-reads the ask after a gap still sees it.
   A queue create the daemon refuses leaves `queue.create_refused`: `{ sourceSession, destinationSession, reason, status,
   hostId }`, where `reason` is the response's own error code or text. A send to a destination that doesn't resolve, when
@@ -133,6 +227,27 @@ All of them are server-sent events (`text/event-stream`):
 - **`GET /api/queue/sse`** (alias `/api/queue/watch`): live only, with `id: <seq>`, for `queue.created`,
   `queue.handed_off`, `queue.claimed`, `queue.unclaimed`, `qitem.fallback_routed`, `qitem.closure_overdue`,
   `inbox.absorbed` and `inbox.denied`.
+
+## Queue transition notes for a commit
+
+`GET /api/queue/commit-transitions` takes `rig`, `targetRepo`, an exact queue `tag`, and a full lowercase Git
+`commit` hash. The optional `limit` is 1–10000 and defaults to 100. The response echoes this scope and limit
+alongside `matches` and `truncated`. A reader making a decision from the result must require `truncated: false`.
+That flag means the query returned every match in this local snapshot for the stated scope. Review evidence
+outside that scope can still exist.
+
+Add `host=<id>` to select a registered paired host through the daemon’s read-through. The paired host applies the same
+scope and returns its own snapshot and truncation flag.
+
+The read uses one local database snapshot and includes closed rows and archived transitions. Both row participants
+must belong to the named rig. Both `member@rig` and `member@rig@host` use the segment after the first
+`@` as the rig, regardless of host. A transition match contains the row ID and participants, the transition ID,
+note, actor and provenance. Only possible mentions by the row's destination seat with recorded
+`transport:v1` provenance can match. Transitions without that provenance are excluded from transition matching.
+Imported transitions carry `importedFrom` with the original `hostId`, `mintedAt` and `transitionId`,
+alongside the recorded actor and provenance. The consumer still interprets the note and decides whether it grants anything.
+`namesCommit` records whether the request, summary or resolution literally mentions the commit. A row that
+only names the commit has null transition fields. The test for a mention is applied before the result limit.
 
 ## Recorded lineage for a queue row
 
@@ -303,7 +418,8 @@ With `needs-me.read` supported:
   footer. `episode` names the park an answer belongs to, or is null. `recordedIdentity` is the identity provenance
   recorded when the answer row was created. An answer row's own read has `replyTo`, the request it answers. A partial
   set of choices stays on the request's `humanAnswers` until the whole set is returned. A runner's permission request
-  or a host pairing request is answered in place, with no answer row. `answersFrom: "this-daemon"` says where they were
+  or a host pairing request that no receiving agent owns is answered in place, with no answer row. A pairing request a
+  receiving agent owns gets the person's answer back as an ordinary reply to that agent, which then decides. `answersFrom: "this-daemon"` says where they were
   read: an answer another host holds isn't among them, so an empty list isn't proof that nobody answered.
 
 ### A companion app that shows a person what needs them and answers as them
@@ -340,7 +456,7 @@ recorded answer and linked work". The steps below add no route and no promise; e
    `expectedRevision` and an `answer` of `{"kind": "option", "optionId"}` or `{"kind": "typed-reply", "text"}`
    ([Discover, read and answer](core-app.md#discover-read-and-answer)). It goes "through the existing Mission Control
    answer owner".
-   - **What the receipt says happened:** `outcome: recorded` is a partial choice. `outcome: answered` means the existing
+   - **What the receipt says happened:** `outcome: recorded` is a partial answer: a choice or typed text recorded on a request that stays open. `outcome: answered` means the existing
      answer owner accepted the whole answer. Read the receipt's `submission.replyQitemId` first, then its optional
      `message`:
      - **`replyQitemId` names a row, with no `message`:** the answer was returned to the asking agent as that new row,
@@ -459,6 +575,16 @@ Detail reads remain separate; clients need not fetch every body just to label co
 - **Every seat's name in one read:** `GET /api/ps?seats=true` adds `seats`, the rig's seat session names, to each
   entry of the usual `/api/ps` body, from the same read. Use it instead of reading each rig's nodes when only the
   names are needed. The default body has no `seats`, and neither does a daemon from before this option.
+- **A seat's earlier conversations:** since 0.7.31, `GET /api/rigs/<rigId>/nodes/<logicalId>/native-sessions` lists the
+  seat's native sessions newest first: how each began, every start into it, what was seen of a recap, when it ended and
+  whether its record can still be read. It's paged (`limit`, then pass `nextCursor` back as `cursor`) and carries no
+  native ids or tokens. `GET /api/sessions/<session>/generation-record-session?nodeId=<node>&session=<entry id>` returns one
+  earlier session's record identity and size, under the terminal bearer token. Add `&sinceBytes=<n>` (`0` from the
+  start) for up to 8 MiB of its bytes from that offset; while the answer says `truncated`, ask again 8 MiB further on.
+  Each page is decoded on its own, so a character split by a page boundary reads as a replacement character.
+- **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
+  the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
+  returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
 - **A rig's queue history:** `GET /api/queue/list?rig=<rig>&updatedSince=<ISO time>&sort=updated` returns the
   rig's queue items (any whose source or destination seat is in the rig) updated at or after that time: open items
   (`pending`, `in-progress`, `blocked`) first, then the rest by latest update. `limit` defaults to 100 and has no
@@ -493,6 +619,35 @@ Detail reads remain separate; clients need not fetch every body just to label co
   or health, and the loud outcomes stay in `recentHistory`.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
+- **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take
+  `host`, an http-registered host id from `hosts.yaml`. The daemon makes the same call `rig send --host` and
+  `rig capture --host` make, to that machine's own route, which decides delivery as it does for its own seats.
+  - **The send** is wrapped with the sender's origin (`member@rig@<this machine>`, from the sender identity, never the
+    body).
+  - **The answer** carries `host`, `session`, `stamp`, `sentLine` (the message's `Sent:` line, for finding it in the
+    seat's transcript) and `outcome`:
+    - the remote's own result under `remote` (`delivered`, or its outcome such as `retained`);
+    - `unconfirmed` (202): no answer after the request may have arrived. It may have been delivered, so read the seat
+      before sending again;
+    - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
+  - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
+    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+  - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
+    machine.
+  - Without `host`, or with one naming this machine, both routes work as before.
+  - **Its terminal:** the terminal websocket takes `?host=<id>` too (`/api/terminal/<session>?host=<id>`) for a machine
+    registered over http. This daemon presents its registry credential for that machine; the client never connects to
+    the machine or sees the credential. `GET /api/hosts` says for each machine whether a client should offer its
+    terminals from here (`terminal`): it's false only when that machine refused the credential or this daemon's entry or
+    credential for it can't be used. `terminalReason` says why whenever the check couldn't confirm an open, so it can
+    appear beside `true` when the machine didn't answer in time, since an open still tries. A refused open closes with
+    its reason: `4404` unknown host, `4409`
+    registered over ssh only, `4400` an unusable registry entry, `4401` no usable credential here, `4403` the machine
+    refused the credential, `4503` no usable answer (a retry may help). `rig terminal` and the TUI don't open these.
+  - **A reply line it can't route:** a message from another machine ends with a reply command written there. When
+    this machine's registry has no route for it, only that line becomes `↩ No reply route from this machine yet: …`,
+    naming the `rig host add` and `rig host doctor` setup that adds one; the message is delivered as before. It reads
+    configuration only, not whether the other machine is up.
 - **`POST /api/scope/approve`** is what `rig scope slice approve` and `rig scope mission approve` call. The body
   takes `scopeTier` (`slice` or `mission`), `scopePath`, and optionally `approvalScope` (`spec` or `delivery`, the
   default), `missionsRoot`, `onBehalfOf`, `reApprove`, `reason` and `lockedArtifacts`. The approver is the
@@ -538,7 +693,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   across missions, as [Project workspace](project-workspace.md) says.
 - **Queue state counts on `GET /api/slices`:** every list row has `queueCounts`, a current, uncapped count by
   `pending`, `in-progress`, `done`, `blocked`, `failed`, `denied`, `canceled` and `handed-off`; it is `null` when
-  the row's project/mission scope cannot be resolved or catalog/candidate-root discovery is incomplete. This is
+  the row's project/mission scope cannot be resolved, catalog/candidate-root discovery is incomplete, the queue
+  table or its `tags` column cannot be read, or the count read itself fails part-way (any partial count is
+  discarded and the slice rows still return). This is
   separate from the existing `qitemCount` display membership field. Counts match exact typed `project:`,
   `mission:` and `slice:` tags in one shared queue scan. A `project:` tag naming a former id a project declares
   under `aliases:` counts as that project ([Project workspace](project-workspace.md#renaming-a-project)).
@@ -552,6 +709,40 @@ Detail reads remain separate; clients need not fetch every body just to label co
   subject to the existing project filter and the newest 500 rows per slice. Counts are recomputed on every list
   request. `?refresh=1|true` invalidates the separate listing cache, not a stored queue-count snapshot. This
   resolution does not change the returned slice list or filters.
+- **Queue-derived state on `GET /api/slices`:** every list row also has `derivedState`, read from the same
+  `queueCounts` with no further query, beside the authored `status`, which it never changes. It is `blocked`
+  when any matched item is blocked, otherwise `in-progress`, otherwise `pending`. It is `idle` when matched
+  items exist and none is open (`done`, `failed`, `denied`, `canceled` and `handed-off` are not open), and
+  `none` when no item matched. `idle` does not mean nobody is working on the slice. It is `unknown`, never
+  `idle` or `none`, when `queueCounts` is `null` because the counts could not be read. `?derived=blocked|in-progress|pending|idle|none|unknown`
+  keeps only rows in that state, case-insensitively and after the `filter` status filter, so
+  `?filter=active&derived=blocked` narrows the authored active slices to the blocked ones. An unknown value
+  answers 400 `derived_invalid` when the indexer is ready. If no root is ready, the route returns 503
+  `slices_root_not_configured` first. Every row's `slicePath` is absolute. The daemon keeps each configured root
+  spelling and captures its physical target once with `fs.realpathSync.native` for each list request. It makes a
+  relative spelling absolute and applies `path.resolve` to roots without `..`; a symlink alias in such a root keeps
+  its alias spelling as `slicePath` metadata. For a root containing `..`, the filesystem follows a symlink before
+  applying `..` (for example, `link/../missions` names `missions` beside the link target), and the resolved physical
+  path is also its identity. If that capture fails, the daemon keeps the absolute configured spelling as metadata
+  and treats the root as missing or unreadable without walking or re-resolving it in that request. Within that
+  request, the daemon reads the slice list, candidate walks, queue counts, configured-root project ownership, and
+  slice and project readiness through each configured root's captured physical target rather than re-traversing a
+  symlink alias; this pins the configured root target for the request, not a filesystem snapshot of mutations inside
+  that target or of separate catalog roots. Duplicate roots are removed after this normalization. Known missing configured or catalog project roots are excluded;
+  unreadable roots and other catalog project errors make queue counts unknown.
+  If the primary root's capture fails while another configured root is ready, the list request still returns 200 with the slices read from the other ready roots and `primaryRootReadiness: { state: "unknown" }` without re-reading the primary root through its configured spelling; when the primary root's capture succeeds, `primaryRootReadiness` is omitted (and a later failure reading project readiness from that captured primary root still returns 500).
+  `rig scope slice ls --with-queue` and `--derived <state>` read this list once and
+  join by physical slice path, only when it can confirm the daemon is this home's own (its `/healthz` instance id
+  matches this home's); a daemon it cannot confirm gives `unknown` for every slice, because the same absolute
+  path can name different workspaces. It rejects the whole list if any row's path is empty or not absolute,
+  because it would resolve against the CLI's working directory. Each reason for `unknown` has its own warning:
+  an unreachable daemon or one it cannot confirm, a malformed list (discarded whole), a row without
+  `derivedState` (an older daemon), a `derivedState` value the CLI does not know (a newer daemon), a row the
+  daemon itself reports as `unknown` (its counts could not be read), a path whose physical identity cannot be
+  established, and a local slice absent from the list. If a root alias is retargeted between daemon counting and
+  CLI response path resolution, one slice's state can show on another slice. The per-slice warnings count only
+  the slices of the listing the command shows (after `--mission` and `--state`,
+  before `--derived`), so another mission's slices never add a warning.
 - **A terminal viewer's pane size:** add `?geometry=1` to the terminal websocket (`GET /api/terminal/<name>`) to
   learn the pane's columns and rows, so a browser terminal wraps lines where the agent's pane does. The size arrives
   as a binary frame holding UTF-8 JSON, `{"type":"geometry","cols":<n>,"rows":<n>}`: once when the viewer joins,

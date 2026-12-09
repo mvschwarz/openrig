@@ -2,7 +2,6 @@
 // whatever the timing. Every delivery there reserves a held outbox row first; a busy seat used to leave one
 // per poll, filling the seat's held quota. Real SessionTransport, real draft-aware delivery and outbox on an
 // in-memory database; the tmux adapter records commands instead of running them.
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { inputReadDiagnostic } from "../src/domain/input-read-diagnostic.js";
 import { compactionRoutes } from "../src/routes/compaction.js";
@@ -12,14 +11,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { ClaudeCompactionEnforcer, COMPACTION_RECORD_FILE } from "../src/domain/claude-compaction-enforcer.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@test", input = { sessionName: seat, runtime: "claude-code", usedPercentage: 90 };
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -31,8 +29,7 @@ function frame(body: string): ComposerSnapshot {
 }
 
 async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware" | "queue-only" | "urgent-only" | "hold"; footer?: boolean; refuseDraft?: boolean; suggestion?: "faint" | "plain" } = { pane: "%1" }) {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test',${opts.pane === null ? "NULL" : `'${opts.pane}'`});
@@ -40,18 +37,24 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
     INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('ga','a',1,'g1','fresh');`);
   const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
   guard.recoverActivation();
-  let body = "", staged = "";
+  // `body` is what the box holds; `shown` is how Claude Code draws it: a paste with line breaks collapses to its
+  // counted label, "[Pasted text #N +M lines]" with M the paste's newlines (composer-prompts.ts).
+  let body = "", shown = "", staged = "", pastes = 0;
   let onStage: (() => void) | undefined;
   const snapshot = () => {
-    const s = frame(body);
-    if (!body && opts.suggestion) s.screen = frame(opts.suggestion === "faint" ? '\x1b[2mTry "fix typecheck errors"\x1b[22m' : 'Try "fix typecheck errors"').screen;
+    const s = frame(shown);
+    if (!shown && opts.suggestion) s.screen = frame(opts.suggestion === "faint" ? '\x1b[2mTry "fix typecheck errors"\x1b[22m' : 'Try "fix typecheck errors"').screen;
     if (opts.footer) s.screen += "\n✔ Update installed · /restart to apply";
     return s;
   };
   const writes: string[] = [];
   const tmux = new TmuxAdapter(async command => {
-    if (command.includes("paste-buffer")) { writes.push(`paste:${staged}`); body += staged; }
-    if (command.includes("send-keys") && command.includes("Enter")) { writes.push("enter"); body = ""; }
+    if (command.includes("paste-buffer")) {
+      writes.push(`paste:${staged}`); body += staged;
+      const breaks = staged.split("\n").length - 1;
+      shown += breaks > 0 ? `[Pasted text #${++pastes} +${breaks} lines]` : staged;
+    }
+    if (command.includes("send-keys") && command.includes("Enter")) { writes.push("enter"); body = ""; shown = ""; }
     return "";
   }, { writeFile: async (_path, text) => { staged = text; onStage?.(); }, unlink: async () => {}, tmpName: () => "/fixture/compact-input", bufferName: () => "compact-input" });
   tmux.deliveryGuard = guard;
@@ -90,8 +93,8 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
     const next = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => policy } as any, transport,
       { openrigHome: home, now: () => clock, resolveOccupantGeneration: () => "g1" });
     next.recoverSeat(input); return next;
-  }, body: () => body,
-    onStage: (fn: () => void) => { onStage = fn; }, activity: (s: string) => { activity = s; }, draft: (text: string) => { body = text; } };
+  }, body: () => body, shown: () => shown,
+    onStage: (fn: () => void) => { onStage = fn; }, activity: (s: string) => { activity = s; }, draft: (text: string) => { body = text; shown = text; } };
 }
 
 it.each([
@@ -413,7 +416,7 @@ it("manual, the box changes between the /compact paste and its Enter: the reques
   let staged = false;
   const real = f.transport.send.bind(f.transport);
   vi.spyOn(f.transport, "send").mockImplementation(async (s: string, t: string, o?: any) => { const r = await real(s, t, o); if (!staged) { staged = true; f.stageMap(); } return r; });
-  vi.spyOn(f.tmux, "captureComposerSnapshot").mockImplementation(async () => frame(f.body().startsWith("/compact") ? `${f.body()} and a word` : f.body()));
+  vi.spyOn(f.tmux, "captureComposerSnapshot").mockImplementation(async () => frame(f.body().startsWith("/compact") ? `${f.body()} and a word` : f.shown()));
   const body = await triggerRoute(f);
   expect(body.preparation?.compact).toBe("uncertain");
   expect(f.effects()).toMatchObject({ compactPastes: 1 });

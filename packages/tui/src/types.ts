@@ -8,6 +8,8 @@ export interface AgentRow {
   needsAttention?: boolean | null;
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: { rung: string; observedAt: string } | null;
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. Absent claims nothing. */
+  conversationUnverified?: { since: string; detail: string } | null;
   /** Stable daemon node identity used by canonical seat-scoped records. */
   nodeId?: string;
   name: string;
@@ -48,6 +50,9 @@ export interface AgentRow {
     eventAt: string | null;
   };
   status: string;
+  /** Why restore keeps this seat down, from the rig-status plan's `kept-down` seat (a drained pool agent, or a seat stopped
+   *  before its first start). Set only on a seat that isn't running, whose status then reads `kept-down`. */
+  keptDown?: string;
   /** lifecycle truth, separate from the displayed activity status */
   live: boolean;
   /** whether the lifecycle restore action is valid */
@@ -89,14 +94,16 @@ export interface RigNode {
 }
 
 export interface HostNode {
-  /** Stable transport key (`local` for this daemon); separate from display identity. */
+  /** Stable registry key (`local` for this daemon); separate from display identity. */
   id?: string;
-  /** Stable host identity used by navigation and command targets. */
+  /** Navigation name. For a transport entry, also its command target. */
   name: string;
   /** Operator-configured name for presentation, never a routing key. */
   displayName?: string;
   /** true/false only when a probe answered; null keeps missing or unknown distinct. */
   reachable: boolean | null;
+  /** Address-less registry entry that can pull its staged queue rows. */
+  pullReceiver?: true;
   rigs: RigNode[];
   /** Roster members outside any terminal (assistants reaching the team over MCP) and their check-in, read from this
    *  daemon only. Absent when not read, or when the read failed. */
@@ -608,8 +615,9 @@ export type Action =
   | { type: "act"; act: "open-terminal"; view: string; expectedPlan?: string }
   | { type: "act"; act: "run"; rigId: string; agent: string }
   /** Answer a request on its own row, as the person the Feed served: Steering's Approve, or a choice
-   * (questionId + optionId) or their own words (decision) through mission control's answer. */
-  | { type: "act"; act: "answer"; qitemId: string; verb: "approve" | "answer" | "resolve"; actorSession: string; questionId?: string; optionId?: string; decision?: string }
+   * (questionId + optionId) or their own words (decision) through mission control's answer; or dismiss an open
+   * informational update addressed to them. */
+  | { type: "act"; act: "answer"; qitemId: string; verb: "approve" | "answer" | "resolve" | "dismiss"; actorSession: string; questionId?: string; optionId?: string; decision?: string }
   /** Decide a pairing request directly on this host, as `rig host approve|deny` does, by its approval row. */
   | { type: "act"; act: "pair-decision"; request: string; decision: "approve" | "deny"; code: string; requester: string }
   /** Answer the open request in your own words (the `reply` command); main resolves it to the served answer act. */

@@ -318,7 +318,7 @@ export class StubRuntimeAdapter implements RuntimeAdapter {
           this.fsOps.writeFile(dest, this.fsOps.readFile(nodePath.join(entry.absolutePath, file)));
         }
       } else {
-        this.fsOps.writeFile(nodePath.join(targetDir, nodePath.basename(entry.absolutePath)), this.fsOps.readFile(entry.absolutePath));
+        this.fsOps.writeFile(nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath)), this.fsOps.readFile(entry.absolutePath));
       }
       return true;
     }

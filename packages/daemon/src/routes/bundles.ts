@@ -389,6 +389,20 @@ function podAssemblerFsOps(): PodAssemblerFsOps {
 function auditFsOps(): BundleAuditFsOps {
   return {
     appendFile: (p, c) => fs.appendFileSync(p, c, "utf-8"),
+    endsWithNewline: (p) => {
+      let fd: number;
+      try { fd = fs.openSync(p, "r"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+        throw error;
+      }
+      try {
+        const size = fs.fstatSync(fd).size;
+        if (size === 0) return true;
+        const last = Buffer.alloc(1);
+        if (fs.readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Could not read bundle audit tail");
+        return last[0] === 10;
+      } finally { fs.closeSync(fd); }
+    },
     readFile: (p) => fs.readFileSync(p, "utf-8"),
     exists: (p) => fs.existsSync(p),
     mkdirp: (p) => fs.mkdirSync(p, { recursive: true }),

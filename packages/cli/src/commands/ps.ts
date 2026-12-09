@@ -5,11 +5,11 @@ import { Command } from "commander";
 import stringWidth from "string-width";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { sessionRigOf } from "../session-name.js";
-import { DaemonClient, remoteDaemonClient } from "../client.js";
+import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
-import { loadHostRegistry, resolveHost, hostDisplayTarget, resolveRemoteBearer, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
+import { loadHostRegistry, resolveHost, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -71,6 +71,7 @@ export interface NodeEntry {
   remoteControl?: { sessionId: string | null; observedAt: string } | null;
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
+  standbyStopped?: true;
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
   restoreOutcome: string;
   /** The conversation outcome restore or handover recorded for the current occupant: `resumed` when a restore's resume
@@ -80,7 +81,7 @@ export interface NodeEntry {
   latestErrorStage?: string | null;
   // OPR.0.4.3.06 — challenge-verified orientation, distinct from startupStatus.
   oriented?: string;
-  lifecycleState?: "running" | "detached" | "recoverable" | "attention_required";
+  lifecycleState?: "running" | "detached" | "recoverable" | "attention_required" | "unknown";
   tmuxAttachCommand: string | null;
   resumeCommand: string | null;
   resumeCommandLabel?: string | null;
@@ -97,10 +98,16 @@ export interface NodeEntry {
     decidedBy: string | null;
   } | null;
   identityVerdict?: { verdict?: string; reason?: string | null; observedAt?: string | null; evidence?: { observedCommand?: string | null } | null } | null;
+  /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
+   *  the seat's agent. Absent otherwise. */
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
+  conversationUnverified?: { since: string; detail: string };
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
   storedSessionStatus?: string | null;
   /** A community harness's seat: its label, maintainer and declared limits. */
-  communityHarness?: { harness: string; maintainer: string | null; limits: string[]; identity: string; needsInput: string; presetError?: string };
+  communityHarness?: { harness: string; maintainer: string | null; limits: string[]; identity: string; needsInput: string; presetError?: string;
+    activityHooks?: string[] };
   /** Configured literal argv prefix wrapping local built-in Pi/Codex launches; omitted when absent. */
   launchWrapper?: string[];
   /** Slice 15 — `has-work-to-do` primitive. Derived from queue_items;
@@ -127,6 +134,9 @@ export interface NodeEntry {
     stale?: boolean;
     fallback?: boolean;
   };
+  statusLineDecision?: { decision: "kept_custom"; layer?: "user" | "project" | "local" | "--settings"; collectorAdded: false }
+    | { decision: "collector_added"; collectorAdded: true }
+    | { decision: "unknown"; reason: string; collectorAdded: false };
   // PL-012: context-usage block surfaced from the daemon's
   // /api/rigs/:id/nodes route (already populated). Optional because
   // older daemons may not emit it.
@@ -135,6 +145,8 @@ export interface NodeEntry {
     availability: "known" | "unknown";
     usedPercentage: number | null;
     configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
+    /** Claude Code 2.1.336+: Claude's percentage of its auto-compact window; `usedPercentage` is of the full window. */
+    compactionUsedPercentage?: number | null;
     fresh: boolean;
     state?: "critical" | "warning" | "low" | "unknown";
     sampledAt: string | null;
@@ -242,6 +254,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "remoteControl",
   "sessionStatus",
   "intentionallyStopped",
+  "standbyStopped",
   "startupStatus",
   "restoreOutcome",
   "oriented",
@@ -262,6 +275,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "arbitratedNeedsInput",
   "needsInputEvidence",
   "contextUsage",
+  "statusLineDecision",
   "heldReason",
   "startedWithoutRequired",
   "storedSessionStatus",
@@ -393,8 +407,9 @@ function parseFilter(filter: string): ParsedFilter | { error: string } {
   return { key, value, op };
 }
 
-// PL-012: derive a context-usage tier from a numeric percent. Lockstep
-// with daemon-side computeContextHealthSummary thresholds.
+// PL-012: derive a context-usage tier from a numeric percent: Claude's
+// compaction figure where a sample has one, else the full-window percent.
+// Lockstep with daemon-side computeContextHealthSummary thresholds.
 function deriveContextUsageState(percent: number | null | undefined): "critical" | "warning" | "low" | "unknown" {
   if (typeof percent !== "number") return "unknown";
   if (percent >= 80) return "critical";
@@ -544,7 +559,8 @@ function applyNodeFilter(entries: NodeEntry[], filter: ParsedFilter): NodeEntry[
       }
     }
     if (filter.key === "contextUsage.state") {
-      const derived = n.contextUsage?.state ?? deriveContextUsageState(n.contextUsage?.usedPercentage ?? null);
+      const derived = n.contextUsage?.state
+        ?? deriveContextUsageState(n.contextUsage?.compactionUsedPercentage ?? n.contextUsage?.usedPercentage ?? null);
       return derived === filter.value;
     }
     return true;
@@ -678,6 +694,26 @@ function livenessLine(seat: string, node: NodeEntry): string {
   return `Liveness (${seat}): recorded running, not confirmed: tmux was unavailable at the last observation (${node.identityVerdict?.observedAt ?? "time unknown"}).`;
 }
 
+/** A recorded-running seat whose current identity check saw a shell in the pane's foreground and didn't verify its agent
+ *  (the daemon's agentLiveness), a stored shell observation; delivery checks the target again and applies its runtime's own
+ *  policy. Not known stopped: the agent can run behind a wrapper. */
+function agentNotVerified(node: NodeEntry): boolean {
+  return node.agentLiveness?.state === "not_verified";
+}
+
+function agentLivenessLine(seat: string, node: NodeEntry): string {
+  const { command, observedAt } = node.agentLiveness!;
+  return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
+    + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
+    + `wrapper; rig capture ${seat} shows the pane.`;
+}
+
+/** #4443: startup reads ready from the pane, while the conversation the seat was asked to resume isn't proven. */
+function conversationUnverifiedPsLine(seat: string, unverified: { since: string; detail: string }): string {
+  return `Conversation (${seat}): unverified since ${unverified.since}: the runtime is ready, but the conversation it was `
+    + `asked to resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
+}
+
 // OPR.0.4.0.34 — the compact orch field set (PRD FR-4). Carries the
 // source-available identity + state + resume-summary fields an orchestrator
 // needs at a glance, WITHOUT leaking the resume token value or resumeCommand
@@ -786,6 +822,8 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       // runtime is complete fleet-wide; model is a DECLARATION, absent on 13 of
       // 15 claude-code seats — see formatDeclaredModel for the render rule.
       runtime: n.runtime ?? null,
+      ...(n.statusLineDecision ? { statusLineDecision: n.statusLineDecision,
+        contextUsage: { sampledAt: n.contextUsage?.sampledAt ?? null, fresh: n.contextUsage?.fresh ?? false } } : {}),
       ...(n.communityHarness ? { communityHarness: n.communityHarness } : {}),
       ...(n.launchWrapper?.length ? { launchWrapper: n.launchWrapper } : {}),
       model: n.model ?? null,
@@ -803,6 +841,9 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       oriented: n.oriented ?? "n-a",
       lifecycleState: n.lifecycleState,
       // Keep the current usage limit visible without classifying it as human attention.
+      // The decided activity word, as the table shows it (the oracle's, with the screen fallback where it applies);
+      // agentActivity below is the older hook-and-screen reading.
+      activity: formatActivity(n),
       agentActivity: keepDiagnostics || hasCurrentUsageLimit(n)
         ? { state: n.agentActivity?.state ?? "unknown", reason: n.agentActivity?.reason }
         : { state: n.agentActivity?.state ?? "unknown" },
@@ -821,6 +862,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       lastActivity: n.agentActivity?.sampledAt ?? n.startupCompletedAt ?? null,
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
+    if (n.standbyStopped) compact.standbyStopped = true;
     // #3513: only a served observation; its time says when it was last seen.
     if (n.remoteControl) compact.remoteControl = { sessionId: n.remoteControl.sessionId, observedAt: n.remoteControl.observedAt };
     // The served identity evidence (verdict, reason, observation time) and the registry's recorded
@@ -831,6 +873,9 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       // Only what was served: an absent time stays absent, never filled in.
       compact.identityVerdict = { ...(verdict ? { verdict } : {}), ...(reason ? { reason } : {}), ...(observedAt ? { observedAt } : {}) };
     }
+    if (n.agentLiveness) compact.agentLiveness = n.agentLiveness;
+    // #4443: the unproven conversation and its receipt, beside a ready startup.
+    if (n.conversationUnverified) compact.conversationUnverified = n.conversationUnverified;
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
@@ -955,6 +1000,8 @@ function abbrevNodeLifecycle(state: NodeEntry["lifecycleState"] | undefined): st
   if (state === "recoverable") return "rec";
   if (state === "detached") return "det";
   if (state === "attention_required") return "att";
+  // A seat attached from an outside program (rig attach): OpenRig can't see whether it runs.
+  if (state === "unknown") return "unk";
   return "—";
 }
 
@@ -1050,7 +1097,7 @@ activeCount, hasWorkCount, attentionCount, status, lifecycleState, uptime,
 latestSnapshot.
 --fields accepts (node-level, with --nodes): rigId, rigName, logicalId, podId,
 podNamespace, hostSelfId, canonicalSessionName, nodeKind, runtime, configuredAccount, communityHarness, launchWrapper, model, sessionStatus,
-intentionallyStopped, startupStatus, restoreOutcome, lifecycleState, tmuxAttachCommand,
+intentionallyStopped, standbyStopped, startupStatus, restoreOutcome, lifecycleState, tmuxAttachCommand,
 resumeCommand, resumeCommandLabel, latestError, terminalActive, hasAssignedWork,
 assignedWorkCount, pendingWorkCount, inProgressWorkCount, blockedWorkCount,
 agentActivity, activityState, needsAttention, arbitratedNeedsInput, needsInputEvidence,
@@ -1061,15 +1108,25 @@ default applied; the remote host's rigs are shown).
 
 Exit codes:
   0  Success
-  1  Daemon not running, --rig names no rig (human output; --json keeps its empty result),
-     or invalid --filter / --limit / --fields
-  2  Failed to fetch data from daemon`);
+  1  Local daemon not running (with --json, one coded error on stdout:
+     {"ok":false,"error":{...}}), --rig names no rig (human output; --json keeps
+     its empty result), invalid --filter / --limit / --fields, or a --host
+     request that failed (with --json, its error on stdout), apart from the
+     case under 2
+  2  Failed to fetch the rig list from the daemon (the local one, or --nodes
+     through an HTTP --host), or the --resources measurements
+  3  A partial result; the rest still prints.
+     --nodes: a rig's seats couldn't be read, here or through --host. A warning
+     on stderr names it, and with --json the output is the envelope, whose
+     skippedRigs lists it.
+     --all-hosts / --hosts: a host failed. With --json, its entry in the hosts
+     list says why; otherwise it prints [host=<id>] FAILED (<step>): <error>`);
   const getDepsF = (): PsDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   cmd
     .option("--json", "JSON output for agents")
     .option("--no-cleanup", "Preserve stale daemon state files during observation")
-    .option("--resources", "Show this host’s load and transcript capture cost (also supports --host)")
+    .option("--resources", "Show this host’s CPU, memory and storage, its load, and transcript capture cost (also supports --host)")
     .option("--nodes", "Show per-node detail (current rig; -A for all rigs)")
     .option("--full", "Show all rig rows without cell truncation, or all node-list fields with --nodes (recoveryGuidance/currentUsage live on node detail)")
     .option("--verbose", "Alias for --full")
@@ -1165,7 +1222,7 @@ Exit codes:
       }
 
       const status = await getDaemonStatus(deps.lifecycleDeps, { cleanupStaleState: opts.cleanup });
-      if (!daemonStatusGuard(status)) return;
+      if (!daemonStatusGuard(status, { json: opts.json })) return;
       // #3315: a seat listed as running sits on a tmux server the daemon cannot reach. Said once, on stderr, so the
       // listing (and its JSON on stdout) is unchanged and the reader still learns the seats can't be reached.
       const terminalsLine = terminalsDegradedLine(status.terminals);
@@ -1387,13 +1444,13 @@ Exit codes:
  *  does an HTTP host's node view; an SSH host runs its own `rig ps`. An HTTP host's rig view and the multi-host fan-out
  *  leave it out. Nothing when there are none. A list that can't be read isn't an empty one, so it gets one line saying
  *  check-in is unavailable, and the view's exit status stays as it was. */
-async function printConnectedAssistants(client: DaemonClient, rig?: string, requestHeaders?: Record<string, string>): Promise<void> {
+async function printConnectedAssistants(client: DaemonClient, rig?: string, requestOptions?: Parameters<DaemonClient["get"]>[1]): Promise<void> {
   let members: Array<Record<string, unknown>>;
   let unavailable: string | null = null;
   try {
-    const res = await client.get<{ members?: unknown }>("/api/queue/hosted-members", requestHeaders ? { headers: requestHeaders } : undefined);
+    const res = await client.get<{ members?: unknown }>("/api/queue/hosted-members", requestOptions);
     if (res.status === 404) unavailable = "this daemon doesn't serve it";
-    else if (res.status >= 400) unavailable = `the read failed: HTTP ${res.status}`;
+    else if (classifyHttpFailedStep(res.status) !== "none") unavailable = `the read failed: HTTP ${res.status}`;
     else if (!Array.isArray(res.data?.members)) unavailable = "the daemon's answer couldn't be read";
     members = unavailable ? [] : (res.data.members as unknown[]).filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && typeof (m as Record<string, unknown>).seat === "string");
   } catch (err) {
@@ -1419,12 +1476,12 @@ async function handleNodes(
   limit: number | null,
   fields: string[] | null,
   useEnvelope: boolean,
-  requestHeaders?: Record<string, string>,
+  requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
 ): Promise<void> {
-  const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestHeaders ? { headers: requestHeaders } : undefined);
-  if (rigRes.status >= 400) {
+  const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
+  if (classifyHttpFailedStep(rigRes.status) !== "none") {
     const reason = (rigRes.data as unknown as { error?: unknown } | null)?.error;
     if (typeof reason === "string" && reason) console.error(reason);
     console.error(`Failed to fetch rig list from daemon (HTTP ${rigRes.status}). Check daemon status with: rig status`);
@@ -1442,10 +1499,24 @@ async function handleNodes(
   // per-node pane-heuristic (freshest needs_input) at the fan-out's cost.
   const nodesQuery = opts.full ? "?full=true" : "";
   const allNodes: NodeEntry[] = [];
+  // A rig whose seats couldn't be read is a partial result, not an empty rig: it exits 3 (as a failed host does
+  // for --all-hosts) and --json names it, so a script doesn't read the rest as the whole fleet.
+  const skippedRigs: Array<{ rigId: string; rigName: string; error: string }> = [];
   for (const rig of effectiveRigs) {
-    const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
-    if (nodesRes.status >= 400) {
+    let nodesRes: DaemonResponse<NodeEntry[]>;
+    try {
+      nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestOptions);
+    } catch (err) {
+      // A read that throws (a timeout, a lost connection, an unreadable body) is skipped the same way, so the seats
+      // already read are kept and the later rigs are still asked.
+      const reason = (err instanceof Error ? err.message : String(err)).replace(/\.$/, "");
+      console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (${reason}). List rigs with: rig ps`);
+      skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: reason });
+      continue;
+    }
+    if (classifyHttpFailedStep(nodesRes.status) !== "none") {
       console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (HTTP ${nodesRes.status}). List rigs with: rig ps`);
+      skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: `HTTP ${nodesRes.status}` });
       continue;
     }
     const parentRigName = rig.rigName ?? rig.name;
@@ -1455,6 +1526,7 @@ async function handleNodes(
       rigName: n.rigName ?? parentRigName,
     })));
   }
+  if (skippedRigs.length > 0) process.exitCode = 3;
 
   let narrowed = allNodes;
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
@@ -1467,9 +1539,9 @@ async function handleNodes(
     // the same --include-archived pointer as the rig view.
     let archived = false;
     if (!opts.includeArchived) {
-      const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", requestHeaders ? { headers: requestHeaders } : undefined);
+      const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", requestOptions);
       // A failed lookup hasn't shown the rig is missing: report it as the first rig-list read does.
-      if (withArchived.status >= 400) {
+      if (classifyHttpFailedStep(withArchived.status) !== "none") {
         console.error(`Failed to fetch rig list from daemon (HTTP ${withArchived.status}). Check daemon status with: rig status`);
         process.exitCode = 2;
         return;
@@ -1488,7 +1560,7 @@ async function handleNodes(
   if (opts.summary) {
     const summary = summarizeNodes(filtered);
     if (opts.json) {
-      console.log(JSON.stringify(summary));
+      console.log(JSON.stringify(skippedRigs.length > 0 ? { ...summary, skippedRigs } : summary));
     } else {
       console.log(`totalNodes: ${summary.totalNodes}`);
       console.log(`bySessionStatus: ${JSON.stringify(summary.bySessionStatus)}`);
@@ -1525,7 +1597,7 @@ async function handleNodes(
     : null;
 
   if (opts.json) {
-    if (useEnvelope || scope) {
+    if (useEnvelope || scope || skippedRigs.length > 0) {
       const envelope: Record<string, unknown> = {
         entries: projected,
         totalNodes: filtered.length,
@@ -1533,6 +1605,7 @@ async function handleNodes(
       };
       if (limitTruncated) envelope.hint = "rig ps --nodes --full --json";
       if (scope) envelope.scope = scope;
+      if (skippedRigs.length > 0) envelope.skippedRigs = skippedRigs;
       console.log(JSON.stringify(envelope));
     } else {
       console.log(JSON.stringify(projected));
@@ -1552,7 +1625,7 @@ async function handleNodes(
       console.log("No nodes");
     }
     // A rig with no terminal seats can still have connected assistants.
-    await printConnectedAssistants(client, opts.rig, requestHeaders);
+    await printConnectedAssistants(client, opts.rig, requestOptions);
     return;
   }
 
@@ -1569,7 +1642,7 @@ async function handleNodes(
         ? (n.needsAttention === true && servesQuestion(n) ? questionReason(n) ?? "reason unavailable"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
           : n.agentActivity?.reason ?? "—")
-        : livenessUnconfirmed(n) ? "liveness unconfirmed" : "—");
+        : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—");
       console.log(padCompactNodeRow(
         n.rigName,
         n.canonicalSessionName ?? "—",
@@ -1606,7 +1679,7 @@ async function handleNodes(
         n.restoreOutcome,
         missingSessionGuidance(n) ?? (n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : "—"),
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }
@@ -1616,11 +1689,29 @@ async function handleNodes(
   }
   for (const line of modelLines(humanList as NodeEntry[])) console.log(line);
   for (const n of humanList as NodeEntry[]) {
-    if (n.contextUsage?.source === "claude_statusline_json" && n.contextUsage.configuredBudget) {
+    if (n.statusLineDecision?.decision === "kept_custom") {
+      const layer = n.statusLineDecision.layer ? ` (${n.statusLineDecision.layer})` : "";
+      const usage = n.contextUsage;
+      const sample = usage?.sampledAt
+        ? usage.fresh ? `samples arriving (fresh as of ${usage.sampledAt})` : `latest sample stale as of ${usage.sampledAt}`
+        : "no samples yet";
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): kept custom line${layer}; collector not added; ${sample}`);
+    } else if (n.statusLineDecision?.decision === "collector_added") {
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): collector added`);
+    } else if (n.statusLineDecision?.decision === "unknown") {
+      console.log(`Status line (${n.canonicalSessionName ?? n.logicalId}): couldn't tell (${n.statusLineDecision.reason})`);
+    }
+    if (n.contextUsage?.source === "claude_statusline_json") {
       const budget = n.contextUsage.configuredBudget;
-      const detail = `configured ${budget.tokens} tokens from ${budget.source}`;
-      const percent = budget.usedPercentage == null ? "?" : `${budget.usedPercentage}%`;
-      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} / ${percent} budget; ${detail}; sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      const compaction = n.contextUsage.compactionUsedPercentage;
+      // Claude's own figure replaces the budget estimate; a figure equal to full-window usage adds nothing.
+      const beside = typeof compaction === "number" && compaction !== n.contextUsage.usedPercentage
+        ? `${compaction}% compaction (Claude)`
+        : budget ? `${budget.usedPercentage == null ? "?" : `${budget.usedPercentage}%`} budget` : null;
+      if (beside) {
+        const detail = budget ? `configured ${budget.tokens} tokens from ${budget.source}; ` : "";
+        console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} / ${beside}; ${detail}sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      }
     }
     if (n.contextUsage?.source === "runner_reported") {
       console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (runner-reported); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
@@ -1635,9 +1726,11 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (n.communityHarness) console.log(formatCommunityHarnessLine(n.canonicalSessionName ?? n.logicalId, n.communityHarness));
   }
-  await printConnectedAssistants(client, opts.rig, requestHeaders);
+  await printConnectedAssistants(client, opts.rig, requestOptions);
   for (const n of humanList as NodeEntry[]) {
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
     if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
       && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {
       const missing = n.identityVerdict.reason === "session_missing" ? "session" : "pane";
@@ -1794,11 +1887,18 @@ async function runCrossHostPs(
   if (opts.json) argv.push("--json");
 
   const result = await runner(host, argv);
+  // A remote `rig ps --nodes` that exits 3 read only some rigs and printed them (with --json, skippedRigs names the
+  // rest): forward that partial result and keep exit 3, as a local partial read does. Keyed on the exit code, since its
+  // stderr warnings can look like an unreachable daemon. Every other failure keeps the cross-host error.
+  const forward = result.ok ? result
+    : opts.nodes && "remoteExitCode" in result && result.remoteExitCode === 3 ? result
+    : null;
 
   if (opts.json) {
-    if (result.ok) {
-      if (result.stdout) process.stdout.write(result.stdout);
-      if (result.stderr) process.stderr.write(result.stderr);
+    if (forward) {
+      if (forward.stdout) process.stdout.write(forward.stdout);
+      if (forward.stderr) process.stderr.write(forward.stderr);
+      if (!forward.ok) process.exitCode = 3;
       return;
     }
     emitCrossHostFailure(host.id, hostDisplayTarget(host), result, true);
@@ -1806,16 +1906,13 @@ async function runCrossHostPs(
   }
 
   console.log(`[via host=${host.id} (${hostDisplayTarget(host)})]`);
-  if (result.ok) {
-    if (result.stdout) process.stdout.write(result.stdout);
-    if (result.stderr) process.stderr.write(result.stderr);
+  if (forward) {
+    if (forward.stdout) process.stdout.write(forward.stdout);
+    if (forward.stderr) process.stderr.write(forward.stderr);
+    if (!forward.ok) process.exitCode = 3;
     return;
   }
   emitCrossHostFailure(host.id, hostDisplayTarget(host), result, false);
-}
-
-function buildRemoteHeaders(token: string | undefined): Record<string, string> {
-  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 async function runHttpPs(
@@ -1823,7 +1920,7 @@ async function runHttpPs(
   opts: PsCliOptions,
   deps: PsDeps,
 ): Promise<void> {
-  const bearerResult = resolveRemoteBearer(host);
+  const bearerResult = hostRequestHeaders(host);
   if (!bearerResult.ok) {
     emitCrossHostError(host.id, bearerResult.failedStep, bearerResult.error, opts.json);
     process.exitCode = 1;
@@ -1842,19 +1939,20 @@ async function runHttpPs(
   // A4: stamp the origin triple on this remote read (fail-open to 2-part when unavailable).
   const originSelfHostId = await resolveOriginSelfHostId(deps.lifecycleDeps);
   const client = remoteDaemonClient(deps.clientFactory, host.url, originSelfHostId);
-  const headers = buildRemoteHeaders(bearerResult.token);
+  const headers = bearerResult.headers;
+  const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
 
   try {
     if (opts.resources) {
-      await handleResources(client, opts.json, headers, host.id);
+      await handleResources(client, opts.json, headers, host.id, redirect);
       return;
     }
     if (opts.nodes) {
-      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, headers);
+      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect });
       return;
     }
 
-    const res = await client.get<PsEntry[]>(psApiPath(opts), { headers });
+    const res = await client.get<PsEntry[]>(psApiPath(opts), { headers, redirect });
     const failedStep = classifyHttpFailedStep(res.status);
     if (failedStep !== "none") {
       emitCrossHostError(host.id, failedStep, `HTTP ${res.status}`, opts.json);
@@ -1871,7 +1969,7 @@ async function runHttpPs(
     if (!opts.json && opts.rig && rigScoped.length === 0) {
       let archived = false;
       if (!opts.includeArchived) {
-        const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", { headers });
+        const withArchived = await client.get<PsEntry[]>("/api/ps?includeArchived=true", { headers, redirect });
         // A failed lookup hasn't shown the rig is missing: report it as the first remote read does.
         const lookupStep = classifyHttpFailedStep(withArchived.status);
         if (lookupStep !== "none") {
@@ -1994,15 +2092,16 @@ async function runFanOutPs(
         return { host: id, ok: false, failedStep: "unsupported-transport", error: `host ${id} uses transport ${host.transport}; HTTP fan-out requires transport: http` };
       }
       const httpHost = host as HttpHostEntry;
-      const bearerResult = resolveRemoteBearer(httpHost);
+      const bearerResult = hostRequestHeaders(httpHost);
       if (!bearerResult.ok) {
         return { host: id, ok: false, failedStep: bearerResult.failedStep, error: bearerResult.error };
       }
       const client = remoteDaemonClient(deps.clientFactory, httpHost.url, originSelfHostId);
-      const headers = buildRemoteHeaders(bearerResult.token);
+      const headers = bearerResult.headers;
+      const redirect = bearerResult.extra ? "manual" as const : undefined; // extra headers: never carried to another address
       try {
         const psQuery = opts.includeArchived ? "?includeArchived=true" : "";
-        const res = await client.get<unknown>(`/api/ps${psQuery}`, { headers });
+        const res = await client.get<unknown>(`/api/ps${psQuery}`, { headers, redirect });
         const failedStep = classifyHttpFailedStep(res.status);
         if (failedStep !== "none") {
           return { host: id, ok: false, failedStep, error: `HTTP ${res.status}` };
@@ -2016,8 +2115,8 @@ async function runFanOutPs(
         const rigs = Array.isArray(res.data) ? (res.data as PsEntry[]) : [];
         const nodes: NodeEntry[] = [];
         for (const rig of rigs) {
-          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers });
-          if (nodesRes.status >= 400) {
+          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers, redirect });
+          if (classifyHttpFailedStep(nodesRes.status) !== "none") {
             return { host: id, ok: false, failedStep: classifyHttpFailedStep(nodesRes.status), error: `HTTP ${nodesRes.status} fetching nodes for rig ${rig.rigName ?? rig.name}` };
           }
           const parentRigName = rig.rigName ?? rig.name;
@@ -2106,10 +2205,37 @@ interface HostResources {
     activeIntervalMs: number | null; lines: number | null; maxIdleIntervalMs: number | null;
     settingsReloadError?: string | null;
   };
+  // Absent from daemons that predate them. A null value comes with its reason in `unavailable`.
+  cpu?: { busyPercent: number | null; from: string | null; to: string | null; unavailable: string | null };
+  memory?: { totalBytes: number | null; freeBytes: number | null; note: string; unavailable: string | null };
+  storage?: { holds: string[]; paths: (string | null)[]; totalBytes: number | null; availableBytes: number | null;
+    unavailable: string | null; detail?: string }[];
 }
 
-async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string): Promise<void> {
-  const response = await client.get<HostResources>("/api/ps/resources", headers ? { headers } : undefined);
+const gib = (bytes: number | null) => bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(1)} GiB`;
+
+function hostFigureLines(data: HostResources): string[] {
+  if (!data.cpu && !data.memory && !data.storage) return ["CPU, memory and storage: not reported by this host's daemon (it predates them)"];
+  const lines: string[] = [];
+  const cpu = data.cpu;
+  if (cpu) {
+    const span = cpu.from && cpu.to ? `${cpu.from} to ${cpu.to}` : "";
+    lines.push(cpu.busyPercent !== null
+      ? `CPU utilization: ${cpu.busyPercent.toFixed(1)}% of all CPUs' time, ${span}`
+      : `CPU utilization: unavailable (${cpu.unavailable}${cpu.unavailable === "first-sample-pending" ? "; ask again in a few seconds" : span ? `; last measured ${span}` : ""})`);
+  }
+  if (data.memory) lines.push(`Memory: ${gib(data.memory.freeBytes)} free of ${gib(data.memory.totalBytes)} (${data.memory.unavailable ? `${data.memory.unavailable}; ` : ""}${data.memory.note})`);
+  for (const s of data.storage ?? []) {
+    const what = s.holds.map((h) => h === "openrig-home" ? "OpenRig home" : h).join(" and ");
+    lines.push(s.unavailable === null
+      ? `Storage for ${what}: ${gib(s.availableBytes)} available of ${gib(s.totalBytes)} (${s.paths.filter(Boolean).join(", ")})`
+      : `Storage for ${what}: unavailable (${s.unavailable}${s.detail ? `: ${s.detail}` : ""})`);
+  }
+  return lines;
+}
+
+async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string, redirect?: "manual"): Promise<void> {
+  const response = await client.get<HostResources>("/api/ps/resources", headers ? { headers, ...(redirect ? { redirect } : {}) } : undefined);
   if (response.status >= 400) {
     if (hostId && response.status !== 404) {
       emitCrossHostError(hostId, classifyHttpFailedStep(response.status), `HTTP ${response.status}`, json);
@@ -2125,6 +2251,7 @@ async function handleResources(client: DaemonClient, json?: boolean, headers?: R
   console.log(data.loadAverage && data.loadPerCpu
     ? `Load (1/5/15m): ${data.loadAverage.map((n) => n.toFixed(2)).join(" / ")} · per CPU: ${data.loadPerCpu.map((n) => n.toFixed(2)).join(" / ")} (not CPU utilization)`
     : "Load average: unavailable on this platform");
+  for (const line of hostFigureLines(data)) console.log(line);
   const capture = data.capture;
   console.log(`Transcript capture: ${capture.rotatingSeats} rotating · ${capture.idleSeats} backed off · ${capture.captures} attempts · ${capture.failures} failures`);
   console.log(`Capture cost for currently rotating seats: ${capture.capturedBytes} bytes · ${capture.captureDurationMs.toFixed(1)} ms elapsed across captures (not daemon CPU time)`);

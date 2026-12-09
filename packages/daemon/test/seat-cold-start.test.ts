@@ -5,17 +5,11 @@
 // coalescing (including across a daemon restart), and the running-rig-only rule.
 import { describe, it, expect, vi } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
-import {
-  SeatColdStarter,
-  COLD_START_MIN_INTERVAL_MS,
-  classifyColdStartLaunch,
-  classifyColdStartStop,
-  type SeatColdStartDeps,
-} from "../src/domain/seat-cold-start.js";
+import { SeatColdStarter, COLD_START_MIN_INTERVAL_MS, classifyColdStartLaunch, classifyColdStartStop, type SeatColdStartDeps } from "../src/domain/seat-cold-start.js";
 import type { RigSpec } from "../src/domain/types.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function specWith(coldStart: { member?: boolean; pod?: boolean }): { rigSpec: RigSpec } {
   return {
@@ -72,8 +66,7 @@ interface Fixture {
 }
 
 function fixture(opts?: FixtureOptions): Fixture {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const status = opts?.status ?? "exited";
   db.exec(`INSERT INTO rigs(id,name) VALUES ('r1','fleet');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('n1','r1','dev.impl','pi');
@@ -113,6 +106,30 @@ function fixture(opts?: FixtureOptions): Fixture {
 const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
 
 describe("SeatColdStarter (#2829 slice 1)", () => {
+  it("starts a recorded standby in its preserved pane without a live peer", async () => {
+    const f = fixture({ intentionallyStopped: true });
+    f.db.prepare("INSERT INTO events (rig_id,node_id,type,payload) VALUES ('r1','n1','session.stopped',?)").run(JSON.stringify({
+      sessionId: "s1", standbyPane: "$1|42|100|%1", operator: "daemon:seat-reaper", reason: "idle_reap",
+    }));
+    f.setLiveSessions(["dev-impl@fleet"]);
+    const owed = () => true;
+    await Promise.all([f.starter.wakeStandby("dev-impl@fleet", owed), f.starter.wakeStandby("dev.impl@fleet", owed)]);
+    expect(f.launches).toHaveLength(1);
+    f.db.close();
+  });
+  it("does not attempt the same standby stop again after the pacing window and a restart", async () => {
+    const f = fixture({ intentionallyStopped: true });
+    try {
+      f.db.prepare("INSERT INTO events (rig_id,node_id,type,payload) VALUES ('r1','n1','session.stopped',?)").run(JSON.stringify({
+        sessionId: "s1", standbyPane: "$1|42|100|%1", operator: "daemon:seat-reaper", reason: "idle_reap",
+      }));
+      f.deps.launchSingleNode = vi.fn(async () => ({ ok: false, code: "standby_changed" }));
+      await f.starter.wakeStandby("dev-impl@fleet", () => true);
+      const restarted = new SeatColdStarter({ ...f.deps, now: () => new Date(Date.now() + 120_000) });
+      await restarted.wakeStandby("dev.impl@fleet", () => true);
+      expect(f.deps.launchSingleNode).toHaveBeenCalledTimes(1);
+    } finally { f.db.close(); }
+  });
   it("cold-starts an eligible dormant seat of a running rig through the single-seat door", async () => {
     const f = fixture();
     f.starter.notify("dev.impl@fleet");

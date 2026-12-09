@@ -4,14 +4,22 @@
 // identity tie-breaker: a deliberately retained predecessor may keep writing forever.
 
 import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
+import { statSync } from "node:fs";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { piPinReadings, piSeatPinReadings, readPiEffectiveModel } from "./effective-model-readers.js";
 import { piSeatPaths } from "../../adapters/pi-runner-protocol.js";
 import { canonicalModelPin, modelsMatch } from "./model-divergence-monitor.js";
 import { isShellForeground } from "../shell-classifier.js";
 import { commandNamesClaude } from "../native-process-lineage.js";
+import { parseWindowsCommandLine } from "../../adapters/windows-argv.js";
+import { windowsManagedRunnerParent } from "../windows-cmd-bridge.js";
+import { recognizedWindowsClaudeScript } from "../windows-provider-command.js";
 
 export interface ProcessRow {
+  platform?: "win32";
+  identityReadable?: false;
+  executableName?: string;
+  executablePath?: string;
   pid: number;
   ppid: number;
   command: string;
@@ -59,11 +67,77 @@ export type ClaudeRecordSelection =
   | { ok: true; id: string; path: string; source: "generation-sidecar" | "verified-pane-argument" }
   | { ok: false; reason: string };
 
+function tokenBasename(token: string): string {
+  return basename(token.replace(/^['"]|['"]$/g, "").replace(/^-/, "")).toLowerCase().replace(/\.exe$/, "");
+}
+
+const JS_RUNTIME_VALUE_FLAGS = new Set([
+  "-r", "--require", "--import", "--loader", "--experimental-loader",
+  "-C", "--conditions", "--preload", "--env-file", "--env-file-if-exists",
+  "-c", "--config", "--cwd", "--tsconfig-override", "--import-map",
+  "--redirect-warnings", "--title", "--input-type", "--diagnostic-dir",
+  "--icu-data-dir", "--openssl-config", "--max-http-header-size",
+]);
+const JS_RUNTIME_INLINE_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+
+function jsRuntimeScriptToken(argv0: string, args: string[]): string | undefined {
+  let index = (argv0 === "deno" || argv0 === "bun") && args[0] === "run" ? 1 : 0;
+  while (index < args.length) {
+    const token = args[index]!;
+    if (token === "--") return args[index + 1];
+    if (JS_RUNTIME_INLINE_FLAGS.has(token) || /^--(?:eval|print)=/.test(token)) return undefined;
+    if (JS_RUNTIME_VALUE_FLAGS.has(token)) { index += 2; continue; }
+    if (token.startsWith("-")) { index += 1; continue; }
+    return token;
+  }
+  return undefined;
+}
+
+function isRuntimeCommand(command: string, runtime: "claude-code" | "codex"): boolean {
+  let parts = command.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return false;
+  if (tokenBasename(parts[0]!) === "env") {
+    let i = 1;
+    while (i < parts.length) {
+      const token = parts[i]!;
+      if (token === "--") { i += 1; break; }
+      if (token === "-u" || token === "--unset" || token === "-C" || token === "--chdir") { i += 2; continue; }
+      if (token.startsWith("-") || token.includes("=")) { i += 1; continue; }
+      break;
+    }
+    if (i >= parts.length) return false;
+    parts = parts.slice(i);
+  }
+  const argv0 = tokenBasename(parts[0]!);
+  if (isShellForeground(argv0)) return false;
+  const matchesToken = runtime === "claude-code"
+    ? (token: string) => commandNamesClaude(token.replace(/^['"]|['"]$/g, ""))
+    : (token: string) => tokenBasename(token) === "codex";
+  if (matchesToken(parts[0]!)) return true;
+  if (argv0 === "node" || argv0 === "bun" || argv0 === "deno") {
+    const scriptToken = jsRuntimeScriptToken(argv0, parts.slice(1));
+    return scriptToken !== undefined && matchesToken(scriptToken);
+  }
+  return false;
+}
+
+const isCodexRuntimeCommand = (command: string): boolean => isRuntimeCommand(command, "codex");
+
+function hasClaudeSessionArg(command: string): boolean {
+  return /--(?:session-id|resume)[= ][0-9a-f-]{36}/.test(command);
+}
+
+function matchesRuntimeRoot(row: ProcessRow | undefined, matches: (command: string) => boolean): boolean {
+  if (!row) return false;
+  const argv0 = basename((row.command.trim().split(/\s+/)[0] ?? "").replace(/^-/, "").replace(/^['"]|['"]$/g, ""));
+  return !isShellForeground(argv0) && matches(row.command);
+}
+
 /** `parentPid` itself and its descendants whose command matches `matches`, breadth-first: a runtime exec'd at launch
  *  IS the pane's process. A shell at the root isn't one, even when its arguments name the runtime: `bash -c` keeps its
  *  whole script in argv while a later command runs. (Deliberately local: the two existing walkers are module-private in
  *  the codex adapter and the refresher; a shared extraction is a cleanup for calmer water.) */
-function findDescendants(processes: ProcessRow[], parentPid: number, matches: (command: string) => boolean): number[] {
+function findDescendants(processes: ProcessRow[], parentPid: number, matches: (command: string, row: ProcessRow) => boolean): number[] {
   const byParent = new Map<number, ProcessRow[]>();
   for (const p of processes) {
     const list = byParent.get(p.ppid) ?? [];
@@ -71,24 +145,70 @@ function findDescendants(processes: ProcessRow[], parentPid: number, matches: (c
     byParent.set(p.ppid, list);
   }
   const root = processes.find((p) => p.pid === parentPid);
-  const rootArgv0 = basename((root?.command.trim().split(/\s+/)[0] ?? "").replace(/^-/, "").replace(/^['"]|['"]$/g, ""));
-  const out: number[] = root && !isShellForeground(rootArgv0) && matches(root.command) ? [root.pid] : [];
+  const out: number[] = root && matchesRuntimeRoot(root, command => matches(command, root)) ? [root.pid] : [];
   const queue = [parentPid];
   while (queue.length > 0) {
     const pid = queue.shift()!;
     for (const child of byParent.get(pid) ?? []) {
-      if (matches(child.command)) out.push(child.pid);
+      if (matches(child.command, child)) out.push(child.pid);
       queue.push(child.pid);
     }
   }
   return out;
 }
 
-function commandBasenameIs(name: string): (command: string) => boolean {
-  return (command) => command.trim().split(/\s+/).filter(Boolean).some((token) => {
+function sameWindowsPath(a: string, b: string): boolean {
+  return a.replaceAll("/", "\\").toLowerCase() === b.replaceAll("/", "\\").toLowerCase();
+}
+
+function sameWindowsObject(a: string, b: string, kind: "file" | "directory"): boolean {
+  if (sameWindowsPath(a, b)) return true;
+  if (process.platform !== "win32") return false;
+  try {
+    const first = statSync(a, { bigint: true }), second = statSync(b, { bigint: true });
+    const correctType = kind === "file" ? first.isFile() && second.isFile() : first.isDirectory() && second.isDirectory();
+    return correctType && first.ino !== 0n && first.dev === second.dev && first.ino === second.ino;
+  } catch { return false; }
+}
+
+function nativeExecutableIs(row: ProcessRow, name: string): boolean {
+  const executable = parseWindowsCommandLine(row.command)[0];
+  if (!executable || !row.executablePath || !sameWindowsPath(executable, row.executablePath)) return false;
+  return basename(executable.replaceAll("\\", "/")).toLowerCase() === `${name}.exe`;
+}
+
+/** A Windows Claude process: its native `claude.exe`, or Node running the npm package's entry script. The script is
+ *  recognised as native-process-lineage recognises it (the package's own manifest and entry), never as any Node script. */
+function windowsClaudeProcess(row: ProcessRow): boolean {
+  if (nativeExecutableIs(row, "claude")) return true;
+  return nativeExecutableIs(row, "node") && recognizedWindowsClaudeScript(parseWindowsCommandLine(row.command)[1] ?? "") !== null;
+}
+
+function commandBasenameIs(name: string): (command: string, row: ProcessRow) => boolean {
+  return (command, row) => row.platform === "win32" ? nativeExecutableIs(row, name) : command.trim().split(/\s+/).filter(Boolean).some((token) => {
     const unquoted = token.replace(/^['"]|['"]$/g, "");
     return unquoted.split("/").pop() === name;
   });
+}
+
+function claudeSessionId(row: ProcessRow): string | undefined {
+  if (row.platform !== "win32") {
+    return (row.command.match(/--session-id[= ]([0-9a-f-]{36})/) ?? row.command.match(/--resume[= ]([0-9a-f-]{36})/))?.[1];
+  }
+  const words = parseWindowsCommandLine(row.command);
+  const ids: string[] = [];
+  for (let i = 1; i < words.length && words[i] !== "--"; i++) {
+    const word = words[i]!;
+    const selection = word === "--session-id" || word === "--resume" || /^(?:--session-id|--resume)=/.test(word);
+    const value = word === "--session-id" || word === "--resume" ? words[++i]
+      : /^(?:--session-id|--resume)=/.test(word) ? word.slice(word.indexOf("=") + 1) : undefined;
+    if (selection && value === undefined) return undefined;
+    if (value !== undefined) {
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value)) return undefined;
+      ids.push(value);
+    }
+  }
+  return ids.length === 1 ? ids[0] : undefined;
 }
 
 /** The pane process's Claude session-id LAUNCH ARGUMENT. It is authoritative only after the caller
@@ -101,13 +221,12 @@ export async function paneClaudeSessionIdArgument(
   const panePid = await deps.getPanePid(sessionTarget);
   if (!panePid) return { ok: false, reason: `no live pane pid for ${sessionTarget}` };
   const processes = await deps.listProcesses();
-  const claudePids = findDescendants(processes, panePid, commandNamesClaude);
+  const claudePids = findDescendants(processes, panePid, (command, row) => row.platform === "win32" ? windowsClaudeProcess(row) : commandNamesClaude(command));
   if (claudePids.length === 0) return { ok: false, reason: `no claude process under the live pane of ${sessionTarget}` };
   const ids = new Set<string>();
   for (const pid of claudePids) {
-    const command = processes.find((p) => p.pid === pid)?.command ?? "";
-    const match = command.match(/--session-id[= ]([0-9a-f-]{36})/) ?? command.match(/--resume[= ]([0-9a-f-]{36})/);
-    if (match?.[1]) ids.add(match[1]);
+    const id = claudeSessionId(processes.find((p) => p.pid === pid)!);
+    if (id) ids.add(id);
   }
   if (ids.size === 1) return { ok: true, id: [...ids][0]! };
   if (ids.size > 1) return { ok: false, reason: `multiple claude session ids under the live pane of ${sessionTarget}: ${[...ids].join(", ")}` };
@@ -166,7 +285,7 @@ export async function resolveIdentityVerifiedClaudeRecord(
   }
 
   const processes = await deps.listProcesses();
-  const claudePids = findDescendants(processes, panePid, commandNamesClaude);
+  const claudePids = findDescendants(processes, panePid, (command, row) => row.platform === "win32" ? windowsClaudeProcess(row) : commandNamesClaude(command));
   if (claudePids.length === 0) {
     return { ok: false, reason: `no claude process under verified pane ${binding.tmuxPane}` };
   }
@@ -175,9 +294,8 @@ export async function resolveIdentityVerifiedClaudeRecord(
   }
   const paneIds = new Set<string>();
   for (const pid of claudePids) {
-    const command = processes.find((process) => process.pid === pid)?.command ?? "";
-    const match = command.match(/--session-id[= ]([0-9a-f-]{36})/) ?? command.match(/--resume[= ]([0-9a-f-]{36})/);
-    if (match?.[1]) paneIds.add(match[1]);
+    const id = claudeSessionId(processes.find((process) => process.pid === pid)!);
+    if (id) paneIds.add(id);
   }
   if (paneIds.size === 0) {
     return { ok: false, reason: `claude process under verified pane ${binding.tmuxPane} carries no session id` };
@@ -227,6 +345,44 @@ function cleanString(value: string | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/** Positive evidence only: true when both the verdict and the live census row carry start times and they differ. */
+export function processStartMismatchesVerdict(
+  row: ProcessRow | undefined,
+  recordedStartedAt: string | null | undefined,
+): boolean {
+  return Boolean(recordedStartedAt && row?.startedAt && row.startedAt !== recordedStartedAt);
+}
+
+/** Snapshot of every contributing runtime process chain up to `panePid` (PID, PPID, start time, command). */
+export function verifiedPaneProcessChain(
+  processes: ProcessRow[],
+  panePid: number,
+  runtime: "claude-code" | "codex",
+  nativePid?: number,
+): string {
+  const byPid = new Map(processes.map((row) => [row.pid, row]));
+  const pinnedNative = nativePid !== undefined
+    && (nativePid !== panePid || matchesRuntimeRoot(byPid.get(panePid), (cmd) => isRuntimeCommand(cmd, runtime)));
+  const leafMatcher = runtime === "claude-code"
+    ? (command: string) => (pinnedNative
+      ? commandNamesClaude(command) && hasClaudeSessionArg(command)
+      : isRuntimeCommand(command, "claude-code") || (commandNamesClaude(command) && hasClaudeSessionArg(command)))
+    : isCodexRuntimeCommand;
+  // A dual-PID Codex verdict pins its native process, not any codex-named tool child it later starts.
+  const leafSet = new Set<number>(runtime === "codex" && pinnedNative ? [nativePid!] : findDescendants(processes, panePid, leafMatcher));
+  if (pinnedNative) leafSet.add(nativePid);
+  const leaves = [...leafSet].sort((a, b) => a - b);
+  return JSON.stringify(leaves.map((leaf) => {
+    const chain: Array<[number, number, string | null, string]> = [];
+    const seen = new Set<number>();
+    for (let row = byPid.get(leaf); row && !seen.has(row.pid); row = row.pid === panePid ? undefined : byPid.get(row.ppid)) {
+      seen.add(row.pid);
+      chain.push([row.pid, row.ppid, row.startedAt ?? null, row.command]);
+    }
+    return chain;
+  }));
+}
+
 /** The live codex occupant's thread id, via its own pid's log join — bypasses the stored resume
  *  token entirely (the stored token is exactly what went stale on the specimen class). */
 export async function resolveLiveCodexThreadId(
@@ -236,7 +392,7 @@ export async function resolveLiveCodexThreadId(
   const panePid = await deps.getPanePid(sessionTarget);
   if (!panePid) return { ok: false, reason: `no live pane pid for ${sessionTarget}` };
   const processes = await deps.listProcesses();
-  const codexPids = findDescendants(processes, panePid, commandBasenameIs("codex"));
+  const codexPids = findDescendants(processes, panePid, isCodexRuntimeCommand);
   if (codexPids.length === 0) return { ok: false, reason: `no codex process under the live pane of ${sessionTarget}` };
   const ids = new Set<string>();
   const readStarts = new Map<number, string | undefined>();
@@ -263,6 +419,7 @@ export async function resolveLiveCodexThreadId(
 }
 
 export interface PiOccupantRecordInput {
+  runtime?: "pi" | "omp";
   sessionName: string;
   generation: string | null;
   occupantBootAt: string | null;
@@ -334,13 +491,19 @@ export async function resolveIdentityVerifiedPiRecord(
   const processes = await deps.listProcesses();
   // The managed runner is typed into the pane's shell. A program that replaced that shell keeps
   // its pid, so the pane's own process must still read as a shell.
-  const paneCommand = processes.find((process) => process.pid === panePid)?.command.trim().split(/\s+/)[0] ?? "";
-  if (!isShellForeground(basename(paneCommand.replace(/^-/, "")))) {
+  const paneRow = processes.find((process) => process.pid === panePid);
+  const native = paneRow?.platform === "win32";
+  const paneCommand = paneRow?.command.trim().split(/\s+/)[0] ?? "";
+  // This identifies the runner's parent, not an idle/blank shell. The runner's
+  // exact direct-parent, launch-id and sidecar checks below still apply.
+  const nativeParent = native ? windowsManagedRunnerParent(processes, panePid) : null;
+  if (native ? nativeParent === null
+    : !isShellForeground(basename(paneCommand.replace(/^-/, "")))) {
     return { ok: false, reason: `the process of registered pane ${binding.tmuxPane} is not a shell` };
   }
   // Candidates: every process under the pane naming this seat with a launch id, whatever its shape.
-  const candidates = findDescendants(processes, panePid, (command) => {
-    const tokens = command.trim().split(/\s+/);
+  const candidates = findDescendants(processes, panePid, (command, row) => {
+    const tokens = row.platform === "win32" ? parseWindowsCommandLine(command) : command.trim().split(/\s+/);
     return flagValue(tokens, "--session-name") === input.sessionName && flagValue(tokens, "--launch-id") !== null;
   }).map((pid) => processes.find((process) => process.pid === pid)!);
   if (candidates.length === 0) {
@@ -350,7 +513,7 @@ export async function resolveIdentityVerifiedPiRecord(
     return { ok: false, reason: `${candidates.length} processes under registered pane ${binding.tmuxPane} name ${input.sessionName} with a launch id` };
   }
   const runner = candidates[0]!;
-  if (runner.ppid !== panePid) {
+  if (runner.ppid !== (native ? nativeParent : panePid)) {
     return { ok: false, reason: `the Pi runner under ${binding.tmuxPane} is not a direct child of the pane's shell` };
   }
   // ps joins argv with spaces, and the entry path and state root may contain spaces. Matching the
@@ -358,14 +521,21 @@ export async function resolveIdentityVerifiedPiRecord(
   // follow it, so an extra word after the entry path or the state root does not match.
   const command = runner.command.trim();
   const head = `node ${input.runner.entryPath} --session-name ${input.sessionName} --state-root ${input.runner.stateRoot} --cwd `;
-  if (!command.startsWith(head)) {
+  const words = native ? parseWindowsCommandLine(command) : command.split(/\s+/);
+  const matchesHead = native ? runner.platform === "win32" && nativeExecutableIs(runner, "node")
+    && sameWindowsObject(words[1] ?? "", input.runner.entryPath, "file")
+    && words[2] === "--session-name" && words[3] === input.sessionName
+    && words[4] === "--state-root" && sameWindowsObject(words[5] ?? "", input.runner.stateRoot, "directory")
+    && words[6] === "--cwd" && !!words[7] : command.startsWith(head);
+  if (!matchesHead) {
     return { ok: false, reason: `the Pi runner under ${binding.tmuxPane} does not start with the managed runner arguments` };
   }
-  // The runner's parser keeps the last of a repeated flag, and a Pi launch never passes --runtime,
-  // so either one leaves the runner's identity ambiguous.
-  const words = command.split(/\s+/);
+  // Pi omits --runtime. OMP RPC supplies it exactly once on the same managed runner.
   const repeated = ["--session-name", "--state-root", "--cwd", "--launch-id"].filter((flag) => words.filter((word) => word === flag).length !== 1);
-  if (repeated.length > 0 || words.includes("--runtime")) {
+  const runtimeFlags = words.filter(word => word === "--runtime").length;
+  const matchesRuntime = input.runtime === "omp"
+    ? runtimeFlags === 1 && flagValue(words, "--runtime") === "omp" : runtimeFlags === 0;
+  if (repeated.length > 0 || !matchesRuntime) {
     return { ok: false, reason: `the Pi runner under ${binding.tmuxPane} has ambiguous identity arguments` };
   }
   const paneLaunchId = flagValue(words, "--launch-id")!;
@@ -375,6 +545,9 @@ export async function resolveIdentityVerifiedPiRecord(
   const startedMs = Date.parse(runner.startedAt ?? "");
   if (!Number.isFinite(startedMs)) {
     return { ok: false, reason: `the live Pi runner under ${binding.tmuxPane} has no readable start time` };
+  }
+  if (native && nativeParent !== panePid && startedMs < Date.parse(processes.find(row => row.pid === nativeParent)!.startedAt!)) {
+    return { ok: false, reason: "the Pi runner predates its native launch bridge" };
   }
 
   const sessionFile = cleanString(state.sessionFile);

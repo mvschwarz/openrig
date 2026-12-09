@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { authorizationDigest, parseActivationResult, parseAuthorization, parseReceipt, rowsDigest } from "../src/domain/queue-transfer-records.js";
 
 const origin = { hostId: "origin", mintedAt: "2026-11-23T00:00:00Z" };
@@ -18,9 +18,13 @@ it("keeps authorization and row-set digests stable when reserialized or reordere
   expect(rowsDigest([a, b])).not.toBe(rowsDigest([a]));
 });
 
-it("validates portable records without a daemon Zod dependency or digest changes from extra fields", () => {
-  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  expect(manifest.dependencies).not.toHaveProperty("zod");
+it("validates portable records with the queue-transfer modules' own readers, not Zod, and without digest changes from extra fields", () => {
+  // Queue transfer validates its records with its own readers rather than a second validation style. The daemon declares the
+  // Zod other modules import, so the check is on these modules' imports, not on the daemon's manifest.
+  const domain = new URL("../src/domain/", import.meta.url);
+  const modules = readdirSync(domain).filter(name => /^queue-transfer-.+\.ts$/.test(name));
+  expect(modules).toContain("queue-transfer-records.ts");
+  for (const name of modules) expect(readFileSync(new URL(name, domain), "utf8"), name).not.toMatch(/from\s+["']zod["']/);
   const withExtras = parseAuthorization({ ...authorization, ignored: true, origin: { ...origin, ignored: true } });
   expect(withExtras).toEqual(parseAuthorization(authorization));
   expect(authorizationDigest(withExtras)).toBe(authorizationDigest(parseAuthorization(authorization)));

@@ -1,12 +1,10 @@
 // #2661 — a claimed row whose owner is idle at the prompt with a live background shell (b), or whose managed
 // post-compaction restore is pending (c), is not stalled-after-claim within a bounded grace, and the grace is named.
 import { describe, it, expect } from "vitest";
-import {
-  derivePickup, stalledPickupFinding, BACKGROUND_SHELL_GRACE_MINUTES, COMPACTION_RESTORE_GRACE_MINUTES, type PickupFacts,
-} from "../src/domain/queue-pickup.js";
-
+import { derivePickup, stalledPickupFinding, BACKGROUND_SHELL_GRACE_MINUTES, COMPACTION_RESTORE_GRACE_MINUTES, type PickupFacts } from "../src/domain/queue-pickup.js";
 const now = new Date("2026-11-07T12:00:00.000Z");
 const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
+const restore = (since: string) => ({ stage: "restore-pending" as const, since: Date.parse(since) });
 const claimed = (over: Partial<PickupFacts> = {}): PickupFacts => ({
   state: "in-progress", claimedAt: minutesAgo(90), lastHeartbeat: null, postClaimMotionCount: 0,
   lastMeaningfulAt: minutesAgo(90), activity: "idle-at-prompt", now, thresholdMinutes: 3, ...over,
@@ -65,27 +63,27 @@ describe("(b) a live background shell", () => {
 
 describe("(c) a pending managed restore", () => {
   it("is working within its grace, and says so", () => {
-    expect(derivePickup(claimed({ compactionOwedSince: minutesAgo(4) }))).toEqual({
+    expect(derivePickup(claimed({ compaction: restore(minutesAgo(4)) }))).toEqual({
       state: "working", grace: "restore-pending",
       evidence: `managed post-compaction restore owed for 4 min (grace ${COMPACTION_RESTORE_GRACE_MINUTES} min)`,
     });
   });
 
   it("past its ceiling is stalled again, and the stall names the restore", () => {
-    const p = derivePickup(claimed({ compactionOwedSince: minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 1) }));
+    const p = derivePickup(claimed({ compaction: restore(minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 1)) }));
     expect(p.state).toBe("stalled-after-claim");
     expect(p.evidence).toContain(`managed restore owed ${COMPACTION_RESTORE_GRACE_MINUTES + 1} min, past its ${COMPACTION_RESTORE_GRACE_MINUTES} min ceiling`);
   });
 
   it("an unparseable time is no evidence", () => {
-    expect(derivePickup(claimed({ compactionOwedSince: "not a time" })).state).toBe("stalled-after-claim");
+    expect(derivePickup(claimed({ compaction: restore("not a time") })).state).toBe("stalled-after-claim");
   });
 
   it("with both signals, either within its grace keeps the row working", () => {
-    expect(derivePickup(claimed({ backgroundWork: { observedAt: minutesAgo(5) }, compactionOwedSince: minutesAgo(2) })).state)
+    expect(derivePickup(claimed({ backgroundWork: { observedAt: minutesAgo(5) }, compaction: restore(minutesAgo(2)) })).state)
       .toBe("working");
     const both = derivePickup(claimed({ backgroundWork: { observedAt: minutesAgo(5) },
-      compactionOwedSince: minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 30) }));
+      compaction: restore(minutesAgo(COMPACTION_RESTORE_GRACE_MINUTES + 30)) }));
     expect(both.state).toBe("stalled-after-claim");
     expect(both.evidence).toMatch(/background shell live, past .*; managed restore owed /);
   });
@@ -94,10 +92,9 @@ describe("(c) a pending managed restore", () => {
 // The row face and the standing sweep read the same rule (rowToItem → derivePickup → stalledPickupFinding).
 import { afterEach, beforeEach } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("the row face and the stuck sweep", () => {
   let db: Database.Database;
@@ -107,14 +104,13 @@ describe("the row face and the stuck sweep", () => {
   const ago = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     shellAt = null;
     owedAt = null;
     repo.attachActivityReader(() => ({ activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, decidedBy: "self-report",
       backgroundWork: shellAt ? { rung: "self-report", observedAt: shellAt } : null }) as never);
-    repo.attachCompactionReader(() => owedAt);
+    repo.attachCompactionReader(() => owedAt === null ? null : restore(owedAt));
   });
   afterEach(() => db.close());
 

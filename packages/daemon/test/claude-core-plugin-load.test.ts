@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
-import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer, type Server } from "node:http";
 import Database from "better-sqlite3";
@@ -31,6 +31,8 @@ import { ClaudeManagedLaunch as RealManagedLaunch } from "../src/domain/claude-m
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { SEAT_ENV_KEYS_VAR } from "../src/domain/seat-env.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
+import { SEAT_LAUNCH_DIR_ENV } from "../src/domain/seat-launch-environment.js";
 import {
   persistedPluginPaths, pluginPathsOf, seatCorePluginDir, vendoredCorePluginDir, withCorePlugin,
 } from "../src/domain/claude-core-plugin-env.js";
@@ -43,6 +45,15 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
 import type { TmuxAdapter as TmuxAdapterType } from "../src/adapters/tmux.js";
+
+/** Write a hook's stdin payload the way Claude does, for a hook that may exit without reading it: the seat-project
+ *  check returns before stdin is read, so a relay that shouldn't act can close its end first and the write gets EPIPE.
+ *  That's the relay doing its job, not a failure; any other write error fails the run. A relay that should have acted
+ *  and exited early still fails the test's own assertions (no post, no marker). */
+function sendHookInput(child: ChildProcess, input: string, fail: (error: Error) => void): void {
+  child.stdin!.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") fail(error); });
+  child.stdin!.end(input);
+}
 
 // openrig-core ships hooks (refocus, the compaction-restore pair, the activity relay). Claude loads them
 // only from a plugin it was told about, and nothing told it: the plugin sat in OpenRig's state, so a
@@ -97,6 +108,11 @@ describe("which Claude seats load the vendored plugin", () => {
       expect(vendoredCorePluginDir()).not.toContain(":");
       expect(deps.runtimeSessionEnv?.["claude-code"]).toBeUndefined();
       expect(deps.runtimeSessionEnv?.codex).toBeUndefined();
+      const scripts = join(vendoredCorePluginDir()!, "hooks", "scripts");
+      expect(require(join(scripts, "permission-answer.cjs")).WINDOW_SECONDS).toBe(86400);
+      expect(require(join(scripts, "permission-request-id.cjs")).permissionRequestId(
+        { nodeId: "node-1", generation: "gen-1" }, { nativeRef: "claude-session-1", requestId: "request-1" },
+      )).toBe("qitem-runner-permission-24f300c2040092ae72b93ca9");
     } finally {
       db.close();
     }
@@ -340,7 +356,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     expect((await launcher.launchNode(rig.id, "elsewhere", { pluginPaths: [vendored], cwd: "/work/moved" })).ok).toBe(true);
     expect((await launcher.launchNode(rig.id, "nothing", { pluginPaths: [] })).ok).toBe(true);
     expect(created[0]!.env![SEAT_PROJECT_DIR_ENV]).toBe("/work/seat");
-    expect(created[0]!.env![SEAT_NODE_ENV]).toBe(process.execPath);
+    expect(created[0]!.env![SEAT_NODE_ENV]).toBe(durableNodeExecutable());
     expect(created[1]!.env![SEAT_PROJECT_DIR_ENV]).toBe("/work/moved"); // the folder the session actually starts in
     expect(created[2]!.env).not.toHaveProperty(SEAT_PROJECT_DIR_ENV);
     expect(created[2]!.env).not.toHaveProperty(SEAT_NODE_ENV);
@@ -403,7 +419,9 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
   });
 
   function restoreHarness(entries: unknown[], memberEnv?: Record<string, string>, opts: { fresh?: boolean; files?: unknown[]; realFs?: boolean;
-    seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"]; armContinuity?: RestoreOrchestratorDeps["armContinuity"] } = {}) {
+    seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"]; armContinuity?: RestoreOrchestratorDeps["armContinuity"];
+    /** The seat's saved folder, and a restore's `--cwd` for this run. */
+    cwd?: string; cwdOverride?: string } = {}) {
     const { pluginsDir } = vendoredPlugins(root);
     const db = createFullTestDb(); dbs.push(db);
     const rigRepo = new RigRepository(db);
@@ -414,7 +432,8 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
     const rig = rigRepo.createRig("restore-test");
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("restore-pod", rig.id, "Test");
-    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", podId: "restore-pod", ...(memberEnv ? { env: memberEnv } : {}) });
+    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", podId: "restore-pod", ...(memberEnv ? { env: memberEnv } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}) });
     const name = "test-c@restore-test";
     const token = "00000000-0000-4000-8000-000000000006";
     const old = sessionRegistry.registerSession(node.id, name);
@@ -462,7 +481,8 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
         const project = adapter.project.bind(adapter);
         adapter.project = async (plan, b) => { projected.push(...plan.entries.map((e) => e.effectiveId)); return project(plan, b); };
         return await restore.restore(down.snapshotId!, { adapters: { "claude-code": adapter }, ...(opts.fresh ? { freshLogicalIds: ["test.c"] } : {}),
-          ...(opts.realFs ? { fsOps: { exists: (p: string) => existsSync(p) } } : {}) });
+          ...(opts.realFs ? { fsOps: { exists: (p: string) => existsSync(p) } } : {}),
+          ...(opts.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}) });
       },
     };
   }
@@ -476,6 +496,26 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const own = restoreHarness([{ category: "plugin", absolutePath: vendored }], { [PLUGIN_ENV]: OWN_LIST });
     await own.run();
     expect(own.created[0]).toMatchObject({ [PLUGIN_ENV]: `${OWN_LIST}:${vendored}` });
+  });
+
+  // #3328. This checks the seat terminal's environment (what a classic Claude or Codex launch inherits). A managed Claude
+  // launch cds into the saved folder and exports that itself (seat-launch-dir.test.ts), so a restore's --cwd moves only
+  // the terminal for such a seat; that divergence predates the variable.
+  it("restore: every seat's terminal gets OPENRIG_SEAT_LAUNCH_DIR, the saved folder or this run's --cwd, with or without the plugin", async () => {
+    const { vendored } = vendoredPlugins(root);
+    for (const entries of [[{ category: "plugin", absolutePath: vendored }], []]) {
+      const saved = restoreHarness(entries, undefined, { cwd: "/work/saved seat" });
+      await saved.run();
+      expect(saved.created).toHaveLength(1);
+      expect(saved.created[0]).toMatchObject({ OPENRIG_SEAT_LAUNCH_DIR: "/work/saved seat" });
+      const moved = restoreHarness(entries, undefined, { cwd: "/work/saved seat", cwdOverride: "/work/chosen" });
+      await moved.run();
+      expect(moved.created[0]).toMatchObject({ OPENRIG_SEAT_LAUNCH_DIR: "/work/chosen" });
+    }
+    // A seat with no saved folder gets none: tmux picks its folder, which OpenRig doesn't know.
+    const none = restoreHarness([]);
+    await none.run();
+    expect(none.created[0]).not.toHaveProperty("OPENRIG_SEAT_LAUNCH_DIR");
   });
 
   it("restore (native resume): a seat with kept skills gets its seat plugin, from storage keyed by its rig and logical seat", async () => {
@@ -676,8 +716,8 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
 });
 
 // A handover successor is a respawned pane in the seat's tmux session. This runs the real SeatHandoverService on an
-// isolated tmux server (a per-run -L socket, torn down by session name, never kill-server) and reads what each
-// successor pane's shell has in its environment.
+// isolated tmux server (a per-run -L socket, stopped with kill-server at the end) and reads what each
+// successor pane's shell has in its environment, at the moment a real harness would be typed into it.
 describe("handover successor, on a real tmux server", () => {
   const pexec = promisify(execFile);
   const SOCK = tmuxFixtureName("coreplug");
@@ -686,6 +726,7 @@ describe("handover successor, on a real tmux server", () => {
   // A test run from inside a seat that loads the plugin must not hand its own plugin variables to the tmux server under test.
   delete cleanEnv.CLAUDE_CODE_PLUGIN_DIRS;
   delete cleanEnv.OPENRIG_SEAT_PROJECT_DIR;
+  delete cleanEnv.OPENRIG_SEAT_LAUNCH_DIR;
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   const exec = async (cmd: string): Promise<string> => {
     const safe = cmd.startsWith("tmux ") ? `tmux -L ${SOCK} ${cmd.slice(5)}` : cmd;
@@ -695,18 +736,25 @@ describe("handover successor, on a real tmux server", () => {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { env: cleanEnv, stdio: "ignore" }); return true; } catch { return false; } })();
   const scratch = mkdtempSync(join(tmpdir(), "coreplug-handover-"));
-  const seats: string[] = [];
   afterAll(async () => {
-    for (const seat of seats) await tmux(`kill-session -t ${q(seat)}`).catch(() => {});
+    // The adapter starts this server as a bare `tmux -D`, which tmux runs with exit-empty off: it outlives its last
+    // session, and only kill-server ends it.
+    // tmux() always adds -L ${SOCK}, so this stops this block's private server and no other.
+    await tmux("kill-server").catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  async function paneEnviron(seat: string, tag: string): Promise<Record<string, string>> {
+  async function paneEnviron(pane: string, tag: string): Promise<Record<string, string>> {
     const file = join(scratch, `${tag}.env`);
-    const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
     await tmux(`send-keys -t ${q(pane)} -l -- ${q(`env > ${q(file)}.part && mv ${q(file)}.part ${q(file)}`)}`);
     await tmux(`send-keys -t ${q(pane)} Enter`);
-    for (let i = 0; i < 50 && !existsSync(file); i++) await sleep(100);
+    // A successor pane's new shell can take seconds to start on a loaded runner: 5 s wasn't enough on macOS CI, where the
+    // file wasn't there yet and the read failed with ENOENT. Wait up to 20 s, and say what the pane shows if it never writes.
+    for (let i = 0; i < 200 && !existsSync(file); i++) await sleep(100);
+    if (!existsSync(file)) {
+      const screen = await tmux(`capture-pane -p -t ${q(pane)}`).catch((error: unknown) => `(capture failed: ${String(error)})`);
+      throw new Error(`pane ${pane} (${tag}) didn't write its environment within 20 s; it shows:\n${screen}`);
+    }
     const out: Record<string, string> = {};
     for (const line of readFileSync(file, "utf8").split("\n")) {
       const eq = line.indexOf("=");
@@ -715,10 +763,9 @@ describe("handover successor, on a real tmux server", () => {
     return out;
   }
 
-  async function successorEnviron(rigName: string, saved: unknown[], seatSkills = false): Promise<Record<string, string>> {
+  async function successorEnviron(rigName: string, saved: unknown[], seatSkills = false, movedTo?: string): Promise<Record<string, string>> {
     const { pluginsDir, vendored } = vendoredPlugins(scratch);
     const seat = `dev-impl@${rigName}`;
-    seats.push(seat);
     const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
     try {
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
@@ -738,9 +785,18 @@ describe("handover successor, on a real tmux server", () => {
       await tmux(`send-keys -t ${q(pane)} Enter`);
       await sleep(200);
       sessionRegistry.updateStartupStatus(sessionRegistry.getSessionsForRig(rig.id)[0]!.id, "ready", new Date("2026-08-07T09:00:00Z").toISOString());
+      // `rig seat set-cwd`: the seat's next launch, here its successor, starts in the new folder.
+      if (movedTo) { mkdirSync(movedTo, { recursive: true }); expect(rigRepo.setNodeCwd(node.id, movedTo, scratch)).toBe(true); }
+      // The successor's environment is read where a real harness is launched, before the restore packet is typed. That
+      // packet carries the predecessor's screen, here the shell's login banner, and the successor's shell would run its
+      // lines as commands: on a system whose banner names commands such as `brew`, they consumed the keys typed after it.
+      let successor: Record<string, string> | undefined;
       const runtime = {
         runtime: "claude-code",
-        async launchHarness() { return { ok: true, resumeToken: "tok", resumeType: "claude_id" }; },
+        async launchHarness(binding: { tmuxSession: string | null; tmuxPane: string | null }) {
+          successor = await paneEnviron(binding.tmuxPane ?? binding.tmuxSession!, rigName);
+          return { ok: true, resumeToken: "tok", resumeType: "claude_id" };
+        },
         async checkReady() { return { ready: true }; },
       };
       const service = new SeatHandoverService({
@@ -750,9 +806,8 @@ describe("handover successor, on a real tmux server", () => {
         readinessTimeoutMs: 3000, sleep,
       });
       const result = await service.handover({ seatRef: seat, reason: "context ~85%", source: "fresh", operator: "orch@seat" });
-      expect(result.ok).toBe(true);
-      await sleep(300);
-      return await paneEnviron(seat, rigName);
+      expect(result.ok, (result as { message?: string }).message).toBe(true);
+      return successor!;
     } finally {
       db.close();
     }
@@ -766,6 +821,15 @@ describe("handover successor, on a real tmux server", () => {
     const other = await successorEnviron("coreplug-no", [{ category: "plugin", absolutePath: "/elsewhere" }]);
     expect(other).not.toHaveProperty(PLUGIN_ENV);
     expect(other).not.toHaveProperty(SEAT_PROJECT_DIR_ENV);
+    // #3328: the successor's launch folder, whether or not the seat selected the plugin.
+    expect(selecting[SEAT_LAUNCH_DIR_ENV]).toBe(scratch);
+    expect(other[SEAT_LAUNCH_DIR_ENV]).toBe(scratch);
+  }, 90_000);
+
+  it.runIf(available)("#3328: a successor launched after the seat's folder changed carries the new folder, not its predecessor's", async () => {
+    const moved = join(scratch, "moved seat");
+    const env = await successorEnviron("launchdir-moved", [], false, moved);
+    expect(env[SEAT_LAUNCH_DIR_ENV]).toBe(moved);
   }, 90_000);
 
   it.runIf(available)("has the seat's own skill plugin, the same storage as its predecessor's", async () => {
@@ -913,7 +977,7 @@ describe("the plugin's activity relay", () => {
       });
       child.on("error", fail);
       child.on("close", () => done());
-      child.stdin.end(JSON.stringify(payload));
+      sendHookInput(child, JSON.stringify(payload), fail);
     });
   }
 
@@ -1084,7 +1148,7 @@ describe("the plugin's seat effects stay inside the seat's project", () => {
           });
           child.on("error", fail); child.on("close", () => done());
           // The hook's cwd has moved into a subfolder; that must not matter either way.
-          child.stdin.end(JSON.stringify({ hook_event_name: "SessionStart", session_id: "s-1", source: "startup", cwd: w.sub }));
+          sendHookInput(child, JSON.stringify({ hook_event_name: "SessionStart", session_id: "s-1", source: "startup", cwd: w.sub }), fail);
         });
         void out;
         const markers = readdirSync(tmp).filter((n) => n.startsWith("openrig-resume-launch-"));
@@ -1174,7 +1238,7 @@ describe("the plugin's seat effects stay inside the seat's project", () => {
         stdio: ["pipe", "ignore", "ignore"],
       });
       child.on("error", fail); child.on("close", () => done());
-      child.stdin.end(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-1" }));
+      sendHookInput(child, JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-1" }), fail);
     });
     try {
       await post(seat, variant); // the launch folder as typed, Claude's value in the disk's (here: the other) case

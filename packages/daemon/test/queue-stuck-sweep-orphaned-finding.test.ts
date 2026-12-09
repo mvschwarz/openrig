@@ -1,13 +1,12 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { lastMeaningfulTransition, pendingSince } from "../src/domain/queue-waiting.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("#3529 orphaned sweep findings", () => {
   const source = "sender@origin";
@@ -18,8 +17,7 @@ describe("#3529 orphaned sweep findings", () => {
   let status: ReturnType<typeof createStuckSweepStatus>;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     addRig("origin");
     addRig("archived");
     const validateRig = makeTopologyDestinationCheck({
@@ -175,4 +173,29 @@ describe("#3529 orphaned sweep findings", () => {
     expect(status.snapshot()).toMatchObject({ lastOutcome: "partial", lastError: null, consecutiveFailures: 0, findingsUndelivered: 1, findingsRouted: 1 });
     expect(openFindings()).toEqual([expect.objectContaining({ evidenceRef: `rig queue show ${healthy.qitemId}` })]);
   });
+  it.each([false, true])("routed recovery keeps its route through agent fallback or successor (missing initially=%s)", async (missingInitially) => {
+    queue.attachOutbox(new OutboxHandler(db));
+    const route = "conversation-0123456789ab@kernel";
+    const row = await queue.create({ sourceSession: source, destinationSession: destination, body: "routed work",
+      returnRoute: route, returnRouteBasis: "issued-actor", nudge: false });
+    queue.claim({ qitemId: row.qitemId, destinationSession: destination });
+    const past = new Date(Date.now() - 60 * 60_000).toISOString();
+    const before = new Date(Date.now() - 61 * 60_000).toISOString();
+    db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(past, before, row.qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'").run(past, row.qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'created'").run(before, row.qitemId);
+    if (missingInitially) removeRig("archived");
+    await sweep();
+    const [first] = openFindings();
+    expect(first).toMatchObject({ destinationSession: missingInitially ? source : destination,
+      returnRoute: route, returnRouteBasis: "issued-actor" });
+    if (!missingInitially) {
+      removeRig("archived");
+      await sweep();
+      expect(openFindings()).toEqual([expect.objectContaining({ destinationSession: source, handedOffFrom: first!.qitemId,
+        returnRoute: route, returnRouteBasis: "issued-actor" })]);
+    }
+    expect(queue.getById(row.qitemId)?.state).toBe("in-progress");
+  });
+
 });

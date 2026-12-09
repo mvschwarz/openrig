@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { claudeContextCollectorCommand } from "./commands/claude-context-collector.js";
 import { environmentCommand, type EnvironmentCommandDeps } from "./commands/environment.js";
 import { Command } from "commander";
+import { resourceCommand } from "./commands/resource.js";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { daemonCommand } from "./commands/daemon.js";
@@ -179,6 +181,7 @@ export interface ProgramDeps {
 
 export function createProgram(depsOverride?: ProgramDeps): Command {
   const program = configureRoot(new Command());
+  program.addCommand(resourceCommand());
 
   program.addCommand(startCommand(depsOverride?.startDeps));
   program.addCommand(daemonCommand(depsOverride?.daemonDeps));
@@ -206,6 +209,7 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(archiveCommand(depsOverride?.archiveDeps));
   program.addCommand(unarchiveCommand(depsOverride?.unarchiveDeps));
   program.addCommand(hostCommand());
+  program.addCommand(claudeContextCollectorCommand());
   program.addCommand(psCommand(depsOverride?.psDeps));
   program.addCommand(rosterCommand());
   program.addCommand(mcpCommand(depsOverride?.mcpDeps));
