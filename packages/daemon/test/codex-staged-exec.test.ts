@@ -33,7 +33,13 @@ function tempRoot(prefix: string): string {
 // in-place restart's resume (sendResumeCommand) and the legacy pod-less resume (CodexResumeAdapter).
 const kinds = ["fresh", "resume", "fork", "restart in place", "legacy resume"] as const;
 
-describe.skipIf(process.platform === "win32" || !available("tmux", ["-V"]) || !available("bash", ["-c", ":"]))(
+const tmuxPath = (() => {
+  if (process.platform === "win32") return undefined;
+  try { return path.resolve(execFileSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim()); }
+  catch { return undefined; }
+})();
+
+describe.skipIf(process.platform === "win32" || !tmuxPath || !available(tmuxPath, ["-V"]) || !available("bash", ["-c", ":"]))(
   "a staged Codex launch in a real pane", () => {
     it.each(kinds)("%s: Codex replaces the staging shell, so it is the pane shell's child and the pane's foreground", async kind => {
       const root = tempRoot("codex-fg-");
@@ -54,7 +60,7 @@ describe.skipIf(process.platform === "win32" || !available("tmux", ["-V"]) || !a
       fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(recorder)} "$@"\n`, { mode: 0o755 });
       const cli = path.join(bin, "rig");
       fs.writeFileSync(cli, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      const launchPath = `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`;
+      const launchPath = `${bin}:${path.dirname(process.execPath)}:${path.dirname(tmuxPath!)}:/usr/bin:/bin`;
       const env = { HOME: home, PATH: launchPath, TMPDIR: root, TERM: "xterm-256color", FIXTURE_MARKER: marker };
       const tm = async (args: string[]) => (await run("tmux", ["-S", socket, "-f", "/dev/null", ...args], { env, timeout: 8000 })).stdout;
       const transport = new TmuxAdapter(async command => {
