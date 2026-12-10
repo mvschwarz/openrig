@@ -128,6 +128,51 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     expect(code).toBe(0);
   }, 90_000);
 
+  // A refusal's Notification/permission_prompt may arrive late in the window case 4 accepts it in (the per-step bound,
+  // 8 s here). This runner sends it 6 s after the refusal, past the 4 s the /abort cell's turn used to stay open, so the
+  // cell must still reach a live turn and check that /abort sends session/cancel.
+  it("passes case 4 for a runner whose permission_prompt arrives late in its window, and still checks the cancellation", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --notify-delay 6000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    const cancel = report.results[0]?.checks.find((c) => c.name === "denied_by_seat, then /abort: /abort sends session/cancel");
+    expect(cancel?.ok).toBe(true);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
+  // The refusal is held from the moment it's answered. A runner that posts its turn's Stop and only then, late, the
+  // permission_prompt broke that hold before the notification arrived, so the hold check must still catch it.
+  it("catches a turn-end Stop sent before a late permission_prompt in case 4", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --break stop-before-late-notification --notify-delay 6000", [], 90_000, clock.env);
+    const result = report.results.find((r) => r.id === "4")!;
+    expect(result.status).toBe("fail");
+    expect(result.checks.filter((c) => !c.ok).map((c) => c.name)).toContainEqual("denied_by_seat: no idle Stop or beat while holding that attention");
+    expect(code).toBe(1);
+  }, 90_000);
+
+  // A runner's startup idle report can arrive before its accepted post for the first prompt has. Case 4b's pending ask
+  // counts idle Stops from that accepted post, in the runner's order, so it waits for the post rather than counting the
+  // startup report as an idle Stop while the ask waits.
+  it("passes case 4b for a runner whose accepted post arrives after its startup idle report and the ask", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4b", ...clock.args], " --startup-idle 0 --accepted-delay 4000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
+  // A runner may report idle at startup, and a slow first request can deliver that report after the refusal. It was made
+  // before the turn's prompt, not while holding the refusal, so case 4 must still pass.
+  it("passes case 4 for a runner whose startup idle report arrives after the refusal", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --startup-idle 3000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
   // --wait-ms is for slow machines: a larger one must stretch the fake agent's own timings with the check's settling times,
   // so a runner that keeps the contract still passes. With fixed fake timings, a factor of 3 outgrows case 1's handshake
   // delay; case 2's holds would first be outgrown at about a factor of 12.
