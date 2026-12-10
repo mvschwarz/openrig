@@ -20,7 +20,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   install with its Node instead; nvm refuses an npm `prefix` setting. Install inside the project only if neither is
   possible, or the person chooses it after hearing what it costs ([writes-and-scope.md](writes-and-scope.md)): Codex
   seats can then report `rig: command not found`. Setting and checking the login PATH: "Before you
-  start" in https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start. Setup
+  start" in `rig context get reference/getting-started.md#before-you-start` when that command can retrieve it (it needs
+  OpenRig's daemon running and doesn't start it), or otherwise the same section in OpenRig's own repository:
+  https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start. Setup
   checks Node, tmux and the logins. It installs tmux (with Homebrew, when present) or the chosen harness (with npm) if
   either is missing, installs Herdr for the OpenRig view unless they decline it (`--no-herdr`), and adds an OpenRig
   block to `~/.tmux.conf`, so say all of that first. It doesn't start the daemon. Then `rig doctor`. A login it reports
