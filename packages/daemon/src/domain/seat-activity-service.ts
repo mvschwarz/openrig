@@ -39,7 +39,8 @@ export const SEAT_POLL_INTERVAL_KEY = "daemon.seat_poll_interval_ms";
 type ReadSeatPollSetting = () => { value: unknown; source?: string };
 /** The cadence of the seat-activity and structural-activity pollers, from the typed setting
  *  `daemon.seat_poll_interval_ms` (config.json, or OPENRIG_SEAT_POLL_INTERVAL_MS; `rig config` shows it with its
- *  source). STARTUP-ONLY: read once when the daemon starts; changing it takes a daemon restart. Each tick both read
+ *  source). Read when the daemon starts, then again whenever config.json changes (followPollIntervals), so a saved
+ *  change applies within about a second; `rig ps --resources` shows the cadence in use. Each tick both read
  *  tmux for the running seats (the sampler in one batch when it can, the structural poller by listing the windows and
  *  capturing panes); on a large fleet those spawned tmux clients are a large share of the daemon's CPU, and a slower
  *  cadence trades activity freshness for that load. Unset keeps the 1 s default. The settings store validates the
@@ -66,7 +67,8 @@ export function resolveSeatPollIntervalMs(
   }
   return ms;
 }
-/** Starts both seat pollers on the cadence of `daemon.seat_poll_interval_ms` (read once, here) and returns it. */
+/** Starts both seat pollers on the cadence of `daemon.seat_poll_interval_ms` and returns it (followPollIntervals moves
+ *  them when the setting changes). */
 export function startSeatPollers(
   pollers: {
     activity?: { start(db: Database.Database, intervalMs?: number): void };
@@ -544,6 +546,7 @@ export class SeatActivityService {
   }
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private pollDb: Database.Database | null = null;
 
   /**
    * Start the scheduler. Polls every running tmux-bound seat once per
@@ -551,6 +554,7 @@ export class SeatActivityService {
    */
   start(db: Database.Database, intervalMs: number = DEFAULT_POLL_INTERVAL_MS): void {
     if (this.timer) return;
+    this.pollDb = db;
     this.pollIntervalMs = intervalMs;
     this.samplingAuthorityWindowMs = Math.max(SAMPLING_AUTHORITY_WINDOW_MS, intervalMs * 3);
     this.timer = setInterval(() => {
@@ -559,6 +563,21 @@ export class SeatActivityService {
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
     }
+  }
+
+  /** The cadence the running scheduler polls at, or null when it isn't running. */
+  runningIntervalMs(): number | null {
+    return this.timer ? this.pollIntervalMs : null;
+  }
+
+  /** Move the running scheduler to a new cadence (daemon.seat_poll_interval_ms changed while the daemon runs), with the
+   *  sampling authority window that goes with it. The next poll comes one new interval after the change. A sweep already
+   *  running finishes, and the single-flight guard skips any tick that comes due before it does, so an old and a new
+   *  sweep never overlap. Nothing happens when the scheduler isn't running or the cadence is unchanged. */
+  setPollIntervalMs(intervalMs: number): void {
+    if (!this.timer || !this.pollDb || intervalMs === this.pollIntervalMs) return;
+    this.stop();
+    this.start(this.pollDb, intervalMs);
   }
 
   /** Stop the scheduler. Safe to call before start or multiple times. */

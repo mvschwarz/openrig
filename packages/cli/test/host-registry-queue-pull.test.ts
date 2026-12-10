@@ -263,7 +263,7 @@ describe("registry writers keep pull receivers", () => {
 
     const httpPull = updateHostEntry("vps", { queue_pull: true }, regPath);
     expect(httpPull.ok).toBe(false);
-    if (!httpPull.ok) expect(httpPull.error).toBe("field 'queue_pull' is not editable on an http host (editable fields: url, notes, queue_delivery, headers_file)");
+    if (!httpPull.ok) expect(httpPull.error).toBe("field 'queue_pull' is not editable on an http host (editable fields: url, notes, queue_delivery, headers_file, typing_off)");
 
     const loaded = loadHostRegistry(regPath);
     expect(loaded.ok && loaded.registry.hosts).toEqual([

@@ -14,7 +14,7 @@ vi.mock("../src/domain/node-inventory.js", async (importOriginal) => {
   };
 });
 import type Database from "better-sqlite3";
-import { monotonicFactory } from "ulid";
+import { decodeTime, monotonicFactory } from "ulid";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { PsProjectionService, deriveRigLifecycleState, seatNeedsAttention, arbitratedNeedsInputSignal } from "../src/domain/ps-projection.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -150,6 +150,64 @@ describe("PsProjectionService", () => {
     expect(inventory.find((node) => node.logicalId === "shell")).toMatchObject({ startupStatus: "attention_required", latestErrorStage: "harness_not_started" });
     expect(inventory.find((node) => node.logicalId === "asked")).toMatchObject({ startupStatus: "attention_required", latestErrorStage: "identity_verification" });
     expect(inventory.find((node) => node.logicalId === "relaunched")).toMatchObject({ sessionStatus: "running", startupStatus: "attention_required", latestErrorStage: null });
+  });
+
+  // A startup whose first turn the runtime refused (a sign-in screen, say) is owed: Core holds its context for `rig seat continue`.
+  // A reader that offers the choice reads whether this session's startup can be continued, and why not, and tells an earlier
+  // session's error from this one's by when the current session began.
+  it("says whether the current session's owed startup can be continued, why not, and when the session began", () => {
+    const rigId = seedRig("continue");
+    const [owed, kept, ready, relaunched, stopped, unbound] = ["owed", "kept", "ready", "relaunched", "stopped", "unbound"].map((id) => seedNode(rigId, id));
+    const bus = new EventBus(db);
+    const attention = (id: string) => db.prepare("UPDATE sessions SET startup_status = 'attention_required' WHERE id = ?").run(id);
+    // The seat's managed terminal, which the continue route needs first (a binding with a tmux session).
+    const bind = (nodeId: string) => db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES (?, ?, ?, '%1')")
+      .run(`bind-${nodeId}`, nodeId, `tmux-${nodeId}`);
+    for (const nodeId of [owed!, kept!, relaunched!, unbound!]) bind(nodeId);
+    const owedSession = seedSession(owed!, "running", "2026-12-09 14:40:01"); attention(owedSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: owed!, error: "refused", sessionId: owedSession, stage: "post_delivery_readiness", freshContextPending: true });
+    const keptSession = seedSession(kept!, "running"); attention(keptSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: kept!, error: "refused", sessionId: keptSession, stage: "post_delivery_readiness",
+      notContinuable: "a one-shot startup action already ran and must not run twice" });
+    db.prepare("UPDATE sessions SET startup_status = 'ready' WHERE id = ?").run(seedSession(ready!, "running"));
+    // An earlier session's owed startup doesn't make the relaunch's own session continuable.
+    const earlier = seedSession(relaunched!, "running", "2026-12-09 14:30:00"); attention(earlier);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: relaunched!, error: "refused", sessionId: earlier, stage: "post_delivery_readiness", freshContextPending: true });
+    db.prepare("UPDATE sessions SET status = 'exited' WHERE id = ?").run(earlier);
+    attention(seedSession(relaunched!, "running", "2026-12-09 14:44:00"));
+    // Refused at sign-in, then stopped (rig seat stop exits the session and removes its binding), or cleaned (the binding removed):
+    // the startup record stays as it was, and the continue route refuses both, so neither reads as continuable.
+    const stoppedSession = seedSession(stopped!, "exited"); attention(stoppedSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: stopped!, error: "refused", sessionId: stoppedSession, stage: "post_delivery_readiness", freshContextPending: true });
+    const unboundSession = seedSession(unbound!, "running"); attention(unboundSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: unbound!, error: "refused", sessionId: unboundSession, stage: "post_delivery_readiness", freshContextPending: true });
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(unbound!);
+    // The session row still says running, but the identity check found its tmux session gone: the inventory reads it
+    // detached, so its owed startup isn't offered as continuable either.
+    const missing = seedNode(rigId, "missing");
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES (?, ?, 'tmux', ?, '%1')")
+      .run(`bind-${missing}`, missing, `tmux-${missing}`);
+    const missingSession = seedSession(missing, "running"); attention(missingSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: missing, error: "refused", sessionId: missingSession, stage: "post_delivery_readiness", freshContextPending: true });
+    // The verdict counts only when it's strictly after the session's creation: its id's millisecond and its stored second.
+    const created = (db.prepare("SELECT created_at FROM sessions WHERE id = ?").get(missingSession) as { created_at: string }).created_at;
+    const observedAt = new Date(Math.max(decodeTime(missingSession), Date.parse(`${created.replace(" ", "T")}Z`)) + 1).toISOString();
+    new SeatIdentityStore(db).upsert({ nodeId: missing, verdict: "pane_missing", evidenceSource: "tmux_session", reason: "session_missing",
+      evidence: { registeredPane: "%1", observedPid: null, observedCommand: null, matchedLayer: null },
+      sessionName: `tmux-${missing}`, observedAt });
+
+    const inventory = getNodeInventory(db, rigId);
+    const node = (id: string) => inventory.find((entry) => entry.logicalId === id)!;
+    expect(node("owed")).toMatchObject({ startupContinuable: true, sessionStartedAt: "2026-12-09T14:40:01.000Z" });
+    expect(node("owed")).not.toHaveProperty("startupContinuableReason");
+    expect(node("kept")).toMatchObject({ startupContinuable: false, startupContinuableReason: "a one-shot startup action already ran and must not run twice" });
+    expect(node("ready")).toMatchObject({ startupContinuable: null });
+    expect(node("relaunched")).toMatchObject({ startupContinuable: false, startupContinuableReason: "this session has no startup failure of its own on record",
+      sessionStartedAt: "2026-12-09T14:44:00.000Z" });
+    const ended = "the seat's session has ended, so its startup can't be continued; launch the seat to start it again";
+    expect(node("stopped")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
+    expect(node("unbound")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
+    expect(node("missing")).toMatchObject({ sessionStatus: "detached", startupStatus: "attention_required", startupContinuable: false, startupContinuableReason: ended });
   });
 
   // T1: All nodes running -> status: running

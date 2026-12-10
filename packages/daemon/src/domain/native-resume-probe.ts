@@ -415,6 +415,18 @@ export function outputAfterStagedLaunch(paneContent: string, typedLine: string):
   return rows.slice(rowEnds.findIndex((end) => end >= lineEnd) + 1).join("\n");
 }
 
+/** A fork verdict only uses output attributed to the exact launch and session. */
+export function claudeForkRejection(paneContent: string, typedLine: string | undefined,
+  unread: boolean, nativeId: string): boolean {
+  if (unread || !typedLine?.trim()) return false;
+  const output = outputAfterStagedLaunch(paneContent, typedLine);
+  if (!output || hasClaudeDrawnInput(output)) return false;
+  return output.split("\n").some(row => {
+    const report = /^(?:Error: )?No conversation found with session ID: (\S+)$/.exec(row.trim());
+    return report?.[1] === nativeId;
+  });
+}
+
 export function assessNativeResumeProbe(
   input: NativeResumeProbeInput
 ): NativeResumeProbeResult {

@@ -91,6 +91,22 @@ describe("issuing a seat activity grant", () => {
     expect(grantGeneration(next, f.ledger)).toBe("current");
     expect(grantGeneration(current, f.ledger)).toBe("stale");
   });
+
+  // #4405 round 6: with the current generation unknown (null), a registered grant isn't known to be replaced.
+  it("places a registered grant as unknown, not stale, while the current generation can't be read", () => {
+    const f = fixture();
+    const current = f.grants.issue({ nodeId: f.node.id, generation: f.generation, issuedBy: "driver@test" });
+    f.db.exec("CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;");
+    const reserved = f.sessions.reserveOccupantGeneration()!;
+    const next = f.grants.issue({ nodeId: f.node.id, generation: reserved, issuedBy: "driver@test" });
+    f.sessions.registerSession(f.node.id, "dev-guest@guest-rig", "handover", reserved); // its mint fails
+    expect(f.sessions.currentOccupantTenure(f.node.id)).toBeNull();
+    expect(grantGeneration(current, f.ledger)).toBe("unknown");
+    expect(grantGeneration(next, f.ledger)).toBe("pending"); // unregistered: pending, as before
+    // A null current with no registered generation stays pending; a known different one stays stale.
+    expect(grantGeneration(current, { current: () => "11111111-1111-4111-8111-111111111111", registered: () => true })).toBe("stale");
+    expect(grantGeneration(current, { current: () => null, registered: () => false })).toBe("pending");
+  });
 });
 
 describe("actual run grants", () => {

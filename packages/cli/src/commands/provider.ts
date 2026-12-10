@@ -767,7 +767,7 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
             console.log(`Settings on ${String(preview.data["to"])}:`);
             for (const [name, setting] of Object.entries(settings)) console.log(`  ${name}: ${setting.value ?? "none"} (${setting.source})`);
             const permission = preview.data["permission"] as { mode: string; source: string } | undefined;
-            if (permission) console.log(`  permissions: ${permission.mode} (${permission.source})`);
+            if (permission) console.log(`  permissions: ${permission.mode} (${permission.source === "kept" ? "the seat's own choice, kept" : permission.source})`);
             const dropped = (preview.data["dropped"] as Array<{ setting: string; value: string }> | undefined) ?? [];
             if (dropped.length) console.log(`Cleared from ${String(preview.data["from"])}: ${dropped.map(choice => `${choice.setting} ${choice.value}`).join("; ")}.`);
             console.log("Costs:");
@@ -1160,7 +1160,7 @@ configured account, whether it has its own choice of account (kept unless --incl
 verdict, whether it keeps its conversation, and what it's doing now. A busy seat is noted, not refused.
 A Claude seat is relaunched in place on the same conversation; a stopped one picks the account up at its next launch.
 A Codex seat switches in place only on Linux and macOS, by changing its Codex home's active login, so every seat on that home moves
-with it: the plan lists each one, in this rig ("would restart") or not ("not restarted; needs rig seat restart <seat>").
+with it: the plan lists each one, in this rig ("would restart") or not ("not restarted; needs rig seat restart <seat> --keep-conversation --reason <text>").
 Elsewhere it reads "unsupported in place"; name a prepared home with --account-home to move it as a fresh successor
 with a handover instead. Nothing falls back to that by itself.
 A configured account is what a seat's next launch uses, not proof of the login a running session uses.

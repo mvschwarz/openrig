@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:net";
 import { randomUUID } from "node:crypto";
+import { requestWindowsDaemonStop } from "@openrig/daemon/daemon-shutdown";
 import { acquireDaemonStartLock, archiveSpentReservation, bootedAtMs, currentBootId, finishStartReservation, markReservationRetained, processStartToken } from "../daemon-start-lock.js";
 import { formatDaemonHostForUrl } from "../client.js";
 import { execFileSync, spawn } from "node:child_process";
@@ -123,6 +124,7 @@ export function realDeps(): LifecycleDeps {
   };
 
   return {
+    requestStop: process.platform === "win32" ? state => requestWindowsDaemonStop(OPENRIG_DIR, state) : undefined,
     processLiveness,
     acquireStartLock: () => {
       const lock = acquireDaemonStartLock(OPENRIG_DIR, { bootId: currentBootId(), bootedAtMs: bootedAtMs(), processLiveness, pidNamespace: pidNamespace() });
@@ -134,14 +136,17 @@ export function realDeps(): LifecycleDeps {
       let body = "";
       // #3957: each health probe on a connection of its own. With `connection: close`, undici closes the socket after the
       // response, so no later probe reuses one the daemon has since closed: a stopped listener reads refused, not reset.
-      const probeInit: RequestInit = { headers: { connection: "close" }, ...(init?.signal ? { signal: init.signal } : {}) };
+      const probeInit: RequestInit = { headers: { ...(init?.headers ?? {}), connection: "close" }, ...(init?.signal ? { signal: init.signal } : {}),
+        ...(init?.redirect ? { redirect: init.redirect } : {}) };
       const res = await fetchWithTimeout(daemonFetch(url, globalThis.fetch), url, probeInit, {
         timeoutMs: 1_500,
         timeoutMessage: `Daemon health probe timed out for ${url}`,
         consumeResponse: async (response) => { body = await response.text(); },
       });
       // Read the finite health body inside the deadline, then expose its cached JSON to lifecycle evidence readers.
-      return { ok: res.ok, json: async () => JSON.parse(body) as unknown };
+      // The status too: an entrance's redirect (not followed) is told apart from the daemon's own failure, and a sign-in door marks
+      // its own 401 (x-openrig-front-door).
+      return { ok: res.ok, status: res.status, frontDoor: res.headers.has("x-openrig-front-door"), json: async () => JSON.parse(body) as unknown };
     },
     isPortOccupied: (host, port) => new Promise((resolve) => {
       const server = createServer();
@@ -233,6 +238,16 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
     .option("--wait-for-kernel-ms <ms>", "Override --wait-for-kernel timeout in milliseconds")
     .action(async (opts: { port?: string; host?: string; db?: string; allowDbConflict?: boolean; kernel?: boolean; waitForKernel?: boolean; waitForKernelMs?: string }) => {
       try {
+        if (!depsOverride && process.platform === "win32" && process.env.OPENRIG_DAEMON_BREAKAWAY !== "1") {
+          const { runWindowsBreakawayCommand, windowsDaemonJobNeedsBreakaway } = await import("../windows-daemon-detach.js");
+          if (process.env.SSH_CONNECTION || await windowsDaemonJobNeedsBreakaway()) {
+            const result = await runWindowsBreakawayCommand(process.execPath, process.argv.slice(1));
+            process.stdout.write(result.stdout); process.stderr.write(result.stderr);
+            return;
+          }
+        }
+        // The marker belongs to this one re-exec, never the daemon or its seats.
+        delete process.env.OPENRIG_DAEMON_BREAKAWAY;
         const { ConfigStore } = await import("../config-store.js");
         const { SystemPreflight, quietPreflightExec } = await import("../system-preflight.js");
         const configStore = new ConfigStore();
@@ -342,7 +357,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // know whether the kernel itself reached ready. Operators who
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
-          const { waitForKernelReady, skippedKernelMessage } = await import("../daemon-lifecycle.js");
+          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage } = await import("../daemon-lifecycle.js");
           const { attentionLines, checkKernelAttention } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
@@ -356,6 +371,11 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           if (result.ok) {
             console.log(`Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
             for (const line of heldLines) console.log(line);
+          } else if (result.entrance) {
+            // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
+            // (first, since an earlier poll's reading is no longer known).
+            console.error(kernelEntranceMessage(result.entrance));
+            process.exitCode = 1;
           } else if (result.kernelState === "skipped") {
             // Skipped on purpose, so neither a timeout nor an auth problem: say why, and the way back.
             console.error(skippedKernelMessage(result.detail));
@@ -455,6 +475,19 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log(unseen.fact);
             console.log(`  ${unseen.consequence}`);
             console.log(`  ${unseen.action}`);
+          } else if (status.entranceRedirect) {
+            // The entrance's own redirect (a sign-in for an expired pass, typically) says nothing about the daemon behind it.
+            console.log(`Daemon state UNVERIFIED — OPENRIG_URL's entrance answered /healthz with a redirect (HTTP ${status.entranceRedirect}), not followed, so the daemon behind it wasn't checked (this is NOT evidence the daemon is down).`);
+            console.log("  Fix: the pass in OPENRIG_HEADERS_FILE has likely expired. Renew it, then run rig daemon status again.");
+          } else if (status.entranceRefusal) {
+            // A 401 for /healthz isn't the daemon's (it doesn't refuse /healthz), so the daemon behind it wasn't checked: no restart advice.
+            console.log(`Daemon state UNVERIFIED — /healthz at OPENRIG_URL was ${status.entranceRefusal}. The daemon behind it wasn't checked (this is NOT evidence the daemon is down).`);
+            console.log("  Fix: renew the pass in OPENRIG_HEADERS_FILE, then run rig daemon status again.");
+          } else if (status.headersFileProblem) {
+            // OPENRIG_URL's entrance wasn't probed: its headers file couldn't be read, and a probe without them would mislead.
+            console.log("Daemon state UNVERIFIED — OPENRIG_HEADERS_FILE couldn't be read, so OPENRIG_URL wasn't checked (this is NOT evidence the daemon is down).");
+            console.log(`  ${status.headersFileProblem}`);
+            console.log("  Fix: make OPENRIG_HEADERS_FILE readable, or renew the credential it holds, then run rig daemon status again.");
           } else if (!status.startPending) {
             // A pending start's probe was refused, not inconclusive; its line above says what is known.
             console.log("Daemon state UNVERIFIED — the probe timed out or was inconclusive (this is NOT evidence the daemon is down).");

@@ -94,7 +94,7 @@ describe("CONFIG in the normal TUI journey", () => {
   it("offers the Slack status command when connection details are unavailable", async () => {
     view.dispatch(parseCommand("config slack")); await refresh();
     snap = { ...snap, connections: null };
-    expect(draw(120, 40).lines.join("\n")).toContain("Next: rig slack status");
+    expect(draw(120, 40).lines.join("\n")).toContain("Next: OPENRIG_URL='http://fixture' rig slack status");
   });
 
   it.each([[80, 24], [120, 40]])("finds and retrieves the entire long value with normal controls at %ix%i", async (cols, rows) => {

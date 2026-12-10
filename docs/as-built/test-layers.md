@@ -380,10 +380,13 @@ historical markers, not executable fault injections.
 ### Ordinary CLI journeys with stub seats
 
 `packages/daemon/test/stub-cli-journeys.integration.test.ts` reuses the scenario
-helpers with one private daemon and two stub rigs. It checks three contracts
-through the real CLI: verified send appears in the addressed pane but not its
+helpers with one private daemon and two stub rigs. Among others, it checks these
+contracts through the real CLI: verified send appears in the addressed pane but not its
 sibling; current-rig and explicit rig listings contain exactly the expected seats;
-and a filtered stream item survives daemon restart and an idempotent emit retry.
+a filtered stream item survives daemon restart and an idempotent emit retry; and a
+watchdog periodic reminder is typed into the addressed pane and recorded in its
+history, and after `rig watchdog stop` it is never evaluated again while a second job
+at the same seat keeps being delivered (a never-due job is the negative control).
 
 After building, run the focused file with:
 
@@ -524,6 +527,16 @@ seat's launch script (delivered through `env.stub_scripts`) fires the real preco
 restore seams in order, and impl's own pane carries the injected directive. It runs with
 the local runner, not in CI (container mode refuses `env.stub_scripts` loud and named), and
 its seeded wrong-seat-restore negative case is not armed yet.
+`watchdog` has partial coverage as a case in `stub-cli-journeys.integration.test.ts`, not
+as a YAML scenario: the step verbs can't register a job after `up` or stop it once a
+delivery is seen, and `expect` has no absence form. A periodic reminder is typed into the
+addressed stub pane (not the other rig's) and recorded as sent; after `rig watchdog stop`
+the job has no evaluation dated after the stop, while a second job at the same seat is
+delivered three more times past the point the stopped job would have been due again; a
+job that never comes due fails the same delivery check. It runs in the daemon package
+tests. A stub seat doesn't answer, so the case can't show an answer to the reminder. Nor
+does it prove that a stop survives a daemon restart, or anything about the other watchdog
+policies.
 
 Before you start, two honest constraints:
 
@@ -577,7 +590,7 @@ Before you start, two honest constraints:
 | coordination | `queue` | (partial) handoff → successor owned by `--to` and source asserted closed (`handed-off`), block → parked blocked, resolve → unpark to in-progress (owner nudge suppressed), unclaim → pending with destination kept — each with exact items and destinations asserted via `expect queue` (`rig queue list --json --full --all`) in `queue-transitions-reach-exact-states.yaml`; baton restart coverage stays in `queue-baton-survives-restart.yaml`. |
 | coordination | `project` | Acquire a lease, classify one item twice, read one projection. The wrong holder cannot act. |
 | coordination | `view` | Register a view over known items. list/show return the exact filtered result after a mutation. |
-| coordination | `watchdog` | Register one short wake, see one response, stop it, prove no further deliveries. |
+| coordination | `watchdog` | (partial) Register, deliver, stop and stay quiet is covered by `stub-cli-journeys.integration.test.ts` (see "Status today"). A stub can't show an answer to the reminder. Next: a seat that answers it, which needs the input-consuming stub, and a stop that survives a daemon restart. |
 | coordination | `workflow` | validate/compile/instantiate a tiny flow. It transitions and resumes after a restart with no duplicate queue work. |
 | coordination | `chatroom` | send/history/topic/clear in a scratch room. A bounded watcher sees exactly the ordered messages. |
 | coordination | `heartbeat` | Known execution-proof and missing-closure fixtures report the right status. Empty output isn't completion. |

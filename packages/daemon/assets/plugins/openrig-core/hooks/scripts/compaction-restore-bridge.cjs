@@ -185,7 +185,51 @@ function writeMarker(marker) {
   writeJsonAtomic(marker.filePath, marker.data);
 }
 
+// The session part of a build's job-record names, taken from the build's own result path (<session>.<jobId>.result.json), so the
+// claim lands beside the job record whatever key this event's payload would give.
+function jobSessionOf(job) {
+  const name = path.basename(job.resultPath);
+  const tail = `.${job.jobId}.result.json`;
+  return name.endsWith(tail) ? name.slice(0, -tail.length) : null;
+}
+
+// A reader's claim on the exact packet before its path goes into the context (#4249). Returns the claim to record on the marker,
+// or null when this marker is not a build the PreCompact hook made (a manual or older marker: never claimed, never eligible).
+// A refusal says why: the packet then stays out of the context and the agent restores from the transcript instead.
+function claimForDelivery(job, marker, payload, env = process.env) {
+  if (!job || marker.data.jobId !== job.jobId) return null;
+  const session = jobSessionOf(job);
+  if (!session) return { refused: "unknown" };
+  // The finisher writes the marker before the result. A prompt that lands between the two finds a marker whose build is still
+  // running and has no result yet: that is not a refusal. Nothing is recorded, so the next prompt delivers it (#4349).
+  if (!fs.existsSync(job.resultPath) && Number.isInteger(job.pid) && processIsRunning(job.pid)) return { refused: "pending" };
+  let retention;
+  try { retention = require("./packet-retention.cjs"); } catch { return { refused: "unknown" }; }
+  const attemptId = `delivery-${Number(marker.data.deliveryCount || 0) + 1}`;
+  const occupant = `${firstString(env.OPENRIG_SESSION_NAME, env.RIGGED_SESSION_NAME) || session}#${firstString(payload.session_id, payload.sessionId) || "unknown"}`;
+  const got = retention.claimPacket({ home: openrigHome(env), session, jobId: job.jobId, attemptId, occupant, reader: "bridge", now: nowIso(env) });
+  if (!got.ok) return { refused: got.reason };
+  return { session, jobId: job.jobId, claimId: got.claimId, attemptId, occupant, outputDir: got.outputDir };
+}
+
+function processIsRunning(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return !!error && error.code === "EPERM"; }
+}
+
+function refusedContext(reason) {
+  const why = reason === "unavailable" ? "cleanup already removed it"
+    : reason === "unknown" ? "its claim could not be recorded"
+      : `the packet is not usable (${reason})`;
+  return [
+    "OpenRig compaction restore packet could not be held for this Claude session.",
+    "This hook output is informational context, not the action request.",
+    `Reason: ${why}. When OpenRig asks you to restore, fall back to the JSONL restore (claude-compaction-restore skill).`,
+  ].join("\n");
+}
+
 function buildRestoreContext(marker) {
+  const claim = marker.claim || null;
+  if (claim && claim.refused) return refusedContext(claim.refused);
   // A marker names its packet. One that doesn't points at the explicit or launch-granted packet folder, else the home's.
   const outputDir = firstString(marker.data.outputDir) || firstString(process.env.OPENRIG_COMPACTION_OUT_ROOT)
     || firstString(process.env.OPENRIG_COMPACTION_PACKET_ROOT) || path.join(openrigHome(), "run", "compaction-restore");
@@ -205,6 +249,10 @@ function buildRestoreContext(marker) {
   }
   if (postInstruction) {
     pieces.push(`Operator post-compaction context: ${postInstruction}`);
+  }
+  if (claim) {
+    // The restore skill runs this after its last read of the packet and its post-restore audit; until then the packet is held.
+    pieces.push(`When the restore and its audit are done, release this packet: ${require("./packet-retention.cjs").releaseCommand(claim)}`);
   }
   return pieces.join("\n");
 }
@@ -310,8 +358,13 @@ async function main() {
     return;
   }
 
+  const claim = claimForDelivery(job, marker, payload);
+  // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the
+  // sentinel stays, so a later prompt delivers it.
+  if (claim && claim.refused === "pending") return;
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
+  if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };
   writeMarker(marker);
   removeSentinel(payload); // R5: expectation fulfilled — clear the sentinel so it can't false-loud later
 
@@ -319,7 +372,7 @@ async function main() {
     continue: true,
     hookSpecificOutput: {
       hookEventName: eventName,
-      additionalContext: buildRestoreContext(marker),
+      additionalContext: buildRestoreContext({ ...marker, claim }),
     },
   })}\n`);
 }

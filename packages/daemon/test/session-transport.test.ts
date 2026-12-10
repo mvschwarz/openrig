@@ -20,7 +20,7 @@ import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot
 import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_cli_attachment.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
+import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, screenWithoutPromptSuggestion, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
 import { readSendOutcome } from "../src/domain/connection-contract.js";
 import { SeatDeliveryGuard, resolveGuardTarget, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -3723,6 +3723,19 @@ describe("a Claude prompt suggestion is not a person's draft", () => {
     expect(classifyPaneActivity(framedLayout(plainPrompt))).toMatchObject({ state: "agent_idle" });
     expect(classifyPaneActivity(warningLayout(plainPrompt))).toMatchObject({ state: "attention", reason: "prompt_draft" });
     expect(classifyPaneActivity(unframedLayout(plainPrompt))).toMatchObject({ state: "attention", reason: "prompt_draft" });
+  });
+
+  it("a captured screen drops a faint suggestion and keeps typed text", () => {
+    const cleaned = screenWithoutPromptSuggestion(framedLayout(plainPrompt), framedLayout(faintPrompt));
+    expect(cleaned).not.toContain(SUGGESTION);
+    expect(cleaned.split("\n")).toContain("❯");
+    expect(cleaned).toContain("● Done.");
+    // Typed text has no faint styling, so the plain capture comes back unchanged; so does a missing styled capture.
+    expect(screenWithoutPromptSuggestion(framedLayout(plainPrompt), framedLayout(plainPrompt))).toBe(framedLayout(plainPrompt));
+    expect(screenWithoutPromptSuggestion(framedLayout(plainPrompt), null)).toBe(framedLayout(plainPrompt));
+    // Typed text followed by a faint suffix isn't all faint, so the line stays as captured.
+    const mixed = "❯ owned\x1b[2m ghost suffix\x1b[22m";
+    expect(screenWithoutPromptSuggestion(framedLayout("❯ owned ghost suffix"), framedLayout(mixed))).toBe(framedLayout("❯ owned ghost suffix"));
   });
 
   it("promptTextIsFaint is true only when the last prompt line has text and all of it is faint", () => {

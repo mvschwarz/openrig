@@ -52,8 +52,14 @@ export interface HttpHostEntry {
   /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
    *  service token), read at call time and sent on every request to `url`, never to another origin. */
   headers_file?: string;
+  /** Not a hosts.yaml field: a reverse host projected as http (registryVia) names the only headers its channel carries from
+   *  headers_file, so another name in that file is left out with a warning when read, rather than dropped on the way unsaid
+   *  (readHostHeaders). */
+  headers_carried?: readonly string[];
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
   notes?: string;
 }
 
@@ -81,6 +87,10 @@ export interface ReverseHostEntry {
   transport: "reverse";
   bearer_env?: string;
   bearer_file?: string;
+  /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
+  headers_file?: string;
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
   notes?: string;
 }
 
@@ -157,6 +167,17 @@ function registryFileMissing(path: string): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "ENOENT";
   }
+}
+
+/** typing_off: the seats on that machine whose input this daemon's relay doesn't send, as that machine names them
+ *  (`member@rig`). An operator's choice for this relay only: that machine isn't told and doesn't enforce it. */
+function typingOffList(entry: Record<string, unknown>, prefix: string): { ok: true; value?: string[] } | { ok: false; error: string } {
+  const raw = entry["typing_off"];
+  if (raw === undefined) return { ok: true };
+  if (!Array.isArray(raw) || raw.some((s) => typeof s !== "string" || s.trim() === "")) {
+    return { ok: false, error: `${prefix}.typing_off: must be a list of that machine's seat names (member@rig)` };
+  }
+  return { ok: true, value: [...new Set((raw as string[]).map((s) => s.trim()))] };
 }
 
 export function validateHostRegistry(parsed: unknown, sourcePath: string): HostRegistryLoadResult {
@@ -245,7 +266,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
 
     if (isReverse) {
       // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
-      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as", "headers_file"] as const) {
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
         if (entry[key] !== undefined) {
           return { ok: false, error: `${prefix}.${key}: a reverse host dials this daemon and is never called, so it takes no ${key}` };
         }
@@ -259,11 +280,21 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (typeof value !== "string" || value.trim() === "") {
         return { ok: false, error: `${prefix}.${bearerEnv !== undefined ? "bearer_env" : "bearer_file"}: must be a non-empty string` };
       }
+      // Extra headers for the requests this home sends it over its channel (a door in front of that machine's daemon, which admits a
+      // request carrying its Openrig-Door-Pass): the file is read per request, as for an http host; never an address.
+      const reverseHeadersFile = entry["headers_file"];
+      if (reverseHeadersFile !== undefined && (typeof reverseHeadersFile !== "string" || reverseHeadersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
+      const reverseTypingOff = typingOffList(entry, prefix);
+      if (!reverseTypingOff.ok) return reverseTypingOff;
       reverseHosts.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
         transport: "reverse",
         ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
+        ...(reverseHeadersFile !== undefined ? { headers_file: reverseHeadersFile as string } : {}),
+        ...(reverseTypingOff.value ? { typing_off: reverseTypingOff.value } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
       continue;
@@ -361,6 +392,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
         return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
       }
+      const typingOff = typingOffList(entry, prefix);
+      if (!typingOff.ok) return typingOff;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -369,6 +402,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
         ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
+        ...(typingOff.value ? { typing_off: typingOff.value } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });

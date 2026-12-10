@@ -164,6 +164,8 @@ describe("SettingsStore (User Settings v0)", () => {
       // #3637 — how long a start waits for its child's readiness.
       "daemon.start_readiness_wait_seconds",
       "daemon.queue_wait_max_seconds",
+      // The browser boundary's two allowlists, saved.
+      "daemon.allowed_hosts", "daemon.allowed_origins",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -789,6 +791,18 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(store.resolveOne("recovery.provider_auth_env_allowlist").value).toBe("");
     store.set("recovery.provider_auth_env_allowlist", "ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN");
     expect(store.resolveConfig().recoveryProviderAuthEnvAllowlistRaw).toBe("ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN");
+  });
+
+  it.runIf(process.platform === "win32")("a Windows config file spelling the legacy slices default with other separators reads as the default, as the CLI reads it", () => {
+    writeFileSync(configPath, JSON.stringify({ workspace: { root: "C:\\ws", slicesRoot: "C:/ws/slices" } }));
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("workspace.slices_root")).toMatchObject({ source: "default" });
+  });
+
+  it("a distinct slices override is kept as the file's value, not treated as the legacy default", () => {
+    writeFileSync(configPath, JSON.stringify({ workspace: { root: join(tmpDir, "ws"), slicesRoot: join(tmpDir, "elsewhere") } }));
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("workspace.slices_root")).toMatchObject({ value: join(tmpDir, "elsewhere"), source: "file" });
   });
 
   it("per-subdir override beats the workspace.root cascade", () => {
