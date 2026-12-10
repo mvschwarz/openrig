@@ -47,12 +47,21 @@ describe("#275 decideCodexNetworkDefault", () => {
     expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS)).toEqual({ apply: true });
   });
 
-  it("applies when config.toml names default_permissions: the -s workspace-write session flag replaces that profile", () => {
+  it("applies when config.toml names default_permissions without a network-off setting: -s workspace-write takes precedence", () => {
+    const read = configRead({
+      config: { default_permissions: "dev", permissions: { dev: { filesystem: { ":workspace_roots": "write" } } } },
+      origins: { default_permissions: USER_FILE },
+    });
+    expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS)).toEqual({ apply: true });
+  });
+
+  it("respects network.enabled = false in the default_permissions profile", () => {
     const read = configRead({
       config: { default_permissions: "dev", permissions: { dev: { network: { enabled: false } } } },
       origins: { default_permissions: USER_FILE },
     });
-    expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS)).toEqual({ apply: true });
+    expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS))
+      .toEqual({ apply: false, reason: "the default_permissions profile turns network off" });
   });
 
   it.each([
