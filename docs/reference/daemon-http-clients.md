@@ -242,8 +242,10 @@ scope and returns its own snapshot and truncation flag.
 The read uses one local database snapshot and includes closed rows and archived transitions. Both row participants
 must belong to the named rig. Both `member@rig` and `member@rig@host` use the segment after the first
 `@` as the rig, regardless of host. A transition match contains the row ID and participants, the transition ID,
-note, actor and provenance. Only possible mentions by the row's destination seat with recorded
-`transport:v1` provenance can match. Transitions without that provenance are excluded from transition matching.
+note, actor, provenance and `identityPrincipal` (the recorded JSON string, or null). Possible mentions by the row's
+destination seat with recorded `transport:v1` or `principal:v1` provenance can match. Other provenance is excluded
+from transition matching. The principal is preserved from both live and archived history; consumers must validate
+its source and grant against their own reviewer policy before counting an MCP verdict.
 Imported transitions carry `importedFrom` with the original `hostId`, `mintedAt` and `transitionId`,
 alongside the recorded actor and provenance. The consumer still interprets the note and decides whether it grants anything.
 `namesCommit` records whether the request, summary or resolution literally mentions the commit. A row that
