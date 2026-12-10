@@ -28,7 +28,7 @@ function multiRigSnapshot(): FleetSnapshot {
   return {
     hosts: [{
       id: "local",
-      name: "mm2-openrig1",
+      name: "mock-vm-self",
       reachable: true,
       rigs: [
         {
@@ -92,7 +92,7 @@ function multiRigSnapshot(): FleetSnapshot {
 
 function openInstance(snap: FleetSnapshot) {
   const view = createViewState({ instanceId: "tui-process-7", getSnapshot: () => snap });
-  const root = computeExplorerRows(view.get(), snap).find((row) => row.key === "host:mm2-openrig1");
+  const root = computeExplorerRows(view.get(), snap).find((row) => row.key === "host:mock-vm-self");
   expect(root).toBeDefined();
   view.dispatch(root!.action);
   return view;
@@ -137,7 +137,7 @@ describe("S12 instance mission control", () => {
       view.dispatch({ type: "content-scroll", delta: 1 });
     }
     const whole = renderScreen(view.get(), snap, { cols, rows: 120, nowMs: 0, colorMode: "none" }).lines.join("\n");
-    expect(whole).toContain("mm2-openrig1");
+    expect(whole).toContain("mock-vm-self");
     expect(whole).toMatch(/RIG\s+POD\s+SEAT/);
     expect(whole).not.toMatch(/── RIG (?:build|docs|empty)/);
     expect(whole).toMatch(/build\s+dev\s+/);
@@ -180,8 +180,8 @@ describe("S12 instance mission control", () => {
   it("uses the same actions for root, tabs, rig rows, seats, and transition targets", () => {
     const snap = multiRigSnapshot();
     const byCommand = createViewState({ instanceId: "cmd", getSnapshot: () => snap });
-    byCommand.dispatch(parseCommand("host mm2-openrig1"));
-    expect(byCommand.get().drill).toEqual([{ kind: "host", name: "mm2-openrig1" }]);
+    byCommand.dispatch(parseCommand("host mock-vm-self"));
+    expect(byCommand.get().drill).toEqual([{ kind: "host", name: "mock-vm-self" }]);
 
     const bySurface = openInstance(snap);
     let screen = renderScreen(bySurface.get(), snap, { cols: 160, rows: 90 });
@@ -271,7 +271,7 @@ describe("S12 view-aware hydration", () => {
       const route = String(url).replace("http://x", "");
       seen.push(route);
       const responses: Record<string, unknown> = {
-        "/healthz": { selfHostId: "mm2-openrig1" },
+        "/healthz": { selfHostId: "mock-vm-self" },
         "/api/queue/attention-aggregate": { hosts: [{ hostId: "local", status: "ok" }] },
         "/api/rigs/summary": [
           { id: "r-a", name: "build", lifecycleState: "running" },
@@ -299,9 +299,9 @@ describe("S12 view-aware hydration", () => {
     const snap = await hydrateSnapshot(client, new Map(), null, null, null, {
       section: "topology",
       viewTab: "table",
-      drill: [{ kind: "host", name: "mm2-openrig1" }],
+      drill: [{ kind: "host", name: "mock-vm-self" }],
     });
-    expect(snap.hosts[0]).toMatchObject({ id: "local", name: "mm2-openrig1" });
+    expect(snap.hosts[0]).toMatchObject({ id: "local", name: "mock-vm-self" });
     expect(seen.filter((route) => route.includes("recent-transitions"))).toEqual([
       "/api/queue/recent-transitions?scope=instance&limit=20",
     ]);
@@ -424,7 +424,7 @@ describe("instance table RIG column (#2848)", () => {
     expect(guard.text.slice(0, rigWidth).trim()).toBe("");
     for (const x of [screen.explorerWidth + 3, screen.explorerWidth + 2 + rigWidth]) {
       const hit = screen.hitMap.find((target) => target.y === guard.y && x >= target.x1 && x <= target.x2);
-      expect(hit?.action).toEqual({ type: "drill", resource: "rig", name: "build", target: { host: "mm2-openrig1" } });
+      expect(hit?.action).toEqual({ type: "drill", resource: "rig", name: "build", target: { host: "mock-vm-self" } });
     }
     const pastRig = screen.explorerWidth + 3 + rigWidth;
     const seatHit = screen.hitMap.find((target) => target.y === guard.y && pastRig >= target.x1 && pastRig <= target.x2);

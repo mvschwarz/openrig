@@ -1876,15 +1876,15 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     // succeeded (routes/queue.ts: forwardQueueWrite first, close second): the
     // deterministic derived successor id + the host qualifier + handed_off_to.
     const row = await mkRow();
-    const derived = deriveCrossHostSuccessorId(row.qitemId, "next@r2", "mm2-parent");
+    const derived = deriveCrossHostSuccessorId(row.qitemId, "next@r2", "mock-parent");
     repo.closeCrossHostHandoffSource({
       qitemId: row.qitemId,
       fromSession: "worker@r",
       toSession: "next@r2",
-      closureTarget: `${derived}@mm2-parent`,
+      closureTarget: `${derived}@mock-parent`,
       terminalState: "handed-off",
     });
-    await runSweep({ isRegisteredHost: (h: string) => h === "mm2-parent" });
+    await runSweep({ isRegisteredHost: (h: string) => h === "mock-parent" });
     expect(await findingsFor(row.qitemId)).toHaveLength(0);
   });
 
@@ -1898,12 +1898,12 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       actorSession: "worker@r",
       state: "done",
       closureReason: "handed_off_to",
-      closureTarget: "qitem-xh-0123456789abcdef@mm2-parent",
+      closureTarget: "qitem-xh-0123456789abcdef@mock-parent",
     });
-    await runSweep({ isRegisteredHost: (h: string) => h === "mm2-parent" });
+    await runSweep({ isRegisteredHost: (h: string) => h === "mock-parent" });
     const findings = await findingsFor(row.qitemId);
     expect(findings).toHaveLength(1);
-    expect(findings[0]!.body).toContain("qitem-xh-0123456789abcdef@mm2-parent");
+    expect(findings[0]!.body).toContain("qitem-xh-0123456789abcdef@mock-parent");
     expect(findings[0]!.body).toMatch(/verification.required|indeterminate/i);
   });
 
@@ -1947,7 +1947,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       closureReason: "handed_off_to",
       closureTarget: foreign,
     });
-    await runSweep({ isRegisteredHost: (h: string) => h === "mm2-parent" });
+    await runSweep({ isRegisteredHost: (h: string) => h === "mock-parent" });
     const findings = await findingsFor(row.qitemId);
     expect(findings).toHaveLength(1);
     expect(findings[0]!.body).toContain(foreign);
