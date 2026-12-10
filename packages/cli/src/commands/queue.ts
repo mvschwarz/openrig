@@ -3429,10 +3429,41 @@ Examples:
     .option("--state <state>", "awaiting-pull (default), accepted or all", enumArg(["awaiting-pull", "accepted", "all"]))
     .option("--limit <n>", "Result limit", positiveIntArg, 200)
     .option("--after <qitemId>", "Only rows staged after this one: the previous page's nextAfter")
+    .option("--push", "With --for: send that receiver's waiting rows over its http entry now (after it was paired), each with its own id")
     .option("--json", "JSON output for agents")
-    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.")
-    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean }) => {
+    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.\n\n" +
+      "--push --for <receiver>: for a receiver that can't pull but has an http entry here now (a home this machine dials, once paired), " +
+      "send its waiting rows over that entry, each as its own create with its id, sender, recipient, body and options. A row is marked " +
+      "accepted only when the receiver's answer names the row it made. An unknown outcome or a refusal leaves the row staged, and " +
+      "running this again sends the same id. The receiver resolves that to the same row when this machine proved the row's sender. " +
+      "A row without a proven sender (staged with no seat, marked origin-unknown, or relayed here from another host) arrives as a " +
+      "new row each time, so after an unknown outcome for one, check the receiver before running this again; the report names those rows.")
+    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean; push?: boolean }) => {
       const deps = getDeps();
+      if (opts.push) {
+        if (!opts.for) { printResult(opts.json ?? false, { error: "--push needs --for <receiver>: the receiver the rows were staged for" }, 400); return; }
+        await withClient(deps, async (client) => {
+          if (await pullSenderNotLocal(client, opts.json ?? false)) return;
+          // Each row is one forward of up to 10 s; a timeout here leaves each row as the daemon decided, and running this again is safe.
+          const res = await client.post<Record<string, unknown>>("/api/queue/pull/staged/push", { for: opts.for }, { timeoutMs: 600_000 });
+          const data = (res.data ?? {}) as { results?: Array<{ qitemId: string; outcome: string; sameIdReconciles?: boolean; remoteQitemId?: string; detail?: string }>; receiver?: string };
+          if (opts.json || !Array.isArray(data.results)) { printResult(opts.json ?? false, res.data, res.status); if (res.status >= 400 || (Array.isArray(data.results) && data.results.some((r) => r.outcome !== "delivered"))) process.exitCode = 1; return; }
+          if (data.results.length === 0) { console.log(`Nothing waiting for ${opts.for}.`); return; }
+          // The receiver matches a repeat of an id only from a sender it can identify (sameIdReconciles); without one, the
+          // advice is to check the receiver before sending again, never a promise of one row.
+          const unproven = `its sender wasn't proven here, so ${data.receiver} can't match a repeat of it`;
+          for (const r of data.results) {
+            console.log(r.outcome === "delivered" ? `${r.qitemId}  delivered to ${data.receiver} as ${r.remoteQitemId}`
+                + (r.sameIdReconciles === false ? ` (${unproven}: if a pull already took it, ${data.receiver} now has it twice)` : "")
+              : r.outcome === "unknown" ? (r.sameIdReconciles === false
+                ? `${r.qitemId}  outcome unknown (${r.detail}): still staged; ${unproven}, so check whether ${data.receiver} already has it before running this again`
+                : `${r.qitemId}  outcome unknown (${r.detail}): still staged; run this again to send the same id, which ${data.receiver} resolves to the row it made`)
+              : `${r.qitemId}  refused (${r.detail}): still staged`);
+          }
+          if (data.results.some((r) => r.outcome !== "delivered")) process.exitCode = 1;
+        });
+        return;
+      }
       const params = new URLSearchParams();
       if (opts.for) params.set("for", opts.for);
       if (opts.state) params.set("state", opts.state);

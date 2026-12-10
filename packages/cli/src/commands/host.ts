@@ -615,8 +615,27 @@ function transportCell(h: HostEntry): string {
   return queue.length > 0 ? `${h.transport} (${queue.join(", ")})` : h.transport;
 }
 
-function printHostNextSteps(host: HostEntry): void {
-  console.log(`Verify it: rig host doctor ${host.id}`);
+/** Doctor's identity check on a newly paired entry: whether the host's own id was learned (or confirmed), and what was said. */
+async function learnPairedIdentity(entry: HostEntry, deps: DoctorDeps): Promise<{ learned: boolean; detail: string; replyRoute?: { detail: string; fix?: string } }> {
+  try {
+    const rows = await doctorLegs(entry, deps);
+    const identity = rows.find((r) => r.step === "host-identity-binding");
+    if (identity?.status === "pass") {
+      // The id is learned, yet replies that name it can still go to another entry (an earlier one that declares it): doctor's
+      // own reply-route row says where, with its fix. The person's declared entry is never overridden here.
+      const route = rows.find((r) => r.step === "reply-route");
+      return route ? { learned: true, detail: identity.detail, replyRoute: { detail: route.detail, ...(route.fix ? { fix: route.fix } : {}) } }
+        : { learned: true, detail: identity.detail };
+    }
+    const why = identity ?? rows.find((r) => r.status === "fail");
+    return { learned: false, detail: why ? why.detail : "its health check named no host id" };
+  } catch (err) {
+    return { learned: false, detail: (err as Error).message };
+  }
+}
+
+function printHostNextSteps(host: HostEntry, opts: { verified?: boolean } = {}): void {
+  if (!opts.verified) console.log(`Verify it: rig host doctor ${host.id}`);
   if (host.transport !== "http") {
     console.log("Remote FEED requires an HTTP host entry. Pair its daemon URL with: rig host pair <url>");
     return;
@@ -1135,12 +1154,25 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
         process.exitCode = 1;
         return;
       }
+      // The paired host's own id, learned now through doctor's identity check, so a reply line that names that id resolves to
+      // this entry without a separate rig host doctor. The pairing stands either way; when the id can't be learned now, the
+      // remaining step is said, never a refusal.
+      const entry = added.entry;
+      // Pairing writes an http entry; the guard only narrows the registry's entry type for the identity check.
+      const identity = isPullReceiverEntry(entry) || isReverseEntry(entry)
+        ? { learned: false, detail: "the entry written isn't an http entry" }
+        : await learnPairedIdentity(entry, deps);
       if (opts.json) {
-        console.log(JSON.stringify({ ok: true, entry: added.entry }));
+        console.log(JSON.stringify({ ok: true, entry: added.entry, identity }));
         return;
       }
       console.log(`Paired. Host '${id}' registered (${targetBase}, bearer_file ${tokenPath}).`);
-      if (!isPullReceiverEntry(added.entry) && !isReverseEntry(added.entry)) printHostNextSteps(added.entry);
+      console.log(identity.learned
+        ? `Its host id: ${identity.detail}.`
+        : `Its host id isn't learned yet (${identity.detail}): run rig host doctor ${id}, so replies that name it resolve here.`);
+      const route = "replyRoute" in identity ? identity.replyRoute : undefined;
+      if (route) console.log(`Replies don't reach this entry yet: ${route.detail}.${route.fix ? ` To fix: ${route.fix}.` : ""}`);
+      if (!isPullReceiverEntry(added.entry) && !isReverseEntry(added.entry)) printHostNextSteps(added.entry, { verified: identity.learned && !route });
     });
 
   // The explicit decision on a pairing request made to THIS host: run by the agent that reads the person's answer, or by
@@ -1166,10 +1198,10 @@ If the home machine requires sign-in (a sign-in door in front of its daemon), ad
 Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.
 
 Replying to the home by queue: linking lets the home reach this machine, not this machine reach the home, and the link doesn't collect rows staged here. The home pulls them only through an ssh entry of its own for this machine with queue_pull, which this machine can't see. Without that, a rig queue create to the home (a seat's reply to a person there) needs this machine to pair with the home:
-  1. If a pull receiver stands for the home here, remove it: rig host remove <alias>. A pull receiver for the home keeps every create staged, even after pairing (and pairing under its alias is refused while it's there).
-  2. rig host pair <the home's address> --id <alias>, adding --headers-file with the file dial-home uses when the home is behind a sign-in door. A person on the home approves it there (or someone at its terminal runs rig host approve <code>). Pairing gives this machine the home's operator token: full access to the home's API, not only replies.
-  3. rig host doctor <alias>, so replies that name the home's host id resolve to this entry.
-Rows staged for the home before you paired stay staged here, and pairing doesn't send them: rig queue staged --state all lists them. Leave them in place, and don't send their work again as new creates: a staged row can still arrive (a pull that listed it can still accept it, and restoring pull delivery lists it again), and a new create would make it twice. A create whose outcome was unknown is retried only with the --id it printed, never as a new create.`)
+  1. If a pull receiver stands for the home here, remove it: rig host remove <alias>. A pull receiver for the home keeps every create staged, even after pairing (and pairing under its alias is refused while it's there). If it's an http entry set to receive by pull, it already has the home's address: rig host edit <alias> --queue-delivery "" makes it push instead, then rig host doctor <alias> checks that it reaches the home, and step 2 isn't needed.
+  2. rig host pair <the home's address> --id <alias>, adding --headers-file with the file dial-home uses when the home is behind a sign-in door. A person on the home approves it there (or someone at its terminal runs rig host approve <code>). Pairing gives this machine the home's operator token: full access to the home's API, not only replies. Pairing also learns the home's host id, so replies that name it resolve to this entry, unless an entry listed earlier answers for that id: pairing then says which, and how to fix it. If it says the id isn't learned yet, run rig host doctor <alias>.
+  3. Rows staged for the home before you paired stay staged here, and pairing doesn't send them (rig queue staged --state all lists them). Send them with rig queue staged --push --for <alias>: each goes as its own create with its own id. A row whose sender this machine proved isn't made twice, even if a pull already took it or you run the push again. One without a proven sender (staged with no seat, marked origin-unknown, or relayed here from another host) arrives as a new row each time, so check the home before you push it again. Don't send their work again as new creates: a staged row can still arrive (a pull that listed it can still accept it, and restoring pull delivery lists it again), and a new create would make it twice.
+A create whose outcome was unknown is retried only with the --id it printed, never as a new create.`)
     .option("--bearer <token>", "This daemon's operator bearer token (or set OPENRIG_AUTH_BEARER_TOKEN)")
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
