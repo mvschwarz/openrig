@@ -67,11 +67,20 @@ of that budget, plus the inherited summary. For example, if OpenRig's managed th
 750k auto-compaction window, use 600k: about **60k / 120k added reads**. If compaction starts at 750k instead,
 use about **75k / 150k**, even if the model reports 1M. Apply a managed percentage to the window its usage
 reading measures, not automatically to the model maximum.
+Record that window and threshold calculation in the map before compaction; use the recorded values after
+restore rather than inferring the window from the new, low usage sample. `rig compact-plan --json` may
+report `thresholdRoom` as unknown below its minimum percentage for window estimation; that does not
+invalidate a previously verified window or its separate `estimatedUsedTokens` checkpoint. If the token
+checkpoint is unavailable too, record that gap instead of treating a missing reading as zero.
 Scale the bytes ÷ 4 targets by the same factor. File size is a poor guide to that cost: in OpenRig's own runs,
 real context grew 1.7 to 2 times the bytes ÷ 4 estimate,
 because of line numbers on reads, tool output and your own reasoning. So rank to about **50k of bytes ÷ 4 for
 Tier 1** and about **100k for Tier 2**, and check real usage at each checkpoint with
 `rig compact-plan --json` (your seat's `estimatedUsedTokens`).
+If an inherited map was sized for a larger window, recalculate its cumulative ranked-list targets and
+redraw the class's tier line for the effective window before reading the listed sources. Keep the remaining
+entries as lookups, and record the old and adjusted boundary in the read-depth audit. The restore and audit
+steps below use that adjusted line; an old 1M tier label does not require reading past the scaled budget.
 
 Tier 2 buys **width, not depth**: more sources, more connections, more of the mission's history and the wider
 worlds, not the same files read more fully. Choose your class from your role (`rig whoami --json`). A per-seat
@@ -246,6 +255,17 @@ The audit message asks for a read-depth table and tells you not to conserve toke
    - the connections you could not rebuild, and where you would look;
    - the next authorized step and who authorizes it. If a hold you verified as live covers it, wait on that; do the unaffected work.
 
+4. **Release the packet you were holding.** The restore request, and the hook context before it, may hold the
+   packet for you and give a `rig compaction-packets release ...` command (one per hold). Run each, after the audit
+   and after your last lookup in the packet, never earlier: a released packet can be removed by an operator's
+   packet limit. Run it exactly as given; it is bound to your attempt and occupant, and another seat's hold is not yours to
+   release. If a release fails or you cannot run it, say so in the reconnect note and go on: an unreleased
+   hold only keeps the packet, and the operator can release it with the same command. Without such a command, nothing was held.
+   If you come back to a packet after releasing it (through a map, a note or a quoted path), take a fresh hold before
+   you read it: `rig compaction-packets claim --session <session> --job <jobId> --occupant <occupant>` prints the path and
+   a new release command. If it says the packet is not available, nothing is held: rebuild from the transcript it names,
+   and report a partial recovery when it names none.
+
 The next restore map links this note, which keeps the chain unbroken.
 
 ## Then resume
@@ -276,3 +296,5 @@ unaffected work.
 4. **Map in scratch:** writing the map somewhere that is cleaned before you restore.
 5. **Broken chain:** a map that does not name the previous one, so earlier windows are lost on the second
    compaction.
+6. **Early release:** running the packet's release command before the audit or before your last lookup in the
+   packet, so a later cleanup can remove a packet you still read.

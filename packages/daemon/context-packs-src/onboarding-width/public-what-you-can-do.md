@@ -1068,6 +1068,8 @@ not have to tear one down to change it, and you rarely have to start from nothin
   (`plugin:<name>@<marketplace>` entries) registers that seat alone for those plugins' channel
   notifications, through Claude's `--channels`. `claude_mcp: none` on a Claude member starts it with no MCP
   servers, plugin servers included, on fresh, resume and fork launches.
+  `claude_remote_control: true|false` turns Claude Code's Remote Control on or off for that seat
+  alone, through its launch settings; left out, your Claude settings decide.
 - **A new Claude member can name a prepared subscription token** with
   `claude_token: {label: name, file: /abs/token}` beside its `env.CLAUDE_CONFIG_DIR`; the seat stores
   the file reference and reads it at launch. A missing/unreadable token gives the existing fallback

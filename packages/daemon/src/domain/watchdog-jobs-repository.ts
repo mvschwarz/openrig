@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { ulid } from "ulid";
 import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
 import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
+import { LAST_DATE_MS } from "./watchdog-due.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -71,6 +72,7 @@ export const PHASE_C_POLICIES = PHASE_D_POLICIES;
 export type WatchdogPolicyName = (typeof PHASE_D_POLICIES)[number];
 
 export type WatchdogJobState = "active" | "stopped" | "terminal";
+export const WATCHDOG_JOB_STATES: readonly WatchdogJobState[] = ["active", "stopped", "terminal"];
 
 /** Issue #1180 — watchdog context samples share the compact-display freshness
  *  window (ContextUsageStore.FRESHNESS_THRESHOLD_MS): a seat only samples on a
@@ -206,6 +208,14 @@ export function validateCadences(input: Pick<RegisterWatchdogJobInput, "interval
   if (scan != null && (!bindable || !Number.isFinite(Number(scan)))) {
     throw new WatchdogJobsError("interval_invalid", `scan_interval_seconds cannot be turned into a cadence (got ${String(scan)})`,
       { field: "scan_interval_seconds", intervalSeconds: scan });
+  }
+  // An interval whose next run a Date can't hold can't be scheduled or shown: a park with one already fails and rolls back,
+  // and an update or registration is refused the same way here, before anything is stored. (A scan interval keeps its
+  // native binding range; a reader shows a due time it can't hold as unknown.)
+  if (Date.now() + input.intervalSeconds * 1000 > LAST_DATE_MS) {
+    throw new WatchdogJobsError("interval_invalid",
+      `interval_seconds is too long to schedule (got ${input.intervalSeconds}): its next run would fall after the latest date a timer can hold`,
+      { field: "interval_seconds", intervalSeconds: input.intervalSeconds });
   }
 }
 
@@ -808,6 +818,35 @@ export class WatchdogJobsRepository {
       .prepare(`SELECT * FROM watchdog_jobs ORDER BY registered_at ASC`)
       .all() as JobRow[];
     return rows.map(rowToJob);
+  }
+
+  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id), so the work and
+   *  the answer are bounded by the page rather than by every retained job. `after` continues after that job. `nextAfter` is
+   *  the page's last id when more jobs match, and null when this page completes the selection. */
+  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (opts.states && opts.states.length > 0) {
+      where.push(`state IN (${opts.states.map(() => "?").join(", ")})`);
+      args.push(...opts.states);
+    }
+    if (opts.target !== undefined) {
+      where.push("target_session = ?");
+      args.push(opts.target);
+    }
+    if (opts.after !== undefined) {
+      const cursor = this.db.prepare(`SELECT registered_at FROM watchdog_jobs WHERE job_id = ?`).get(opts.after) as { registered_at: string } | undefined;
+      if (!cursor) throw new WatchdogJobsError("job_not_found", `watchdog job not found: ${opts.after} (the page to continue after)`, { jobId: opts.after });
+      where.push("(registered_at > ? OR (registered_at = ? AND job_id > ?))");
+      args.push(cursor.registered_at, cursor.registered_at, opts.after);
+    }
+    const limit = opts.limit;
+    const rows = this.db
+      .prepare(`SELECT * FROM watchdog_jobs${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY registered_at ASC, job_id ASC${limit !== undefined ? " LIMIT ?" : ""}`)
+      .all(...args, ...(limit !== undefined ? [limit + 1] : [])) as JobRow[];
+    const more = limit !== undefined && rows.length > limit;
+    const page = more ? rows.slice(0, limit) : rows;
+    return { jobs: page.map(rowToJob), nextAfter: more ? page[page.length - 1]!.job_id : null };
   }
 
   listActive(): WatchdogJob[] {

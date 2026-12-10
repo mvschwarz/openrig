@@ -6,6 +6,7 @@ import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport, type SendResult } from "./session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "./user-settings/settings-store.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
+import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet-retention.js";
 import * as fs from "node:fs";
 import { checkWindowsDirectoryWriteAccess, readWindowsOwnedText } from "./windows-owned-text.js";
 import { randomUUID } from "node:crypto";
@@ -395,6 +396,8 @@ export function buildPostCompactRestorePrompt(input: {
   postCompactInstructionFilePath?: string | null;
   userHome?: string;
   ignoredWrongSeatExtra?: boolean;
+  /** The packet this request holds for the agent (#4249), or why it could not be held. Absent: nothing was claimed. */
+  packetClaim?: RestorePacketClaim | null;
 }): string {
   const markerPath = path.join(
     input.openrigHome,
@@ -410,11 +413,39 @@ export function buildPostCompactRestorePrompt(input: {
     `First, look for the pending restore marker at ${markerPath}.`,
   ];
   if (input.attemptMapPath) pieces.push(`This attempt's restore map is ${input.attemptMapPath}; read it.`);
-  else if (input.noMapRequired) pieces.push("No restore map was required for this compaction (--skip-map); restore from the marker or transcript below.");
+  else if (input.noMapRequired) pieces.push("No restore map was required for this compaction (--skip-map); restore from the source named below.");
   const overflow = input.overflowCompactInstruction?.trim().replace(/\s+/g, " ");
   if (overflow) pieces.push(`Operator compaction instruction (too long for the /compact command, so it travels here): ${overflow}`);
-  if (input.transcriptPath) {
-    pieces.push(`If the marker is missing and you have no restore map, rebuild a packet from this Claude JSONL transcript: ${input.transcriptPath}.`);
+  const claim = input.packetClaim ?? null;
+  const refused = claim && "refused" in claim ? claim.refused : null;
+  const held = claim && "source" in claim ? claim : null;
+  // The request names the packet it holds by its path, job and session, so a later compaction rewriting the marker cannot make
+  // the hold and the instruction name different packets.
+  const heldName = held ? `${held.outputDir} (job ${held.jobId}, session ${held.session})` : "";
+  const transcriptRebuild = input.transcriptPath ? `rebuild a packet from this Claude JSONL transcript: ${input.transcriptPath}.` : null;
+  if (refused) {
+    pieces.push(`The restore packet is not available (${refused}); do not read the packet folder the marker names or look for another packet.`);
+    pieces.push(transcriptRebuild
+      ? `Rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: ${input.transcriptPath}.`
+      : `No transcript path is known for this session: restore from ${input.noMapRequired && !input.attemptMapPath ? "" : "your restore map and "}the instruction files you were given, and report the missing packet as a named gap.`);
+  } else if (held?.source === "marker") {
+    pieces.push(`The packet held for you is ${heldName}. Use that packet even if the marker now names another. When the restore and its audit are done, release it: ${held.release}`);
+    // One source: the held packet stays valid whatever the marker does, so it comes first; the transcript is only for a packet that
+    // cannot be read.
+    pieces.push(transcriptRebuild
+      ? `Read the held packet first, marker or no marker. Only if that packet cannot be read, ${transcriptRebuild}`
+      : `Read the held packet first, marker or no marker.`);
+  } else if (held?.source === "latest") {
+    // No marker usually means this compaction's packet is still being built or failed, so the newest packet on file is from
+    // before the window you lost: the transcript comes first whenever its path is known.
+    if (transcriptRebuild) {
+      pieces.push(`If the marker is missing and you have no restore map, ${transcriptRebuild}`);
+      pieces.push(`The newest earlier packet of this session is held for you as a lookup only. It may predate what you lost, so it does not replace the transcript rebuild: ${heldName}. When the restore and its audit are done, release it: ${held.release}`);
+    } else {
+      pieces.push(`If the marker is missing and you have no restore map, use this packet, held for you; it may predate what you lost: ${heldName}. When the restore and its audit are done, release it: ${held.release}`);
+    }
+  } else if (input.transcriptPath) {
+    pieces.push(`If the marker is missing and you have no restore map, ${transcriptRebuild}`);
   } else if (input.sessionId) {
     pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${compactionPacketRoot(input.openrigHome)}/ for session id ${input.sessionId}.`);
   } else {
@@ -432,8 +463,22 @@ export function buildPostCompactRestorePrompt(input: {
     // refused at the source. Tell the seat NOT to seek it out (it is not its state).
     pieces.push("A post-compaction instruction file declaring a DIFFERENT seat was present and has been IGNORED — it is not yours; do NOT read or follow it. Rely on the per-seat marker and the JSONL transcript for restore.");
   }
-  const restoreMap = input.attemptMapPath ? "this preparation attempt's restore map" : "your newest restore map";
-  pieces.push(`Load/read the claude-compaction-restore skill, follow the marker's restoreInstruction and postCompactInstruction when present, read ${restoreMap} and use the restore packet as a lookup, then reply with: restored from packet at <path>; resumed at step <X>.`);
+  // Under --skip-map with no map completed there is no map to read, and no map restore to acknowledge.
+  const restoreMap = input.attemptMapPath ? "this preparation attempt's restore map" : input.noMapRequired ? null : "your newest restore map";
+  const reads = [restoreMap ? `read ${restoreMap}` : null, refused ? null : "use the restore packet as a lookup"].filter((part): part is string => part !== null);
+  // The marker's own restoreInstruction names the marker's packet, which may not be the one held (or any packet, after a refusal):
+  // once the request has taken a hold or been refused, the instruction and the acknowledgement follow the source it named.
+  const decided = held !== null || refused !== null;
+  const followed = decided ? "the marker's postCompactInstruction when present" : "the marker's restoreInstruction and postCompactInstruction when present";
+  const acknowledgement = held?.source === "marker"
+    ? (input.transcriptPath
+      ? `restored from packet at ${held.outputDir}; resumed at step <X> (or, only if that packet could not be read: restored from the Claude JSONL transcript at ${input.transcriptPath}; resumed at step <X>)`
+      : `restored from packet at ${held.outputDir}; resumed at step <X>`)
+    : held?.source === "latest" ? "restored from <the path of the transcript rebuild or held packet you used>; resumed at step <X>"
+      : refused ? (input.transcriptPath ? `restored from the Claude JSONL transcript at ${input.transcriptPath}; resumed at step <X>`
+        : `partial recovery: restored from ${restoreMap ? "your restore map and " : ""}the instruction files only, the packet is missing; resumed at step <X>`)
+        : "restored from packet at <path>; resumed at step <X>";
+  pieces.push(`Load/read the claude-compaction-restore skill, follow ${followed}${reads.length > 0 ? `, ${reads.join(" and ")}` : ""}, then reply with: ${acknowledgement}.`);
   pieces.push(`During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology and work traces delivered with this restore request, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap. Read required notes and full sources with the native file-read tool; a pointer, compact summary or truncated extract is not a full source read. Name any missing source, the current user outcome, and your next action from the files you actually read, not from the compact summary.`);
   return pieces.join("\n");
 }
@@ -1378,6 +1423,14 @@ export class ClaudeCompactionEnforcer {
       const userHome = /^~[\\/]/.test(policy.messageFilePath?.trim() ?? "") ? await this.sessionTransport.restoreUserHome?.(input.sessionName) : undefined;
       if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
       const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome);
+      // The packet is claimed before the request names it. A retry of this stage (a busy seat, a lost send) is the same
+      // attempt and occupant, so it gets its claim back instead of taking another.
+      const packetClaim = claimRestorePacket({
+        openrigHome: this.openrigHome,
+        sessionName: input.sessionName,
+        attemptId: attempt?.attemptId ?? this.records.get(input.sessionName)?.record.attemptId ?? null,
+        occupantGeneration: stageGen ?? this.resolveOccupantGeneration?.(input.sessionName) ?? null,
+      });
       const restore = await this.sendRestoreStage(
         input.sessionName,
         buildPostCompactRestorePrompt({
@@ -1390,6 +1443,7 @@ export class ClaudeCompactionEnforcer {
           postCompactInstruction: policy.messageInline,
           postCompactInstructionFilePath: extra.filePath,
           ignoredWrongSeatExtra: extra.ignoredWrongSeat,
+          packetClaim,
         }),
         sendOpts,
       );

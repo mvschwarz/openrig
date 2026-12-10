@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
@@ -352,5 +352,154 @@ describe("watchdog routes (PL-004 Phase C)", () => {
     } finally {
       await res.body?.cancel();
     }
+  });
+});
+
+describe("GET /api/watchdog/list filters and pages in the repository", () => {
+  let db: Database.Database;
+  let jobsRepo: WatchdogJobsRepository;
+  let invalidSpec: ReturnType<typeof vi.fn>;
+  let app: Hono;
+  let clock: number;
+
+  const register = (targetSession: string) => jobsRepo.register({
+    policy: "periodic-reminder",
+    specYaml: `policy: periodic-reminder\ntarget: ${targetSession}\ninterval_seconds: 60\ncontext:\n  target:\n    session: ${targetSession}\n  message: ping\n`,
+    targetSession,
+    intervalSeconds: 60,
+    registeredBySession: "ops@kernel",
+  });
+  const get = async (query: string) => {
+    const res = await app.request(`/api/watchdog/list${query}`);
+    return { status: res.status, text: await res.clone().text(), body: (await res.json()) as Record<string, unknown> };
+  };
+  const pageOf = (body: Record<string, unknown>) => body as { jobs: Array<{ jobId: string; state: string; targetSession: string }>; nextAfter: string | null };
+
+  beforeEach(() => {
+    db = createDb();
+    migrate(db, [coreSchema, eventsSchema, watchdogJobsSchema, watchdogHistorySchema]);
+    clock = Date.parse("2026-12-01T00:00:00.000Z");
+    jobsRepo = new WatchdogJobsRepository(db, () => new Date(clock));
+    invalidSpec = vi.fn(() => undefined);
+    app = buildApp({ eventBus: new EventBus(db), jobsRepo, historyLog: new WatchdogHistoryLog(db),
+      policyEngine: { invalidSpec } as unknown as WatchdogPolicyEngine });
+  });
+
+  afterEach(() => db.close());
+
+  /** A long-lived daemon's table: mostly stopped history, some terminal jobs, a few active ones, over several targets.
+   *  Every third job shares its registration time with the one before it. */
+  const retain = () => {
+    const targets = ["alpha@rig", "beta@rig", "gamma@rig", "delta@rig"];
+    for (let i = 0; i < 1_200; i++) {
+      if (i % 3 !== 2) clock += 1_000;
+      const job = register(targets[i % targets.length]!);
+      if (i % 40 === 0) continue;
+      if (i % 25 === 0) jobsRepo.markTerminal(job.jobId, "target_gone");
+      else jobsRepo.stop(job.jobId);
+    }
+    return jobsRepo.listAll();
+  };
+
+  it("with no query, still returns every job as an array, decorated", async () => {
+    const all = retain();
+    const { status, body } = await get("");
+    expect(status).toBe(200);
+    expect(Array.isArray(body)).toBe(true);
+    expect((body as unknown as unknown[]).length).toBe(all.length);
+    expect(invalidSpec).toHaveBeenCalledTimes(all.length);
+  });
+
+  it("?state=active reads and decorates only the active jobs, not the retained history", async () => {
+    const all = retain();
+    const active = all.filter((j) => j.state === "active");
+    expect(active.length).toBe(30);
+    const listAll = vi.spyOn(jobsRepo, "listAll");
+    invalidSpec.mockClear();
+
+    const { status, body, text } = await get("?state=active");
+    expect(status).toBe(200);
+    const page = pageOf(body);
+    expect(page.jobs.map((j) => j.jobId)).toEqual(active.map((j) => j.jobId));
+    expect(page.nextAfter).toBeNull();
+    expect(listAll).not.toHaveBeenCalled();
+    expect(invalidSpec).toHaveBeenCalledTimes(active.length);
+    const unfiltered = await get("");
+    expect(text.length * 20).toBeLessThan(unfiltered.text.length);
+  });
+
+  it("a state and target with a limit pages through every match exactly once, in registration then id order", async () => {
+    const all = retain();
+    const expected = all.filter((j) => j.state === "stopped" && j.targetSession === "beta@rig").map((j) => j.jobId);
+    expect(expected.length).toBeGreaterThan(200);
+    const seen: string[] = [];
+    let after: string | null = null;
+    let pages = 0;
+    do {
+      invalidSpec.mockClear();
+      const { status, body } = await get(`?state=stopped&target=beta%40rig&limit=25${after ? `&after=${after}` : ""}`);
+      expect(status).toBe(200);
+      const page = pageOf(body);
+      expect(page.jobs.length).toBeLessThanOrEqual(25);
+      expect(invalidSpec).toHaveBeenCalledTimes(page.jobs.length);
+      expect(page.jobs.every((j) => j.state === "stopped" && j.targetSession === "beta@rig")).toBe(true);
+      seen.push(...page.jobs.map((j) => j.jobId));
+      after = page.nextAfter;
+      if (after !== null) expect(after).toBe(page.jobs.at(-1)!.jobId);
+      pages++;
+    } while (after !== null && pages < 100);
+    expect(seen).toEqual(expected);
+    expect(pages).toBe(Math.ceil(expected.length / 25));
+  });
+
+  it("jobs registered at the same instant are ordered by id, and a page boundary between them loses or repeats none", async () => {
+    const ids = Array.from({ length: 7 }, () => register("alpha@rig").jobId);
+    const byId = [...ids].sort();
+    const seen: string[] = [];
+    let after: string | null = null;
+    do {
+      const page = pageOf((await get(`?limit=2${after ? `&after=${after}` : ""}`)).body);
+      seen.push(...page.jobs.map((j) => j.jobId));
+      after = page.nextAfter;
+    } while (after !== null);
+    expect(seen).toEqual(byId);
+  });
+
+  it("several states may be given repeated or comma-separated", async () => {
+    retain();
+    const repeated = pageOf((await get("?state=active&state=terminal")).body).jobs.map((j) => j.jobId);
+    const commas = pageOf((await get("?state=active,terminal")).body).jobs.map((j) => j.jobId);
+    expect(repeated.length).toBeGreaterThan(30);
+    expect(commas).toEqual(repeated);
+  });
+
+  it("a limit that matches exactly the remaining jobs ends with a null nextAfter, not an empty page", async () => {
+    for (let i = 0; i < 4; i++) { clock += 1_000; register("alpha@rig"); }
+    const first = pageOf((await get("?limit=2")).body);
+    expect(first.jobs).toHaveLength(2);
+    expect(first.nextAfter).toBe(first.jobs[1]!.jobId);
+    const second = pageOf((await get(`?limit=2&after=${first.nextAfter}`)).body);
+    expect(second.jobs).toHaveLength(2);
+    expect(second.nextAfter).toBeNull();
+  });
+
+  it.each([
+    ["?state=bogus", /state must be one of active, stopped or terminal/],
+    ["?state=active,paused", /state must be one of/],
+    ["?limit=0", /limit must be a whole number from 1 to 1000/],
+    ["?limit=1001", /limit must be a whole number/],
+    ["?limit=2.5", /limit must be a whole number/],
+    ["?limit=abc", /limit must be a whole number/],
+  ])("%s is refused with 400 and the reason", async (query, reason) => {
+    const { status, body } = await get(query);
+    expect(status).toBe(400);
+    expect(String(body.error)).toMatch(reason);
+  });
+
+  it("an after that names no job is a 404 job_not_found", async () => {
+    register("alpha@rig");
+    const { status, body } = await get("?limit=10&after=01NOSUCHJOB");
+    expect(status).toBe(404);
+    expect(body.error).toBe("job_not_found");
   });
 });

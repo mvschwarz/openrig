@@ -4,9 +4,11 @@
 // next handover or close carries it once (routes/queue.ts), and the agent tells the person. Only what was written is said:
 // a file's keys compared before OpenRig's first unreported write and after its latest one, and the team plugin step's own
 // line for an install, a skip or a wait.
+import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import nodePath from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { CODEX_CONVERSATION_PLUGIN_KEY } from "./codex-core-plugin-install.js";
 
 type Doc = Record<string, unknown>;
 /** A file's text before OpenRig's first unreported write and after its latest one (null: it couldn't be read). */
@@ -15,6 +17,9 @@ interface FileChanges { before: string | null; after: string | null; keys: Map<s
 export class CodexConfigChanges {
   private files = new Map<string, FileChanges>();
   private notes: Array<{ line: string; key?: string }> = [];
+
+  /** `readNow` reads a config file as it is at that moment (null: it can't be read). */
+  constructor(private readonly readNow: (path: string) => string | null = readTextOrNull) {}
 
   /** One write OpenRig made to a Codex config file (config.toml or hooks.json), with its text before and after (null: it
    *  couldn't be read). `owns` keeps only the keys that write could have made: Codex's own install runs while another Codex
@@ -48,6 +53,20 @@ export class CodexConfigChanges {
     return this.files.size > 0 || this.notes.length > 0;
   }
 
+  /** The changed config.toml files that record no choice about the person's optional conversation plugin (no
+   *  `[plugins."openrig@openrig-app"]` entry, on or off), called before take() clears them. Each file is read as it is
+   *  now, when the reply is made, not as OpenRig left it: the person may have chosen since (a yes with the writes, the
+   *  plugin installed after the launch). Only a file with a change still standing counts (describeFile, as take() says
+   *  it), and one that can't be read now isn't listed: nothing is claimed about it. */
+  conversationPluginUnanswered(): string[] {
+    return [...this.files].filter(([path, file]) => {
+      if (nodePath.basename(path) !== "config.toml" || describeFile(path, file) === null) return false;
+      const text = this.readNow(path);
+      const doc = text === null ? null : readDoc(path, text);
+      return doc !== null && !(isTable(doc.plugins) && doc.plugins[CODEX_CONVERSATION_PLUGIN_KEY] !== undefined);
+    }).map(([path]) => path);
+  }
+
   /** Everything not yet reported, as advice to the agent, or null. Reading it clears it. */
   take(): string | null {
     const changed = [...this.files].map(([path, file]) => describeFile(path, file)).filter((line): line is string => line !== null);
@@ -62,6 +81,23 @@ export class CodexConfigChanges {
         + `change: ${lines.join(" ")}`
       : `While starting its Codex seats, OpenRig reported on its team plugin. Tell the person in your next message to them: ${lines.join(" ")}`;
   }
+}
+
+/** The optional conversation plugin's question, carried by the reply that tells the person's conversation about OpenRig's
+ *  writes to a Codex config that records no choice about it. The agent relays that reply, so the question comes with
+ *  something it already reads and passes on, rather than from a rule it has to remember. It never holds anything up. */
+export function conversationPluginOffer(configs: string[]): string {
+  return `Then, if you are Codex and this conversation uses that Codex home: ${series(configs)} ${configs.length === 1 ? "has" : "have"} `
+    + `no entry for the optional openrig plugin for this conversation (${CODEX_CONVERSATION_PLUGIN_KEY}, not the team's `
+    + "openrig-core@openrig), so the person hasn't chosen it or turned it down there. Unless you've already asked them in this "
+    + "conversation, ask after the changes, as its own question, whether they want it: it brings the team's questions and result "
+    + "into this conversation between turns (on a Codex whose codex queue has --resume, such as 0.171.0); without it they wait "
+    + "until the person next writes. The rigs skill's writes-and-scope.md (\"When you are Codex\") says what it adds and writes. "
+    + "A yes to the team's writes isn't a yes to it: their answer decides, and don't add it without one.";
+}
+
+function readTextOrNull(path: string): string | null {
+  try { return readFileSync(path, "utf8"); } catch { return null; }
 }
 
 function readDoc(path: string, text: string): Doc | null {

@@ -52,6 +52,8 @@ export interface Node {
   /** #3416 (3): the seat's status line throttle in seconds (spec `statusline_throttle`, `rig seat set-statusline-throttle`);
    *  null/absent = none. */
   statuslineThrottle?: number | null;
+  /** #3871: a Claude seat's Remote Control at startup (spec `claude_remote_control`); null/absent = Claude decides. */
+  claudeRemoteControl?: boolean | null;
   /** OPR.0.7.0.7: the seat's explicit effort choice (rig seat set-effort); null = none. */
   effortChoice?: string | null;
   /** Explicit native account-home selection; a path only, not credential data. */
@@ -1419,6 +1421,8 @@ export interface LegacyRigSpecNode {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   cwd?: string;
   surfaceHint?: string;
   workspace?: string;
@@ -1551,6 +1555,8 @@ export interface RigSpecPodMember {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   /** #3395: the seat pool this member is the model of (`pool:`), stored on its node; `null` is `pool: {}`, which
    *  clears a stored block on re-apply; absent leaves it unchanged. */
   pool?: import("./seat-pool-spec.js").SeatPoolSpec | null;

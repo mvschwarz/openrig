@@ -47,7 +47,7 @@ With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the
 the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
 hooks" alone didn't cover the workspace trust or the MCP servers: name them before you start, and don't describe that
 yes as covering them. OpenRig's reply to your next `rig queue create` or `rig queue update` from this conversation (a close, note or
-park included) says what it actually changed there: tell them; a handover's reply doesn't carry it.
+park included) says what it actually changed there: tell them. When a config it changed has no entry for the optional openrig plugin, that reply also asks you, from Codex, to offer it, unless you already have; a handover's reply doesn't carry it.
 No such line isn't evidence that nothing changed: the record is held in the running daemon until the first queue write
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.

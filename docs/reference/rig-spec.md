@@ -1366,7 +1366,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `summary` | string | no | — | Pod description. |
 | `continuity_policy` | ContinuityPolicy | no | — | Pod-level continuity/restore policy, validated and stored with the pod (see "Continuity Policy"). |
 | `startup` | StartupBlock | no | — | Pod-level startup files and actions. Applied to all members in this pod via the startup layering model. |
-| `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start). A member's own value, including an explicit `false`, wins. See [Queue-driven cold start](#queue-driven-cold-start). |
+| `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start), also for a member added to the pod later (`rig add`, `rig grow`, `rig fork`), including the first member of a pod declared with no members. It is read from the seats' launch recipes, so a member added to a rig with no seats yet takes no pod default. A member's own value, including an explicit `false`, wins. A seat pool's agents never cold-start. See [Queue-driven cold start](#queue-driven-cold-start). |
 | `members` | Member[] | yes | — | The pod's members. It must be an array; validation doesn't refuse an empty one. |
 | `edges` | PodLocalEdge[] | no | `[]` | Edges between members within this pod. Must use unqualified member IDs (not `pod.member`). |
 
@@ -1400,6 +1400,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `launch_wrapper` | string[] | no | — | Local `pi`, `omp-tui`, `codex`, `claude-code` and community-harness members; runner presets must declare wrapper support. Literal argument prefix applied to the native executable and its arguments on fresh launch, relaunch, rebuild, resume, fork, restore and handover; `[]` explicitly clears a stored wrapper when re-applying an authored spec, while omitting the key leaves an existing seat's stored choice unchanged. See [Launch wrapper](#launch-wrapper-runtime-pi-and-codex). |
 | `process_limits` | map | no | — | Linux/systemd hosts only, opt-in for this seat, each key on its own. `{ tasks_max: N }` (an integer from 1 to 4194304) and `{ memory_max: <size> }` (an integer number of bytes, or `<n>K`, `M`, `G` or `T`, base 1024; a whole number of MiB up to 2^53 − 2^20 bytes) put the seat's own processes in a systemd user scope of their own with `TasksMax=N` and `MemoryMax=<bytes>`; both keys together share that one scope. The other seats, the daemon and the terminal server stay outside it. Applies to the seat's new launches; a fresh launch the host can't cap is not started, and a recovery goes ahead with a warning. Any other key (a CPU limit) is refused. `{}` clears the stored limits when re-applying an authored spec, a mapping replaces them whole, and omitting the key leaves them unchanged. Valid on terminal members too. See [Process limits](#process-limits-linuxsystemd). |
 | `statusline_throttle` | integer | no | — | Claude members only, opt-in. Runs OpenRig's context collector from the status line at most once every N seconds (1 to 120); `0` clears a stored throttle when re-applying an authored spec, while omitting the key leaves it unchanged. Also settable with `rig seat set-statusline-throttle`. See [Status line throttle](#status-line-throttle-runtime-claude-code). |
+| `claude_remote_control` | boolean | no | — | Claude members only. Starts Claude Code's Remote Control with this seat (`true`) or keeps it off (`false`), by sending `remoteControlAtStartup` in the seat's own launch settings. Omit it to leave Remote Control to your Claude settings. See [Remote Control per seat](#remote-control-per-seat-runtime-claude-code). |
 | `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored, validated, and acted on by the member's `seat-pool` watchdog job ([Seat pools](seat-pools.md)). Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
 | `permission_policy` | string | no | — | Member-level permission policy; overrides the rig's. Not valid on terminal members. |
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
@@ -1934,6 +1935,36 @@ members:
   launch, or the fresh branch of a restore) writes the spec's `statusline_throttle` again over a later
   `rig seat set-statusline-throttle`, as it does for `process_limits`; change the spec too to keep the new value
   there.
+
+### Remote Control per seat (`runtime: claude-code`)
+
+Claude Code's Remote Control lists a session on claude.ai and in the Claude app. If your user settings turn it on with
+`remoteControlAtStartup: true`, every Claude seat in a rig starts with it. `claude_remote_control` sets it per seat:
+
+```yaml
+members:
+  - id: lead
+    agent_ref: local:agents/lead
+    profile: default
+    runtime: claude-code
+    claude_remote_control: true
+  - id: impl
+    agent_ref: local:agents/impl
+    profile: default
+    runtime: claude-code
+    claude_remote_control: false
+```
+
+- OpenRig puts `remoteControlAtStartup` into the seat's own `--settings` value, next to its other launch settings. It
+  writes no settings file, and other seats and your own sessions in the same folder are unaffected.
+- Leave the key out and OpenRig sends nothing, so Claude decides from your settings as it does today.
+- Claude Code 2.1.334 takes the value from managed (policy) settings first, then `--settings`, then your user
+  settings. A `false` in the project's `.claude/settings.json` or `.claude/settings.local.json` still turns Remote
+  Control off, even for a seat set to `true`. A `true` in those files is ignored.
+- A seat that logs in with a subscription token (`claude_token`) can't use Remote Control at all.
+- It takes effect at the seat's next launch, resume or restore. A relaunch that reuses the running process's own launch
+  settings keeps the value it started with. `rig export` and `rig fork` carry the stored value. Applying a spec that
+  leaves the key out clears a stored value.
 
 ### Seat pool (`pool`)
 
