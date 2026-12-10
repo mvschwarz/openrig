@@ -97,6 +97,9 @@ export interface StagedLaunch {
   /** Target materials (seat storage, projection, pre-launch files), before the harness starts; returns notes. */
   prepare: (binding: NodeBinding, adapter: RuntimeAdapter) => Promise<string[]>;
   binding?: Partial<Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "runtimeSwitchFrom" | "runtimeSwitchAllow" | "claudeForkFrom" | "accountHome" | "accountToken">>;
+  /** #4719: the successor's first turn, composed from prepare's notes. A community harness whose preset declares
+   *  first_input gets it at launch (OPENRIG_FIRST_INPUT); other runtimes never call it. */
+  firstInputText?: (notes: string[]) => string;
 }
 
 export type SuccessorLaunchResult =
@@ -480,7 +483,7 @@ export class SuccessorSessionLauncher {
     staged: Omit<StagedLaunch, "canonicalSession">;
     forkSource?: ForkSource;
     stagingEnv?: Record<string, string>;
-  }): Promise<{ ok: true; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; launchResultFile?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
+  }): Promise<{ ok: true; firstInput?: FirstInputPassed; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; launchResultFile?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
       resumeProvenance?: "launcher" | "passed";
       recheckReady?: () => Promise<ReadinessResult>;
       finishFork?: (committed?: NodeBinding) => void;
@@ -633,11 +636,14 @@ export class SuccessorSessionLauncher {
 
     let launch: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>;
     try {
+      const passesFirstInput = !forkSource && adapter instanceof CommunityHarnessRuntimeAdapter && adapter.firstInput();
+      // #4719: a staged switch's handover goes in at launch, not typed into a harness that may still be starting.
+      const launchInput = !passesFirstInput ? undefined : staged ? staged.firstInputText?.(notes ?? []) : firstInputText;
       launch = await adapter.launchHarness(binding, {
         name: staged?.canonicalSession ?? tmuxSession,
         ...(!staged || forkSource ? { inPlace: true } : {}),
-        ...(forkSource ? { forkSource } : {
-          ...(!staged && adapter instanceof CommunityHarnessRuntimeAdapter && adapter.firstInput() && firstInputText !== undefined ? { firstInputText } : {}) }),
+        ...(forkSource ? { forkSource } : {}),
+        ...(launchInput !== undefined ? { firstInputText: launchInput } : {}),
       });
     } catch (err) {
       return { ok: false, code: "successor_launch_failed", message: `Successor harness launch threw: ${err instanceof Error ? err.message : String(err)}` };
