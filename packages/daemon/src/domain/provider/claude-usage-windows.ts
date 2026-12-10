@@ -99,7 +99,13 @@ export function pickClaudeWindows(samples: ClaudeWindowSample[], now: string): P
   const picks: Pick[] = [];
   for (const { window, durationMins } of WINDOWS) {
     const forWindow = samples.filter((s) => s.window === window)
-      .sort((a, b) => Date.parse(b.sampledAt) - Date.parse(a.sampledAt) || a.seatSession.localeCompare(b.seatSession));
+      .sort((a, b) => {
+        // A future-skewed or unreadable time must not hide a usable seat's reading.
+        const aUsable = usageFreshness(a.sampledAt, now, null).freshness !== "unavailable";
+        const bUsable = usageFreshness(b.sampledAt, now, null).freshness !== "unavailable";
+        if (aUsable !== bUsable) return aUsable ? -1 : 1;
+        return Date.parse(b.sampledAt) - Date.parse(a.sampledAt) || a.seatSession.localeCompare(b.seatSession);
+      });
     const freshest = forWindow[0];
     if (!freshest) continue;
     const disagreeing = forWindow.slice(1)

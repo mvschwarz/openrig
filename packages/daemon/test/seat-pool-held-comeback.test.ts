@@ -5,9 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { stringify as stringifyYaml } from "yaml";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -23,10 +21,7 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, seatPoolCanReceive, seatPoolRoom } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
-import {
-  makeSeatPoolExecutor, readSeatPoolAgents, readSeatPoolHold, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolComebackDeps,
-  type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop, type SeatPoolDrainEffects,
-} from "../src/domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolAgents, readSeatPoolHold, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolComebackDeps, type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop, type SeatPoolDrainEffects } from "../src/domain/seat-pool-executor.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { PodRigInstantiator } from "../src/domain/rigspec-instantiator.js";
@@ -43,6 +38,7 @@ import type { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): a comeback that ends without proof that the agent runs holds its slot, and is never repeated. Each
 // test composes the executor and an engine that has the seat-pool policy (the job is unarmed in the daemon) over a real
@@ -67,8 +63,7 @@ afterEach(() => {
 });
 
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 

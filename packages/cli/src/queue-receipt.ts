@@ -1,5 +1,6 @@
 import { ConfigStore } from "./config-store.js";
-import { shellQuote, shellWord } from "./cross-host-executor.js";
+import { shellWord } from "./cross-host-executor.js";
+import { queueRecoveryCommand, quoteQueueRecoveryValue } from "./queue-recovery-command.js";
 
 /**
  * Slice 15 (OPR.0.7.0.15) P1 — the short receipt a queue WRITE prints when the
@@ -63,7 +64,7 @@ const STARTS_WAKE: ReadonlySet<WriteVerb> = new Set(["create", "handoff", "hando
 const ALWAYS = ["qitemId", "state", "destinationSession", "sourceSession", "tsCreated", "tsUpdated", "priority", "summary",
   "tags", "pickup", "lastNudgeResult", "lastNudgeAttempt"] as const;
 const WHEN_SET = ["tier", "blockedOn", "closureReason", "closureTarget", "closureRequiredAt", "claimedAt", "handedOffTo",
-  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "persisted", "delivery"] as const;
+  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "persisted", "delivery", "senderQitemId"] as const;
 const SHOWN_WAITING = ["blocker", "nextBackstop"] as const;
 const ROW_KEYS_CONSUMED_ELSEWHERE = new Set<string>(["body", "waiting"]);
 
@@ -72,8 +73,8 @@ const isRow = (v: unknown): v is Row => typeof v === "object" && v !== null && !
 
 function showCommand(id: string, remoteHost?: string): string {
   return remoteHost
-    ? `rig queue show ${shellQuote(id)} --host ${shellQuote(remoteHost)} --full --json`
-    : `rig queue show ${shellQuote(id)} --full --json`;
+    ? `rig queue show ${quoteQueueRecoveryValue(id)} --host ${quoteQueueRecoveryValue(remoteHost)} --full --json`
+    : queueRecoveryCommand(id);
 }
 
 /** A note written with `--host` gets its `note_without_wake` advice from that host's daemon, whose commands reach the
@@ -186,6 +187,9 @@ export interface WriteReceipt {
   text: string;
 }
 
+export const QUEUE_BLOCK_REMINDER_COMMAND =
+  "rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>";
+
 function backstopLine(b: unknown): string | null {
   if (!isRow(b)) return null;
   const parts = [`backstop: ${str(b.mechanism) ?? "unknown"}`];
@@ -223,7 +227,10 @@ function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false
   if (r.closureReason || r.closureTarget) lines.push(`  closure: ${String(r.closureReason ?? "none")}${r.closureTarget ? ` → ${String(r.closureTarget)}` : ""}`);
   if (r.handedOffTo) lines.push(`  handed off to ${String(r.handedOffTo)}`);
   if (r.handedOffFrom) lines.push(`  handed off from ${String(r.handedOffFrom)}`);
-  if (r.expiresAt) lines.push(`  expires ${String(r.expiresAt)}`);
+  if (r.expiresAt) {
+    lines.push(`  expiry date (informational) ${String(r.expiresAt)}`);
+    lines.push(`  For a reminder, use ${QUEUE_BLOCK_REMINDER_COMMAND}`);
+  }
   if (isRow(r.parkWarning)) lines.push("  park: not confirmed");
   else if (parked) lines.push(parkConfirmed ? "  park: confirmed" : "  park: not confirmed");
   if (isRow(r.wake)) {

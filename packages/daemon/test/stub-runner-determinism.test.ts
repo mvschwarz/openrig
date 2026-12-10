@@ -87,11 +87,14 @@ describe("stub-runner FULL determinism pin (PRD §5, R3)", () => {
     expect(dirname(marker.outputDir)).toBe(join(dir, "packets"));
     // Normalize the per-run temp path so the clock-derived content compares byte-equal.
     const paneNorm = pane.split(dir).join("<DIR>");
+    const packetName = String(marker.outputDir).split("/").pop() ?? "";
+    expect(packetName).toMatch(/^det-fixed-2021-06-06T06-06-06-000Z-.+$/);
     return {
       pane: paneNorm,
       events: sink.filter((c) => c.run === run).map((c) => c.body),
       markerCreatedAt: marker.createdAt,
-      outStamp: String(marker.outputDir).split("/").pop() ?? "",
+      // Packet allocation is exclusive; its opaque suffix is not a stub clock stamp.
+      outStamp: packetName.slice(0, packetName.lastIndexOf("-")),
     };
   }
 

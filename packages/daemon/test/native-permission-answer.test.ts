@@ -15,9 +15,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -33,6 +30,7 @@ import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { nativeAskHoldsPrompt } from "../src/domain/runner-permissions.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const require = createRequire(import.meta.url);
 const relay = require("../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs") as {
@@ -55,8 +53,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 function fixture(options: { owner?: string | null; people?: string[]; decider?: string | null; stopping?: Promise<void> } = {}) {
   const people = { ok: true as const, entities: (options.people ?? ["mike"]).map(person) };
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   cleanups.push(() => db.close());
   const bus = new EventBus(db);
   const rigs = new RigRepository(db);
@@ -108,7 +105,8 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
   const submit = async (overrides: Record<string, unknown> = {}, action: Record<string, unknown> = {}) => {
     const invocation = `invocation-${++invocations}`;
     const tool = String(action.tool ?? "Bash"), input = action.input ?? COMMAND, agent = (action.agent as string | null | undefined) ?? null;
-    return post("/api/activity/permission-requests", { sessionName: SEAT, nodeId: node.id, generation: generation(), runtime: "claude-code",
+    return post("/api/activity/permission-requests", { sessionName: SEAT, nodeId: node.id,
+      generation: "generation" in overrides ? overrides.generation : generation(), runtime: "claude-code",
       nativeHook: "claude-code", nativeRef: CONVERSATION, turnId: invocation, requestId: invocation, holdSeconds: hook.WINDOW_SECONDS,
       action: { tool, input, agent, callFingerprint: relay.claudeToolCallFingerprint(CONVERSATION, agent, tool, input) },
       toolCall: { title: tool, kind: tool }, options: NATIVE_OPTIONS, occurredAt: new Date().toISOString(), ...overrides });
@@ -720,6 +718,29 @@ describe("a late, concurrent or stale answer stays what it is", () => {
     expect((await f.decide(askId, "allow", DECIDER)).body).toMatchObject({ state: "stale", native: { unchanged: true } });
     // The old occupant's hook can't open a new one.
     expect(await f.submit({ generation: before })).toMatchObject({ status: 409, body: { code: "stale_generation" } });
+  });
+
+  // #4405 round 6: with the install token, a registered generation isn't called stale while the current one is unknown.
+  it("answers a registered generation 503 while the seat's current generation is unknown, and asks nothing", async () => {
+    const f = fixture();
+    const generation = f.generation();
+    const mark = (unknown: 0 | 1) => f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = ? WHERE node_id = ?").run(unknown, f.node.id);
+    mark(1);
+    expect(await f.submit({ generation })).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(f.asks()).toHaveLength(0);
+    expect(await f.submit({ generation: "11111111-1111-4111-8111-111111111111" })) // unregistered: stale_generation, as before
+      .toMatchObject({ status: 409, body: { code: "stale_generation" } });
+    mark(0);
+    expect(askIdOf(await f.submit({ generation }))).toMatch(/^qitem-/);
+  });
+
+  it("after a real failed mint, the predecessor's generation is answered 503, not stale_generation", async () => {
+    const f = fixture();
+    const before = f.generation();
+    f.db.exec("CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;");
+    f.relaunch();
+    expect(await f.submit({ generation: before })).toMatchObject({ status: 503, body: { code: "generation_resolver_error" } });
+    expect(f.asks()).toHaveLength(0);
   });
 
   it("lets the first answer win when two surfaces answer, and tells the second one it was already answered", async () => {

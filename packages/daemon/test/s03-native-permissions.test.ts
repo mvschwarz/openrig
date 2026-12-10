@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -38,7 +39,7 @@ function fakeManaged(modes: readonly string[] | null): ClaudeManagedLaunch {
 const opened: Database.Database[] = [];
 afterEach(() => { for (const db of opened.splice(0)) if (db.open) db.close(); vi.unstubAllEnvs(); });
 function fixture(runtime = "codex", file = ":memory:") {
-  const db = new Database(file); opened.push(db); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+  const db = createDb(file); opened.push(db); migrate(db, ALL_MIGRATIONS);
   const rigRepo = new RigRepository(db); const rig = rigRepo.createRig("permissions");
   const node = rigRepo.addNode(rig.id, "dev.owner", { runtime, cwd: "/inert/project" });
   const sibling = rigRepo.addNode(rig.id, "dev.sibling", { runtime, cwd: "/inert/project" });
@@ -103,7 +104,7 @@ describe("S03 future native permission selections (offline; no native effect cla
   it("persists selection across DB reopen, applies explicit precedence and rejects runtime drift", async () => {
     const file = join(tmpdir(), `s03-${randomUUID()}.sqlite`); const f = fixture("codex", file);
     await f.service.setPermissions(input("full_bypass")); f.db.close();
-    const db = new Database(file); opened.push(db); const store = new NativePermissionStore(db);
+    const db = createDb(file); opened.push(db); const store = new NativePermissionStore(db);
     expect(store.apply({ ...binding(f.node.id), launchPosture: "floor" }, "codex").launchPosture).toBe("full_bypass");
     expect(() => store.apply(binding(f.node.id), "claude-code")).toThrow(/runtime changed/);
   });
@@ -172,7 +173,7 @@ describe("S03 future native permission selections (offline; no native effect cla
       claudeResume: { canResume: () => runtime === "claude-code", resume }, codexResume: { canResume: () => runtime === "codex", resume } };
     await (RestoreOrchestrator.prototype as any).attemptResume.call(ctx, f.node.id, "seat", runtime === "codex" ? "codex_id" : "claude_id", "original", "/inert", null, "model", "floor");
     expect(resume).toHaveBeenCalledWith(...(runtime === "codex"
-      ? ["seat", "codex_id", "original", "/inert", null, "full_bypass", "model"]
+      ? ["seat", "codex_id", "original", "/inert", null, "full_bypass", "model", ...Array(9).fill(undefined), f.node.id]
       : ["seat", "claude_id", "original", "/inert", "floor", "model", "auto", f.node.id, undefined, undefined, undefined, undefined, undefined, undefined, memberRules,
         ...Array(6).fill(undefined), f.registry.currentOccupantTenure(f.node.id)!.generationUuid]));
   });

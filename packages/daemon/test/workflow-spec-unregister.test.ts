@@ -8,15 +8,13 @@ import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { scanWorkflowSpecs } from "../src/domain/spec-library-workflow-scanner.js";
 import { workflowRoutes } from "../src/routes/workflow.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const spec = (id: string, version: string) => `workflow:
   id: ${id}
@@ -59,8 +57,7 @@ describe("POST /api/workflow/specs/unregister (#2635)", () => {
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-1', 'rig')`).run();
     const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });

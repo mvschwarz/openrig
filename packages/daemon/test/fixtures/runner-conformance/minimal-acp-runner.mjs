@@ -14,8 +14,12 @@
 // prompt without waiting on its accepted post, so it can die before the late report arrives.
 // --interrupt-delay <ms> keeps it another way too: it handles a Ctrl-C <ms> late, as a runner whose event loop is busy
 // does, and still sends session/cancel if the turn is open by then.
+// --notify-delay <ms> keeps it another way too: a refusal's Notification/permission_prompt goes out <ms> late, holding the
+// posts behind it, as a slow request does. The agent has its refusal at once.
+// --accepted-delay <ms> keeps it another way too: each UserPromptSubmit/accepted goes out <ms> late, holding the posts
+// behind it. The agent gets the prompt without waiting on that post, so the turn goes on while it's late.
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 
 const argv = process.argv.slice(2);
@@ -27,6 +31,8 @@ const withdrawAfterStop = argv.includes("--withdraw-after-stop");
 const readRetries = argv.includes("--read-retries") ? Number(argv[argv.indexOf("--read-retries") + 1]) : 0;
 const startupIdleMs = argv.includes("--startup-idle") ? Number(argv[argv.indexOf("--startup-idle") + 1]) : null;
 const interruptDelayMs = argv.includes("--interrupt-delay") ? Number(argv[argv.indexOf("--interrupt-delay") + 1]) : 0;
+const notifyDelayMs = argv.includes("--notify-delay") ? Number(argv[argv.indexOf("--notify-delay") + 1]) : 0;
+const acceptedDelayMs = argv.includes("--accepted-delay") ? Number(argv[argv.indexOf("--accepted-delay") + 1]) : 0;
 // --beat: the optional working beat (section 4). While a turn is open and nothing waits on a person, post active/liveness
 // every 10 s with livenessSeconds 30; after delivering an answer to an ask OpenRig opened, post active/permission_resolved
 // first. Breaks: beat-after-stop, beat-during-ask, no-resolve, beat-time-backwards (each beat says it happened 15 s
@@ -68,10 +74,14 @@ function post(hookEvent, subtype, extra = {}) {
   }));
   return posting;
 }
+// Written whole, as the shipped example runners write it: a reader (OpenRig reads the record once, the check polls it)
+// never sees an empty or half-written file.
 const record = (fields) => {
   if (!env.OPENRIG_LAUNCH_RESULT) return;
-  writeFileSync(env.OPENRIG_LAUNCH_RESULT, JSON.stringify({ format: 1, attempt: env.OPENRIG_LAUNCH_ATTEMPT, harness: name,
+  const temp = `${env.OPENRIG_LAUNCH_RESULT}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify({ format: 1, attempt: env.OPENRIG_LAUNCH_ATTEMPT, harness: name,
     producer: "minimal-acp-runner test double", ...fields }));
+  renameSync(temp, env.OPENRIG_LAUNCH_RESULT);
 };
 const show = (text) => process.stdout.write(`${text}\r\n`);
 // One JSON request to OpenRig with the hook token: { status, body }, or status 0 when it couldn't be reached.
@@ -173,7 +183,9 @@ const NOT_CURRENT = new Set(["stale_generation", "activity_grant_wrong_seat", "a
   ...(breaks.has("cancel-on-revoked") ? ["activity_grant_revoked"] : [])]);
 let live = null;
 const refuse = (id) => answer(id, { result: { outcome: { outcome: "cancelled" } } });
-const select = (id, optionId) => answer(id, { result: { outcome: { outcome: "selected", optionId } } });
+// With --break no-end-after-answer, a turn whose ask got an option ends without posting its Stop.
+let answeredTurn = 0;
+const select = (id, optionId) => { answeredTurn = turn; return answer(id, { result: { outcome: { outcome: "selected", optionId } } }); };
 const allowOf = (options) => {
   const kinds = breaks.has("prefer-always") ? ["allow_always", "allow_once"] : ["allow_once", "allow_always"];
   for (const kind of kinds) { const option = options.find((o) => o.kind === kind); if (option) return option; }
@@ -182,7 +194,17 @@ const allowOf = (options) => {
 async function onPermission(msg) {
   const { toolCall, options } = msg.params;
   if (!breaks.has("silent-permission")) show(`permission asked: ${toolCall?.title}`);
-  const refuseAndHold = () => { refuse(msg.id); attention = true; void post("Notification", "permission_prompt"); };
+  const refuseAndHold = () => {
+    refuse(msg.id); attention = true;
+    // stop-before-late-notification: the late notification goes out on its own timer, so the turn's Stop (which this
+    // break also posts while holding attention) arrives first.
+    if (notifyDelayMs && breaks.has("stop-before-late-notification")) {
+      setTimeout(() => { void post("Notification", "permission_prompt"); }, notifyDelayMs);
+      return;
+    }
+    if (notifyDelayMs) holdNextPostMs = notifyDelayMs;
+    void post("Notification", "permission_prompt");
+  };
   const permit = () => { const allow = allowOf(options); if (allow) select(msg.id, allow.optionId); else refuseAndHold(); };
   if (breaks.has("no-submit")) { refuseAndHold(); return; }
   const askedInTurn = turn;
@@ -292,8 +314,10 @@ async function prompt(text) {
     const late = turn;
     setTimeout(() => { if (beatTurn === late && !attention) void post("active", "liveness", { turnId: String(late), livenessSeconds: 30 }); }, 17_000).unref();
   }
+  if (acceptedDelayMs) holdNextPostMs = acceptedDelayMs;
   const accepted = post("UserPromptSubmit", "accepted", { turnId: String(turn), occurredAt: acceptedAt });
-  if (startupIdleMs === null) await accepted; // with --startup-idle, the agent doesn't wait on the post, as in dsh's runner
+  // With --startup-idle or --accepted-delay, the agent doesn't wait on the post, as in dsh's runner.
+  if (startupIdleMs === null && !acceptedDelayMs) await accepted;
   const res = await call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
   await withdrawLive("turn_ended");
   if (!breaks.has("beat-after-stop")) beatTurn = null;
@@ -301,7 +325,8 @@ async function prompt(text) {
     if (!breaks.has("no-error-post")) await post("Notification", "runtime_error");
   } else {
     const reason = breaks.has("cancelled-always") && cancelSent ? "cancelled" : res.result.stopReason;
-    if ((!attention || breaks.has("stop-while-attention")) && !stoppedEarly) await post("Stop", reason);
+    const answered = breaks.has("no-end-after-answer") && answeredTurn === turn;
+    if ((!attention || breaks.has("stop-while-attention") || breaks.has("stop-before-late-notification")) && !stoppedEarly && !answered) await post("Stop", reason);
   }
   if (deferredWithdraw) {
     const { askId, reason } = deferredWithdraw;

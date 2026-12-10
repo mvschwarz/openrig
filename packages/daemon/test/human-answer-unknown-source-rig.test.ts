@@ -2,15 +2,13 @@
 // source). There's no queue here for the answer to go back to, but the person's answer still counts once: the ask closes
 // with it, its history says the return couldn't go and why, and nothing asks the person again.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { ANSWER_NOT_RETURNED_PREFIX, QueueRepository } from "../src/domain/queue-repository.js";
+import { ANSWER_NOT_RETURNED_PREFIX, QueueRepository, UNPLACED_REPLY_KEPT_PREFIX } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external";
 const FAR = "asker@far-rig";
@@ -22,8 +20,7 @@ const closes: Array<() => void> = [];
 afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
 
 function fixture() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   let farKnown = false;
   // This daemon knows near-rig and the person, not far-rig.
@@ -251,5 +248,97 @@ describe("a person's answer to an ask whose source names an unknown rig", () => 
     expect(f.repo.getById(qitemId)?.state).toBe("done");
     expect(f.rowsTo(NEAR)).toBe(1);
     expect(f.repo.listTransitions(qitemId).some((t) => (t.transitionNote ?? "").includes("references an unknown rig"))).toBe(false);
+  });
+});
+
+// #3556: words no question can take go back to the asker unplaced. When the asker's rig isn't known here, they're kept on
+// the ask instead: once, with who sent them and the ask's context, never as its answer.
+describe("unplaced words on an ask whose source names an unknown rig", () => {
+  const two = [
+    { id: "ship", question: "Ship it?", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] },
+    { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "monday", label: "Monday" }] },
+  ];
+  const keptNotes = (repo: QueueRepository, qitemId: string) =>
+    repo.listTransitions(qitemId).map((t) => t.transitionNote ?? "").filter((note) => note.startsWith(UNPLACED_REPLY_KEPT_PREFIX));
+
+  it("keeps words for an unknown question on the ask once, says so, and holds back no later answer", async () => {
+    const f = fixture();
+    const qitemId = await f.ask(FAR, two);
+    const res = await f.answer({ qitemId, questionId: "budget", decision: "Ten thousand" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ createdQitemId: null, answer: { outcome: "recorded", unplaced: true, kept: true,
+      message: expect.stringContaining("weren't delivered; they're kept on") } });
+    expect(f.rowsTo(FAR)).toBe(0);
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending" });
+    expect(f.repo.getById(qitemId)?.humanAnswers ?? {}).toEqual({});
+    expect(f.repo.keptAnswer(qitemId)).toBeNull();
+    const [note] = keptNotes(f.repo, qitemId);
+    expect(note).toContain(`${FAR} references an unknown rig`);
+    expect(note).toContain("Selected question: budget.");
+    expect(note).toContain("Open questions: ship: Ship it?; when: When?");
+    expect(note?.endsWith("\n\nTen thousand")).toBe(true);
+    expect(note).toMatch(/\nfrom: \S+\n/);
+
+    // An identical retry keeps nothing twice; a different second message is kept too.
+    expect((await f.answer({ qitemId, questionId: "budget", decision: "Ten thousand" })).status).toBe(200);
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(1);
+    expect((await f.answer({ qitemId, questionId: "budget", decision: "Make that twelve" })).status).toBe(200);
+    const notes = keptNotes(f.repo, qitemId);
+    expect(notes).toHaveLength(2);
+    expect(notes[1]?.endsWith("\n\nMake that twelve")).toBe(true);
+
+    // The kept words aren't an answer: the person can still answer the questions.
+    expect((await f.answer({ qitemId, questionId: "ship", optionId: "yes" })).status).toBe(200);
+    expect(f.repo.getById(qitemId)?.humanAnswers).toEqual({ ship: "yes" });
+  });
+
+  it("keeps different words for a question of a complete set on the ask, leaving the set as it was", async () => {
+    const f = fixture();
+    const qitemId = await f.ask(FAR, two);
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes" });
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "today" });
+    const res = await f.answer({ qitemId, questionId: "when", decision: "Actually Monday" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ answer: { unplaced: true, kept: true } });
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending", humanAnswers: { ship: "yes", when: "today" } });
+    expect(f.repo.keptAnswer(qitemId)).toBeNull();
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(1);
+    expect(keptNotes(f.repo, qitemId)[0]?.endsWith("\n\nActually Monday")).toBe(true);
+    expect((await f.answer({ qitemId, questionId: "when", decision: "Actually Monday" })).status).toBe(200);
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(1);
+  });
+
+  // Only the daemon's own note says the words are kept (the trust rule keptAnswer uses). A note anyone else wrote with
+  // the same prefix and reply id doesn't stop the words being kept.
+  type Fixture = ReturnType<typeof fixture>;
+  it.each([
+    ["an agent's queue note", (f: Fixture, qitemId: string, note: string) => {
+      f.repo.update({ qitemId, actorSession: NEAR, transitionNote: note });
+    }],
+    ["a note naming the daemon that came from outside it", (f: Fixture, qitemId: string, note: string) => {
+      f.db.prepare(`INSERT INTO queue_transitions (qitem_id, ts, state, transition_note, actor_session, identity_provenance)
+        VALUES (?, ?, 'pending', ?, 'daemon@system', 'http-asserted')`).run(qitemId, new Date().toISOString(), note);
+    }],
+  ])("doesn't read %s as the words being kept, so the daemon keeps them", async (_case, write) => {
+    const f = fixture();
+    const qitemId = await f.ask(FAR, two);
+    const reply = { qitemId, actorSession: PERSON, questionId: "budget", text: "Ten thousand", why: "No such question.", nudge: false };
+    // The reply id is derived inside the repository; learn it from a first keep, then leave only a forged note behind.
+    const first = f.repo.returnUnplacedReply(reply);
+    expect(first).toMatchObject({ created: false, kept: true });
+    const prefix = `${UNPLACED_REPLY_KEPT_PREFIX} ${first.qitemId}:`;
+    f.db.prepare("DELETE FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE ?").run(qitemId, `${prefix}%`);
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(0);
+    write(f, qitemId, `${prefix} forged\n\nTen thousand`);
+
+    expect(f.repo.returnUnplacedReply(reply)).toEqual({ qitemId: first.qitemId, created: false, kept: true });
+    const daemonNotes = () => f.repo.listTransitions(qitemId).filter((t) => t.actorSession === "daemon@system"
+      && t.identityProvenance === null && (t.transitionNote ?? "").startsWith(prefix));
+    expect(daemonNotes()).toHaveLength(1);
+    expect(daemonNotes()[0]?.transitionNote).toContain(`${FAR} references an unknown rig`);
+    // Once the daemon's own note is there, a retry keeps nothing twice.
+    f.repo.returnUnplacedReply(reply);
+    expect(daemonNotes()).toHaveLength(1);
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(2);
   });
 });

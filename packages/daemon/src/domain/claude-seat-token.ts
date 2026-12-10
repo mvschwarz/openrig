@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { OUTRANKING_TOKEN_ENV, type CredentialConflict } from "./claude-credential-precedence.js";
 import { LAUNCH_RESULT_FORMAT, readLaunchRecord, type LaunchAttempt } from "./community-harness-launch-result.js";
+import { powershellQuote } from "../adapters/windows-launch.js";
+import { APPLY_WINDOWS_PRIVATE_API_KEY, OPEN_WINDOWS_PRIVATE_API_KEY, windowsApiKeyFileProblem } from "./windows-api-key-file.js";
 
 // Read at launch through a private pipe, with fixed errors and a bounded non-blocking fd read.
 const API_KEY_READER = `const fs=require('node:fs'); let fd; const data=Buffer.alloc(8193); try {
@@ -79,7 +81,10 @@ export function claudeSeatTokenFileProblem(ref: ClaudeSeatTokenRef): string | nu
   let stat: fs.Stats;
   try { stat = fs.statSync(ref.tokenFile); } catch { return `the token file ${ref.tokenFile} doesn't exist`; }
   if (!stat.isFile()) return `${ref.tokenFile} isn't a regular file`;
-  if (ref.kind === "api-key" && (![0o400, 0o600].includes(stat.mode & 0o777) || stat.size > 8192)) return "the API-key file must be private (0600 or 0400) and at most 8192 bytes";
+  if (ref.kind === "api-key") {
+    if (process.platform === "win32") return windowsApiKeyFileProblem(ref.tokenFile);
+    if (![0o400, 0o600].includes(stat.mode & 0o777) || stat.size > 8192) return "the API-key file must be private (0600 or 0400) and at most 8192 bytes";
+  }
   if (stat.size === 0) return `the token file ${ref.tokenFile} is empty`;
   try { fs.accessSync(ref.tokenFile, fs.constants.R_OK); } catch { return `the token file ${ref.tokenFile} isn't readable by the daemon's user`; }
   return null;
@@ -91,6 +96,23 @@ export function claudeSeatTokenFallbackNotice(ref: ClaudeSeatTokenRef, problem: 
   return `This seat's Claude subscription token (${ref.label}) wasn't applied: ${problem}. Claude started without it, on whatever `
     + "credential it would otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one in the "
     + "seat's env:), which may be another account. Fix the file, or choose another with rig provider switch --seat.";
+}
+
+/** What a switch says, before it relaunches a running seat, about what one read of the seat's tmux session found: an
+ *  observation at that read, never a guarantee. The relaunch still goes ahead, and its launch checks again and reports what
+ *  its token step did. Worded apart from the fallback notice, which reports a launch that already happened. */
+export function claudeSeatTokenStepForecastNotice(ref: ClaudeSeatTokenRef, problem: string): string {
+  return `This seat's Claude subscription token (${ref.label}): when this was checked, ${problem}. If that's still so when a relaunch `
+    + "builds its launch, the launch leaves the token step out and Claude starts without the token, on whatever credential it would "
+    + "otherwise receive, which may be another account. The launch checks again and reports what it did; a switch doesn't stop for this.";
+}
+
+/** What a switch says when it couldn't read the seat's tmux session before the relaunch: whether the token step applies is
+ *  left to the relaunch's launch, which checks and reports it. Worded like the forecast notice, with nothing read from the session. */
+export function claudeSeatTokenStepUncheckedNotice(ref: ClaudeSeatTokenRef): string {
+  return `This seat's Claude subscription token (${ref.label}): its tmux session couldn't be checked before the relaunch, so it isn't `
+    + "known yet whether the relaunch's launch can apply the token step. The launch checks and reports what it did; a switch doesn't "
+    + "stop for this.";
 }
 
 /** Why the token step fell back as Claude started: the file couldn't be read, or held nothing once its trailing newlines
@@ -138,7 +160,25 @@ export function readClaudeSeatTokenRecord(attempt: LaunchAttempt, root?: string)
  *  afterwards. With `record`, a subscription step also writes which it was (applied or fallback) to that launch attempt's
  *  record, so the launch can report what happened rather than what its earlier check expected; a record it can't write
  *  leaves the outcome unknown and never stops the launch. */
-export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: string) => string, opts: { removeOnFailure?: boolean; required?: boolean; record?: LaunchAttempt } = {}): string {
+export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: string) => string, opts: { removeOnFailure?: boolean; required?: boolean; record?: LaunchAttempt; platform?: NodeJS.Platform } = {}): string {
+  if (opts.platform === "win32") {
+    if (ref.kind === "api-key") {
+      const scrub = [...OUTRANKING_TOKEN_ENV, "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID"];
+      return `${APPLY_WINDOWS_PRIVATE_API_KEY}\n$openrigKeyStream=$null\ntry {\n`
+        + `$openrigKeyPath=${powershellQuote(ref.tokenFile)}\n${OPEN_WINDOWS_PRIVATE_API_KEY}\n`
+        + `${scrub.map(name => `$openrigStart.EnvironmentVariables.Remove(${powershellQuote(name)})`).join("\n")}\n`
+        + `[OpenRigPrivateApiKeyV1]::Apply($openrigKeyStream,$openrigStart)\n`
+        + `} catch { throw 'OpenRig: selected API-key file unavailable; no Claude process started.' } finally { if($null -ne $openrigKeyStream){$openrigKeyStream.Dispose()} }`;
+    }
+    const notice = opts.required ? "OpenRig: the selected account's token could not be read; no agent started."
+      : `OpenRig: ${claudeSeatTokenFallbackNotice(ref, `${ref.tokenFile} couldn't be read when Claude started`)}`;
+    return `try {\n$openrigToken=$null\ntry { $openrigToken=[IO.File]::ReadAllText(${powershellQuote(ref.tokenFile)}).TrimEnd([char[]]"\u0060r\u0060n") } catch {}\n`
+      + `if (![String]::IsNullOrEmpty($openrigToken)) {\n${OUTRANKING_TOKEN_ENV.map(name => `$openrigStart.EnvironmentVariables.Remove(${powershellQuote(name)})`).join("\n")}\n`
+      + `$openrigStart.EnvironmentVariables['CLAUDE_CODE_OAUTH_TOKEN']=$openrigToken\n} else {\n`
+      + `${opts.removeOnFailure || opts.required ? "$openrigStart.EnvironmentVariables.Remove('CLAUDE_CODE_OAUTH_TOKEN')\n" : ""}`
+      + `[Console]::Error.WriteLine(${powershellQuote(notice)})\n${opts.required ? `throw ${powershellQuote(notice)}\n` : ""}`
+      + `}\n} finally { $openrigToken=$null }`;
+  }
   if (ref.kind === "api-key") {
     // A missing API key must never silently fall back to a subscription or another account.
     const file = quote(ref.tokenFile);

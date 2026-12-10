@@ -6,11 +6,10 @@ import { Hono } from "hono";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { networkRoutes } from "../src/routes/network.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("network bindings", () => {
   let db: Database.Database;
@@ -19,8 +18,7 @@ describe("network bindings", () => {
   let store: NetworkBindingStore;
   let seq = 0;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     home = mkdtempSync(join(tmpdir(), "openrig-network-"));
     store = new NetworkBindingStore(db, home);

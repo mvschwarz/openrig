@@ -10,12 +10,14 @@ import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { mappingDigest } from "../src/domain/queue-transfer-mapping.js";
 import { transferSelection } from "../src/domain/queue-transfer-operation.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
+import { queueTransferBodyDigest } from "../src/domain/queue-transfer-format.js";
 import { AUTHORIZATION_KIND, RECEIPT_KIND, authorizationDigest, parseAuthorization, parseReceipt, rowsDigest } from "../src/domain/queue-transfer-records.js";
 import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { QueueTransitionLog } from "../src/domain/queue-transition-log.js";
 import { QueueWakeRepository } from "../src/domain/queue-wake-repository.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { replayTransfer } from "../src/domain/queue-transfer-recovery.js";
+import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
 
 let source: Database.Database;
 let db: Database.Database;
@@ -172,6 +174,22 @@ it("reports a missing restored erased-ID marker without recreating it", () => {
   expect(db.prepare("SELECT 1 FROM queue_erased_ids").get()).toBeUndefined();
 });
 
+// #3269: an erased-id marker's origin goes with it; an archive from before origins were recorded reads as a NULL origin.
+it("carries an erased-ID marker's origin, and reads an archive without one as a NULL origin", () => {
+  const result = service.activate(stage("done", false, `INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id)
+    VALUES ('qitem-erased', '2', 'erased', 'host-sender'), ('qitem-erased-old', '2', 'erased', NULL)`));
+  if (result?.status !== "activated") throw new Error("expected activation");
+  expect(db.prepare("SELECT qitem_id, origin_host_id FROM queue_erased_ids ORDER BY qitem_id").all()).toEqual([
+    { qitem_id: "qitem-erased", origin_host_id: "host-sender" }, { qitem_id: "qitem-erased-old", origin_host_id: null }]);
+  // The same archive as a build from before 207 would write it: no originHostId on its erased ids, resealed.
+  const { archive } = buildQueueTransfer(source, { kind: "host" });
+  const { digest, ...body } = JSON.parse(archive) as { digest: { value: string }; erasedIds: Array<Record<string, unknown>> };
+  expect(body.erasedIds.map((entry) => entry.originHostId)).toEqual(["host-sender", null]);
+  for (const entry of body.erasedIds) delete entry.originHostId;
+  const older = JSON.stringify({ ...body, digest: { ...digest, value: queueTransferBodyDigest(body as never) } });
+  expect(parseQueueTransfer(older).erasedIdRows.map((row) => row.originHostId ?? null)).toEqual([null, null]);
+});
+
 it.each(["queue_transitions", "queue_transition_wakes", "mission_control_actions"])("reports missing imported %s without rebuilding it", table => {
   const result = service.activate(stage("done", false, `INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session)
     VALUES (50, 'qitem-a', '1', 'blocked', 'a@old');
@@ -185,3 +203,40 @@ it.each(["queue_transitions", "queue_transition_wakes", "mission_control_actions
   expect(replayTransfer(db, result)).toMatchObject({ restore: "incomplete", missingHistory: ["qitem-a"] });
   expect(db.prepare(`SELECT 1 FROM ${table}${where}`).get()).toBeUndefined();
 });
+
+// A queue transfer renumbers a row's transitions, so a delivery record can't depend on a transition number: whether a record counts for a
+// retry is decided from the order of the history, and the same on both hosts however each numbers it.
+{
+  const record = (successor: string, over: Record<string, unknown> = {}) => "cross-host-handoff-kept " + JSON.stringify({ toSession: "dev@rig-b", hostId: "vps-b", successor, late: false, receiver: "entry:vps-b", ...over });
+  const row = (id: number, actor: string, note: string | null, provenance: string | null = null, ts: number = id) => `(${id}, 'qitem-a', '${ts}', 'canceled', '${actor}', ${note === null ? "NULL" : `'${note}'`}, ${provenance === null ? "NULL" : `'${provenance}'`})`;
+  const history = (...rows: string[]) => `INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, transition_note, identity_provenance) VALUES ${rows.join(", ")};`;
+  const counted = (store: Database.Database) => {
+    const repo = new QueueRepository(store, new EventBus(store));
+    return repo.keptHandoffRecords(repo.getById("qitem-a")!).map((r) => r.successorId);
+  };
+  const FALLBACK = "system:queue-fallback";
+  const DAEMON = REPLY_TO_CHOICE_ACTOR;
+  const CASES: Array<[string, string, string[]]> = [
+    ["a record with no redirect counts", history(row(10, "a@old", null), row(11, DAEMON, record("qitem-xh-1"))), ["qitem-xh-1"]],
+    ["a redirect after a record ends it", history(row(10, "a@old", null), row(11, DAEMON, record("qitem-xh-1")), row(12, FALLBACK, null)), []],
+    ["a record after a redirect, from a forward that began before it, doesn't count", history(row(10, "a@old", null), row(11, FALLBACK, null), row(12, DAEMON, record("qitem-xh-2", { late: true }))), []],
+    ["a record written after a redirect, by a forward that began after it, counts", history(row(10, "a@old", null), row(11, FALLBACK, null), row(12, DAEMON, record("qitem-xh-3"))), ["qitem-xh-3"]],
+    ["a redirect after a record, though its time is earlier (a clock that stepped back), still ends it", history(row(10, "a@old", null), row(11, DAEMON, record("qitem-xh-1"), null, 50), row(12, FALLBACK, null, null, 20)), []],
+    ["a record after a redirect, though its time is earlier, is still after it", history(row(10, "a@old", null), row(11, FALLBACK, null, null, 50), row(12, DAEMON, record("qitem-xh-3"), null, 20)), ["qitem-xh-3"]],
+    ["records either side of a redirect: only the one after counts", history(row(10, DAEMON, record("qitem-xh-1")), row(11, FALLBACK, null), row(12, DAEMON, record("qitem-xh-3"))), ["qitem-xh-3"]],
+  ];
+
+  it.each(CASES)("%s: the same on the source host and, whatever the target's numbering, on the host it is transferred to", (_name, rows, expected) => {
+    // The target already has transitions, so every imported one is renumbered.
+    db.exec(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body) VALUES ('qitem-z', '1', '1', 'z@old', 'z@old', 'done', 'other');
+      INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session) VALUES (900, 'qitem-z', '1', 'done', 'z@old'), (901, 'qitem-z', '2', 'done', 'z@old'), (902, 'qitem-z', '3', 'done', 'z@old');`);
+    const input = stage("canceled", false, rows);
+    service.activate(input);
+    const sourceIds = (source.prepare("SELECT transition_id AS id FROM queue_transitions WHERE qitem_id = 'qitem-a' ORDER BY transition_id").all() as Array<{ id: number }>).map((r) => r.id);
+    const targetIds = (db.prepare("SELECT transition_id AS id FROM queue_transitions WHERE qitem_id = 'qitem-a' ORDER BY transition_id").all() as Array<{ id: number }>).map((r) => r.id);
+    expect(targetIds.length).toBeGreaterThanOrEqual(sourceIds.length);
+    expect(targetIds.every((id) => !sourceIds.includes(id))).toBe(true);
+    expect(counted(source)).toEqual(expected);
+    expect(counted(db)).toEqual(expected);
+  });
+}

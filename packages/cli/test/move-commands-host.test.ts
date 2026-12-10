@@ -1,7 +1,8 @@
-// Slice 18 — `--codex-home` and `--host` on the commands that move a Codex home: `rig auth status|list|switch` and
+// Slice 18 — `--codex-home` and `--host` on the commands that move a Codex home: `rig auth status|list|save|switch` and
 // `rig seat restart`. `--host` runs the same rig command on another registered machine over its SSH entry, as the
 // calling seat; only that argv goes out, and the remote command's own output and status come back.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -84,6 +85,63 @@ describe("rig auth --codex-home", () => {
   });
 });
 
+describe("rig auth save --codex-home (#3628)", () => {
+  const login = (dir: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify({ auth_mode: "chatgpt" }), { mode: 0o600 });
+  };
+
+  it("saves the named home's active login there, naming the home and the user, and whether it replaced a profile", async () => {
+    const other = path.join(home, "seat-home");
+    login(other);
+    const first = await auth(["save", "codex-2", "--codex-home", other]);
+    expect(first.code).toBeUndefined();
+    expect(first.out).toContain(`codex_home: ${other}`);
+    expect(first.out).toContain(`user: ${os.userInfo().username}`);
+    expect(first.out).toContain("saved_profile: codex-2");
+    expect(first.out).toContain("replaced_profile: no");
+    expect(fs.readFileSync(path.join(other, "auth-profiles", "codex-2.json"), "utf8")).toBe(JSON.stringify({ auth_mode: "chatgpt" }));
+    // The default home (CODEX_HOME) is untouched.
+    expect(fs.existsSync(path.join(home, "default"))).toBe(false);
+    // Today's save replaces a profile of the same name, and now says so.
+    fs.writeFileSync(path.join(other, "auth.json"), JSON.stringify({ auth_mode: "apikey" }), { mode: 0o600 });
+    const again = await auth(["save", "codex-2", "--codex-home", other]);
+    expect(again.out).toContain("replaced_profile: yes");
+    expect(fs.readFileSync(path.join(other, "auth-profiles", "codex-2.json"), "utf8")).toBe(JSON.stringify({ auth_mode: "apikey" }));
+    expect(ran).toEqual([]);
+  });
+
+  it("a home whose login is kept in the keyring is named as such, and nothing is saved", async () => {
+    const keyring = path.join(home, "keyring-home");
+    fs.mkdirSync(keyring, { recursive: true });
+    fs.writeFileSync(path.join(keyring, "config.toml"), 'model = "o3"\ncli_auth_credentials_store = "keyring"\n');
+    const res = await auth(["save", "codex-2", "--codex-home", keyring]);
+    expect(res.code).toBe(1);
+    expect(res.err).toContain(`not_configured (no auth.json in ${keyring}, whose config.toml sets cli_auth_credentials_store = "keyring"`);
+    expect(fs.existsSync(path.join(keyring, "auth-profiles"))).toBe(false);
+    // A file-store home with no login is the plain reason, as before: no config, or one that names the file store.
+    const plain = await auth(["save", "codex-2", "--codex-home", path.join(home, "empty")]);
+    expect(plain.err).toBe("rig auth: not_configured");
+    const fileStore = path.join(home, "file-home");
+    fs.mkdirSync(fileStore, { recursive: true });
+    fs.writeFileSync(path.join(fileStore, "config.toml"), 'cli_auth_credentials_store = "file"\n');
+    expect((await auth(["save", "codex-2", "--codex-home", fileStore])).err).toBe("rig auth: not_configured");
+  });
+
+  it("a relative home is printed and acted on as resolved, here or (over SSH) from the entry's login folder", async () => {
+    const cwd = process.cwd();
+    try {
+      process.chdir(home);
+      login(path.join(home, "rel-home"));
+      const res = await auth(["save", "codex-2", "--codex-home", "rel-home"]);
+      const resolved = path.join(fs.realpathSync(home), "rel-home");
+      expect(res.out).toContain(`codex_home: ${resolved}`);
+      expect(res.out).toContain(`profile_path: ${path.join(resolved, "auth-profiles", "codex-2.json")}`);
+      expect((await auth(["status", "--codex-home", "rel-home"])).out).toContain(`codex_home: ${resolved}`);
+    } finally { process.chdir(cwd); }
+  });
+});
+
 describe("rig auth --host", () => {
   it("runs the same switch on that machine's SSH entry, as this seat, with the exact home, and passes its output on", async () => {
     const res = await auth(["switch", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
@@ -100,6 +158,70 @@ describe("rig auth --host", () => {
       ["rig", "auth", "status", "--runtime", "codex"],
       ["rig", "auth", "list", "--runtime", "codex", "--codex-home", "/srv/codex"],
     ]);
+  });
+
+  it("save runs on that machine with the exact home, and passes its lines on", async () => {
+    reply = { ok: true, failedStep: "none", stdout: "codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: no\n", stderr: "", remoteExitCode: 0 };
+    const res = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
+    expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "save", "codex-2", "--runtime", "codex", "--codex-home", "/home/ubuntu/.codex"] }]);
+    expect(res.out).toBe("codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: no");
+    expect(res.err).toBe("[via host=box-ssh (box.local)]");
+    expect(res.code).toBeUndefined();
+  });
+
+  it("save without a home runs there with none named, so that machine resolves its own default; this machine's home never goes", async () => {
+    reply = { ok: true, failedStep: "none", stdout: "codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: yes\n", stderr: "", remoteExitCode: 0 };
+    const res = await auth(["save", "codex-2", "--host", "box-ssh"]);
+    expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "save", "codex-2", "--runtime", "codex"] }]);
+    expect(ran[0]!.argv.join(" ")).not.toContain(path.join(home, "default"));
+    // The home, the user and whether it replaced a profile come back as that machine reported them.
+    expect(res.out).toBe("codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: yes");
+    expect(res.err).toBe("[via host=box-ssh (box.local)]");
+    expect(res.code).toBeUndefined();
+  });
+
+  it("a lost connection during a save is an unknown outcome, with a read to run that names only what was given", async () => {
+    const lostReply: CrossHostResult = { ok: false, failedStep: "ssh-unreachable", sshStderr: "Connection to box.local closed by remote host." };
+    reply = lostReply;
+    const named = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
+    expect(named.code).toBe(1);
+    expect(named.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth save ran there is unknown");
+    expect(named.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home /home/ubuntu/.codex\nIt lists the profile names in that home");
+    const unnamed = await auth(["save", "codex-2", "--host", "box-ssh"]);
+    expect(unnamed.code).toBe(1);
+    expect(unnamed.err).toContain("Check before repeating it:\nrig auth list --host box-ssh\nIt lists the profile names in that home");
+    const spaced = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/srv/codex homes/a"]);
+    expect(spaced.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home '/srv/codex homes/a'\n");
+    // A literal ~ stays literal: left bare, the person's own shell would expand it to their home when they paste it.
+    const tilde = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "~/codex"]);
+    expect(tilde.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home '~/codex'\n");
+    const quote = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/srv/it's"]);
+    expect(quote.err).toContain("Check before repeating it:\nrig auth list --host box-ssh --codex-home '/srv/it'\\''s'\n");
+    for (const res of [named, unnamed, spaced, tilde, quote]) {
+      expect(res.err).not.toContain("undefined");
+      // It doesn't call a repeat safe: the login may have changed, and a repeat replaces the profile.
+      expect(res.err).not.toContain("so it's safe");
+      expect(res.err).toContain("doesn't show whether this save ran, replaced a profile, or which login it holds");
+      expect(res.err).toContain("which may have changed since");
+    }
+    // The read it names survives a paste and is one this CLI runs: a POSIX shell parses the printed words as a person's
+    // shell would (quotes, spaces, ~), and the CLI sends the same list to the same machine for the same home.
+    const cases: Array<[string, string[]]> = [
+      [named.err, ["--codex-home", "/home/ubuntu/.codex"]], [unnamed.err, []], [spaced.err, ["--codex-home", "/srv/codex homes/a"]],
+      [tilde.err, ["--codex-home", "~/codex"]], [quote.err, ["--codex-home", "/srv/it's"]],
+    ];
+    for (const [err, home] of cases) {
+      const printed = /Check before repeating it:\n(rig auth list [^\n]+)/.exec(err)![1]!;
+      const words = execFileSync("sh", ["-c", `for w in ${printed}; do printf '%s\\0' "$w"; done`], {
+        env: { PATH: process.env.PATH, HOME: "/home/person" }, encoding: "utf8",
+      }).split("\0").slice(0, -1);
+      expect(words.slice(0, 3)).toEqual(["rig", "auth", "list"]);
+      ran = [];
+      reply = { ok: true, failedStep: "none", stdout: "codex-2\n", stderr: "", remoteExitCode: 0 };
+      const read = await auth(words.slice(2));
+      expect(read.code).toBeUndefined();
+      expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "list", "--runtime", "codex", ...home] }]);
+    }
   });
 
   it("refuses a remote switch that doesn't name the home, and runs nothing", async () => {
@@ -139,7 +261,7 @@ describe("rig auth --host", () => {
     const lost = await auth(["switch", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
     expect(lost.code).toBe(1);
     expect(lost.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth switch ran there is unknown");
-    expect(lost.err).toContain("Check before repeating it: rig auth status --host box-ssh --codex-home /home/ubuntu/.codex");
+    expect(lost.err).toContain("Check before repeating it:\nrig auth status --host box-ssh --codex-home /home/ubuntu/.codex");
     const read = await auth(["status", "--host", "box-ssh"]);
     expect(read.err).toContain("ssh to host=box-ssh (target=box.local) failed");
     expect(read.err).not.toContain("remote-outcome-unknown");
@@ -211,5 +333,22 @@ describe("the origin's host id, as rig send reads it", () => {
     await capture(() => authCommand({ env: { HOME: home, OPENRIG_SESSION_NAME: SEAT, OPENRIG_URL: "http://host-b.example:7433" }, host: production })
       .parseAsync(["status", "--host", "box-ssh"], { from: "user" }));
     expect(ran.at(-1)?.origin).toBe(`${SEAT}@host-local`);
+  });
+});
+
+describe("#4321 pasteable auth checks", () => {
+  it.each([["save", "list"], ["switch", "status"]])("%s names literal shell arguments without the retry explanation", async (verb, readVerb) => {
+    const hostId = "box's place";
+    const codexHome = "/srv/codex homes/alice's";
+    const registry = { ok: true as const, registry: { hosts: [{ id: hostId, transport: "ssh", target: "box.local" }] as HostEntry[] } };
+    reply = { ok: false, failedStep: "ssh-unreachable", sshStderr: "connection lost" };
+    const res = await capture(() => authCommand({ env: { HOME: home }, host: { ...host, hostRegistryLoader: () => registry } })
+      .parseAsync([verb, "work", "--host", hostId, "--codex-home", codexHome], { from: "user" }));
+    expect(res.code).toBe(1);
+    const command = res.err.split("\n").find((line) => line.startsWith("rig auth "));
+    expect(command).toBeDefined();
+    const argv = execFileSync("sh", ["-c", "set -- " + command + "; printf '%s\\n' \"$@\""], { encoding: "utf8" }).trimEnd().split("\n");
+    expect(argv).toEqual(["rig", "auth", readVerb, "--host", hostId, "--codex-home", codexHome]);
+    expect(res.err).toContain(verb === "save" ? "which may have changed since" : "same saved profile");
   });
 });

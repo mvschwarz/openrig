@@ -1,7 +1,7 @@
 // OPR.0.3.4.11 — launchNodeSubset tests: managed partial restore for held seats.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync, execSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,12 +19,14 @@ import { NativePermissionStore } from "../src/domain/native-permission-store.js"
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { createFullTestDb } from "./helpers/test-app.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
+import { recordStopBeforeStart } from "../src/domain/seat-stop-before-start.js";
+import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { CommunityHarnessRuntimeAdapter, withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function makeTmux(overrides?: Partial<Record<string, (...args: unknown[]) => unknown>>) {
   return {
@@ -68,6 +70,8 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
   let orchestrator: RestoreOrchestrator;
   let processes: NativeProcessRow[];
   let listProcesses: ReturnType<typeof vi.fn<() => Promise<NativeProcessRow[]>>>;
+  /** The OS's file for each pid, as the injected OS read reports it (default: none named). */
+  let osFiles: Map<number, string>;
 
   beforeEach(() => { setup(createFullTestDb()); });
 
@@ -79,16 +83,21 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     snapshotRepo = new SnapshotRepository(db);
     tmux = makeTmux();
     processes = [];
+    osFiles = new Map();
     listProcesses = vi.fn(async () => processes);
     const checkpointStore = new CheckpointStore(db);
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
-    const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux as any });
+    const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux as any, listProcesses: listProcesses as any });
     orchestrator = new RestoreOrchestrator({
       db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
       checkpointStore, nodeLauncher, tmuxAdapter: tmux as any,
       claudeResume: new ClaudeResumeAdapter(tmux as any),
       codexResume: new CodexResumeAdapter(tmux as any),
       listProcesses,
+      readExecutablePaths: async (pids) => new Map(pids.flatMap((pid) => osFiles.has(pid) ? [[pid, osFiles.get(pid)!] as [number, string]] : [])),
+      // The fixture's pids are made up: the OS's real process at one (under a test runner, often the runner itself)
+      // must not be read as the fixture's Claude, so no launch is readable and the listed command line is used.
+      readProcessLaunch: async () => null,
     });
   }
 
@@ -130,6 +139,98 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     const snap = snapshotRepo.createSnapshot(rigId, "manual", data);
     return snap.id;
   }
+
+  it("#4408 R1 missing context and no adapter keeps the existing shell behavior", async () => {
+    const { rigId, nodeIds } = seedPodAwareRig();
+    const nodeId = nodeIds[0]!;
+    const snapshotId = seedSnapshot(rigId, nodeIds);
+    tmux.killSession.mockResolvedValue({ ok: true } as never);
+    const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters: {} });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect.soft(result.launched![0]).toMatchObject({ status: "attention_required", stage: "harness_not_started",
+      error: "Harness not started: no startup context for dev.driver." });
+    expect.soft(tmux.killSession).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT status, startup_status FROM sessions WHERE node_id = ?").all(nodeId))
+      .toEqual([{ status: "running", startup_status: "attention_required" }]);
+    expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxSession).toBe("dev-driver@test-rig");
+  });
+
+
+  it("#4047 B missing adapter retires its real private tmux shell", async () => {
+    const socket = `missing-adapter-${process.pid}`;
+    const presets = fs.mkdtempSync(path.join(os.tmpdir(), "missing-community-"));
+    const real = new TmuxAdapter(async command => execSync(command, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }),
+      undefined, undefined, ["-L", socket]);
+    const { rigId, nodeIds } = seedPodAwareRig();
+    const nodeId = nodeIds[0]!;
+    db.prepare("UPDATE nodes SET runtime = 'missing-community-harness' WHERE id = ?").run(nodeId);
+    const snapshotId = seedSnapshot(rigId, nodeIds, { [nodeId]: emptyStartupContext("missing-community-harness") });
+    const data = JSON.parse((db.prepare("SELECT data FROM snapshots WHERE id = ?").get(snapshotId) as { data: string }).data);
+    data.nodes[0].runtime = "missing-community-harness";
+    data.sessions[0].communityHarness = "missing-community-harness";
+    db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(data), snapshotId);
+    const sibling = "unrelated-sibling";
+    execFileSync("tmux", ["-L", socket, "new-session", "-d", "-s", sibling]);
+    tmux.createSession.mockImplementation(async (name: string) => {
+      execFileSync("tmux", ["-L", socket, "new-session", "-d", "-s", name]);
+      return { ok: true };
+    });
+    tmux.killSession.mockImplementation(async (name: string) => real.killSession(name) as never);
+    try {
+      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters: withCommunityHarnessResolver({}, { tmux: tmux as any, presetsDir: () => presets }) });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect.soft(result.launched![0]).toMatchObject({ status: "attention_required", stage: "harness_rolled_back" });
+      expect.soft(await real.hasSession("dev-driver@test-rig")).toBe(false);
+      expect(await real.hasSession(sibling)).toBe(true);
+      expect.soft(db.prepare("SELECT count(*) AS n FROM sessions WHERE node_id = ? AND status = 'running'").get(nodeId)).toEqual({ n: 0 });
+      expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
+    } finally {
+      try { execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" }); } catch { /* already absent */ }
+      fs.rmSync(presets, { recursive: true, force: true });
+    }
+  });
+
+
+  it.each(["confirmed", "refused", "thrown"] as const)("#4047 B missing adapter cleanup (%s)", async stop => {
+    const { rigId, nodeIds } = seedPodAwareRig();
+    const nodeId = nodeIds[0]!;
+    db.prepare("UPDATE nodes SET runtime = 'synth-harness' WHERE id = ?").run(nodeId);
+    const snapshotId = seedSnapshot(rigId, nodeIds, { [nodeId]: emptyStartupContext("synth-harness") });
+    const data = JSON.parse((db.prepare("SELECT data FROM snapshots WHERE id = ?").get(snapshotId) as { data: string }).data);
+    data.nodes[0].runtime = "synth-harness";
+    data.sessions[0].communityHarness = "synth-harness";
+    db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(data), snapshotId);
+    tmux.killSession.mockImplementation(async () => {
+      if (stop === "thrown") throw new Error("fixture stop unavailable");
+      return { ok: stop === "confirmed" } as never;
+    });
+    const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters: {} });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const seat = result.launched![0]!;
+    expect(seat.status).toBe("attention_required");
+    expect(seat.error).toContain("no synth-harness runtime adapter");
+    expect(tmux.createSession).toHaveBeenCalledOnce();
+    expect(tmux.killSession).toHaveBeenCalledWith("dev-driver@test-rig");
+    const rows = db.prepare("SELECT status, agent_app FROM sessions WHERE node_id = ?").all(nodeId);
+    if (stop === "confirmed") {
+      expect(seat).toMatchObject({ stage: "harness_rolled_back" });
+      expect(seat.error).toContain("rolled back");
+      expect(rows).toEqual([{ status: "superseded", agent_app: "synth-harness" }]);
+      expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
+    } else {
+      expect(seat.error).toContain("couldn't be confirmed stopped");
+      expect(seat.stage).toBe("harness_not_started");
+      expect(rows).toEqual([{ status: "running", agent_app: "synth-harness" }]);
+      expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxSession).toBe("dev-driver@test-rig");
+    }
+    const failure = db.prepare("SELECT payload FROM events WHERE node_id = ? AND type = 'node.startup_failed' ORDER BY seq DESC LIMIT 1")
+      .get(nodeId) as { payload: string };
+    expect(JSON.parse(failure.payload)).toMatchObject({ stage: "harness_not_started", error: expect.stringContaining("no synth-harness runtime adapter") });
+  });
+
 
   it.each([
     ["codex", "claude-code"],
@@ -178,6 +279,58 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     const result = await orchestrator.launchNodeSubset("nonexistent", ["dev.driver"]);
     expect(result.ok).toBe(false);
     expect(result.code).toBe("rig_not_found");
+  });
+
+  // #4527: a seat stopped before it ever started still resumes as usual, so a conversation it did start, in whatever home,
+  // resumes. The launch only lets it fall back to fresh on its runtime's own "no such conversation" report
+  // (startup-orchestrator.test.ts covers that decision); nothing here reads a home or a record.
+  describe("#4527 a seat stopped before it ever started", () => {
+    /** The driver seat: the id a launch assigned it (on its session row), and the two records. */
+    function seedSeat(seat: { started?: boolean; stopped?: boolean }) {
+      const { rigId, nodeIds } = seedPodAwareRig();
+      seedSnapshot(rigId, nodeIds);
+      const session = sessionRegistry.registerSession(nodeIds[0]!, "dev-driver@test-rig");
+      sessionRegistry.updateResumeToken(session.id, "claude_id", "assigned-id");
+      sessionRegistry.updateStatus(session.id, "exited");
+      if (seat.stopped !== false) expect(recordStopBeforeStart(db, nodeIds[0]!, "held at the trust prompt", "operator")).not.toBeNull();
+      if (seat.started) db.prepare("INSERT INTO seats_started (node_id) VALUES (?)").run(nodeIds[0]);
+      const restore = vi.spyOn(orchestrator as any, "restoreNodeWithCompensation")
+        .mockImplementation(async (entry: any) => ({ nodeId: entry.node.id, logicalId: entry.node.logicalId, status: "resumed" }));
+      return { rigId, nodeIds, restore };
+    }
+    const optsOf = (restore: { mock: { calls: unknown[][] } }, call = 0) =>
+      restore.mock.calls[call]![4] as { freshLogicalIds?: string[]; freshOnMissingConversation?: boolean };
+
+    it("resumes as usual, and may start fresh only on its runtime's own missing-conversation report (the original case)", async () => {
+      const { rigId, restore } = seedSeat({});
+      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
+      expect(optsOf(restore)).toMatchObject({ freshOnMissingConversation: true });
+      expect(optsOf(restore).freshLogicalIds).toBeUndefined();
+      // Nothing is said before the outcome: the restore reports a fresh start once it happened.
+      expect((result.warnings ?? []).filter(w => w.includes("started fresh"))).toEqual([]);
+    });
+
+    it.each([
+      ["it started once", { started: true }],
+      ["no stop is on record (as a rig brought from another machine)", { stopped: false }],
+    ] as const)("keeps today's launch when %s", async (_case, seat) => {
+      const { rigId, restore } = seedSeat(seat);
+      await orchestrator.launchNodeSubset(rigId, ["dev.driver"]);
+      expect(optsOf(restore).freshOnMissingConversation).toBeUndefined();
+    });
+
+    it("launches as recorded and reports it when the start records can't be read, and still launches the next seat", async () => {
+      const { rigId, restore } = seedSeat({});
+      const prepare = db.prepare.bind(db);
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("FROM seats_started WHERE node_id")) throw new Error("database disk image is malformed");
+        return prepare(sql);
+      }) as unknown as typeof db.prepare);
+      const result = await orchestrator.launchNodeSubset(rigId, ["dev.driver", "dev.guard"]);
+      expect(restore).toHaveBeenCalledTimes(2);
+      expect([optsOf(restore, 0).freshOnMissingConversation, optsOf(restore, 1).freshOnMissingConversation]).toEqual([undefined, undefined]);
+      expect(result.warnings).toContain("dev.driver: couldn't read whether it ever started (database disk image is malformed), so it's launched as recorded.");
+    });
   });
 
   it("returns no_usable_snapshot when no snapshot exists", async () => {
@@ -492,6 +645,107 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       }
     });
 
+  // Saved sessions for the seat, listed newest first; the selection is read from the newest one by id, not by position.
+  it.each<{ name: string; harnesses: (string | undefined)[]; started: boolean; mode?: "resolved" | "selected" | "drained" | "stopped" | "shuffled" }>([
+    { name: "its only saved session names the harness", harnesses: ["synth-harness"], started: true },
+    { name: "its newest saved session names the harness", harnesses: ["synth-harness", "other-harness"], started: true },
+    { name: "its newest saved session names another harness", harnesses: ["other-harness", "synth-harness"], started: false },
+    { name: "its newest saved session names no harness", harnesses: [undefined, "synth-harness"], started: false },
+    { name: "the newest saved row is last rather than first in the snapshot", harnesses: ["synth-harness", "other-harness"], started: true, mode: "shuffled" },
+    { name: "a resolved occupant overrides a newer mismatched row", harnesses: ["other-harness", "synth-harness"], started: true, mode: "resolved" },
+    { name: "a resolved occupant without a harness does not borrow the newest selection", harnesses: ["synth-harness", undefined], started: false, mode: "resolved" },
+    { name: "explicit history overrides a newer mismatched row", harnesses: ["other-harness", "synth-harness"], started: true, mode: "selected" },
+    { name: "explicit history without a harness does not borrow the newest selection", harnesses: ["synth-harness", undefined], started: false, mode: "selected" },
+    { name: "a sibling community pool agent is drained", harnesses: ["synth-harness"], started: true, mode: "drained" },
+    { name: "a sibling community seat was stopped before its first start", harnesses: ["synth-harness"], started: true, mode: "stopped" },
+  ])("#4047 a launch-only community seat the snapshot saw detached, when $name", async ({ harnesses, started, mode }) => {
+    const saved = process.env["OPENRIG_HOME"];
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "subset-community-"));
+    const spies = (["project", "deliverStartup", "launchHarness", "checkReady"] as const)
+      .map((method) => vi.spyOn(CommunityHarnessRuntimeAdapter.prototype, method));
+    try {
+      process.env["OPENRIG_HOME"] = home;
+      const presets = path.join(home, "community-harnesses");
+      fs.mkdirSync(presets);
+      fs.writeFileSync(path.join(presets, "synth-harness.yaml"),
+        "format: 1\nname: synth-harness\ncommand: synth-launch\nmaintainer: Example\nlimits: []\nfirst_input: true\n");
+      spies[0]!.mockResolvedValue({ projected: [], skipped: [], failed: [] } as never);
+      spies[1]!.mockResolvedValue({ delivered: 0, failed: [] } as never);
+      spies[2]!.mockResolvedValue({ ok: true } as never);
+      spies[3]!.mockResolvedValue({ ready: true } as never);
+      const { rigId, nodeIds } = seedPodAwareRig();
+      db.prepare("UPDATE nodes SET runtime = 'synth-harness' WHERE id = ?").run(nodeIds[0]);
+      const snapshotId = seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("synth-harness") });
+      const data = JSON.parse((db.prepare("SELECT data FROM snapshots WHERE id = ?").get(snapshotId) as { data: string }).data);
+      data.nodes[0].runtime = "synth-harness";
+      // Captured after a reboot: the seat's session was detached, so the snapshot records no occupant for it.
+      const template = data.sessions[0];
+      data.sessions.splice(0, 1, ...harnesses.map((communityHarness, i) => ({
+        ...template, id: `sess-0-${harnesses.length - i}`, status: "detached", communityHarness, resumeType: null, restorePolicy: "resume_if_possible",
+      })));
+      data.activeOccupantsByNode = { [nodeIds[0]!]: { kind: "absent" }, [nodeIds[1]!]: { kind: "absent" } };
+      if (mode === "shuffled") data.sessions.splice(0, 2, ...data.sessions.slice(0, 2).reverse());
+      const history = data.sessions[1];
+      if (mode === "resolved" || mode === "selected") {
+        db.prepare("UPDATE nodes SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(nodeIds[0]);
+        history.restorePolicy = "relaunch_fresh";
+        if (mode === "resolved") {
+          history.status = "running";
+          data.activeOccupantsByNode[nodeIds[0]!] = { kind: "resolved", sessionId: history.id };
+        }
+      }
+      if (mode === "drained" || mode === "stopped") {
+        // Whole-rig restore launches the detached model, while current main's keep-down checks exclude its sibling.
+        db.prepare("UPDATE nodes SET runtime = 'synth-harness' WHERE id = ?").run(nodeIds[1]);
+        data.nodes[1].runtime = "synth-harness";
+        data.nodeStartupContext[nodeIds[1]!] = emptyStartupContext("synth-harness");
+        data.sessions = data.sessions.filter((row: { nodeId: string }) => row.nodeId !== nodeIds[1]);
+        if (mode === "drained") {
+          new SeatPoolSlotsRepository(db).insert({ modelNodeId: nodeIds[0]!, slotNumber: 1, nodeId: nodeIds[1]!, phase: "drained", at: "2026-11-27T00:00:00.000Z" });
+        } else {
+          recordStopBeforeStart(db, nodeIds[1]!, "start later", "person@external");
+        }
+      }
+      db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(data), snapshotId);
+      const adapters = withCommunityHarnessResolver({} as Record<string, RuntimeAdapter>, { tmux: tmux as any, presetsDir: () => presets });
+
+      const result = mode === "drained" || mode === "stopped"
+        ? await orchestrator.restore(snapshotId, { adapters })
+        : mode === "selected"
+          ? await orchestrator.launchSingleNode(rigId, "dev.driver", { snapshotId, adapters, selectedHistory: {
+            nodeId: nodeIds[0]!, historySessionId: history.id, beforeEffect: () => true, beforeRegistration: () => true, beforeNative: () => true,
+          } })
+          : await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const launched = "launched" in result ? result.launched : result.ok && "result" in result ? result.result.nodes : [];
+      if (mode === "drained" || mode === "stopped") {
+        expect(result).toMatchObject({ ok: true, result: { keptDown: [{
+          nodeId: nodeIds[1], logicalId: "dev.guard",
+          reason: mode === "drained" ? "drained pool agent, not started" : "stopped before its first start, not started",
+        }] } });
+        expect(launched).toHaveLength(1);
+        expect(tmux.createSession).toHaveBeenCalledOnce();
+        expect(sessionRegistry.getSessionsForRig(rigId).filter(row => row.nodeId === nodeIds[1])).toEqual([]);
+      }
+
+      if (!started) {
+        // Today's fail-closed reading: no adapter for a selection that doesn't match the seat's runtime.
+        expect(launched![0]).toMatchObject({ logicalId: "dev.driver", status: "attention_required" });
+        expect(spies[2]).not.toHaveBeenCalled();
+        return;
+      }
+      expect(launched![0]).toMatchObject({ logicalId: "dev.driver", status: "fresh-primed" });
+      expect(spies[2]).toHaveBeenCalledOnce();
+      // The new session keeps the harness selection, so a later `rig seat launch --fresh` still finds the adapter.
+      const latest = db.prepare("SELECT agent_app FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeIds[0]);
+      expect(latest).toEqual({ agent_app: "synth-harness" });
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it.each(["claude-code", "codex", "pi", "omp"])("reports an exited %s agent without replacing its preserved shell", async (runtime) => {
     const { rigId, nodeIds, session } = seedPreservedShell(runtime);
     const before = sessionRegistry.getBindingForNode(nodeIds[0]!);
@@ -749,6 +1003,106 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       return live;
     }
 
+
+    it("#4047 B missing adapter retires the provisional record without stopping a requested kept pane", async () => {
+      const { rigId, nodeIds } = seedPodAwareRig();
+      const nodeId = nodeIds[0]!;
+      seedSnapshot(rigId, nodeIds, { [nodeId]: emptyStartupContext("claude-code") });
+      const old = liveDriver(rigId, nodeId);
+      const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: {}, keepPane: true });
+      expect(result.launched).toEqual([expect.objectContaining({ status: "attention_required",
+        stage: "harness_rolled_back", error: expect.stringContaining("requested terminal was kept") })]);
+      expect(tmux.killSession).not.toHaveBeenCalled();
+      expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxPane).toBe("%7");
+      const rows = sessionRegistry.getSessionsForRig(rigId).filter(row => row.nodeId === nodeId);
+      expect(rows).toHaveLength(2);
+      expect(rows.every(row => row.status === "superseded")).toBe(true);
+      expect(rows.some(row => row.id !== old.id)).toBe(true);
+    });
+
+    // #888: keep_alive's relaunch of a seat whose agent exited into its shell names the pane its check proved empty. The
+    // takeover goes ahead only while that pane still holds nothing but its idle shell, read before any effect, again before
+    // the pane is held, and inside each of the stop's signals, just before its kill. The plain keepPane takeover (a provider
+    // switch's) is the case below it.
+    describe("#888 keep_alive's relaunch into the pane its agent exited", () => {
+      const startedAt = "Mon Dec  7 06:00:00 2026";
+      const shell = { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "zsh", command: "-zsh", startedAt };
+      const agent = { pid: 4243, ppid: 4242, pgid: 4243, tpgid: 4243, executableName: "claude", command: "claude", startedAt };
+      // The signals that went, as the adapter sends them: its check runs after the pid read and just before the kill, and
+      // true holds the signal back. The pane's shell lives until a signal reaches it.
+      let sent: string[] = [];
+      async function relaunch(rows: () => object[], pane = "%7", onHold?: () => void) {
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        sent = [];
+        Object.assign(tmux, {
+          setRemainOnExit: vi.fn(async () => { onHold?.(); return { ok: true as const }; }),
+          isPaneDead: vi.fn(async () => sent.length > 0),
+          signalPaneProcess: vi.fn(async (target: string, signal: string, check?: (pane: string) => Promise<boolean>) => {
+            if (check && await check(target)) return { ok: false as const, code: "guard_target_changed", message: "held back" };
+            sent.push(signal);
+            return { ok: true as const };
+          }),
+        });
+        listProcesses.mockImplementation(async () => rows() as never);
+        const adapter = readyAdapter("claude-code");
+        const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true, emptyShellPane: pane });
+        return { result, live, adapter, nodeId: nodeIds[0]! };
+      }
+
+      it("takes over a pane that still holds only its shell: the shell is ended with HUP, which an interactive shell exits on", async () => {
+        const { result, adapter } = await relaunch(() => [shell]);
+        expect(result.launched).toEqual([expect.objectContaining({ logicalId: "dev.driver", status: "fresh-primed" })]);
+        expect(sent).toEqual(["HUP"]);
+        expect(adapter.launchHarness).toHaveBeenCalledOnce();
+      });
+
+      it("leaves the pane alone when something starts there while the pane is being held, after the last check before it", async () => {
+        // Every read before setRemainOnExit sees the shell alone; from then on, a child started in it.
+        let held = false;
+        const { result, live, adapter } = await relaunch(() => (held ? [{ ...shell, tpgid: 4243 }, agent] : [shell]), "%7", () => { held = true; });
+        expect(result.launched).toEqual([expect.objectContaining({ status: "failed", nothingStopped: true,
+          error: expect.stringContaining("couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was sent to it") })]);
+        expect(sent).toEqual([]);
+        expect((tmux as any).respawnPane).not.toHaveBeenCalled();
+        expect(adapter.launchHarness).not.toHaveBeenCalled();
+        expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(live.id)).toEqual({ status: "running" });
+      });
+
+      it.each([
+        ["a person started an agent there since the check", () => [{ ...shell, tpgid: 4243 }, agent], "%7"],
+        ["a job is suspended in the shell", () => [shell, { ...agent, tpgid: 4242 }], "%7"],
+        ["the process listing can't be read", () => { throw new Error("ps failed"); }, "%7"],
+        ["the seat's pane isn't the one the check proved", () => [shell], "%8"],
+      ] as const)("leaves the pane alone, before any effect, when %s", async (_case, rows, pane) => {
+        const { result, live, adapter, nodeId } = await relaunch(rows, pane);
+        expect(result.launched).toEqual([expect.objectContaining({ status: "failed", notStarted: true,
+          error: expect.stringContaining("no longer holds only the shell its agent exited into") })]);
+        expect((tmux as any).signalPaneProcess).not.toHaveBeenCalled();
+        expect((tmux as any).setRemainOnExit).not.toHaveBeenCalled();
+        expect((tmux as any).respawnPane).not.toHaveBeenCalled();
+        expect(adapter.launchHarness).not.toHaveBeenCalled();
+        expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(live.id)).toEqual({ status: "running" });
+        expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxPane).toBe("%7");
+      });
+
+      it("leaves the pane alone when something starts there after the first check, just before the stop", async () => {
+        // The first check's two samples see the shell alone; every later read sees a child started in it.
+        let reads = 0;
+        const { result, live, adapter } = await relaunch(() => (++reads <= 2 ? [shell] : [{ ...shell, tpgid: 4243 }, agent]));
+        expect(result.launched).toEqual([expect.objectContaining({ status: "failed", nothingStopped: true,
+          error: expect.stringContaining("couldn't be confirmed to hold only its idle shell (something runs there, or it couldn't be read), so nothing was stopped") })]);
+        expect((tmux as any).signalPaneProcess).not.toHaveBeenCalled();
+        expect((tmux as any).setRemainOnExit).not.toHaveBeenCalled();
+        expect((tmux as any).respawnPane).not.toHaveBeenCalled();
+        expect(adapter.launchHarness).not.toHaveBeenCalled();
+        // The launch's compensation puts the seat's session back as it was.
+        expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(live.id)).toEqual({ status: "running" });
+      });
+    });
+
     it("ends the seat's process in its own pane and starts a shell there, with no new session, then launches it there", async () => {
       const { rigId, nodeIds } = seedPodAwareRig();
       seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
@@ -884,6 +1238,73 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       } finally { fs.rmSync(root, { recursive: true, force: true }); }
     });
 
+    // #3766 (dev-review2's slice 03 must-fix): the kept pane's executable is the running Claude's resolved file, never the
+    // installation's launcher; the launcher is carried forward with it, from the running Claude's own launch record, else
+    // reconstructed from its command line (and labelled so).
+    it.each([true, false])("carries the installation's launcher forward with the kept pane's executable (recorded: %s)", async (recorded) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-launcher-"));
+      try {
+        const executable = path.join(root, "claude");
+        fs.writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        const startedAt = "Fri Oct 9 07:00:00 2026";
+        if (recorded) {
+          sessionRegistry.recordClaudeLaunch(live.id, { pid: 10, startedAt, launcher: "/home/u/.local/bin/claude", launcherHow: "the launch's `claude`, found on its PATH",
+            executable: "/home/u/.local/share/claude/versions/2.1.300", version: "2.1.300", by: "startup", recordedAt: "t" });
+        }
+        tmux.getPanePid.mockResolvedValue(10 as never);
+        processes = [{ pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: `${executable} --session-id original`, executableName: "claude", startedAt }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeExecutable: fs.realpathSync(executable),
+          claudeLauncher: recorded ? { path: "/home/u/.local/bin/claude", how: "the launch's `claude`, found on its PATH", reconstructed: false }
+            : { path: executable, how: expect.stringContaining("reconstructed when the pane was kept"), reconstructed: true } }), expect.anything());
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
+    // dev-review's re-check gap: a record with no launcher (the launch named only its file) has none to carry, and nothing
+    // is reconstructed in its place, though the command line names a link. The re-checks' shared must: a reconstruction
+    // from the plain file the running Claude runs as argv[0] (a Homebrew cask's) has none either.
+    it.each([
+      ["a record with no launcher", "none"],
+      ["a record naming a version file as its launcher (a backstop)", "version"],
+      ["no record, the running plain file as argv[0]", "unrecorded"],
+      // dev-review's gap D: a process listing doesn't name the OS's file (argv[0] and the OS's name are both `claude`), so
+      // the kept pane reads it from the OS, as production does.
+      ["no record, the running plain file as argv[0], its OS file read from the OS", "unrecorded-os-read"],
+    ] as const)("a kept pane carries no launcher: %s", async (_name, recordKind) => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "continuation-launcher-")));
+      try {
+        const cask = path.join(root, "Caskroom", "claude-code", "2.1.300", "claude");
+        fs.mkdirSync(path.dirname(cask), { recursive: true });
+        fs.writeFileSync(cask, "\x7fELF", { mode: 0o755 });
+        const link = path.join(root, "bin", "claude");
+        fs.mkdirSync(path.dirname(link));
+        fs.symlinkSync(cask, link);
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        const startedAt = "Fri Oct 9 07:00:00 2026";
+        if (recordKind !== "unrecorded" && recordKind !== "unrecorded-os-read") {
+          sessionRegistry.recordClaudeLaunch(live.id, { pid: 10, startedAt, launcher: recordKind === "version" ? path.join(root, "versions", "2.1.300") : null,
+            launcherHow: "recorded", executable: cask, version: "2.1.300", by: "startup", recordedAt: "t" });
+        }
+        tmux.getPanePid.mockResolvedValue(10 as never);
+        const named = recordKind === "unrecorded" || recordKind === "unrecorded-os-read" ? cask : link;
+        if (recordKind === "unrecorded-os-read") osFiles.set(10, cask);
+        processes = [{ pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: `${named} --session-id original`, executableName: "claude",
+          ...(recordKind === "unrecorded-os-read" ? {} : { executablePath: cask }), startedAt }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeExecutable: cask }), expect.anything());
+        expect(adapter.launchHarness.mock.calls[0]![0]).not.toHaveProperty("claudeLauncher");
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
     it.skipIf(!["darwin", "linux"].includes(process.platform))("provider takeover captures launch before stopping and passes it transiently to the adapter", async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-capture-"));
       const executable = path.join(root, "claude"), script = path.join(root, "owned-child.cjs");
@@ -962,8 +1383,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     it("the takeover keeps its guarded seat target when another binding retains the same pane id", async () => {
       // The guard's own tables, as a daemon's database has them.
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const { rigId, nodeIds } = seedPodAwareRig();
       seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
@@ -1024,8 +1444,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     function guarded() {
       // The guard's own tables, as a daemon's database has them.
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
       Object.assign(tmux, { deliveryGuard: guard, killSession: vi.fn(async () => ({ ok: true as const })) });
@@ -1168,8 +1587,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
 
     it("a stop recorded while the relaunch waits for the seat's lease wins: the relaunch refuses after taking it", async () => {
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
       Object.assign(tmux, { deliveryGuard: guard });
@@ -1194,8 +1612,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
 
     it("a daemon shutdown that begins while the relaunch waits for the seat's lease wins: it refuses with shutting_down", async () => {
       db.close();
-      const full = createDb();
-      migrate(full, ALL_MIGRATIONS);
+      const full = createAllMigrationsTestDb();
       setup(full);
       const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name));
       Object.assign(tmux, { deliveryGuard: guard });
@@ -1221,8 +1638,13 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     });
 
     it("a daemon shutdown that begins after the lease, while the relaunch prepares, wins: it refuses with shutting_down before any effect", async () => {
-      const { rigId } = fallenKeepAliveDriver();
-      const before = allSessions();
+      const { rigId, fallen } = fallenKeepAliveDriver();
+      // The refusal below comes after the stale state was cleared, and puts it back with each session's own status. Every
+      // status write stamps last_seen_at (SQLite's datetime('now'), whole seconds), so that column alone moves. An old stamp
+      // makes that visible on every run, not only when the run crosses a second.
+      db.prepare("UPDATE sessions SET last_seen_at = '2000-01-01 00:00:00' WHERE id = ?").run(fallen.id);
+      const withoutLastSeen = () => (allSessions() as Array<Record<string, unknown>>).map(({ last_seen_at: _stamp, ...row }) => row);
+      const before = withoutLastSeen();
       const bindingsBefore = db.prepare("SELECT * FROM bindings ORDER BY node_id").all();
       // The gate under the lease and the read before the first effect still hold; shutdown has begun by the time the
       // prepared launch is about to dispatch, its stale state already cleared.
@@ -1234,7 +1656,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       expect(result).toMatchObject({ ok: false, code: "shutting_down" });
       expect(tmux.createSession).not.toHaveBeenCalled();
       expect(adapter.launchHarness).not.toHaveBeenCalled();
-      expect(allSessions()).toEqual(before);
+      expect(withoutLastSeen()).toEqual(before);
       expect(db.prepare("SELECT * FROM bindings ORDER BY node_id").all()).toEqual(bindingsBefore);
     });
 

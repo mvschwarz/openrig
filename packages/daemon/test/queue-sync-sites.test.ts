@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, createLinkedSuccessorLookup } from "../src/domain/queue-repository.js";
 import { configureSyncSiteRecorder, runSyncSiteWhenSlow } from "../src/domain/sync-site-wrap.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The queue's synchronous reads named in the slow-operation log, so an event-loop stall during one is attributed to it.
 // A fake recorder takes every call; the real recorder's slow threshold is pinned in slow-op-recorder.test.ts.
@@ -15,8 +13,7 @@ describe("queue reads named in the slow-operation log", () => {
   const sync: string[] = [];
   const slow: Array<{ site: string; outcome: string }> = [];
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db));
     configureSyncSiteRecorder({
       runSync<T>(site: string, fn: () => T): T { sync.push(site); return fn(); },

@@ -17,7 +17,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { WorkflowProjectorError } from "../src/domain/workflow-projector.js";
 import { WorkflowInstanceStore } from "../src/domain/workflow-instance-store.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // OPR.0.4.6.FAC1 commit 2 — the instance is bound to a rig at
 // instantiation (AC-1; ARCH Q4; migration 052).
@@ -79,8 +79,7 @@ describe("FAC-1 C2: workflow instance bound rig (migration 052)", () => {
   let noTargetSpecPath: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     // Registered rigs: the spec default (factory-a), the override target
     // (factory-b), and the queue-destination rig for worker@rig.
