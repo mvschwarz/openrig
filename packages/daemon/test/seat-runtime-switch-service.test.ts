@@ -42,7 +42,7 @@ import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
-import { SeatRuntimeSwitchService, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
+import { SeatRuntimeSwitchService, runtimeSwitchOwnStepRules, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
@@ -1116,6 +1116,137 @@ profiles:
     } finally {
       if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
     }
+  });
+
+  // An account move within one runtime (to another account home, or back to the configured one) keeps the seat's own permission
+  // choice: a person who chose Manual stays in Manual. Only a change of runtime clears it, since the source runtime's mode means
+  // nothing on another runtime.
+  it.each([
+    ["to another account home", (targetHome: string) => ({ accountHome: targetHome })],
+    ["back to the configured account", () => ({ clearAccountHome: true })],
+  ] as const)("a Claude account move %s keeps the seat's own permission choice", async (_case, move) => {
+    const sourceHome = path.join(home, "claude-api"); fs.mkdirSync(sourceHome);
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', account_home = ?, claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(sourceHome, nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const preview = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", dryRun: true, ...move(targetHome) });
+    expect(preview).toMatchObject({ ok: true, changed: true, permission: { mode: "manual", source: "kept" } });
+    expect(((preview as { dropped?: Array<{ setting: string }> }).dropped ?? []).map((d) => d.setting)).not.toContain("native permission choice");
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", ...move(targetHome) })).toMatchObject({ ok: true, changed: true });
+    expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "manual" }), expect.objectContaining({ name: SEAT }));
+    expect(new NativePermissionStore(db).read(nodeId)).toMatchObject({ runtime: "claude-code", mode: "manual" });
+    // The successor in Manual runs its own switch steps without a prompt: its identity read, the confirmation exactly as
+    // the handover words it, and its queue reads when it takes over. Nothing else is allowed beyond the seat's choice.
+    const id = openSwitch()!.id;
+    const confirmRule = `Bash(rig seat set-runtime ${SEAT} --confirm ${id}:*)`;
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0].runtimeSwitchAllow).toEqual(
+      ["Bash(rig whoami:*)", confirmRule, "Bash(rig queue whoami:*)", "Bash(rig queue list:*)", "Bash(rig queue show:*)"]);
+    const handover = typed.find((t) => t.target.startsWith("openrig-switch-") && t.text.includes("--confirm"))!.text;
+    expect(handover).toContain(`  rig seat set-runtime ${SEAT} --confirm ${id} --note "`);
+  });
+
+  it("a switch to Claude Code with an explicit Manual mode allows the successor's own steps too", async () => {
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), "claude-code": claude } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", permissionMode: "manual", reason: "Try Claude in Manual" }))
+      .toMatchObject({ ok: true, to: "claude-code" });
+    expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "manual",
+      runtimeSwitchAllow: runtimeSwitchOwnStepRules(SEAT, openSwitch()!.id) }), expect.objectContaining({ name: SEAT }));
+  });
+
+  it("the switch's handover leaves out Claude's faint prompt suggestion from the predecessor's screen, which nobody typed", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const screen = (prompt: string) => ["● Appended step-1 to notes.md.", "", "─".repeat(40), prompt, "─".repeat(40), "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    fakeTmux.capturePaneScreen.mockImplementation(async (pane: string, opts?: { escapeSequences?: boolean }) => pane !== "%0" ? "predecessor screen tail"
+      : screen(opts?.escapeSequences ? "\x1b[39m❯ \x1b[2mappend step-2\x1b[0m" : "❯ append step-2"));
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account" })).toMatchObject({ ok: true });
+    const handover = typed.find((t) => t.target.startsWith("openrig-switch-") && t.text.includes("--confirm"))!.text;
+    expect(handover).toContain("● Appended step-1 to notes.md.");
+    expect(handover).not.toContain("append step-2");
+  });
+
+  it("a Codex account move that keeps the seat's mode leaves an envelope recorded while the successor waits", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "floor" }, "the person", "chose the floor");
+    const envelope = { sandbox: "read-only", approval: "on-request" };
+    const svc = service();
+    // While the successor waits to confirm, an operator records a narrower envelope, which replaces the seat's mode as the
+    // setter does. The kept mode isn't a new choice, so the commit leaves that envelope alone.
+    onSleep = () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped()) return;
+      db.prepare("UPDATE nodes SET codex_permissions_json = ? WHERE id = ?").run(JSON.stringify(envelope), nodeId);
+      db.prepare("DELETE FROM node_permission_selections WHERE node_id = ?").run(nodeId);
+      svc.confirm({ seatRef: SEAT, switchId: row.id, note: "carrying on", actorSession: SEAT, generation: row.successor_generation });
+    };
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome })).toMatchObject({ ok: true, changed: true });
+    expect(JSON.parse((db.prepare("SELECT codex_permissions_json j FROM nodes WHERE id = ?").get(nodeId) as { j: string }).j)).toEqual(envelope);
+  });
+
+  it("a Codex successor gets no Claude allow rules", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    const codex = adapter("codex");
+    const codexSvc = service({ runtimeAdapters: { codex, "claude-code": adapter("claude-code") } });
+    successorConfirms(codexSvc);
+    expect(await codexSvc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome })).toMatchObject({ ok: true, to: "codex" });
+    expect(vi.mocked(codex.launchHarness).mock.calls[0]![0].runtimeSwitchAllow).toBeUndefined();
+  });
+
+  it("a successor that stopped at a prompt nobody answered is named as that, with the session it waited in", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const prompt = [
+      "⏺ Bash(cat ~/notes/todo.md)", "", "────────────────────────────────────────", " Bash command", "",
+      "   cat ~/notes/todo.md", "   Read the person's notes", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No, and tell Claude what to do differently (esc)",
+    ].join("\n");
+    fakeTmux.capturePaneScreen.mockImplementation(async (pane: string) => pane === "%5" && handoverTyped() ? prompt : "predecessor screen tail");
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    const staging = openSwitch()!;
+    expect((result as { message: string }).message).toMatch(new RegExp(`didn't confirm the handover within 3 s, so it isn't shown able to carry on\\. `
+      + `It was waiting at a prompt that nobody answered, in tmux session openrig-switch-${staging.id.toLowerCase()}`));
+    expect((result as { message: string }).message).toContain("Do you want to proceed?");
+    // That session closes with the attempt, so the message says so and doesn't offer to attach to it.
+    expect((result as { message: string }).message).toContain(", which belongs to this attempt. On another try, a prompt can be answered while the switch waits");
+    expect((result as { message: string }).message).not.toContain("tmux attach");
+    expect(fakeTmux.killSession).toHaveBeenCalledWith(`openrig-switch-${staging.id.toLowerCase()}`);
+    expect(staging).toMatchObject({ phase: "abandoned", committed_at: null });
+    expect(nodeRow().runtime).toBe("claude-code");
+  });
+
+  it("an explicit permission mode on a Claude account move still replaces the seat's own choice", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    expect(await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, permissionMode: "acceptEdits", reason: "Select account", dryRun: true,
+    })).toMatchObject({ ok: true, permission: { mode: "acceptEdits", source: "explicit" } });
+  });
+
+  it("an explicit inherit on a Claude account move takes member and rig policy and clears the seat's own choice", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, permissionMode: "inherit", reason: "Select account" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, permission: { mode: "inherit", source: "member_or_rig_policy" } });
+    expect((preview as { dropped?: Array<{ setting: string; value: string }> }).dropped).toEqual(
+      expect.arrayContaining([{ setting: "native permission choice", value: "claude-code:manual" }]));
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, changed: true });
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0].permissionMode).not.toBe("manual");
+    expect(new NativePermissionStore(db).read(nodeId)).toBeNull();
   });
 
   it.each([undefined, "none"] as const)("carries retained Claude rules and MCP selection (%s) into the target successor", async claudeMcp => {

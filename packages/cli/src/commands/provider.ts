@@ -767,7 +767,7 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
             console.log(`Settings on ${String(preview.data["to"])}:`);
             for (const [name, setting] of Object.entries(settings)) console.log(`  ${name}: ${setting.value ?? "none"} (${setting.source})`);
             const permission = preview.data["permission"] as { mode: string; source: string } | undefined;
-            if (permission) console.log(`  permissions: ${permission.mode} (${permission.source})`);
+            if (permission) console.log(`  permissions: ${permission.mode} (${permission.source === "kept" ? "the seat's own choice, kept" : permission.source})`);
             const dropped = (preview.data["dropped"] as Array<{ setting: string; value: string }> | undefined) ?? [];
             if (dropped.length) console.log(`Cleared from ${String(preview.data["from"])}: ${dropped.map(choice => `${choice.setting} ${choice.value}`).join("; ")}.`);
             console.log("Costs:");

@@ -123,6 +123,15 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
   return choice.kernelAuthority ? [] : nonInterruptiveArgs(runtime, choice);
 }
 
+/** Adds allow rules to the launch's one --settings value, beside any already there. Native deny and ask rules still win. */
+export function withAllowRules(args: string[], rules: readonly string[] | undefined): string[] {
+  if (!rules?.length) return args;
+  return withSettings(args, settings => {
+    const permissions = (settings.permissions ?? {}) as { allow?: string[] };
+    return { ...settings, permissions: { ...permissions, allow: [...new Set([...(permissions.allow ?? []), ...rules])] } };
+  });
+}
+
 /** Rewrites the launch's one --settings value, or adds it. */
 function withSettings(args: string[], change: (settings: Record<string, unknown>) => Record<string, unknown>): string[] {
   const at = args.indexOf("--settings");

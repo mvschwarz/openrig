@@ -818,6 +818,17 @@ export function promptTextIsFaint(styledPane: string): boolean {
   return text.length > 0 && text.every((cell) => cell.faint);
 }
 
+/** A captured screen without Claude's faint prompt suggestion, which nobody typed: when a styled capture of the same
+ *  screen shows the last prompt line's text all faint, that line keeps only its prompt glyph. Otherwise the plain capture,
+ *  unchanged. For a screen an agent reads as what the person left, such as a handover's captured context. */
+export function screenWithoutPromptSuggestion(plain: string, styled: string | null): string {
+  if (!styled || !promptTextIsFaint(styled)) return plain;
+  const lines = styledLines(styled).map((cells) => cells.map((cell) => cell.ch).join(""));
+  const last = lastPromptLine(lines);
+  lines[last] = /^\s*[❯›]/.exec(lines[last]!)![0];
+  return lines.join("\n");
+}
+
 /** Classifies one Claude capture taken with escape sequences, as a single frame. `suggestion` is set
  *  only when that frame's own draft is its last prompt line and all of that text is faint: it's then
  *  the frame classified as an empty composer. */

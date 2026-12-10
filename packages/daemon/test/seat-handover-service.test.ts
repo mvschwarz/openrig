@@ -1348,6 +1348,21 @@ describe("SeatHandoverService", () => {
     expect(packet).toContain("predecessor screen tail");
   });
 
+  it("the captured predecessor terminal leaves out Claude's faint prompt suggestion, which nobody typed", async () => {
+    seedSeat({ runtime: "codex" });
+    // Claude draws its suggested next prompt faint in the input box; a plain capture can't tell it from typed text.
+    const screen = (prompt: string) => ["● Appended step-1 to notes.md.", "", "─".repeat(40), prompt, "─".repeat(40), "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    capturePaneScreen.mockImplementation(async (_target: string, opts?: { escapeSequences?: boolean }) =>
+      opts?.escapeSequences ? screen("\x1b[39m❯ \x1b[2mappend step-2\x1b[0m") : screen("❯ append step-2"));
+
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh" });
+
+    expect(result.ok).toBe(true);
+    const [, packet] = sendText.mock.calls[0]!;
+    expect(packet).toContain("● Appended step-1 to notes.md.");
+    expect(packet).not.toContain("append step-2");
+  });
+
   it("B16 rework: packet delivery uses the shared paste-then-submit sequencing — a settle sleep BETWEEN send_text and Enter (r2 live: without it the packet sat staged-unsent 46s)", async () => {
     seedSeat({ runtime: "codex" });
     const sleeps: number[] = [];
