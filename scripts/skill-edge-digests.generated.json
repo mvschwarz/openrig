@@ -69,7 +69,7 @@
       "agent-operated-software/SKILL.md": "ec910bf5f631d7f20872786a565a0437a446fa2d5fd8b52b685979978243a6a8",
       "agent-operated-workflows/SKILL.md": "24e54cbfa979999f523516112670618b2926ae5d42c7aa0846c94db214857ea5",
       "applying-a-permission-policy/SKILL.md": "f7bba8d50b10fc8715f40a57bf82677ca9388c6718c8a162833d9c6daf2afdca",
-      "claude-compaction-restore/SKILL.md": "6bdfaa55a42487f559aefd3ea7d70cfbdca743e243c2b60ba87703c16fd8451f",
+      "claude-compaction-restore/SKILL.md": "ac0f45631f448c793306a7c9106b71a11b8437220cc6b28bd0c3ef38dcff1a89",
       "claude-compaction-restore/reference/SKILL-v1.md": "6af2a889c9c38227fb186897c6e29185f81b215822070b469a6ceeb47734e133",
       "claude-compaction-restore/scripts/precompact-hook.mjs": "573efdec3085184045a419d771d83c60f86d42c101518c65d9504462ed36a43c",
       "claude-compaction-restore/scripts/restore-from-jsonl.mjs": "d2e1c24bfe9a03a9983f85492ef5cdedcb7f9bf3610eecbb6969f3617a0f725e",

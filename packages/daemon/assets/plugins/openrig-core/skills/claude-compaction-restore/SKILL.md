@@ -68,7 +68,7 @@ of that budget, plus the inherited summary. For example, if OpenRig's managed th
 use about **75k / 150k**, even if the model reports 1M. Apply a managed percentage to the window its usage
 reading measures, not automatically to the model maximum.
 Record that window and threshold calculation in the map before compaction; use the recorded values after
-restore rather than inferring the window from the new, low usage sample. `rig compact-plan --json` may
+restore rather than inferring the window from the new, low-usage sample. `rig compact-plan --json` may
 report `thresholdRoom` as unknown below its minimum percentage for window estimation; that does not
 invalidate a previously verified window or its separate `estimatedUsedTokens` checkpoint. If the token
 checkpoint is unavailable too, record that gap instead of treating a missing reading as zero.
@@ -197,8 +197,10 @@ is not a restore request.
    mission decisions and per-seat instructions. A hold you verified as live, a release order or an operator's own
    restore map overrides the default order below for the work it covers; do the unaffected work. Before any write, also run
    `rig whoami --json` and `rig queue whoami`.
-2. **Name your class and state its read budget** before reading (see "Two restore classes"), with a
-   checkpoint at each step below. The budget exists so that the restore leaves room for the work it was
+2. **Name your class** before reading (see "Two restore classes"). State its scaled read budget after
+   reading the map's recorded window and threshold calculation in step 4, before following its ranked
+   list in step 5. With no map, use the fallback guidance under "Two restore classes". Check real usage
+   at each step below. The budget exists so that the restore leaves room for the work it was
    restored to do. Step 5 takes a high-context seat to its Tier 2 line; the extra sources under "Two restore classes" apply only
    when there is no ranked list.
 3. **Re-enter the world.** Load the post-compaction world profile your instance provides. Find it with
