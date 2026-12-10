@@ -1,4 +1,4 @@
-// SUPERSEDED CONTRACT FLIPPED (founder root invariant 2026-08-27, was 51-09 incr 3
+// SUPERSEDED CONTRACT FLIPPED (contract change 2026-08-27, was 51-09 incr 3
 // always-suffix): the envelope renders the sender EXACTLY AS RECEIVED — bare locally, and an
 // arriving origin triple verbatim. This file keeps its distinctive job: the BYTE-IDENTICAL
 // cross-package parity anchor with the CLI twin (cli/test/self-host-triple.test.ts holds the

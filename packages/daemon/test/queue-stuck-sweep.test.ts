@@ -1840,7 +1840,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
   });
 
   it("DEFAULT ORCHESTRATOR RESOLUTION: production identity shapes resolve through the durable session binding — dotted logical ids, dash-form canonical sessions, no string derivation", async () => {
-    // The live-fleet shape (review-r2 fix round): `orch-lead@r` binds a node whose
+    // The live-fleet shape (a review fix round): `orch-lead@r` binds a node whose
     // logical_id is `orch.lead` — the two forms are defined independently; the durable
     // link is the sessions-table binding, never a string transform.
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig1', 'r')").run();
@@ -2175,7 +2175,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(findings[0]!.body).toContain(`rig queue update ${row.qitemId} --note "custody-verified: ${missing} <how verified>"`);
   });
 
-  it("FOUNDER DEFAULTS: cadence 300s, unclaimed age 60min, and maxRowsPerPass 200 on the daemon config surface, twinned in the module constants", async () => {
+  it("SHIPPED DEFAULTS: cadence 300s, unclaimed age 60min, and maxRowsPerPass 200 on the daemon config surface, twinned in the module constants", async () => {
     const mod = await sweepMod();
     expect(mod.DEFAULT_STUCK_SWEEP_INTERVAL_SECONDS).toBe(300);
     expect(mod.DEFAULT_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES).toBe(60);
@@ -3258,7 +3258,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(await findingsFor(row.qitemId)).toEqual([]);
   });
 
-  // F1 (review-r2): the latest delivery episode describes a resolution notice, not an unanswered ask to the destination.
+  // F1 (review): the latest delivery episode describes a resolution notice, not an unanswered ask to the destination.
   it("an agent's row claimed, parked on a human, resolved with a POSTED notice, then unclaimed keeps its unclaimed finding", async () => {
     const row = await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "work" });
     const id = row.qitemId;
@@ -3277,7 +3277,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(await unclaimedFinding(id)).toHaveLength(1);
   });
 
-  // F2 (review-r2): routeToFallback changes the recipient without opening a new notification episode.
+  // F2 (review): routeToFallback changes the recipient without opening a new notification episode.
   it("a POSTED receipt to alpha does not suppress the obligation after routeToFallback to beta", async () => {
     const row = await ask("human-alpha@external");
     const id = row.qitemId;

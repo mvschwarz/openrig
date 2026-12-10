@@ -1791,8 +1791,8 @@ describe("MCP Server", () => {
     it("rig_queue_create sends humanAlert only when alert is set, so an MCP-only agent can still raise a sign-in", async () => {
       const postFn = vi.fn(async () => ({ status: 201, data: { qitemId: "qitem-1" } }));
       await setup({ post: postFn });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Sign in again?", alert: true } });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Which name?" } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Sign in again?", alert: true } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Which name?" } });
       const bodies = postFn.mock.calls.map((call) => (call as unknown as [string, Record<string, unknown>])[1]);
       expect(bodies[0]).toMatchObject({ humanAlert: true });
       expect(bodies[1]).not.toHaveProperty("humanAlert");

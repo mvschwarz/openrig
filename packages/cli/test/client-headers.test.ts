@@ -107,8 +107,8 @@ describe("DaemonClient sender-identity header (P18)", () => {
   };
 
   it("derives the identity header from OPENRIG_SESSION_NAME", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50-driver@rig";
-    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50-driver@rig" });
+    process.env.OPENRIG_SESSION_NAME = "driver@rig";
+    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@rig" });
   });
 
   it("carries an authenticated caller's seat instead of the process env when the client is built for that caller", () => {
@@ -179,23 +179,23 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
   });
 
   it("2-part session + originSelfHostId ⇒ composes the ORIGIN triple member@rig@selfHostId", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
-    expect(senderIdentityHeaders("mock-vm-self")).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig@mock-vm-self" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
+    expect(senderIdentityHeaders("mock-vm-self")).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig@mock-vm-self" });
   });
 
   it("pin 6 — an already-3-part origin is preserved VERBATIM, never re-stamped with this host", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig@origin-host";
-    expect(senderIdentityHeaders("relay-host")).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig@origin-host" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig@origin-host";
+    expect(senderIdentityHeaders("relay-host")).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig@origin-host" });
   });
 
   it("pin 4 — no originSelfHostId (LOCAL client) ⇒ 2-part, byte-identical to today", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
-    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
+    expect(senderIdentityHeaders()).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig" });
   });
 
   it("pin 5 — absent selfHostId (fetchSelfHostId fail-open ⇒ empty) ⇒ 2-part, no new failure mode", () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
-    expect(senderIdentityHeaders("")).toEqual({ [SENDER_IDENTITY_HEADER]: "dev50@v-rig" });
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
+    expect(senderIdentityHeaders("")).toEqual({ [SENDER_IDENTITY_HEADER]: "driver@my-rig" });
   });
 
   it("no session ⇒ NO header regardless of originSelfHostId (the daemon refuses; CLI never fabricates)", () => {
@@ -219,7 +219,7 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
   });
 
   it("remoteDaemonClient ⇒ the constructed client stamps the TRIPLE on the wire (via the injected factory)", async () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
     const box: { headers: Record<string, string> } = { headers: {} };
     const factory = (url: string) => new DaemonClient(url, {
       fetchImpl: (async (_u: string, init: RequestInit) => {
@@ -230,11 +230,11 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
     const client = remoteDaemonClient(factory, "http://vps-b:7433", "mock-vm-self");
     expect(client.originSelfHostId).toBe("mock-vm-self");
     await client.post("/api/transport/broadcast", { text: "hi" });
-    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("dev50@v-rig@mock-vm-self"); // ORIGIN triple on the wire
+    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("driver@my-rig@mock-vm-self"); // ORIGIN triple on the wire
   });
 
   it("a LOCAL client (not built via remoteDaemonClient) stamps 2-part on the wire — the scope stays narrow", async () => {
-    process.env.OPENRIG_SESSION_NAME = "dev50@v-rig";
+    process.env.OPENRIG_SESSION_NAME = "driver@my-rig";
     const box: { headers: Record<string, string> } = { headers: {} };
     const client = new DaemonClient("http://localhost:7433", {
       fetchImpl: (async (_u: string, init: RequestInit) => {
@@ -244,7 +244,7 @@ describe("A4 — origin-triple carry (senderIdentityHeaders + remoteDaemonClient
     });
     expect(client.originSelfHostId).toBeUndefined();
     await client.post("/api/transport/send", { text: "hi" });
-    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("dev50@v-rig"); // unchanged — no triple on the local path
+    expect(box.headers[SENDER_IDENTITY_HEADER]).toBe("driver@my-rig"); // unchanged — no triple on the local path
   });
 
   // The MCP host router builds a registered remote host's client from its URL, before it knows the caller; binding it then

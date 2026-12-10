@@ -1,4 +1,4 @@
-// SUPERSEDED CONTRACT FLIPPED (founder root invariant 2026-08-27, was 51-09 incr 4
+// SUPERSEDED CONTRACT FLIPPED (contract change 2026-08-27, was 51-09 incr 4
 // stamp-at-write): a LOCAL queue create stores the BARE transport identity; host identity is
 // added only at the cross-host forwarding boundary (routes/queue.ts stamp-at-FORWARD), and an
 // arriving origin triple is stored verbatim. Deep pins live in local-bare-identity.test.ts;

@@ -1,4 +1,4 @@
-// SUPERSEDED CONTRACT FLIPPED (founder root invariant 2026-08-27, was 51-09 always-suffix):
+// SUPERSEDED CONTRACT FLIPPED (contract change 2026-08-27, was 51-09 always-suffix):
 // wrapSendBody renders the sender EXACTLY AS RECEIVED. The origin triple is constructed only
 // at the cross-host forwarding boundary (send.ts runHttpHostSend / the ssh executor's
 // OPENRIG_SESSION_NAME), never inside the wrapper. Byte-parity anchor with the daemon twin
