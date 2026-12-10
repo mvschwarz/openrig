@@ -546,7 +546,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     if (host) {
       const reply = await broadcastToRemoteHost({ host, target, text: body.text, sender: derivedActor, enveloped: envelopeSender !== undefined,
         verify: body.verify, force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
-        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true }, talkDeps(c));
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true,
+        // As for the local fan-out below: with a wait, a caller that goes away stops it there too; without one, it runs on.
+        ...(body.waitForIdleMs !== undefined ? { signal: c.req.raw.signal } : {}) }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 

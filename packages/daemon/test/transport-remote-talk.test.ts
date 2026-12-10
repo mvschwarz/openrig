@@ -17,11 +17,13 @@ const REGISTRY = {
     { id: "box4", transport: "http" as const, url: "http://box4.test:7433", typing_off: ["lead-desk@team"] },
     // The same seat listed by its tmux session name instead.
     { id: "box5", transport: "http" as const, url: "http://box5.test:7433", typing_off: ["lead-tmux"] },
+    // A seat listed by its attached terminal's name, which has an "@" but isn't the seat's address.
+    { id: "box6", transport: "http" as const, url: "http://box6.test:7433", typing_off: ["alice@laptop"] },
   ],
   pullReceivers: [],
 };
 
-interface Call { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> }
+interface Call { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown>; signal?: AbortSignal | null }
 let calls: Call[];
 let answer: (call: Call) => Promise<Response>;
 let local: { resolveSessions: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn>; capture: ReturnType<typeof vi.fn>; broadcast: ReturnType<typeof vi.fn> };
@@ -43,7 +45,7 @@ beforeEach(() => {
   };
   const fakeFetch = (async (url: string, init: RequestInit) => {
     const call = { url: String(url), method: String(init.method), headers: init.headers as Record<string, string>,
-      body: init.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {} };
+      body: init.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}, signal: init.signal };
     calls.push(call);
     return answer(call);
   }) as unknown as typeof fetch;
@@ -392,14 +394,15 @@ it.each([
   expect(out.data.detail).toContain(`a broadcast to ${what}`);
   expect(out.data.detail).toContain("lead-desk@team");
   expect(JSON.stringify(out.data)).not.toContain("private words");
-  expect(calls).toHaveLength(0);
+  // Only that machine's seat status was asked, for a rig or pod (here it can't place the seat, so its address decides).
+  expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
   expect(local.broadcast).not.toHaveBeenCalled();
 });
 
 it("a rig on that machine with no listed seat is broadcast as usual", async () => {
   answer = fanned("worker-a@other");
   expect(await broadcast({ rig: "other", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
-  expect(calls.map((c) => c.url)).toEqual(["http://box4.test:7433/api/transport/broadcast"]);
+  expect(calls.map((c) => c.url)).toEqual(["http://box4.test:7433/api/seat/status/lead-desk%40team", "http://box4.test:7433/api/transport/broadcast"]);
 });
 
 it("a relayed broadcast that may have run is unconfirmed, never failed; one that never connected sent nothing", async () => {
@@ -552,4 +555,74 @@ it("a rig broadcast that could reach a seat listed by its tmux session name send
   // That machine can't place the listed name: not knowing refuses nothing.
   answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@team")();
   expect(await broadcast({ rig: "team", text: "hello", host: "box5" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+});
+
+// #4718 r2 F1: a listed seat's rig and pod come from that machine's own record of the seat, never from the spelling of the
+// listed name. An attached terminal's name can carry an "@" while its seat is in another rig.
+const ATTACHED = { rig_name: "team", logical_id: "ops.alice", current_occupant: "alice@laptop" };
+
+it("a rig or pod broadcast holds a seat listed by its attached terminal's name, by the rig and pod that machine places it in", async () => {
+  answer = withSeats({ "alice@laptop": ATTACHED }, fanned("worker-a@team"));
+  for (const scope of [{ rig: "team" }, { pod: "ops", rig: "team" }, { pod: "ops" }]) {
+    const out = await broadcast({ ...scope, text: "private words", host: "box6" }, "sender-a@team");
+    expect(out).toMatchObject({ status: 403, data: { error: "protected_target", sent: 0 } });
+    expect(out.data.detail).toContain("alice@laptop");
+  }
+  expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
+  expect(calls.map((c) => c.url)).toContain("http://box6.test:7433/api/seat/status/alice%40laptop");
+  // The name's "@" part isn't a rig there, and another pod in the seat's rig doesn't reach it: both go.
+  expect(await broadcast({ rig: "laptop", text: "hello", host: "box6" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+  expect(await broadcast({ pod: "dev", rig: "team", text: "hello", host: "box6" }, "sender-a@team")).toMatchObject({ status: 200, data: { sent: 1 } });
+  expect(calls.filter((c) => c.method === "POST")).toHaveLength(2);
+});
+
+it("when that machine can't place a listed seat, an ordinary address decides its rig and pod; any other name isn't counted", async () => {
+  answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@team")();
+  // lead-desk@team on box4: in rig team, and its address starts with pod "lead".
+  expect(await broadcast({ pod: "lead", rig: "team", text: "private words", host: "box4" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "ops", rig: "team", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+  // lead-tmux on box5 isn't an address: not knowing refuses nothing.
+  expect(await broadcast({ pod: "lead", text: "hello", host: "box5" }, "sender-a@team")).toMatchObject({ status: 200 });
+});
+
+// #4718 r2 F2: with a wait, a caller that goes away stops the request to that machine, whose own fan-out then doesn't type into
+// a seat it hadn't started on. Without one, the request runs on, as a local fan-out does.
+const settle = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+
+it("a waiting broadcast's caller going away cancels the request to that machine", async () => {
+  answer = (call) => new Promise((_resolve, reject) => {
+    const stop = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    if (call.signal?.aborted) stop(); else call.signal?.addEventListener("abort", stop, { once: true });
+  });
+  const caller = new AbortController();
+  const pending = app.request("/api/transport/broadcast", { method: "POST", signal: caller.signal,
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
+    body: JSON.stringify({ sessions: ["worker-a@other"], text: "hello", host: "box2", waitForIdleMs: 60_000 }) });
+  await settle();
+  const post = calls.find((c) => c.method === "POST")!;
+  expect(post.body).toMatchObject({ waitForIdleMs: 60_000 });
+  expect(post.signal?.aborted).toBe(false);
+  caller.abort();
+  const res = await pending;
+  expect(post.signal?.aborted).toBe(true);
+  expect(res.status).toBe(202);
+});
+
+it("a broadcast without a wait runs on at that machine after its caller goes away", async () => {
+  let finish!: () => void;
+  answer = () => new Promise((resolve) => { finish = () => resolve(json(200, { total: 1, sent: 1, failed: 0,
+    results: [{ ok: true, sessionName: "worker-a@other", sent: true }] })); });
+  const caller = new AbortController();
+  const pending = app.request("/api/transport/broadcast", { method: "POST", signal: caller.signal,
+    headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
+    body: JSON.stringify({ sessions: ["worker-a@other"], text: "hello", host: "box2" }) });
+  await settle();
+  caller.abort();
+  await settle();
+  const post = calls.find((c) => c.method === "POST")!;
+  expect(post.signal?.aborted).toBe(false);
+  finish();
+  const res = await pending;
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ host: "box2", sent: 1 });
 });

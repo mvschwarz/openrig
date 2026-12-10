@@ -8,7 +8,7 @@ import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
 import { getSelfHostId } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHostEntry } from "./hosts-registry-reader.js";
 import { remoteJsonRequest, requestNeverConnected } from "./remote-daemon-http.js";
-import { listsSeat, seatNamesOn, TYPING_OFF_DETAIL } from "./typing-off.js";
+import { listsSeat, seatNamesOn, seatOn, TYPING_OFF_DETAIL } from "./typing-off.js";
 
 /** A send's deadline, as `rig send --host` bounds its own (plus any wait for the seat to go idle). */
 export const REMOTE_SEND_TIMEOUT_MS = 60_000;
@@ -178,6 +178,10 @@ export interface RemoteBroadcastInput {
   typeWithoutChecking?: boolean;
   reason?: string;
   urgent?: boolean;
+  /** The caller's cancellation, passed only with waitForIdleMs: when the caller goes away, the request to that machine
+   *  stops, so its fan-out, which waits too, doesn't type into a seat it hadn't started on, as a local one doesn't (#1513).
+   *  Without a wait, the fan-out there runs to the end after the caller goes away, as a local one does (#3726). */
+  signal?: AbortSignal;
 }
 
 /** Broadcast on a registered machine: its own /api/transport/broadcast resolves the target on its topology and sends to
@@ -209,18 +213,24 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
     }
     forward = { sessions };
   } else {
-    // A whole-machine broadcast, or a pod one with no rig, can reach every listed seat. For a rig, a listed seat's rig is the
-    // part of its address after "@"; a seat listed by its tmux session name is looked up on that machine for its address, and
-    // one it can't place isn't counted, since not knowing refuses nothing.
+    // A whole-machine broadcast can reach every listed seat. A rig or pod broadcast reaches a listed seat in that rig or pod as
+    // that machine's own seat status places it: a listed name isn't read as the seat's address just because it has an "@" (an
+    // attached terminal's name can, while its seat is in another rig). When that machine can't place it, the listed name is
+    // read as an ordinary address, pod-member@rig; a name that isn't one isn't counted, since not knowing refuses nothing.
     const rig = "rig" in spec ? spec.rig : undefined;
-    const rigOf = async (seat: string): Promise<string | null> => {
-      for (const name of [seat, ...(seat.includes("@") ? [] : await seatNamesOn(target.host, seat, deps))]) {
-        if (name.includes("@")) return name.slice(name.lastIndexOf("@") + 1);
+    const pod = "pod" in spec ? spec.pod : undefined;
+    const inScope = async (seat: string): Promise<boolean> => {
+      const known = await seatOn(target.host, seat, deps);
+      if (known?.rig && (pod === undefined || known.pod)) {
+        return (rig === undefined || known.rig === rig) && (pod === undefined || known.pod === pod);
       }
-      return null;
+      const at = seat.lastIndexOf("@");
+      if (at <= 0) return false;
+      return (rig === undefined || seat.slice(at + 1) === rig) && (pod === undefined || seat.slice(0, at).startsWith(`${pod}-`));
     };
-    const rigs = rig === undefined ? [] : await Promise.all(listed.map(rigOf));
-    const reachable = rig === undefined ? listed : listed.filter((_, i) => rigs[i] === rig);
+    const whole = rig === undefined && pod === undefined;
+    const counted = whole ? [] : await Promise.all(listed.map(inScope));
+    const reachable = whole ? listed : listed.filter((_, i) => counted[i]);
     if (reachable.length > 0) {
       const what = "pod" in spec ? `pod '${spec.pod}'${rig ? ` in rig '${rig}'` : ""}` : rig ? `rig '${rig}'` : "every seat";
       return { status: 403, body: { ok: false, ...base, total: 0, sent: 0, failed: 0, results: [], error: "protected_target",
@@ -244,7 +254,7 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
       ...(input.enveloped ? { envelopeSender: origin ?? "unknown" } : {}),
     },
     headers: { "X-OpenRig-Relay": self ?? "unknown", ...(origin && input.sender ? { "X-OpenRig-Session": origin } : {}) },
-    fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile,
+    fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile, signal: input.signal,
   });
   const notSent = leftOut.length > 0 ? { leftOut } : {};
   const payload = res.ok || res.kind === "http" ? res.payload : undefined;
