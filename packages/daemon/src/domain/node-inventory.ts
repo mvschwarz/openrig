@@ -1320,7 +1320,9 @@ function buildInventoryItem(
     latestErrorStage: row.startup_status === "attention_required" && row.session_id
       ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
     sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
-    ...startupContinue(db, row),
+    // The effective session status, as reported above: a stored running whose tmux session the identity check found
+    // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.
+    ...startupContinue(db, { ...row, session_status: sessionStatus }),
     // Extended fields
     model: row.model,
     // Configured launch effort only; an observed level is reported by the

@@ -182,6 +182,16 @@ describe("PsProjectionService", () => {
     const unboundSession = seedSession(unbound!, "running"); attention(unboundSession);
     bus.emit({ type: "node.startup_failed", rigId, nodeId: unbound!, error: "refused", sessionId: unboundSession, stage: "post_delivery_readiness", freshContextPending: true });
     db.prepare("DELETE FROM bindings WHERE node_id = ?").run(unbound!);
+    // The session row still says running, but the identity check found its tmux session gone: the inventory reads it
+    // detached, so its owed startup isn't offered as continuable either.
+    const missing = seedNode(rigId, "missing");
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES (?, ?, 'tmux', ?, '%1')")
+      .run(`bind-${missing}`, missing, `tmux-${missing}`);
+    const missingSession = seedSession(missing, "running"); attention(missingSession);
+    bus.emit({ type: "node.startup_failed", rigId, nodeId: missing, error: "refused", sessionId: missingSession, stage: "post_delivery_readiness", freshContextPending: true });
+    new SeatIdentityStore(db).upsert({ nodeId: missing, verdict: "pane_missing", evidenceSource: "tmux_session", reason: "session_missing",
+      evidence: { registeredPane: "%1", observedPid: null, observedCommand: null, matchedLayer: null },
+      sessionName: `tmux-${missing}`, observedAt: new Date().toISOString() });
 
     const inventory = getNodeInventory(db, rigId);
     const node = (id: string) => inventory.find((entry) => entry.logicalId === id)!;
@@ -194,6 +204,7 @@ describe("PsProjectionService", () => {
     const ended = "the seat's session has ended, so its startup can't be continued; launch the seat to start it again";
     expect(node("stopped")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
     expect(node("unbound")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
+    expect(node("missing")).toMatchObject({ sessionStatus: "detached", startupStatus: "attention_required", startupContinuable: false, startupContinuableReason: ended });
   });
 
   // T1: All nodes running -> status: running
