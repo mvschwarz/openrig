@@ -47,6 +47,14 @@ describe("#275 decideCodexNetworkDefault", () => {
     expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS)).toEqual({ apply: true });
   });
 
+  it("applies when config.toml names default_permissions: the -s workspace-write session flag replaces that profile", () => {
+    const read = configRead({
+      config: { default_permissions: "dev", permissions: { dev: { network: { enabled: false } } } },
+      origins: { default_permissions: USER_FILE },
+    });
+    expect(decideCodexNetworkDefault(read, NO_REQUIREMENTS)).toEqual({ apply: true });
+  });
+
   it.each([
     ["user false", false, USER_FILE],
     ["user true", true, USER_FILE],
@@ -70,7 +78,6 @@ describe("#275 decideCodexNetworkDefault", () => {
     ["a higher layer replaced the sandbox", { config: { sandbox_mode: "read-only" }, origins: { sandbox_mode: { name: { type: "legacyManagedConfigTomlFromMdm" } } } }],
     ["the sandbox came from a file, not the launch flag", { origins: { sandbox_mode: USER_FILE } }],
     ["a configuration profile is selected", { config: { profile: "work" } }],
-    ["a permission profile is selected", { config: { default_permissions: "locked" } }],
     ["the whole sandbox_workspace_write table has an origin", { origins: { sandbox_workspace_write: USER_FILE } }],
   ])("adds nothing when %s", (_label, over) => {
     expect(decideCodexNetworkDefault(configRead(over), NO_REQUIREMENTS)).toMatchObject({ apply: false });

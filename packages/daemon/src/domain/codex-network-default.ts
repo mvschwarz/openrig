@@ -58,7 +58,8 @@ export function decideCodexNetworkDefault(configRead: unknown, requirementsRead:
     return no("the effective sandbox is not OpenRig's workspace-write launch flag");
   }
   if (config.profile != null) return no("a Codex configuration profile is selected");
-  if (config.default_permissions != null) return no("a Codex permission profile is selected");
+  // A configured `default_permissions` does not block: the session's legacy sandbox_mode flag,
+  // confirmed above, replaces the named permission profile for this launch.
   if ("sandbox_workspace_write.network_access" in origins || "sandbox_workspace_write" in origins) {
     return no("network access is set explicitly in Codex configuration");
   }
