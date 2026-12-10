@@ -344,14 +344,17 @@ export class CodexResumeAdapter {
       };
     }
 
-    // The staged launch execs Codex (#4731), so a resume still drawing holds the pane as Codex rather than behind a shell
-    // label. Unconfirmed isn't failed: as at the managed resume's bound, the launch is kept for attention. A failed resume
-    // would have restore stop the session as a blank agent.
-    if (finalProbe.code === "awaiting_runtime") {
+    // The staged launch execs Codex (#4731), so a resume still drawing, or waiting at one of Codex's own screens (workspace
+    // trust, hook review, model selection, an update), holds the pane as Codex rather than behind a shell label.
+    // Unconfirmed isn't failed: as at the managed resume's bound, the launch is kept for attention. A failed resume would
+    // have restore stop the session as a blank agent, though a person could answer the screen.
+    if (finalProbe.status === "inconclusive") {
       return {
         ok: false,
         code: "attention_required",
-        message: "Codex resume could not be verified; launch retained: the pane's foreground isn't a shell, and Codex hasn't shown its interactive screen, so it may still be starting.",
+        message: finalProbe.code === "awaiting_runtime"
+          ? "Codex resume could not be verified; launch retained: the pane's foreground isn't a shell, and Codex hasn't shown its interactive screen, so it may still be starting."
+          : `Codex resume could not be verified; launch retained: ${finalProbe.detail}`,
         evidence: finalContent.split("\n").slice(-12).join("\n"),
       };
     }

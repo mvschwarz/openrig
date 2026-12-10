@@ -389,6 +389,25 @@ describe("CodexResumeAdapter", () => {
       }
     });
 
+    // With Codex as the pane's foreground, a resume whose window ends at one of Codex's own screens is a live Codex a
+    // person can answer, so it's kept for attention with that screen's detail, never failed and rolled back.
+    it.each([
+      ["workspace trust", "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "workspace trust approval"],
+      ["hook review", "Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook trust approval"],
+      ["model selection", "› 1. gpt-8-example\n  2. gpt-8-other", "model selection"],
+      ["update", "Update available!", "update flow"],
+    ])("a codex foreground at the %s screen when the window ends -> kept for attention, not resume_failed", async (_name, screen, detail) => {
+      const adapter = new CodexResumeAdapter(mockTmux({ getPaneCommand: async () => "codex", capturePaneContent: async () => screen }), fastOptions);
+
+      const result = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
+
+      expect(result).toMatchObject({ ok: false, code: "attention_required" });
+      if (!result.ok) {
+        expect(result.message).toContain("launch retained");
+        expect(result.message).toContain(detail);
+      }
+    });
+
     it("polls until resumed: first inconclusive, then Codex ready prompt -> { ok: true }", async () => {
       let attempt = 0;
       const adapter = new CodexResumeAdapter(
