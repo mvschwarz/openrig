@@ -45,8 +45,10 @@ function getContextPressureFallbackInfo(store: ConfigStore, key: string): Contex
   return { effectiveValue, explanation };
 }
 
-// These settings remain boot-only; capture interval/line settings reload live.
-const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms", "db.path", "terminal.tmux_server"];
+// These settings remain boot-only; capture interval/line settings and the two poll intervals reload live.
+const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.path", "terminal.tmux_server"];
+// The running daemon checks config.json about once a second and moves its pollers to a changed value.
+const LIVE_POLL_KEYS = ["daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms"];
 const BOOT_ONLY_PREFIXES = ["transcripts.enabled", "transcripts.path"];
 
 function isBootOnlyKey(key: string): boolean {
@@ -288,6 +290,11 @@ Precedence: CLI flag > environment variable > config file > default`)
             ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
             : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (rig daemon stop && rig daemon start).`);
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
+        }
+        if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
+          console.error(resolved.source === "env"
+            ? `note: the running daemon applies '${key}' within about a second unless its own environment sets it, as this shell's does; rig ps --resources shows the cadence it is using.`
+            : `note: the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
         }
       } catch (err) {
         console.error((err as Error).message);

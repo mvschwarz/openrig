@@ -1449,11 +1449,12 @@ version, from checking the environment to a useful report to the OpenRig team.
   after a shutdown it couldn't verify stays until someone inspects the shutdown receipt and daemon.log
   and archives it, as the stop and start errors say; otherwise don't clear it by hand.
 - **`rig config set daemon.seat_poll_interval_ms <1000-2000>`** slows how often the daemon reads each seat's
-  activity (default 1000), trading activity freshness for daemon CPU on a large fleet. It's read at daemon start,
-  so restart the daemon to apply it. Near 2000, a slow tmux read can let a working Codex seat briefly read idle.
+  activity (default 1000), trading activity freshness for daemon CPU on a large fleet. The running daemon applies a
+  saved change within about a second, and `rig ps --resources` shows the cadence in use. Near 2000, a slow tmux read
+  can let a working Codex seat briefly read idle.
 - **`rig config set daemon.identity_poll_interval_ms <5000-30000>`** slows the seat identity sweep (default 5000),
-  which checks that each seat's pane still runs its agent. It's read at daemon start, so restart the daemon to apply
-  it. A longer interval can delay noticing a stopped seat or a changed pane process, updating its identity verdict and
+  which checks that each seat's pane still runs its agent. The running daemon applies a saved change within about a
+  second. A longer interval can delay noticing a stopped seat or a changed pane process, updating its identity verdict and
   revoking its activity grants, and a seat `rig up` just launched answers expected-identity sends with
   `expected_identity_unavailable` until a sweep verifies it. The value caps the cadence of sweep attempts (the first
   scheduled one comes one interval after daemon start), not how stale a verdict can get: a sweep still reading skips

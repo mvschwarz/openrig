@@ -756,6 +756,7 @@ export function createApp(deps: AppDeps): Hono {
     // hasAssignedWork via attachTerminalActivityAndWork.
     c.set("seatActivityService" as never, deps.seatActivityService);
     c.set("seatStructuralActivityService" as never, deps.seatStructuralActivityService);
+    c.set("seatIdentityReconciler" as never, deps.seatIdentityReconciler);
     c.set("activityHookToken" as never, deps.activityHookToken);
     c.set("hookBridge" as never, deps.hookBridge);
     c.set("serviceOrchestrator" as never, deps.serviceOrchestrator);

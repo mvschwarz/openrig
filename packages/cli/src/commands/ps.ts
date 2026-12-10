@@ -1131,7 +1131,7 @@ Exit codes:
   cmd
     .option("--json", "JSON output for agents")
     .option("--no-cleanup", "Preserve stale daemon state files during observation")
-    .option("--resources", "Show this host’s CPU, memory and storage, its load, and transcript capture cost (also supports --host)")
+    .option("--resources", "Show this host’s CPU, memory and storage, its load, transcript capture cost and seat poll cadence (also supports --host)")
     .option("--nodes", "Show per-node detail (current rig; -A for all rigs)")
     .option("--full", "Show all rig rows without cell truncation, or all node-list fields with --nodes (recoveryGuidance/currentUsage live on node detail)")
     .option("--verbose", "Alias for --full")
@@ -2213,6 +2213,8 @@ interface HostResources {
     activeIntervalMs: number | null; lines: number | null; maxIdleIntervalMs: number | null;
     settingsReloadError?: string | null;
   };
+  /** From daemons that apply the poll settings live; older ones leave it out. */
+  polls?: Record<"seatActivity" | "seatIdentity", { configuredMs: unknown; source: string | null; runningMs: number | null; unreadable?: string }>;
   // Absent from daemons that predate them. A null value comes with its reason in `unavailable`.
   cpu?: { busyPercent: number | null; from: string | null; to: string | null; unavailable: string | null };
   memory?: { totalBytes: number | null; freeBytes: number | null; note: string; unavailable: string | null };
@@ -2265,4 +2267,12 @@ async function handleResources(client: DaemonClient, json?: boolean, headers?: R
   console.log(`Capture cost for currently rotating seats: ${capture.capturedBytes} bytes · ${capture.captureDurationMs.toFixed(1)} ms elapsed across captures (not daemon CPU time)`);
   console.log(`Effective capture: ${capture.activeIntervalMs ?? "unavailable"} ms active · ${capture.maxIdleIntervalMs ?? "unavailable"} ms idle ceiling · ${capture.lines ?? "unavailable"} trailing lines`);
   if (capture.settingsReloadError) console.log(capture.settingsReloadError);
+  if (data.polls) {
+    const poll = (p: { configuredMs: unknown; source: string | null; runningMs: number | null; unreadable?: string }) =>
+      `${p.runningMs === null ? "(not running)" : `${p.runningMs} ms`} (setting ${p.unreadable !== undefined ? "unreadable"
+        : String(p.configuredMs ?? "unavailable")}${p.source ? ` from ${p.source}` : ""})`;
+    console.log(`Seat polls: activity every ${poll(data.polls.seatActivity)} · identity every ${poll(data.polls.seatIdentity)}`);
+    const unreadable = data.polls.seatActivity.unreadable ?? data.polls.seatIdentity.unreadable;
+    if (unreadable !== undefined) console.log(`Poll settings unreadable (${unreadable}); the pollers keep the cadence they're running at until it can be read.`);
+  }
 }
