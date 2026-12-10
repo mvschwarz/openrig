@@ -804,16 +804,16 @@ function isoUtc(value: string): string {
 /** A session that has ended (the vocabulary seat-lifecycle-service's clean verb and the watchdog share). */
 const ENDED_SESSION_STATUSES = new Set(["superseded", "detached", "exited"]);
 
-/** Whether this session's owed startup can be continued, as the continue route's own first checks decide it: the seat still has a
- *  managed terminal (a binding with a tmux session) on a session that hasn't ended, and Core holds its startup context for
- *  `rig seat continue` (the route then checks the seat is ready, signed in included). A stop or clean removes the binding and leaves
- *  the startup record as it was, so that record alone isn't enough. Null when no startup is owed; false with the reason Core
- *  recorded, or a plain one. */
+/** Whether this session's owed startup can be continued: the continue route's first check (a binding with a tmux session, and Core
+ *  holding its startup context for `rig seat continue`), and a session that hasn't ended, which the route's live pane check would
+ *  refuse. The route then checks the seat is ready, signed in included. A stop or clean removes the binding and leaves the startup
+ *  record as it was, so that record alone isn't enough. Null when no startup is owed; false with the reason Core recorded, or a
+ *  plain one. */
 function startupContinue(db: Database.Database, row: { node_id: string; session_id: string | null; startup_status: string | null;
   session_status: string | null; binding_tmux_session: string | null }): { startupContinuable: boolean | null; startupContinuableReason?: string } {
   if (!row.session_id || (row.startup_status !== "attention_required" && row.startup_status !== "failed")) return { startupContinuable: null };
   if (!row.binding_tmux_session || ENDED_SESSION_STATUSES.has(row.session_status ?? "")) {
-    return { startupContinuable: false, startupContinuableReason: "the seat's session has ended, so there's no startup to continue; launch the seat to start it again" };
+    return { startupContinuable: false, startupContinuableReason: "the seat's session has ended, so its startup can't be continued; launch the seat to start it again" };
   }
   if (readPendingStartupContext(db, row.node_id, row.session_id)) return { startupContinuable: true };
   const event = getLatestStartupFailedEvent(db, row.node_id, row.session_id);

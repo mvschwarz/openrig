@@ -191,7 +191,7 @@ describe("PsProjectionService", () => {
     expect(node("ready")).toMatchObject({ startupContinuable: null });
     expect(node("relaunched")).toMatchObject({ startupContinuable: false, startupContinuableReason: "this session has no startup failure of its own on record",
       sessionStartedAt: "2026-12-09T14:44:00.000Z" });
-    const ended = "the seat's session has ended, so there's no startup to continue; launch the seat to start it again";
+    const ended = "the seat's session has ended, so its startup can't be continued; launch the seat to start it again";
     expect(node("stopped")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
     expect(node("unbound")).toMatchObject({ startupContinuable: false, startupContinuableReason: ended });
   });
