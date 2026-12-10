@@ -52,6 +52,7 @@ interface RunOverrides {
 interface WritableHomeCheckDeps {
   mkdirp?: (path: string) => void;
   checkWritable?: (path: string) => void;
+  platform?: NodeJS.Platform;
 }
 
 function checkPort(host: string, port: number): Promise<"available" | "occupied" | { blocked: string }> {
@@ -81,9 +82,10 @@ export function buildWritableHomeCheck(
   openrigHome: string,
   deps: WritableHomeCheckDeps = {},
 ): PreflightCheck {
+  const platform = deps.platform ?? process.platform;
   const mkdirp = deps.mkdirp ?? ((dirPath: string) => mkdirSync(dirPath, { recursive: true }));
   const checkWritable = deps.checkWritable ?? ((dirPath: string) => {
-    if (process.platform !== "win32") { accessSync(dirPath, constants.W_OK); return; }
+    if (platform !== "win32") { accessSync(dirPath, constants.W_OK); return; }
     // Windows access(W_OK) does not assess directory ACLs. Exercise the actual
     // file-creation permission without overwriting any existing path or bytes.
     const probe = join(dirPath, `.openrig-write-check-${randomUUID()}`);
@@ -94,19 +96,22 @@ export function buildWritableHomeCheck(
   const pathsToCheck = [
     { path: openrigHome, label: "OpenRig home" },
   ];
+  // On Windows a writable home says nothing about a child folder's ACLs, so a database or transcript folder inside it is
+  // checked too. On macOS and Linux the home's own check covers a folder inside it, as before.
+  const coveredByHome = (dirPath: string) => platform !== "win32" && (dirPath === openrigHome || dirPath.startsWith(openrigHome + "/"));
   const dbDir = dirname(config.db.path);
-  if (dbDir) {
+  if (dbDir && !coveredByHome(dbDir)) {
     pathsToCheck.push({ path: dbDir, label: "Database directory" });
   }
   const transcriptPath = config.transcripts.path;
-  if (transcriptPath) {
+  if (transcriptPath && !coveredByHome(transcriptPath)) {
     pathsToCheck.push({ path: transcriptPath, label: "Transcript directory" });
   }
 
   const writableErrors: string[] = [];
   const checked = new Set<string>();
   for (const { path: dirPath, label } of pathsToCheck) {
-    // A writable parent says nothing about a configured child's permissions.
+    // Each folder is checked once, however it was named.
     const normalized = resolve(dirPath);
     if (checked.has(normalized)) continue;
     checked.add(normalized);
