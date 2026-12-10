@@ -986,6 +986,11 @@ What it costs:
   seat set to Manual stays in Manual.
 - **Two processes until cutover.** The successor runs on the target's account
   while the switch is open.
+- **The switch's own steps don't ask.** A Claude successor reads its identity,
+  confirms the handover and reads its queue without a permission prompt, whatever
+  its permission mode; the mode applies to its work after that. If it stops at
+  any other prompt nobody answers, the switch ends without moving the seat and
+  says which prompt it was waiting at.
 - **Messages are held during the switch.** A `rig send` to the seat while it
   switches isn't typed; it says the seat is switching and until when. Send it
   again afterwards to reach whoever holds the seat.

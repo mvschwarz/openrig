@@ -50,6 +50,18 @@ import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSw
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
+import { classifyPaneActivity } from "./session-transport.js";
+
+/** A Claude successor's own switch steps, as allow rules for its launch: its identity read, this switch's confirmation as
+ *  the handover words it, and the queue reads it makes when it takes over. They're OpenRig's steps, not the person's work,
+ *  so a seat in Manual (or any mode that asks) doesn't stop at them; the seat's own permission choice covers everything
+ *  else. Each is read-only apart from the confirmation, which names this switch and is refused once it has finished.
+ *  The confirmation's rule is left out for a seat reference a rule can't spell literally; that step then asks. */
+export function runtimeSwitchOwnStepRules(seatRef: string, switchId: string): string[] {
+  return ["Bash(rig whoami:*)", ...(/^[A-Za-z0-9_.:@-]+$/.test(seatRef) && /^[A-Za-z0-9]+$/.test(switchId)
+    ? [`Bash(rig seat set-runtime ${seatRef} --confirm ${switchId}:*)`] : []),
+  "Bash(rig queue whoami:*)", "Bash(rig queue list:*)", "Bash(rig queue show:*)"];
+}
 
 /**
  * Slice 16: switch one live seat between Codex and Claude Code, successor first (the
@@ -186,6 +198,7 @@ const COSTS = [
   "The team file isn't rewritten: the database and rig export show the new runtime, the imported YAML keeps the old one, so a later converge reports a deferred change_runtime.",
   "Source settings are cleared, not mapped: model, effort, Codex profile and, when the runtime changes, an explicit native permission choice (an account move within one runtime keeps it). A model or effort the seat's agent spec declares for the source runtime doesn't apply either.",
   "A second process runs on the target's account until cutover.",
+  "A Claude successor runs the switch's own steps (its identity read, the confirmation, its queue reads when it takes over) without a permission prompt, whatever its permission mode; the mode applies to its work after that.",
   "Messages sent to the seat while it switches are held, not typed; rig send says the seat is switching and until when, and they need sending again afterwards.",
   "A failed switch can leave the target runtime's prepared files (its seat storage and projections).",
   "Single-pane seats support Codex, Claude Code, Pi, OMP RPC (omp) and the native OMP UI (omp-tui).",
@@ -579,7 +592,8 @@ export class SeatRuntimeSwitchService {
         return materials.prepare(binding, adapter).then((notes) => [...coreCopyNotes, ...notes]);
       },
         binding: { ...materials.bindingAdditions(), ...ctx.accountBinding,
-          runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration } } },
+          runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration },
+          ...(target === "claude-code" ? { runtimeSwitchAllow: runtimeSwitchOwnStepRules(ctx.seatRef, id) } : {}) } },
     });
     stagedLimits = launch.processLimits;
     if (!launch.ok) {
@@ -627,9 +641,15 @@ export class SeatRuntimeSwitchService {
       const current = db.prepare("SELECT phase, confirmation_note, confirmed_at FROM seat_runtime_switches WHERE id = ?").get(id) as Pick<SwitchRow, "phase" | "confirmation_note" | "confirmed_at">;
       if (current.phase === "confirmed" && current.confirmation_note && current.confirmed_at) { confirmation = { note: current.confirmation_note, at: current.confirmed_at }; break; }
       if (this.now().getTime() >= deadline) {
-        const tail = successorPane ? (await tmux.capturePaneScreen(successorPane).catch(() => null))?.trim().split("\n").slice(-6).join("\n") : null;
+        const screen = successorPane ? await tmux.capturePaneScreen(successorPane).catch(() => null) : null;
+        const tail = screen?.trim().split("\n").slice(-6).join("\n");
         const staged = claudeSuccessor && inspectStartupStagedText(await this.readComposer(row.staging_session), packet, target) === "staged";
-        return abandon(`The ${target} successor didn't confirm the handover within ${Math.round(timeoutMs / 1000)} s, so it isn't shown able to carry on.${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
+        // A successor stopped at a prompt (a permission dialog, or a question with choices) is named as that, with where it
+        // waited, not only as a missing confirmation.
+        const read = screen && (target === "claude-code" || target === "codex") ? classifyPaneActivity(screen, { runtime: target }) : null;
+        const atPrompt = read?.reason === "permission_prompt" || read?.reason === "selection_prompt" ? ` It was waiting at a prompt that nobody answered, in tmux session `
+          + `${row.staging_session}${read.evidence ? ` (${read.evidence})` : ""}; a prompt there can be answered while the switch waits (tmux attach -t ${row.staging_session}).` : "";
+        return abandon(`The ${target} successor didn't confirm the handover within ${Math.round(timeoutMs / 1000)} s, so it isn't shown able to carry on.${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
       }
       const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
       if (probe.state === "absent") return abandon(`The ${target} successor's session ended before it confirmed the handover.`);

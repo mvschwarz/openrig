@@ -62,6 +62,9 @@ export interface NodeBinding extends Binding {
   /** Slice 16: a successor staged beside the seat's current occupant on another runtime. That occupant stays the
    *  bound one until the runtime switch commits. */
   runtimeSwitchFrom?: { runtime: string; session: string; pane: string; generation: string };
+  /** A Claude successor's own switch steps (its identity read, the switch's confirmation, its queue reads when it takes
+   *  over), as allow rules in its launch's settings, so a seat in Manual doesn't stop at them. Only the Claude adapter reads it. */
+  runtimeSwitchAllow?: readonly string[];
   /** The canonical Claude occupant that stays bound while a native fork starts beside it. */
   claudeForkFrom?: { session: string; pane: string; generation: string };
   /** A transient fork binding has its own launch evidence until the canonical binding commits. */
