@@ -104,7 +104,7 @@ export interface WatchdogJob {
   watchedFilePath: string | null;
   /** Occupant generation that qualified watchedFilePath. */
   watchedFileGeneration: string | null;
-  /** Visible lifecycle of the generated transcript binding. */
+  /** Transcript binding for byte thresholds; null when the job does not use one. */
   bindingState: "pending-binding" | "bound" | null;
   thresholdBytes: number | null;
   /** Issue #1180 — per-watchdog token threshold; null = not token-gated. */
@@ -1106,7 +1106,7 @@ function rowToJob(row: JobRow): WatchdogJob {
     targetGeneration: row.target_generation_uuid ?? null,
     watchedFilePath: row.watched_file_path ?? null,
     watchedFileGeneration: row.watched_file_generation_uuid ?? null,
-    bindingState: row.policy === "context-usage-threshold"
+    bindingState: row.policy === "context-usage-threshold" && row.threshold_bytes != null
       ? (row.watched_file_path && row.watched_file_generation_uuid ? "bound" : "pending-binding")
       : null,
     thresholdBytes: row.threshold_bytes ?? null,
