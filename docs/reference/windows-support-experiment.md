@@ -45,9 +45,11 @@ running the command if you need a separate CLI installation. Use a dedicated
 account or VM to isolate harness configuration as well. The installer does
 not sign in to either harness or start a daemon or team.
 
-Run the printed `$env:Path` command in your calling PowerShell session to
-select the installed CLI for the next steps. If setup did not complete,
-address the reported problem and run `rig setup` again.
+Run the printed command in your calling PowerShell session to select the
+installed CLI for the next steps. It prepends the npm prefix to `$env:Path`; if
+that prefix contains `;`, which PATH cannot hold, it defines `$rig` instead and
+you run `node $rig <command>`. If setup did not complete, address the reported
+problem and run `rig setup` again.
 
 ## Run the starter team
 
@@ -56,6 +58,12 @@ Use a dedicated Windows account or VM if your existing Claude Code or Codex
 configuration must stay isolated. Harness login and permission choices belong
 to the operator. Check that the configured reviewer model is available for
 your account before launching.
+
+The commands below use `$prefix` and `$rig` from the manual tarball install. If
+you used the installer instead, set `$prefix` to a fresh directory for runtime
+files, for example `Join-Path $env:LOCALAPPDATA 'OpenRig-native-starter'`, and
+run the selected CLI as `rig` in place of `node $rig` (keep `node $rig` if the
+installer printed a `$rig` command).
 
 ```powershell
 $env:OPENRIG_HOME = Join-Path $prefix 'runtime'

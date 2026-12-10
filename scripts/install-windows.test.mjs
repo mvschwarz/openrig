@@ -64,6 +64,28 @@ test("installs through npm's Node entry and uses the installed CLI without execu
   const prefix = fs.realpathSync.native(f.prefix).replaceAll("'", "''");
   assert.ok(result.stdout.includes(`$env:Path = '${prefix};' + $env:Path`));
 });
+function powershell(script, env) {
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { env, encoding: "utf8", timeout: 30000, windowsHide: true });
+}
+test("the printed PATH command keeps every PowerShell quote character in the prefix", native, t => {
+  const f = fixture(t), prefix = path.join(f.root, "O\u2019Brien \u2018a\u2019 \u201A \u201B 'q'"), result = f.run([], { OWNED_INSTALL_PREFIX: prefix });
+  assert.equal(result.status, 0, result.stderr);
+  const command = result.stdout.split(/\r?\n/).find(line => line.startsWith("$env:Path = "));
+  const selected = powershell(`$env:Path = ''; ${command}; [Console]::Out.Write(($env:Path.Split(';')[0].ToCharArray() | ForEach-Object { [int]$_ }) -join ',')`, process.env);
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(selected.stdout, [...fs.realpathSync.native(prefix)].map(char => char.charCodeAt(0)).join(","));
+});
+test("a prefix that PATH cannot hold gets an explicit installed-entry invocation", native, t => {
+  const f = fixture(t), prefix = path.join(f.root, "work;tmp"), result = f.run([], { OWNED_INSTALL_PREFIX: prefix });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.includes("$env:Path = "), false);
+  const command = result.stdout.split(/\r?\n/).find(line => line.startsWith("$rig = "));
+  const selected = powershell(`${command}; [Console]::Out.Write((Test-Path -LiteralPath $rig -PathType Leaf))`, process.env);
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(selected.stdout, "True");
+  assert.ok(command.includes(path.join("work;tmp", "node_modules", "@openrig", "cli", "dist", "entry.cjs")));
+});
 for (const [stage, status, label] of [["install", 73, "2/4"], ["abi", 74, "2/4"], ["plan", 75, "3/4"]]) {
   test(`preserves ${stage} failure and stops before later stages`, native, t => {
     const f = fixture(t), result = f.run([], { OWNED_FAIL: stage, OWNED_STATUS: String(status) });
