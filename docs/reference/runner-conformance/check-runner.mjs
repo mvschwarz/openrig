@@ -478,7 +478,10 @@ const cases = {
       ["no allow option", undefined, rejectOnly, false],
     ];
     await Promise.all(cells.map(async ([label, asks, options, permitted, abort]) => {
-      const turns = [{ permission: { options }, holdMs: scale(abort ? 4000 : 1500) }, {}];
+      // The /abort cell's turn stays open through the whole window its permission_prompt is accepted in (the per-step
+      // bound, counted from the answer), then the cancellation step after it, so a late but valid notification still
+      // meets a live turn to cancel. A runner that cancels ends it at once.
+      const turns = [{ permission: { options }, holdMs: abort ? opts.waitMs + scale(4000) : scale(1500) }, {}];
       const h = await launch(`4-${label.replace(/[^a-z0-9]+/g, "-")}`, { scenario: { turns }, asks });
       if (!r.check(`${label}: the runner opens its conversation`, await ready(h), "no launch record")) return;
       h.paste(message(h, "edit the notes"));

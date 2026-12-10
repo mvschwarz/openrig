@@ -14,6 +14,8 @@
 // prompt without waiting on its accepted post, so it can die before the late report arrives.
 // --interrupt-delay <ms> keeps it another way too: it handles a Ctrl-C <ms> late, as a runner whose event loop is busy
 // does, and still sends session/cancel if the turn is open by then.
+// --notify-delay <ms> keeps it another way too: a refusal's Notification/permission_prompt goes out <ms> late, holding the
+// posts behind it, as a slow request does. The agent has its refusal at once.
 import { spawn } from "node:child_process";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -27,6 +29,7 @@ const withdrawAfterStop = argv.includes("--withdraw-after-stop");
 const readRetries = argv.includes("--read-retries") ? Number(argv[argv.indexOf("--read-retries") + 1]) : 0;
 const startupIdleMs = argv.includes("--startup-idle") ? Number(argv[argv.indexOf("--startup-idle") + 1]) : null;
 const interruptDelayMs = argv.includes("--interrupt-delay") ? Number(argv[argv.indexOf("--interrupt-delay") + 1]) : 0;
+const notifyDelayMs = argv.includes("--notify-delay") ? Number(argv[argv.indexOf("--notify-delay") + 1]) : 0;
 // --beat: the optional working beat (section 4). While a turn is open and nothing waits on a person, post active/liveness
 // every 10 s with livenessSeconds 30; after delivering an answer to an ask OpenRig opened, post active/permission_resolved
 // first. Breaks: beat-after-stop, beat-during-ask, no-resolve, beat-time-backwards (each beat says it happened 15 s
@@ -188,7 +191,11 @@ const allowOf = (options) => {
 async function onPermission(msg) {
   const { toolCall, options } = msg.params;
   if (!breaks.has("silent-permission")) show(`permission asked: ${toolCall?.title}`);
-  const refuseAndHold = () => { refuse(msg.id); attention = true; void post("Notification", "permission_prompt"); };
+  const refuseAndHold = () => {
+    refuse(msg.id); attention = true;
+    if (notifyDelayMs) holdNextPostMs = notifyDelayMs;
+    void post("Notification", "permission_prompt");
+  };
   const permit = () => { const allow = allowOf(options); if (allow) select(msg.id, allow.optionId); else refuseAndHold(); };
   if (breaks.has("no-submit")) { refuseAndHold(); return; }
   const askedInTurn = turn;

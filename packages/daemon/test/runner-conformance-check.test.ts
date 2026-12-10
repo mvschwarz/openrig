@@ -128,6 +128,19 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     expect(code).toBe(0);
   }, 90_000);
 
+  // A refusal's Notification/permission_prompt may arrive late in the window case 4 accepts it in (the per-step bound,
+  // 8 s here). This runner sends it 6 s after the refusal, past the 4 s the /abort cell's turn used to stay open, so the
+  // cell must still reach a live turn and check that /abort sends session/cancel.
+  it("passes case 4 for a runner whose permission_prompt arrives late in its window, and still checks the cancellation", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --notify-delay 6000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    const cancel = report.results[0]?.checks.find((c) => c.name === "denied_by_seat, then /abort: /abort sends session/cancel");
+    expect(cancel?.ok).toBe(true);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
   // --wait-ms is for slow machines: a larger one must stretch the fake agent's own timings with the check's settling times,
   // so a runner that keeps the contract still passes. With fixed fake timings, a factor of 3 outgrows case 1's handshake
   // delay; case 2's holds would first be outgrown at about a factor of 12.
