@@ -10,6 +10,7 @@ import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { OutboxHandler, OutboxHandlerError } from "../src/domain/outbox-handler.js";
@@ -1054,7 +1055,7 @@ describe("queue-only seat: a watchdog reminder is never typed (#3076)", () => {
   it("a later occurrence is noted on the cold row only while it's open, checked in the same write as the note", async () => {
     const dir = mkdtempSync(join(tmpdir(), "queue-only-note-"));
     const file = join(dir, "q.db");
-    const db = new Database(file);
+    const db = createDb(file);
     migrate(db, ALL_MIGRATIONS);
     const other = new Database(file, { timeout: 0 });
     cleanup.push(async () => { other.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });

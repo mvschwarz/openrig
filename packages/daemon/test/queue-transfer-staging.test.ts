@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { QUEUE_TRANSFER_MAX_BYTES, sealQueueTransfer } from "../src/domain/queue-transfer-format.js";
@@ -19,7 +20,7 @@ const work = `INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "openrig-stage-"));
-  db = new Database(join(root, "destination.db"));
+  db = createDb(join(root, "destination.db"));
   migrate(db, ALL_MIGRATIONS);
   db.exec("INSERT INTO rigs (id, name) VALUES ('demo-id','demo')");
   const source = new Database(":memory:");
@@ -46,7 +47,7 @@ it("keeps a staged envelope inactive after reopening the migrated database", () 
   const result = new QueueTransferStaging(db).import(archive);
   expect(result).toMatchObject({ status: "not_ready_for_activation", stage: { status: "staged", rowCount: 1 } });
   db.close();
-  db = new Database(join(root, "destination.db"));
+  db = createDb(join(root, "destination.db"));
   migrate(db, ALL_MIGRATIONS);
   expect(new QueueTransferStaging(db).list()).toEqual([result.stage]);
   expect(db.prepare("SELECT envelope FROM queue_transfer_staging").get()).toEqual({ envelope: Buffer.from(archive) });
