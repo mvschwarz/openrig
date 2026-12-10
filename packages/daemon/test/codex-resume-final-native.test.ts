@@ -103,12 +103,12 @@ describe.skipIf(process.platform === "win32")("native terminal final Codex resum
     expect(await finalObservation("OpenAI Codex (v0.0.0)\n› Ask Codex to do anything")).toMatchObject({ ok: true });
   }, nativeTestTimeoutMs);
 
-  it("never claims readiness while the Codex in the foreground hasn't confirmed the resume", async () => {
+  it("keeps the launch for attention while the Codex in the foreground hasn't confirmed the resume, never claiming readiness", async () => {
     // The production launch stages this fixture and execs it (#4731), so the fixture is the pane's foreground, not a
-    // staging shell. Its output never confirms the resume, which ends as a Codex foreground without a prompt does.
+    // staging shell. Its output never confirms the resume: unconfirmed isn't failed, so the launch is kept for attention.
     expect(await finalObservation("fixture output remains inconclusive")).toMatchObject({
-      ok: false, code: "resume_failed",
-      message: "Codex resume failed: timed out waiting for Codex to become active",
+      ok: false, code: "attention_required",
+      message: "Codex resume could not be verified; launch retained: the pane's foreground isn't a shell, and Codex hasn't shown its interactive screen, so it may still be starting.",
     });
   }, nativeTestTimeoutMs);
 });

@@ -263,11 +263,11 @@ describe("CodexResumeAdapter", () => {
   describe("verifyResume", () => {
     const fastOptions = { pollMs: 1, maxWaitMs: 5, sleep: async () => {} };
 
-    it("does not claim readiness from a Codex process name alone", async () => {
+    it("does not claim readiness from a Codex process name alone, and keeps the launch for attention", async () => {
       const adapter = new CodexResumeAdapter(mockTmux({
         getPaneCommand: async () => "codex", capturePaneContent: async () => "",
       }), fastOptions);
-      expect(await adapter.resume("pane", "codex_id", "same-id", "/repo")).toMatchObject({ ok: false, code: "resume_failed" });
+      expect(await adapter.resume("pane", "codex_id", "same-id", "/repo")).toMatchObject({ ok: false, code: "attention_required" });
     });
 
     it("probe returns resumed (codex foreground and ready prompt) -> { ok: true }", async () => {
@@ -371,7 +371,7 @@ describe("CodexResumeAdapter", () => {
       if (!result.ok) expect(result.message).toContain("returned to shell");
     });
 
-    it("probe stays inconclusive (unknown pane) past timeout -> { ok: false, code: 'resume_failed' }", async () => {
+    it("probe stays inconclusive (unknown pane) past timeout -> kept for attention, not claimed ready or failed", async () => {
       const adapter = new CodexResumeAdapter(
         mockTmux({
           getPaneCommand: async () => "unknown-binary",
@@ -384,8 +384,8 @@ describe("CodexResumeAdapter", () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.code).toBe("resume_failed");
-        expect(result.message).toContain("timed out");
+        expect(result.code).toBe("attention_required");
+        expect(result.message).toContain("launch retained");
       }
     });
 
