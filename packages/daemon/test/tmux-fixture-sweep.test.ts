@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { promisify } from "node:util";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fixtureWorkerPid, killOwnTmuxServers, killServer, sweepStaleTmuxServers, tmuxFixtureName, tmuxFixtureNameFor, tmuxSocketDirs } from "../../../test/tmux-fixture-sweep.js";
@@ -40,6 +40,43 @@ const serverAlive = async (name: string): Promise<boolean> => {
 const cleanup = async (...names: string[]): Promise<void> => {
   for (const name of names) await exec(`tmux -L ${q(name)} kill-server 2>/dev/null || true`);
 };
+
+// GitHub macOS runners confine the suite with sandbox-exec: unix-socket connects are allowed only
+// under the run's IPC root (where TMUX_TMPDIR points), so a server planted in the real fallback
+// root /tmp/tmux-<uid> — exactly what the fallback-dir test below does — is unreachable by any
+// client: tmux answers "error connecting to ... (Operation not permitted)". Probe that capability
+// before the suite runs: spawn a throwaway server in the fallback root and connect a client to it.
+// An environment that cannot exercise the fallback root skips that one test, with the reason logged
+// below; the test's own assertions are untouched.
+const fallbackProbeName = tmuxFixtureNameFor(process.pid, "fb-probe");
+let fallbackProbeReason: string | undefined;
+const fallbackRootUsable = (() => {
+  if (!available || process.getuid === undefined) return false;
+  const dir = path.join("/tmp", `tmux-${process.getuid()}`);
+  const socketPath = path.join(dir, fallbackProbeName);
+  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
+  catch (error) { fallbackProbeReason = `cannot create the fallback root ${dir}: ${String(error)}`; return false; }
+  try {
+    // The probe session self-terminates (short sleep): a sandbox that denies client connects also
+    // denies kill-server, so an unkillable probe server must not outlive its own session.
+    const start = spawnSync("sh", ["-c", `tmux -S ${q(socketPath)} new-session -d -x 80 -y 24 ${q("sleep 30")}`], { env: cleanEnv, timeout: 15_000 });
+    if (start.error !== undefined) { fallbackProbeReason = `new-session in the fallback root failed to start: ${String(start.error)}`; return false; }
+    if (start.status !== 0) { fallbackProbeReason = `new-session in the fallback root failed: ${String(start.stderr ?? "").trim()}`; return false; }
+    const connect = spawnSync("sh", ["-c", `tmux -S ${q(socketPath)} list-sessions`], { env: cleanEnv, timeout: 10_000 });
+    if (connect.error !== undefined) { fallbackProbeReason = `a client cannot reach a server in the fallback root: ${String(connect.error)}`; return false; }
+    if (connect.status !== 0) { fallbackProbeReason = `a client cannot reach a server in the fallback root: ${String(connect.stderr ?? "").trim()}`; return false; }
+    return true;
+  } finally {
+    // Full teardown on every path: kill the probe server, wait out the server's trailing socket
+    // unlink, and clear residue the kill could not remove (the server self-terminates otherwise).
+    spawnSync("sh", ["-c", `tmux -S ${q(socketPath)} kill-server 2>/dev/null || true`], { env: cleanEnv, timeout: 10_000 });
+    for (let i = 0; i < 20 && fs.existsSync(socketPath); i++) spawnSync("sleep", ["0.1"], { timeout: 1_000 });
+    try { fs.rmSync(socketPath, { force: true }); } catch { /* leave it */ }
+  }
+})();
+if (fallbackProbeReason !== undefined) {
+  console.warn(`tmux-fixture-sweep: skipping "stops a live fallback-dir fixture under a TMUX_TMPDIR override" — this environment cannot exercise the real fallback root: ${fallbackProbeReason}`);
+}
 
 describe("tmux fixture sweep naming", () => {
   it("attributes a fixture to the one worker pid in its fixed position, never to numbers in the suffix", () => {
@@ -146,7 +183,7 @@ describe("tmux fixture sweep", () => {
     }
   });
 
-  it.runIf(available && process.getuid !== undefined)("stops a live fallback-dir fixture under a TMUX_TMPDIR override", async () => {
+  it.runIf(available && process.getuid !== undefined && fallbackRootUsable)("stops a live fallback-dir fixture under a TMUX_TMPDIR override", async () => {
     const fallbackDir = path.join("/tmp", `tmux-${process.getuid?.()}`);
     fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
     const overrideDir = fs.mkdtempSync("/tmp/or-sweep-");
