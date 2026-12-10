@@ -1782,7 +1782,7 @@ resume/successor launch reads it at call time. Examples:
     .option("--account-home <path>", "Target Codex/Claude home or Pi account directory containing auth.json; also permits a same-runtime successor")
     .option("--token-file <path>", "With a Claude account home, its required subscription token reference")
     .option("--account-label <label>", "With --token-file, the selected account's label")
-    .option("--permission-mode <mode>", "Target native permission choice; default: inherit the seat's member and rig policy")
+    .option("--permission-mode <mode>", "Target native permission choice, or inherit for member and rig policy; default: an account move within one runtime keeps the seat's own choice, otherwise member and rig policy")
     .option("--confirm-timeout <seconds>", "How long the successor has to confirm the handover (default 180)")
     .option("--dry-run", "Show the plan and any Claude permission mode blocker without changing anything")
     .option("--confirm <switch-id>", "For the staged successor only: confirm the handover (with --note)")

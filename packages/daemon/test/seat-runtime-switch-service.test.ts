@@ -1196,6 +1196,23 @@ profiles:
     })).toMatchObject({ ok: true, permission: { mode: "acceptEdits", source: "explicit" } });
   });
 
+  it("an explicit inherit on a Claude account move takes member and rig policy and clears the seat's own choice", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, permissionMode: "inherit", reason: "Select account" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, permission: { mode: "inherit", source: "member_or_rig_policy" } });
+    expect((preview as { dropped?: Array<{ setting: string; value: string }> }).dropped).toEqual(
+      expect.arrayContaining([{ setting: "native permission choice", value: "claude-code:manual" }]));
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, changed: true });
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0].permissionMode).not.toBe("manual");
+    expect(new NativePermissionStore(db).read(nodeId)).toBeNull();
+  });
+
   it.each([undefined, "none"] as const)("carries retained Claude rules and MCP selection (%s) into the target successor", async claudeMcp => {
     const rules = { allow: ["Read(./work/**)"], deny: ["Read(./private/**)"] };
     db.prepare("UPDATE nodes SET claude_permissions_json=? WHERE id=?").run(JSON.stringify(rules), nodeId);

@@ -370,20 +370,21 @@ export class SeatRuntimeSwitchService {
         : `${target} isn't available on this daemon, so no successor can start here.`);
     }
 
-    // Settings: the target's explicit permission choice, else, on an account move within one runtime (another account home, or
-    // back to the configured one), the seat's own choice, kept, else member and rig policy. A change of runtime never carries the
-    // source's selection: its mode means nothing on another runtime.
+    // Settings: the target's explicit permission choice (an explicit "inherit" names member and rig policy), else, when no mode is
+    // given on an account move within one runtime (another account home, or back to the configured one), the seat's own choice,
+    // kept, else member and rig policy. A change of runtime never carries the source's selection: its mode means nothing on
+    // another runtime.
     const permissions = new NativePermissionStore(db);
     let selection: NativePermissionSelection | null = null;
     let sourceSelection: { runtime: string; mode: string } | null = null;
     let kept = false;
     try {
       sourceSelection = permissions.read(node.id);
-      const mode = explicit.permissionMode ?? "inherit";
-      if (mode === "inherit" && node.runtime === target && sourceSelection?.runtime === target) {
+      const mode = explicit.permissionMode;
+      if (mode === undefined && node.runtime === target && sourceSelection?.runtime === target) {
         selection = { runtime: target, mode: sourceSelection.mode } as NativePermissionSelection;
         kept = true;
-      } else if (mode !== "inherit") {
+      } else if (mode !== undefined && mode !== "inherit") {
         selection = target === "claude-code" && mode !== "floor" && mode !== "full_bypass"
           ? (/^[A-Za-z][A-Za-z0-9_]*$/.test(mode) ? { runtime: "claude-code", mode } : (() => { throw new Error(`"${mode}" isn't a permission mode.`); })())
           : validateNativePermissionSelection(target, mode);
