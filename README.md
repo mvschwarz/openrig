@@ -53,8 +53,8 @@ install, the OpenRig view and the handoff to the operator, so adding it isn't th
 **Or install OpenRig directly, without installing the skill first.** Follow [Before you start](docs/reference/getting-started.md#before-you-start) first, including the Node.js instructions for a Mac where you aren't an administrator. In a terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh
 ```
 
 The first line shows the plan and changes nothing. The second installs the latest published OpenRig and runs setup. It checks both Claude Code and Codex; to set up only one provider, use [the step-by-step route](#install-it-yourself).
