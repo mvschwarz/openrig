@@ -378,7 +378,7 @@ export type RigEvent =
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
-  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
+  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
       readinessCode?: string }
   // OPR.0.4.3.06 — startup proof (challenge-verified orientation). Append-only.
@@ -1008,6 +1008,14 @@ export interface NodeInventoryEntry {
   latestError: string | null;
   /** The stage of this session's own startup failure, read only while startup needs attention (`harness_not_started`: no harness). */
   latestErrorStage?: string | null;
+  /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
+  sessionStartedAt?: string | null;
+  /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the route's first
+   *  check passes (a binding with a tmux session, and Core holding its startup context), and the session hasn't ended, which the
+   *  route's live pane check would refuse. The route still checks the seat is ready (signed in) first. Null when no startup is owed. */
+  startupContinuable?: boolean | null;
+  /** Why not, when startupContinuable is false. */
+  startupContinuableReason?: string;
   // Extended fields
   model: string | null;
   /** The effort a managed launch sends: the seat's explicit choice, else the authored value.

@@ -150,6 +150,7 @@ export function getLatestStartupFailedEvent(db: Database.Database, nodeId: strin
   forkContextPending?: { parentToken: string; isRestore: boolean };
   hasPendingWork?: boolean;
   stage?: StartupFailureStage;
+  notContinuable?: string;
   requestedResumeToken?: string | null;
   requestedResumeType?: string | null;
   readinessCode?: string;
@@ -1504,7 +1505,7 @@ export class StartupOrchestrator {
   }
 
   private fail(
-    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap },
+    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
     status: "attention_required" | "failed",
     errors: string[],
     evidence?: string,
@@ -1533,6 +1534,12 @@ export class StartupOrchestrator {
     if (status === "attention_required" && pendingContext && input.binding.tmuxSession) {
       errors.push(`After resolving it in ${input.binding.tmuxSession}, run: rig seat continue ${shellQuote(input.binding.tmuxSession)}`);
     }
+    // Why continuing isn't offered, when it's known, for readers that show the choice (node inventory's startupContinuableReason).
+    const notContinuable = status === "attention_required" && !pendingContext
+      ? input.inputDeliveryFailure ? "a startup input may already be in the input box, so the startup isn't sent again"
+        : input.firstInputPassed ? "the first startup input was passed at launch and its submission is unconfirmed"
+        : input.notContinuable
+      : undefined;
     this.sessionRegistry.updateStartupStatus(input.sessionId, status);
     this.eventBus.emit({
       type: "node.startup_failed",
@@ -1547,6 +1554,7 @@ export class StartupOrchestrator {
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),
       ...(hasPendingWork !== undefined ? { hasPendingWork } : {}),
+      ...(notContinuable ? { notContinuable } : {}),
       requestedResumeToken: input.resumeToken ?? null,
       requestedResumeType: input.resumeType ?? null,
       ...(probe ? { probe } : {}),
@@ -1789,7 +1797,8 @@ export class StartupOrchestrator {
     const why = input.oneShotSent ? "a one-shot startup action already ran and must not run twice"
       : input.refusedWithStagedInput ? "the next startup input may still be in the input box"
       : "this start was a restore, and continuing delivers a fresh start's context";
-    return this.fail(input, "attention_required", [
+    const notContinuable = continuable ? undefined : continuity !== "fresh" ? `continuing isn't offered for a ${continuity} start` : why;
+    return this.fail({ ...input, ...(notContinuable ? { notContinuable } : {}) }, "attention_required", [
       refused.reason ?? "The runtime refused a startup turn.",
       ...also,
       ...(input.refusedWithStagedInput ? [
