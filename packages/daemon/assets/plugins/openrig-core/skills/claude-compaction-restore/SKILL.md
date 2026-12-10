@@ -87,13 +87,17 @@ worlds, not the same files read more fully. Choose your class from your role (`r
 instruction file or your own map can name the class explicitly, and that overrides the role default. In both
 classes, transcripts and the session JSONL appear only as targeted line ranges, never as whole files.
 
-If there is no ranked list (no preparation turn happened), use this default order. Default seats stop at about
-100k of real context:
+If no usable effective compaction window is recorded (no map, or an older map without that information),
+continue the prescribed restore steps and mark the scaled read budget `unknown` in the read-depth audit.
+Do not guess a window or present the 1M reference figures as this seat's scaled estimate. The ranked list,
+or the fallback below when there is no ranked list, still supplies the source order.
+
+If there is no ranked list (no preparation turn happened), use this default order. Default seats read:
 1. the post-compaction world profile;
 2. the mission or slice `SPEC.md` and `NOTES.md`;
 3. rows you hold.
 
-High-context seats then add, to about 200k:
+High-context seats then add:
 1. the full System World install;
 2. the full Project World, public and private;
 3. the mission's `PROGRESS.md` and recent returns;
@@ -161,7 +165,9 @@ You are about to lose every connection you have built. Spend this turn making th
    - **The first entry** is the post-compaction world profile, with its size from
      `rig context profile … --json` (`totalEstimatedTokens`).
    - **Tier lines:** keep a running bytes ÷ 4 total, draw the Tier 1 line at about 50k (about 100k of real
-     context), and continue to about 100k for Tier 2 (about 200k real).
+     context), and continue to about 100k for Tier 2 (about 200k real). Record the effective compaction
+     window and threshold calculation beside these lines, and scale these reference targets to that window
+     (see "Two restore classes").
    - **Rank for connections.** Prefer the entry that connects the most other things you need, and choose a
      section that explains how things fit over a long file of detail you can look up later.
 6. **Link the chain.** Name the previous restore map (and its `RESTORED` note, if one exists) so a later
