@@ -2234,7 +2234,8 @@ export class RestoreOrchestrator {
       if (record) return record.launcher && !isVersionFile(record.launcher)
         ? { path: record.launcher, how: record.launcherHow, reconstructed: record.launcherReconstructed === true } : undefined;
     }
-    const read = await this.readProcessLaunch(running.pid).catch(() => null);
+    let read: NativeProcessLaunch | null;
+    try { read = await this.readProcessLaunch(running.pid); } catch { read = null; }
     const launch = read?.argv.length ? read : null;
     // No record: its launch found `claude` on its PATH (classic or managed), so that lookup comes first, as a restart's does.
     const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(running.command), env: launch?.env ?? null, cwd: null,
