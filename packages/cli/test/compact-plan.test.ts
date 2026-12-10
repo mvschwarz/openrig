@@ -626,6 +626,19 @@ describe("rig compact-plan", () => {
       expect(output).toContain("raise Claude's autoCompactWindow");
     });
 
+    it("does not estimate room from an unreadable sample time or one a day ahead", async () => {
+      const { deps } = makeDeps({ nodesByRig: { "rig-0": [
+        claude("future@test-rig", 276_000, 69, { sampledAt: new Date(Date.now() + 86_400_000).toISOString() }),
+        claude("unreadable@test-rig", 276_000, 69, { sampledAt: "unreadable" }),
+      ] } });
+      await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+      const { thresholdRoom } = JSON.parse(logs.join(""));
+      expect(thresholdRoom).toHaveLength(2);
+      for (const seat of thresholdRoom) {
+        expect(seat).toMatchObject({ room: "unknown", estimatedMarginTokens: null, sample: { freshness: "unknown" } });
+      }
+    });
+
     it("says why the room is unknown instead of guessing, and never reads unknown as zero", async () => {
       const { deps } = makeDeps({ nodesByRig: { "rig-0": [
         claude("older-claude@test-rig", 276_000, 0, { compactionUsedPercentage: null, usedPercentage: 28 }),
