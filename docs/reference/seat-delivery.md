@@ -297,6 +297,10 @@ recipient alone doesn't make the command fail. The reasons are:
 one with a reused `deliveryId`; the result warns older callers that this field no
 longer deduplicates input. The CLI does not generate a deduplication key.
 
+An [activity-bound conditional send](daemon-http-clients.md#conditional-terminal-input) keeps its condition
+with the delivery ID. If a draft blocks that send, it stays for inspection. After input may have been written,
+the ID cannot start a second attempt.
+
 The last recorded managed-compaction input refusal appears as `inputReadFailure` in the attempt
 record and `rig compact --state`: the preparation or compact stage, `composer`
 (the explicit composer hold) or `draft-aware` check, reader status, confidence,
@@ -548,7 +552,7 @@ and remain unchanged before Enter. Labels alone do not prove arbitrary content.
 Migration `100_typing_guard_modes` extends the existing guard/audit rows and
 adds receipt metadata to the original outbox rows; it creates no tables, retry
 indexes or executable requests. Combined wakes retain each original ID and body.
-A held queue wake stays on the existing queue recovery path. A row created straight to
+A queue wake that no longer applies when the guard holds it (its row has closed or moved on) is ended in the same step that records the hold: it is not kept, takes no place in the seat's held-message quota, and is not folded into the sender's other held messages. When several wakes were sent together and only some no longer apply, those are ended and the rest are held and folded with the sender's earlier held messages as any held message is. A wake whose row a transfer fenced, and a handoff's notice a scrub blanked, are held as they always were, set apart from the folding the others get: the transfer settles the first, and the queue writes the second again from its record on its next pass when the scrub landed while the notice's own send was under way (a notice a scrub blanks after it is already held stays held and blank, and keeps its place in the seat's held-message quota, until the recovery pass that runs when the daemon starts writes it again from its record or retires it when no record can write it, and leaves it as it is when a record is there but can't be read; `rig seat retire-held-message` retires it sooner). A notice that still has its text is not set apart: a current one is held and folded with the sender's other held messages like any other, and one that no longer applies is ended like any other wake. A held queue wake that still applies stays on the existing queue recovery path. A row created straight to
 a `draft-aware` seat, or handed to it with `rig queue handoff`, is tried again when the
 seat next reports idle while it's still in `draft-aware` mode, whichever wake was held (the
 row's own, its unpark's or its reroute's), through the same guarded

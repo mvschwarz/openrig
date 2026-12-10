@@ -39,6 +39,9 @@ export interface ProjectionEntry {
   pluginType?: "claude" | "codex" | "auto";
   /** Set for skills and supported Claude fragments that explicitly follow today's source. */
   onRestore?: SkillOnRestore;
+  /** The file name a file-shaped resource (a subagent) is written under, where it differs from its source file's own name
+   *  (an added subagent whose file name another selected subagent already holds). Absent: the source file's name. */
+  fileName?: string;
 }
 
 export type ClaudeFragmentEntry = ProjectionEntry & { category: "runtime_resource"; resourceType: ClaudeJsonFragmentType };
@@ -74,7 +77,9 @@ export interface ProjectionInput {
   fsOps: ProjectionFsOps;
   /** Optional: resolve target path for conflict detection. If absent, all entries are safe_projection.
    *  P17: the source absolutePath rides as the 4th arg so file-shaped targets
-   *  (subagent basenames) can be derived; existing 3-arg callers unaffected. */
+   *  (subagent basenames) can be derived; existing 3-arg callers unaffected.
+   *  A subagent written under another file name (`ProjectionEntry.fileName`) rides as a path in the source's folder
+   *  that ends in that name, so the basename is the file's destination name. */
   resolveTargetPath?: (category: string, effectiveId: string, cwd: string, sourcePath?: string) => string | null;
   /** P20 — the projector's LAST-written hash for a target (from the projection
    *  manifest), or null. Absent → classify falls back to P17 (hash_conflict).
@@ -105,15 +110,11 @@ const CATEGORY_MAP: Record<string, ProjectionEntry["category"]> = {
  */
 export function planProjection(input: ProjectionInput): PlanResult {
   const { config, collisions, fsOps } = input;
-  const errors: string[] = [];
   const diagnostics: string[] = [];
   const entries: ProjectionEntry[] = [];
 
-  // Check for import/import ambiguity in selected resources
-  const ambiguityErrors = checkAmbiguity(config.selectedResources, collisions);
-  if (ambiguityErrors.length > 0) {
-    return { ok: false, errors: ambiguityErrors };
-  }
+  const rejections = projectionRejections(config, collisions);
+  if (rejections.length > 0) return { ok: false, errors: rejections };
 
   // Record collision diagnostics
   for (const col of collisions) {
@@ -146,10 +147,6 @@ export function planProjection(input: ProjectionInput): PlanResult {
       if (catKey === "plugins") {
         const pluginSource = (qr.resource as { source: { kind: string; path: string } }).source;
         resourcePath = pluginSource.path;
-        if (resourcePath.startsWith("openrig-home:") && nodePath.isAbsolute(resourcePath.slice("openrig-home:".length))) {
-          errors.push(`Plugin "${qr.effectiveId}": openrig-home: requires a relative path.`);
-          return { ok: false, errors };
-        }
         absolutePath = resolvePluginPath(resourcePath, qr.sourcePath, OPENRIG_HOME);
       } else {
         resourcePath = (qr.resource as { path: string }).path;
@@ -178,6 +175,8 @@ export function planProjection(input: ProjectionInput): PlanResult {
         }
       }
 
+      if (catKey === "subagents" && qr.projectedFile) entry.fileName = qr.projectedFile;
+
       if (catKey === "plugins") {
         const pluginRes = qr.resource as { pluginType?: "claude" | "codex" | "auto" };
         entry.pluginType = pluginRes.pluginType ?? "auto";
@@ -192,7 +191,10 @@ export function planProjection(input: ProjectionInput): PlanResult {
 
       // Classify using hash-based conflict detection
       if (input.resolveTargetPath) {
-        const targetPath = input.resolveTargetPath(catSingular, qr.effectiveId, config.cwd, entry.absolutePath);
+        const targetPath = input.resolveTargetPath(
+          catSingular, qr.effectiveId, config.cwd,
+          entry.fileName ? nodePath.join(nodePath.dirname(entry.absolutePath), entry.fileName) : entry.absolutePath,
+        );
         if (targetPath) {
           // P17 dir-shaped realism: a skill source is a DIRECTORY — compare the
           // representative SKILL.md (readFile on a dir would throw the classifier
@@ -254,6 +256,33 @@ export function planProjection(input: ProjectionInput): PlanResult {
   };
 }
 
+// -- What a seat's saved startup context keeps of an entry --
+
+/** The properties of a plan entry that a seat's saved startup context keeps (`projection_entries_json`), for a launch and a runtime
+ *  switch alike: a restore replays the saved entries without resolving the spec again, so a property left out here is lost to it (#4352:
+ *  the file name a subagent was given). */
+export function savedProjectionEntry(e: ProjectionEntry) {
+  return {
+    category: e.category, effectiveId: e.effectiveId, sourceSpec: e.sourceSpec, sourcePath: e.sourcePath, resourcePath: e.resourcePath,
+    absolutePath: e.absolutePath, resourceType: e.resourceType, mergeStrategy: e.mergeStrategy, target: e.target,
+    ...(e.fileName ? { fileName: e.fileName } : {}),
+    ...(e.onRestore ? { onRestore: e.onRestore } : {}),
+  };
+}
+
+// -- Rejections that need no terminal --
+
+/** Every reason this node's selection cannot be planned. They read only the selection, so a launch asks before it creates a terminal. */
+export function projectionRejections(config: Pick<ResolvedNodeConfig, "selectedResources">, collisions: ResourceCollision[]): string[] {
+  const ambiguous = checkAmbiguity(config.selectedResources, collisions);
+  if (ambiguous.length > 0) return ambiguous;
+  return config.selectedResources.plugins.flatMap((qr) => {
+    const path = (qr.resource as { source: { path: string } }).source.path;
+    return path.startsWith("openrig-home:") && nodePath.isAbsolute(path.slice("openrig-home:".length))
+      ? [`Plugin "${qr.effectiveId}": openrig-home: requires a relative path.`] : [];
+  });
+}
+
 // -- Ambiguity guard --
 
 function checkAmbiguity(selected: ResolvedResources, collisions: ResourceCollision[]): string[] {
@@ -270,6 +299,9 @@ function checkAmbiguity(selected: ResolvedResources, collisions: ResourceCollisi
 
   for (const { category, resources } of categoryEntries) {
     for (const qr of resources) {
+      // Wrapper imports cannot make a reference already resolved in the stock spec's own scope ambiguous.
+      // Genuinely ambiguous stock references were rejected by resolveProfileUses before reaching this plan.
+      if (qr.inheritedFrom) continue;
       // Only check unqualified ids (no colon)
       if (qr.effectiveId.includes(":")) continue;
 

@@ -1,4 +1,6 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
+import { parseTurnResult, recordTurnResult } from "../domain/recent-turn-results.js";
+import { reconcilePendingTurnFailureNotices } from "../domain/turn-failure-notice.js";
 import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
@@ -344,6 +346,10 @@ function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: Acti
   } catch {
     return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
   }
+  // A registered occupant while the current generation is unknown: not known to be replaced, so not stale.
+  if (standing === "unknown") {
+    return c.json({ ok: false, code: "generation_resolver_error", error: `Occupant generation is unavailable; ${outcome}` }, 503);
+  }
   if (standing === "stale") {
     return c.json({ ok: false, code: "activity_grant_stale", error: `This activity grant's launch generation no longer occupies the seat; ${outcome}` }, 409);
   }
@@ -423,6 +429,17 @@ activityRoutes.post("/pi-usage", async (c) => {
   recordPiCompactions(req.db, { nodeId: req.seat.nodeId, piSessionId: req.piSessionId,
     compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
       .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null, completed: fact.completed ?? null })) }, new Date().toISOString());
+  // Usage-only failures have no live turn report to carry their notice; the same reconciliation
+  // the live-report path and the queue sweep run records them here from the merged projection.
+  const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+  if (queue) {
+    try {
+      await reconcilePendingTurnFailureNotices(queue, req.seat);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      console.warn(`[turn-results] could not record failure notice for ${req.seat.nodeId}`);
+    }
+  }
   return c.json({ ok: true, ...result, rejected: facts.length - valid.length,
     // Only for a runner that looks up charges; otherwise the reply is unchanged.
     ...(req.body.wantCharged === true ? { charged: store.chargedEntryIds(req.piSessionId, valid.map((fact) => fact.entryId)) } : {}) });
@@ -795,14 +812,18 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       }
       // #1524 (a) for Codex, #2768 for Claude, synchronous with the write below (no await between them): a known earlier
       // occupant's hook (its generation is registered for this node and isn't the current one) neither writes nor
-      // publishes. An absent or unregistered generation, no current tenure, or an unreadable ledger keep today's write.
+      // publishes. An absent or unregistered generation, a node with no tenure, or an unreadable ledger keep today's write;
+      // an UNKNOWN current generation (a failed mint) still refuses a generation the ledger shows was replaced.
       // A no-launch adoption (reconcile, bind, self-attach) registers the live process again without replacing it, so
       // an occupant followed only by adoptions is still current; a launch after it is what makes it earlier.
       if (runtime === "codex" || runtime === "claude-code") {
         let generationMismatch = false;
         try {
+          // An UNKNOWN current generation (null: a failed mint) is no proof either way, so it neither skips this check
+          // nor decides it. What proves a report earlier is the ledger: its generation is registered and a launch was
+          // registered after it. A node with no tenure has nothing registered, so it keeps today's write.
           const current = sessionRegistry.currentOccupantTenure(resolved.nodeId);
-          generationMismatch = !!generation && !!current && current.generationUuid !== generation
+          generationMismatch = !!generation && (current === null || current.generationUuid !== generation)
             && sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation)
             && !sessionRegistry.isOccupantContinuedByAdoption(resolved.nodeId, generation);
         } catch { /* an unreadable ledger is no evidence of a mismatch */ }
@@ -834,11 +855,14 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       }
       // #2341: a reserved occupant generation is registered only when its launch or handover commits. Until then, and
       // after a failed handover, its Claude hooks don't move the seat's resume target, which stays the registered
-      // occupant's conversation. An absent generation, no current tenure or an unreadable ledger keep today's write.
+      // occupant's conversation. An absent generation, a node with no tenure or an unreadable ledger keep today's write.
+      // An UNKNOWN current generation (a failed mint) is not "no tenure": the seat has registered occupants, so an
+      // unregistered generation still doesn't move the resume target, as when the previous generation read as current.
       if (runtime === "claude-code" && generation && !currentGeneration) {
         let uncommitted = false;
         try {
-          uncommitted = !!sessionRegistry.currentOccupantTenure(resolved.nodeId)
+          uncommitted = (!!sessionRegistry.currentOccupantTenure(resolved.nodeId)
+              || sessionRegistry.isOccupantGenerationUnknown(resolved.nodeId))
             && !sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation);
         } catch { /* an unreadable ledger is no evidence */ }
         if (uncommitted) {
@@ -949,6 +973,32 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
 
   // #2702: a turn, stop or notification from another runtime started inside the seat is that harness's, not the seat's.
   if (reportedByAnotherRuntime(body)) return c.json({ ok: true, ignored: "transcript_not_this_session" });
+  if (body.eventFamily === "turn_result") {
+    const runtime = stringOrNull(body.runtime);
+    const sessionName = stringOrNull(body.sessionName);
+    const nodeId = stringOrNull(body.nodeId);
+    const seat = store.resolveSession({ sessionName, nodeId });
+    const source = runtime === "omp-tui" ? "omp-extension" : runtime === "omp" ? "omp-rpc"
+      : runtime === "pi" || (runtime && seat && recordedRunner(
+        (store.db.prepare(`SELECT ${sessionCommunityRunnerSelect(store.db)} AS runner FROM sessions s WHERE s.id = ?`)
+          .get(seat.sessionId) as { runner: number | null } | undefined)?.runner)) ? "pi-rpc" : null;
+    const report = source ? parseTurnResult(body, source) : null;
+    if (!report || !seat || seat.runtime !== runtime || !sessionName || seat.sessionName !== sessionName
+      || (nodeId && nodeId !== seat.nodeId) || !continuesCurrentOccupant(c, store, seat.nodeId)(report.generation)) {
+      return c.json({ ok: false, code: "turn_result_unattributed" }, 409);
+    }
+    recordTurnResult(store.db, { ...report, nodeId: seat.nodeId });
+    const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+    if (queue) {
+      try {
+        await reconcilePendingTurnFailureNotices(queue, seat);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        console.warn(`[turn-results] could not record failure notice for ${seat.nodeId}`);
+      }
+    }
+    return c.json({ ok: true });
+  }
   // #3513: take reports before the permission and PostToolBatch branches return. The fixed PermissionRequest
   // diagnostic carries no conversation or Remote Control fields.
   observeRemoteControl(c, store, body);
@@ -1257,12 +1307,16 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
     const resolved = ctx.store.resolveSession({ sessionName: stringOrNull(body.sessionName), nodeId: stringOrNull(body.nodeId) });
     if (!resolved) return c.json({ ok: false, code: "session_not_found", error: "No seat matches this request's sessionName or nodeId." }, 404);
     let current: string | null;
+    const generation = stringOrNull(body.generation);
     try {
       current = ctx.registry.currentOccupantTenure(resolved.nodeId)?.generationUuid ?? null;
+      // A registered occupant while the current generation is unknown isn't known to be replaced: not stale.
+      if (current === null && generation && ctx.registry.isOccupantGenerationRegistered(resolved.nodeId, generation)) {
+        return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable; nothing was asked." }, 503);
+      }
     } catch {
       return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
     }
-    const generation = stringOrNull(body.generation);
     if (!generation || generation !== current) {
       return c.json({ ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant; nothing was asked." }, 409);
     }

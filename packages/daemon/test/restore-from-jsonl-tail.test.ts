@@ -34,6 +34,18 @@ function packet(file: string, dir: string, out: string, ...extra: string[]): str
 }
 
 describe("restore-from-jsonl --tail-bytes", () => {
+  it("two builds of one native session at the same timestamp retain distinct complete folders", () => {
+    const { dir, file } = transcript();
+    const first = packet(file, dir, "packets");
+    const before = Object.fromEntries(PACKET_FILES.map(name => [name, readFileSync(join(first, name), "utf8")]));
+    const second = packet(file, dir, "packets");
+    expect(second).not.toBe(first);
+    expect(readdirSync(join(dir, "packets"))).toHaveLength(2);
+    for (const name of PACKET_FILES) {
+      expect(readFileSync(join(first, name), "utf8")).toBe(before[name]);
+      expect(statSync(join(second, name)).isFile()).toBe(true);
+    }
+  });
   it("builds the packet from the last N bytes, skips the line the cut falls in, and says what it covers", () => {
     const { dir, file, lineBytes } = transcript();
     const size = statSync(file).size;
@@ -59,10 +71,10 @@ describe("restore-from-jsonl --tail-bytes", () => {
     const whole = packet(file, dir, "whole");
     const tailed = packet(file, dir, "tailed", "--tail-bytes", String(statSync(file).size));
     for (const name of PACKET_FILES) {
-      expect(readFileSync(join(tailed, name), "utf8").replaceAll(join(dir, "tailed"), "OUT"), name)
-        .toBe(readFileSync(join(whole, name), "utf8").replaceAll(join(dir, "whole"), "OUT"));
+      expect(readFileSync(join(tailed, name), "utf8").replaceAll(tailed, "OUT"), name)
+        .toBe(readFileSync(join(whole, name), "utf8").replaceAll(whole, "OUT"));
     }
-    expect(readdirSync(join(dir, "tailed"))).toEqual(readdirSync(join(dir, "whole")));
+    expect(readdirSync(tailed).sort()).toEqual(readdirSync(whole).sort());
   });
 
   it("ends the tail at the size it recorded, so turns appended while it reads stay out of the packet and its coverage", () => {

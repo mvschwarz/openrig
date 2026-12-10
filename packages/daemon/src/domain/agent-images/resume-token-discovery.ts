@@ -64,6 +64,12 @@ export function discoverResumeToken(db: Database.Database, sourceSession: string
     };
   }
   if (runtime === "claude-code") {
+    // #4723: a token Claude's SessionStart hook recorded follows the conversation (launch, /clear, /resume), while the
+    // status-line telemetry keeps the previous conversation's id once its feed stops. The hook's record wins over it.
+    const resumeToken = sessionRow.resume_token?.trim() || null;
+    if (resumeToken && hookRecordedToken(db, sessionRow.id)) {
+      return { ok: true, result: { runtime, nativeId: resumeToken, nodeCwd } };
+    }
     const contextSessionId = discoverClaudeContextSessionId(db, sessionRow.node_id, sourceSession);
     return {
       ok: true,
@@ -87,8 +93,8 @@ export function discoverResumeToken(db: Database.Database, sourceSession: string
 }
 
 /** The two records a Claude seat's conversation is discovered from, kept apart: its telemetry (context_usage.session_id)
- *  and its resume token (sessions.resume_token). discoverResumeToken prefers the first; a caller that must not pick one
- *  silently (#3218 item 2) compares them itself. Null when the session is unknown or not a Claude seat. */
+ *  and its resume token (sessions.resume_token). discoverResumeToken prefers the first unless a hook recorded the
+ *  second (#4723); a caller that must not pick one silently (#3218 item 2) compares them itself. Null when the session is unknown or not a Claude seat. */
 export function discoverClaudeConversationRecords(db: Database.Database, sourceSession: string):
   { sessionName: string; nodeId: string; nodeCwd: string | null; telemetry: string | null; resumeToken: string | null } | null {
   const sessionName = savedSessionName(db, sourceSession);
@@ -106,6 +112,17 @@ export function discoverClaudeConversationRecords(db: Database.Database, sourceS
     telemetry: discoverClaudeContextSessionId(db, sessionRow.node_id, sessionName),
     resumeToken: sessionRow.resume_token?.trim() || null,
   };
+}
+
+function hookRecordedToken(db: Database.Database, sessionId: string): boolean {
+  try {
+    const row = db.prepare("SELECT resume_provenance FROM sessions WHERE id = ?").get(sessionId) as
+      { resume_provenance: string | null } | undefined;
+    return row?.resume_provenance === "hook";
+  } catch {
+    // Older stores without the provenance column: no hook record to prefer.
+    return false;
+  }
 }
 
 function discoverClaudeContextSessionId(

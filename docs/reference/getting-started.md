@@ -215,15 +215,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.30` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.31` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -249,11 +249,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -981,9 +981,19 @@ What it costs:
 - **Source settings are cleared, not mapped.** The model, effort, Codex profile
   and an explicit native permission choice don't carry over, and neither does a
   model or effort the agent spec declares for the source runtime. Member and rig
-  permission policy are kept.
+  permission policy are kept. An account move within one runtime (`--account-home`,
+  or back to the configured account) keeps the seat's own permission choice, so a
+  seat set to Manual stays in Manual.
 - **Two processes until cutover.** The successor runs on the target's account
   while the switch is open.
+- **The switch's own steps don't ask.** A Claude successor reads its identity,
+  confirms the handover and reads its queue without a permission prompt, whatever
+  its permission mode. The read-only ones (`rig whoami`, `rig queue whoami`,
+  `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
+  until a fresh launch, including a relaunch that continues it unless the seat
+  records Claude rules of its own. Everything else follows the mode. If it stops
+  at any other prompt nobody answers, the switch ends without moving the seat and
+  says which prompt it was waiting at.
 - **Messages are held during the switch.** A `rig send` to the seat while it
   switches isn't typed; it says the seat is switching and until when. Send it
   again afterwards to reach whoever holds the seat.

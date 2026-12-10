@@ -14,6 +14,9 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
+import { refreshRigClaudeManagedBlockFile } from "../src/domain/claude-managed-block-source.js";
+import { recordedGuidanceFile } from "../src/domain/restore-guidance.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
@@ -251,6 +254,17 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         expect.objectContaining({ effectiveId: "today", absolutePath: path.join(root, "today.json"),
           ...(follows ? { onRestore: "follow_source" } : {}) }),
       ]));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the file name a subagent was planned under when a seat's saved selection is read back (#4352)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-subagent-file-name-"));
+    try {
+      const seat = seedSeat({ clean: true, cwd: root });
+      const saved = [{ ...startupEntry("guidance", "rev"), category: "subagent", fileName: "local-builder-rev.md" }, { ...startupEntry("guidance", "plain"), category: "subagent" }];
+      db.prepare("UPDATE node_startup_context SET projection_entries_json = ? WHERE node_id = ?").run(JSON.stringify(saved), seat.node.id);
+      const context = service.readStartupContext(seat.node.id, root);
+      expect(context.ok && context.context.plan.entries.map(entry => [entry.effectiveId, entry.fileName])).toEqual([["rev", "local-builder-rev.md"], ["plain", undefined]]);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -515,6 +529,116 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     delivery.mockClear();
     expect((await service.continueStartup(seat.sessionName)).ok).toBe(false);
     expect(delivery).not.toHaveBeenCalled();
+  });
+
+  it("#4547: a continuation keeps the Claude file its conversation was launched with after another launch changed the rig's setting", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "continue-claude-file-"));
+    try {
+      const seat = seedSeat({ cwd: root });
+      const specPath = path.join(root, "rig.yaml");
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\n`);
+      const bootstraps = new BootstrapRepository(db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId: seat.rig.id });
+      adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+
+      // Another seat's fresh launch applies the edited spec: the rig now names CLAUDE.local.md, and this seat is pinned.
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\nmanaged_blocks:\n  claude-code: CLAUDE.local.md\n`);
+      expect(refreshRigClaudeManagedBlockFile(rigRepo, seat.rig.id)).toEqual({ file: "CLAUDE.local.md" });
+      const pin = path.join(root, "CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      adapter.checkReady = async () => ({ ready: true });
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(pin);
+
+      // A real fresh launch still takes the rig's current file, and its context follows the rig setting again.
+      delivery.mockClear();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(true);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  describe("#4547: another seat changes the rig's Claude file while this seat's startup is in flight", () => {
+    let root: string;
+    let specPath: string;
+    let seat: ReturnType<typeof seedSeat>;
+    const pending = () => ({ ready: false as const, code: "hook_trust_gate", reason: "native gate" });
+
+    beforeEach(() => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-file-race-"));
+      seat = seedSeat({ cwd: root });
+      specPath = path.join(root, "rig.yaml");
+      fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\n`);
+      const bootstraps = new BootstrapRepository(db);
+      const run = bootstraps.createRun("rig_spec", specPath);
+      bootstraps.updateRunStatus(run.id, "completed", { rigId: seat.rig.id });
+    });
+    afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    /** While this seat's deliverStartup is pending, another seat's fresh launch applies the edited spec: the rig names
+     *  CLAUDE.local.md, and every Claude seat still following the old setting is pinned to CLAUDE.md. */
+    function otherSeatChangesRigDuringDelivery(): void {
+      const deliver = adapter.deliverStartup;
+      let changed = false;
+      adapter.deliverStartup = async (files, binding, send) => {
+        if (!changed) {
+          changed = true;
+          fs.writeFileSync(specPath, `version: "0.2"\nname: fresh-rig\nmanaged_blocks:\n  claude-code: CLAUDE.local.md\n`);
+          expect(refreshRigClaudeManagedBlockFile(rigRepo, seat.rig.id)).toEqual({ file: "CLAUDE.local.md" });
+        }
+        return deliver(files, binding, send);
+      };
+    }
+
+    it("a continuation in flight keeps the pin, and the next continuation uses its file", async () => {
+      adapter.checkReady = async () => pending();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+
+      otherSeatChangesRigDuringDelivery();
+      // The continuation's own readiness check passes; the seat is gated again after its delivery, so it stays pending.
+      let checks = 0;
+      adapter.checkReady = async () => (checks++ === 0 ? { ready: true } : pending());
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      // The rig's setting when this continuation started: none, so the default CLAUDE.md.
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBeUndefined();
+      expect(rigRepo.getRigClaudeManagedBlockFile(seat.rig.id)).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(path.join(root, "CLAUDE.md"));
+
+      delivery.mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+    });
+
+    it("a fresh launch in flight records its own file, and the next continuation uses it", async () => {
+      otherSeatChangesRigDuringDelivery();
+      adapter.checkReady = async () => pending();
+      const delivery = vi.spyOn(adapter, "deliverStartup");
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+      expect(rigRepo.getRigClaudeManagedBlockFile(seat.rig.id)).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBe(path.join(root, "CLAUDE.md"));
+
+      delivery.mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.md");
+
+      // Control: a fresh launch with no change in flight takes the rig's current file and follows the rig setting.
+      delivery.mockClear();
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(true);
+      expect(delivery.mock.calls[0]?.[1].claudeManagedBlockFile).toBe("CLAUDE.local.md");
+      expect(recordedGuidanceFile(db, seat.node.id)).toBeNull();
+    });
   });
 
   it("continues a fresh occupant once when another pending event for it arrives during the readiness check", async () => {

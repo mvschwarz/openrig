@@ -149,7 +149,7 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
   // The host's own extra headers (headers_file): with them, a redirect isn't followed, so they never reach another address.
   const extra = readHostHeaders(host, opts.readFile);
   if (!extra.ok) return { ok: false, kind: "bearer", detail: extra.detail };
-  const redirect = redirectWithHeaders(extra.headers, opts.redirect);
+  const redirect = redirectWithHeaders(extra.headers, opts.redirect, !!host.headers_file);
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   const url = `${host.url.replace(/\/$/, "")}${path}`;
@@ -256,7 +256,7 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
   // With the host's extra headers, a redirect isn't followed: the origin's 3xx is passed through as it answered.
   const extra = readHostHeaders(host, opts.readFile);
   if (!extra.ok) return { ok: false, kind: "bearer", detail: extra.detail };
-  const redirect = redirectWithHeaders(extra.headers, undefined);
+  const redirect = redirectWithHeaders(extra.headers, undefined, !!host.headers_file);
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   const url = `${host.url.replace(/\/$/, "")}${path}`;

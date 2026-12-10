@@ -775,7 +775,7 @@ describe("seat-pool holds: the job's own state and its model (#3395 Piece 1)", (
       expect(op).toMatchObject({ kind: "add_member", pod: "dev" });
       expect(op.member).toEqual({
         id: "impl-s2", agent_ref: "", profile: "default", runtime: "claude-code", cwd: "/tmp",
-        claude_mcp: "none", statusline_throttle: 45, restore_policy: "resume_if_possible", keep_alive: false,
+        claude_mcp: "none", statusline_throttle: 45, restore_policy: "resume_if_possible", keep_alive: false, cold_start: false,
       });
     } finally {
       w.db.close();

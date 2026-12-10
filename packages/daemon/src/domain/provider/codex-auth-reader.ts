@@ -6,8 +6,7 @@
 // token-class material (BR-6: no secret ever surfaces).
 
 import fs from "node:fs";
-import path from "node:path";
-import { userInfo } from "node:os";
+import { resolveCodexHome } from "../codex-auth.js";
 
 export interface CodexSeatRow {
   seat: string;
@@ -39,26 +38,6 @@ export interface CodexAuthMetadata {
 
 const SEAT_COLUMN_COUNT = 6;
 
-/** The account's home from the OS account database. Unlike os.homedir() this does not echo an
- *  empty $HOME back, so a HOME="" process still lands under the real home. Empty string when the
- *  OS reports no home at all: resolution then keeps the historical cwd-relative ".codex" rather
- *  than erroring. Mirrors the CLI's resolveCodexHome fallback (the daemon cannot import the CLI). */
-function accountHome(): string {
-  try { return userInfo().homedir ?? ""; } catch { return ""; }
-}
-
-function resolveCodexHome(env: NodeJS.ProcessEnv): { profileDir: string; registryPath: string } {
-  const home = typeof env.HOME === "string" && env.HOME.length > 0 ? env.HOME : accountHome();
-  const codexHome =
-    typeof env.CODEX_HOME === "string" && env.CODEX_HOME.length > 0
-      ? env.CODEX_HOME
-      : path.join(home, ".codex");
-  return {
-    profileDir: path.join(codexHome, "auth-profiles"),
-    registryPath: path.join(codexHome, "auth-seat-registry.tsv"),
-  };
-}
-
 // Profile NAMES only — the *.json file contents (token-class) are never opened. Mirrors readSeats: a missing
 // folder means none saved; any other error is unreadable (the code only), with `profiles` still [].
 function listProfiles(profileDir: string): { profiles: string[]; profilesRead: NonNullable<CodexAuthMetadata["profilesRead"]> } {
@@ -89,7 +68,7 @@ function readSeats(registryPath: string): { seats: CodexSeatRow[]; registry: Cod
   }
   const rows: CodexSeatRow[] = [];
   let malformedRows = 0;
-  for (const line of raw.split("\n")) {
+  for (const line of raw.split(/\r?\n/)) {
     if (line.length === 0) continue;
     const cols = line.split("\t");
     if (cols.length !== SEAT_COLUMN_COUNT) { // skip malformed rows — never fabricate fields

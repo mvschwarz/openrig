@@ -20,7 +20,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   install with its Node instead; nvm refuses an npm `prefix` setting. Install inside the project only if neither is
   possible, or the person chooses it after hearing what it costs ([writes-and-scope.md](writes-and-scope.md)): Codex
   seats can then report `rig: command not found`. Setting and checking the login PATH: "Before you
-  start" in https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start. Setup
+  start" in `rig context get reference/getting-started.md#before-you-start` when that command can retrieve it (it needs
+  OpenRig's daemon running and doesn't start it), or otherwise the same section in OpenRig's own repository:
+  https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start. Setup
   checks Node, tmux and the logins. It installs tmux (with Homebrew, when present) or the chosen harness (with npm) if
   either is missing, installs Herdr for the OpenRig view unless they decline it (`--no-herdr`), and adds an OpenRig
   block to `~/.tmux.conf`, so say all of that first. It doesn't start the daemon. Then `rig doctor`. A login it reports
@@ -151,20 +153,23 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     trusting (hooks won't run)". The choice is theirs, so don't answer it for them. Untrusted, the hooks don't run, and
     Codex asks again after the plugin changes. They load when a Codex session starts, so they don't run in this
     conversation yet: never say the install made it active here. They wake only the conversation that handed the work
-    over.
+    over. The team's Codex seats don't load this plugin: each OpenRig launch turns `openrig@openrig-app` off for that
+    seat's own process, with nothing written, so this review isn't theirs to answer. That takes Codex 0.151.0 or later,
+    and no managed Codex config turning the plugin on (it outranks launch flags); otherwise a seat may show the same
+    review, "Continue without trusting" keeps that seat working, and the launch says so.
     A Codex whose `codex queue` has no `--resume` (0.162.1, say) gets the team's tasks only at the chat's next turn, and
     the hooks say so once in the chat: then tell the person the team's questions wait until they next write here, and
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
     Unless they kept an `openrig` folder (above), offer the step that keeps this conversation, as its own short request
     soon after the install: before the handover if it hasn't happened yet, since the team's first questions follow it. They exit Codex, run `codex resume <id>` with this
-    conversation's id, and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
-    `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
-    `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
-    as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with
-    its own home folder, say), put both in front, each path shell-quoted:
-    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`, and tell them
-    Codex's own exit message will show a shorter `codex resume <id>`, which won't bring the team's replies here, so they
-    use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
+    conversation's id, and trust the hooks when Codex asks. Give them the exact command, `codex resume <id>` (the id is
+    `$CODEX_SESSION_ID` in your shell; `--last` can pick a newer session), with nothing in front of it when the defaults
+    find this install: the hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at `OPENRIG_RIG_BIN`,
+    on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or as that home records
+    it. Only when this install's home or `rig` isn't found that way (OpenRig inside the project with its own home folder,
+    say), put both in front, each path shell-quoted, and say why:
+    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`. In that case only, tell them the
+    `codex resume <id>` that Codex's own exit message shows has no prefix, so it won't bring the team's replies here: they use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
     message: the hooks start with its first turn. Codex's background server (on by default in Codex 0.171.0) keeps the
     environment it started with, so if one was already running before this install, the hooks may not get these two
     values, and the team's results may not come back here by themselves: say so, and that you'll check when they next

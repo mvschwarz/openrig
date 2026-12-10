@@ -6,7 +6,9 @@ SKILL.md's principle "Say what you'll run and change first" points here. Read it
 
 Tell the person what you're about to run and why before you run it. Don't install system packages or change their
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
-already gave for that same launch counts, so don't ask twice. Starting OpenRig and a team writes files: Codex hooks and settings in
+already gave for that same launch counts, so don't ask twice. A yes covers the steps you described for it (setup,
+starting the daemon, the config writes below, starting the team), so don't ask again for each command; ask again only
+for a change outside what you described. Starting OpenRig and a team writes files: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
 and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
@@ -16,7 +18,16 @@ line in `.claude/settings.local.json` unless that file already sets another one.
 per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
 Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
-before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
+before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
+OpenRig's README). If they'd rather approve more themselves, a per-seat choice selects different native permission
+settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
+The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
+`rig seat set-permissions <seat> --mode manual --reason "<why>"` selects Claude Code's own Manual mode (checked against the
+modes the installed Claude Code offers when it's set); the seat's existing allow rules, and the read grants OpenRig adds so
+the seat can restore, still apply. For a Codex seat, `rig seat set-permissions <seat> --codex-permissions <file> --reason
+"<why>"` takes the sandbox and approval they choose: with `{"sandbox": "workspace-write", "approval": "on-request"}`, Codex
+asks when it wants to go past its sandbox, not at each step. From a shell that hasn't joined OpenRig, add
+`--operator <address>` to either command, or have OpenRig's operator run it.
 
 **What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
 in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
@@ -30,13 +41,24 @@ in plain words, without pasting the config. They go in the selected Codex config
   `config.toml`: name both files then;
 - each Codex seat's folder, trusted as a Codex workspace;
 - the MCP servers OpenRig's stock agents select, exa (`https://mcp.exa.ai/mcp`) and context7
-  (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them.
+  (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them;
+- **when you are Codex, last in this same message: the optional openrig plugin question** ("When you are Codex", below). A
+  writes message from Codex without it isn't finished. Leave it out only when their config already has
+  `[plugins."openrig@openrig-app"]` or they've already answered it.
+
+*Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to `~/.codex/config.toml`: [the writes
+above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
+(`openrig@openrig-app`, not the team's `openrig-core@openrig`)? It would bring the team's questions and result in here
+between turns (on a Codex whose `codex queue` has `--resume`, such as 0.171.0; 0.162.1 still holds them until you next
+write); without it they wait until you next write. It adds its marketplace and plugin entry to the same file and a
+copy of the plugin under `plugins/cache`, and it works after you exit and resume this conversation and trust its two hooks.
+OpenRig's own seats leave it out, so its review stays here (Codex 0.151.0 or later, unless a managed Codex config turns it on)."
 
 With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the hooks and the team plugin aren't added;
 the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
 hooks" alone didn't cover the workspace trust or the MCP servers: name them before you start, and don't describe that
 yes as covering them. OpenRig's reply to your next `rig queue create` or `rig queue update` from this conversation (a close, note or
-park included) says what it actually changed there: tell them; a handover's reply doesn't carry it.
+park included) says what it actually changed there: tell them. When a config it changed has no entry for the optional openrig plugin, that reply also asks you, from Codex, to offer it, unless you already have; a handover's reply doesn't carry it.
 No such line isn't evidence that nothing changed: the record is held in the running daemon until the first queue write
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.
@@ -47,9 +69,17 @@ team's writes. Say:
   `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
   their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a
   question the team sends while they're away waits until they next write;
+- both plugins by their ids: this one is `openrig@openrig-app`, for this conversation; the team's is
+  `openrig-core@openrig`, which OpenRig adds for its seats whatever they choose here;
 - what it writes, in the same file: the `openrig-app` marketplace and the `openrig@openrig-app` entry (`enabled = true`),
   plus a copy of the plugin under `plugins/cache` in that Codex home. When Codex next starts this conversation, it asks
-  them to trust the plugin's two hooks. It isn't the team's `openrig-core@openrig`;
+  them to trust the plugin's two hooks;
+- what it means for the team's seats: OpenRig's Codex seats leave `openrig@openrig-app` out of their own launch (a launch
+  flag; nothing is written), so its hook review comes up where they use it, in this conversation. The flag has no effect
+  on a Codex older than 0.151.0, or where Codex's managed config (`managed_config.toml`) turns the plugin on, since that
+  outranks launch flags: a Codex seat started from this Codex home may then stop at Codex's "Hooks need review" for the
+  plugin's two hooks, and the choice there is theirs ("Continue without trusting" keeps the seat working). A launch says
+  so when it sees either, or when it can't read a config file or the Codex version;
 - that it works here only after one more step: they exit Codex and resume this same conversation
   ([install-and-plugin.md](install-and-plugin.md)).
 
@@ -91,10 +121,49 @@ daemon's effective value. Hooks off still leaves the independent writes above.
 **If they limit the network or OpenRig's writes, or want the MCP servers off:** keep to the changes they approved.
 Don't edit OpenRig's installed files to change how it behaves: an edit they declined stays declined, and a later edit
 to the same files is that same edit, not a settings change. To keep
-exa and context7 off, Codex's own setting is an entry of theirs with `enabled = false` in the same config. OpenRig
-doesn't change a table of theirs or add its own for that server (with both of theirs there, its managed block holds
-only its BEGIN and END comment lines), and if they remove their entries, the next Codex seat start adds OpenRig's
-again. Write only the settings their purpose needs.
+exa and context7 off, Codex's own setting is a whole entry of theirs, with the server's `url` and `enabled = false`, in
+the same config, outside OpenRig's managed block (the lines between `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT` and
+its `# END` line):
+
+```toml
+[mcp_servers.exa]
+url = "https://mcp.exa.ai/mcp"
+enabled = false
+
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
+enabled = false
+```
+
+Keep the `url` line. Codex needs exactly one of `url` or `command` in every `[mcp_servers.<name>]` table: one with only
+`enabled = false` is an invalid configuration, and Codex refuses to start or take a turn with it ("invalid transport",
+naming the line in `config.toml`), the person's own conversation included. If a Codex seat has already started, that
+managed block may hold OpenRig's own `[mcp_servers.exa]` or `[mcp_servers.context7]`: take that table out of the block
+in the same edit that adds theirs, because TOML doesn't allow a table twice and Codex would refuse the whole file. Don't
+put theirs inside the block either: OpenRig rewrites the block at the next Codex seat start. With a table of theirs
+there, OpenRig doesn't change it or add its own for that server (with both of theirs there, its managed block holds only
+its BEGIN and END comment lines), so their entry is all Codex sees. If they remove their entries, the next Codex seat
+start adds OpenRig's again. Write only the settings their purpose needs.
+
+**If Codex already rejects the config** (an earlier bare `enabled = false` table, say): this conversation can't repair
+it, because Codex rejects the file before you get a turn. Tell the person to fix it outside Codex, in an editor or a
+terminal: open the file the error names (`~/.codex/config.toml`, or `config.toml` in their `CODEX_HOME`) and check
+every `[mcp_servers.exa]` and `[mcp_servers.context7]` table, not only the one named, because Codex names one problem at
+a time:
+- **The same table twice** ("duplicate key"): delete OpenRig's copy, the one inside its managed block with only a `url`
+  line. If both copies are theirs, keep one.
+- **One transport per table, with only that transport's fields** ("invalid transport", or "<field> is not supported
+  for stdio" or "for streamable_http", as Codex 0.171.0 words them):
+  - A table with a `command` is their own server, run as a command (OpenRig's tables have none): keep `command`,
+    `args`, `env`, `env_vars` and `cwd`, and delete `url`, `bearer_token_env_var`, `http_headers`, `env_http_headers`,
+    `http_headers_helper`, `oauth`, `oauth_resource` and `auth`.
+  - Any other table: keep or add the `url` line above, and delete `args`, `env`, `env_vars` and `cwd`.
+  - Delete `bearer_token` from either: Codex accepts it in neither.
+- **A table of theirs inside OpenRig's managed block** (one with `enabled = false` or a `command`): move it, whole,
+  below the block's `# END` line, or OpenRig's next Codex seat start replaces it and turns the server back on.
+
+Keep `enabled = false` and their other settings. Or delete their tables to let OpenRig's entries come back. Then they
+start Codex again.
 
 **The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
 no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing

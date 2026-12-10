@@ -20,6 +20,7 @@ import {
   VALID_KEYS,
   parseNamedPairs,
   deriveWorkspaceDefault,
+  ignoredOriginEntries,
 } from "../src/config-store.js";
 import { configCommand } from "../src/commands/config.js";
 import { initWorkspaceCommand, runInitWorkspace } from "../src/commands/config-init-workspace.js";
@@ -127,6 +128,8 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       // #3637 — how long a start waits for its child's readiness.
       "daemon.start_readiness_wait_seconds",
       "daemon.queue_wait_max_seconds",
+      // The browser boundary's two allowlists, saved.
+      "daemon.allowed_hosts", "daemon.allowed_origins",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -1547,5 +1550,39 @@ describe("transport.retry_enabled normalization (#4169 review)", () => {
     writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "true" } }));
     expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(true);
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's saved allowlists)", () => {
+  it("default empty; saved; a value the boundary would drop is refused; the env reads through as the source", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cli-allowed-"));
+    // Both variables, so a value in the shell running the tests can't stand in for the saved one.
+    const prev = { hosts: process.env.OPENRIG_ALLOWED_HOSTS, origins: process.env.OPENRIG_ALLOWED_ORIGINS };
+    try {
+      delete process.env.OPENRIG_ALLOWED_HOSTS;
+      delete process.env.OPENRIG_ALLOWED_ORIGINS;
+      const store = new ConfigStore(join(dir, "config.json"));
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "", source: "default" });
+      store.set("daemon.allowed_hosts", "me.ts.net");
+      expect(store.resolve().daemon.allowedHosts).toBe("me.ts.net");
+      expect(() => store.set("daemon.allowed_hosts", "me.ts.net:8443")).toThrow(/isn't a host name/);
+      store.set("daemon.allowed_origins", "https://me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net");
+      // URL parsing would repair the extra slash; the boundary reads the entry as written and ignores it. It saves as written, and
+      // rig config set says the boundary ignores it (ignoredOriginEntries); a well-formed entry has nothing to say.
+      store.set("daemon.allowed_origins", "https:///me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https:///me.ts.net");
+      expect(ignoredOriginEntries("https:///me.ts.net, https://me.ts.net")).toEqual([
+        `daemon.allowed_origins entry "https:///me.ts.net" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`]);
+      expect(ignoredOriginEntries("https://me.ts.net/, app://local, bare.example")).toEqual([]);
+      store.set("daemon.allowed_origins", "https://me.ts.net/");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net/");
+      process.env.OPENRIG_ALLOWED_HOSTS = "env.ts.net";
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "env.ts.net", source: "env" });
+    } finally {
+      if (prev.hosts === undefined) delete process.env.OPENRIG_ALLOWED_HOSTS; else process.env.OPENRIG_ALLOWED_HOSTS = prev.hosts;
+      if (prev.origins === undefined) delete process.env.OPENRIG_ALLOWED_ORIGINS; else process.env.OPENRIG_ALLOWED_ORIGINS = prev.origins;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

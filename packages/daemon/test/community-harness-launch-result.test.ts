@@ -56,14 +56,16 @@ describe("a community harness whose launcher reports its conversation", () => {
   ] as const)("still starts, with its identity unavailable and the reason named, when %s", async (_case, record, reason) => {
     const { app } = seat(record as never);
     const result = await app.launchHarness(binding, { name: "w@r" });
-    expect(result).toEqual({ ok: true, warnings: [expect.stringContaining(reason)] });
+    // A record not yet written, or still being written, may come later (#4551): its attempt's file is kept for the seat.
+    expect(result).toEqual({ ok: true, warnings: [expect.stringContaining(reason)], launchResultFile: expect.stringMatching(/\.json$/) });
     expect(result).toMatchObject({ warnings: [expect.stringContaining(`community harness "synth": its launch identity is unavailable`)] });
   });
 
   it("reads no record through a link, so one written elsewhere can't name the seat's conversation", async () => {
     const elsewhere = join(scratch("harness-elsewhere-"), "record.json");
     const { app } = seat((attempt, file) => { writeFileSync(elsewhere, JSON.stringify(good(attempt))); symlinkSync(elsewhere, file); return undefined; });
-    expect(await app.launchHarness(binding, { name: "w@r" })).toEqual({ ok: true, warnings: [expect.stringContaining("isn't a plain file")] });
+    expect(await app.launchHarness(binding, { name: "w@r" })).toEqual({ ok: true, warnings: [expect.stringContaining("isn't a plain file")],
+      launchResultFile: expect.stringMatching(/\.json$/) });
   });
 
   it("launches once without a record when its record folder can't be made: the identity is unavailable, the launch isn't refused", async () => {
@@ -82,7 +84,8 @@ describe("a community harness whose launcher reports its conversation", () => {
 
   it("doesn't read a record larger than 64 KiB", async () => {
     const { app } = seat((a) => JSON.stringify({ ...good(a), padding: "x".repeat(70_000) }));
-    expect(await app.launchHarness(binding, { name: "w@r" })).toEqual({ ok: true, warnings: [expect.stringContaining("is too large")] });
+    expect(await app.launchHarness(binding, { name: "w@r" })).toEqual({ ok: true, warnings: [expect.stringContaining("is too large")],
+      launchResultFile: expect.stringMatching(/\.json$/) });
   });
 
   it("doesn't reopen a reported conversation for a launch-only harness: it says so and a new one starts", async () => {

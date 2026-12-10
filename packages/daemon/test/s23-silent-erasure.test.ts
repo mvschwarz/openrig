@@ -282,4 +282,19 @@ describe("OPR.0.5.6.23 member (b) — fork-ingress memberFragment forwards every
     expect(fragment).toBeUndefined();
     expect(body).toMatchObject({ error: "launch_settings_unavailable", message: expect.stringMatching(/launch_wrapper: stored value is not valid JSON/) });
   });
+
+  // The source's launch recipe, as `rig up` writes it: its pod opts in, and the member may say otherwise.
+  const coldStartRecipe = (member: Record<string, unknown>) => (nodeId: string) => db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?")
+    .run(JSON.stringify({ version: 1, rigRoot: "/work", rigSpec: { version: "0.2", name: "src-rig", edges: [], pods: [{ id: "dev", label: "Dev",
+      coldStart: true, edges: [], members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: "/work", ...member }] }] } }), nodeId);
+
+  it("FORK-LAUNCH-SETTINGS: a source member's own cold_start: false rides the fork, so its successor doesn't take its pod's", async () => {
+    const { fragment } = await fork({ runtime: "codex" }, coldStartRecipe({ coldStart: false }));
+    expect(fragment).toMatchObject({ cold_start: false });
+  });
+
+  it("FORK-LAUNCH-SETTINGS: a source member without its own cold_start leaves its successor to its pod", async () => {
+    const { fragment } = await fork({ runtime: "codex" }, coldStartRecipe({}));
+    expect(fragment).not.toHaveProperty("cold_start");
+  });
 });

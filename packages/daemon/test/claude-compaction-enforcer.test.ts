@@ -21,7 +21,7 @@ import type { CompactionDebtEnded, RestoreDeliveryFailure } from "../src/domain/
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 
 
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
@@ -903,7 +903,12 @@ describe("ClaudeCompactionEnforcer", () => {
 
   it.each([true, false])("high-usage manual drain keeps the operator exemption actor-gated: %s", async operatorInitiated => {
     const { transport, send } = makeSessionTransport();
-    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_DISABLED), transport);
+    // Only a modeled wait spends the 50 ms budget, not runner scheduling or fixture file writes.
+    let now = 1_700_000_000_000;
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_DISABLED), transport, {
+      now: () => now,
+      sleep: async ms => { now += ms; },
+    });
     expect(await enforcer.triggerManualCompact({ sessionName: "manual@rig", runtime: "claude-code", usedPercentage: 95 },
       { operatorInitiated })).toEqual({ triggered: true, stage: "compact-sent" });
     const before = send.mock.calls.length;
@@ -2015,5 +2020,264 @@ describe("ClaudeCompactionEnforcer", () => {
       expect(restoreIdx).toBeGreaterThanOrEqual(0);
       expect(auditIdx).toBeGreaterThan(restoreIdx); // one durable restore enqueue/delivery precedes audit advancement
     });
+
+    // #4249: the daemon's own restore request takes the same claim the bridge hook takes, before it names the packet.
+    describe("restore request packet claims (#4249)", () => {
+      let claimHome: string;
+      let packetDir: string;
+      beforeEach(() => {
+        claimHome = mkdtempSync(join(tmpdir(), "enforcer-claims-"));
+        packetDir = join(claimHome, "run", "compaction-restore", "claude-seat-0001");
+        mkdirSync(packetDir, { recursive: true });
+        for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md"]) writeFileSync(join(packetDir, f), "x\n");   // what the writer publishes before its summary
+        writeFileSync(join(packetDir, "restore-instructions.md"), "restore me\n");
+        writeFileSync(join(packetDir, "restore-summary.json"), `${JSON.stringify({ sessionId: "sid-1", records: 1 })}\n`);
+        mkdirSync(join(claimHome, "compaction", "packet-jobs"), { recursive: true });
+        mkdirSync(join(claimHome, "compaction", "restore-pending"), { recursive: true });
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.result.json`),
+          `${JSON.stringify({ jobId: "job-1", ok: true, outputDir: packetDir, published: true, endedAt: "2026-12-02T10:00:00Z" })}\n`);
+        writeFileSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`), `${JSON.stringify({ jobId: "job-1", outputDir: packetDir })}\n`);
+      });
+      afterEach(() => { rmSync(claimHome, { recursive: true, force: true }); });
+
+      const claimFiles = () => readdirSync(join(claimHome, "compaction", "packet-jobs")).filter((n) => n.includes(".claim."));
+      async function driveToRestore(busy: () => boolean, transcriptPath: string | undefined = "/tmp/claude.jsonl",
+        extra?: { messageFilePath: string; restoreUserHome: SessionTransport["restoreUserHome"] }) {
+        const send = vi.fn(async (_s: string, _t: string, opts?: { waitForIdleMs?: number }) =>
+          (opts?.waitForIdleMs !== undefined && busy() ? { ok: false, reason: "wait_for_idle_timeout" } : { ok: true }));
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore({ ...POLICY_ENABLED_AT_80, messageFilePath: extra?.messageFilePath ?? "" }),
+          { send, restoreUserHome: extra?.restoreUserHome } as unknown as SessionTransport,
+          { openrigHome: claimHome, now: () => 1_700_000_000_000 });
+        await enforcer.triggerManualCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
+        const tick = () => enforcer.maybeAutoCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
+        await tick(); // turn boundary
+        return { send, tick, enforcer };
+      }
+      const restoreTexts = (send: { mock: { calls: unknown[][] } }) =>
+        send.mock.calls.map((c) => String(c[1])).filter((t) => t.includes("Please respond to this normal user message now"));
+
+      it("resolves the selected user's instruction home and holds the packet in the same restore request", async () => {
+        const userHome = join(claimHome, "selected-user");
+        mkdirSync(userHome);
+        const instruction = join(userHome, "restore-extra.md");
+        writeFileSync(instruction, "# Current instructions\n");
+        const restoreUserHome = vi.fn(async () => userHome);
+        const { send, tick } = await driveToRestore(() => false, undefined,
+          { messageFilePath: "~/restore-extra.md", restoreUserHome });
+        await tick();
+        expect(restoreUserHome).toHaveBeenCalledWith(SEAT);
+        const text = restoreTexts(send).at(-1);
+        expect(text).toContain(`Additional post-compaction instruction file: ${instruction}`);
+        expect(text).toContain(`The packet held for you is ${packetDir} (job job-1, session ${SEAT})`);
+        expect(claimFiles()).toHaveLength(1);
+      });
+
+      it("stops a cancelled restore before claiming a packet when the selected user-home read completes", async () => {
+        let finishHome: (home: string) => void = () => { throw new Error("Home read was not started"); };
+        const homeRead = new Promise<string>(resolve => { finishHome = resolve; });
+        const restoreUserHome = vi.fn(() => homeRead);
+        const { send, tick, enforcer } = await driveToRestore(() => false, undefined,
+          { messageFilePath: "~/restore-extra.md", restoreUserHome });
+        const pending = tick();
+        await vi.waitFor(() => expect(restoreUserHome).toHaveBeenCalledWith(SEAT));
+        enforcer.cancelPreparation(SEAT);
+        finishHome(join(claimHome, "selected-user"));
+        expect(await pending).toEqual({ triggered: false, reason: "preparation_stopped" });
+        expect(claimFiles()).toHaveLength(0);
+        expect(restoreTexts(send)).toHaveLength(0);
+      });
+
+      it("claims the packet the marker names before the request goes out; a retried stage reuses that claim and the request carries its release line", async () => {
+        let busy = false;
+        const { send, tick } = await driveToRestore(() => busy);
+        busy = true;
+        await tick(); // busy: the restore send is attempted and does not deliver
+        expect(claimFiles()).toHaveLength(1);
+        busy = false;
+        await tick(); // the same stage delivers
+        expect(claimFiles()).toHaveLength(1);
+        const claim = JSON.parse(readFileSync(join(claimHome, "compaction", "packet-jobs", claimFiles()[0]!), "utf8"));
+        expect(claim).toMatchObject({ disposition: "open", reader: "enforcer", jobId: "job-1", outputDir: packetDir });
+        const delivered = restoreTexts(send).at(-1)!;
+        // The request names the packet it holds by path, job and session, not "whatever the marker names now".
+        expect(delivered).toContain(`The packet held for you is ${packetDir} (job job-1, session ${SEAT}). Use that packet even if the marker now names another.`);
+        expect(delivered).toContain(`rig compaction-packets release --session '${SEAT}' --job 'job-1' --claim '${claim.claimId}'`);
+      });
+
+      it("with no marker the request names the session's newest packet itself, held, instead of sending the agent looking through the folder", async () => {
+        rmSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`));
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        // The transcript rebuild stays first: a missing marker usually means this compaction's packet is still building or failed,
+        // so the newest packet on file is from the window before.
+        const rebuild = text.indexOf("rebuild a packet from this Claude JSONL transcript: /tmp/claude.jsonl");
+        const earlier = text.indexOf(`The newest earlier packet of this session is held for you as a lookup only. It may predate what you lost`);
+        expect(rebuild).toBeGreaterThan(-1);
+        expect(earlier).toBeGreaterThan(rebuild);
+        expect(text).toContain(`${packetDir} (job job-1, session ${SEAT})`);
+        expect(text).not.toContain("inspect the newest matching packet");
+        expect(claimFiles()).toHaveLength(1);
+      });
+
+      // The request builder on its own: the transcript path is an input here, so "no transcript path" is exact.
+      const builderBase = { sessionName: SEAT, openrigHome: "/home/x/.openrig" };
+      const heldClaim = (source: "marker" | "latest") => ({ source, outputDir: "/p/packet-1", session: SEAT, jobId: "job-1", release: "release-command --claim 'c1'" }) as const;
+
+      it("with no marker and no transcript path the held newest packet is the only source and the request says it may predate what was lost", () => {
+        const text = buildPostCompactRestorePrompt({ ...builderBase, packetClaim: heldClaim("latest") });
+        expect(text).toContain(`use this packet, held for you; it may predate what you lost: /p/packet-1 (job job-1, session ${SEAT})`);
+        expect(text).not.toContain("rebuild a packet from this Claude JSONL transcript");
+      });
+
+      it("with a marker, the request names the held packet by path, job and session, so a marker rewritten later cannot make the hold and the instruction differ", () => {
+        const text = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(text).toContain(`The packet held for you is /p/packet-1 (job job-1, session ${SEAT}). Use that packet even if the marker now names another.`);
+        expect(text).toContain("release-command --claim 'c1'");
+      });
+
+      it("a refused claim with no transcript path sends the agent to its restore map only: no later line says to inspect, use or look up a packet", () => {
+        for (const sessionId of [null, "sid-1"]) {
+          const text = buildPostCompactRestorePrompt({ ...builderBase, sessionId, packetClaim: { refused: "unavailable" } });
+          expect(text).toContain("The restore packet is not available (unavailable); do not read the packet folder the marker names or look for another packet.");
+          expect(text).toContain("No transcript path is known for this session: restore from your restore map");
+          expect(text).not.toContain("inspect the newest matching packet");
+          expect(text).not.toContain("use the restore packet as a lookup");
+          expect(text).not.toContain("held for you");
+        }
+      });
+
+      it("once the request holds a packet or was refused, the instruction and the acknowledgement follow that source, not the marker's own packet", () => {
+        const heldText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(heldText).toContain("follow the marker's postCompactInstruction when present,");
+        expect(heldText).not.toContain("restoreInstruction");
+        expect(heldText).toContain("then reply with: restored from packet at /p/packet-1; resumed at step <X> (or, only if that packet could not be read: restored from the Claude JSONL transcript at /t/s.jsonl; resumed at step <X>).");
+        // One source: the held packet first, whether or not the marker is still there; the transcript only if it cannot be read.
+        expect(heldText).toContain("Read the held packet first, marker or no marker. Only if that packet cannot be read, rebuild a packet from this Claude JSONL transcript: /t/s.jsonl.");
+        expect(heldText).not.toContain("If the marker is missing and you have no restore map");
+        const heldNoTranscript = buildPostCompactRestorePrompt({ ...builderBase, packetClaim: heldClaim("marker") });
+        expect(heldNoTranscript).toContain("Read the held packet first, marker or no marker.");
+        expect(heldNoTranscript).toContain("then reply with: restored from packet at /p/packet-1; resumed at step <X>.");
+        const latestText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("latest") });
+        expect(latestText).not.toContain("restoreInstruction");
+        expect(latestText).toContain("then reply with: restored from <the path of the transcript rebuild or held packet you used>; resumed at step <X>.");
+        const refusedText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: { refused: "unavailable" } });
+        expect(refusedText).not.toContain("restoreInstruction");
+        expect(refusedText).toContain("then reply with: restored from the Claude JSONL transcript at /t/s.jsonl; resumed at step <X>.");
+        const refusedNoTranscript = buildPostCompactRestorePrompt({ ...builderBase, packetClaim: { refused: "unknown" } });
+        expect(refusedNoTranscript).toContain("then reply with: partial recovery: restored from your restore map and the instruction files only, the packet is missing; resumed at step <X>.");
+        expect(refusedNoTranscript).toContain("restore from your restore map and the instruction files you were given");
+        expect(refusedNoTranscript).not.toContain("restored from packet at");
+      });
+
+      it("under --skip-map with no map completed, nothing tells the reader to read a map or to acknowledge a map restore", () => {
+        const refusedNoTranscript = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, packetClaim: { refused: "unavailable" } });
+        expect(refusedNoTranscript).toContain("No transcript path is known for this session: restore from the instruction files you were given, and report the missing packet as a named gap.");
+        expect(refusedNoTranscript).toContain("then reply with: partial recovery: restored from the instruction files only, the packet is missing; resumed at step <X>.");
+        expect(refusedNoTranscript).not.toMatch(/restore map(?! was required)/);
+        expect(refusedNoTranscript).toContain("follow the marker's postCompactInstruction when present, then reply with: partial recovery");
+        const refusedWithTranscript = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, transcriptPath: "/t/s.jsonl", packetClaim: { refused: "unknown" } });
+        expect(refusedWithTranscript).toContain("then reply with: restored from the Claude JSONL transcript at /t/s.jsonl; resumed at step <X>.");
+        expect(refusedWithTranscript).not.toMatch(/restore map(?! was required)/);
+        const held = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(held).toContain("follow the marker's postCompactInstruction when present, use the restore packet as a lookup, then reply with: restored from packet at /p/packet-1;");
+        expect(held).not.toContain("newest restore map");
+        const unclaimed = buildPostCompactRestorePrompt({ ...builderBase, noMapRequired: true, transcriptPath: "/t/s.jsonl" });
+        expect(unclaimed).not.toContain("newest restore map");
+      });
+
+      it("with a map (an attempt's or the newest) the request keeps reading it, and a refusal acknowledges the map-and-instructions recovery", () => {
+        const attempt = buildPostCompactRestorePrompt({ ...builderBase, attemptMapPath: "/m/attempt.md", packetClaim: { refused: "unavailable" } });
+        expect(attempt).toContain("follow the marker's postCompactInstruction when present, read this preparation attempt's restore map, then reply with: partial recovery: restored from your restore map and the instruction files only");
+        const normal = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
+        expect(normal).toContain("read your newest restore map and use the restore packet as a lookup");
+      });
+
+      it("with no claim at all the request keeps the marker's instruction and the packet acknowledgement it always had", () => {
+        const text = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl" });
+        expect(text).toContain("follow the marker's restoreInstruction and postCompactInstruction when present,");
+        expect(text).toContain("then reply with: restored from packet at <path>; resumed at step <X>.");
+      });
+
+      it("a refused claim with a transcript path names the transcript rebuild once, and still no packet to look for", async () => {
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.unavailable.json`), "{}\n");
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).toContain("Rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: /tmp/claude.jsonl.");
+        expect(text).not.toContain("inspect the newest matching packet");
+        expect(text).not.toContain("use the restore packet as a lookup");
+      });
+
+      it("a packet cleanup already took is not named: the request sends the agent to the transcript, and no claim is made", async () => {
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.unavailable.json`), "{}\n");
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).toContain("The restore packet is not available (unavailable)");
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a job folder that cannot be read is not 'no claim needed': the request sends the agent to the transcript, names no packet, and a later cleanup cannot remove a packet it handed out", async () => {
+        if (typeof process.getuid === "function" && process.getuid() === 0) return; // a file mode does not stop root
+        const jobs = join(claimHome, "compaction", "packet-jobs");
+        chmodSync(jobs, 0o000);
+        let text: string;
+        try {
+          const { send, tick } = await driveToRestore(() => false);
+          await tick();
+          text = restoreTexts(send).at(-1)!;
+        } finally { chmodSync(jobs, 0o755); }
+        expect(text).toContain("The restore packet is not available (unknown)");
+        expect(text).not.toContain(packetDir);
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a marker file that cannot be read is unknown, never 'no marker, take the latest'", async () => {
+        if (typeof process.getuid === "function" && process.getuid() === 0) return;
+        const markerFile = join(claimHome, "compaction", "restore-pending", `${SEAT}.json`);
+        chmodSync(markerFile, 0o000);
+        let text: string;
+        try {
+          const { send, tick } = await driveToRestore(() => false);
+          await tick();
+          text = restoreTexts(send).at(-1)!;
+        } finally { chmodSync(markerFile, 0o644); }
+        expect(text).toContain("The restore packet is not available (unknown)");
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a marker that is not a build the hook made, or a session with no packets, gets the request it always got", async () => {
+        writeFileSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`), `${JSON.stringify({ outputDir: "/tmp/manual" })}\n`);
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).not.toContain("held for you");
+        expect(text).not.toContain("not available");
+        expect(claimFiles()).toHaveLength(0);
+      });
+    });
   });
+});
+
+it.each([undefined, "/fixture/source.jsonl"])("skip-map still directs a held-marker restore to the held packet only (%s)", transcriptPath => {
+  const text = buildPostCompactRestorePrompt({
+    sessionName: "fixture@lab",
+    openrigHome: "/fixture/openrig",
+    noMapRequired: true,
+    transcriptPath,
+    packetClaim: {
+      source: "marker", outputDir: "/fixture/packet", jobId: "job-1", session: "fixture@lab", release: "fixture-release",
+    },
+  });
+  const fallback = text.split("\n").filter(line => /transcript|marker or/.test(line));
+  expect(fallback).toEqual([
+    ...(transcriptPath
+      ? [expect.stringContaining("Only if that packet cannot be read, rebuild a packet from this Claude JSONL transcript")]
+      : [expect.stringContaining("Read the held packet first, marker or no marker.")]),
+    ...(transcriptPath ? [expect.stringContaining("only if that packet could not be read: restored from the Claude JSONL transcript")] : []),
+  ]);
 });

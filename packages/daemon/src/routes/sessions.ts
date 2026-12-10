@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
 import { RemoteControlObservationStore } from "../domain/remote-control-observations.js";
+import { currentTurnResults } from "../domain/recent-turn-results.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
@@ -238,6 +239,7 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   };
   const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
     modelObservation: observations?.[i] ?? unknownModelObservation(skipModel ? "not-requested" : "observer-unavailable"),
+    turnResults: currentTurnResults(deps.rigRepo.db, n),
     remoteControl: remoteControlOf(n.nodeId),
   }));
   return c.json(nodes);
@@ -284,6 +286,12 @@ nodesRoutes.get("/:logicalId", async (c) => {
     seatActivity: deps.seatActivityService,
     agentActivity: deps.agentActivityStore,
   });
+  if (detail.canonicalSessionName && deps.agentActivityStore) {
+    detail.latestHookActivity = deps.agentActivityStore.getLatestForNode({
+      nodeId: detail.nodeId, sessionName: detail.canonicalSessionName,
+      order: detail.runtime === "claude-code" ? "source" : "arrival",
+    });
+  }
   Object.assign(detail, {
     needsAttention: detailWithTerminalAndWork?.needsAttention,
     arbitratedNeedsInput: detailWithTerminalAndWork?.arbitratedNeedsInput,

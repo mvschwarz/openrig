@@ -1,7 +1,7 @@
 // #1477 section 1: a managed launch says whether the executable it froze is a `#!` script, so the
 // proof of the launched process can allow for a wrapper that exec's the real binary. Drives the real
 // ClaudeManagedLaunch.prepare() against private fake executables; no provider, tmux or daemon.
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +10,8 @@ import { promisify } from "node:util";
 import path from "node:path";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { ClaudeManagedLaunch, fileStartsWithShebang } from "../src/domain/claude-managed-launch.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const HELP = '  --permission-mode <mode>   Permission mode to use for the session (choices: "acceptEdits", "auto", "default", "plan")';
 const exec = promisify(execFile);
@@ -41,6 +43,44 @@ async function prepared(file: string, link?: boolean, recordedExecutable?: boole
     ...(isolatedHome ? { accountHome: selectedHome } : {}), ...(launchWrapper ? { launchWrapper } : {}) }, "auto"), target, resolver: managed, selectedHome };
 }
 const printsHelp = `printf '%s\\n' '${HELP}'\n`;
+
+it.each(["explicit", "changed-binding", "default"] as const)("launches a staged native fork through the Claude adapter (%s)", async mode => {
+  const { target, resolver } = await prepared(`#!/bin/sh\n${printsHelp}`);
+  const root = path.dirname(path.dirname(target));
+  try {
+    const sendShellCommand = vi.fn(async (_pane: string, _command: string, beforeInput?: () => void) => {
+      beforeInput?.();
+      return { ok: true as const };
+    });
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const tmux = { sendShellCommand, sendText, sendKeys: async () => ({ ok: true as const }) } as unknown as TmuxAdapter;
+    const adapter = new ClaudeCodeAdapter({ tmux, claudeManagedLaunch: resolver, sessionIdFactory: () => "fork-id", stateDir: root });
+    const result = await adapter.launchHarness({
+      id: "", nodeId: "node", tmuxSession: "stage", tmuxPane: "%2", tmuxWindow: null, cmuxWorkspace: null,
+      cmuxSurface: null, updatedAt: "", cwd: path.join(root, "seat"), launchGeneration: "generation-2",
+      claudeForkFrom: { session: "seat", pane: mode === "changed-binding" ? "%3" : "%1", generation: "generation-1" },
+      ...(mode === "default" ? {} : { permissionMode: "auto" }),
+    }, { name: "seat", forkSource: { kind: "native_id", value: "parent-id" }, inPlace: true });
+    if (mode === "changed-binding") {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("disagrees with the current binding") });
+      expect(sendShellCommand).not.toHaveBeenCalled();
+      expect(sendText).not.toHaveBeenCalled();
+    } else {
+      expect(result).toMatchObject({ ok: true, resumeToken: "fork-id" });
+      if (mode === "explicit") {
+        expect(sendShellCommand).toHaveBeenCalledWith("stage", expect.stringContaining("'--permission-mode' 'auto'"), expect.any(Function), expect.any(Object));
+        const sent = sendShellCommand.mock.calls[0]?.[1];
+        expect(sent).toContain(shellQuote(`HOME=${path.join(root, "home")}`));
+        expect(sent).toContain("'--resume' 'parent-id' '--fork-session'");
+      } else {
+        expect(sendShellCommand).not.toHaveBeenCalled();
+        expect(sendText).toHaveBeenCalledWith("stage", expect.stringContaining("--fork-session"));
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("reports a frozen executable that starts with #! as a script", async () => {
   const { managed, target } = await prepared(`#!/bin/sh\n${printsHelp}`);

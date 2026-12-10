@@ -13,6 +13,10 @@ const REGISTRY = {
   hosts: [
     { id: "box2", transport: "http" as const, url: "http://box2.test:7433" },
     { id: "box3", transport: "ssh" as const, target: "box3.test" },
+    // this relay doesn't type into lead-desk@team on box4; other seats there are as before.
+    { id: "box4", transport: "http" as const, url: "http://box4.test:7433", typing_off: ["lead-desk@team"] },
+    // The same seat listed by its tmux session name instead.
+    { id: "box5", transport: "http" as const, url: "http://box5.test:7433", typing_off: ["lead-tmux"] },
   ],
   pullReceivers: [],
 };
@@ -85,6 +89,13 @@ it("delivers through the other machine's own send route, wrapped as rig send --h
   // This machine's transport never touched the remote seat.
   expect(local.resolveSessions).not.toHaveBeenCalled();
   expect(local.send).not.toHaveBeenCalled();
+});
+
+it("carries readsBack to the other machine only when the caller says it shows the sender this seat's conversation", async () => {
+  await send({ session: "dev-impl@lab", text: "Which audience?", host: "box2", readsBack: true }, "owner@external");
+  await send({ session: "dev-impl@lab", text: "Which audience?", host: "box2" }, "owner@external");
+  expect(calls[0]!.body).toMatchObject({ fromAnotherHost: true, readsBack: true });
+  expect(calls[1]!.body).not.toHaveProperty("readsBack");
 });
 
 it("an unsigned send goes unsigned: no sender header, and the envelope's unknown-sender marker", async () => {
@@ -280,4 +291,85 @@ it.each([[401, "send"], [403, "send"], [401, "capture"], [403, "capture"]] as co
     await vi.advanceTimersByTimeAsync(60_001);
     expect(await pending).toMatchObject({ status: 502, data: { outcome: "auth-failed", remoteStatus: status } });
   } finally { finishBody?.(); vi.useRealTimers(); }
+});
+
+// a seat on that machine's typing_off list gets no direct typing from this relay, in any send form.
+it("refuses every form of send to a seat on that machine's typing_off list, sends nothing there, and doesn't echo the text", async () => {
+  // typeWithoutChecking goes with dangerouslyInteract and a reason; alone it keeps its existing 400 before any host is read.
+  for (const extra of [{}, { dangerouslyInteract: true, reason: "checking" }, { dangerouslyInteract: true, typeWithoutChecking: true, reason: "checking" }, { urgent: true, waitForIdleMs: 10 }]) {
+    const out = await send({ session: "lead-desk@team", text: "private words", host: "box4", ...extra }, "sender-a@team");
+    expect(out).toMatchObject({ status: 403, data: { ok: false, error: "protected_target", host: "box4", session: "lead-desk@team", sent: false } });
+    expect(out.data.detail).toContain("Nothing was sent");
+    expect(JSON.stringify(out.data)).not.toContain("private words");
+  }
+  // Unsigned, and with the seat name's own spacing, it's the same seat.
+  expect(await send({ session: " lead-desk@team ", text: "private words", host: "box4" })).toMatchObject({ status: 403 });
+  expect(calls).toHaveLength(0);
+  expect(local.send).not.toHaveBeenCalled();
+});
+
+it("still sends to an unlisted seat on the same machine, and still captures a listed seat's screen", async () => {
+  const other = await send({ session: "worker-a@team", text: "hello", host: "box4" }, "sender-a@team");
+  expect(other).toMatchObject({ status: 200, data: { ok: true, outcome: "delivered" } });
+  answer = async () => json(200, { ok: true, content: "screen" });
+  const read = await capture({ session: "lead-desk@team", host: "box4" });
+  expect(read).toMatchObject({ status: 200, data: { content: "screen", host: "box4" } });
+  // That machine lists a seat, so it's asked which names it knows the requested one by, before the send; a capture isn't checked.
+  expect(calls.map((c) => c.url)).toEqual(["http://box4.test:7433/api/seat/status/worker-a%40team",
+    "http://box4.test:7433/api/transport/send", "http://box4.test:7433/api/transport/capture"]);
+});
+
+it("keeps the existing refusals of local-only options to another machine first, unchanged for a listed seat", async () => {
+  for (const extra of [{ submitOnly: true }, { deliveryId: "d-1" }]) {
+    const out = await send({ session: "lead-desk@team", text: "hello", host: "box4", ...extra }, "sender-a@team");
+    expect(out).toMatchObject({ status: 400, data: { reason: "remote_send_unsupported_option" } });
+  }
+  expect(calls).toHaveLength(0);
+});
+
+// #4692 r1: the choice follows the seat. That machine knows a seat by its address and by its tmux session, and its transport
+// delivers to the seat under either, so a listed seat is refused under both, whichever one the list names.
+const LEAD = { rig_name: "team", logical_id: "lead.desk", current_occupant: "lead-tmux" };
+const WORKER = { rig_name: "team", logical_id: "worker.a", current_occupant: "worker-tmux" };
+const withSeats = (seats: Record<string, Record<string, unknown>>, rest: (call: Call) => Promise<Response>) => async (call: Call) => {
+  const named = /\/api\/seat\/status\/([^/?]+)$/.exec(call.url);
+  if (!named) return rest(call);
+  const seat = seats[decodeURIComponent(named[1]!)];
+  return seat ? json(200, seat) : json(404, { ok: false, code: "seat_not_found" });
+};
+const delivered = async () => json(200, { ok: true, sent: true });
+
+it("refuses a listed seat under the other name that machine knows it by, whichever name the list has", async () => {
+  answer = withSeats({ "lead-tmux": LEAD, "lead-desk@team": LEAD }, delivered);
+  // Listed by its address, named by its tmux session.
+  const byTmux = await send({ session: "lead-tmux", text: "private words", host: "box4" }, "sender-a@team");
+  expect(byTmux).toMatchObject({ status: 403, data: { error: "protected_target", session: "lead-tmux", sent: false } });
+  // Listed by its tmux session, named by its address.
+  const byAddress = await send({ session: "lead-desk@team", text: "private words", host: "box5" }, "sender-a@team");
+  expect(byAddress).toMatchObject({ status: 403, data: { error: "protected_target", session: "lead-desk@team", sent: false } });
+  // Only the lookups went out: nothing was sent, and the text isn't echoed.
+  expect(calls.map((c) => [c.method, c.url])).toEqual([
+    ["GET", "http://box4.test:7433/api/seat/status/lead-tmux"],
+    ["GET", "http://box5.test:7433/api/seat/status/lead-desk%40team"]]);
+  expect(JSON.stringify([byTmux.data, byAddress.data])).not.toContain("private words");
+  // Every send form, as for the listed name.
+  for (const extra of [{ dangerouslyInteract: true, reason: "checking" }, { dangerouslyInteract: true, typeWithoutChecking: true, reason: "checking" }]) {
+    expect(await send({ session: "lead-tmux", text: "private words", host: "box4", ...extra }, "sender-a@team")).toMatchObject({ status: 403 });
+  }
+});
+
+it("still sends to an unlisted seat named by its tmux session, and when that machine can't say whose name it is", async () => {
+  answer = withSeats({ "worker-tmux": WORKER }, delivered);
+  expect(await send({ session: "worker-tmux", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200, data: { outcome: "delivered" } });
+  // A name it doesn't know: the name asked decides.
+  expect(await send({ session: "other-tmux", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+  // A name that matches two seats there, and a lookup that fails: not knowing refuses nothing.
+  answer = async (call) => call.method === "GET" ? json(409, { ok: false, code: "seat_ambiguous" }) : delivered();
+  expect(await send({ session: "lead-tmux", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+  answer = async (call) => { if (call.method === "GET") throw failWith("ECONNRESET"); return delivered(); };
+  expect(await send({ session: "lead-tmux", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+  // A machine whose entry lists no seat isn't asked.
+  calls = [];
+  await send({ session: "lead-tmux", text: "hello", host: "box2" }, "sender-a@team");
+  expect(calls.map((c) => c.method)).toEqual(["POST"]);
 });

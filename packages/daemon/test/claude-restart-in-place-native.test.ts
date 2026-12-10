@@ -188,7 +188,7 @@ async function maxConcurrentClaudes<T>(during: Promise<T>): Promise<{ value: T; 
   try { return { value: await during, max }; } finally { done = true; await sampler; }
 }
 
-describe.runIf(available()).sequential("Claude in-place restart, native (private tmux socket, stub claude)", () => {
+describe.runIf(available())("Claude in-place restart, native (private tmux socket, stub claude)", { concurrent: false }, () => {
   async function setup(shape: "shell_backed" | "direct_native", opts: {
     quiet?: boolean;
     /** `claude` is a launcher shim that spawns a node-like Claude; the shim exits on TERM, its Claude ignores TERM and HUP. */

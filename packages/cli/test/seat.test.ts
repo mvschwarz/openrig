@@ -273,6 +273,20 @@ describe("seat typing guard commands", () => {
     expect(result.logs.join("\n")).not.toContain("the native default");
   });
 
+  it("#4546: shows a wrapped seat's configured runtime home and notes that launch_wrapper may override it", async () => {
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtime_home: {
+      variable: "CLAUDE_CONFIG_DIR",
+      home: "/Users/op/.claude-evonomics",
+      source: "daemon",
+      launchWrapper: ["/path/to/claude-profile", "--flag"],
+      effectiveHome: "unverified",
+    } } }, []);
+    const result = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(result.logs).toContain(
+      'Runtime home (CLAUDE_CONFIG_DIR) for launches: /Users/op/.claude-evonomics (the daemon\'s; configured; launch_wrapper ["/path/to/claude-profile","--flag"] may override CLAUDE_CONFIG_DIR; actual home and running login unverified)',
+    );
+  });
+
   it("#3253: prints where the seat's process limits stand, from the readback", async () => {
     const applied = { state: "applied", requested: { tasksMax: 512 }, pidsMax: "512", pidsCurrent: 37, limitHits: 2,
       scope: "openrig-seat-worker_test-1a2b3c4d.scope" };
@@ -1307,6 +1321,46 @@ describe("rig seat status", () => {
         sourceOutcome: { mode: "fork", forkedFrom: "dev-parent@seat-rig", forkId: "captured", limit: "It was not checked." } }, "fork:dev-parent@seat-rig");
       expect(output).toContain("Native fork of dev-parent@seat-rig");
       expect(output).toContain("It was not checked.");
+    });
+    it.each([
+      ["interactive_only", "No saved conversation file was found"],
+      ["stored", "A conversation file is present"],
+      ["unknown", "Storage for this new fork could not be verified"],
+    ])("a staged Claude fork reports %s storage separately from the prompt", async (successor, evidence) => {
+      const output = await run({ source: { mode: "fork", ref: "dev-parent@seat-rig", raw: "fork:dev-parent@seat-rig" },
+        sourceOutcome: { mode: "fork", forkedFrom: "dev-parent@seat-rig", forkId: "captured",
+          claudeFork: { source: "reopened", successor } } }, "fork:dev-parent@seat-rig");
+      expect(output).toContain("Claude reopened the source and the fork reached its prompt.");
+      expect(output).toContain(evidence);
+      expect(output).not.toContain("successor runs in the same pane");
+    });
+    it.each([
+      ["ended-graceful", "exited without a forced stop"],
+      ["not-touched", "was left untouched"],
+      ["unknown", "process outcome is unknown"],
+    ])("a staged fork reports %s separately from its leftover session", async (departingProcess, phrase) => {
+      const source = "fork:dev-impl@seat-rig";
+      const stagingCleanup = { state: "leftover", session: "openrig-fork-test-attempt", detail: "tmux cleanup failed" };
+      const warnings = [`The fork is bound. Staging session "${stagingCleanup.session}" could not be cleaned up: ${stagingCleanup.detail}`];
+      const data = { ...HANDOVER_RESULT,
+        source: { mode: "fork", ref: "dev-impl@seat-rig", raw: source },
+        sourceOutcome: { mode: "fork", forkedFrom: "dev-impl@seat-rig", forkId: "captured",
+          claudeFork: { source: "reopened", successor: "stored" } },
+        sideEffects: { ...HANDOVER_RESULT.sideEffects, departingProcess, stagingCleanup }, warnings,
+      };
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const output = await run(data, source);
+        expect(output).toContain(phrase);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(stagingCleanup.session));
+        const { logs } = await captureLogs(async () => {
+          await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(
+            ["node", "rig", "seat", "handover", "dev-impl@seat-rig", "--source", source, "--reason", "review", "--json"]);
+        });
+        expect(JSON.parse(logs.join("\n"))).toMatchObject({ sideEffects: { departingProcess, stagingCleanup } });
+      } finally {
+        warn.mockRestore();
+      }
     });
     it.each([
       ["delivered", { startupContextDelivered: true }, undefined],

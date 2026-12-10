@@ -204,6 +204,8 @@ describe("context-usage-threshold token/percent units", () => {
     const percentJob = register({ thresholdPercent: 70 });
     expect(percentJob.thresholdPercent).toBe(70);
     expect(percentJob.watchedFilePath).toBeNull();
+    expect(repo.getByIdOrThrow(tokenJob.jobId).bindingState).toBeNull();
+    expect(repo.getByIdOrThrow(percentJob.jobId).bindingState).toBeNull();
   });
 
   it("rejects a job with no threshold units", () => {

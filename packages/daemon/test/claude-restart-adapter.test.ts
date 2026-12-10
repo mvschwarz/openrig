@@ -189,6 +189,22 @@ describe("buildRestartCommand, managed launch (a seat with a permission mode)", 
   // The maintainer's item 7, after #3916: the restart runs its arguments through the step every launch runs on its settings
   // (main's withClaudeLaunchTelemetry here), so a collector an earlier launch sent from the seat's folder becomes this
   // install's, and the project's shared settings aren't cleaned while the running Claude may still read them.
+  it.each(["collector", "custom", "bare"] as const)("returns the composed restart decision for %s without persisting during the build", async state => {
+    const stateDir = tmpdir(), cwd = tmpdir(), configDir = tmpdir();
+    if (state === "custom") fs.writeFileSync(nodePath.join(configDir, "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "echo renderer" } }));
+    const launchTelemetry: ClaudeLaunchTelemetry = async input => withClaudeLaunchTelemetry(input.args, {
+      openrigHome: stateDir, session: input.session, cwd, configDir, collector: contextCollectorPath(stateDir),
+      relay: nodePath.join(stateDir, "relay.cjs"), events: [], throttleSeconds: null, onStatusLineDecision: input.onStatusLineDecision,
+    }, input.warnings);
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir, launchTelemetry });
+    const built = await adapter.buildRestartCommand(binding({ cwd }), { resumeToken: TOKEN, executable: CLAUDE, args: state === "bare" ? ["--bare"] : [], configDir });
+    expect(built).toMatchObject({ ok: true, statusLineDecision: state === "custom"
+      ? { decision: "kept_custom", layer: "user", collectorAdded: false }
+      : state === "collector"
+        ? { decision: "collector_added", collectorAdded: true }
+        : { decision: "unknown", reason: "settings_disabled", collectorAdded: false } });
+  });
+
   it("the restart's arguments go through the launch's telemetry step, which replaces an earlier launch's collector, and keeps the project's settings", async () => {
     let sent: readonly string[] = [];
     const prepare = vi.fn(async () => ({ warnings: [], command: (args: readonly string[]) => { sent = args; return "MANAGED"; } }));

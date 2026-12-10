@@ -9,6 +9,7 @@ import { getOpenRigHome, normalizeOpenRigUrl, readOpenRigEnv, readOpenRigUrl } f
 import { fetchWithTimeout, FetchTimeoutError } from "./fetch-with-timeout.js";
 import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "./long-request-fetch.js";
 import { daemonFetch } from "./daemon-transport.js";
+import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { resolveSenderSession, type BindingCheck, type TmuxIdentityReader } from "./sender-identity.js";
 
 export function terminalAuthHeaders(): Record<string, string> {
@@ -266,6 +267,68 @@ async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Pro
   }
 }
 
+/** Two URLs with the same scheme, host and port. Anything unparseable is never the same. */
+function sameOrigin(a: string, b: string): boolean {
+  try { return new URL(a).origin === new URL(b).origin; } catch { return false; }
+}
+
+/** The OPENRIG_HEADERS_FILE that applies to a request to baseUrl: only when baseUrl has OPENRIG_URL's origin, never another address. */
+export function headersFileFor(baseUrl: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const file = readOpenRigEnv("OPENRIG_HEADERS_FILE", undefined, env), url = readOpenRigUrl(env);
+  return file && url && sameOrigin(baseUrl, url) ? file : undefined;
+}
+
+/** That file's headers for a request to baseUrl (none when it doesn't apply); throws when it can't be read, so a request never goes
+ *  without them. Carriers outside DaemonClient use this, with redirectWithHeaders for their redirect choice. */
+export function openRigUrlHeaders(baseUrl: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const file = headersFileFor(baseUrl, env);
+  if (!file) return {};
+  const read = readHostHeaders({ id: "OPENRIG_URL", headers_file: file });
+  if (!read.ok) throw new DaemonConnectionError(`OPENRIG_HEADERS_FILE: ${read.detail}`);
+  return read.headers;
+}
+
+/** What a carrier outside DaemonClient says about a redirect it didn't follow because it sent those headers: the entrance (a
+ *  sign-in door) answers that way when its pass has expired. Undefined for any other answer, or when no headers went. */
+export function openRigUrlRedirectProblem(headers: Record<string, string>, status: number): string | undefined {
+  return Object.keys(headers).length > 0 && status >= 300 && status < 400
+    ? `${redirectNotFollowed(status)}; the pass in OPENRIG_HEADERS_FILE may need renewal` : undefined;
+}
+
+/** A 401 the daemon wrote: a JSON object with a string `error` or `code`. That's its bearer check's `unauthorized` body and each of its
+ *  routes' own 401s (startup's terminal-token refusal, activity's, the hosts'). Its reason, in the daemon's words: what to do, else the
+ *  message, hint, error or code. */
+function daemonRefusal(body: string | undefined): string | undefined {
+  try {
+    const o = JSON.parse(body ?? "") as Record<string, unknown> | null;
+    if (!o || typeof o !== "object" || Array.isArray(o) || (typeof o.error !== "string" && typeof o.code !== "string")) return undefined;
+    const words = [o.what_to_do, o.message, o.hint, o.error, o.code].find((w): w is string => typeof w === "string" && w.trim() !== "");
+    return words ?? "no reason given";
+  } catch { return undefined; }
+}
+
+/** Who refused a 401 that came back with OPENRIG_HEADERS_FILE's headers. A sign-in door marks its own refusal with x-openrig-front-door
+ *  (as the dial home reads it); the daemon's own is a JSON body with its error or code. With neither mark, either could have, so both
+ *  are said. */
+function refusedBy(frontDoor: boolean, body: string | undefined): string {
+  if (frontDoor) return "refused (HTTP 401) by the sign-in door in front of it; the pass in OPENRIG_HEADERS_FILE may need renewal";
+  const own = daemonRefusal(body);
+  return own ? `refused (HTTP 401) by the daemon itself: ${own}`
+    : "refused (HTTP 401), by the sign-in door in front of it or by the daemon behind it; if by the door, the pass in OPENRIG_HEADERS_FILE may need renewal";
+}
+
+/** What a carrier outside DaemonClient says about a 401 when it sent those headers: the door's when it marked it, else either side's.
+ *  The routes these carriers read (/healthz, kernel status, the two watches) never answer 401 themselves, so a body there is no sign
+ *  the daemon refused, and it isn't read. Undefined for any other answer, or when no headers went (then nothing changes). */
+export function openRigUrlRefusalProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean } = {}): string | undefined {
+  return Object.keys(headers).length > 0 && status === 401 ? refusedBy(answer.frontDoor === true, undefined) : undefined;
+}
+
+/** A redirect not followed, or a 401, from OPENRIG_URL's entrance: what the kernel wait and the watches say instead of a bare status. */
+export function openRigUrlEntranceProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean } = {}): string | undefined {
+  return openRigUrlRedirectProblem(headers, status) ?? openRigUrlRefusalProblem(headers, status, answer);
+}
+
 export class DaemonClient {
   readonly baseUrl: string;
   private fetchImpl: typeof fetch = fetch;
@@ -281,6 +344,10 @@ export class DaemonClient {
   private sessionName?: string;
   private readonly principal?: DaemonClientOptions["principal"];
   private readonly fileRoots?: readonly string[] | null;
+  /** OPENRIG_HEADERS_FILE: extra request headers for OPENRIG_URL's daemon (a sign-in door's pass in front of it, for example), in
+   *  hosts.yaml headers_file's format, read at each request. Decided by ORIGIN: a client whose address is OPENRIG_URL's origin, however
+   *  it was built (no address, OPENRIG_URL passed on, or status's kept origin), sends them; any other address never does. */
+  private readonly headersFile?: string;
 
   /** Isolated terminal tools require this home's durable identity, even on loopback. */
   async isLocalInstance(): Promise<boolean> {
@@ -295,7 +362,9 @@ export class DaemonClient {
     try {
       const target = await Promise.race([
         (async () => {
-          const res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal });
+          // OPENRIG_HEADERS_FILE's headers too: an entrance in front of the daemon may want them for /healthz as well.
+          const res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal,
+            ...(this.headersFile ? { headers: this.extraHeaders(), redirect: "manual" as const } : {}) });
           return res.ok ? (await res.json() as { selfHostId?: unknown }).selfHostId : undefined;
         })(),
         new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), Math.min(this.timeoutMs, 1000)); }),
@@ -346,6 +415,14 @@ export class DaemonClient {
     return !!origin && (await this.endpointSelfHostId()) === origin;
   }
 
+  /** OPENRIG_HEADERS_FILE's headers for this client's requests: none when it doesn't apply here; throws when it can't be read. */
+  private extraHeaders(): Record<string, string> {
+    if (!this.headersFile) return {};
+    const read = readHostHeaders({ id: "OPENRIG_URL", headers_file: this.headersFile });
+    if (!read.ok) throw new DaemonConnectionError(`OPENRIG_HEADERS_FILE: ${read.detail}`);
+    return read.headers;
+  }
+
   /** The endpoint's own instance id from /healthz, or undefined when it doesn't answer within a second. */
   private async endpointSelfHostId(): Promise<unknown> {
     const controller = new AbortController();
@@ -353,7 +430,9 @@ export class DaemonClient {
     try {
       return await Promise.race([
         (async () => {
-          const res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal });
+          // OPENRIG_HEADERS_FILE's headers too: an entrance in front of the daemon may want them for /healthz as well.
+          const res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/healthz`, { signal: controller.signal,
+            ...(this.headersFile ? { headers: this.extraHeaders(), redirect: "manual" as const } : {}) });
           return res.ok ? (await res.json() as { selfHostId?: unknown }).selfHostId : undefined;
         })(),
         new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), Math.min(this.timeoutMs, 1000)); }),
@@ -416,6 +495,7 @@ export class DaemonClient {
       }
     }
 
+    this.headersFile = headersFileFor(this.baseUrl);
     this.fetchImpl = options?.fetchImpl ?? daemonFetch(this.baseUrl);
     this.longFetchImpl = options?.longFetchImpl ?? options?.fetchImpl ?? daemonFetch(this.baseUrl, nodeHttpFetch);
     this.ownerProbe = options?.ownerProbe ?? ((url, timeoutMs, signal) => assessLocalDaemonOwner(url, { fetchImpl: this.fetchImpl, timeoutMs, signal }));
@@ -514,8 +594,13 @@ export class DaemonClient {
     };
     try {
       const identity = await untilAborted(signal, () => this.identityFor());
-      const headers = { ...(init.headers as Record<string, string> ?? {}), ...options?.headers, ...identity };
-      const request = { ...init, headers, signal, ...(options?.redirect ? { redirect: options.redirect } : {}) };
+      // OPENRIG_HEADERS_FILE's headers, read now so a renewed file applies at once. A file that can't be read fails the request,
+      // as a host's headers_file does: it is never sent without the headers its owner configured. With them, a redirect isn't
+      // followed, so they never reach another address. The reader refuses Authorization, Host, Content-* and X-OpenRig-*.
+      const extra = this.extraHeaders();
+      const headers = { ...(init.headers as Record<string, string> ?? {}), ...extra, ...options?.headers, ...identity };
+      const redirect = this.headersFile ? redirectWithHeaders(extra, options?.redirect ?? "follow") : options?.redirect;
+      const request = { ...init, headers, signal, ...(redirect ? { redirect } : {}) };
       const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
 
       for (let attempt = 1; ; attempt++) {
@@ -533,7 +618,9 @@ export class DaemonClient {
         try {
           return await this.fetchAttempt(fetchImpl, url, request, {
             timeoutMs: attemptMs,
-            timeoutMessage: timeoutMessage(attemptMs),
+            // The attempt gets whatever is left of the call's deadline, so its timer ends when the deadline does. Either
+            // timer firing first, the person reads the deadline they asked for, not what was left when the attempt began.
+            timeoutMessage: deadlineError.message,
             consumeResponse: async (response) => {
               receivedHeaders = true;
               await consumeResponse?.(response);
@@ -620,9 +707,24 @@ export class DaemonClient {
     }
   }
 
+  /** With OPENRIG_HEADERS_FILE's headers a redirect isn't followed: say so (an entrance redirecting is often asking for its
+   *  credential again), rather than report an unreadable answer. */
+  private redirected(status: number, headers?: Headers, body?: string): void {
+    if (this.headersFile && status >= 300 && status < 400) {
+      throw new DaemonConnectionError(`The OpenRig daemon at ${this.baseUrl} ${redirectNotFollowed(status)} (the entrance in front of it may need OPENRIG_HEADERS_FILE's credential renewed)`);
+    }
+    // A 401 the door marked, or one with no daemon-shaped body, came from the entrance, or may have: name it, never as the daemon
+    // failing. Any other 401 is the daemon's own and goes to the caller as before, with the daemon's reason and repair.
+    const door = headers?.has("x-openrig-front-door") === true;
+    if (this.headersFile && status === 401 && (door || !daemonRefusal(body))) {
+      throw new DaemonConnectionError(`A request to the OpenRig daemon at ${this.baseUrl} was ${refusedBy(door, body)}`);
+    }
+  }
+
   private async requestJson<T>(path: string, init: RequestInit, options?: DaemonRequestOptions): Promise<DaemonResponse<T>> {
     let text = "";
     const res = await this.fetch(path, init, options, async (response) => { text = await response.text(); });
+    this.redirected(res.status, res.headers, text);
     // Read the raw body once, THEN parse — so a truncated / unparseable response
     // (a real symptom under daemon saturation) surfaces as a typed
     // DaemonResponseError carrying the status + a bounded snippet, instead of a
@@ -646,6 +748,7 @@ export class DaemonClient {
       headers = response.headers;
       data = await response.text();
     });
+    this.redirected(res.status, headers, data);
     if (this.remoteTarget && res.status === 202) {
       let parsed: unknown = null; try { parsed = JSON.parse(data); } catch { /* a text answer */ }
       if (unconfirmedAnswer(res.status, parsed)) throw new RemoteOutcomeUnconfirmedError(parsed);

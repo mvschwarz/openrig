@@ -1,3 +1,5 @@
+import { powershellQuote } from "../adapters/windows-launch.js";
+import { windowsPowerShell } from "./windows-executables.js";
 import { resolve, isAbsolute, basename } from "node:path";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
@@ -89,13 +91,28 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Finite Node-command grammar: canonical POSIX quotes or literal unquoted words, optionally after one leading `exec`
- * (the shape OpenRig generates since #3416, so `sh -c` becomes the Node process; the shape without it is what earlier
- * versions wrote, and both stay OpenRig's). Shell expansion/operators and other wrappers remain user-owned, never
- * managed commands. Keep in parity with settingsRelayPath in activity-relay.cjs. */
+/** Finite Node-command grammar: canonical POSIX quotes, literal unquoted words,
+ * or Windows PowerShell's call operator with single-quoted literal arguments.
+ * Shell expansion/operators and wrappers remain user-owned, never managed commands. */
 export function parseManagedClaudeNodeCommand(command: string): { executable: string; args: string[] } | null {
   if (/[\r\n]/.test(command)) return null;
-  const token = /'(?:[^']|'"'"')*'|[-A-Za-z0-9_./:@%+=,]+/.source;
+  if (process.platform === "win32" && command.startsWith(windowsPowerShell(process.env, "shell-bootstrap") + " -NoProfile -NonInteractive -EncodedCommand ")) {
+    const encoded = command.slice((windowsPowerShell(process.env, "shell-bootstrap") + " -NoProfile -NonInteractive -EncodedCommand ").length);
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return null;
+    const bytes = Buffer.from(encoded, "base64");
+    if (bytes.toString("base64") !== encoded || bytes.length % 2 !== 0) return null;
+    command = bytes.toString("utf16le");
+    if (/[\r\n\0]/.test(command) || !command.startsWith("& ")) return null;
+  }
+  if (process.platform === "win32" && command.trim().startsWith("&")) {
+    const text = command.trim().replace(/^exec[ \t]+/, "");
+    const token = "'(?:[^']|'')*'";
+    if (!new RegExp(`^&[ \\t]+${token}(?:[ \\t]+${token})+$`).test(text)) return null;
+    const words = text.slice(1).match(new RegExp(token, "g"))!;
+    command = words.map(word => shellQuote(word.slice(1, -1).replaceAll("''", "'"))).join(" ");
+  }
+  const literal = process.platform === "win32" ? /[-A-Za-z0-9_./:@%+=,][-A-Za-z0-9_./:@%+=,~]*/.source : /[-A-Za-z0-9_./:@%+=,]+/.source;
+  const token = `'(?:[^']|'"'"')*'|${literal}`;
   const text = command.trim().replace(/^exec[ \t]+/, "");
   if (!new RegExp(`^(?:${token})(?:[ \t]+(?:${token}))+$`).test(text)) return null;
   const tokens = text.match(new RegExp(token, "g"))!;
@@ -107,11 +124,21 @@ export function parseManagedClaudeNodeCommand(command: string): { executable: st
 }
 
 /** The Node command OpenRig generates for a managed Claude setting (the status line collector, the activity relay):
- *  the pinned interpreter and its arguments, POSIX-quoted. `exec` lets `sh -c` become Node instead of waiting on it
+ *  the pinned interpreter and literal arguments, encoded for PowerShell on Windows or quoted for POSIX sh. `exec` lets `sh -c` become Node instead of waiting on it
  *  (dash keeps the shell otherwise, #3416); the matchers still own the shape without it. */
 export function managedClaudeNodeCommand(executable: string, ...args: string[]): string {
+  return renderManagedClaudeNodeCommand(process.platform, executable, ...args);
+}
+
+export function renderManagedClaudeNodeCommand(platform: NodeJS.Platform, executable: string, ...args: string[]): string {
   const quotedArgs = args.map(shellQuote).join(" ");
   const pinned = `${shellQuote(executable)} ${quotedArgs}`;
+  if (platform === "win32") {
+    const node = parseManagedClaudeNodeCommand(pinned) ? executable : "node";
+    const call = "& " + [node, ...args].map(powershellQuote).join(" ");
+    return windowsPowerShell(process.env, "shell-bootstrap") + " -NoProfile -NonInteractive -EncodedCommand "
+      + Buffer.from(call, "utf16le").toString("base64");
+  }
   // Keep legacy PATH resolution if this runtime's name is outside our ownership grammar.
   return `exec ${parseManagedClaudeNodeCommand(pinned) ? pinned : `node ${quotedArgs}`}`;
 }

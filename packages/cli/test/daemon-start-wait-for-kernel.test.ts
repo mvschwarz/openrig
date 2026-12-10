@@ -59,7 +59,13 @@ it("a kernel skipped on purpose: names the opt-out, not a timeout or an auth fix
   expect(process.exitCode).toBe(1);
 });
 
-it.each(["auth_blocked", "spec_missing", "bootstrap_failed", "degraded"])("reports the observed %s failure without claiming the wait expired", async kernelState => {
+it("reports a degraded kernel as not ready", async () => {
+  const out = await startWaiting({ kernelState: "degraded" });
+  expect(out).toContain("did not reach ready");
+  expect(out).toContain("kernel_state=degraded");
+});
+
+it.each(["auth_blocked", "spec_missing", "bootstrap_failed"])("reports the observed %s failure without claiming the wait expired", async kernelState => {
   const out = await startWaiting({ kernelState, detail: "fixture detail" });
   expect(out).toContain("Error: kernel failed to start.");
   expect(out).toContain(`kernel_state=${kernelState}; fixture detail`);

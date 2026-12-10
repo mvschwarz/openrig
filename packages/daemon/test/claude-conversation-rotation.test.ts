@@ -190,9 +190,11 @@ async function sendAfterHook(mode: Mode, consumer: "send" | "wake" | "handoff" =
     else {
       const queue = new QueueRepository(db, eventBus, { transport, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
       if (consumer === "wake") {
+        // The wake is for a queue row that exists and is waiting at this seat: a wake for a row that is gone is refused before it writes (#4419).
+        const row = await queue.create({ sourceSession: "fixture-sender@rotation", destinationSession: name, body: "fixture", nudge: false });
         const wake = await (queue as unknown as {
           performWakeSend(id: string, destination: string, sender: string): Promise<{ classified: string }>;
-        }).performWakeSend("fixture-q596", name, "fixture-sender@rotation");
+        }).performWakeSend(row.qitemId, name, "fixture-sender@rotation");
         expect(wake.classified).toBe("indeterminate");
       } else {
         queue.attachOutbox(new OutboxHandler(db));

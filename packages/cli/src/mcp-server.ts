@@ -269,7 +269,28 @@ async function hostedMembersOf(folder: string, rigName: string, nodeSeats: Reado
   try {
     statSync(folder);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { members: [], seats };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      // Windows also reports ENOENT when an ancestor is a file. Only a
+      // genuinely missing directory means there are no rosters.
+      let ancestor = nodePath.dirname(nodePath.resolve(folder));
+      while (true) {
+        try {
+          if (!statSync(ancestor).isDirectory()) {
+            console.error(`rig_team: the roster folder ${folder} has a non-directory ancestor`);
+            return { members: [], seats, note: ROSTERS_INCOMPLETE };
+          }
+          return { members: [], seats };
+        } catch (parentError) {
+          if ((parentError as NodeJS.ErrnoException).code !== "ENOENT") {
+            console.error(`rig_team: the roster folder ${folder} can't be inspected: ${(parentError as Error).message}`);
+            return { members: [], seats, note: ROSTERS_INCOMPLETE };
+          }
+        }
+        const parent = nodePath.dirname(ancestor);
+        if (parent === ancestor) return { members: [], seats, note: ROSTERS_INCOMPLETE };
+        ancestor = parent;
+      }
+    }
     console.error(`rig_team: the roster folder ${folder} can't be inspected: ${(error as Error).message}`);
     return { members: [], seats, note: incomplete };
   }
@@ -767,8 +788,8 @@ export const PLAIN_WORDING: Readonly<Record<string, { title: string; replaces: s
  *  bind, add seats, validate or inspect local files by path, the event log) and are offered only to an owner grant for now.
  *  A local caller (stdio, or HTTP with no auth configured) is the owner. Person tools act for the person a grant explicitly
  *  names (the team's questions to them): an external grant's person, or a token-file grant bound to one with
- *  `rig mcp token add --person`. No other caller, the owner included, has a person to act for. */
-export type McpAccessClass = "work" | "workspace" | "owner" | "person";
+ *  `rig mcp token add --person`. Grant-only tools require an explicitly enabled scoped object and action. */
+export type McpAccessClass = "work" | "workspace" | "owner" | "person" | "grant";
 
 /** An authenticated HTTP caller: the seat it acts as comes with it (the DaemonClient built for it); this is what it may
  *  reach. A session is in scope when it is the caller's seat or a seat of one of its rigs; an item, when its source or
@@ -798,6 +819,7 @@ const EXTERNAL_TOOLS: Readonly<Record<string, Readonly<Record<string, string>>>>
   team: { list: "rig_team" },
   artifact: { read: "rig_artifact_read" },
   question: { read: "rig_question_list", answer: "rig_question_answer" },
+  startup_proof: { submit: "rig_startup_proof_submit" },
 };
 
 export function toolForGrantOperation(object: string, action: string): string | undefined {
@@ -856,6 +878,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_queue_claim", routes: ["POST /api/queue/:qitemId/claim"], effect: "destructive", access: "work" },
   { tool: "rig_queue_update", routes: ["POST /api/queue/:qitemId/update"], effect: "destructive", access: "work" },
   { tool: "rig_environment_export", routes: ["GET /api/queue/:qitemId", "POST /api/environments/:bindingId/export"], effect: "additive", access: "work" },
+  { tool: "rig_startup_proof_submit", routes: ["POST /api/activity/hooks"], effect: "additive", access: "grant" },
   { tool: "rig_telemetry_events", routes: ["GET /api/telemetry/v1/events"], effect: "read", access: "owner" },
   { tool: "rig_whoami", routes: ["GET /api/whoami"], effect: "read", access: "work" },
   { tool: "rig_team", routes: ["GET /api/rigs/:rigId", "GET /api/rigs/:rigId/nodes", "GET /healthz", "GET /api/queue/hosted-members"], effect: "read", access: "work" },
@@ -1009,6 +1032,7 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
     const operation = operations.get(tool);
     if (access?.readOnly && operation?.effect !== "read") return false;
     if (external) return external.has(tool);
+    if (operation?.access === "grant") return false;
     if (operation?.access === "person") return Boolean(access?.person);
     if (!access || access.owner) return true;
     return operation?.access === "work" || (operation?.access === "workspace" && access.workspace);
@@ -1202,6 +1226,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   hostBindingsLoader?: () => HostBindingsFile;
   /** For an external grant that names a person: a client acting as that person, used only to record their answers. */
   personClient?: DaemonClient;
+  /** Submit proof for the primary seat of an authenticated HTTP grant. The seat is fixed by the HTTP handler. */
+  submitStartupProof?: (proof: { challengeId: string; answer: string }) => Promise<DaemonResponse>;
   /** rig mcp serve --wait-ceiling: the longest one rig_queue_wait call may wait, in seconds (default 45). For clients that
    *  allow longer tool calls, such as one with a raised tool timeout or one that honours progress notifications. */
   queueWaitCeilingSeconds?: number;
@@ -1381,7 +1407,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     const asField = z.string().optional().describe(`Which of this connection's seats this call acts as: the handle rig_join returned for it. Pass the same handle on every call in this conversation. Without it, the call acts as ${own ?? "no seat"}.`);
     const register = server.registerTool.bind(server) as unknown as (name: string, config: Record<string, unknown>, handler: (...args: unknown[]) => unknown) => unknown;
     (server as unknown as { registerTool: typeof register }).registerTool = (name, config, handler) => {
-      if (name === "rig_join") return register(name, config, handler);
+      if (name === "rig_join" || name === "rig_startup_proof_submit") return register(name, config, handler);
       const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema.extend({ as: asField }) : config.inputSchema;
       return register(name, { ...config, inputSchema: schema }, async (args: unknown, ctx: unknown) => {
         const { as, ...rest } = (args ?? {}) as Record<string, unknown>;
@@ -2603,8 +2629,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         reopen: z.boolean().optional().describe("Reopen a closed item: give an active state (pending, in-progress or blocked) and a note (as rig queue update --reopen)"),
         summary: z.string().optional().describe("Replace the one-line summary"),
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, stored on the item with a state change (a park, a done close; a blank one isn't stored). For a code result, a JSON file of kind openrig.code-result/v1 with repo, base and revision (full commit ids) and paths lets a reader diff it exactly"),
-        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (this item returns to pending when that one closes), or the address of the person this item came from, not a shared channel (they're asked with this item's summary, and their answer returns it to you in progress)"),
-        wakeAfterSeconds: z.number().int().positive().optional().describe("Wake this seat after this many seconds, when blocking. Delivered only to a seat with a terminal: an attached app can't receive it today, so the item just waits until it is checked."),
+        blockedOn: z.string().optional().describe("What it waits on, when blocking: another qitemId (returns to pending when that one closes), a named external:<gate>, or the address of the person this item came from (asks them using the item's summary). A scoped external caller must name a readable qitem or an external gate without an address."),
+        wakeAfterSeconds: z.number().int().positive().optional().describe("Record a timer for this many seconds when blocking. The parkTimerRecorded result reports the timer record. An attached app checks the item itself. Timer delivery still depends on a reachable seat terminal."),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
@@ -2614,9 +2640,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if ("content" in target) return target;
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
-        // An external caller waits only on an item it names and can read: parking on a person would ask them, parking on
-        // another item would say whether it exists, and a park that names nothing would restore a blocker the team set.
-        if (access?.external && (blockedOn || state === "blocked")) {
+        // An explicitly named external gate needs no lookup. Keep address-shaped values out: the daemon may classify
+        // one as a person even when it starts with external:. A park that names nothing could restore a team blocker.
+        const namedExternalGate = state === "blocked" && blockedOn?.startsWith("external:")
+          && blockedOn.slice("external:".length).trim().length > 0 && !blockedOn.includes("@");
+        if (access?.external && (blockedOn || state === "blocked") && !namedExternalGate) {
           const blocker = blockedOn?.startsWith("qitem-") ? await client.get(`/api/queue/${encodeURIComponent(blockedOn)}`) : null;
           if (!blocker || blocker.status >= 400 || !scope?.item(blocker.data)) return outOfScope(`Blocker ${blockedOn ?? "(none named)"}`);
         }
@@ -2627,7 +2655,31 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const routed = target.remote && res.status < 400 ? { ...res, data: noteAdvisoriesForHost(res.data, target.name) } : res;
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
-        return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
+        if (!view || routed.status >= 400) return mapResult(routed, undefined, { structured: true });
+        const data = projectForExternal(routed.data, view);
+        const receipt = structured(data);
+        if (namedExternalGate && Array.isArray(receipt.advisories)) {
+          // The daemon's no-timer advisory names CLI commands. The MCP receipt already reports parkTimerRecorded.
+          receipt.advisories = receipt.advisories.filter((advisory: unknown) => structured(advisory).code !== "park_without_wake");
+        }
+        return mapResult({ ...routed, data }, undefined, { structured: true });
+      } catch (err) {
+        return caught(err);
+      }
+    },
+  );
+
+  const submitStartupProof = options.submitStartupProof;
+  if (submitStartupProof && offered("rig_startup_proof_submit")) server.registerTool(
+    "rig_startup_proof_submit",
+    {
+      description: "Submit the challenge ID and answer from this seat's startup text after reading it. Applies only to the seat named directly by your grant. Records orientation proof through the daemon's startup checks.",
+      inputSchema: z.object({ challengeId: z.string(), answer: z.string() }).strict(),
+      annotations: ADDITIVE,
+    },
+    async (proof) => {
+      try {
+        return mapResult(await submitStartupProof(proof), data => data.oriented !== "verified", { structured: true });
       } catch (err) {
         return caught(err);
       }

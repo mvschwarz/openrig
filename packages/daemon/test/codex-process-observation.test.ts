@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -127,7 +128,9 @@ it("reads this test process with the installed ps columns, without starting a pr
   const self = rows.find((r) => r.pid === process.pid);
   expect(self).toBeDefined();
   expect(self!.ppid).toBe(process.ppid);
-  expect(self!.pgid).toBeGreaterThan(0);
+  // A PID namespace whose parent owns the process group makes ps report 0, so the oracle is ps's own
+  // answer for this pid, read without the parser under test.
+  expect(self!.pgid).toBe(Number(execFileSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8" }).trim()));
   expect(Number.isInteger(self!.tpgid)).toBe(true);
   expect(self!.executableName).toBeTruthy();
   expect(self!.command).toBeTruthy();

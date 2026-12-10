@@ -4,6 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, openSync, readSync, statSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
+import { KEPT_HANDOFF_NOTE_PREFIX } from "./queue-transition-log.js";
+import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
 import { awaitingStagedPulls, awaitingStagedPullsOf, removeAwaitingStagedPulls, selfHostIdOf } from "./queue-pull.js";
 import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 
@@ -50,11 +52,114 @@ const ID_CLOSURE_REASONS = ["handed_off_to", "superseded"] as const;
 const ADDRESS_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/;
 const QITEM_SHAPE = /^qitem-[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/;
 
+/** What a scrub keeps of an address, for a closure target and for a delivery record alike: a session address that fits the length limit. */
+function keepsAddress(address: string): boolean {
+  return address.length <= 256 && ADDRESS_SHAPE.test(address);
+}
+
 /** A scrub keeps a closure target only when it names a successor: closure writes don't constrain the target, so text
  *  under a successor reason is cleared like any other note. */
 export function keepsClosureTarget(reason: unknown, target: unknown): boolean {
   return ID_CLOSURE_REASONS.includes(reason as (typeof ID_CLOSURE_REASONS)[number]) && typeof target === "string"
-    && target.length <= 256 && (ADDRESS_SHAPE.test(target) || QITEM_SHAPE.test(target));
+    && (keepsAddress(target) || (target.length <= 256 && QITEM_SHAPE.test(target)));
+}
+
+const DESTINATION_DIGEST = /^sha256:[0-9a-f]{64}$/;
+const PLAIN_ID_SHAPE = /^qitem-[A-Za-z0-9._-]+$/;
+const PLAIN_HOST_SHAPE = /^[A-Za-z0-9._-]+$/;
+/** A plain id or host is of the right shape and at most a closure target's length on its own, so an oversized one is a digest, never kept as written. */
+const PLAIN_ID = { test: (v: string) => PLAIN_ID_SHAPE.test(v) && v.length <= 256 };
+const PLAIN_HOST = { test: (v: string) => PLAIN_HOST_SHAPE.test(v) && v.length <= 256 };
+
+/** A successor id and host a record can hold, checked field by field: each is a plain one (the id is `qitem-` and a name with no `@`, the host
+ *  a name with no `@`, and two plain ones joined as a target fit a closure target's length limit) or the digest of one that isn't
+ *  (`keptSuccessorFields`). */
+export function isKeptSuccessorId(successorId: string, hostId: string): boolean {
+  const idOk = PLAIN_ID.test(successorId) || DESTINATION_DIGEST.test(successorId);
+  const hostOk = PLAIN_HOST.test(hostId) || DESTINATION_DIGEST.test(hostId);
+  if (!idOk || !hostOk) return false;
+  return !(PLAIN_ID.test(successorId) && PLAIN_HOST.test(hostId)) || keepsClosureTarget("handed_off_to", `${successorId}@${hostId}`);
+}
+
+/** The id and host a record holds for what a receiver answered: the plain ones when a scrub would keep them as a closure target, else the
+ *  digest of the one that isn't (or of the id, when the two joined are too long). A delivery that happened is never left out of the history
+ *  because of how its target named a successor: the record that stops a retry from closing over a kept state holds a digest, and no
+ *  text the target wrote. */
+export function keptSuccessorFields(successorId: string, hostId: string): { successor: string; hostId: string } {
+  const digest = (value: string) => (DESTINATION_DIGEST.test(value) ? value : `sha256:${createHash("sha256").update(value).digest("hex")}`);
+  const successor = PLAIN_ID.test(successorId) ? successorId : digest(successorId);
+  const host = PLAIN_HOST.test(hostId) ? hostId : digest(hostId);
+  return isKeptSuccessorId(successor, host) ? { successor, hostId: host } : { successor: digest(successorId), hostId: host };
+}
+
+/** What a scrub leaves of a destination a delivery record names: the destination when it is an address a closure target keeps, else its
+ *  digest, so a retry to the same destination still finds the record and no text a caller wrote is kept. */
+export function keptDestination(toSession: string): string {
+  return keepsAddress(toSession) || DESTINATION_DIGEST.test(toSession) ? toSession : `sha256:${createHash("sha256").update(toSession).digest("hex")}`;
+}
+
+/** How a message names a recorded destination: the name, or, for one a scrub left only as a digest, that its name isn't kept. */
+export function keptDestinationLabel(recorded: string): string {
+  return DESTINATION_DIGEST.test(recorded) ? "a destination whose name isn't kept" : recorded;
+}
+
+/** Whether a record's destination is the destination of a request: the same name, or the digest a scrub left of it. */
+export function sameKeptDestination(recorded: string, requested: string): boolean {
+  return recorded === requested || recorded === keptDestination(requested);
+}
+
+/** The fields of a cross-host handoff's delivery record (#4345): the destination as the receiver accepted it, the host as the request named
+ *  it, the id the receiver returned, whether a redirect of the source came after the forward began (`late`: the record is in the history and
+ *  reported, but a redirect had already ended its effect), and the receiver's own identity (`receiver`: `self:<id>` for the id the receiver
+ *  reported or the registry declares (`selfhash:<sha256 of the whole id>` for an id that form can't hold), `entry:<id>.<digest of its address>` for the registry entry that was resolved, or `entry:digest.<digest of name and address>` when the name doesn't fit that form, "" when there was none), so a retry can tell
+ *  whether the same receiver answered. No transition number is stored: a transfer renumbers those. */
+export interface KeptHandoffFields { toSession: string; hostId: string; successor: string; late: boolean; receiver: string }
+
+const RECEIVER_IDENTITY = /^(?:(?:self|entry):[A-Za-z0-9._-]{1,200}|selfhash:[0-9a-f]{64})?$/;
+
+/** The note of a delivery record for these fields, or null when they can't be one: the id and host by the rules above, a non-empty
+ *  destination, the receiver identity in its form. It is built from the fields and nothing else, so it carries no text the target wrote. */
+export function keptHandoffNote(fields: KeptHandoffFields): string | null {
+  if (!isKeptSuccessorId(fields.successor, fields.hostId) || fields.toSession.length === 0 || !RECEIVER_IDENTITY.test(fields.receiver)) return null;
+  return `${KEPT_HANDOFF_NOTE_PREFIX}${JSON.stringify({ toSession: fields.toSession, hostId: fields.hostId, successor: fields.successor, late: fields.late, receiver: fields.receiver })}`;
+}
+
+/** A transition, as far as the record test reads it. */
+export interface KeptHandoffCandidate { actorSession: string; identityProvenance?: string | null; closureReason?: string | null; transitionNote?: string | null }
+
+/**
+ * THE record test: the fields of a delivery record when this transition is one, else null. It is one when the daemon's own actor wrote
+ * it with no identity provenance (a caller's request carries a provenance, even one that claims the daemon's name), with no closure
+ * reason, and with a note that is exactly the record's form for fields the writer accepts. Replay, the scrub, the transfer export and
+ * the Slack closer reader use this test; the lists that skip a record use the smaller SQL mirror (`keptHandoffRecordSql`).
+ */
+export function keptHandoffRecordOf(t: KeptHandoffCandidate): KeptHandoffFields | null {
+  const note = t.transitionNote;
+  if (t.actorSession !== REPLY_TO_CHOICE_ACTOR || (t.identityProvenance ?? null) !== null || (t.closureReason ?? null) !== null || !note?.startsWith(KEPT_HANDOFF_NOTE_PREFIX)) return null;
+  try {
+    const body = JSON.parse(note.slice(KEPT_HANDOFF_NOTE_PREFIX.length)) as Record<string, unknown>;
+    if (typeof body.toSession !== "string" || typeof body.hostId !== "string" || typeof body.successor !== "string" || typeof body.late !== "boolean" || typeof body.receiver !== "string") return null;
+    const fields = { toSession: body.toSession, hostId: body.hostId, successor: body.successor, late: body.late, receiver: body.receiver };
+    return keptHandoffNote(fields) === note ? fields : null;
+  } catch { return null; }
+}
+
+/** Whether this transition is one the daemon wrote as a delivery record (its actor, no identity provenance, no closure reason, the record's
+ *  note prefix) whose note can't be read as one: the JSON doesn't parse, a required field is missing or of the wrong type, or the note isn't
+ *  the record's exact form. Such a transition is not a record (`keptHandoffRecordOf` is null for it), but it is not an absent one either. A
+ *  caller's own transition that only looks like one fails the first test, so it is neither. */
+export function keptHandoffRecordUnreadable(t: KeptHandoffCandidate): boolean {
+  return t.actorSession === REPLY_TO_CHOICE_ACTOR && (t.identityProvenance ?? null) === null && (t.closureReason ?? null) === null
+    && !!t.transitionNote?.startsWith(KEPT_HANDOFF_NOTE_PREFIX) && keptHandoffRecordOf(t) === null;
+}
+
+/** The note a scrub (and a transfer export of a scrubbed row) leaves on a transition: a delivery record's own note, with its destination as
+ *  `keptDestination` leaves it, else nothing. A note with anything more in it is cleared whole, never trimmed into a record. What a record
+ *  keeps is the host, the destination (or its digest), the successor id and the receiver identity, so a retry after a scrub still finds
+ *  what was delivered, and the source's history doesn't show a state change the record never was. */
+export function scrubbedTransitionNote(t: KeptHandoffCandidate): string | null {
+  const fields = keptHandoffRecordOf(t);
+  return fields ? keptHandoffNote({ ...fields, toSession: keptDestination(fields.toSession) }) : null;
 }
 
 export type EraseAction = "scrub" | "delete";
@@ -192,6 +297,9 @@ class Statements {
   count(sql: string, params: Record<string, unknown>): number {
     return (this.get(sql).get(params) as { n: number }).n;
   }
+  hasColumn(table: string, column: string): boolean {
+    return (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
+  }
   /** The reply-link note condition for a transition table of this database (#4345). */
   replyLinkedNote(table: string): string {
     return replyLinkedNoteSqlFor(this.db, table, table);
@@ -296,10 +404,21 @@ function scrubRows(st: Statements, ids: string[], nowIso: string): void {
       chain_of_record = NULL, evidence_ref = NULL, evidence_ref_roots = NULL, human_detail = NULL, human_questions = NULL, human_answers = NULL, relayed_answers = NULL,
       delegated_decision = NULL, last_nudge_input_box = NULL, content_erased_at = @now WHERE qitem_id IN ${IDS}`).run({ ...params, now: nowIso });
   for (const table of ["queue_transitions", "queue_transitions_archive"]) {
+    // A delivery record keeps its destination, host and successor id (and no other text): without them a retry or another handoff of a
+    // source that kept its state couldn't tell what was already delivered.
+    const provenance = st.hasColumn(table, "identity_provenance") ? "identity_provenance" : "NULL";
+    const records = (st.get(`SELECT transition_id AS k, transition_note AS note, actor_session AS actor, closure_reason AS reason, ${provenance} AS provenance FROM ${table}
+        WHERE qitem_id IN ${IDS} AND transition_note LIKE @prefix`)
+      .all({ ...params, prefix: `${KEPT_HANDOFF_NOTE_PREFIX}%` }) as Array<{ k: number; note: string; actor: string; reason: string | null; provenance: string | null }>)
+      .map((row) => ({ k: row.k, note: scrubbedTransitionNote({ actorSession: row.actor, identityProvenance: row.provenance, closureReason: row.reason, transitionNote: row.note }) }))
+      .filter((row): row is { k: number; note: string } => row.note !== null);
     // A reply-link note (#4345) keeps only its fixed prefix, without the ids, so the readers that list state changes still
     // tell it from a close.
-    st.get(`UPDATE ${table} SET transition_note = CASE WHEN ${st.replyLinkedNote(table)} THEN '${REPLY_LINKED_NOTE_PREFIX}' END,
-      identity_principal = NULL WHERE qitem_id IN ${IDS}`).run(params);
+    st.get(`UPDATE ${table} SET transition_note = CASE WHEN ${st.replyLinkedNote(table)} THEN '${REPLY_LINKED_NOTE_PREFIX}' END
+      WHERE qitem_id IN ${IDS} AND transition_id NOT IN (SELECT value FROM json_each(@keep))`)
+      .run({ ...params, keep: JSON.stringify(records.map((row) => row.k)) });
+    for (const row of records) st.get(`UPDATE ${table} SET transition_note = @note WHERE transition_id = @k`).run({ k: row.k, note: row.note });
+    st.get(`UPDATE ${table} SET identity_principal = NULL WHERE qitem_id IN ${IDS}`).run(params);
   }
   st.get(`UPDATE mission_control_actions SET before_state_json = NULL, after_state_json = NULL, reason = NULL,
       annotation = NULL, notify_result = NULL, audit_notes_json = NULL WHERE qitem_id IN ${IDS}`).run(params);

@@ -579,7 +579,7 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
       { seat: "c3@fleet", runtime: "codex", current: "saved login team (seat registry)", effect: "unchanged", activity: "idle" },
       { seat: "cl@fleet", runtime: "claude-code", current: "the login in /h/.claude", effect: "not_affected", activity: "idle", notes: ["a claude-code seat: a codex assignment doesn't touch it"] },
     ],
-    codexHomes: [{ home: "/homes/a", seats: [{ seat: "c1@fleet", rig: "fleet", effect: "would restart" }, { seat: "p@other", rig: "other", effect: "not restarted; needs rig seat restart p@other" }] }],
+    codexHomes: [{ home: "/homes/a", seats: [{ seat: "c1@fleet", rig: "fleet", effect: "would restart" }, { seat: "p@other", rig: "other", effect: "not restarted; needs rig seat restart p@other --keep-conversation --reason <text>" }] }],
     intent: { label: "team", reference: "the login team saved in /homes/a", requestedBy: "lead@fleet", at: "2026-11-21T07:00:00.000Z" },
     digest: "0123456789ab",
     note: "A plan only: nothing was changed.",
@@ -634,7 +634,7 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
       "cl@fleet: not affected (a claude-code seat: a codex assignment doesn't touch it)",
       "Codex home /homes/a: one switch; every seat on it:",
       "  c1@fleet (rig fleet): would restart",
-      "  p@other (rig other): not restarted; needs rig seat restart p@other",
+      "  p@other (rig other): not restarted; needs rig seat restart p@other --keep-conversation --reason <text>",
       "A plan only: nothing was changed. Apply exactly this plan with: rig provider assign fleet --provider codex --account team --include-overrides --account-home /prepared --apply --plan 0123456789ab",
     ]);
   });

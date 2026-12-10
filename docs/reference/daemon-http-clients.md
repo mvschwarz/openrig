@@ -47,9 +47,13 @@ in the case named:
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
 | `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
-| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one. Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones. |
+| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
+
+## Node detail
+
+`GET /api/rigs/<rigId>/nodes/<logicalId>` includes `latestHookActivity` when the runtime hook store is available and the seat has a canonical session. The field keeps the accepted event sequence and occupant provenance independently of the pane and motion projection in `agentActivity`. A missing hook reads `null`. The [browser access boundary](browser-access.md) applies to this read.
 
 ## Bearer tokens
 
@@ -161,6 +165,30 @@ When a machine's daemon sits behind something that needs its own headers, such a
 - **Where the headers go:** to that entry's `url` only, on registered-host HTTP requests: the daemon's reads, writes and forwards, its terminal relay and the socket's handshake, and the CLI's `--host` commands. Pairing from a pasted URL (`rig host pair <url>`) does not read a registered host's headers file.
 - **Redirects:** with these headers, a redirect isn't followed, because fetch would carry them to the new address. A JSON request reports `redirected (HTTP <n>); not followed`, and a raw read passes the redirect response through as the machine sent it.
 - **Permissions:** keep the file `0600`. `rig host doctor <id>` warns when other users can read it; nothing refuses it.
+
+## Conditional terminal input
+
+`POST /api/transport/send-expected` accepts `session`, `text`, `expectedIdentity` and an optional `expectedActivity`.
+Use the event's `seq` and `activity.generation` from the daemon's event stream as `expectedActivity.eventSeq` and
+`expectedActivity.occupantGeneration`. The node detail exposes the latest stored hook's identity as
+`agentActivity.eventSeq` when it can read that hook.
+
+The daemon checks the accepted activity at the last tmux checks before the paste and Enter. A known newer event
+returns HTTP 409 with `reason: "expected_activity_superseded"`. `inputPhase: "not_reached"` means nothing was
+pasted. `inputPhase: "written"` means the paste went in and the daemon withheld Enter. If the paste's outcome
+is unknown, `inputPhase: "attempted"` records that uncertainty. Inspect the composer before acting in either
+case where the paste may be present. Activity-bound sends do not automatically paste again or press Enter again.
+
+A matched condition appears as `activityCondition: "matched"`. If the event is missing, too old, unreadable,
+or ambiguous, the ordinary conversation, occupant and input checks still apply. The result then includes
+`activityCondition: "unchecked"` and a warning. The native input channel cannot perform this tmux timing check
+and reports it as unchecked. A confirmed event for a former occupant fails the existing identity check. Omitting
+`expectedActivity` keeps the ordinary conditional send. An activity-bound delivery ID retains its condition even
+if a later request leaves it out. A held activity-bound send stays available for explicit inspection, and an ID
+that may already have written input cannot start a second attempt.
+
+The check covers activity the daemon accepted by that point. A hook can still arrive after the final check.
+See the [Claude server error recovery recipe](claude-stopfailure-recovery/README.md) for an opt-in client.
 
 ## Event streams
 
@@ -589,6 +617,16 @@ Detail reads remain separate; clients need not fetch every body just to label co
   started, and a restart counts again from zero. A job with no quiet decision yet reads `total: 0` and
   `lastReason: null`. Two reads give a rate of quiet decisions; that rate alone doesn't show the scheduler's cadence
   or health, and the loud outcomes stay in `recentHistory`.
+- **Watchdog jobs:** `GET /api/watchdog/list` with no query returns every job as an array, stopped and terminal
+  history included, so on a long-lived daemon it grows with every job ever registered. To read only what you need, add
+  any of `state` (`active`, `stopped` or `terminal`; repeat it or separate several with commas), `target` (a session)
+  and `limit` (1 to 1,000). The answer is then one page, `{ jobs, nextAfter }`, in registration order (then job id),
+  chosen by the database rather than filtered after reading every job. `nextAfter` is a job id: pass it as `after` for
+  the next page. It is `null` when the page completes the selection, so a short page with a `null` `nextAfter` is the
+  whole answer. Without `limit`, the page holds every match, and an empty `state` (such as `state=`) filters no state.
+  An unknown state returns 400 `state_invalid` and a bad `limit` 400 `limit_invalid`, each with the reason in
+  `message`, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
+  way, and `--state` and `--target` pass through.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
 - **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take
