@@ -52,11 +52,11 @@ export function followLog(file: string, write: (text: string) => void, interval 
     clearInterval(timer);
     fs.closeSync(fd);
   };
+  const chunk = Buffer.alloc(65536);
   const timer = setInterval(() => {
     try {
       const size = fs.fstatSync(fd).size;
       if (size < position) { position = 0; decoder = new StringDecoder("utf8"); }
-      const chunk = Buffer.alloc(65536);
       while (position < size) {
         const length = fs.readSync(fd, chunk, 0, Math.min(chunk.length, size - position), position);
         if (!length) break;
