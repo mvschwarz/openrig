@@ -55,6 +55,14 @@ describe("generated file Git hygiene", () => {
     return result;
   }
 
+  it.skipIf(process.platform === "win32")("excludes generated files in a checkout whose name ends with a space", () => {
+    fs.renameSync(repo, repo + " ");
+    repo += " ";
+    const file = write(".codex/plugins/openrig-core/payload.txt");
+    expect(excludeNewGeneratedFiles(repo, [file])).toEqual([]);
+    expect(git(repo, "check-ignore", "--", file).trimEnd()).toBe(file);
+  });
+
   function legacyGit(status = 129) {
     const realGit = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
     const bin = path.join(root, "legacy-bin"); fs.mkdirSync(bin);
