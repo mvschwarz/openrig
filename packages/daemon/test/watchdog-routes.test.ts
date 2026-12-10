@@ -484,16 +484,42 @@ describe("GET /api/watchdog/list filters and pages in the repository", () => {
   });
 
   it.each([
-    ["?state=bogus", /state must be one of active, stopped or terminal/],
-    ["?state=active,paused", /state must be one of/],
-    ["?limit=0", /limit must be a whole number from 1 to 1000/],
-    ["?limit=1001", /limit must be a whole number/],
-    ["?limit=2.5", /limit must be a whole number/],
-    ["?limit=abc", /limit must be a whole number/],
-  ])("%s is refused with 400 and the reason", async (query, reason) => {
+    ["?state=bogus", "state_invalid", /state must be one of active, stopped or terminal/],
+    ["?state=active,paused", "state_invalid", /state must be one of/],
+    ["?limit=0", "limit_invalid", /limit must be a whole number from 1 to 1000/],
+    ["?limit=1001", "limit_invalid", /limit must be a whole number/],
+    ["?limit=2.5", "limit_invalid", /limit must be a whole number/],
+    ["?limit=abc", "limit_invalid", /limit must be a whole number/],
+  ])("%s is refused with 400, a code and the reason, like the route's other refusals", async (query, code, reason) => {
     const { status, body } = await get(query);
     expect(status).toBe(400);
-    expect(String(body.error)).toMatch(reason);
+    expect(body.error).toBe(code);
+    expect(String(body.message)).toMatch(reason);
+  });
+
+  it.each(["?state=", "?state=,", "?state=%20,%20"])("%s is a page of every job: an empty state selection filters no state", async (query) => {
+    const kept = register("alpha@rig");
+    clock += 1_000;
+    jobsRepo.stop(register("alpha@rig").jobId);
+    clock += 1_000;
+    jobsRepo.markTerminal(register("beta@rig").jobId, "target_gone");
+    const { status, body } = await get(query);
+    expect(status).toBe(200);
+    const page = pageOf(body);
+    expect(page.jobs.map((j) => j.state).sort()).toEqual(["active", "stopped", "terminal"]);
+    expect(page.jobs[0]!.jobId).toBe(kept.jobId);
+    expect(page.nextAfter).toBeNull();
+  });
+
+  it("an empty state selection with a target is that target's page in every state", async () => {
+    jobsRepo.stop(register("alpha@rig").jobId);
+    clock += 1_000;
+    register("alpha@rig");
+    clock += 1_000;
+    register("beta@rig");
+    const page = pageOf((await get("?state=,&target=alpha%40rig")).body);
+    expect(page.jobs.map((j) => [j.targetSession, j.state])).toEqual([["alpha@rig", "stopped"], ["alpha@rig", "active"]]);
+    expect(page.nextAfter).toBeNull();
   });
 
   it("an after that names no job is a 404 job_not_found", async () => {

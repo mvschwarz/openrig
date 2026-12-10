@@ -623,8 +623,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   and `limit` (1 to 1,000). The answer is then one page, `{ jobs, nextAfter }`, in registration order (then job id),
   chosen by the database rather than filtered after reading every job. `nextAfter` is a job id: pass it as `after` for
   the next page. It is `null` when the page completes the selection, so a short page with a `null` `nextAfter` is the
-  whole answer. Without `limit`, the page holds every match. An unknown state or a bad `limit` returns 400 with the
-  reason, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
+  whole answer. Without `limit`, the page holds every match, and an empty `state` (such as `state=`) filters no state.
+  An unknown state returns 400 `state_invalid` and a bad `limit` 400 `limit_invalid`, each with the reason in
+  `message`, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
   way, and `--state` and `--target` pass through.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.

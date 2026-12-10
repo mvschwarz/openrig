@@ -209,9 +209,10 @@ export function watchdogRoutes(): Hono {
     }
   });
 
-  // GET /list — every watchdog job, as an array (unchanged). With state, target, limit or after, one page:
-  // { jobs, nextAfter }, filtered and paged in the repository so the work and the answer are bounded by the page; a null
-  // nextAfter means the page completes the selection, so a limit never reads as the whole list.
+  // GET /list — every watchdog job, as an array (unchanged). With state, target, limit or after present, one page:
+  // { jobs, nextAfter }, filtered and paged in the repository, so the answer is bounded by the page (the database still
+  // sorts every job the filter selects). An empty state selection filters no state. A null nextAfter means the page
+  // completes the selection, so a limit never reads as the whole list.
   // Literal path before /:job_id (per Phase A R1 SSE route-order lesson).
   app.get("/list", (c) => {
     // A job whose stored spec the daemon can't use carries `invalid` (its code, field and message); the others are unchanged.
@@ -224,16 +225,16 @@ export function watchdogRoutes(): Hono {
     const target = c.req.query("target");
     const limitText = c.req.query("limit");
     const after = c.req.query("after");
-    if (states.length === 0 && target === undefined && limitText === undefined && after === undefined) {
+    if (c.req.query("state") === undefined && target === undefined && limitText === undefined && after === undefined) {
       return c.json(decorate(getJobsRepo(c).listAll()));
     }
     const unknown = states.filter((s) => !WATCHDOG_JOB_STATES.includes(s as WatchdogJobState));
     if (unknown.length > 0) {
-      return c.json({ error: "state must be one of active, stopped or terminal", states: unknown }, 400);
+      return c.json({ error: "state_invalid", message: "state must be one of active, stopped or terminal", states: unknown }, 400);
     }
     const limit = limitText === undefined ? undefined : Number(limitText);
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > WATCHDOG_LIST_PAGE_MAX)) {
-      return c.json({ error: `limit must be a whole number from 1 to ${WATCHDOG_LIST_PAGE_MAX}`, limit: limitText }, 400);
+      return c.json({ error: "limit_invalid", message: `limit must be a whole number from 1 to ${WATCHDOG_LIST_PAGE_MAX}`, limit: limitText }, 400);
     }
     try {
       const page = getJobsRepo(c).listPage({ states: states as WatchdogJobState[], target, limit, after });

@@ -504,6 +504,35 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(JSON.parse(logs.at(-1)!)).toEqual([jobs[0]]);
   });
 
+  it("list --state with a misspelt state gives the daemon's own answer without asking, so an older daemon can't show an empty list", async () => {
+    const { deps, calls } = makeDeps({
+      // An older daemon would ignore the query and send every job, which a misspelt state would then filter to nothing.
+      routes: { "GET /api/watchdog/list?state=stoppd": { status: 200, data: [{ jobId: "a", state: "stopped" }] } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stoppd,active", "--json"]);
+    expect(calls).toEqual([]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual(
+      { error: "state_invalid", message: "state must be one of active, stopped or terminal", states: ["stoppd"] });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("list --state with an empty selection filters no state, as the daemon does", async () => {
+    const base = { policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m", intervalSeconds: 60, targetSession: "worker@rig" };
+    const jobs = [{ ...base, jobId: "a", state: "stopped" }, { ...base, jobId: "c", state: "active" }];
+    const { deps, calls } = makeDeps({
+      // An older daemon's complete array: nothing is filtered out here.
+      routes: { "GET /api/watchdog/list?state=%2C": { status: 200, data: jobs } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", ",", "--full", "--json"]);
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?state=%2C"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual(jobs);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("list defaults to at most 100 active compact jobs", async () => {
     const jobs = Array.from({ length: 101 }, (_, index) => ({
       jobId: `job-${index}`,
