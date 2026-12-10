@@ -42,7 +42,7 @@ import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordFo
 import { assessNativeResumeProbe, outputAfterStagedLaunch } from "./native-resume-probe.js";
 import { resumeProbeEvidence, type NativeResumeProbeEvidence } from "./native-resume-probe-evidence.js";
 import { isVersionFile, resolveClaudeLauncher } from "./claude-launch-record.js";
-import { readNativeProcessLaunch } from "./native-process-arguments.js";
+import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneEmptyShell, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessRow } from "./native-process-lineage.js";
 import type { NodeBinding } from "./runtime-adapter.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
@@ -300,6 +300,8 @@ export interface RestoreOrchestratorDeps {
   listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
   /** The OS's file for each process (default: read from the OS). A process listing doesn't always name it. */
   readExecutablePaths?: (pids: number[]) => Promise<Map<number, string>>;
+  /** A process's launch argv and environment (default: read from the OS; null when unreadable). */
+  readProcessLaunch?: (pid: number) => Promise<NativeProcessLaunch | null>;
   /** The pool's already-issued calls after rig down, before restore takes lifecycle leases. No new stop is issued. */
   awaitSeatPoolSettlements?: (rigId: string) => Promise<void>;
   /** Rebuild a deliberate fresh pod-aware launch from its persisted recipe (in `opts.cwdOverride` when this run has one).
@@ -384,6 +386,7 @@ export class RestoreOrchestrator {
   private serviceOrchestrator: import("./service-orchestrator.js").ServiceOrchestrator | null;
   private listProcesses: (() => Promise<Array<{ pid: number; ppid: number; command: string }>>) | undefined;
   private readExecutablePaths: (pids: number[]) => Promise<Map<number, string>>;
+  private readProcessLaunch: (pid: number) => Promise<NativeProcessLaunch | null>;
   private freshLaunch: RestoreOrchestratorDeps["freshLaunch"];
   private freshLaunchAvailable: RestoreOrchestratorDeps["freshLaunchAvailable"];
   private seatSkillSelection: RestoreOrchestratorDeps["seatSkillSelection"];
@@ -436,6 +439,7 @@ export class RestoreOrchestrator {
     this.serviceOrchestrator = deps.serviceOrchestrator ?? null;
     this.listProcesses = deps.listProcesses;
     this.readExecutablePaths = deps.readExecutablePaths ?? readNativeExecutablePaths;
+    this.readProcessLaunch = deps.readProcessLaunch ?? readNativeProcessLaunch;
     this.freshLaunch = deps.freshLaunch;
     this.freshLaunchAvailable = deps.freshLaunchAvailable;
     this.seatSkillSelection = deps.seatSkillSelection;
@@ -2230,7 +2234,7 @@ export class RestoreOrchestrator {
       if (record) return record.launcher && !isVersionFile(record.launcher)
         ? { path: record.launcher, how: record.launcherHow, reconstructed: record.launcherReconstructed === true } : undefined;
     }
-    const read = await readNativeProcessLaunch(running.pid).catch(() => null);
+    const read = await this.readProcessLaunch(running.pid).catch(() => null);
     const launch = read?.argv.length ? read : null;
     // No record: its launch found `claude` on its PATH (classic or managed), so that lookup comes first, as a restart's does.
     const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(running.command), env: launch?.env ?? null, cwd: null,
