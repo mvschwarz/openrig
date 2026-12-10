@@ -296,7 +296,8 @@ unseen — which makes messages the one delivery channel that never gets skipped
   A runner's default-permit record opens no row. **`rig stream show <id>`** says what became of one:
   its routing, linked work and that work's state. Items emitted from 0.7.1 on are kept 30 days or
   the newest 20,000 (`retention.stream_days`, `retention.stream_max_items`) unless a record names
-  them, and a body over 16 KiB is stored truncated.
+  them, and a body over 16 KiB is stored truncated. Since 0.7.32 `rig stream list --metadata-only` lists
+  retained items without their bodies or excerpts.
 - **`rig stream subscribe <seat>`** — let a seat read only what concerns it: items addressed to it
   or matching its topics (`--tags`, any of; `--type` for one hint type; subscribing again keeps its
   place). **`rig stream read`** then returns the calling seat's next bounded page (at most 20 items
@@ -1269,7 +1270,9 @@ not have to tear one down to change it, and you rarely have to start from nothin
   OpenRig launched, in a single pane, with a conversation it can prove and unchanged running
   settings. `--plan` runs every check and stops nothing; `--verify --expect-account
   <account>` reports `moved` only when a tool turn has completed in the same conversation since
-  the restart and Codex's status names that account.
+  the restart and Codex's status names that account. Since 0.7.32, `--rig <rig>` (repeatable) or
+  `--all-rigs` with `--keep-conversation` plans an in-place restart of every Claude Code seat, and
+  `--apply <digest> --reason <text>` runs exactly that plan, one seat at a time.
   An adopted seat (one OpenRig didn't launch) refuses with `claimed_session`. "A conversation it
   can prove" means the stored conversation matches the one the running Codex's command line names
   (or, when it names none, the only one Codex has logged since it started); OpenRig can't tell
@@ -1792,6 +1795,13 @@ version, from checking the environment to a useful report to the OpenRig team.
   still allowing managed compaction. Managed compaction and saved model or effort changes are
   checked, and a denial reads `terminal_policy_refused`; other interventions are guidance only. It
   changes no native permissions or typing-guard level. `rig seat status` shows it.
+- **`rig seat move-work <source> --to <destination>`** (since 0.7.32) — move a seat's open queue items
+  to another seat on the same daemon, another rig included, instead of handing each one off.
+- **`rig seat set-wake-window <seat> --seconds <1-20>`** (since 0.7.32) — routine rows sent to an idle
+  seat within that window share one wake; urgent rows don't wait. Off by default.
+- **`rig compaction-packets preview --limit <n>`** (since 0.7.32) — see which older automatic Claude
+  restore packets a per-session limit would remove; `apply --limit <n>` removes them. Nothing is
+  removed unless you run it.
 - **`rig compact-plan`** → **`rig compact`** — who is near the context wall, then act on it.
   **Ordering matters: running `compact` without the plan is guessing which seat needed it.**
   Since 0.7.30 the plan shows how much room the automatic compaction threshold leaves before Claude
@@ -2066,6 +2076,7 @@ working arrangement becomes something someone else can instantiate.
   baseline, and at launch the runner says whether the seat has a stored sign-in or provider key
   (advisory; launch continues). A provider key reaches a Pi seat only when its name is in
   `recovery.provider_auth_env_allowlist`; `MINIMAX_API_KEY` serves `minimax/<id>` models.
+- **`wraps:` in an agent spec** (since 0.7.32) — extend one stock spec instead of copying it.
 - **`rig agent validate <agent.yaml>`** — check an agent spec before you relaunch from it; that it
   launched doesn't make it right. It and every launch (`rig up`, a restore, a first-start retry)
   print `agent spec advisory` lines, which never make a spec invalid: an unknown key under a
@@ -2155,7 +2166,9 @@ reaching them is ordinary work rather than an escalation.
 - **`rig host add` / `rename` / `doctor`** — make another machine reachable as one pasted address,
   see which host you are acting on, and check a registered host is *actually* usable end to end.
   `rig host edit <id>` corrects an entry (its id and transport stay fixed), and `rig host remove <id>` deletes
-  only the registry entry: credential files, the learned identity and the selection stay as they are.
+  the registry entry: the learned identity and the selection stay as they are. Since 0.7.32 it also deletes
+  the token file pairing wrote for that machine, and its marker, while the file still holds what pairing
+  wrote; other credential files stay.
   Since 0.7.31 `--headers-file <path>` (http transport) sends a private file's `Name: value` headers, such as an access
   gateway's service token, with every request to that machine and nowhere else, and `--host-id <hostId>` declares a pull
   receiver's id; a saved pull position then resumes only with the same sender.
@@ -2165,10 +2178,16 @@ reaching them is ordinary work rather than an escalation.
   be read). An address-less pull receiver accepts edits to its `--host-id` and its notes only.
   Since 0.7.31 a daemon started with `OPENRIG_REVERSE_CHANNEL=1` can accept a machine that dials in to it
   (experimental). It's off by default, nothing in 0.7.31 dials in yet, and such an entry accepts edits to
-  its notes only.
+  its notes only. Since 0.7.32 **`rig host dial-home`** links a machine the home can't reach to that home,
+  with its daemon dialing out (still experimental, and the home needs `OPENRIG_REVERSE_CHANNEL=1`), and
+  `rig host pair` records the paired host's own id. Rows staged for the home before pairing go with
+  `rig queue staged --push --for <alias>`, each with its own id.
 - **`rig network`** — **experimental, unsupported and at your own risk.** It connects one local seat
   to a hub you already have. The daemon starts the connector, sweeps leftover credential folders and
   schedules local rounds even with no binding, so it isn't inert, and its migrations apply on upgrade.
+  Since 0.7.32 an enrolled daemon can share its fleet inventory (its registered machines, rigs and seats)
+  with the network's account page: with `--share-inventory`, or when the site confirms the network is the
+  person's own. `rig network sharing <network> off` stops it.
 - **`rig network peers <binding-or-seat>`** / **`rig network request <binding-or-seat> <peer> --id
   <request-id> --body-file <path>`** — from a connected seat, list the peers its hub lets it ask,
   and send one a request. The answer comes back to a local queue item with your `--id`
