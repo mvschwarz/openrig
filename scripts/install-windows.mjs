@@ -62,6 +62,8 @@ export function installWindows(args) {
     const checker = path.join(pkg, "scripts/check-abi.mjs");
     if (fs.existsSync(checker)) { run(step, [checker]); abi = "passed"; console.log("Node/SQLite compatibility check passed."); }
     else console.error(`Node/SQLite compatibility check SKIPPED: installed checker not found at ${checker}`);
+    const shellPrefix = (physicalPrefix + path.delimiter).replaceAll("'", "''");
+    console.log(`\nTo use this rig installation in your current PowerShell session:\n$env:Path = '${shellPrefix}' + $env:Path`);
     step = "3/4"; run(step, [entry, "setup", "--dry-run"]);
     step = "4/4"; run(step, [entry, "setup"]);
     console.log("\nFollow the next steps printed by rig setup. No daemon or team was launched by this wrapper.");

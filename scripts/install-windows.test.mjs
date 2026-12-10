@@ -10,7 +10,7 @@ const installer = fileURLToPath(new URL("./install-windows.mjs", import.meta.url
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-native-install-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const prefix = path.join(root, "prefix 中文 & %literal%"), log = path.join(root, "commands.jsonl"), npm = path.join(root, "npm-cli.js");
+  const prefix = path.join(root, "prefix's 中文 & %literal%"), log = path.join(root, "commands.jsonl"), npm = path.join(root, "npm-cli.js");
   const record = `const fs=require('node:fs');fs.appendFileSync(process.env.OWNED_INSTALL_LOG,JSON.stringify({kind:KIND,args:process.argv.slice(2),stdin:fs.readFileSync(0,'utf8')})+'\\n');`;
   const entry = `const KIND='rig';${record}const plan=process.argv.includes('--dry-run');if(process.env.OWNED_FAIL===(plan?'plan':'setup')){console.error('Some steps need attention: owned fixture');process.exit(Number(process.env.OWNED_STATUS));}`;
   const checker = `const KIND='abi';${record}if(process.env.OWNED_FAIL==='abi')process.exit(Number(process.env.OWNED_STATUS));`;
@@ -61,6 +61,8 @@ test("installs through npm's Node entry and uses the installed CLI without execu
   assert.deepEqual(rows[1].args, ["install", "-g", "--", spec]);
   assert.deepEqual(rows.slice(-2).map(row => row.args), [["setup", "--dry-run"], ["setup"]]);
   assert.ok(rows.every(row => row.stdin === "")); assert.match(result.stdout, /compatibility check passed/);
+  const prefix = fs.realpathSync.native(f.prefix).replaceAll("'", "''");
+  assert.ok(result.stdout.includes(`$env:Path = '${prefix};' + $env:Path`));
 });
 for (const [stage, status, label] of [["install", 73, "2/4"], ["abi", 74, "2/4"], ["plan", 75, "3/4"]]) {
   test(`preserves ${stage} failure and stops before later stages`, native, t => {
@@ -73,6 +75,7 @@ test("reports installed but incomplete setup without inventing an authentication
   const f = fixture(t), result = f.run([], { OWNED_FAIL: "setup", OWNED_STATUS: "76" });
   assert.equal(result.status, 76); assert.match(result.stderr, /INSTALLED, SETUP NOT COMPLETE/);
   assert.match(result.stderr, /compatibility check: passed/); assert.match(result.stderr, /reinstalling is not required/);
+  assert.match(result.stdout, /current PowerShell session/);
 });
 test("missing ABI checker stays explicitly skipped in the incomplete summary", native, t => {
   const f = fixture(t), result = f.run([], { OWNED_SKIP_ABI: "1", OWNED_FAIL: "setup", OWNED_STATUS: "77" });

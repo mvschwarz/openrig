@@ -45,8 +45,9 @@ running the command if you need a separate CLI installation. Use a dedicated
 account or VM to isolate harness configuration as well. The installer does
 not sign in to either harness or start a daemon or team.
 
-If the CLI was installed and setup did not complete, address the reported
-problem and run `rig setup` again. Reinstalling the CLI is unnecessary.
+Run the printed `$env:Path` command in your calling PowerShell session to
+select the installed CLI for the next steps. If setup did not complete,
+address the reported problem and run `rig setup` again.
 
 ## Run the starter team
 
