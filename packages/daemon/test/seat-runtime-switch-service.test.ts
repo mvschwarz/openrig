@@ -1118,6 +1118,37 @@ profiles:
     }
   });
 
+  // An account move within one runtime (to another account home, or back to the configured one) keeps the seat's own permission
+  // choice: a person who chose Manual stays in Manual. Only a change of runtime clears it, since the source runtime's mode means
+  // nothing on another runtime.
+  it.each([
+    ["to another account home", (targetHome: string) => ({ accountHome: targetHome })],
+    ["back to the configured account", () => ({ clearAccountHome: true })],
+  ] as const)("a Claude account move %s keeps the seat's own permission choice", async (_case, move) => {
+    const sourceHome = path.join(home, "claude-api"); fs.mkdirSync(sourceHome);
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', account_home = ?, claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(sourceHome, nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const preview = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", dryRun: true, ...move(targetHome) });
+    expect(preview).toMatchObject({ ok: true, changed: true, permission: { mode: "manual", source: "kept" } });
+    expect(((preview as { dropped?: Array<{ setting: string }> }).dropped ?? []).map((d) => d.setting)).not.toContain("native permission choice");
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", ...move(targetHome) })).toMatchObject({ ok: true, changed: true });
+    expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "manual" }), expect.objectContaining({ name: SEAT }));
+    expect(new NativePermissionStore(db).read(nodeId)).toMatchObject({ runtime: "claude-code", mode: "manual" });
+  });
+
+  it("an explicit permission mode on a Claude account move still replaces the seat's own choice", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    expect(await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, permissionMode: "acceptEdits", reason: "Select account", dryRun: true,
+    })).toMatchObject({ ok: true, permission: { mode: "acceptEdits", source: "explicit" } });
+  });
+
   it.each([undefined, "none"] as const)("carries retained Claude rules and MCP selection (%s) into the target successor", async claudeMcp => {
     const rules = { allow: ["Read(./work/**)"], deny: ["Read(./private/**)"] };
     db.prepare("UPDATE nodes SET claude_permissions_json=? WHERE id=?").run(JSON.stringify(rules), nodeId);
