@@ -1034,7 +1034,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return false;
     }
     const command = `node "${relay}"`;
-    const keySources = codexHookSourcePaths(hooksPath);
+    const keySources = [codexHookTrustSource(hooksPath)];
     const parked = this.readParkedActivityHookDisables(configPath);
     const stripped = upsertCodexFeaturesHooksEnabled(stripCodexActivityHooks(existing, command));
     let before: unknown = null;
@@ -1056,13 +1056,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       document.hooks[event] = groups;
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
       const inlineIndex = openRigInlineGroupIndex(before, event);
-      const disabled = parked.has(event) || openRigActivityOff(beforeState, label, keySources, groupIndex)
+      const disabled = parked.has(event) || openRigActivityOff(beforeState, label, codexHookSourcePaths(hooksPath), groupIndex)
         || openRigActivityOff(beforeState, label, inlineSources, inlineIndex);
       const state = ((expected.hooks ??= {}).state ??= {});
       for (const keySource of keySources) {
         const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage: OPENRIG_ACTIVITY_STATUS });
         config = upsertCodexHookTrust(config, key, hash);
-        // A disable can fill an absent choice, never replace an explicit enable at another spelling.
+        // A disable found under any spelling fills an absent choice at the one key, and never replaces an explicit one.
         const carryDisable = disabled && state[key]?.enabled === undefined;
         if (carryDisable) config = upsertCodexHookDisabled(config, key);
         state[key] = { ...state[key], trusted_hash: hash, ...(carryDisable ? { enabled: false } : {}) };
@@ -1090,14 +1090,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /**
    * OPR.0.4.3.33 — compute + splice Codex's `[hooks.state."<key>"] trusted_hash` for our 4
-   * authored activity hooks into `content`. Keep the supplied, resolved-folder and resolved-file
-   * spellings compatible without choosing one native identity for every Codex release. The command
+   * authored activity hooks into `content`, keyed by the config file's resolved path (see
+   * codexHookTrustSource); an off choice recorded under any spelling (codexHookSourcePaths) is carried there. The command
    * string is the value Codex deserializes from our TOML literal `'node "<relay>"'` — i.e.
    * `node "<relay>"` WITHOUT the outer TOML quote delimiters. Retained inline handlers
    * may have a status message even when Codex has moved them outside the managed block.
    */
   private applyCodexActivityHookTrust(content: string, configPath: string, relay: string, remainingDisables: Set<string>, requireTrust = false): string {
-    const keySources = codexHookSourcePaths(configPath);
+    const keySources = [codexHookTrustSource(configPath)];
     const state = codexHookStateOf(parseToml(content));
     const command = `node "${relay}"`;
     // Both retained unmarked groups and newly filled events are keyed at their actual native positions.
@@ -1109,7 +1109,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const groupIndex = openRigInlineGroupIndex(full, event, command);
       if (groupIndex < 0) continue;
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
-      const disabled = remainingDisables.has(event) || openRigActivityOff(state, label, keySources, groupIndex);
+      const disabled = remainingDisables.has(event) || openRigActivityOff(state, label, codexHookSourcePaths(configPath), groupIndex);
       const statusMessage = full.hooks?.[event]?.[groupIndex]?.hooks?.[0]?.statusMessage;
       let applied = true;
       for (const keySource of keySources) {
@@ -3359,8 +3359,15 @@ function tomlSections(text: string, current?: string): TomlSection[] {
   return sections;
 }
 
+// New trust is written under one key per hook: the file's resolved path, or its plain path when it isn't on the real
+// filesystem. Codex versions may spell a linked file or folder differently; such a hook can need review again.
+function codexHookTrustSource(file: string): string {
+  try { return fs.realpathSync.native(file); } catch { return file; }
+}
+
+// Every spelling an OpenRig activity hook's state may already be recorded under (the supplied path, the resolved folder
+// plus the file name, the resolved file). Read for a person's existing choices and moved on removal; never trusted here.
 function codexHookSourcePaths(file: string): string[] {
-  // Only our existing activity hooks get compatibility aliases; no person's hook or plugin is approved here.
   const sources = new Set([file]);
   try { sources.add(nodePath.join(fs.realpathSync.native(nodePath.dirname(file)), nodePath.basename(file))); } catch { /* folder may not exist yet */ }
   try { sources.add(fs.realpathSync.native(file)); } catch { /* file may not exist yet */ }
