@@ -70,6 +70,10 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
             incomplete = true;
             continue;
           }
+          if (!Array.isArray(res.data) || !res.data.every(row => row && typeof row.id === "string"
+            && typeof row.createdAt === "string" && typeof row.kind === "string" && typeof row.status === "string")) {
+            throw new Error("expected a list of snapshot records");
+          }
           snapshots = snapshots.concat(res.data);
         } catch (err) {
           console.error(`Failed to list snapshots for identity "${id}": ${err instanceof Error ? err.message : String(err)}`);
