@@ -205,7 +205,7 @@ let cachedValidator: ReturnType<Ajv["compile"]> | null = null;
 
 function getValidator(): ReturnType<Ajv["compile"]> {
   if (cachedValidator) return cachedValidator;
-  const ajv = new Ajv({ allErrors: true, strict: false });
+  const ajv = new Ajv({ allErrors: true, strict: false, verbose: true });
   addFormats(ajv);
   cachedValidator = ajv.compile(RESTORE_SUMMARY_SCHEMA);
   return cachedValidator;
@@ -216,7 +216,7 @@ function truncateValue(value: unknown): string {
   if (value === null) return "null";
   let s: string;
   try {
-    s = typeof value === "string" ? value : JSON.stringify(value);
+    s = typeof value === "string" ? JSON.stringify(value).slice(1, -1) : JSON.stringify(value);
   } catch {
     s = String(value);
   }
@@ -246,7 +246,7 @@ export function validateRestoreSummary(summary: unknown): ValidationResult {
     const isOptionalFieldError = instancePath.startsWith("/full_transcript");
     return {
       field: field || "<root>",
-      value: truncateValue(err.data),
+      value: truncateValue(missing ? undefined : additional !== undefined ? (err.data as Record<string, unknown>)[additional] : err.data),
       rule: `${err.keyword}: ${err.message ?? ""}`.trim(),
       severity: isOptionalFieldError ? "warning" : "error",
     };
