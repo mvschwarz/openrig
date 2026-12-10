@@ -196,9 +196,10 @@ export class CodexResumeAdapter {
           startOnFailedCorrection: (warning: string) => { correctionWarning = warning; } })
       : launchEnv.length ? `env ${launchEnv.join(" ")} ${cmd}` : cmd;
     if (beforeNativeDispatch && !beforeNativeDispatch()) return { ok: false, code: "attention_required", message: "Selected history changed during Codex resume preparation; no native command was sent." };
+    // The staged script execs Codex, so Codex replaces the staging shell and the pane's foreground is Codex (#4731).
     const textResult = beforeNativeDispatch
-      ? await this.tmux.sendShellCommand(tmuxSessionName, staged, () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Codex resume input"); })
-      : await this.tmux.sendShellCommand(tmuxSessionName, staged);
+      ? await this.tmux.sendShellCommand(tmuxSessionName, staged, () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Codex resume input"); }, { execInScript: true })
+      : await this.tmux.sendShellCommand(tmuxSessionName, staged, undefined, { execInScript: true });
     if (!textResult.ok) {
       return { ok: false, code: "resume_failed", message: textResult.message };
     }

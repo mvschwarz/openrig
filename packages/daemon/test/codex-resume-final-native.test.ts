@@ -103,12 +103,12 @@ describe.skipIf(process.platform === "win32")("native terminal final Codex resum
     expect(await finalObservation("OpenAI Codex (v0.0.0)\n› Ask Codex to do anything")).toMatchObject({ ok: true });
   }, nativeTestTimeoutMs);
 
-  it("keeps the launch for attention while the staging wrapper holds the foreground, never claiming readiness", async () => {
-    // The production launch stages this fixture via /bin/sh, so native tmux labels the pane with that wrapper while
-    // Codex runs under it. The wrapper isn't an idle shell, so the launch is kept rather than retried fresh.
+  it("never claims readiness while the Codex in the foreground hasn't confirmed the resume", async () => {
+    // The production launch stages this fixture and execs it (#4731), so the fixture is the pane's foreground, not a
+    // staging shell. Its output never confirms the resume, which ends as a Codex foreground without a prompt does.
     expect(await finalObservation("fixture output remains inconclusive")).toMatchObject({
-      ok: false, code: "attention_required",
-      message: "Codex resume could not be verified; launch retained: the pane shows a shell that isn't a proven idle shell, so a launch script may still be starting Codex.",
+      ok: false, code: "resume_failed",
+      message: "Codex resume failed: timed out waiting for Codex to become active",
     });
   }, nativeTestTimeoutMs);
 });
