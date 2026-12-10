@@ -462,10 +462,13 @@ export class SeatLaunchEnvironment {
             : ['fi', ...token, launch]),
         ].join("\n");
       }
+      // A clear's configured Codex home, which the account step's export would set, is an assignment for the env form below.
+      // A home already assigned keeps winning over it, as it does over the export.
+      if (target.runtime === "codex" && clearing && configuredHome !== undefined && env.CODEX_HOME === undefined) env.CODEX_HOME = configuredHome;
       const assignments = Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`));
-      // A long Pi command is exec'd from a staged script, and exec takes one command: `exec unset …; …` started no agent.
-      // Its account step goes to env as -u instead (the selected home is already an assignment above).
-      if (target.runtime === "pi" && accountStep) {
+      // A Codex or long Pi command is exec'd from a staged script, and exec takes one command: `exec unset …; …` started no
+      // agent. Its account step goes to env as -u instead (the selected home is already an assignment above).
+      if ((target.runtime === "pi" || target.runtime === "codex") && accountStep) {
         const unset = [...(clearing && homeVar ? [homeVar] : []), ...(accountHome || selectedPiHome ? scrub : [])];
         return `/usr/bin/env ${unset.map((name) => `-u ${name}`).join(" ")} ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
       }

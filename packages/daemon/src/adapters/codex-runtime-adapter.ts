@@ -1592,8 +1592,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const staged = await this.seatCommand(binding, cmd);
       if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
       const textResult = opts.beforeNativeDispatch
-        ? await this.tmux.sendShellCommand(binding.tmuxSession, staged, () => { if (!opts.beforeNativeDispatch!()) throw new Error("Selected history changed before Codex input"); })
-        : await this.tmux.sendShellCommand(binding.tmuxSession, staged);
+        ? await this.tmux.sendShellCommand(binding.tmuxSession, staged, () => { if (!opts.beforeNativeDispatch!()) throw new Error("Selected history changed before Codex input"); }, { execInScript: true })
+        : await this.tmux.sendShellCommand(binding.tmuxSession, staged, undefined, { execInScript: true });
       if (!textResult.ok) {
         return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
       }
@@ -1637,9 +1637,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
     const staged = await this.seatCommand(binding, cmd);
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
+    // The staged script execs Codex, as for Pi and the community harnesses, so Codex replaces the staging shell. Left as
+    // its child, the pane's foreground reads as that shell, and delivery refuses to type into a seat it can't verify (#4731).
     const textResult = opts.beforeNativeDispatch
-      ? await this.tmux.sendShellCommand(binding.tmuxSession, staged, () => { if (!opts.beforeNativeDispatch!()) throw new Error("Selected history changed before Codex input"); })
-      : await this.tmux.sendShellCommand(binding.tmuxSession, staged);
+      ? await this.tmux.sendShellCommand(binding.tmuxSession, staged, () => { if (!opts.beforeNativeDispatch!()) throw new Error("Selected history changed before Codex input"); }, { execInScript: true })
+      : await this.tmux.sendShellCommand(binding.tmuxSession, staged, undefined, { execInScript: true });
     if (!textResult.ok) {
       return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
     }
@@ -1696,7 +1698,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** Type a command buildResumeCommand built into the pane's shell, then verify the resume as launchHarness
    *  does. Nothing is prepared again, so the command runs exactly as it was built and checked. */
   async sendResumeCommand(tmuxSession: string, command: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult> {
-    const textResult = await this.tmux.sendShellCommand(tmuxSession, command);
+    const textResult = await this.tmux.sendShellCommand(tmuxSession, command, undefined, { execInScript: true });
     if (!textResult.ok) return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
     return this.verifyResumeInPane(tmuxSession, resumeToken, nodeId, home);
   }
