@@ -1172,6 +1172,24 @@ profiles:
     expect(handover).not.toContain("append step-2");
   });
 
+  it("a Codex account move that keeps the seat's mode leaves an envelope recorded while the successor waits", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "floor" }, "the person", "chose the floor");
+    const envelope = { sandbox: "read-only", approval: "on-request" };
+    const svc = service();
+    // While the successor waits to confirm, an operator records a narrower envelope, which replaces the seat's mode as the
+    // setter does. The kept mode isn't a new choice, so the commit leaves that envelope alone.
+    onSleep = () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped()) return;
+      db.prepare("UPDATE nodes SET codex_permissions_json = ? WHERE id = ?").run(JSON.stringify(envelope), nodeId);
+      db.prepare("DELETE FROM node_permission_selections WHERE node_id = ?").run(nodeId);
+      svc.confirm({ seatRef: SEAT, switchId: row.id, note: "carrying on", actorSession: SEAT, generation: row.successor_generation });
+    };
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome })).toMatchObject({ ok: true, changed: true });
+    expect(JSON.parse((db.prepare("SELECT codex_permissions_json j FROM nodes WHERE id = ?").get(nodeId) as { j: string }).j)).toEqual(envelope);
+  });
+
   it("a Codex successor gets no Claude allow rules", async () => {
     const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
     const codex = adapter("codex");
@@ -1198,7 +1216,7 @@ profiles:
       + `It was waiting at a prompt that nobody answered, in tmux session openrig-switch-${staging.id.toLowerCase()}`));
     expect((result as { message: string }).message).toContain("Do you want to proceed?");
     // That session closes with the attempt, so the message says so and doesn't offer to attach to it.
-    expect((result as { message: string }).message).toContain(", which has now closed. On another try, a prompt can be answered while the switch waits");
+    expect((result as { message: string }).message).toContain(", which belongs to this attempt. On another try, a prompt can be answered while the switch waits");
     expect((result as { message: string }).message).not.toContain("tmux attach");
     expect(fakeTmux.killSession).toHaveBeenCalledWith(`openrig-switch-${staging.id.toLowerCase()}`);
     expect(staging).toMatchObject({ phase: "abandoned", committed_at: null });

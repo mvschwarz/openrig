@@ -400,9 +400,9 @@ export class SeatRuntimeSwitchService {
         rigRoot: rigRepo.getRigInstallRoot(node.rigId) ?? rigRepo.getRigStartupLayers(node.rigId)?.root, resolution: this.deps.materialResolution, openrigHome: this.deps.openrigHome });
     } catch (error) { return refuse("runtime_target_unavailable", (error as Error).message); }
 
-    // An explicit Codex target mode replaces the seat's envelope, which the commit clears; inherit keeps it.
-    const envelope = target === "codex" && selection
-      ? (db.prepare("SELECT codex_permissions_json FROM nodes WHERE id = ?").get(node.id) as { codex_permissions_json: string | null } | undefined)?.codex_permissions_json
+    // An explicit Codex target mode replaces the seat's envelope, which the commit clears. Inherit, or a kept mode, leaves it.
+    const envelope = target === "codex" && selection && !kept
+      ?(db.prepare("SELECT codex_permissions_json FROM nodes WHERE id = ?").get(node.id) as { codex_permissions_json: string | null } | undefined)?.codex_permissions_json
       : null;
     const dropped = [...materials.dropped, ...(sourceSelection && !kept ? [{ setting: "native permission choice", value: `${sourceSelection.runtime}:${sourceSelection.mode}` }] : []),
       ...(envelope ? [{ setting: "codex permission envelope", value: envelope }] : [])];
@@ -656,10 +656,11 @@ export class SeatRuntimeSwitchService {
         // A successor stopped at a prompt (a permission dialog, or a question with choices) is named as that, with where it
         // waited, not only as a missing confirmation.
         const read = screen && (target === "claude-code" || target === "codex") ? classifyPaneActivity(screen, { runtime: target }) : null;
-        // That session closes with this attempt, so the message names it as closed and points a retry at its own session.
+        // That session belongs to this attempt: the switch retires it as it stops (and says so if it can't), so a retry's prompt
+        // is answered in the retry's own session.
         const atPrompt = read?.reason === "permission_prompt" || read?.reason === "selection_prompt" ? ` It was waiting at a prompt that nobody answered, in tmux session `
-          + `${row.staging_session}${read.evidence ? ` (${read.evidence})` : ""}, which has now closed. On another try, a prompt can be answered while `
-          + "the switch waits, in that try's own openrig-switch-… session." : "";
+          + `${row.staging_session}${read.evidence ? ` (${read.evidence})` : ""}, which belongs to this attempt. On another try, a prompt can be answered `
+          + "while the switch waits, in that try's own openrig-switch-… session." : "";
         return abandon(`The ${target} successor didn't confirm the handover within ${Math.round(timeoutMs / 1000)} s, so it isn't shown able to carry on.${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
       }
       const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
@@ -743,8 +744,9 @@ export class SeatRuntimeSwitchService {
           ctx.input.accountToken ? JSON.stringify(ctx.input.accountToken) : null, node.id);
       // A kept choice stays as the seat's record has it, with who chose it and why; an explicit one, or none, is written as before.
       if (ctx.plan.permission.source !== "kept") new NativePermissionStore(db).write(node.id, ctx.selection, ctx.input.requestedBy?.trim() || ctx.sessionName, ctx.input.reason);
-      // One explicit Codex choice: the switch's mode replaces the seat's envelope here, and the event says so.
-      const replaced = target === "codex" && ctx.selection ? clearCodexMemberPermissions(db, node.id) : undefined;
+      // One explicit Codex choice: the switch's mode replaces the seat's envelope here, and the event says so. A kept mode isn't a
+      // new choice, so it leaves any envelope alone, including one recorded while the successor waited to confirm.
+      const replaced = target === "codex" && ctx.selection && ctx.plan.permission.source !== "kept" ? clearCodexMemberPermissions(db, node.id) : undefined;
       db.prepare(`INSERT OR REPLACE INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)`)
         .run(node.id, JSON.stringify(materials.plan.entries.map(savedProjectionEntry)),
           JSON.stringify(materials.files), JSON.stringify(materials.actions), target);
