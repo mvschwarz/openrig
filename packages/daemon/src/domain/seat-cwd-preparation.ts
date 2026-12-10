@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { resourceDirectoryPath } from "./resource-directory-name.js";
 import path from "node:path";
 import { classifyResourceProjection, hashContent } from "./conflict-detector.js";
 import type { ProjectionClassification, ProjectionEntry, ProjectionPlan } from "./projection-planner.js";
@@ -40,7 +41,7 @@ export function planCwdPreparation(
 
   for (const entry of plan.entries) {
     const targetDir = projectionCopyDirectory(entry, plan.runtime, binding, adapter);
-    if (targetDir) copies.push(...copyFiles(entry.absolutePath, targetDir).map(([source, target]) => inspect(source, target)));
+    if (targetDir) copies.push(...copyFiles(entry.absolutePath, targetDir, new Set(), entry.fileName).map(([source, target]) => inspect(source, target)));
   }
 
   for (const file of files) {
@@ -72,9 +73,9 @@ function skillDirectory(runtime: string, binding: NodeBinding, adapter: RuntimeA
     const representative = adapter.skillTargetPath(binding.tmuxSession, id);
     return representative ? path.dirname(representative) : null;
   }
-  if (runtime === "claude-code") return path.join(binding.cwd, ".claude", "skills", id);
-  if (runtime === "codex") return path.join(binding.cwd, ".agents", "skills", id);
-  if (runtime === "stub") return path.join(binding.cwd, ".openrig", "stub", "skills", id);
+  if (runtime === "claude-code") return resourceDirectoryPath(path.join(binding.cwd, ".claude", "skills"), id);
+  if (runtime === "codex") return resourceDirectoryPath(path.join(binding.cwd, ".agents", "skills"), id);
+  if (runtime === "stub") return resourceDirectoryPath(path.join(binding.cwd, ".openrig", "stub", "skills"), id);
   return null;
 }
 
@@ -88,20 +89,20 @@ function projectionCopyDirectory(entry: ProjectionEntry, runtime: string, bindin
     if (entry.pluginType && entry.pluginType !== "auto" && entry.pluginType !== pluginRuntime) return null;
     if ((!entry.pluginType || entry.pluginType === "auto")
       && !fs.existsSync(path.join(entry.absolutePath, `.${pluginRuntime}-plugin`, "plugin.json"))) return null;
-    return path.join(binding.cwd, runtime === "claude-code" ? ".claude" : ".codex", "plugins", entry.effectiveId);
+    return resourceDirectoryPath(path.join(binding.cwd, runtime === "claude-code" ? ".claude" : ".codex", "plugins"), entry.effectiveId);
   }
   if (entry.category === "runtime_resource") {
     const merged = runtime === "claude-code"
       ? ["claude_settings_fragment", "claude_mcp_fragment", "claude_activity_hooks"] : ["codex_config_fragment"];
     if (merged.includes(entry.resourceType ?? "")) return null;
-    return path.join(binding.cwd, runtime === "claude-code" ? ".claude" : ".agents", "extensions", entry.effectiveId);
+    return resourceDirectoryPath(path.join(binding.cwd, runtime === "claude-code" ? ".claude" : ".agents", "extensions"), entry.effectiveId);
   }
   return null;
 }
 
 /** Inspect every file in a directory projection, including nested helpers. */
-function copyFiles(source: string, targetDir: string, ancestors = new Set<string>()): Array<[string, string]> {
-  if (!fs.statSync(source).isDirectory()) return [[source, path.join(targetDir, path.basename(source))]];
+function copyFiles(source: string, targetDir: string, ancestors = new Set<string>(), fileName?: string): Array<[string, string]> {
+  if (!fs.statSync(source).isDirectory()) return [[source, path.join(targetDir, fileName ?? path.basename(source))]];
   const realSource = fs.realpathSync(source);
   if (ancestors.has(realSource)) throw new Error(`Cyclic startup resource directory: ${source}`);
   const parents = new Set(ancestors).add(realSource);

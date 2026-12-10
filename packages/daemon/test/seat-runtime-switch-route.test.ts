@@ -2,9 +2,10 @@
 // malformed request is refused with the field named, only the staged successor (its session and its reserved generation)
 // can confirm, and the summary `rig send` reads says whether the seat is switching. The switch itself is covered with
 // fakes in seat-runtime-switch-service.test.ts.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { SeatRuntimeSwitchService } from "../src/domain/seat-runtime-switch-service.js";
 
 const SEAT = "dev-impl@seat-rig";
 const SUCCESSOR = "0b9d8c7e-successor-generation";
@@ -81,6 +82,26 @@ describe("the runtime switch routes", () => {
       expect(status).toBe(409);
       expect(body.message).toMatch(/--note .* saying what you'll do first/);
     });
+  });
+
+  // #4692 r3: another seat's tmux session can hold this seat's dotted logical-id spelling, and seat status then finds that seat by
+  // that name, as delivery does. The recovery direction names this seat by its address, which no other seat can hold.
+  it("the recovery direction recovers the switching seat, even when another seat's tmux session holds its dotted spelling", async () => {
+    const other = setup.rigRepo.addNode(setup.rigRepo.findRigsByName("seat-rig")[0]!.id, "other.seat", { runtime: "codex", cwd: "/work" }).id;
+    const session = setup.sessionRegistry.registerSession(other, "dev.impl@seat-rig");
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateBinding(other, { attachmentType: "tmux", tmuxSession: "dev.impl@seat-rig", tmuxPane: "%1" });
+    openSwitch();
+    const pending = await post(`set-runtime/${encodeURIComponent(SEAT)}`, { runtime: "claude-code", reason: "Codex limit", dryRun: true });
+    expect(pending.body).toMatchObject({ ok: false, code: "runtime_switch_pending", switchId: "sw1" });
+    const ref = /rig seat set-runtime (\S+) --recover/.exec(JSON.stringify(pending.body))?.[1];
+    expect(ref).toBe(SEAT);
+    // What's checked is which seat the route recovers; the recovery itself is covered with fakes in the service test.
+    const recover = vi.spyOn(SeatRuntimeSwitchService.prototype, "recover").mockResolvedValue({ ok: true, outcome: "checked", switchId: "sw1" });
+    try {
+      await post(`set-runtime/${encodeURIComponent(ref!)}/recover`, {});
+      expect(recover).toHaveBeenCalledWith(nodeId);
+    } finally { recover.mockRestore(); }
   });
 
   it("the seat's status says whether it is switching, and until when", async () => {

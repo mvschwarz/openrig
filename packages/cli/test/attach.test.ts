@@ -6,6 +6,7 @@ import { attachCommand, resolveAttachContext } from "../src/commands/attach.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -80,9 +81,14 @@ describe("Attach CLI", () => {
           sessionId: "sess-1",
           sessionName: "orch1-lead@rigged-buildout",
           attachmentType: "external_cli",
+          // The daemon's response also carries the activity values a joined shell exports (dummy values here); --print-env
+          // must never print them.
           env: {
             OPENRIG_NODE_ID: "node-1",
             OPENRIG_SESSION_NAME: "orch1-lead@rigged-buildout",
+            OPENRIG_RUNTIME: "claude-code",
+            OPENRIG_URL: "http://127.0.0.1:7433",
+            OPENRIG_ACTIVITY_HOOK_TOKEN: "dummy-activity-token",
           },
         }));
         return;
@@ -228,7 +234,7 @@ describe("Attach CLI", () => {
   });
 });
 
-const TMUX_SOCKET = `openrig-attach-test-${process.pid}`;
+const TMUX_SOCKET = tmuxFixtureName("attach");
 const tmuxAvailable = spawnSync("tmux", ["-V"]).status === 0;
 
 describe.runIf(tmuxAvailable)("resolveAttachContext against a real tmux server (private socket)", () => {

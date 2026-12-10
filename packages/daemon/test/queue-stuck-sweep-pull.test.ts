@@ -4,13 +4,12 @@
 // names gives a distinct pull-receiver-missing notice. No registry verdict leaves an open notice as it is.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { ackStagedPulls, getStagedPull, stagePull } from "../src/domain/queue-pull.js";
 import { createStuckSweepStatus, findingDedupTag, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
 let repo: QueueRepository;
@@ -20,8 +19,7 @@ const WAIT_TAG = findingDedupTag("pull-wait", KEY);
 const MISSING_TAG = findingDedupTag("pull-receiver-missing", KEY);
 
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   repo.attachTransport({ send: async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" }) });
   setSelfHostId("host-sender");
@@ -153,6 +151,22 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     const [missing] = notices(MISSING_TAG);
     expect(missing).toMatchObject({ destinationSession: "orch@rig-a", state: "pending" });
     expect(missing!.body).toContain("STUCK SWEEP FINDING (pull-receiver-missing)");
+    // For a home this machine dials, the notice says what this machine knows: the link doesn't collect them, and whether the home
+    // pulls over ssh isn't visible here. It keeps them staged and never advises their work again under a fresh id: a staged row can
+    // still arrive (a pull that listed it can still accept it, an accept can commit while its acknowledgement is lost, and restoring
+    // pull delivery lists it again), and the receiver matches a pulled item by its sender and original id.
+    expect(missing!.body).toContain("If laptop is the home this machine dials, the link doesn't collect them: unless it pulls from this " +
+      "machine over ssh (with the entry restored), nothing does, and pairing with it doesn't send them either. Once this machine is " +
+      "paired with it (rig host dial-home --help says how), send them with rig queue staged --push --for laptop: each goes with its " +
+      "own id, so one whose sender this machine proved isn't made twice, even if a pull already took it; for one without a proven " +
+      "sender, the push's report says to check laptop first. Don't send their work again as new creates: each can still arrive (a pull that listed it can still accept " +
+      "it, and restoring pull delivery lists it again), and a new create would make it twice. ");
+    expect(missing!.body).not.toContain("never sent");
+    expect(missing!.body).not.toMatch(/(send|sent) (one|it|them) again as a new create/);
+    // The generic restore-or-resend advice applies only otherwise: it never comes before the dial-home caveat, so it can't bypass it.
+    const body = missing!.body;
+    expect(body.indexOf("send the work again to another destination")).toBeGreaterThan(body.indexOf("If laptop is the home this machine dials"));
+    expect(body).toMatch(/Otherwise, (the entry still exists without it|restore the entry|set it again if the entry still exists)[^\n]*or send the work again to another destination\./);
   });
 
   // #4345: `host add` refuses an id that exists, so the notice names the command that works for the entry's state.

@@ -6,13 +6,11 @@
 // daemon wires it (no route override). No Slack. Native: NOT RUN.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SLACK = { kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UCUSTOMER" };
 let bindings: any[] = [];
@@ -29,8 +27,7 @@ describe("a person reached in the Feed and Steering only gets no recovery card a
   beforeEach(() => {
     bindings = [];
     readable = true;
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => registry() as any });
   });
   afterEach(() => db.close());

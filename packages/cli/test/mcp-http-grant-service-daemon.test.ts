@@ -904,6 +904,23 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(audit(row.qitemId)).toHaveLength(1);
     });
 
+    it("a person's answer from a conversation joined as another of the grant's seats is still recorded as the person", async () => {
+      register(PERSON, true);
+      answer = () => [200, { ...grantFor(PERSON), seats: [CALLER, "review@team-a"] }];
+      const asPerson = await connect((await listen()).url);
+      const row = await ask(`${PERSON}@external`);
+      const handle = (await asPerson("rig_join", { seat: "review@team-a" })).structured.handle as string;
+      expect(handle).toMatch(/^oh1\./);
+      const listed = await asPerson("rig_question_list", { as: handle });
+      const item = listed.structured.items.find((entry: any) => entry.qitemId === row.qitemId);
+      const answered = await asPerson("rig_question_answer", { as: handle, qitemId: row.qitemId, revision: item.revision,
+        choices: [{ questionId: "layout", optionId: "b" }] });
+      expect(answered.structured).toMatchObject({ ok: true, outcome: "answered", effectiveSeat: "review@team-a" });
+      // The answer is the person's, and the conversation's seat is the route it came by.
+      expect(audit(row.qitemId)).toEqual([expect.objectContaining({ actor: `${PERSON}@external`,
+        notes: expect.objectContaining({ route: "external-assistant", assistantSeat: "review@team-a", person: `${PERSON}@external` }) })]);
+    });
+
     /** #3512: a token-file grant bound to a person with --person, served with no grant service. */
     const fileGrant = async (opts: { person?: string; owner?: boolean } = {}) => {
       if (!db.prepare("SELECT 1 FROM sessions WHERE session_name = 'assistant@team-a'").get()) seat("team-a", "assistant");
@@ -1572,6 +1589,52 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
       expect(text).not.toContain(child.qitemId);
       expect(text).not.toContain("qa@team-b");
     }
+  });
+
+  it.each([undefined, 3_600])("lets an external caller park its own row on a named external gate (timer: %s)", async (wakeAfterSeconds) => {
+    answer = () => [200, active({ objects: { queue: ["show", "list", "claim", "update"] } })];
+    const asExternal = await connect((await listen()).url);
+    const own = await create("lead@team-a", CALLER, "Wait for the release decision");
+    expect((await asExternal("rig_queue_claim", { qitemId: own.qitemId })).isError).toBe(false);
+    const parked = await asExternal("rig_queue_update", {
+      qitemId: own.qitemId, state: "blocked", blockedOn: "external:release-notes",
+      ...(wakeAfterSeconds === undefined ? {} : { wakeAfterSeconds }),
+    });
+    expect(parked.isError, parked.text).toBe(false);
+    expect(parked.structured).toMatchObject({ state: "blocked", parkTimerRecorded: wakeAfterSeconds !== undefined });
+    expect(parked.structured).not.toHaveProperty("parkWake");
+    expect(repo.getById(own.qitemId)).toMatchObject({ state: "blocked", blockedOn: "external:release-notes" });
+    const wake = repo.getParkWakeStatus(own.qitemId);
+    if (wakeAfterSeconds === undefined) {
+      expect(wake).toBeNull();
+      for (const reply of [parked.text, JSON.stringify(parked.structured)]) {
+        expect(reply).not.toMatch(/--wake-after|--wake-watchdog|rig queue resolve/);
+      }
+    } else {
+      expect(wake).toMatchObject({ kind: "timer" });
+      expect(parked.text).not.toContain(wake!.ref);
+    }
+    const shown = await asExternal("rig_queue_show", { qitemId: own.qitemId });
+    expect(shown.structured.item).toMatchObject({ state: "blocked" });
+    if (wakeAfterSeconds === undefined) expect(shown.structured.item.parkWake).toBeNull();
+    else expect(shown.structured.item).not.toHaveProperty("parkWake");
+  });
+
+  it("preserves external park scope and requires an explicit complete blocker", async () => {
+    answer = () => [200, active({ objects: { queue: ["show", "list", "claim", "update"] } })];
+    const asExternal = await connect((await listen()).url);
+    const own = await create("lead@team-a", CALLER, "Wait for a valid gate");
+    const others = await create(CALLER, "lead@team-a", "The caller can read this, but the lead owns it");
+    const hidden = await create("lead@team-a", "qa@team-b", "A private team task");
+    expect((await asExternal("rig_queue_claim", { qitemId: own.qitemId })).isError).toBe(false);
+    await repo.update({ qitemId: own.qitemId, actorSession: CALLER, state: "blocked", blockedOn: "external:existing" });
+    const refused = { isError: true, structured: { code: "out_of_scope" } };
+    for (const blockedOn of [undefined, "", "external:", "external:   ", "fold:release", "person@external", "external:person@external", hidden.qitemId]) {
+      expect(await asExternal("rig_queue_update", { qitemId: own.qitemId, state: "blocked", blockedOn })).toMatchObject(refused);
+    }
+    expect(await asExternal("rig_queue_update", { qitemId: others.qitemId, state: "blocked", blockedOn: "external:review" })).toMatchObject(refused);
+    expect(repo.getById(own.qitemId)).toMatchObject({ state: "blocked", blockedOn: "external:existing" });
+    expect(repo.getById(others.qitemId)?.state).toBe("pending");
   });
 
   it("a task held with its own timer shows no park wake to an assistant, while the seat's own read keeps it", async () => {

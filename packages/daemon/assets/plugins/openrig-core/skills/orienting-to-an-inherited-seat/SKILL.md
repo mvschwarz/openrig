@@ -110,7 +110,13 @@ Everything your predecessor handed you is **their testimony at the moment they r
   predecessor's remaining in-progress claims stamped with its generation (transition
   note `released: claimant generation retired (seat handover)`). Claim again the ones
   you continue. A claim with no generation recorded, such as one made before
-  generation stamps were added, isn't released and stays in progress.
+  generation stamps were added, isn't released and stays in progress. The handover also
+  stops the armed watchdog jobs your predecessor registered to wake this seat, so a
+  recurring reminder it set for itself may have stopped. Check your active jobs
+  (`rig watchdog list --full`) before you register any again. Which jobs stop, how to
+  choose among the stopped ones, and how to register again a job that requires another are
+  in the "Across a restart or handover" section of `docs/reference/keeping-a-watch.md`
+  (installed: `$OPENRIG_HOME/reference/keeping-a-watch.md`).
 - **Your wide-angle world model is your armor.** Knowing what durable surfaces *should*
   exist lets you catch a claim that does not fit. The protective layer is
   **know-what-exists**, not deep expertise — that alone prevents the confidently-wrong

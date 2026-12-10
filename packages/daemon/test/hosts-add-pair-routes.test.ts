@@ -14,7 +14,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import http from "node:http";
 import net from "node:net";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, statSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
@@ -869,6 +869,9 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
   let targetPort: number;
   let targetState: { status: string; token?: string };
   let targetRequests: number;
+  let pairBodies: Array<Record<string, unknown>>;
+  let targetPasses: Array<string | undefined>;
+  let targetRedirect: boolean;
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), "mh1-pair-client-"));
@@ -880,11 +883,21 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
 
     targetState = { status: "pending" };
     targetRequests = 0;
+    pairBodies = [];
+    targetPasses = [];
+    targetRedirect = false;
     target = http.createServer((req, res) => {
       targetRequests += 1;
+      targetPasses.push(req.headers["openrig-door-pass"] as string | undefined);
+      if (targetRedirect) { res.writeHead(302, { Location: "http://elsewhere.invalid/" }); res.end(); return; }
       if (req.method === "POST" && req.url === "/api/hosts/pair-request") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ pairId: "remote-pair-1", code: "123456", approvalQitemId: "qitem-x" }));
+        let raw = "";
+        req.on("data", (chunk) => { raw += chunk; });
+        req.on("end", () => {
+          try { pairBodies.push(JSON.parse(raw) as Record<string, unknown>); } catch { pairBodies.push({}); }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ pairId: "remote-pair-1", code: "123456", approvalQitemId: "qitem-x" }));
+        });
       } else if (req.method === "GET" && req.url === "/api/hosts/pair-request/remote-pair-1") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(targetState));
@@ -954,6 +967,18 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     } finally { clock.mockRestore(); }
   });
 
+  it("tells the target this machine's platform, and passes the address and audience its client gives, for the target's person to read", async () => {
+    const started = await app.request("/api/hosts/pair", { method: "POST", headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-paired", address: " https://home.example ", audience: "everyone who can open home's console" }) });
+    expect(started.status).toBe(200);
+    expect(pairBodies[0]).toMatchObject({ platform: process.platform, address: "https://home.example", audience: "everyone who can open home's console" });
+    const plain = await app.request("/api/hosts/pair", { method: "POST", headers: auth, body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-two" }) });
+    expect(plain.status).toBe(200);
+    expect(pairBodies[1]).toMatchObject({ platform: process.platform });
+    expect(pairBodies[1]).not.toHaveProperty("address");
+    expect(pairBodies[1]).not.toHaveProperty("audience");
+  });
+
   it("approved walk: token file lands 0600 + registry entry via the writer twin", async () => {
     const started = await app.request("/api/hosts/pair", {
       method: "POST",
@@ -973,10 +998,46 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     const tokenPath = join(home, "secrets", "host-vps-paired.token");
     expect(readFileSync(tokenPath, "utf8")).toBe("remote-bearer-value\n");
     expect(statSync(tokenPath).mode & 0o777).toBe(0o600);
+    expect(existsSync(`${tokenPath}.paired`)).toBe(true);   // ownership recorded: Forget may remove this file, and only this kind`
     const yaml = readFileSync(join(home, "hosts.yaml"), "utf8");
     expect(yaml).toContain("vps-paired");
     expect(yaml).toContain(`bearer_file: ${tokenPath}`);
     expect(yaml).not.toContain("remote-bearer-value");
+  });
+
+  // A target behind a sign-in door admits only a request carrying its pass. The headers file is checked before the
+  // target is contacted, read again for each request (the renewer may replace it), sent on the request and every poll (a redirect is
+  // never followed with it), and kept on the paired entry.
+  it("headersFile: the pass goes on the request and each poll (read each time), and the paired entry keeps the file", async () => {
+    const file = join(home, "door.headers");
+    writeFileSync(file, "Openrig-Door-Pass: pass-one\n", { mode: 0o600 });
+    const started = await app.request("/api/hosts/pair", { method: "POST", headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "door-paired", headersFile: file }) });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    writeFileSync(file, "Openrig-Door-Pass: pass-two\n");
+    targetState = { status: "approved", token: "remote-bearer-value" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(((await done.json()) as { status: string }).status).toBe("approved");
+    expect(targetPasses).toEqual(["pass-one", "pass-two"]);
+    expect(readFileSync(join(home, "hosts.yaml"), "utf8")).toContain(`headers_file: ${file}`);
+  });
+
+  it("headersFile: a relative path or a file that isn't Name: value lines is refused before the target is contacted; a redirect isn't followed", async () => {
+    const start = (headersFile: string) => app.request("/api/hosts/pair", { method: "POST", headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "door-paired", headersFile }) });
+    const rel = await start("door.headers");
+    expect(rel.status).toBe(400); expect(await rel.json()).toMatchObject({ error: "pair_headers_invalid" });
+    expect((await start(join(home, "missing.headers"))).status).toBe(400);
+    const owned = join(home, "owned.headers"); writeFileSync(owned, "Authorization: Bearer x\n");
+    expect((await start(owned)).status).toBe(400);
+    expect(targetRequests).toBe(0);
+    const ok = join(home, "ok.headers"); writeFileSync(ok, "Openrig-Door-Pass: p\n");
+    targetRedirect = true;
+    const redirected = await start(ok);
+    expect(redirected.status).toBe(502); expect(await redirected.json()).toMatchObject({ error: "pair_target_redirected" });
+    expect(existsSync(join(home, "hosts.yaml"))).toBe(false);
+    expect(existsSync(join(home, "secrets"))).toBe(false);
   });
 
   it("denied walk: NOTHING persists (no token file, no registry entry)", async () => {
@@ -1078,7 +1139,46 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
     expect(((await done.json()) as { error: string }).error).toBe("pair_token_path_exists");
     expect(readFileSync(tokenPath, "utf8")).toBe("winner-credential\n");
     expect(statSync(tokenPath).mode & 0o777).toBe(0o600);
+    expect(existsSync(`${tokenPath}.paired`)).toBe(false);   // not this pairing's file, so never marked as its own
     expect(existsSync(join(home, "hosts.yaml"))).toBe(false);
+  });
+
+  it("Forget preserves a person's replacement file at a formerly paired pathname", async () => {
+    const started = await app.request("/api/hosts/pair", { method: "POST", headers: auth, body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-replaced" }) });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    targetState = { status: "approved", token: "issued-bearer" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(done.status).toBe(200);
+    const token = join(home, "secrets", "host-vps-replaced.token");
+    expect(existsSync(`${token}.paired`)).toBe(true);
+    renameSync(token, `${token}.original-preserved`);
+    writeFileSync(token, "person-created-replacement\n", { mode: 0o600, flag: "wx" });
+    const removed = await app.request("/api/hosts/remove", { method: "POST", headers: auth, body: JSON.stringify({ id: "vps-replaced" }) });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).not.toHaveProperty("tokenFileRemoved");
+    expect(readFileSync(token, "utf8")).toBe("person-created-replacement\n");
+    rmSync(token, { force: true }); rmSync(`${token}.original-preserved`, { force: true }); rmSync(`${token}.paired`, { force: true });
+  });
+
+  it("a pairing whose ownership marker can't be written isn't finished: its own token goes, nothing is added, and it says so", async () => {
+    const started = await app.request("/api/hosts/pair", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ url: `127.0.0.1:${targetPort}`, id: "vps-nomark" }),
+    });
+    expect(started.status).toBe(200);
+    const { pairId } = await started.json() as { pairId: string };
+    const tokenPath = join(home, "secrets", "host-vps-nomark.token");
+    mkdirSync(`${tokenPath}.paired`, { recursive: true });   // a directory where the marker goes: its write fails
+    targetState = { status: "approved", token: "issued-bearer" };
+    const done = await app.request(`/api/hosts/pair/${pairId}`, { headers: auth });
+    expect(done.status).toBe(500);
+    expect(((await done.json()) as { error: string }).error).toBe("pair_token_write_failed");
+    expect(existsSync(tokenPath)).toBe(false);
+    const yaml = existsSync(join(home, "hosts.yaml")) ? readFileSync(join(home, "hosts.yaml"), "utf8") : "";
+    expect(yaml).not.toContain("vps-nomark");
+    rmSync(`${tokenPath}.paired`, { recursive: true, force: true });
   });
 
   it("B1: add failure AFTER approval (preflight/add race) removes only the token THIS pairing created; the racing entry survives", async () => {
@@ -1102,5 +1202,6 @@ describe("local pair-client seam — POST /pair + GET /pair/:id (the browser's w
 
     expect(readFileSync(join(home, "hosts.yaml"), "utf8")).toBe(yamlBefore);
     expect(existsSync(join(home, "secrets", "host-vps-race.token"))).toBe(false);
+    expect(existsSync(join(home, "secrets", "host-vps-race.token.paired"))).toBe(false);
   });
 });

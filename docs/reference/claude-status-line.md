@@ -16,24 +16,39 @@ limits reports `claude_statusline_cache_had_no_windows`.
 
 ## Feed both commands the same input
 
-On macOS, Linux or WSL2, save a wrapper such as this, replacing the three
+On macOS, Linux or WSL2, save a wrapper such as this, replacing the two
 placeholder paths and `my-statusline` with your actual commands:
 
 ```sh
 #!/bin/sh
 input=$(cat)
 printf '%s' "$input" |
-  node '/instance/home/state/claude-context-collector/context-collector.cjs' \
+  rig claude-context-collector \
     '/instance/home/state/context-usage' \
     '/instance/home/state/provider-usage' >/dev/null 2>&1
 printf '%s' "$input" | my-statusline
 ```
 
-Use the selected instance's `OPENRIG_HOME` for the collector script and both directories, as in the example.
+Use the selected instance's `OPENRIG_HOME` for both directories, as in the example.
 Keep paths quoted. Save the status line input before running either command, since both need the same JSON.
 
-If you already have a wrapper, update its collector path to `<OpenRig home>/state/claude-context-collector/context-collector.cjs`.
-The old call fails quietly, so the context reading goes stale.
+The stable entry point is:
+
+```sh
+rig claude-context-collector <context-output-path-or-dir> [provider-usage-dir]
+```
+
+It runs the collector bundled with the installed `rig`, reads the Claude status-line
+JSON on stdin, and needs no running daemon or settings change. A target ending in
+`.json` is a file; otherwise it is a directory of seat-keyed JSON files. The optional
+provider usage target uses the same rule. The collector stays silent on stdout.
+It inherits `OPENRIG_SESSION_NAME` for the seat key and `OPENRIG_OCCUPANT_GENERATION`
+(or the legacy `RIGGED_OCCUPANT_GENERATION`) for sample identity, along with
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` for the configured budget. Outside a managed seat,
+the key falls back to the payload's `session_name`, then `session_id`.
+
+Existing wrappers invoking `<OpenRig home>/state/claude-context-collector/context-collector.cjs`
+continue to work. New wrappers should use the command above.
 
 For a managed launch, add this field in the Claude settings file that owns your renderer.
 For an adopted session, add it in the project's `.claude/settings.local.json`. Keep your other settings.
@@ -68,16 +83,24 @@ can take precedence over a status line configured at the user scope.
 
 ## Check after an upgrade or instance change
 
-The collector command's paths and arguments are implementation details. OpenRig
-preserves your wrapper, so it cannot refresh those arguments for you. Recheck
-them after an upgrade, a seat-directory move or an `OPENRIG_HOME` change.
+The collector entry point and its arguments above are stable. OpenRig preserves
+your wrapper; recheck its output directories after a seat-directory move or an
+`OPENRIG_HOME` change.
+
+For managed launches that keep your custom status line, `rig ps --nodes` shows
+`statusLineDecision` in JSON and a human status line naming the settings layer
+when known. It reports whether a sample has arrived and whether the latest sample
+is fresh (less than ten minutes old) or stale. OpenRig adding no collector does
+not tell you whether your wrapper collects samples.
 
 After Claude next updates its status line, inspect context usage in `rig ps` or
 `rig whoami --full` from the seat. Unknown or stale context is a reason to check
 the wrapper; it does not prove the collector is running. For a direct check,
-inspect the current session's JSON under the configured `state/context-usage`
-directory: its timestamp should advance and its `session_id` should match the
-current Claude session. A visible custom status line alone does not verify
+inspect the seat's JSON under the configured `state/context-usage` directory
+(since 0.7.31 it's named for the seat, `<seat>.json`, with any character outside
+`A-Za-z0-9@._-` written as `_`; a Claude session started without `OPENRIG_SESSION_NAME` is
+named for Claude's own session name or id instead. A file from before the upgrade stops updating): its timestamp should advance and its `session_id` should
+match the current Claude session. A visible custom status line alone does not verify
 collection or end-to-end adoption/handover recovery. The wrapper above suppresses
 collector errors; remove its stderr redirection temporarily when diagnosing it.
 
@@ -149,12 +172,16 @@ Claude Code's documentation gives about 367K tokens for a 400K window and about
 
 OpenRig's preparation turn, which writes the restore map before `/compact`, adds
 tokens of its own, so keep the threshold at least about 40K tokens below Claude's
-point. That margin is OpenRig's estimate, not a Claude figure. The default 80
-suits windows of 400K and larger: 80% of 400K is 320K, about 47K below Claude's
-point. On a 200K window, use about 60 or lower (120K, about 47K below). That
+point. That margin is OpenRig's estimate, not a Claude figure. The default of 80
+suits windows of 400K and larger. On current Claude models with a native 1M context
+window, `auto` typically uses a 400K window, so OpenRig's 80% threshold is about
+320K tokens, 47K below Claude's point. `rig compact-plan` shows this room for each
+Claude seat (`thresholdRoom` in `--json`) and names the seats where it may be too
+small. On a 200K window, use about 60 or lower (120K, about 47K below). That
 figure is inferred: Claude's documentation doesn't give the 200K point, and the
-same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's `autoCompactWindow`
-rather than the threshold. When that window is already the model's full window,
+same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's
+`autoCompactWindow` first, for example by setting `modelSettings.<model>.autoCompactWindow`
+to `750000` in Claude's settings. When that window is already the model's full window,
 Claude caps it there, so raise the threshold instead, as long as it still leaves
 the room above (about 40K, OpenRig's estimate): on a 1M window, 90 moves the trigger
 from 800K to 900K, about 67K below the documented 967K point.

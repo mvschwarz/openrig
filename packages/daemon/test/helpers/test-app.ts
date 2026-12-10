@@ -1,8 +1,7 @@
 import { mockShellCommand } from "./shell-command-mock.js";
 import { vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../../src/db/connection.js";
-import { migrate } from "../../src/db/migrate.js";
+import { createMigratedTestDb } from "./test-db-template.js";
 import { ALL_MIGRATIONS } from "../../src/db/all-migrations.js";
 // PL-019: GET /api/rigs/:id/graph + GET /api/rigs/:rigId/nodes/:logicalId
 // now perform a read-side join over queue_items (in-progress qitem
@@ -107,6 +106,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "039_queue_target_repo.sql": "queue-spine EXTENSION beyond core items+transitions — suites needing target_repo (queue-routes, queue-target-repo) migrate it inline.",
   "040_workflow_specs_diagnostic.sql": "workflow subsystem table — workflow-* suites migrate the workflow schema inline.",
   "044_queue_item_summary.sql": "queue-spine EXTENSION column — suites needing the summary column migrate it inline.",
+  "215_pi_usage_entries_node_kind_index.sql": "index on pi_usage_entries (107/108, excluded here); the Pi compaction reader's plan test migrates it inline.",
   "047_events_node_type_index.sql": "events perf index — index/perf suites add it inline; the core edge uses the base events table.",
   "048_queue_item_evidence_ref.sql": "queue-spine EXTENSION column — suites needing evidence_ref migrate it inline.",
   "196_queue_item_evidence_ref_roots.sql": "queue-spine EXTENSION column beside evidence_ref (048) — suites needing evidence_ref migrate both inline.",
@@ -146,9 +146,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
 export const migrationsForFullTestDb = ALL_MIGRATIONS.filter((migration) => !(migration.name in migrationsForFullTestDbExclusions));
 
 export function createFullTestDb(): Database.Database {
-  const db = createDb();
-  migrate(db, migrationsForFullTestDb);
-  return db;
+  return createMigratedTestDb(migrationsForFullTestDb);
 }
 
 export function mockTmuxAdapter(): TmuxAdapter {

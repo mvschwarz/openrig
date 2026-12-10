@@ -24,6 +24,9 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 vi.mock("../src/daemon-auto-start.js", () => ({
   prepareDaemonAutoStart: vi.fn(async () => ({ options: {}, preflight: { ready: true, checks: [] } })),
 }));
+// rig start runs its own preflight before a start (start.ts), which checks that the daemon's port is free. It's stubbed
+// ready, as in the other start-path tests, so a port another process holds or takes can't stop a start before the spy.
+vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
 
 const { upCommand } = await import("../src/commands/up.js");
 const { startCommand } = await import("../src/commands/start.js");

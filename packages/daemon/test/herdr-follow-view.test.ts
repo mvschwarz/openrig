@@ -31,7 +31,7 @@ function fixture(platform: NodeJS.Platform = "linux", status = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "following-test-")); roots.push(root);
   const panes = new Map<string, ViewerPane & { argv: string[] }>();
   const calls: string[][] = [], rpc: Array<{ method: string; params: unknown }> = [], reports: Array<{ method: string; params: Record<string, unknown> }> = [];
-  let notAccepted = 0;
+  let notAccepted = 0, metadataFails = false;
   const inputs = new Map<string, "empty" | "text" | "unknown">();
   const frames = new Map<string, ComposerSnapshot | null>();
   let transform = (view: ComposedView) => view;
@@ -87,7 +87,7 @@ function fixture(platform: NodeJS.Platform = "linux", status = {}) {
       if (lostClose) { lostClose = false; throw new Error("lost close response"); }
       return "";
     }
-    if (command === "pane report-metadata") return "";
+    if (command === "pane report-metadata") { if (metadataFails) throw new Error("metadata refused"); return ""; }
     throw new Error(`Unexpected operation ${args}`);
   };
   const create = () => new HerdrFollowView({ root, socketPath: socket, platform, run,
@@ -121,6 +121,7 @@ function fixture(platform: NodeJS.Platform = "linux", status = {}) {
   const exitViewer = (seat: string) => { [...panes.values()].find(p => p.argv.at(-1) === `$${seat}`)!.argv = ["/bin/bash"]; };
   return { root, follow, create, panes, calls, rpc, reports, inputs, frames, exitViewer, journal,
     refuseResume: (times: number) => { notAccepted = times; },
+    failMetadata: (fail = true) => { metadataFails = fail; },
     setTransform: (next: (view: ComposedView) => ComposedView) => { transform = next; },
     reportCwd: (cwd: string | null) => { reportedCwd = cwd; },
     changeCreateCwd: () => { changedCreateCwd = true; },
@@ -429,6 +430,28 @@ describe("stable task-following workspace", () => {
     expect(result.opened).toContain("c"); expect(result.following!.tiles.find(t => t.seat === "c")!.reason).toBeTruthy();
     expect(f.calls.filter(c => c[1] === "close")).toHaveLength(0);
     expect(f.calls.some(c => c[1] === "report-metadata" && c.includes("c (no longer in this task)"))).toBe(true);
+  });
+  it("a tile label Herdr refuses on departure is said once and doesn't hold the view", async () => {
+    const f = fixture(); await f.follow(); f.inputs.set("c", "text"); f.failMetadata();
+    const departed = await f.follow(["a", "b"]);
+    expect(departed).toMatchObject({ ok: true, opened: ["a", "b", "c"], following: { state: "following" } });
+    const refused = departed.following!.events.filter(e => e.includes("Herdr didn't take its tile label"));
+    expect(refused).toEqual([`c: Herdr didn't take its tile label "c (no longer in this task)" (metadata refused); the tile may show an earlier one.`]);
+    const labels = f.calls.filter(c => c[1] === "report-metadata").length;
+    expect((await f.follow(["a", "b"])).ok).toBe(true);
+    expect(f.calls.filter(c => c[1] === "report-metadata")).toHaveLength(labels);
+  });
+  it("a tile label Herdr refuses on rejoin is said once, clears the departure, and later follows work", async () => {
+    const f = fixture(); await f.follow(); f.inputs.set("c", "text");
+    expect((await f.follow(["a", "b"])).following!.tiles.find(t => t.seat === "c")!.reason).toBeTruthy();
+    f.inputs.set("c", "empty"); f.failMetadata();
+    const rejoined = await f.follow();
+    expect(rejoined).toMatchObject({ ok: true, opened: ["a", "b", "c"], following: { state: "following" } });
+    expect(rejoined.following!.tiles.find(t => t.seat === "c")!.reason).toBeUndefined();
+    expect(rejoined.following!.events.filter(e => e.includes("Herdr didn't take its tile label"))).toHaveLength(1);
+    const labels = f.calls.filter(c => c[1] === "report-metadata").length;
+    expect(await f.follow(["a", "b", "c", "d"])).toMatchObject({ ok: true, opened: ["a", "b", "c", "d"] });
+    expect(f.calls.filter(c => c[1] === "report-metadata")).toHaveLength(labels);
   });
   it("pins departed tiles, suppresses temporarily, and admits overflow after a deliberate cap increase", async () => {
     const f = fixture(); expect((await f.follow(undefined, { maxTiles: 2 })).opened).toEqual(["a", "b"]);

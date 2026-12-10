@@ -11,6 +11,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { readClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import type { FourBlockReadModel } from "../src/domain/provider/provider-types.js";
 
 // Slice-04 (OPR.0.5.0.4) seam B — the daemon provider routes (packet 3ffa3c22 §3). Thin handlers
@@ -317,11 +318,45 @@ describe("provider routes", () => {
       });
       const insert = db.prepare("INSERT INTO snapshots(id, rig_id, kind, data, created_at) VALUES (?, ?, 'auto-pre-down', ?, ?)");
       insert.run("snap-a", rig.id, saved("conv-9"), "2026-10-29 10:00:00");
-      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: "snap-a", resumes: true, automatic: false, conversation: "conv-9" });
+      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: "snap-a", resumes: true, via: "snapshot", conversation: "conv-9" });
       // A later snapshot that saved the seat without its conversation is what the launch would use, so it doesn't resume.
       insert.run("snap-b", rig.id, saved(null), "2026-10-29 10:05:00");
-      expect(lent.nextLaunch(rig.id, node.id)).toMatchObject({ snapshotId: "snap-b", resumes: false, why: "has no resume token for this seat" });
+      // This seat has no pod, so the reason says only --snapshot-id restores it.
+      expect(lent.nextLaunch(rig.id, node.id)).toMatchObject({ snapshotId: "snap-b", resumes: false,
+        why: "has no resume token for this seat, and this seat has no pod: only a launch with --snapshot-id restores it, which doesn't follow a newer conversation or use the periodic carry" });
       expect(capture.captureSnapshot).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("a seat with no pod whose newer session holds the snapshot's own conversation is forecast by that snapshot", async () => {
+    const { SnapshotCapture } = await import("../src/domain/snapshot-capture.js");
+    const { CheckpointStore } = await import("../src/domain/checkpoint-store.js");
+    const db = createFullTestDb();
+    try {
+      const repo = new RigRepository(db), registry = new SessionRegistry(db), events = new EventBus(db), snapshots = new SnapshotRepository(db);
+      const capture = new SnapshotCapture({ db, rigRepo: repo, sessionRegistry: registry, eventBus: events, snapshotRepo: snapshots, checkpointStore: new CheckpointStore(db) });
+      const rig = repo.createRig("same-conversation-fixture"), node = repo.addNode(rig.id, "worker", { runtime: "claude-code" });
+      const first = registry.registerSession(node.id, "worker@same-conversation-fixture");
+      registry.updateResumeToken(first.id, "claude_id", "conv-shared"); registry.updateStatus(first.id, "running");
+      const snapshot = capture.captureSnapshot(rig.id, "auto-periodic");
+      expect(snapshot.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "resolved", sessionId: first.id });
+      registry.updateStatus(first.id, "exited");
+      await new Promise((resolve) => setTimeout(resolve, 2)); // a later session id
+      // A normal resume of the same conversation records a newer session row with the same native id.
+      const second = registry.registerSession(node.id, "worker@same-conversation-fixture");
+      registry.updateResumeToken(second.id, "claude_id", "conv-shared"); registry.updateStatus(second.id, "exited");
+      expect(second.id > first.id).toBe(true);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo: repo, snapshotRepo: snapshots, sessionRegistry: registry,
+          providerService: { ...stubService, precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) c.set(key as never, value as never);
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=worker@same-conversation-fixture&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      // Only --snapshot-id restores a seat with no pod, and it resumes the snapshot's own occupant: conv-shared, through the snapshot.
+      expect(lent.nextLaunch(rig.id, node.id)).toEqual({ snapshotId: snapshot.id, resumes: true, via: "snapshot", conversation: "conv-shared" });
     } finally { db.close(); }
   });
 
@@ -335,6 +370,9 @@ describe("provider routes", () => {
       const capture = new SnapshotCapture({ db, rigRepo: repo, sessionRegistry: registry, eventBus: events, snapshotRepo: snapshots, checkpointStore: new CheckpointStore(db) });
       const rig = repo.createRig("forecast-current-fixture"), node = repo.addNode(rig.id, "worker", { runtime: "claude-code" });
       const lead = repo.addNode(rig.id, "lead", { runtime: "claude-code" });
+      // Pod seats: a plain launch takes restore's path, which follows the current conversation (a seat with no pod: below).
+      db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES ('pod-f', ?, 'dev', 'Dev')").run(rig.id);
+      db.prepare("UPDATE nodes SET pod_id = 'pod-f' WHERE rig_id = ?").run(rig.id);
       const sibling = registry.registerSession(lead.id, "lead@forecast-current-fixture");
       registry.updateResumeToken(sibling.id, "claude_id", "sibling-conversation"); registry.updateStatus(sibling.id, "running");
       const snapshot = capture.captureSnapshot(rig.id, "auto-periodic");
@@ -357,12 +395,18 @@ describe("provider routes", () => {
       const inventory = getNodeInventory(db, rig.id).find(n => n.nodeId === node.id);
       expect(snapshots.listSnapshots(rig.id)).toHaveLength(count);
       if (mode === "current-recorded-id") {
-        expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:true,conversation:"current-conversation"});
+        // A plain launch follows it; the snapshot predates it, so naming the snapshot wouldn't.
+        expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:true,via:"current-conversation",conversation:"current-conversation"});
         expect(inventory?.lifecycleState).toBe("recoverable");
       } else {
         expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:false,why:expect.stringContaining("stops for a decision")});
         expect(inventory?.lifecycleState).toBe("detached");
       }
+      // The same seat with no pod: only --snapshot-id restores it, and this snapshot recorded it absent, so no launch resumes
+      // its conversation and the switch's existing check says so (as 0.7.29 did), instead of printing a plain launch.
+      db.prepare("UPDATE nodes SET pod_id = NULL WHERE rig_id = ?").run(rig.id);
+      expect(lent.nextLaunch(rig.id, node.id)).toMatchObject({ snapshotId: snapshot.id, resumes: false,
+        why: expect.stringContaining("this seat has no pod: only a launch with --snapshot-id restores it") });
     } finally { db.close(); }
   });
 
@@ -484,6 +528,50 @@ describe("provider account reference routes (#3625)", () => {
       expect((await app.request("/api/provider/account-refs?provider=pi")).status).toBe(400);
       expect((await app.request("/api/provider/account-refs/pi/a", { method: "DELETE" })).status).toBe(400);
     } finally { done(); }
+  });
+
+  // #4583: only the classic Claude launch reads the tmux session's identity before its token step. A relaunch whose binding
+  // carries a permission mode (a seat's own choice, or the auto posture) takes the managed launch, which stages the step
+  // from the seat's recorded binding, so the switch has nothing to forecast for it and reads nothing.
+  it.each([
+    ["classic: no permission choice, the floor posture", null, "floor", true],
+    ["managed: the seat chose auto", "auto", "floor", false],
+    ["managed: the seat chose acceptEdits", "acceptEdits", "floor", false],
+    ["managed: no choice, the auto posture", null, "auto", false],
+  ] as const)("the token-step read before a relaunch follows its launch path (%s)", async (_case, mode, posture, classic) => {
+    const db = createFullTestDb();
+    try {
+      const repo = new RigRepository(db), registry = new SessionRegistry(db);
+      const rig = repo.createRig("fixture-rig");
+      const node = repo.addNode(rig.id, "dev.a", { runtime: "claude-code" });
+      const session = registry.registerSession(node.id, "dev-a@fixture-rig");
+      registry.updateStatus(session.id, "running");
+      registry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-a@fixture-rig", tmuxPane: "%101" });
+      if (mode) new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode }, "fixture", "managed launch");
+      // The session has no OpenRig identity, so the classic launch would leave the token step out.
+      const getSessionEnv = vi.fn(async () => undefined);
+      const resolveRestorePosture = vi.fn(() => posture);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo: repo, tmuxAdapter: { getSessionEnv }, restoreOrchestrator: { launchSingleNode: vi.fn(), resolveRestorePosture },
+          runtimeAdapters: {}, providerService: { ...stubService, precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) {
+          c.set(key as never, value as never);
+        }
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=dev-a@fixture-rig&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+      const read = await lent.tokenStepProblem!("dev-a@fixture-rig", node.id);
+      expect(resolveRestorePosture).toHaveBeenCalledWith(node.id, rig.id);
+      if (classic) {
+        expect(read).toEqual({ problem: expect.stringContaining("the tmux session has no OpenRig identity") });
+        expect(getSessionEnv).toHaveBeenCalled();
+      } else {
+        expect(read).toBeNull();
+        expect(getSessionEnv).not.toHaveBeenCalled();
+      }
+    } finally { db.close(); }
   });
 
   it("is 503 when the daemon wires no database", async () => {

@@ -145,9 +145,11 @@ function checkGitHubBundleRefs(folder: string, checkoutDir: string, retainedChec
     if (!dir) throw new Error();
     const real = contained(dir);
     if (ancestors.has(real)) throw new Error();
-    const spec = parseYaml(readFileSync(contained(path.join(dir, "agent.yaml")), "utf8")) as { imports?: Array<{ ref?: unknown }> };
+    const spec = parseYaml(readFileSync(contained(path.join(dir, "agent.yaml")), "utf8")) as { imports?: Array<{ ref?: unknown }>; wraps?: { ref?: unknown } };
     const next = new Set(ancestors).add(real);
     // Keep the lexical directory: resolving it first would change relative imports through an alias.
+    // A wrapper's `wraps` ref (#4314) is read as an import is, so it cannot point outside the fetched repository either.
+    if (spec.wraps !== undefined && spec.wraps !== null) agent(spec.wraps.ref, dir, next);
     for (const imp of spec.imports ?? []) agent(imp.ref, dir, next);
   };
   try {

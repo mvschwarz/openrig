@@ -231,6 +231,11 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
     catch (error) { return c.json({ error: "launch_settings_unavailable", message: (error as Error).message }, 409); }
     // The effort the source runs at: its own `rig seat set-effort` choice, else its authored effort.
     const effort = launchSettings ? resolveSeatEffort(launchSettings).effective : null;
+    // The source member's own cold_start, which only its launch recipe holds: without it the successor takes its pod's.
+    const logicalId = launchSettings?.logicalId ?? "";
+    const coldStart = new RigRepository(db).getNodeLaunchRecipe(source.nodeId)?.rigSpec.pods
+      .find((saved) => saved.id === logicalId.slice(0, logicalId.indexOf(".")))?.members
+      .find((saved) => saved.id === logicalId.slice(logicalId.indexOf(".") + 1))?.coldStart;
 
     let sourceRules: ReturnType<typeof readClaudePermissionRules>;
     try { sourceRules = source.runtime === "claude-code" ? readClaudePermissionRules(db, source.nodeId) : undefined; }
@@ -311,6 +316,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(source.restorePolicy ? { restore_policy: source.restorePolicy } : {}),
       ...(source.label ? { label: source.label } : {}),
       ...(effort ? { effort } : {}),
+      ...(coldStart === undefined ? {} : { cold_start: coldStart }),
       ...(launchSettings?.advisor ? { advisor: launchSettings.advisor } : {}),
       ...(source.runtime === "claude-code" && launchSettings?.claudeMcp ? { claude_mcp: launchSettings.claudeMcp } : {}),
       ...(isLaunchWrapperRuntime(source.runtime) && launchSettings?.launchWrapper?.length
@@ -319,6 +325,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(launchSettings?.processLimits ? { process_limits: processLimitsToSpec(launchSettings.processLimits) } : {}),
       ...(source.runtime === "claude-code" && launchSettings?.statuslineThrottle
         ? { statusline_throttle: launchSettings.statuslineThrottle } : {}),
+      ...(source.runtime === "claude-code" && typeof launchSettings?.claudeRemoteControl === "boolean"
+        ? { claude_remote_control: launchSettings.claudeRemoteControl } : {}),
       ...(launchSettings?.env ? { env: { ...launchSettings.env } } : {}),
       session_source: sessionSource,
     };

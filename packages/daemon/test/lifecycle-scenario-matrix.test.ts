@@ -367,7 +367,7 @@ describe("Lifecycle reboot/recovery scenario matrix (Tier 1)", () => {
 
         const r = await adapter.resume("r99-worker", "codex_id", "tok-abc", "/tmp");
 
-        expect(tmux.sendShellCommand).toHaveBeenCalledWith("r99-worker", "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'tok-abc' -C '/tmp'");
+        expect(tmux.sendShellCommand).toHaveBeenCalledWith("r99-worker", "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'tok-abc' -C '/tmp'", undefined, { execInScript: true });
         expect(tmux.sendText).not.toHaveBeenCalled();
         expect(r).toEqual({
           ok: true,
@@ -381,11 +381,11 @@ describe("Lifecycle reboot/recovery scenario matrix (Tier 1)", () => {
         });
       });
 
-      it("a Codex process with no interactive prompt is not a successful resume", async () => {
+      it("a Codex process with no interactive prompt is not a successful resume, and is kept for attention", async () => {
         const tmux = mockTmuxForRestore({ paneCommand: "codex", paneContent: "" });
         const adapter = new CodexResumeAdapter(tmux, fastOptions);
         const result = await adapter.resume("r99-worker", "codex_id", "tok-abc", "/tmp");
-        expect(result).toMatchObject({ ok: false, code: "resume_failed" });
+        expect(result).toMatchObject({ ok: false, code: "attention_required" });
       });
 
       it("probe sees `No saved session found` → {ok:false, code:'retry_fresh'} (NOT silent ok:true)", async () => {
@@ -931,7 +931,8 @@ describe("Lifecycle reboot/recovery scenario matrix (Tier 1)", () => {
       const result = await ctx.orchestrator.reconcileNodeRuntimeTruth(ctx.rig.id, ctx.nodeId);
       expect(result.ok).toBe(false);
       if (!result.ok) expect(result.code).toBe("process_lineage_mismatch");
-      expect(ctx.db.prepare("SELECT verdict FROM seat_identity_verdicts WHERE node_id = ?").get(ctx.nodeId)).toEqual({ verdict: "mismatch" });
+      // A shell with no native child is missing proof, not another process: unconfirmed, and the upgrade is still refused.
+      expect(ctx.db.prepare("SELECT verdict FROM seat_identity_verdicts WHERE node_id = ?").get(ctx.nodeId)).toEqual({ verdict: "unconfirmed" });
       expect(ctx.db.prepare("SELECT payload FROM events WHERE type = 'restore.completed'").all()).toEqual(original);
       expect(ctx.db.prepare("SELECT * FROM events WHERE type = 'restore.outcome_reconciled'").all()).toEqual([]);
       ctx.db.close();

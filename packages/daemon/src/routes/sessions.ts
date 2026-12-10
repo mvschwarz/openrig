@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
 import { RemoteControlObservationStore } from "../domain/remote-control-observations.js";
+import { currentTurnResults } from "../domain/recent-turn-results.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
@@ -149,6 +150,7 @@ sessionsRoutes.get("/", (c) => {
 
 // GET /api/rigs/:rigId/nodes — node inventory projection
 // ?refresh=true triggers a context-monitor re-sample before responding
+// ?model=false skips the model observation (each row reads it as not-requested), for a reader that discards it
 nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   const rigId = c.req.param("rigId")!;
   const deps = getDeps(c);
@@ -221,7 +223,8 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   // always present, so "not yet known" is a value, never an absence a consumer can misread.
   // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
   const hostSelfId = getSelfHostId();
-  const modelReader = c.get("currentModelReader" as never) as CurrentModelReader | undefined;
+  const skipModel = c.req.query("model") === "false";
+  const modelReader = skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
   const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
   // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
   // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
@@ -235,7 +238,8 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
     }
   };
   const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
-    modelObservation: observations?.[i] ?? unknownModelObservation("observer-unavailable"),
+    modelObservation: observations?.[i] ?? unknownModelObservation(skipModel ? "not-requested" : "observer-unavailable"),
+    turnResults: currentTurnResults(deps.rigRepo.db, n),
     remoteControl: remoteControlOf(n.nodeId),
   }));
   return c.json(nodes);
@@ -282,6 +286,12 @@ nodesRoutes.get("/:logicalId", async (c) => {
     seatActivity: deps.seatActivityService,
     agentActivity: deps.agentActivityStore,
   });
+  if (detail.canonicalSessionName && deps.agentActivityStore) {
+    detail.latestHookActivity = deps.agentActivityStore.getLatestForNode({
+      nodeId: detail.nodeId, sessionName: detail.canonicalSessionName,
+      order: detail.runtime === "claude-code" ? "source" : "arrival",
+    });
+  }
   Object.assign(detail, {
     needsAttention: detailWithTerminalAndWork?.needsAttention,
     arbitratedNeedsInput: detailWithTerminalAndWork?.arbitratedNeedsInput,

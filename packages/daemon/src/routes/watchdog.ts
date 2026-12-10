@@ -5,12 +5,18 @@ import { streamSSE } from "hono/streaming";
 import type { EventBus } from "../domain/event-bus.js";
 import type { WatchdogHistoryLog } from "../domain/watchdog-history-log.js";
 import {
+  type WatchdogJob,
+  type WatchdogJobState,
   type WatchdogJobsRepository,
+  WATCHDOG_JOB_STATES,
   WatchdogJobsError,
 } from "../domain/watchdog-jobs-repository.js";
 import { parseWatchdogSpec, type WatchdogPolicyEngine } from "../domain/watchdog-policy-engine.js";
 import { updateWatchdogJob } from "../domain/watchdog-job-update.js";
 import { requireSenderIdentity } from "./require-sender-identity.js";
+
+/** The most jobs one page of GET /list returns. */
+const WATCHDOG_LIST_PAGE_MAX = 1000;
 
 /**
  * Watchdog HTTP routes (PL-004 Phase C). Backs `rig watchdog` CLI verb.
@@ -92,6 +98,8 @@ export function watchdogRoutes(): Hono {
         thresholdBytes?: number;
         thresholdTokens?: number;
         thresholdPercent?: number;
+        thresholdCompactions?: number;
+        thresholdFloorTokens?: number;
         requiresJobId?: string;
       }>()
       .catch(() => ({} as never));
@@ -123,6 +131,18 @@ export function watchdogRoutes(): Hono {
       const specThresholdPercent = typeof context.threshold_percent === "number"
         ? context.threshold_percent
         : null;
+      const specThresholdCompactions = typeof context.threshold_compactions === "number"
+        ? context.threshold_compactions
+        : null;
+      const specThresholdFloorTokens = typeof context.threshold_floor_tokens === "number"
+        ? context.threshold_floor_tokens
+        : null;
+      const thresholdCompactions = isContextUsageThreshold
+        ? (body.thresholdCompactions ?? specThresholdCompactions)
+        : null;
+      const thresholdFloorTokens = isContextUsageThreshold
+        ? (body.thresholdFloorTokens ?? specThresholdFloorTokens)
+        : null;
       const thresholdTokens = isContextUsageThreshold
         ? (body.thresholdTokens ?? specThresholdTokens)
         : null;
@@ -130,7 +150,8 @@ export function watchdogRoutes(): Hono {
         ? (body.thresholdPercent ?? specThresholdPercent)
         : null;
       const byteGated = isContextUsageThreshold &&
-        (body.thresholdBytes ?? specThresholdBytes) != null && thresholdTokens == null && thresholdPercent == null;
+        (body.thresholdBytes ?? specThresholdBytes) != null && thresholdTokens == null && thresholdPercent == null
+        && thresholdCompactions == null && thresholdFloorTokens == null;
       const specRequiresJobId = typeof context.requires === "string"
         ? context.requires
         : null;
@@ -168,6 +189,8 @@ export function watchdogRoutes(): Hono {
           : null,
         thresholdTokens,
         thresholdPercent,
+        thresholdCompactions,
+        thresholdFloorTokens,
         requiresJobId: isContextUsageThreshold
           ? (body.requiresJobId ?? specRequiresJobId)
           : null,
@@ -186,17 +209,39 @@ export function watchdogRoutes(): Hono {
     }
   });
 
-  // GET /list — list all watchdog jobs.
+  // GET /list — every watchdog job, as an array (unchanged). With state, target, limit or after present, one page:
+  // { jobs, nextAfter }, filtered and paged in the repository, so the answer is bounded by the page (the database still
+  // sorts every job the filter selects). An empty state selection filters no state. A null nextAfter means the page
+  // completes the selection, so a limit never reads as the whole list.
   // Literal path before /:job_id (per Phase A R1 SSE route-order lesson).
   app.get("/list", (c) => {
-    const jobs = getJobsRepo(c).listAll();
     // A job whose stored spec the daemon can't use carries `invalid` (its code, field and message); the others are unchanged.
     const engine = getPolicyEngine(c);
-    if (!engine) return c.json(jobs);
-    return c.json(jobs.map((job) => {
+    const decorate = (jobs: WatchdogJob[]) => engine ? jobs.map((job) => {
       const invalid = engine.invalidSpec(job);
       return invalid ? { ...job, invalid } : job;
-    }));
+    }) : jobs;
+    const states = (c.req.queries("state") ?? []).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
+    const target = c.req.query("target");
+    const limitText = c.req.query("limit");
+    const after = c.req.query("after");
+    if (c.req.query("state") === undefined && target === undefined && limitText === undefined && after === undefined) {
+      return c.json(decorate(getJobsRepo(c).listAll()));
+    }
+    const unknown = states.filter((s) => !WATCHDOG_JOB_STATES.includes(s as WatchdogJobState));
+    if (unknown.length > 0) {
+      return c.json({ error: "state_invalid", message: "state must be one of active, stopped or terminal", states: unknown }, 400);
+    }
+    const limit = limitText === undefined ? undefined : Number(limitText);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > WATCHDOG_LIST_PAGE_MAX)) {
+      return c.json({ error: "limit_invalid", message: `limit must be a whole number from 1 to ${WATCHDOG_LIST_PAGE_MAX}`, limit: limitText }, 400);
+    }
+    try {
+      const page = getJobsRepo(c).listPage({ states: states as WatchdogJobState[], target, limit, after });
+      return c.json({ jobs: decorate(page.jobs), nextAfter: page.nextAfter });
+    } catch (err) {
+      return errorResponse(c, err);
+    }
   });
 
   // SSE for watchdog.* events. MUST precede /:job_id so the literal

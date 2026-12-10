@@ -20,6 +20,9 @@ const reporter = JSON.parse(readFileSync(new URL("./fixtures/claude-question-pic
   capturedExcerpt: string;
   constructedWrappedDescriptionExcerpt: string;
 };
+// Native Claude Code 2.1.330 and 2.1.339 dialogues (provenance in the fixture): 2.1.339 draws AskUserQuestion two columns in
+// with its navigation hint first, and both draw the plan approval's choices above "ctrl+g to edit in <editor> · …".
+const dialogues = JSON.parse(readFileSync(new URL("./fixtures/claude-dialogs-2.1.330-2.1.339.json", import.meta.url), "utf8")) as Record<string, string>;
 const footer = "Enter to select · ↑/↓ to navigate · Esc to cancel";
 const border = "────────────────────────────────────────────";
 const framed = (prompt: string) => ["● The earlier question is answered.", border, prompt, border,
@@ -55,6 +58,10 @@ const shapes: Record<string, { content: string; state: string }> = {
   several_questions: { content: severalQuestions, state: "attention" },
   editor_chord: { content: editorChord, state: "attention" },
   several_questions_history: { content: severalQuestions + "\n" + framed("❯ "), state: "agent_idle" },
+  ask330: { content: dialogues.ask330!, state: "attention" },
+  ask339: { content: dialogues.ask339!, state: "attention" },
+  plan_approval330: { content: dialogues.planApproval330!, state: "attention" },
+  plan_approval339: { content: dialogues.planApproval339!, state: "attention" },
   preview_option: { content: previewDialog("option"), state: "attention" },
   preview_chat: { content: previewDialog("chat"), state: "attention" },
   preview_history: { content: previewDialog("option") + "\n" + framed("❯ "), state: "agent_idle" },
@@ -140,6 +147,28 @@ describe("current Claude question picker", () => {
     expect(classifyPaneActivity("❯ 1. Yes\n  2. No\n" + framed("❯ ")).reason).toBe("selection_prompt");
   });
 
+  it.each([
+    ["ask330", "❯ 1. Red"], ["ask339", "❯ 1. Red"],
+    ["planApproval330", "❯ 1. Yes, and use auto mode"], ["planApproval339", "❯ 1. Yes, and use auto mode"],
+  ] as const)("reads the native %s as the current dialogue, on the dialogue-only read too", (name, evidence) => {
+    for (const options of [{ runtime: "claude-code" }, { runtime: "claude-code", currentClaudeDialogueOnly: true }]) {
+      expect(classifyPaneActivity(dialogues[name]!, options), JSON.stringify(options))
+        .toEqual({ state: "attention", reason: "selection_prompt", evidence });
+    }
+  });
+
+  it("keeps the new footers' block to the column Claude draws it at", () => {
+    // Edited from the native screens: every row moved two more columns in, as quoted or drafted text would be.
+    const deeper = (screen: string) => screen.split("\n").map(line => "  " + line).join("\n");
+    for (const name of ["ask339", "planApproval339"]) {
+      expect(classifyPaneActivity(deeper(dialogues[name]!), { runtime: "claude-code", currentClaudeDialogueOnly: true }).reason, name)
+        .not.toBe("selection_prompt");
+    }
+    // Edited: the plan approval's footer under prose, with no numbered choices adjoining it.
+    const lone = ["● Opened the plan.", " ctrl+g to edit in Vim · ~/.claude/plans/plan-one-step.md"].join("\n");
+    expect(classifyPaneActivity(lone, { runtime: "claude-code", currentClaudeDialogueOnly: true }).reason).not.toBe("selection_prompt");
+  });
+
   it("shares native picker recognition with the structural consumer", async () => {
     const service = new SeatStructuralActivityService({ capturePaneContent: async () => native.picker100! });
     expect(await service.pollSeat("seat@rig")).toMatchObject({ state: "attention", reason: "selection_prompt" });
@@ -181,7 +210,8 @@ describe("ordinary transport under current and historical questions", () => {
         // A latest person-waiting hook keeps an UNREADABLE pane held past the send window (a watchdog
         // wake answered an unrecognized question menu, 2026-10-08); recognized idle or work still sends.
         const staleWaiting = hook.name === "send_stale_permission" || hook.name === "display_stale_permission";
-        const currentQuestion = ["picker160", "picker100", "picker12", "picker13", "several_questions", "editor_chord", "preview_option", "preview_chat"].includes(shape)
+        const currentQuestion = ["picker160", "picker100", "picker12", "picker13", "several_questions", "editor_chord", "preview_option", "preview_chat",
+          "ask330", "ask339", "plan_approval330", "plan_approval339"].includes(shape)
           || shape === "footer_in_multiline_draft";
         // A fresh running, idle or unknown (SessionStart) hook reads the pane once for a current dialog: a picker
         // opened after Stop or SessionStart fires no hook.

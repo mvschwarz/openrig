@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type {
   RegisterWatchdogJobInput,
@@ -82,6 +82,9 @@ export interface ContinuityCutoverAction {
   type: "create-cutover-baton";
   jobId: string;
   occupantGeneration: string;
+  /** A count or floor watch acts once per occupant LAUNCH, and a no-launch adoption changes the generation but not the
+   *  launch: when set, the baton's identity is the launch, so the same launch never creates a second baton. */
+  launchKey?: string;
   sourceSession: string;
   destination: string;
   body: string;
@@ -353,7 +356,7 @@ export function armContinuityPolicy(
 
 function continuityBatonQitemId(action: ContinuityCutoverAction): string {
   const safe = (value: string) => value.replace(/[^A-Za-z0-9-]/g, "-");
-  return `qitem-continuity-${safe(action.jobId)}-${safe(action.occupantGeneration)}`;
+  return `qitem-continuity-${safe(action.jobId)}-${safe(action.launchKey ?? action.occupantGeneration)}`;
 }
 
 /** Existing QueueRepository.create is the only custody writer; the deterministic id makes retry identity. */
@@ -430,21 +433,30 @@ export function recordManagedWidthReceipt(
   return { jobId: job.jobId, receipt };
 }
 
-export function findClaudeTranscriptByToken(projectsRoot: string, token: string): string | null {
-  if (!token.trim() || !existsSync(projectsRoot)) return null;
+/** A caller that reports absence can require a complete search. Existing callers use a best-effort lookup. */
+export function findClaudeTranscriptByToken(projectsRoot: string, token: string, inspection?: "require-complete"): string | null {
+  if (!token.trim()) return null;
   let directories: string[];
   try {
     directories = readdirSync(projectsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
-  } catch {
+  } catch (error) {
+    if (inspection) throw error;
     return null;
   }
+  let incomplete: unknown;
   for (const directory of directories) {
     const candidate = join(projectsRoot, directory, `${token}.jsonl`);
-    if (existsSync(candidate)) return candidate;
+    try {
+      statSync(candidate);
+      return candidate;
+    } catch (error) {
+      if (inspection && (error as NodeJS.ErrnoException).code !== "ENOENT") incomplete ??= error;
+    }
   }
+  if (incomplete) throw incomplete;
   return null;
 }
 

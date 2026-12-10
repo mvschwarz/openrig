@@ -69,12 +69,12 @@ describe("applying an assignment", () => {
       change("on@fleet", { runtime: "codex", effect: "unchanged" }),
     ], { codexHomes: [{ home: "/homes/a", seats: [
       { seat: "c1@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" }, { seat: "c2@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" },
-      { seat: "on@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" }, { seat: "p@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart p@other" }] }] }), CODEX, d);
+      { seat: "on@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" }, { seat: "p@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart p@other --keep-conversation --reason <text>" }] }] }), CODEX, d);
     expect(d.switchSeat.mock.calls.map(([s]) => s)).toEqual(["c1@fleet"]);
     expect(d.restartPeer.mock.calls.map(([s]) => s)).toEqual(["c2@fleet", "on@fleet"]);
     expect(report.results.map((r) => [r.seat, r.kind])).toEqual([["c1@fleet", "switched"], ["c2@fleet", "switched"], ["on@fleet", "switched"]]);
     expect(report.results[1]!.detail).toContain("which c1@fleet switched to \"team\"");
-    expect(report.otherRigPeers).toEqual([{ seat: "p@other", rig: "other", home: "/homes/a", command: "rig seat restart p@other --keep-conversation" }]);
+    expect(report.otherRigPeers).toEqual([{ seat: "p@other", rig: "other", home: "/homes/a", command: "rig seat restart p@other --keep-conversation --reason <text>" }]);
   });
 
   it("a peer isn't recorded on the account when another switch changed the home after this apply's: during its restart, or before it", async () => {
@@ -101,7 +101,7 @@ describe("applying an assignment", () => {
     expect(during.report.results.map((r) => r.kind)).toEqual(["switched", "unknown", "unknown"]);
     expect(during.report.results[1]!.detail).toBe('restarted in place on /homes/a, but x@other switched it again meanwhile: it may be on that login, not "team"');
     expect(during.report.results[2]!.detail).toBe('/homes/a was switched again by x@other after c1@fleet switched it to "team", so this seat wasn\'t restarted');
-    expect(during.report.results[2]!.recovery).toBe("rig seat restart c3@fleet --keep-conversation");
+    expect(during.report.results[2]!.recovery).toBe("rig seat restart c3@fleet --keep-conversation --reason <text>");
     expect(during.restarted).toEqual(["c2@fleet"]);
     const before = await run("before peers");
     expect(before.report.results.map((r) => r.kind)).toEqual(["switched", "unknown", "unknown"]);
@@ -117,7 +117,7 @@ describe("applying an assignment", () => {
     expect(d.restartPeer).not.toHaveBeenCalled();
     expect(report.results.map((r) => [r.seat, r.kind])).toEqual([["c1@fleet", "switched"], ["on@fleet", "unknown"]]);
     expect(report.results[1]!.detail).toBe('/homes/a now uses "team" (switched by c1@fleet), and this seat wasn\'t restarted: its precheck was unsafe (seat_restart_refused): pane_unverified: no bound pane');
-    expect(report.results[1]!.recovery).toBe("rig seat restart on@fleet --keep-conversation");
+    expect(report.results[1]!.recovery).toBe("rig seat restart on@fleet --keep-conversation --reason <text>");
   });
 
   it("a peer whose restart on a switched home doesn't confirm is unknown on its own; the home's login is known, so the next peer still restarts", async () => {
@@ -139,9 +139,9 @@ describe("applying an assignment", () => {
     const { d } = deps({ "c1@fleet": first });
     const report = await applyAssignment(plan(CODEX, [change("c1@fleet", { runtime: "codex" }), change("c2@fleet", { runtime: "codex" })],
       { codexHomes: [{ home: "/homes/a", seats: [{ seat: "c1@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" }, { seat: "c2@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" },
-        { seat: "p@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart p@other" }] }] }), CODEX, d);
+        { seat: "p@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart p@other --keep-conversation --reason <text>" }] }] }), CODEX, d);
     expect(report.results.map((r) => [r.seat, r.kind])).toEqual([["c1@fleet", "unknown"], ["c2@fleet", "unknown"]]);
-    expect(report.results[0]!.recovery).toBe("rig seat restart c1@fleet --keep-conversation");
+    expect(report.results[0]!.recovery).toBe("rig seat restart c1@fleet --keep-conversation --reason <text>");
     expect(report.results[1]!.detail).toMatch(/^skipped: home outcome unknown/);
     expect(d.switchSeat).toHaveBeenCalledTimes(1);
     expect(d.restartPeer).not.toHaveBeenCalled();
@@ -170,7 +170,7 @@ describe("applying an assignment", () => {
       expect(d.switchSeat.mock.calls.map(([s]) => s)).toEqual(["c1@fleet"]);
       expect(d.restartPeer).not.toHaveBeenCalled();
       const bad = report.results.find((r) => r.seat === "bad@fleet")!;
-      expect(bad).toMatchObject({ kind: "unknown", recovery: "rig seat restart bad@fleet --keep-conversation" });
+      expect(bad).toMatchObject({ kind: "unknown", recovery: "rig seat restart bad@fleet --keep-conversation --reason <text>" });
       expect(bad.detail).toBe(`/homes/a now uses "team" (switched by c1@fleet), and this seat wasn't restarted: its precheck was unsafe (${reason}): m`);
     }
   });
@@ -182,7 +182,7 @@ describe("applying an assignment", () => {
     expect(d.restartPeer).not.toHaveBeenCalled();
     expect(report.results.map((r) => [r.seat, r.kind])).toEqual([["c2@fleet", "switched"], ["c1@fleet", "unknown"]]);
     expect(report.results[1]!.detail).toBe('/homes/a now uses "team" (switched by c2@fleet), and this seat wasn\'t restarted: its own switch failed before effect (seat_home_changed: home changed)');
-    expect(report.results[1]!.recovery).toBe("rig seat restart c1@fleet --keep-conversation");
+    expect(report.results[1]!.recovery).toBe("rig seat restart c1@fleet --keep-conversation --reason <text>");
     // Its first result was saved as it landed, then the home's change under it.
     expect(saved.map((s) => [s.seat, s.kind])).toEqual([["c1@fleet", "failed_before_effect"], ["c2@fleet", "switched"], ["c1@fleet", "unknown"]]);
   });
@@ -216,14 +216,14 @@ describe("applying an assignment", () => {
 
   it("a printed recovery command quotes a seat name with a space, so it's one argument when it's pasted", async () => {
     const refused = { outcome: "failed_safely", reasons: ["login_changed_seat_not_restarted"], message: "m" } as ProviderSwitchResult;
-    expect(switchKind("blue team@fleet", refused)[2]).toBe("rig seat restart 'blue team@fleet' --keep-conversation");
+    expect(switchKind("blue team@fleet", refused)[2]).toBe("rig seat restart 'blue team@fleet' --keep-conversation --reason <text>");
     expect(successorKind("blue team@fleet", { ok: true, changed: true, recoveryPending: true })[2]).toBe("rig seat set-runtime 'blue team@fleet' --recover");
     // A plain name stays as it is.
-    expect(switchKind("dev@fleet", refused)[2]).toBe("rig seat restart dev@fleet --keep-conversation");
+    expect(switchKind("dev@fleet", refused)[2]).toBe("rig seat restart dev@fleet --keep-conversation --reason <text>");
     // A seat in another rig on a home the apply switched is reported with its command, quoted the same way.
     const report = await applyAssignment(plan(CODEX, [change("c1@fleet", { runtime: "codex", continuity: "in place" })], { codexHomes: [{ home: "/homes/a", seats: [
       { seat: "c1@fleet", rig: "fleet", rigId: "id-fleet", effect: "would restart" },
-      { seat: "blue team@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart 'blue team@other'" }] }] }), CODEX, deps({}).d);
-    expect(report.otherRigPeers.map((p) => p.command)).toEqual(["rig seat restart 'blue team@other' --keep-conversation"]);
+      { seat: "blue team@other", rig: "other", rigId: "id-other", effect: "not restarted; needs rig seat restart 'blue team@other' --keep-conversation --reason <text>" }] }] }), CODEX, deps({}).d);
+    expect(report.otherRigPeers.map((p) => p.command)).toEqual(["rig seat restart 'blue team@other' --keep-conversation --reason <text>"]);
   });
 });

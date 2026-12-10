@@ -170,11 +170,14 @@ function isStoredRigSpec(value: unknown): value is NodeLaunchRecipe["rigSpec"] {
   if (spec.startup !== undefined && !isStoredStartupBlock(spec.startup)) return false;
   if (spec.services !== undefined && !isStoredServices(spec.services)) return false;
   if (spec.workspace !== undefined && !isStoredWorkspace(spec.workspace)) return false;
+  // A seat's recipe holds the seat's own member; another pod may be declared with none (the rig spec allows `members: []`).
+  if (!spec.pods.some((pod) => Array.isArray((pod as { members?: unknown } | null)?.members) && (pod as { members: unknown[] }).members.length > 0)) {
+    return false;
+  }
   return spec.pods.every((pod) => {
     if (pod === null || typeof pod !== "object" || Array.isArray(pod)) return false;
     const candidate = pod as Record<string, unknown>;
-    if (typeof candidate.id !== "string" || typeof candidate.label !== "string"
-      || !Array.isArray(candidate.members) || candidate.members.length === 0) return false;
+    if (typeof candidate.id !== "string" || typeof candidate.label !== "string" || !Array.isArray(candidate.members)) return false;
     if (candidate.continuityPolicy !== undefined && !isStoredContinuityPolicy(candidate.continuityPolicy)) return false;
     if (candidate.startup !== undefined && !isStoredStartupBlock(candidate.startup)) return false;
     return candidate.members.every((member) => {
@@ -353,6 +356,8 @@ interface NodeOptions {
   keepAlive?: boolean;
   /** #3416 (3): a Claude seat's status line throttle in seconds (spec `statusline_throttle`); null/absent = none. */
   statuslineThrottle?: number | null;
+  /** #3871: a Claude seat's Remote Control at startup (spec `claude_remote_control`); null/absent = not set. */
+  claudeRemoteControl?: boolean | null;
   /** #3395: the seat pool block this node is the model of (spec `pool`); null/absent = none. */
   pool?: SeatPoolNodeBlock | null;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
@@ -410,17 +415,22 @@ export class RigRepository {
    *  Match the verified specs root supplied by daemon startup, not an arbitrary matching path suffix.
    *  A custom spec or absent history is unknown; do not infer a selection from today's runtime mix. */
   getKernelVariantFromBootstrap(rigId: string, builtInSpecsDir: string): string | null {
-    const row = this.db.prepare(
-      "SELECT source_ref FROM bootstrap_runs WHERE rig_id = ? AND source_kind = 'rig_spec' ORDER BY created_at DESC, rowid DESC LIMIT 1"
-    ).get(rigId) as { source_ref: string } | undefined;
-    if (!row) return null;
-    const source = posix.normalize(row.source_ref.replace(/\\/g, "/"));
+    const sourceRef = this.getRigSpecBootstrapSource(rigId);
+    if (!sourceRef) return null;
+    const source = posix.normalize(sourceRef.replace(/\\/g, "/"));
     const root = posix.normalize(builtInSpecsDir.replace(/\\/g, "/"));
     if (!posix.isAbsolute(root) && !/^[A-Za-z]:\//.test(root)) return null;
     const directory = root.replace(/\/+$/, "") + "/rigs/launch/kernel/";
     if (!source.startsWith(directory)) return null;
     const variant = source.slice(directory.length);
     return /^rig(?:-claude-only|-codex-only)?\.yaml$/.test(variant) ? variant : null;
+  }
+
+  getRigSpecBootstrapSource(rigId: string): string | null {
+    const row = this.db.prepare(
+      "SELECT source_ref FROM bootstrap_runs WHERE rig_id = ? AND source_kind = 'rig_spec' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(rigId) as { source_ref: string } | undefined;
+    return row?.source_ref ?? null;
   }
 
   /** Canonical bundle materialization folder, independent of seats' working directories. */
@@ -720,6 +730,11 @@ export class RigRepository {
       // As with process limits: a seat never exists without the throttle it was created with.
       if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
     }
+    if (opts?.claudeRemoteControl != null) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_remote_control requires a claude-code seat");
+      // As with the throttle: a seat never exists without the Remote Control choice it was created with.
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
     if (opts?.pool) {
       storedPoolText(opts.pool);
       // As with process limits: a model seat never exists without the pool block it was created with.
@@ -883,6 +898,7 @@ export class RigRepository {
     if (opts?.processLimits) this.setNodeProcessLimits(id, opts.processLimits);
     if (opts?.keepAlive) this.setNodeKeepAlive(id, true);
     if (opts?.statuslineThrottle) this.setNodeStatuslineThrottle(id, opts.statuslineThrottle);
+    if (opts?.claudeRemoteControl != null) this.setNodeClaudeRemoteControl(id, opts.claudeRemoteControl);
     if (opts?.pool) this.setNodePool(id, opts.pool);
 
     if (opts?.env && this.hasNodeColumn("env_json")) {
@@ -1095,6 +1111,24 @@ export class RigRepository {
     const row = this.db.prepare("SELECT statusline_throttle_seconds FROM nodes WHERE id = ?").get(nodeId) as
       { statusline_throttle_seconds: number | null } | undefined;
     return storedStatuslineThrottle(row?.statusline_throttle_seconds);
+  }
+
+  /** #3871: persist or clear (null) a Claude seat's Remote Control choice. Its launches read it. */
+  setNodeClaudeRemoteControl(nodeId: string, value: boolean | null): boolean {
+    if (!this.hasNodeColumn("claude_remote_control")) {
+      if (value !== null) throw new Error("Cannot persist claude_remote_control: database migration is required");
+      return false;
+    }
+    return this.db.prepare("UPDATE nodes SET claude_remote_control = ? WHERE id = ?")
+      .run(value === null ? null : value ? 1 : 0, nodeId).changes > 0;
+  }
+
+  /** A seat's Remote Control choice, read at each launch and resume; null = not set. */
+  getNodeClaudeRemoteControl(nodeId: string): boolean | null {
+    if (!this.hasNodeColumn("claude_remote_control")) return null;
+    const row = this.db.prepare("SELECT claude_remote_control FROM nodes WHERE id = ?").get(nodeId) as
+      { claude_remote_control: number | null } | undefined;
+    return storedRemoteControl(row?.claude_remote_control);
   }
 
   /** #3395: persist or clear (null) the seat pool block of a model seat. A usable block is stored in its spec form;
@@ -1409,6 +1443,7 @@ export class RigRepository {
       ...(processLimitsError ? { processLimitsError } : {}),
       ...(row.keep_alive === 1 ? { keepAlive: true } : {}),
       ...(storedStatuslineThrottle(row.statusline_throttle_seconds) !== null ? { statuslineThrottle: storedStatuslineThrottle(row.statusline_throttle_seconds) } : {}),
+      ...(storedRemoteControl(row.claude_remote_control) !== null ? { claudeRemoteControl: storedRemoteControl(row.claude_remote_control) } : {}),
       effortChoice: row.effort_choice ?? null,
       codexConfigProfile: row.codex_config_profile ?? null,
       claudeTokenRef: parseClaudeSeatTokenRef(row.claude_token_ref),
@@ -1510,6 +1545,7 @@ interface NodeRow {
   process_limits?: string | null;
   keep_alive?: number;
   statusline_throttle_seconds?: number | null;
+  claude_remote_control?: number | null;
   effort_choice?: string | null;
   codex_config_profile?: string | null;
   claude_token_ref?: string | null;
@@ -1571,4 +1607,8 @@ interface RigServicesRow {
   latest_receipt_json: string | null;
   created_at: string;
   updated_at: string;
+}
+
+function storedRemoteControl(value: number | null | undefined): boolean | null {
+  return value === 1 ? true : value === 0 ? false : null;
 }
