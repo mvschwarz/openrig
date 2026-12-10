@@ -131,7 +131,8 @@ export interface RuntimeSwitchPlan {
   accountHome?: string | null;
   accountToken?: ClaudeSeatTokenRef;
   settings: RuntimeSwitchMaterials["settings"];
-  permission: { mode: string; source: "explicit" | "member_or_rig_policy" };
+  /** `kept`: an account move within one runtime keeps the seat's own permission choice. */
+  permission: { mode: string; source: "explicit" | "kept" | "member_or_rig_policy" };
   dropped: RuntimeSwitchMaterials["dropped"];
   costs: string[];
   notRun: string[];
@@ -183,7 +184,7 @@ const COSTS = [
   "A new conversation: native history isn't converted; only the handover carries over.",
   "Same address, different terminal: the seat's session and address stay, its pane and scrollback change.",
   "The team file isn't rewritten: the database and rig export show the new runtime, the imported YAML keeps the old one, so a later converge reports a deferred change_runtime.",
-  "Source settings are cleared, not mapped: model, effort, Codex profile and an explicit native permission choice. A model or effort the seat's agent spec declares for the source runtime doesn't apply either.",
+  "Source settings are cleared, not mapped: model, effort, Codex profile and, when the runtime changes, an explicit native permission choice (an account move within one runtime keeps it). A model or effort the seat's agent spec declares for the source runtime doesn't apply either.",
   "A second process runs on the target's account until cutover.",
   "Messages sent to the seat while it switches are held, not typed; rig send says the seat is switching and until when, and they need sending again afterwards.",
   "A failed switch can leave the target runtime's prepared files (its seat storage and projections).",
@@ -356,14 +357,20 @@ export class SeatRuntimeSwitchService {
         : `${target} isn't available on this daemon, so no successor can start here.`);
     }
 
-    // Settings: the target's explicit permission choice, else member and rig policy. Never the source's selection.
+    // Settings: the target's explicit permission choice, else, on an account move within one runtime (another account home, or
+    // back to the configured one), the seat's own choice, kept, else member and rig policy. A change of runtime never carries the
+    // source's selection: its mode means nothing on another runtime.
     const permissions = new NativePermissionStore(db);
     let selection: NativePermissionSelection | null = null;
     let sourceSelection: { runtime: string; mode: string } | null = null;
+    let kept = false;
     try {
       sourceSelection = permissions.read(node.id);
       const mode = explicit.permissionMode ?? "inherit";
-      if (mode !== "inherit") {
+      if (mode === "inherit" && node.runtime === target && sourceSelection?.runtime === target) {
+        selection = { runtime: target, mode: sourceSelection.mode } as NativePermissionSelection;
+        kept = true;
+      } else if (mode !== "inherit") {
         selection = target === "claude-code" && mode !== "floor" && mode !== "full_bypass"
           ? (/^[A-Za-z][A-Za-z0-9_]*$/.test(mode) ? { runtime: "claude-code", mode } : (() => { throw new Error(`"${mode}" isn't a permission mode.`); })())
           : validateNativePermissionSelection(target, mode);
@@ -383,14 +390,14 @@ export class SeatRuntimeSwitchService {
     const envelope = target === "codex" && selection
       ? (db.prepare("SELECT codex_permissions_json FROM nodes WHERE id = ?").get(node.id) as { codex_permissions_json: string | null } | undefined)?.codex_permissions_json
       : null;
-    const dropped = [...materials.dropped, ...(sourceSelection ? [{ setting: "native permission choice", value: `${sourceSelection.runtime}:${sourceSelection.mode}` }] : []),
+    const dropped = [...materials.dropped, ...(sourceSelection && !kept ? [{ setting: "native permission choice", value: `${sourceSelection.runtime}:${sourceSelection.mode}` }] : []),
       ...(envelope ? [{ setting: "codex permission envelope", value: envelope }] : [])];
     const plan: RuntimeSwitchPlan = {
       ...base,
       ...(input.accountHome !== undefined ? { accountHome: input.accountHome } : {}),
       ...(input.accountToken ? { accountToken: input.accountToken } : {}),
       settings: materials.settings,
-      permission: selection ? { mode: selection.mode, source: "explicit" } : { mode: "inherit", source: "member_or_rig_policy" },
+      permission: selection ? { mode: selection.mode, source: kept ? "kept" : "explicit" } : { mode: "inherit", source: "member_or_rig_policy" },
       dropped,
       costs: target === "pi" && node.runtime === "pi" ? PI_ACCOUNT_COSTS : COSTS,
       notRun: materials.notRun.map((command) => `startup slash command not run by a switch: ${command}`),
@@ -703,7 +710,8 @@ export class SeatRuntimeSwitchService {
       db.prepare("UPDATE nodes SET account_home = ?, claude_token_ref = CASE WHEN ? THEN ? ELSE claude_token_ref END WHERE id = ?")
         .run(ctx.input.accountHome ?? null, ctx.input.accountHome !== undefined || node.accountHome || (target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui")) ? 1 : 0,
           ctx.input.accountToken ? JSON.stringify(ctx.input.accountToken) : null, node.id);
-      new NativePermissionStore(db).write(node.id, ctx.selection, ctx.input.requestedBy?.trim() || ctx.sessionName, ctx.input.reason);
+      // A kept choice stays as the seat's record has it, with who chose it and why; an explicit one, or none, is written as before.
+      if (ctx.plan.permission.source !== "kept") new NativePermissionStore(db).write(node.id, ctx.selection, ctx.input.requestedBy?.trim() || ctx.sessionName, ctx.input.reason);
       // One explicit Codex choice: the switch's mode replaces the seat's envelope here, and the event says so.
       const replaced = target === "codex" && ctx.selection ? clearCodexMemberPermissions(db, node.id) : undefined;
       db.prepare(`INSERT OR REPLACE INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)`)

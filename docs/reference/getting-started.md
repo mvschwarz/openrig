@@ -981,7 +981,9 @@ What it costs:
 - **Source settings are cleared, not mapped.** The model, effort, Codex profile
   and an explicit native permission choice don't carry over, and neither does a
   model or effort the agent spec declares for the source runtime. Member and rig
-  permission policy are kept.
+  permission policy are kept. An account move within one runtime (`--account-home`,
+  or back to the configured account) keeps the seat's own permission choice, so a
+  seat set to Manual stays in Manual.
 - **Two processes until cutover.** The successor runs on the target's account
   while the switch is open.
 - **Messages are held during the switch.** A `rig send` to the seat while it
