@@ -128,12 +128,13 @@ describe("the requests outside DaemonClient carry OPENRIG_URL's door headers", (
     expect((await run(chatroomCommand(deps()), ["chatroom", "watch", "my-rig"])).join("\n")).toContain("Watch failed: refused (HTTP 401) by the sign-in door in front of it");
   });
 
-  it("a 401 the door doesn't mark names both as possible; the daemon's own 401 names the token it wants", async () => {
+  // Those routes never answer 401 themselves, so even a daemon-shaped body there is no sign the daemon refused: both stay named.
+  it("a 401 the door doesn't mark names both as possible on the kernel wait and the watches, whatever its body", async () => {
     door(); refuse = "plain";
     expect((await waitForKernelReady(base, 5_000, 20)).entrance).toBe("kernel status refused (HTTP 401), by the sign-in door in front of it or by the daemon behind it; if by the door, the pass in OPENRIG_HEADERS_FILE may need renewal");
     expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toContain("by the sign-in door in front of it or by the daemon behind it");
     refuse = "daemon";
-    expect((await run(chatroomCommand(deps()), ["chatroom", "watch", "my-rig"])).join("\n")).toContain("Watch failed: refused (HTTP 401) by the daemon itself: Send the daemon's configured OPENRIG_AUTH_BEARER_TOKEN");
+    expect((await run(chatroomCommand(deps()), ["chatroom", "watch", "my-rig"])).join("\n")).toContain("Watch failed: refused (HTTP 401), by the sign-in door in front of it or by the daemon behind it");
   });
 
   it("rig start through a door's 401 names the entrance and how to renew the pass, not a kernel deadline", async () => {
@@ -155,10 +156,10 @@ describe("the requests outside DaemonClient carry OPENRIG_URL's door headers", (
 
   // The daemon writes other 401s than its bearer check's (startup's terminal-token refusal, activity's, the hosts'): a JSON body with
   // the daemon's error or code is evidence the daemon answered, so its reason reaches the caller, not a door-pass hint. The door's mark wins.
-  it("through a door, another of the daemon's 401s reaches its caller unchanged, and a watch quotes the daemon's reason", async () => {
+  it("through a door, another of the daemon's 401s reaches its caller unchanged; on a watch route an unmarked one still names both", async () => {
     door(); refuse = "startup";
     expect(await new DaemonClient(base).get("/api/door-test")).toMatchObject({ status: 401, data: { code: "terminal_auth_unavailable" } });
-    expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toContain("Watch failed: refused (HTTP 401) by the daemon itself: This TUI cannot authenticate to the selected daemon.");
+    expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toContain("Watch failed: refused (HTTP 401), by the sign-in door in front of it or by the daemon behind it");
     refuse = "door-json";
     await expect(new DaemonClient(base).get("/api/door-test")).rejects.toThrow(`A request to the OpenRig daemon at ${base} was refused (HTTP 401) by the sign-in door in front of it`);
   });

@@ -231,8 +231,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
         });
 
         if (!res.ok || !res.body) {
-          const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true,
-            ...(res.status === 401 ? { body: await res.text().catch(() => "") } : {}) });
+          const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
           console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
           process.exitCode = 1;
           return;

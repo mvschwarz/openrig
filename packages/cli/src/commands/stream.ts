@@ -259,10 +259,8 @@ To keep emits passive: rig config set stream.intake off`)
             headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
           });
           if (!res.ok) {
-            // A 401's body says whether the daemon itself refused; anything else is left unread.
-            const body = res.status === 401 ? await res.text().catch(() => "") : undefined;
-            if (body === undefined) void res.body?.cancel().catch(() => {});
-            const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true, body });
+            void res.body?.cancel().catch(() => {});
+            const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
             console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
             process.exitCode = res.status >= 500 ? 2 : 1;
             return;

@@ -317,14 +317,15 @@ function refusedBy(frontDoor: boolean, body: string | undefined): string {
     : "refused (HTTP 401), by the sign-in door in front of it or by the daemon behind it; if by the door, the pass in OPENRIG_HEADERS_FILE may need renewal";
 }
 
-/** What a carrier outside DaemonClient says about a 401 when it sent those headers. Undefined for any other answer, or when no
- *  headers went (then nothing changes). */
-export function openRigUrlRefusalProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean; body?: string } = {}): string | undefined {
-  return Object.keys(headers).length > 0 && status === 401 ? refusedBy(answer.frontDoor === true, answer.body) : undefined;
+/** What a carrier outside DaemonClient says about a 401 when it sent those headers: the door's when it marked it, else either side's.
+ *  The routes these carriers read (/healthz, kernel status, the two watches) never answer 401 themselves, so a body there is no sign
+ *  the daemon refused, and it isn't read. Undefined for any other answer, or when no headers went (then nothing changes). */
+export function openRigUrlRefusalProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean } = {}): string | undefined {
+  return Object.keys(headers).length > 0 && status === 401 ? refusedBy(answer.frontDoor === true, undefined) : undefined;
 }
 
 /** A redirect not followed, or a 401, from OPENRIG_URL's entrance: what the kernel wait and the watches say instead of a bare status. */
-export function openRigUrlEntranceProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean; body?: string } = {}): string | undefined {
+export function openRigUrlEntranceProblem(headers: Record<string, string>, status: number, answer: { frontDoor?: boolean } = {}): string | undefined {
   return openRigUrlRedirectProblem(headers, status) ?? openRigUrlRefusalProblem(headers, status, answer);
 }
 

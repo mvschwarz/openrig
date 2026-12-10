@@ -2298,8 +2298,7 @@ export async function waitForKernelReady(
         ...(Object.keys(door).length > 0 ? { headers: door } : {}), ...(redirect ? { redirect } : {}),
       });
       // The entrance redirected or refused (an expired pass, say): no poll will get past it, so say so now rather than at the deadline.
-      const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true,
-        ...(res.status === 401 ? { body: await res.text().catch(() => "") } : {}) });
+      const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
       if (redirected) return { ...last, detail: `kernel status ${redirected}`, entrance: `kernel status ${redirected}` };
       if (res.ok) {
         const body = (await res.json()) as {
