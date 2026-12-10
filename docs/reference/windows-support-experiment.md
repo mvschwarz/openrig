@@ -49,7 +49,8 @@ Run the printed command in your calling PowerShell session to select the
 installed CLI for the next steps. It prepends the npm prefix to `$env:Path`; if
 that prefix contains `;`, which PATH cannot hold, it defines `$rig` instead and
 you run `node $rig <command>`. If setup did not complete, address the reported
-problem and run `rig setup` again.
+problem and run `rig setup` again, or, after a printed `$rig` assignment, run
+that assignment and then `node $rig setup`.
 
 ## Run the starter team
 

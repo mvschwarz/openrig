@@ -41,7 +41,7 @@ export function installWindows(args) {
   ].join("\n"));
   if (dryRun) { console.log("\nDry run: no commands executed or changes made."); return 0; }
   if (process.platform !== "win32") { console.error("Use scripts/install.sh on macOS/Linux; this entry is for native Windows."); return 2; }
-  let step = "1/4", entry, abi = "SKIPPED (not checked; see above)";
+  let step = "1/4", entry, pathSafe, abi = "SKIPPED (not checked; see above)";
   try {
     const npm = locateNpmCli();
     run(step, ["--version"]); run(step, [npm, "--version"]);
@@ -58,21 +58,22 @@ export function installWindows(args) {
     if (manifest.name !== "@openrig/cli" || typeof bin !== "string") throw Error("Installed package has no rig entry");
     entry = fs.realpathSync.native(path.resolve(pkg, bin));
     if (!within(pkg, entry) || !fs.statSync(entry).isFile() || !fs.statSync(path.join(physicalPrefix, "rig.cmd")).isFile()) throw Error("Installed rig entry or npm shim is unavailable");
-    process.env.PATH = physicalPrefix + path.delimiter + (process.env.PATH ?? "");
+    pathSafe = !physicalPrefix.includes(path.delimiter);
+    if (pathSafe) process.env.PATH = physicalPrefix + path.delimiter + (process.env.PATH ?? "");
     const checker = path.join(pkg, "scripts/check-abi.mjs");
     if (fs.existsSync(checker)) { run(step, [checker]); abi = "passed"; console.log("Node/SQLite compatibility check passed."); }
     else console.error(`Node/SQLite compatibility check SKIPPED: installed checker not found at ${checker}`);
     const quote = text => `'${text.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
-    console.log(physicalPrefix.includes(path.delimiter)
-      ? `\nThe npm prefix contains "${path.delimiter}", which PATH cannot hold. In your current PowerShell session, run the installed CLI with:\n$rig = ${quote(entry)}\nnode $rig <command>`
-      : `\nTo use this rig installation in your current PowerShell session:\n$env:Path = ${quote(physicalPrefix + path.delimiter)} + $env:Path`);
+    console.log(pathSafe
+      ? `\nTo use this rig installation in your current PowerShell session:\n$env:Path = ${quote(physicalPrefix + path.delimiter)} + $env:Path`
+      : `\nThe npm prefix contains "${path.delimiter}", which PATH cannot hold. In your current PowerShell session, run the installed CLI with:\n$rig = ${quote(entry)}\nnode $rig <command>`);
     step = "3/4"; run(step, [entry, "setup", "--dry-run"]);
     step = "4/4"; run(step, [entry, "setup"]);
     console.log("\nFollow the next steps printed by rig setup. No daemon or team was launched by this wrapper.");
     return 0;
   } catch (error) {
     const status = Number.isInteger(error.status) && error.status !== 0 ? error.status : 1;
-    if (step === "4/4") console.error(`\nINSTALLED, SETUP NOT COMPLETE (exit ${status}).\nThe OpenRig CLI is installed: ${entry}\nNode/SQLite compatibility check: ${abi}.\nFix the reported setup issue, then run rig setup again; reinstalling is not required.`);
+    if (step === "4/4") console.error(`\nINSTALLED, SETUP NOT COMPLETE (exit ${status}).\nThe OpenRig CLI is installed: ${entry}\nNode/SQLite compatibility check: ${abi}.\nFix the reported setup issue, then ${pathSafe ? "run rig setup again" : "run the printed $rig assignment and node $rig setup again"}; reinstalling is not required.`);
     else console.error(`\nFAILED [${step}] (exit ${status}): ${error.message}`);
     return status;
   }

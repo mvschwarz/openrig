@@ -11,7 +11,7 @@ function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-native-install-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const prefix = path.join(root, "prefix's 中文 & %literal%"), log = path.join(root, "commands.jsonl"), npm = path.join(root, "npm-cli.js");
-  const record = `const fs=require('node:fs');fs.appendFileSync(process.env.OWNED_INSTALL_LOG,JSON.stringify({kind:KIND,args:process.argv.slice(2),stdin:fs.readFileSync(0,'utf8')})+'\\n');`;
+  const record = `const fs=require('node:fs');fs.appendFileSync(process.env.OWNED_INSTALL_LOG,JSON.stringify({kind:KIND,args:process.argv.slice(2),path:process.env.PATH,stdin:fs.readFileSync(0,'utf8')})+'\\n');`;
   const entry = `const KIND='rig';${record}const plan=process.argv.includes('--dry-run');if(process.env.OWNED_FAIL===(plan?'plan':'setup')){console.error('Some steps need attention: owned fixture');process.exit(Number(process.env.OWNED_STATUS));}`;
   const checker = `const KIND='abi';${record}if(process.env.OWNED_FAIL==='abi')process.exit(Number(process.env.OWNED_STATUS));`;
   fs.writeFileSync(npm, `const KIND='npm';${record}
@@ -63,6 +63,7 @@ test("installs through npm's Node entry and uses the installed CLI without execu
   assert.ok(rows.every(row => row.stdin === "")); assert.match(result.stdout, /compatibility check passed/);
   const prefix = fs.realpathSync.native(f.prefix).replaceAll("'", "''");
   assert.ok(result.stdout.includes(`$env:Path = '${prefix};' + $env:Path`));
+  for (const row of rows.slice(-2)) assert.ok(row.path.startsWith(`${fs.realpathSync.native(f.prefix)};`));
 });
 function powershell(script, env) {
   const encoded = Buffer.from(script, "utf16le").toString("base64");
@@ -74,7 +75,7 @@ test("the printed PATH command keeps every PowerShell quote character in the pre
   const command = result.stdout.split(/\r?\n/).find(line => line.startsWith("$env:Path = "));
   const selected = powershell(`$env:Path = ''; ${command}; [Console]::Out.Write(($env:Path.Split(';')[0].ToCharArray() | ForEach-Object { [int]$_ }) -join ',')`, process.env);
   assert.equal(selected.status, 0, selected.stderr);
-  assert.equal(selected.stdout, [...fs.realpathSync.native(prefix)].map(char => char.charCodeAt(0)).join(","));
+  assert.equal(selected.stdout, fs.realpathSync.native(prefix).split("").map(char => char.charCodeAt(0)).join(","));
 });
 test("a prefix that PATH cannot hold gets an explicit installed-entry invocation", native, t => {
   const f = fixture(t), prefix = path.join(f.root, "work;tmp"), result = f.run([], { OWNED_INSTALL_PREFIX: prefix });
@@ -85,6 +86,13 @@ test("a prefix that PATH cannot hold gets an explicit installed-entry invocation
   assert.equal(selected.status, 0, selected.stderr);
   assert.equal(selected.stdout, "True");
   assert.ok(command.includes(path.join("work;tmp", "node_modules", "@openrig", "cli", "dist", "entry.cjs")));
+  const rows = f.rows(), inherited = rows[0].path;
+  assert.deepEqual(rows.filter(row => row.kind === "rig").map(row => row.path), [inherited, inherited]);
+});
+test("setup failure under a prefix that PATH cannot hold retries through the installed entry", native, t => {
+  const f = fixture(t), result = f.run([], { OWNED_INSTALL_PREFIX: path.join(f.root, "work;tmp"), OWNED_FAIL: "setup", OWNED_STATUS: "78" });
+  assert.equal(result.status, 78); assert.match(result.stderr, /run the printed \$rig assignment and node \$rig setup again/);
+  assert.equal(result.stderr.includes("run rig setup again"), false);
 });
 for (const [stage, status, label] of [["install", 73, "2/4"], ["abi", 74, "2/4"], ["plan", 75, "3/4"]]) {
   test(`preserves ${stage} failure and stops before later stages`, native, t => {
