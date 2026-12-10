@@ -134,6 +134,30 @@ function lstart(epochSeconds: number): string {
   return `${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${String(d.getDate()).padStart(2, " ")} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())} ${d.getFullYear()}`;
 }
 
+/** Each process's start time as first read here, by /proc root and `pid:start ticks`, with the read that added it.
+ *  /proc/stat's btime is the wall clock less the uptime, so it moves when a VM's slow guest clock is stepped forward
+ *  (WSL2: a few seconds about every 35 s) though nothing rebooted. A start time is half a process's identity, so a
+ *  process keeps the one it was first read with; one first seen now is dated by the btime read now. An entry goes once
+ *  a whole read finishes without its process, unless a later read added it. */
+const startTimes = new Map<string, Map<string, { startedAt: string; addedBy: number }>>();
+
+function startedAtFor(root: string, read: number, pid: string, ticks: number, bootTime: number): string {
+  let known = startTimes.get(root);
+  if (!known) startTimes.set(root, known = new Map());
+  const key = `${pid}:${ticks}`;
+  const entry = known.get(key);
+  if (entry) return entry.startedAt;
+  const startedAt = lstart(bootTime + Math.floor(ticks / TICKS_PER_SECOND));
+  known.set(key, { startedAt, addedBy: read });
+  return startedAt;
+}
+
+function forgetExited(root: string, read: number, seen: Set<string>): void {
+  const known = startTimes.get(root);
+  if (!known) return;
+  for (const [key, entry] of known) if (entry.addedBy < read && !seen.has(key)) known.delete(key);
+}
+
 /** What ps prints in the C locale of a name or command line read one character a byte (latin1): a control character
  *  is a `.`, each byte of a non-ASCII character a `?`. Identity reads the command line as ps prints it: a character
  *  such as a no-break space inside an argument is no separator there. */
@@ -197,7 +221,8 @@ const READER_SOURCE = String.raw`
 
 let reader: Worker | null = null;
 let lastAsk = 0;
-const asked = new Map<number, { worker: Worker; census: ProcessTableCensus; resolve: (census: ProcessTableCensus) => void; reject: (error: Error) => void }>();
+const asked = new Map<number, { worker: Worker; root: string; seen: Set<string>; census: ProcessTableCensus;
+  resolve: (census: ProcessTableCensus) => void; reject: (error: Error) => void }>();
 
 /** The process table read from /proc (`root` for tests): the rows ps would print, without a process of its own. The
  *  files are read on the reader's thread: a read that waits (a cmdline waits on its process's memory lock) holds that
@@ -213,7 +238,7 @@ export function readProcCensus(root = "/proc"): Promise<ProcessTableCensus> {
   // Idle, the reader keeps no process up; while an answer is owed it does.
   worker.ref();
   return new Promise((resolve, reject) => {
-    asked.set(id, { worker, census: { rows: [], permissionHiddenPids: [] }, resolve, reject });
+    asked.set(id, { worker, root, seen: new Set(), census: { rows: [], permissionHiddenPids: [] }, resolve, reject });
     worker.postMessage({ id, root });
   });
 }
@@ -226,7 +251,10 @@ function startReader(): Worker {
     if (!ask) return;
     if ("files" in part) {
       for (const [pid, stat, cmdline] of part.files) {
-        const row = procRow(pid, stat, cmdline, part.bootTime);
+        const row = procRow(pid, stat, cmdline, (ticks) => {
+          ask.seen.add(`${pid}:${ticks}`);
+          return startedAtFor(ask.root, part.id, pid, ticks, part.bootTime);
+        });
         if (row) ask.census.rows.push(row);
         if (typeof stat !== "string" && (stat.code === "EPERM" || stat.code === "EACCES")) {
           ask.census.permissionHiddenPids.push(Number(pid));
@@ -236,7 +264,10 @@ function startReader(): Worker {
     }
     asked.delete(part.id);
     if (asked.size === 0) worker.unref();
-    if ("files" in part) ask.resolve(ask.census);
+    if ("files" in part) {
+      forgetExited(ask.root, part.id, ask.seen);
+      ask.resolve(ask.census);
+    }
     else ask.reject(new Error(part.error));
   });
   // A reader lost fails what it owed, and only that: its `error` then its `exit` may come after the next read has
@@ -257,7 +288,7 @@ function startReader(): Worker {
 /** The errors of a read under /proc/<pid> once the process has exited. */
 const PROCESS_GONE = new Set(["ENOENT", "ESRCH"]);
 
-function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, bootTime: number): ProcessTableRow | null {
+function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, startedAt: (ticks: number) => string): ProcessTableRow | null {
   // Exited between the listing and the read, or hidden; without its stat ps lists nothing of it either.
   if (typeof stat !== "string" || cmdlineFile === null) return null;
   // Only a process that is gone is dropped. One whose command line cannot be read (denied, say) is still running, and
@@ -282,7 +313,7 @@ function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, boot
     // The kernel may give a worker thread a longer name; ucomm is the task name's 15 bytes.
     executableName: printable(comm.slice(0, 15)),
     state: fields[0],
-    startedAt: lstart(bootTime + Math.floor(Number(fields[19]) / TICKS_PER_SECOND)),
+    startedAt: startedAt(Number(fields[19])),
     command,
     ...(name === "codex" ? { argv: typeof cmdlineFile === "string"
       ? parseLinuxProcessArguments(Buffer.from(cmdlineFile, "latin1")) : null } : {}),
