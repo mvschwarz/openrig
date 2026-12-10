@@ -64,7 +64,7 @@ export interface DoctorDeps {
    */
   specPath?: string;
   /** Live seat ids (`<pod>.<member>`) for the spec's rig; null when the topology cannot be read. */
-  fetchLiveLogicalIds?: (rigName: string) => Promise<string[] | null>;
+  fetchLiveSpecNodes?: (rigName: string) => Promise<LiveSpecNode[] | null>;
   /** Where `rig` resolves, read with the openrig plugin's own lookup (#4064). Default: that lookup, with the login shell
    *  run through `exec`, and the real file system's realpath. */
   rigLookup?: RigLookup;
@@ -574,9 +574,9 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     return { name, status: "fail", message: `Rig spec could not be read at ${deps.specPath}.` };
   }
 
-  let spec: { name?: unknown; pods?: unknown };
+  let spec: { name?: unknown } & Partial<Parameters<typeof topologyFromRigSpec>[0]>;
   try {
-    spec = parseYaml(raw) as { name?: unknown; pods?: unknown };
+    spec = parseYaml(raw) as typeof spec;
   } catch (err) {
     return { name, status: "fail", message: `Rig spec at ${deps.specPath} is not valid YAML: ${(err as Error).message}` };
   }
@@ -585,8 +585,8 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     return { name, status: "fail", message: `Rig spec at ${deps.specPath} declares no name or no pods.` };
   }
 
-  let liveIds: string[] | null;
-  try { liveIds = deps.fetchLiveLogicalIds ? await deps.fetchLiveLogicalIds(rigName) : null; }
+  let liveNodes: LiveSpecNode[] | null;
+  try { liveNodes = deps.fetchLiveSpecNodes ? await deps.fetchLiveSpecNodes(rigName) : null; }
   catch (error) {
     if (error instanceof AmbiguousLiveRigError) return {
       name, status: "skipped",
@@ -597,7 +597,7 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     if (error instanceof ForeignLocalDaemonError) return { name, status: "fail", message: error.message };
     throw error;
   }
-  if (liveIds === null) {
+  if (liveNodes === null) {
     return {
       name,
       status: "skipped",
@@ -606,20 +606,38 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     };
   }
 
-  const result = compareSpecToLive(topologyFromRigSpec(spec as never), topologyFromLiveLogicalIds(liveIds));
-  if (result.conforms) {
+  const result = compareSpecToLive(
+    topologyFromRigSpec({ pods: spec.pods }),
+    topologyFromLiveLogicalIds(liveNodes.map(node => node.logicalId)),
+  );
+  const runtimeBySeat = new Map(liveNodes.map(node => [node.logicalId?.trim(), node.runtime]));
+  const runtimeDrift: string[] = [];
+  for (const pod of spec.pods) {
+    if (!pod?.id) continue;
+    for (const member of pod.members ?? []) {
+      if (!member?.id || typeof member.runtime !== "string") continue;
+      const seat = `${pod.id}.${member.id}`;
+      const live = runtimeBySeat.get(seat);
+      if (live !== undefined && live !== member.runtime) {
+        runtimeDrift.push(`${seat}: spec ${member.runtime}, live ${live ?? "(unset)"}`);
+      }
+    }
+  }
+  if (result.conforms && runtimeDrift.length === 0) {
     return {
       name,
       status: "pass",
       message: `Spec matches the running rig '${rigName}' (${result.spec.pods} pods/${result.spec.seats} seats).`,
     };
   }
+  const differences = result.message ? [result.message] : [];
+  if (runtimeDrift.length) differences.push(`seat runtime differs: ${runtimeDrift.join(", ")}`);
   return {
     name,
     status: "warn",
-    message: `Rig '${rigName}': ${result.message}`,
-    reason: "A bundle export copies the SPEC verbatim, so this rig would export smaller than it runs.",
-    fix: "Reconcile the spec with the running topology, then re-run this check to verify the write-back.",
+    message: `Rig '${rigName}': ${differences.join("; ")}`,
+    reason: "A bundle export copies the spec verbatim, including its declared seats and runtimes.",
+    fix: "Reconcile the spec with the running rig, then re-run this check.",
   };
 }
 
@@ -805,7 +823,9 @@ class AmbiguousLiveRigError extends Error {
 }
 
 /** Raw topology reads retain their existing headers; the owner policy is shared with the client. */
-export async function readLiveLogicalIds(base: string, rigName: string, ownerClient = new DaemonClient(base)): Promise<string[] | null> {
+type LiveSpecNode = { logicalId?: string | null; runtime?: string | null };
+
+export async function readLiveSpecNodes(base: string, rigName: string, ownerClient = new DaemonClient(base)): Promise<LiveSpecNode[] | null> {
   try {
     await ownerClient.assertLocalOwner();
     let rigs: Array<{ id?: string; name?: string }> = [];
@@ -824,7 +844,7 @@ export async function readLiveLogicalIds(base: string, rigName: string, ownerCli
     const rig = matches[0];
     if (!rig?.id) return null;
     await ownerClient.assertLocalOwner();
-    let nodes: Array<{ logicalId?: string | null }> = [];
+    let nodes: LiveSpecNode[] = [];
     const nodesRes = await fetchWithTimeout(fetch, `${base}/api/rigs/${rig.id}/nodes`, {}, {
       timeoutMs: DOCTOR_HTTP_TIMEOUT_MS,
       timeoutMessage: "Doctor's live node read timed out.",
@@ -834,7 +854,7 @@ export async function readLiveLogicalIds(base: string, rigName: string, ownerCli
       },
     });
     if (!nodesRes.ok) return null;
-    return nodes.map((n) => n.logicalId ?? "");
+    return nodes;
   } catch (error) {
     if (error instanceof ForeignLocalDaemonError || error instanceof AmbiguousLiveRigError) throw error;
     return null;
@@ -849,7 +869,7 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
   cmd
     .option("--json", "JSON output for agents")
     .option("--community-harnesses", "Check installed community harness presets on the daemon")
-    .option("--spec <path>", "Rig spec to check against the running rig of the same name (spec-vs-live topology)")
+    .option("--spec <path>", "Compare the spec's topology and declared seat runtimes with the running rig of the same name")
     .action(async (opts: { json?: boolean; spec?: string; communityHarnesses?: boolean }) => {
       if (opts.communityHarnesses) {
         const config = (depsOverride?.configStore ?? new ConfigStore()).resolve();
@@ -883,11 +903,11 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         specPath: opts.spec ? path.resolve(opts.spec) : undefined,
         // Returns null when the live side is unavailable; a known foreign owner is reported. The conformance check treats null as
         // "unknown" and skips — an unreachable daemon must never read as a matching topology.
-        fetchLiveLogicalIds: async (rigName: string): Promise<string[] | null> => {
+        fetchLiveSpecNodes: async (rigName: string): Promise<LiveSpecNode[] | null> => {
           try {
             const cfg = new ConfigStore().resolve();
             const base = `http://${formatDaemonHostForUrl(cfg.daemon.host ?? "127.0.0.1")}:${cfg.daemon.port ?? DEFAULT_PORT}`;
-            return await readLiveLogicalIds(base, rigName);
+            return await readLiveSpecNodes(base, rigName);
           } catch (error) {
             if (error instanceof ForeignLocalDaemonError || error instanceof AmbiguousLiveRigError) throw error;
             return null;
