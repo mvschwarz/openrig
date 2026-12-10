@@ -29,6 +29,9 @@ async function withClient<T>(
   return fn(client);
 }
 
+/** The daemon's watchdog job states (its `WATCHDOG_JOB_STATES`). */
+const WATCHDOG_JOB_STATES = ["active", "stopped", "terminal"];
+
 function printResult(json: boolean, body: unknown, status: number): void {
   if (json) {
     console.log(JSON.stringify(body));
@@ -317,12 +320,22 @@ Use --all for stopped/terminal history and --full for complete per-job fields.
 The pre-0.5.8 complete array remains available with: rig watchdog list --all --full
 The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= returns { jobs, nextAfter }.`)
     .action(async (opts: { all?: boolean; full?: boolean; limit?: number; state?: string; target?: string; json?: boolean }) => {
+      // The daemon filters, so only matching jobs are sent: the default asks for active ones, and --all with no filter
+      // keeps the complete array. A daemon from before filtering ignores the query and sends every job, which is
+      // filtered here the same way. An empty --state filters no state, as on the daemon.
+      const states = opts.state ?? (opts.all ? undefined : "active");
+      const wanted = states?.split(",").map((s) => s.trim()).filter(Boolean);
+      // A state name that matches no job gets the daemon's own answer here, before asking, so an older daemon (which
+      // ignores the query) can't turn a misspelling into an empty list.
+      const unknown = (wanted ?? []).filter((s) => !WATCHDOG_JOB_STATES.includes(s));
+      if (unknown.length > 0) {
+        printResult(opts.json ?? false,
+          { error: "state_invalid", message: "state must be one of active, stopped or terminal", states: unknown }, 400);
+        return;
+      }
+      const stateFilter = wanted !== undefined && wanted.length > 0 ? wanted : undefined;
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        // The daemon filters, so only matching jobs are sent: the default asks for active ones, and --all with no filter
-        // keeps the complete array. A daemon from before filtering ignores the query and sends every job, which is
-        // filtered here the same way.
-        const states = opts.state ?? (opts.all ? undefined : "active");
         const query = new URLSearchParams();
         if (states !== undefined) query.set("state", states);
         if (opts.target !== undefined) query.set("target", opts.target);
@@ -333,9 +346,8 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
           printResult(opts.json ?? false, res.data, res.status);
           return;
         }
-        const wanted = states?.split(",").map((s) => s.trim()).filter(Boolean);
         const byState = page.filter((job) => isRecord(job)
-          && (wanted === undefined || wanted.includes(String(job.state)))
+          && (stateFilter === undefined || stateFilter.includes(String(job.state)))
           && (opts.target === undefined || job.targetSession === opts.target));
         const limit = opts.limit ?? (opts.full ? undefined : 100);
         if (limit !== undefined && byState.length > limit) {

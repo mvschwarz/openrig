@@ -820,9 +820,10 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
-  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id), so the work and
-   *  the answer are bounded by the page rather than by every retained job. `after` continues after that job. `nextAfter` is
-   *  the page's last id when more jobs match, and null when this page completes the selection. */
+  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id). The answer and
+   *  its decoding are bounded by the page; the database still reads and sorts every job the filter selects, since no index
+   *  covers that order. `after` continues after that job. `nextAfter` is the page's last id when more jobs match, and null
+   *  when this page completes the selection. */
   listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
     const where: string[] = [];
     const args: unknown[] = [];
