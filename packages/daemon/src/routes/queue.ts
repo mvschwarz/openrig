@@ -1960,8 +1960,12 @@ export function queueRoutes(): Hono {
           results.push({ qitemId: item.qitemId, outcome: "delivered", sameIdReconciles, remoteQitemId: made });
           continue;
         }
-        const answer = fwd.ok ? null : await fwd.response.clone().json().catch(() => null) as { failureClass?: string; outcome?: string; detail?: string; error?: string } | null;
-        const unknown = fwd.ok || answer?.failureClass === "unreachable" || answer?.outcome === "indeterminate";
+        const answer = fwd.ok ? null : await fwd.response.clone().json().catch(() => null) as { failureClass?: string; outcome?: string; detail?: string; error?: string; remoteStatus?: number } | null;
+        // A receiver's server error can come after its create committed (the create route's own work after the write runs
+        // in the same handler), so it's unknown, like an answer that never came. Only a definite refusal (a 4xx: validation,
+        // authentication, conflict) or a send that never left (registry, resolution) reads as refused.
+        const serverError = answer?.failureClass === "remote-error" && typeof answer.remoteStatus === "number" && answer.remoteStatus >= 500;
+        const unknown = fwd.ok || answer?.failureClass === "unreachable" || answer?.outcome === "indeterminate" || serverError;
         results.push({ qitemId: item.qitemId, outcome: unknown ? "unknown" : "refused", sameIdReconciles,
           detail: fwd.ok ? "the receiver's answer named no row" : (answer?.detail ?? answer?.error ?? "refused") });
       }

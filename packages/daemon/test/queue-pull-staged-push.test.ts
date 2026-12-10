@@ -128,6 +128,34 @@ describe("rig queue staged --push: recovering replies staged for a home the mach
     expect(awaiting()).toEqual([]);
   });
 
+  it("a server error after the home committed is unknown, not refused, and stays staged; the next push keeps one row", async () => {
+    const a = await stageReply("the reply");
+    machine.registry.current = PAIRED_HOME;
+    // The home commits the row, then its handler fails on the way out.
+    machine.fetchImpl.current = toHome(home, () => new Response(JSON.stringify({ error: "internal_error", message: "after the write" }),
+      { status: 500, headers: { "content-type": "application/json" } }));
+    const first = await push();
+    expect(first.status).toBe(207);
+    expect((await first.json() as { results: unknown[] }).results).toMatchObject([{ qitemId: a, outcome: "unknown", sameIdReconciles: true }]);
+    expect(homeRows()).toHaveLength(1);
+    expect(awaiting()).toEqual([a]);
+    machine.fetchImpl.current = toHome(home);
+    const second = await push();
+    expect((await second.json() as { results: unknown[] }).results).toEqual([{ qitemId: a, outcome: "delivered", sameIdReconciles: true, remoteQitemId: a }]);
+    expect(homeRows()).toHaveLength(1);
+  });
+
+  it("a definite refusal from the home (a 4xx, nothing written) is still refused, and the row stays staged", async () => {
+    const a = await stageReply("the reply");
+    machine.registry.current = PAIRED_HOME;
+    machine.fetchImpl.current = (async () => new Response(JSON.stringify({ error: "invalid_state", message: "refused before any write" }),
+      { status: 400, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+    const res = await push();
+    expect((await res.json() as { results: unknown[] }).results).toMatchObject([{ qitemId: a, outcome: "refused" }]);
+    expect(homeRows()).toHaveLength(0);
+    expect(awaiting()).toEqual([a]);
+  });
+
   it("a later pull of the same item finds the pushed row and makes no second", async () => {
     const a = await stageReply("the reply");
     const payload = getStagedPull(machine.db, a)!.payload;
