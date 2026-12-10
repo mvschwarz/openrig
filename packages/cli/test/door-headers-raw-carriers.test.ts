@@ -16,11 +16,14 @@ import { startCommand } from "../src/commands/start.js";
 let server: http.Server;
 let base = "";
 let redirect = false;
-// A 401 instead (a real sign-in door refuses an expired pass that way): marked by the door, unmarked, or the daemon's own bearer refusal.
-let refuse: "door" | "plain" | "daemon" | undefined;
+// A 401 instead (a real sign-in door refuses an expired pass that way): marked by the door (empty, or with a JSON body), unmarked, the
+// daemon's own bearer refusal, or another of the daemon's 401s (startup's, which replaces the bearer body with its own).
+let refuse: "door" | "door-json" | "plain" | "daemon" | "startup" | undefined;
 const DAEMON_401 = { error: "unauthorized", message: "Operator bearer auth failed: missing Authorization header", what_failed: "missing Authorization header",
   why_it_matters: "This route requires the daemon's configured operator bearer token.",
   what_to_do: "Send the daemon's configured OPENRIG_AUTH_BEARER_TOKEN with `Authorization: Bearer <token>`. This token applies only to routes that check it." };
+const STARTUP_401 = { ok: false, code: "terminal_auth_unavailable", freshAllowed: false,
+  message: "This TUI cannot authenticate to the selected daemon. Check the instance and its terminal-token access, then refresh. No seat was started." };
 // The kernel's state for each status poll, by the pass it carried; unset answers ready.
 let onKernelPoll: ((pass: string | undefined) => string | Record<string, unknown>) | undefined;
 const seen: Array<{ path: string; pass: string | undefined }> = [];
@@ -33,8 +36,9 @@ beforeAll(async () => {
     const watched = url.startsWith("/api/kernel/status") || url.startsWith("/api/stream/sse") || url.includes("/chat/watch");
     if (watched && redirect) { res.writeHead(302, { location: "https://login.example/" }); res.end(); return; }
     if ((watched || url.startsWith("/api/door-test")) && refuse) {
-      res.writeHead(401, { "content-type": "application/json", ...(refuse === "door" ? { "x-openrig-front-door": "closed" } : {}) });
-      res.end(refuse === "daemon" ? JSON.stringify(DAEMON_401) : ""); return;
+      res.writeHead(401, { "content-type": "application/json", ...(refuse === "door" || refuse === "door-json" ? { "x-openrig-front-door": "closed" } : {}) });
+      res.end(refuse === "daemon" ? JSON.stringify(DAEMON_401) : refuse === "startup" ? JSON.stringify(STARTUP_401)
+        : refuse === "door-json" ? JSON.stringify({ error: "unauthorized" }) : ""); return;
     }
     if (url.startsWith("/api/kernel/status")) {
       const state = onKernelPoll ? onKernelPoll(req.headers["openrig-door-pass"] as string | undefined) : "ready";
@@ -147,6 +151,16 @@ describe("the requests outside DaemonClient carry OPENRIG_URL's door headers", (
     await expect(new DaemonClient(base).get("/api/door-test")).rejects.toThrow(`A request to the OpenRig daemon at ${base} was refused (HTTP 401) by the sign-in door in front of it`);
     refuse = "daemon";
     expect(await new DaemonClient(base).get("/api/door-test")).toMatchObject({ status: 401, data: { error: "unauthorized" } });
+  });
+
+  // The daemon writes other 401s than its bearer check's (startup's terminal-token refusal, activity's, the hosts'): a JSON body with
+  // the daemon's error or code is evidence the daemon answered, so its reason reaches the caller, not a door-pass hint. The door's mark wins.
+  it("through a door, another of the daemon's 401s reaches its caller unchanged, and a watch quotes the daemon's reason", async () => {
+    door(); refuse = "startup";
+    expect(await new DaemonClient(base).get("/api/door-test")).toMatchObject({ status: 401, data: { code: "terminal_auth_unavailable" } });
+    expect((await run(streamCommand(deps()), ["stream", "watch"])).join("\n")).toContain("Watch failed: refused (HTTP 401) by the daemon itself: This TUI cannot authenticate to the selected daemon.");
+    refuse = "door-json";
+    await expect(new DaemonClient(base).get("/api/door-test")).rejects.toThrow(`A request to the OpenRig daemon at ${base} was refused (HTTP 401) by the sign-in door in front of it`);
   });
 
   it("with no headers file a 401 changes nothing: the watch says its status, and DaemonClient returns the answer", async () => {

@@ -295,16 +295,21 @@ export function openRigUrlRedirectProblem(headers: Record<string, string>, statu
     ? `${redirectNotFollowed(status)}; the pass in OPENRIG_HEADERS_FILE may need renewal` : undefined;
 }
 
-/** The daemon's own 401 (its bearer check's `unauthorized` body): its what_to_do, which names the token it wants. */
+/** A 401 the daemon wrote: a JSON object with a string `error` or `code`. That's its bearer check's `unauthorized` body and each of its
+ *  routes' own 401s (startup's terminal-token refusal, activity's, the hosts'). Its reason, in the daemon's words: what to do, else the
+ *  message, hint, error or code. */
 function daemonRefusal(body: string | undefined): string | undefined {
   try {
-    const o = JSON.parse(body ?? "") as { error?: unknown; what_to_do?: unknown };
-    return o.error === "unauthorized" && typeof o.what_to_do === "string" ? o.what_to_do : undefined;
+    const o = JSON.parse(body ?? "") as Record<string, unknown> | null;
+    if (!o || typeof o !== "object" || Array.isArray(o) || (typeof o.error !== "string" && typeof o.code !== "string")) return undefined;
+    const words = [o.what_to_do, o.message, o.hint, o.error, o.code].find((w): w is string => typeof w === "string" && w.trim() !== "");
+    return words ?? "no reason given";
   } catch { return undefined; }
 }
 
 /** Who refused a 401 that came back with OPENRIG_HEADERS_FILE's headers. A sign-in door marks its own refusal with x-openrig-front-door
- *  (as the dial home reads it); the daemon's own is its unauthorized body. With neither mark, either could have, so both are said. */
+ *  (as the dial home reads it); the daemon's own is a JSON body with its error or code. With neither mark, either could have, so both
+ *  are said. */
 function refusedBy(frontDoor: boolean, body: string | undefined): string {
   if (frontDoor) return "refused (HTTP 401) by the sign-in door in front of it; the pass in OPENRIG_HEADERS_FILE may need renewal";
   const own = daemonRefusal(body);
@@ -707,10 +712,11 @@ export class DaemonClient {
     if (this.headersFile && status >= 300 && status < 400) {
       throw new DaemonConnectionError(`The OpenRig daemon at ${this.baseUrl} ${redirectNotFollowed(status)} (the entrance in front of it may need OPENRIG_HEADERS_FILE's credential renewed)`);
     }
-    // A 401 that isn't the daemon's own refusal came from the entrance, or may have: name it, never as the daemon failing. The daemon's
-    // own 401 goes to the caller as before, since it says which token the daemon wants.
-    if (this.headersFile && status === 401 && !daemonRefusal(body)) {
-      throw new DaemonConnectionError(`A request to the OpenRig daemon at ${this.baseUrl} was ${refusedBy(headers?.has("x-openrig-front-door") === true, body)}`);
+    // A 401 the door marked, or one with no daemon-shaped body, came from the entrance, or may have: name it, never as the daemon
+    // failing. Any other 401 is the daemon's own and goes to the caller as before, with the daemon's reason and repair.
+    const door = headers?.has("x-openrig-front-door") === true;
+    if (this.headersFile && status === 401 && (door || !daemonRefusal(body))) {
+      throw new DaemonConnectionError(`A request to the OpenRig daemon at ${this.baseUrl} was ${refusedBy(door, body)}`);
     }
   }
 
