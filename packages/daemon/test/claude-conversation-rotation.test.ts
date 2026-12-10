@@ -1,8 +1,5 @@
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { CLAUDE_RESUME_ROTATION_COLUMNS, SessionRegistry, claudeResumeRotation } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
@@ -14,6 +11,7 @@ import { activityRoutes } from "../src/routes/activity.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { observeClaudeDelivery, verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const original = "00000000-0000-4000-8000-000000000596";
 const rotated = "00000000-0000-4000-8000-000000000597";
@@ -41,9 +39,8 @@ const tokenOnlyModes = ["N1-settings-before", "settings-after", "plain-wrong-tok
 // The hook, SQLite registry and transport are real. Only process/tmux observations
 // and writes are substituted: this does not claim to execute native Claude /clear.
 async function sendAfterHook(mode: Mode, consumer: "send" | "wake" | "handoff" = "send") {
-  const db = createDb();
+  const db = createAllMigrationsTestDb();
   try {
-    migrate(db, ALL_MIGRATIONS);
     const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
     const rig = rigRepo.createRig("rotation");
     const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code" });
@@ -326,9 +323,8 @@ describe("a resumed conversation that changed its id, with the hook's evidence (
 // the launch's token; a B that finishes after C writes nothing.
 describe("two /clear reports whose process reads finish out of order", () => {
   it.each(["newer-first", "older-first"] as const)("%s: the seat keeps the newer conversation and its proof", async order => {
-    const db = createDb();
+    const db = createAllMigrationsTestDb();
     try {
-      migrate(db, ALL_MIGRATIONS);
       const rigRepo = new RigRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
       const node = rigRepo.addNode(rigRepo.createRig("order").id, "test.c", { runtime: "claude-code" });
       const session = registry.registerSession(node.id, name);

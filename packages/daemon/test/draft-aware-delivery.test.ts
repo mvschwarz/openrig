@@ -3,8 +3,6 @@ import { Hono } from "hono";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import nativePaste from "./fixtures/claude-paste-footer.json";
 import { wrapPaneEnvelope } from "../src/lib/pane-envelope.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
@@ -24,6 +22,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, type SendOpts } from "../src/domain/session-transport.js";
 import { seatRoutes } from "../src/routes/seat.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -40,9 +39,8 @@ function signal() {
 }
 
 function fixture(saved?: Buffer, opts: { runtime?: string; idleHook?: boolean; appendPaste?: boolean } = {}) {
-  const db = new Database(saved ?? ":memory:");
+  const db = saved ? new Database(saved) : cloneAllMigrationsTestDb();
   if (!saved) {
-    migrate(db, ALL_MIGRATIONS);
     db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
       INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','${opts.runtime ?? "terminal"}'),('b','rig','sibling','terminal');
       INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1'),('bb','b','sibling@test','%2');

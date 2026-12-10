@@ -34,6 +34,7 @@ import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { Hono } from "hono";
 import { createFullTestDb, mockTmuxAdapter } from "./helpers/test-app.js";
 import { seatRoutes } from "../src/routes/seat.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SOURCE = "dev-impl@rig-a";
 const DEST = "ops-lead@rig-b";
@@ -51,8 +52,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
   const gen = (session: string) => sessions.currentOccupantGenerationForSession(session);
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     const rigs = new RigRepository(db);
     sessions = new SessionRegistry(db);
     for (const [rigName, logicalId, session] of [["rig-a", "dev.impl", SOURCE], ["rig-b", "ops.lead", DEST], ["rig-a", "orch.lead", SENDER]] as const) {
@@ -1774,8 +1774,7 @@ describe("#4420 POST /api/seat/move-work: each side's queue addresses belong to 
     return node.id;
   };
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     registry = new SessionRegistry(db);
     const bus = new EventBus(db);

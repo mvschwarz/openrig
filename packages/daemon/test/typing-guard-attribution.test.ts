@@ -1,13 +1,11 @@
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { SeatDeliveryGuard, UNATTRIBUTED_GUARD_ACTOR, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { seatRoutes } from "../src/routes/seat.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #2350: `rig seat set-typing-guard` from an ordinary terminal sends no X-OpenRig-Session. The change applies and the
 // preference and its audit row record an explicit unattributed actor; a seat identity is recorded as before, and the
@@ -17,8 +15,7 @@ const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).reverse().forEach(fn => fn()));
 
 function fixture() {
-  const db = new Database(":memory:"); cleanup.push(() => db.close());
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb(); cleanup.push(() => db.close());
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id) VALUES ('a','rig','worker');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1');

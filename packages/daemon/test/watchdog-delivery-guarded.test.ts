@@ -31,6 +31,7 @@ import { WorkflowInstanceStore } from "../src/domain/workflow-instance-store.js"
 import { makeWorkflowKeepalivePolicy } from "../src/domain/policies/workflow-keepalive.js";
 import { makeIdleGateQitemPolicy } from "../src/domain/policies/idle-gate-qitem.js";
 import { runStuckSweep, createStuckSweepStatus } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -50,9 +51,8 @@ function frame(body: string): ComposerSnapshot {
 
 /** One draft-aware seat on a fake tmux whose only effect is recording what was pasted and submitted. */
 function fixture(saved?: Buffer) {
-  const db = new Database(saved ?? ":memory:");
+  const db = saved ? new Database(saved) : cloneAllMigrationsTestDb();
   if (!saved) {
-    migrate(db, ALL_MIGRATIONS);
     db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
       INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
       INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1');

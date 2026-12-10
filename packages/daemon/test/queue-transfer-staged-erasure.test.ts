@@ -20,13 +20,13 @@ import { transferSelection } from "../src/domain/queue-transfer-operation.js";
 import { AUTHORIZATION_KIND, RECEIPT_KIND, authorizationDigest, parseAuthorization, parseReceipt, rowsDigest } from "../src/domain/queue-transfer-records.js";
 import { replayTransfer } from "../src/domain/queue-transfer-recovery.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let source: Database.Database;
 let destination: Database.Database;
 beforeEach(() => {
-  source = new Database(":memory:");
-  destination = new Database(":memory:");
-  for (const db of [source, destination]) migrate(db, ALL_MIGRATIONS);
+  source = cloneAllMigrationsTestDb();
+  destination = cloneAllMigrationsTestDb();
   source.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
   destination.exec("INSERT INTO self_host_identity VALUES (1, 'target', 'minted', 'reconciled')");
   source.exec("INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body) VALUES ('qitem-live', '1', '1', 'a@old', 'b@old', 'pending', 'unrelated live work')");

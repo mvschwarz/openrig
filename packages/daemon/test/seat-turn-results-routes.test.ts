@@ -9,17 +9,15 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { healthRoutes } from "../src/routes/health.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: ReturnType<typeof createFullTestDb>;
 afterEach(() => db.close());
 
 function fixture(withOwner = true, home = "/local-instance") {
-  db = createFullTestDb();
   // The queue's periodic sweep reconciles owed notices, so the fixture carries every migration.
-  migrate(db, ALL_MIGRATIONS);
+  db = createAllMigrationsTestDb();
   const rigs = new RigRepository(db);
   const sessions = new SessionRegistry(db);
   const eventBus = new EventBus(db);
