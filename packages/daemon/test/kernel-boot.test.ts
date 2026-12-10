@@ -28,6 +28,7 @@ import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import Database from "better-sqlite3";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
 import type { SessionRegistry } from "../src/domain/session-registry.js";
@@ -169,7 +170,7 @@ describe("kernel variant persistence", () => {
     ["unavailable", "ok", "rig-codex-only.yaml"],
   ] as const)("keeps the %s/%s selection after reopening the database", async (claudeCode, codex, variant) => {
     const dbPath = join(tmpSpecsDir, "kernel.db");
-    let db = new Database(dbPath);
+    let db = createDb(dbPath);
     try {
       migrate(db, ALL_MIGRATIONS);
       let rigRepo = new RigRepository(db);
@@ -190,7 +191,7 @@ describe("kernel variant persistence", () => {
       tracker.stop();
       expect(rigRepo.getKernelVariantFromBootstrap(rigId, tmpSpecsDir)).toBe(variant);
       db.close();
-      db = new Database(dbPath);
+      db = createDb(dbPath);
       rigRepo = new RigRepository(db);
       const probe = vi.fn(async () => ({ claudeCode: "unavailable", codex: "unavailable" } as const));
       const restarted = await bootKernelIfNeeded(makeBaseDeps({ rigRepo, probeRuntimes: probe }, tmpSpecsDir));
