@@ -86,10 +86,9 @@ async function consumeWatch(body: ReadableStream<Uint8Array>, json: boolean): Pr
   let buffer = "";
 
   const consumeLines = (flush: boolean): void => {
-    const lines = buffer.split("\n");
+    const lines = buffer.split(/\r\n|[\r\n]/);
     buffer = flush ? "" : (lines.pop() ?? "");
-    for (const rawLine of lines) {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    for (const line of lines) {
       if (line.startsWith("data:")) printWatchData(line.slice(5).trim(), json);
     }
   };
