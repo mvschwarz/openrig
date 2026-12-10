@@ -6,7 +6,7 @@ import path from "node:path";
 import { version } from "vitest/node";
 import { hashedConfig } from "./history.mjs";
 import { compareReports, coordinates, fingerprintFor, inventoryOf, loadPlan, measurePilotRun,
-  preparePlan, requirePilot, sameFiles, sha256, shardEvidence, verifyEvidence } from "./pilot-contract.mjs";
+  pilotVitestVersion, preparePlan, requirePilot, sameFiles, sha256, shardEvidence, verifyEvidence } from "./pilot-contract.mjs";
 
 const root = realpathSync("packages/daemon");
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" });
@@ -14,7 +14,8 @@ const json = (filename) => JSON.parse(readFileSync(filename, "utf8"));
 const format = (data) => `${JSON.stringify(data)}\n`;
 
 async function runner() {
-  requirePilot(process.platform === "linux" && process.arch === "x64" && version === "5.1.2", "unsupported pilot runner or Vitest version");
+  requirePilot(process.platform === "linux" && process.arch === "x64" && version === pilotVitestVersion,
+    "unsupported pilot runner or Vitest version");
   const os = readFileSync("/etc/os-release", "utf8");
   const release = os.match(/^VERSION_ID="?(\d+\.\d+)"?$/m)?.[1];
   const image = process.env.ImageVersion;

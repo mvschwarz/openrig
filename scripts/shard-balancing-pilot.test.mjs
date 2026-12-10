@@ -55,7 +55,12 @@ test("separate pilot is explicitly triggered and the normal workflow does not ca
   assert.ok(pilot.on.pull_request.paths.includes("scripts/shard-balancing/**"));
   assert.doesNotMatch(pilot.on.pull_request.paths.join(" "), /packages\/daemon\/test/);
   assert.equal(pilot.jobs.smoke.if, "${{ github.event_name == 'pull_request' }}");
+  const smoke = pilot.jobs.smoke.steps.map((step) => step.run ?? "").join("\n");
+  assert.match(smoke, /node --test scripts\/shard-balancing-pilot\.test\.mjs/);
+  assert.doesNotMatch(smoke, /pilot\.mjs prepare/);
   assert.equal(pilot.jobs.plan.if, "${{ github.event_name != 'pull_request' }}");
+  assert.equal(pilot.jobs.plan.name, "daemon-shard-pilot-plan");
+  assert.match(pilot.jobs.plan.steps.find((step) => step.id === "plan").run, /pilot\.mjs prepare/);
   assert.deepEqual(pilot.on.workflow_dispatch.inputs.mode.options, ["native", "weighted"]);
   assert.deepEqual(pilot.permissions, { contents: "read" });
   assert.deepEqual(pilot.jobs.shards.needs, "plan");
@@ -83,6 +88,9 @@ test("measured times include planning, queueing and aggregation without acceptin
   assert.equal(result.spreadSeconds, 22);
   assert.equal(result.runnerMinutes, 380 / 60);
   assert.equal(result.roundedRunnerMinutes, 11);
+  const renamed = { ...jobs[0], name: "daemon-shard-pilot-plan" };
+  assert.deepEqual(measurePilotRun(ids, run, [renamed, ...jobs.slice(1)]), result);
+  assert.throws(() => measurePilotRun(ids, run, [renamed, ...jobs]), /missing or unsuccessful/);
   const smoke = { ...job("daemon-shard-pilot-smoke", 1, 1), status: "completed", conclusion: "skipped" };
   assert.deepEqual(measurePilotRun(ids, run, [smoke, ...jobs]), result);
   assert.throws(() => measurePilotRun(ids, run, [smoke, ...jobs, smoke]), /unexpected PR-only smoke/);
@@ -100,6 +108,20 @@ function execBefore(deadline, args, options = {}) {
 
 test("the fixture subprocess deadline stops a stalled child", () => {
   assert.throws(() => execBefore(performance.now() + 250, ["-e", "setInterval(() => {}, 1000)"]), { code: "ETIMEDOUT" });
+});
+
+test("real daemon discovery falls back without a timed runner or GitHub run identity", () => {
+  const root = realpathSync(path.join(repo, "packages/daemon"));
+  const vitest = path.join(repo, "node_modules/vitest/vitest.mjs");
+  const discovered = inventoryOf(JSON.parse(execBefore(performance.now() + 30_000, [vitest, "list", "--filesOnly", "--json"], {
+    cwd: root, encoding: "utf8", env: { ...process.env, CI: "true", GITHUB_RUN_ATTEMPT: "2", VITEST_MAX_WORKERS: "2" },
+  })), root);
+  // These are fixture values, not production worker or Actions metadata.
+  const plan = preparePlan({ ids, requested: "weighted", files: discovered, fingerprint, workers: 2, snapshot: null, historyDigest: null });
+  assert.equal(plan.requested, "weighted");
+  assert.equal(plan.effective, "native");
+  assert.equal(plan.reason, "missing-history-snapshot");
+  assert.deepEqual(plan.shards, nativeShards(discovered));
 });
 
 const fixtureTimeout = 60_000;

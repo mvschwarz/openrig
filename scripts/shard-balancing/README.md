@@ -1,6 +1,6 @@
 # Daemon shard-balancing pilot
 
-The ordinary workflow still uses Vitest's native SHA-1 split and the required `daemon-ubuntu` check is unchanged. The separate [`Daemon shard pilot`](../../.github/workflows/daemon-shard-pilot.yml) runs the timed comparison only on explicit request. PRs touching its machinery run a small Ubuntu fixture for both arms instead of a timed run. It does not download other runs or need cross-run credentials in CI.
+The ordinary workflow still uses Vitest's native SHA-1 split and the required `daemon-ubuntu` check is unchanged. The separate [`Daemon shard pilot`](../../.github/workflows/daemon-shard-pilot.yml) runs the timed comparison only on explicit request. PRs touching its machinery exercise both arms with a small Vitest fixture and check real discovery and the native fallback using synthetic run metadata. The timed experiment's toolchain, worker count and attempt checks do not apply to PR smoke runs. Neither path downloads other runs or needs cross-run credentials in CI.
 
 ## Collect and evaluate
 

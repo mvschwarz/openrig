@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { daemonProject, nativeShards, shardCount, weightedPlan } from "./model.mjs";
 
+export const pilotVitestVersion = "5.1.2";
 export const requirePilot = (condition, message) => { if (!condition) throw Error(message); };
 export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const sameFiles = (a, b) => JSON.stringify(a.toSorted()) === JSON.stringify(b.toSorted());
@@ -137,7 +138,9 @@ export function measurePilotRun(plan, run, jobs) {
   requirePilot(String(run.id) === plan.runId && run.head_sha === plan.commit && run.run_attempt === 1 &&
     run.name === "Daemon shard pilot" && run.conclusion === "success", "not a matching successful pilot run");
   const shardNames = Array.from({ length: shardCount }, (_, i) => `daemon-shard-pilot (shard ${i + 1}/${shardCount})`);
-  const expected = ["plan", ...shardNames, "daemon-shard-pilot-results"];
+  // The first hosted pair used the old display name, so keep it replayable.
+  const planner = jobs.some((j) => j.name === "daemon-shard-pilot-plan") ? "daemon-shard-pilot-plan" : "plan";
+  const expected = [planner, ...shardNames, "daemon-shard-pilot-results"];
   const smoke = jobs.filter((j) => j.name === "daemon-shard-pilot-smoke");
   requirePilot(smoke.length <= 1 && smoke.every((j) => j.status === "completed" && j.conclusion === "skipped" && j.run_attempt === 1),
     "unexpected PR-only smoke execution during timed pilot");

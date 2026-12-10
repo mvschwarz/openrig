@@ -1,12 +1,11 @@
 import { realpathSync } from "node:fs";
-import { BaseSequencer, version } from "vitest/node";
+import { BaseSequencer } from "vitest/node";
 import { shardCount } from "./model.mjs";
 import { coordinates, inventoryOf, loadPlan, requirePilot, validatePlan } from "./pilot-contract.mjs";
 
 // Leave native sorting / groupOrder and all test-runner settings untouched.
 export class PilotSequencer extends BaseSequencer {
   async shard(specs) {
-    requirePilot(version === "5.1.2", "unsupported pilot Vitest version");
     const ids = coordinates(process.env);
     const plan = loadPlan(process.env.PILOT_PLAN_PATH, process.env.PILOT_PLAN_SHA256, ids);
     const { index, count } = this.ctx.config.shard;

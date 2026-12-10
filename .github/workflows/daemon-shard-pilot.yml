@@ -42,20 +42,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Exercise both six-shard arms with real Vitest fixtures
+      # Test discovery and fallback without the timed runner's provenance gate.
+      - name: Exercise both six-shard arms, discovery and native fallback
         run: node --test scripts/shard-balancing-pilot.test.mjs
-      - name: Verify discovery and a whole-run fallback on this Ubuntu environment
-        env:
-          PILOT_MODE: weighted
-        run: |
-          set -euo pipefail
-          (cd packages/daemon && ../../node_modules/.bin/vitest list --filesOnly --json) > "$RUNNER_TEMP/daemon-files.json"
-          node scripts/shard-balancing/pilot.mjs prepare "$RUNNER_TEMP/daemon-files.json" \
-            "$RUNNER_TEMP/no-snapshot.json" > "$RUNNER_TEMP/daemon-pilot-smoke.json"
-          jq -e '.requested == "weighted" and .effective == "native" and .reason == "missing-history-snapshot"' \
-            "$RUNNER_TEMP/daemon-pilot-smoke.json"
 
   plan:
+    name: daemon-shard-pilot-plan
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
