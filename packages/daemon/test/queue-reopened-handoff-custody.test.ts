@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { deriveCrossHostSuccessorId, QueueRepository } from "../src/domain/queue-repository.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("custody diagnostics after reopening an atomic handoff", () => {
   let db: Database.Database;
@@ -16,8 +14,7 @@ describe("custody diagnostics after reopening an atomic handoff", () => {
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true });
     repo.attachOutbox(new OutboxHandler(db));

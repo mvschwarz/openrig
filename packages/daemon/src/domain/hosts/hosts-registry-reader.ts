@@ -52,8 +52,14 @@ export interface HttpHostEntry {
   /** A private file of extra request headers for this host only (`Name: value` lines, such as an access gateway's
    *  service token), read at call time and sent on every request to `url`, never to another origin. */
   headers_file?: string;
+  /** Not a hosts.yaml field: a reverse host projected as http (registryVia) names the only headers its channel carries from
+   *  headers_file, so another name in that file is left out with a warning when read, rather than dropped on the way unsaid
+   *  (readHostHeaders). */
+  headers_carried?: readonly string[];
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
   notes?: string;
 }
 
@@ -69,10 +75,29 @@ export interface PullReceiverEntry {
 }
 
 /** Any entry hosts.yaml holds: a transport entry or an address-less pull receiver. */
-export type RegistryEntry = HostEntry | PullReceiverEntry;
+export type RegistryEntry = HostEntry | PullReceiverEntry | ReverseHostEntry;
+
+/** A machine with no route in that dials THIS daemon and holds a channel (reverse-channel.ts). Never called, so no address. Its
+ *  bearer is the pairing token: what the machine presents when it dials, and what this daemon sends with each request over the
+ *  channel. Kept out of `hosts`, as pull receivers are, so no transport consumer ever sees an entry it cannot call; reverse-channel.ts
+ *  projects them in at their reserved address. The CLI's twin (packages/cli/src/host-registry.ts) holds the same shape. */
+export interface ReverseHostEntry {
+  id: string;
+  hostId?: string;
+  transport: "reverse";
+  bearer_env?: string;
+  bearer_file?: string;
+  /** Extra request headers for what this home sends it over the channel (a door's Openrig-Door-Pass), read per request. */
+  headers_file?: string;
+  /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
+  typing_off?: string[];
+  notes?: string;
+}
 
 export interface HostRegistry {
   hosts: HostEntry[];
+  /** `transport: reverse` entries, in file order. */
+  reverseHosts?: ReverseHostEntry[];
   /** #3269: address-less `queue_delivery: pull` entries, in file order. Kept out of `hosts` so no
    *  transport consumer ever sees an entry it cannot call. The validator always sets it; optional so
    *  a registry literal of transport entries alone still type-checks. */
@@ -144,6 +169,17 @@ function registryFileMissing(path: string): boolean {
   }
 }
 
+/** typing_off: the seats on that machine whose input this daemon's relay doesn't send, as that machine names them
+ *  (`member@rig`). An operator's choice for this relay only: that machine isn't told and doesn't enforce it. */
+function typingOffList(entry: Record<string, unknown>, prefix: string): { ok: true; value?: string[] } | { ok: false; error: string } {
+  const raw = entry["typing_off"];
+  if (raw === undefined) return { ok: true };
+  if (!Array.isArray(raw) || raw.some((s) => typeof s !== "string" || s.trim() === "")) {
+    return { ok: false, error: `${prefix}.typing_off: must be a list of that machine's seat names (member@rig)` };
+  }
+  return { ok: true, value: [...new Set((raw as string[]).map((s) => s.trim()))] };
+}
+
 export function validateHostRegistry(parsed: unknown, sourcePath: string): HostRegistryLoadResult {
   if (parsed === null || typeof parsed !== "object") {
     return { ok: false, error: `host registry at ${sourcePath} must be a YAML object with a 'hosts' array` };
@@ -157,6 +193,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
   const seenIds = new Set<string>();
   const validated: HostEntry[] = [];
   const pullReceivers: PullReceiverEntry[] = [];
+  const reverseHosts: ReverseHostEntry[] = [];
   for (let i = 0; i < hosts.length; i++) {
     const raw = hosts[i];
     const prefix = `host registry at ${sourcePath}: hosts[${i}]`;
@@ -195,7 +232,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
     }
     const transport = entry["transport"];
     const isPullReceiver = transport === undefined && queueDelivery === "pull";
-    if (!isPullReceiver && (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport))) {
+    const isReverse = transport === "reverse";
+    if (!isPullReceiver && !isReverse && (typeof transport !== "string" || !KNOWN_TRANSPORTS.has(transport))) {
       return {
         ok: false,
         error: `${prefix}.transport: must be one of ${[...KNOWN_TRANSPORTS].sort().join(", ")} (got ${JSON.stringify(transport)})${transport === undefined ? "; a host that receives queue rows by pull has no transport and sets queue_delivery: pull instead" : ""}`,
@@ -226,6 +264,41 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
     }
 
+    if (isReverse) {
+      // Never called, so no address; exactly one bearer, the pairing token it presents when it dials in.
+      for (const key of ["target", "url", "user", "queue_delivery", "queue_pull", "queue_pull_as"] as const) {
+        if (entry[key] !== undefined) {
+          return { ok: false, error: `${prefix}.${key}: a reverse host dials this daemon and is never called, so it takes no ${key}` };
+        }
+      }
+      const bearerEnv = entry["bearer_env"];
+      const bearerFile = entry["bearer_file"];
+      if ((bearerEnv === undefined) === (bearerFile === undefined)) {
+        return { ok: false, error: `${prefix}: a reverse host needs exactly one of bearer_env or bearer_file (the credential it presents when it dials in)` };
+      }
+      const value = bearerEnv ?? bearerFile;
+      if (typeof value !== "string" || value.trim() === "") {
+        return { ok: false, error: `${prefix}.${bearerEnv !== undefined ? "bearer_env" : "bearer_file"}: must be a non-empty string` };
+      }
+      // Extra headers for the requests this home sends it over its channel (a door in front of that machine's daemon, which admits a
+      // request carrying its Openrig-Door-Pass): the file is read per request, as for an http host; never an address.
+      const reverseHeadersFile = entry["headers_file"];
+      if (reverseHeadersFile !== undefined && (typeof reverseHeadersFile !== "string" || reverseHeadersFile.trim() === "")) {
+        return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
+      }
+      const reverseTypingOff = typingOffList(entry, prefix);
+      if (!reverseTypingOff.ok) return reverseTypingOff;
+      reverseHosts.push({
+        id,
+        ...(hostId !== undefined ? { hostId: hostId as string } : {}),
+        transport: "reverse",
+        ...(bearerEnv !== undefined ? { bearer_env: bearerEnv as string } : { bearer_file: bearerFile as string }),
+        ...(reverseHeadersFile !== undefined ? { headers_file: reverseHeadersFile as string } : {}),
+        ...(reverseTypingOff.value ? { typing_off: reverseTypingOff.value } : {}),
+        ...(notes !== undefined ? { notes: notes as string } : {}),
+      });
+      continue;
+    }
     if (isPullReceiver) {
       for (const key of PULL_RECEIVER_ADDRESS_FIELDS) {
         if (entry[key] !== undefined) {
@@ -319,6 +392,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (headersFile !== undefined && (typeof headersFile !== "string" || headersFile.trim() === "")) {
         return { ok: false, error: `${prefix}.headers_file: must be a non-empty file path` };
       }
+      const typingOff = typingOffList(entry, prefix);
+      if (!typingOff.ok) return typingOff;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -327,12 +402,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(hasEnv ? { bearer_env: bearerEnv as string } : {}),
         ...(hasFile ? { bearer_file: bearerFile as string } : {}),
         ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
+        ...(typingOff.value ? { typing_off: typingOff.value } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     }
   }
-  return { ok: true, registry: { hosts: validated, pullReceivers } };
+  return { ok: true, registry: { hosts: validated, pullReceivers, ...(reverseHosts.length > 0 ? { reverseHosts } : {}) } };
 }
 
 /** Resolve a host id for placement. Unknown id names the requested id and
@@ -371,9 +447,15 @@ export function isPullReceiverEntry(entry: RegistryEntry): entry is PullReceiver
   return !("transport" in entry);
 }
 
+/** True for a `transport: reverse` entry. */
+export function isReverseEntry(entry: RegistryEntry): entry is ReverseHostEntry {
+  return "transport" in entry && entry.transport === "reverse";
+}
+
 /** #3269: every entry in the order a rewrite writes it back: transport entries, then pull receivers. */
 export function allRegistryEntries(registry: HostRegistry): RegistryEntry[] {
-  return [...registry.hosts, ...(registry.pullReceivers ?? [])];
+  // Reverse entries too, so a rewrite (`rig host add/edit/remove`) keeps them and an id they hold is taken.
+  return [...registry.hosts, ...(registry.pullReceivers ?? []), ...(registry.reverseHosts ?? [])];
 }
 
 /** #3269: the registry entry a queue destination host token names when that host receives queue rows by pull.
@@ -387,7 +469,7 @@ export function resolvePullReceiver(
   // so a token that names an ordinary entry stays that entry's and is never staged for a pull.
   const all = allRegistryEntries(registry);
   const match = all.find((e) => e.id === token) ?? all.find((e) => e.hostId === token);
-  if (!match || match.queue_delivery !== "pull") return null;
+  if (!match || isReverseEntry(match) || match.queue_delivery !== "pull") return null;
   return { id: match.id, ...(match.hostId !== undefined ? { hostId: match.hostId } : {}), entry: match };
 }
 

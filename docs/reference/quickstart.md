@@ -12,14 +12,14 @@ In your project folder, add OpenRig's `rigs` skill to the agent you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.29/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.29` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.31` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
@@ -54,7 +54,7 @@ it, and it asks before installing anything on your system. It finishes when you'
 ## What you need
 
 - macOS or Linux. On Windows, use WSL2 ([one person's working setup](getting-started.md#wsl2-a-reported-working-setup)).
-- Node.js 22 or 24 (on Apple silicon, Node.js 22) and tmux.
+- Node.js 22 (22.14.0 or newer) or 24, and tmux. Use Node.js 22 on Apple silicon.
 - Claude Code or Codex, signed in. One is enough to start.
 
 If `node --version` does not show a supported version, first check your existing Node installation and PATH.
@@ -120,7 +120,8 @@ changing the setup choice does not replace them. An `OPENRIG_PROVIDER_SELECTED` 
 takes precedence over the saved choice.
 
 **What starting OpenRig changes, for the coding agents you use** (paths are the usual defaults):
-- **For Codex:** hooks and trust in `~/.codex/config.toml`, when OpenRig or a Codex agent starts.
+- **For Codex:** trust in `~/.codex/config.toml`, and hooks there too, or in `~/.codex/hooks.json` when that file exists
+  and your own hooks aren't only in `config.toml`, when OpenRig or a Codex agent starts.
 - **For Claude Code:** workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
   launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
   already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line in

@@ -387,6 +387,61 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(calls.find((call) => call.path === "/api/watchdog/register")).toBeUndefined();
   });
 
+  it("registers a count and a floor threshold without a spec, and says who should register them", async () => {
+    for (const [flag, value, body, yaml] of [
+      ["--threshold-compactions", "3", { thresholdCompactions: 3 }, "threshold_compactions: 3"],
+      ["--threshold-floor-tokens", "60000", { thresholdFloorTokens: 60000 }, "threshold_floor_tokens: 60000"],
+    ] as const) {
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ watchdogDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "watchdog", "register", "--policy", "context-usage-threshold", "--target-session", "alice@rig",
+        flag, value, "--interval-seconds", "60", "--registered-by", "ops@kernel", "--json"]);
+      const request = calls.find((call) => call.path === "/api/watchdog/register");
+      expect(request?.body).toMatchObject({ policy: "context-usage-threshold", targetSession: "alice@rig", thresholdBytes: undefined, ...body });
+      expect((request?.body as { specYaml: string }).specYaml).toContain(yaml);
+    }
+    const { deps } = makeDeps();
+    const register = createProgram({ watchdogDeps: deps }).commands.find((c) => c.name() === "watchdog")?.commands.find((c) => c.name() === "register");
+    const help = register?.helpInformation() ?? "";
+    expect(help).toContain("--threshold-compactions");
+    expect(help).toContain("--threshold-floor-tokens");
+    let text = "";
+    register?.configureOutput({ writeOut: (str) => { text += str; } });
+    register?.outputHelp();
+    expect(text).toMatch(/Register it from the owner or orchestrator\s+seat/);
+    expect(text).toMatch(/once per occupant/);
+    // The continuity action and the notice are both: the action runs first, then the notice is sent (not one or the other).
+    expect(text).toMatch(/sends a notice and, if the spec\s+declares a continuity_action, runs that first/);
+    expect(text).not.toMatch(/notice \(or the spec/);
+    expect(text).toMatch(/adopted or attached without a recorded OpenRig launch/);
+  });
+
+  it.each([
+    [["--threshold-compactions", "3", "--threshold-floor-tokens", "1000"]],
+    [["--threshold-compactions", "3", "--threshold-tokens", "1000"]],
+    [["--threshold-floor-tokens", "1000", "--threshold-percent", "50"]],
+    [["--threshold-compactions", "0"]],
+    [["--threshold-compactions", "1.5"]],
+    [["--threshold-compactions", "abc"]],
+    [["--threshold-floor-tokens", "-5"]],
+    [["--threshold-floor-tokens", String(2 ** 60)]],
+  ])("rejects %j before calling the daemon", async (flags) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await program.parseAsync(["node", "rig", "watchdog", "register", "--policy", "context-usage-threshold", "--target-session", "alice@rig",
+        ...flags, "--interval-seconds", "60", "--registered-by", "ops@kernel"]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+    expect(calls.find((call) => call.path === "/api/watchdog/register")).toBeUndefined();
+  });
+
   it("teaches conservative calibration and the margin rationale in register help", () => {
     const { deps } = makeDeps();
     const program = createProgram({ watchdogDeps: deps });
@@ -398,14 +453,84 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(help).toMatch(/margin.*protection/i);
   });
 
-  it("list GETs /api/watchdog/list", async () => {
+  it("list asks the daemon for active jobs by default", async () => {
     const { deps, calls } = makeDeps({
-      routes: { "GET /api/watchdog/list": { status: 200, data: [] } },
+      routes: { "GET /api/watchdog/list?state=active": { status: 200, data: { jobs: [], nextAfter: null } } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();
     await program.parseAsync(["node", "rig", "watchdog", "list", "--json"]);
-    expect(calls.find((c) => c.path === "/api/watchdog/list")).toBeDefined();
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?state=active"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([]);
+  });
+
+  it("list --state and --target are sent to the daemon, and only its matching jobs are shown", async () => {
+    const job = { jobId: "stopped-job", policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m",
+      targetSession: "worker@rig", intervalSeconds: 60, state: "stopped" };
+    const { deps, calls } = makeDeps({
+      routes: { "GET /api/watchdog/list?state=stopped%2Cterminal&target=worker%40rig": { status: 200, data: { jobs: [job], nextAfter: null } } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped,terminal", "--target", "worker@rig", "--full", "--json"]);
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?state=stopped%2Cterminal&target=worker%40rig"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([job]);
+  });
+
+  it("list --all --target asks for that target in every state", async () => {
+    const { deps, calls } = makeDeps({
+      routes: { "GET /api/watchdog/list?target=worker%40rig": { status: 200, data: { jobs: [], nextAfter: null } } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--all", "--target", "worker@rig", "--json"]);
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?target=worker%40rig"]);
+  });
+
+  it("list filters an older daemon's complete array the same way", async () => {
+    const base = { policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m", intervalSeconds: 60 };
+    const jobs = [
+      { ...base, jobId: "a", targetSession: "worker@rig", state: "stopped" },
+      { ...base, jobId: "b", targetSession: "other@rig", state: "stopped" },
+      { ...base, jobId: "c", targetSession: "worker@rig", state: "active" },
+    ];
+    const { deps } = makeDeps({
+      // A daemon from before filtering ignores the query and sends the complete array.
+      routes: { "GET /api/watchdog/list?state=stopped&target=worker%40rig": { status: 200, data: jobs } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stopped", "--target", "worker@rig", "--full", "--json"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual([jobs[0]]);
+  });
+
+  it("list --state with a misspelt state gives the daemon's own answer without asking, so an older daemon can't show an empty list", async () => {
+    const { deps, calls } = makeDeps({
+      // An older daemon would ignore the query and send every job, which a misspelt state would then filter to nothing.
+      routes: { "GET /api/watchdog/list?state=stoppd": { status: 200, data: [{ jobId: "a", state: "stopped" }] } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", "stoppd,active", "--json"]);
+    expect(calls).toEqual([]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual(
+      { error: "state_invalid", message: "state must be one of active, stopped or terminal", states: ["stoppd"] });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("list --state with an empty selection filters no state, as the daemon does", async () => {
+    const base = { policy: "periodic-reminder", specYaml: "policy: periodic-reminder\nmessage: m", intervalSeconds: 60, targetSession: "worker@rig" };
+    const jobs = [{ ...base, jobId: "a", state: "stopped" }, { ...base, jobId: "c", state: "active" }];
+    const { deps, calls } = makeDeps({
+      // An older daemon's complete array: nothing is filtered out here.
+      routes: { "GET /api/watchdog/list?state=%2C": { status: 200, data: jobs } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--state", ",", "--full", "--json"]);
+    expect(calls.map((c) => c.path)).toEqual(["/api/watchdog/list?state=%2C"]);
+    expect(JSON.parse(logs.at(-1)!)).toEqual(jobs);
+    expect(process.exitCode).toBeUndefined();
   });
 
   it("list defaults to at most 100 active compact jobs", async () => {
@@ -429,7 +554,8 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
       state: "stopped",
     });
     const { deps } = makeDeps({
-      routes: { "GET /api/watchdog/list": { status: 200, data: jobs } },
+      // An older daemon's complete array, so the stopped job is filtered here.
+      routes: { "GET /api/watchdog/list?state=active": { status: 200, data: jobs } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();
@@ -460,7 +586,7 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     const job = { jobId: "bad-job", policy: "periodic-reminder", specYaml: "- not\n- a mapping\n", targetSession: "worker@rig",
       intervalSeconds: 60, state: "active" };
     const { deps } = makeDeps({
-      routes: { "GET /api/watchdog/list": { status: 200, data: [{ ...job, invalid }, { ...job, jobId: "good-job" }] } },
+      routes: { "GET /api/watchdog/list?state=active": { status: 200, data: { jobs: [{ ...job, invalid }, { ...job, jobId: "good-job" }], nextAfter: null } } },
     });
     const program = createProgram({ watchdogDeps: deps });
     program.exitOverride();

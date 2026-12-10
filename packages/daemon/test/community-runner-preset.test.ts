@@ -296,6 +296,6 @@ describe("a runner preset's launch record", () => {
 
   it("keeps a plain launch_result preset as today: it starts, with the identity unavailable", async () => {
     expect(await launcher(BASE + "launch_result: true\n", false).launchHarness(binding, { name: "w@r" }))
-      .toEqual({ ok: true, warnings: [expect.stringContaining("launch identity is unavailable")] });
+      .toEqual({ ok: true, warnings: [expect.stringContaining("launch identity is unavailable")], launchResultFile: expect.stringMatching(/\.json$/) });
   });
 });

@@ -15,6 +15,7 @@ export interface NodeBinding extends Binding {
   /** #3766: with a kept pane's `claudeExecutable` (a resolved file), the installation's launcher carried forward from the
    *  running Claude: its launch record, or a reconstruction from its command line and PATH. */
   claudeLauncher?: { path: string; how: string; reconstructed: boolean };
+  claudeScript?: string;
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
   /** Resolved startup selection for the launch, when it can differ from the saved seat. */
   claudeActivitySelected?: boolean;
@@ -23,6 +24,8 @@ export interface NodeBinding extends Binding {
   /** Claude-only, session-scoped Advisor model. */
   advisor?: string;
   codexConfigProfile?: string;
+  /** Shared by all guidance writes and configuration reads belonging to this launch. */
+  codexGuidance?: import("./codex-guidance-budget.js").CodexGuidanceObservation;
   /** #875: the file this launch merges its managed guidance blocks into, chosen once at a fresh launch
    *  (`guidanceFileFor`) or carried from a restore's saved startup context. Null means the rule's file in `cwd`;
    *  undefined means not chosen yet. */
@@ -59,6 +62,13 @@ export interface NodeBinding extends Binding {
   /** Slice 16: a successor staged beside the seat's current occupant on another runtime. That occupant stays the
    *  bound one until the runtime switch commits. */
   runtimeSwitchFrom?: { runtime: string; session: string; pane: string; generation: string };
+  /** A Claude successor's own switch steps (its identity read, the switch's confirmation, its queue reads when it takes
+   *  over), as allow rules in its launch's settings, so a seat in Manual doesn't stop at them. Only the Claude adapter reads it. */
+  runtimeSwitchAllow?: readonly string[];
+  /** The canonical Claude occupant that stays bound while a native fork starts beside it. */
+  claudeForkFrom?: { session: string; pane: string; generation: string };
+  /** A transient fork binding has its own launch evidence until the canonical binding commits. */
+  stagedClaudeFork?: true;
   /** OPR.0.7.0.13: where this seat's skills go, its own storage outside the project (the plugin there is already on the
    *  seat's CLAUDE_CODE_PLUGIN_DIRS). Absent = the project, as before. Only the Claude adapter reads it. */
   seatSkillsRoot?: string;
@@ -162,10 +172,15 @@ export type HarnessLaunchResult = {
    *  command's send succeeded, "uncertain" when typing began and the send then failed. Never proof of the model that runs. */
   modelInput?: { model: string; dispatch: "confirmed" | "uncertain" } } & (
   | { ok: true; resumeToken?: string; resumeType?: string; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation;
+    /** The fork reopen showed Claude's current composer for the exact launched conversation. */
+    claudeReopenReady?: true;
     /** Where resumeToken came from, when not a pane scrape: a community harness's launcher reported it. */
     resumeProvenance?: "launcher" | "passed";
     /** Launch notes for the person, such as a community harness whose launch identity is unavailable. */
     warnings?: string[];
+    /** A community launch whose launcher hadn't written its result within the launch wait: that attempt's result file,
+     *  kept with the session so a later refresh can read a late record (#4551). */
+    launchResultFile?: string;
     launchedProcess?: import("./native-process-lineage.js").ClaudeLaunchedProcess;
     /** Claude: the executable the launch ran (a managed launch's frozen one, or a classic continuation's verified launch
      *  path) and whether it is a #! script (#2341), which a later proof of that launch needs as readiness has it (the
@@ -183,8 +198,17 @@ export type HarnessLaunchResult = {
   // conversation doesn't exist; other `retry_fresh` failures (such as a pane back at its shell)
   // leave it unset.
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
+    /** Claude explicitly rejected the exact fork ID in this launch's output. */
+    claudeReopenRejected?: true;
+    /** The settings sent to a launch retained for attention; absent if native dispatch did not happen. */
+    appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation;
     /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
     warnings?: string[];
+    /** With `recovery: "attention_required"`: the conversation identity the launch captured before it failed (a fresh or
+     *  forked thread whose composer could not be verified). The live conversation keeps running, so its identity is
+     *  recorded for resume and inspection. */
+    resumeToken?: string;
+    resumeType?: string;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
     /** The native resume probe's code for the startup gate that stopped the launch (for example `hook_trust_gate`),
      *  when one did. Reporting only: it changes no recovery decision. */
@@ -287,6 +311,9 @@ export interface RuntimeAdapter {
    *  conversation (a restore or `rig up --existing`), which launches and can carry guidance as a fresh launch does. */
   guidanceFileFor?(binding: NodeBinding, opts?: { resuming?: boolean; resumingConversation?: boolean }): GuidanceChoice | Promise<GuidanceChoice>;
 
+  /** Compare the last complete guidance file this batch wrote against the runtime's effective byte limit.
+   * Undefined bytes means nothing was written; an unavailable limit can be reported without failing the write. */
+
   /** #3039: the guidance block ids the last launch in this tmux session sent as developer instructions, once (the record is
    *  cleared when read, and when a later projection carries guidance). Undefined when that launch sent none or the adapter doesn't carry any. */
   launchGuidanceSent?(tmuxSession: string): string[] | undefined;
@@ -322,6 +349,8 @@ export interface RuntimeAdapter {
       firstInputText?: string;
       /** The saved token's type, when known (a community harness resumes only its own `community:<name>` ids). */
       resumeType?: string;
+      /** Gather evidence for a recorded Claude fork during the normal resume. */
+      observeClaudeReopen?: boolean;
       /** Explicit selected-history startup rechecks identity at the adapter's actual input boundary. */
       beforeNativeDispatch?: () => boolean;
       /** A successor launched in a reused pane that still holds the retired occupant's output. */
@@ -332,6 +361,9 @@ export interface RuntimeAdapter {
   captureForkIdentity?(
     binding: NodeBinding, parentToken: string,
   ): Promise<{ resumeToken: string; resumeType: string } | null>;
+
+  /** Discard an abandoned fork's launch evidence, or adopt it at the committed binding. */
+  finishStagedClaudeFork?(staged: NodeBinding, committed?: NodeBinding): void;
 
   /** Check if the runtime harness is responsive and ready. `options.resumeToken` is the seat's recorded conversation,
    *  passed by a caller that holds the real binding (its pane) and has no launch to ask: the Claude adapter then

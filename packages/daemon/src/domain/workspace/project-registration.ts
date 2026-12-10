@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import { Document, isMap, isScalar, isSeq, parse as parseYaml, parseDocument, type YAMLMap, type YAMLSeq } from "yaml";
-import { validateCatalogRows } from "./project-catalog.js";
 import { projectManifestId } from "../bundle-carried-project.js";
 
 /**
@@ -198,11 +197,6 @@ export function registerBundleProject(input: ProjectRegistrationInput, opts: { p
     if (doc.errors.length > 0) {
       return { ...base, status: "conflict", detail: `${input.catalogPath} does not parse (${doc.errors[0]!.message}); nothing was changed. Fix the file, then install the bundle again` };
     }
-    try {
-      validateCatalogRows(input.catalogPath, doc.toJS()?.projects);
-    } catch (err) {
-      return { ...base, status: "conflict", detail: (err as Error).message };
-    }
   } else {
     // A workspace with no catalog resolves every rig to the workspace root. Keep that for the user's
     // own rigs: a default entry for the workspace root stays the one unclaimed entry beside the
@@ -229,7 +223,7 @@ export function registerBundleProject(input: ProjectRegistrationInput, opts: { p
     doc.set("projects", doc.createNode([]));
     projects = doc.get("projects");
   }
-  const entries = (projects as YAMLSeq).items.filter((item): item is YAMLMap => isMap(item));
+  const entries = (projects as YAMLSeq).items.filter((item): item is YAMLMap => isMap(item) && entryString(item, "id") !== "" && entryString(item, "root") !== "");
 
   const projectCanonical = canonical(projectRoot);
   const sameRoot = entries.find((entry) => {

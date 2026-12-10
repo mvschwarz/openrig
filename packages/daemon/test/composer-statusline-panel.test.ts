@@ -1,15 +1,13 @@
 import { readFileSync } from "node:fs";
-import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, classifyPaneActivity, inspectComposerInput } from "../src/domain/session-transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #2700: Claude draws two things outside its input box that the draft-aware guard did not recognize, so every idle read
 // was unknown and each wake was held as draft_input_unknown:
@@ -198,6 +196,54 @@ describe("Claude composer above the Remote Control indicator (F3)", () => {
   });
 });
 
+// F4: an idle Claude 2.1.314 seat on a fresh session of a claude.ai sign-in, with Remote Control's off-state hint right-
+// aligned on its own row under the mode footer. The prompt, closing rule, mode bar and hint rows are as captured from such
+// a seat on 2026-12-08; the label and the finished turn above the box are generic. Every draft-aware send to it held as
+// draft_input_unknown, and a wait for idle never ended.
+const F4_HINT = "control this session from your phone · /remote-control";
+const F4_PROMPT_ROW = 18;
+const F4_HINT_ROW = 21;
+const F4_ROWS = [...Array<string>(12).fill(""), "  Nothing has been assigned to me, so I haven't picked up any other work. Tell",
+  "  me what you'd like done.", "", "✻ Crunched for 11s · done 7:28 PM", "", `${"─".repeat(69)} lead@rig ─`, "❯ ", "─".repeat(80),
+  "  ⏵⏵ bypass permissions on (shift+tab to cycle)", `${" ".repeat(24)}${F4_HINT}`, "", ""];
+const F4: ComposerSnapshot = { screen: F4_ROWS.join("\n"), cursor: { x: 2, y: F4_PROMPT_ROW, width: 80, height: 24 }, inMode: false };
+
+describe("Claude composer above Remote Control's off-state hint (F4)", () => {
+  it("case 0: keeps the screen as described", () => {
+    expect(F4_ROWS).toHaveLength(24);
+    expect(F4_ROWS[F4_PROMPT_ROW]).toBe("❯ ");
+    expect(F4_ROWS[F4_HINT_ROW]).toBe(`${" ".repeat(24)}control this session from your phone · /remote-control`);
+  });
+
+  it.each(RUNTIMES)("reads the idle composer as empty, and the seat as idle (runtime %s)", runtime => {
+    expect(inspectComposerInput(F4, runtime)).toMatchObject({ state: "empty", rows: [""] });
+    expect(classifyPaneActivity(F4.screen, { runtime: "claude-code" })).toMatchObject({ state: "agent_idle" });
+  });
+
+  it.each(RUNTIMES)("reads a draft on the prompt row as its exact text (runtime %s)", runtime => {
+    const draft = edit(F4, rows => { rows[F4_PROMPT_ROW] = "❯ preserve this draft"; }, { x: 2 + "preserve this draft".length });
+    expect(inspectComposerInput(draft, runtime)).toMatchObject({ state: "text", rows: ["preserve this draft"], cursorAtEnd: true });
+  });
+
+  it.each(RUNTIMES)("keeps a clipped, longer or selected hint, or one without the mode footer above, unrecognized (runtime %s)", runtime => {
+    // Edited: the hint row clipped as Claude clips a footer hint on a narrow pane, extended, drawn inverse (selected), and
+    // the mode bar above it replaced.
+    const nearMisses = [
+      edit(F4, rows => { rows[F4_HINT_ROW] = `${" ".repeat(10)}control this session from your phone · /remote-…`; }),
+      edit(F4, rows => { rows[F4_HINT_ROW] = `${" ".repeat(40)}control this session from your ph…`; }),
+      edit(F4, rows => { rows[F4_HINT_ROW] = `${" ".repeat(20)}${F4_HINT} now`; }),
+      edit(F4, rows => { rows[F4_HINT_ROW] = `${" ".repeat(24)}\x1b[7m${F4_HINT}\x1b[27m`; }),
+      edit(F4, rows => { rows[F4_HINT_ROW - 1] = "UNRECOGNIZED-FOOTER"; }),
+    ];
+    for (const nearMiss of nearMisses) {
+      expect(inspectComposerInput(nearMiss, runtime)).toMatchObject(unrecognized);
+    }
+    for (const nearMiss of nearMisses.slice(0, 3)) {
+      expect(classifyPaneActivity(nearMiss.screen, { runtime: "claude-code" })).toMatchObject({ state: "unknown" });
+    }
+  });
+});
+
 // Case 10, the #2605 banner and its near misses, the nested prompt and the warning-footer matrix, stays covered by
 // composer-input.test.ts and claude-warning-footer-readiness.test.ts; case 13, readSeatBeforePaste with a statusLine
 // (idle since #2798), by input-box-reading.test.ts. They run in the same focused command and are not repeated here.
@@ -270,8 +316,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 
 /** The draft-aware delivery path for one Claude seat whose composer reads come from `snapshot(body)`. */
 function delivery(snapshot: (body: string) => ComposerSnapshot) {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@test','%1');

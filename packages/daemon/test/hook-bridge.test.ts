@@ -10,6 +10,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { HOOK_BRIDGE_LIVE_BOUND_MS, HOOK_BRIDGE_TURN_BOUND_MS, HookBridge, UNATTRIBUTED_ACTOR, type HookBridgeEvent } from "../src/domain/hook-bridge.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("the hook bridge (slice 13)", () => {
   let db: Database.Database;
@@ -24,8 +25,7 @@ describe("the hook bridge (slice 13)", () => {
   const target = () => ({ nodeId, session, occupant, pane: "%1" });
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     const repo = new RigRepository(db);
     rigId = repo.createRig("team").id;
     nodeId = repo.addNode(rigId, "dev.impl", { runtime: "claude-code" }).id;

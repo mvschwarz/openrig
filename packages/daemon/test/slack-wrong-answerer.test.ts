@@ -1,10 +1,10 @@
 // Test-only: the real inbound router, queue ports, reply resolver and write contract over migrated SQLite, with two
 // registered people. Slack itself isn't involved; events are handed to the router as Slack would deliver them.
 import { afterEach, describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -36,7 +36,7 @@ afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
 
 async function fixture(kind: "pending" | "parked") {
   const home = mkdtempSync(join(tmpdir(), "wrong-answerer-"));
-  const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = createDb(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
   const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });

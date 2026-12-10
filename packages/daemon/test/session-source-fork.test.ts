@@ -455,7 +455,7 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
     } as unknown as Parameters<typeof CodexRuntimeAdapter>[0]["fsOps"];
   }
 
-  function makeCodexAdapter(captureThreadId?: string) {
+  function makeCodexAdapter(captureThreadId?: string, options: Partial<ConstructorParameters<typeof CodexRuntimeAdapter>[0]> = {}) {
     const tmux = {
       sendText: vi.fn(async () => ({ ok: true as const })),
       hasSession: vi.fn(async () => true),
@@ -481,6 +481,7 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
       ],
       readThreadIdByPid: (pid, identity) => (pid === 901 && identity && captureThreadId ? captureThreadId : undefined),
       sleep: async () => {},
+      ...options,
     });
     return { tmux, adapter };
   }
@@ -502,6 +503,29 @@ describe("CodexRuntimeAdapter.launchHarness fork branch", () => {
       expect(result.resumeToken).not.toBe("PARENT-THREAD-ABC");
       expect(result.resumeType).toBe("codex_id");
     }
+  });
+
+  it("keeps a captured fork's startup context pending when the Windows composer check fails", async () => {
+    const { tmux, adapter } = makeCodexAdapter("NEW-CODEX-THREAD-XYZ");
+    (tmux as { prepareWindowsCodexComposer?: unknown }).prepareWindowsCodexComposer = vi.fn(async () => ({ ok: false as const, message: "composer not ready" }));
+    const result = await adapter.launchHarness(makeBinding(), {
+      name: "dev-impl@test-rig",
+      forkSource: { kind: "native_id", value: "PARENT-THREAD-ABC" },
+    });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", resumeToken: "NEW-CODEX-THREAD-XYZ", forkIdentityPending: true });
+  });
+
+  it("keeps the launch's notes when a captured fork's Windows composer check fails", async () => {
+    const { tmux, adapter } = makeCodexAdapter("NEW-CODEX-THREAD-XYZ",
+      { verifyFilesystemPolicy: async () => ({ ok: true, verified: false, reason: "native read timed out" }) });
+    (tmux as { prepareWindowsCodexComposer?: unknown }).prepareWindowsCodexComposer = vi.fn(async () => ({ ok: false as const, message: "composer not ready" }));
+    const result = await adapter.launchHarness({ ...makeBinding(),
+      codexPermissions: { approval: "never", filesystem: { ":minimal": "read", [makeBinding().cwd]: "write" }, network_access: false } }, {
+      name: "dev-impl@test-rig",
+      forkSource: { kind: "native_id", value: "PARENT-THREAD-ABC" },
+    });
+    expect(result).toMatchObject({ ok: false, recovery: "attention_required", forkIdentityPending: true,
+      warnings: ["policy not verified: native read timed out"] });
   });
 
   it("refuses forkSource.kind=artifact_path", async () => {

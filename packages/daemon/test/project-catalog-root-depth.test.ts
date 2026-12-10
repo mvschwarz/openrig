@@ -49,11 +49,11 @@ function infer(cwd: string, warnings: string[] = []) {
 }
 
 describe("inferCatalogProject working-directory depth", () => {
-  it.each([{ id: '""', root: "." }, { id: "alpha", root: '""' }])("refuses an empty catalog identity or root: %j", (entry) => {
-    catalog(entry);
-    expect(() => readProjectCatalog(CATALOG)).toThrow(/id and root/);
-    catalog({ id: "alpha", root: "." });
-    expect(readProjectCatalog(CATALOG)).toEqual([{ id: "alpha", root: "." }]);
+  it.each([{ id: '""', root: "." }, { id: "alpha", root: '""' }])("skips an empty catalog identity or root: %j", (entry) => {
+    catalog(entry, { id: "valid", root: "." });
+    const warnings: string[] = [];
+    expect(readProjectCatalog(CATALOG, warnings)).toEqual([{ id: "valid", root: "." }]);
+    expect(warnings[0]).toMatch(/projects\[0\].*empty (id|root)/);
   });
 
   it("prefers a nested root over the filesystem root", () => {

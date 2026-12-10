@@ -76,14 +76,13 @@ describe("registerBundleProject", () => {
     expect(fs.readFileSync(path.join(projectsRoot, "openrig", "SPEC.md"), "utf-8")).toBe("# Contributing to OpenRig\n");
   });
 
-  it.each(['id: ""\n    root: ../code/myapp', 'id: myapp\n    root: ""'])("leaves a catalog with an empty project field untouched: %s", (row) => {
+  it.each(['id: ""\n    root: ../code/myapp', 'id: myapp\n    root: ""'])("preserves an unrelated incomplete entry when registering: %s", (row) => {
     fs.mkdirSync(workspace, { recursive: true });
     const text = `projects:\n  - ${row}\n`;
     fs.writeFileSync(catalogPath, text);
 
-    expect(register().status).toBe("conflict");
-    expect(fs.readFileSync(catalogPath, "utf8")).toBe(text);
-    expect(fs.existsSync(projectsRoot)).toBe(false);
+    expect(register().status).toBe("registered");
+    expect(entries()[0]).toEqual(parseYaml(text).projects[0]);
   });
 
   it("replaces the catalog in one step, leaving no temporary file beside it", () => {

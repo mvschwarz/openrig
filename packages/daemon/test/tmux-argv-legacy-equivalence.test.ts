@@ -51,8 +51,12 @@ function respond(cmd: string, failing: string[], composer = false): string {
       if (cmd.includes("#{window_panes}")) return `$7|4242|1700000000|%1|0|${SESSION}|1|1\n`;
       return cmd.includes("#{pid}") ? "$7|4242|1700000000\n" : cmd.includes("session_id") ? "$7\n" : cmd.includes("pane_pid") ? "4242\n" : "1\n";
     // tmux prints just the variable asked for, or every one when none is named.
-    case "show-environment": return cmd.endsWith(" OPENRIG_NODE_ID") ? "OPENRIG_NODE_ID=n1\n" : "OPENRIG_NODE_ID=n1\nCLAUDECODE=1\nHERDR_PANE_ID=p1\n";
-    case "new-session": case "source-file": case "start-server": return "%1\n";
+    case "show-environment":
+      if (cmd.includes(" -s ")) return 'WIN_PATH="C:\\\\x"; export WIN_PATH;\n';
+      return cmd.includes("WIN_PATH") ? "WIN_PATH=C:\\\\x\n" : cmd.endsWith(" OPENRIG_NODE_ID") ? "OPENRIG_NODE_ID=n1\n" : "OPENRIG_NODE_ID=n1\nCLAUDECODE=1\nHERDR_PANE_ID=p1\n";
+    // A probe's create reports its session id and creation time (#188).
+    case "new-session": return cmd.includes(" -P ") ? "$7 1700000000\n" : "%1\n";
+    case "source-file": case "start-server": return "%1\n";
     default: return "";
   }
 }
@@ -125,6 +129,7 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   }
   await a.listSessions();
   await a.listWindows(SESSION);
+  await a.listSessionWindows(SESSION);
   await a.listPanes(SESSION);
   await a.listPanes("=seat:1");
   await a.serverStartTime(SESSION);
@@ -145,6 +150,11 @@ async function driveEveryMethod(): Promise<RunCall[]> {
   await a.restoreWindowOption(SESSION, "window-size", null);
   await a.resizeWindow(SESSION, 120, 40);
   await a.killSession(SESSION);
+  await a.createProbeSession("probe seat", "/w x");
+  // A probe whose pane cannot be proven is rolled back by its own create id (removeCreatedSession).
+  await recordingAdapter(calls, { failing: ["list-panes"] }).createProbeSession("probe seat");
+  await a.createDetachedCommandSession("detached seat", ["sleep", "1"]);
+  await a.getSessionEnv(SESSION, "WIN_PATH");
   await a.respawnPane("%1", "codex resume 'tok en'", { cwd: "/w x", env: { A: "b c", Q: "it's" } });
   await a.respawnPane("%1");
   await a.getPaneLocalOption("%1", "remain-on-exit");
@@ -210,7 +220,9 @@ describe.skipIf(process.platform === "win32")("tmux argv and legacy shell string
 
   it("every run() call site hands tmux the same arguments on both paths", async () => {
     const calls = await driveEveryMethod();
-    expect([...new Set(calls.map((c) => c.site))].sort((x, y) => x - y)).toEqual(runSites());
+    // Sites under a native-Windows guard (psmux terminal or win32 startup) cannot run on POSIX; the psmux suites cover them.
+    const nativeOnly = new Set([1850, 2058, 2091, 2094, 2130, 3238]);
+    expect([...new Set(calls.map((c) => c.site))].sort((x, y) => x - y)).toEqual(runSites().filter((site) => !nativeOnly.has(site)));
     const words = await shellWords(calls.map((c) => c.legacy));
     expect(words).toHaveLength(calls.length);
     calls.forEach((c, i) => {

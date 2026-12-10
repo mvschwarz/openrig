@@ -4,6 +4,7 @@ import nodePath from "node:path";
 import { spawn } from "node:child_process";
 import { afterEach, describe, it, expect } from "vitest";
 import { codexNetworkDefaultReader } from "../src/domain/codex-network-default.js";
+import type { CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
 
 // #275 — the production reader against a fake `codex` on a temporary PATH. The fake speaks the
 // app-server JSON-lines exchange from the architecture review's 0.160.0 records and behaves as
@@ -73,7 +74,9 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 describe("#275 codexNetworkDefaultReader (fake codex)", () => {
   it("runs the seat's executable with its PATH, HOME, CODEX_HOME and cwd, and asks only for config", async () => {
     const f = fakeCodex({});
-    const result = await codexNetworkDefaultReader({ launchPath: f.launchPath, home: f.home, codexHome: f.codexHome })(f.cwd);
+    const guidance: CodexGuidanceObservation = {};
+    const result = await codexNetworkDefaultReader({ launchPath: f.launchPath, home: f.home, codexHome: f.codexHome })(f.cwd, undefined, guidance);
+    expect(guidance.configuration).toEqual({ settings: { limit: 32 * 1024, fallbacks: [], rootMarkers: [".git"] } });
     expect(result.apply).toBe(true);
     expect(result.elapsedMs).toBeGreaterThanOrEqual(0);
     const seen = f.read("seen.json");

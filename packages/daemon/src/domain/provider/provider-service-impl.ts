@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import os from "node:os";
+import { readPlatformEnv } from "../platform-env.js";
 import type Database from "better-sqlite3";
 import {
   AGENT_ACTIVITY_FRESHNESS_MS,
@@ -47,6 +48,7 @@ import type { AgentActivity } from "../types.js";
 import type { FourBlockReadModel, PrecheckResult, ProviderSignal, SeatAccountConfiguration, SeatAssignment } from "./provider-types.js";
 import { authList, authSave, authSwitch, resolveCodexHome } from "../codex-auth.js";
 import type { PeerReport } from "../seat-restart-in-place.js";
+import { operatorShellWord } from "../../adapters/shell-quote.js";
 
 /** The Codex logins saved in a home (`rig auth`'s file operations, which never return a token). */
 export interface CodexHomeLogins {
@@ -168,9 +170,9 @@ export class ProviderServiceImpl implements ProviderService {
   private homes() {
     const env = this.deps.env ?? process.env;
     return {
-      codexHome: env.CODEX_HOME || nodePath.join(env.HOME ?? os.homedir(), ".codex"),
-      claudeConfigDir: env.CLAUDE_CONFIG_DIR,
-      home: env.HOME ?? os.homedir(),
+      codexHome: resolveCodexHome(env).codexHome,
+      claudeConfigDir: readPlatformEnv(env, "CLAUDE_CONFIG_DIR"),
+      home: readPlatformEnv(env, "HOME") || os.homedir(),
     };
   }
 
@@ -579,7 +581,8 @@ export class ProviderServiceImpl implements ProviderService {
 
   async precheck(input: ProviderPrecheckInput, seatRestart?: SeatRestart, claudeSeat?: ClaudeSeatRelaunch): Promise<PrecheckResult> {
     const claude = claudeSeat?.seat(input.seat);
-    if (claude) return (await checkClaudeSeat(input, claude, this.deps.claudePrecedence, (rigId, nodeId) => claudeSeat!.nextLaunch(rigId, nodeId))).verdict;
+    if (claude) return (await checkClaudeSeat(input, claude, this.deps.claudePrecedence, (rigId, nodeId) => claudeSeat!.nextLaunch(rigId, nodeId),
+      claudeSeat!.tokenStepProblem ? (seat, nodeId) => claudeSeat!.tokenStepProblem!(seat, nodeId) : undefined)).verdict;
     if (seatRestart) return (await this.seatPrecheck(input, seatRestart)).verdict;
     const model = await this.getReadModel();
     const target = model.accounts.find((a) => a.accountId === input.toAccount);
@@ -623,7 +626,7 @@ export class ProviderServiceImpl implements ProviderService {
     const seat = { home: plan.codexHome, activity: plan.activity.state, peers: plan.peers };
     if (!this.codexLogins().list(plan.codexHome).includes(input.toAccount)) {
       return { ok: false, verdict: { safe: false, reasons: ["target_not_in_seat_home"], seat,
-        message: `No login named "${input.toAccount}" is saved in ${plan.codexHome}, the Codex home this seat runs on. List them with: rig auth list --codex-home ${plan.codexHome}` } };
+        message: `No login named "${input.toAccount}" is saved in ${plan.codexHome}, the Codex home this seat runs on. List them with: rig auth list --codex-home ${operatorShellWord(plan.codexHome)}` } };
     }
     return { ok: true, verdict: { safe: true, seat }, home: plan.codexHome, peers: plan.peers };
   }
@@ -665,7 +668,7 @@ export class ProviderServiceImpl implements ProviderService {
     }
     const savedBefore = saved.ok ? saved.name : null;
     const report: SeatSwitchReport = { seat: input.seat, home, account: input.toAccount, loginChanged: false, savedBefore,
-      undo: savedBefore ? `rig auth switch --codex-home ${home} ${savedBefore}` : null, peers: withRestartSteps(peers, input.toAccount) };
+      undo: savedBefore ? `rig auth switch --codex-home ${operatorShellWord(home)} ${operatorShellWord(savedBefore)}` : null, peers: withRestartSteps(peers, input.toAccount) };
     const activated = logins.activate(home, input.toAccount);
     if (!activated.ok) {
       return { outcome: "failed_safely", reasons: ["login_not_activated"], seat: report,

@@ -62,27 +62,22 @@ describe("project-qualified proof scope (#132)", () => {
     expect(body.items[0].text).toContain("Prove legacy.");
     expect(body.warnings[0]).toMatch(/--project/);
   });
-  it("does not write an unqualified judgment to the workspace when a catalog row is invalid", async () => {
+  it("keeps the configured workspace fallback when the rig claims an incomplete entry", async () => {
     const f = fixture();
     write(join(f.workspace, "workspace.yaml"), { projects: [
-      { id: "alpha", root: "alpha", rigs: ["rig"] }, { id: "beta", root: "" },
+      { id: "alpha", root: "alpha" }, { id: "beta", root: "", rigs: ["rig"] },
     ] });
     const scope = "m0/slices/01-t001";
     const read = await f.get(`scope=${scope}&evidence=proof%2Fevidence.md`, "judge@rig");
     expect(read.status).toBe(200);
     const view = await read.json();
     expect(view.selection).toMatchObject({ selectedBy: "workspace", missionsRoot: f.legacy.missions });
-    for (const preparation of [{}, {
-      expectedProject: view.project?.id ?? null,
-      expectedMissionsRoot: view.selection.missionsRoot,
-      preparationReceipt: view.preparationReceipt,
-      expectedEvidence: view.preparedEvidence,
-    }]) {
-      const res = await f.judge(scope, preparation, f.legacy.slice);
-      expect(res.status).toBe(409);
-      expect((await res.json()).error).toBe("workspace_catalog_invalid");
-    }
-    expect(fs.existsSync(join(f.legacy.slice, "proof/judgments"))).toBe(false);
+    expect(view.warnings.join(" ")).toMatch(/beta.*empty root/);
+    const res = await f.judge(scope, {
+      expectedProject: null, expectedMissionsRoot: view.selection.missionsRoot,
+      preparationReceipt: view.preparationReceipt, expectedEvidence: view.preparedEvidence,
+    }, f.legacy.slice);
+    expect(res.status).toBe(201);
   });
   // Windows filesystems do not permit ':' in a directory name.
   it.skipIf(process.platform === "win32")("resolves a literal colon path in the caller's rig project before a catalog prefix", async () => {

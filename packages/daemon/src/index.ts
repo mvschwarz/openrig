@@ -4,9 +4,9 @@ import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import path from "node:path";
 import { networkInterfaces } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
-import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, occupiedPortGuidance } from "./daemon-shutdown.js";
 import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
@@ -14,9 +14,11 @@ import { resolveDaemonDbPath } from "./daemon-db-path.js";
 import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
+import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
+import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
   resolveStuckSweepIntervalSeconds,
@@ -42,6 +44,7 @@ import type { ProviderService } from "./domain/provider/provider-service.js";
 import { SettingsStore } from "./domain/user-settings/settings-store.js";
 import { startSeatPollers } from "./domain/seat-activity-service.js";
 import { startIdentityReconciler } from "./domain/seat-identity-reconciler.js";
+import { followPollIntervals } from "./domain/live-poll-intervals.js";
 import {
   ensureOpenRigInstance,
   formatInstanceInitializationConflicts,
@@ -450,16 +453,23 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     bindPlan,
   });
 
+  let lifecycleReady = process.platform !== "win32";
+  deps.startupReady = () => lifecycleReady;
+
   // Multi-bind via N serve() instances sharing the same Hono app.
   // Hono's serve() targets a single host:port; for multi-bind we spawn
   // one per host. The contextMonitor + watchdog scheduler only start
   // once after the first successful bind callback fires.
   let monitorsStarted = false;
+  // On Windows a woken agent reaches the daemon through both its control publication and its HTTP listener, so wake
+  // recovery starts once both are up, whichever comes last.
+  let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
   let stuckSweepTimer: { stop(): void } | null = null;
+  let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeat: LifecycleHeartbeat | null = null;
   const servers: ServerType[] = [];
   if (guestPort !== undefined) {
     const guest = createGuestActivityApp(deps);
@@ -494,8 +504,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       if (!monitorsStarted) {
         monitorsStarted = true;
         contextMonitor.start();
-        // Recovered queue notifications are seat deliveries: they run once listening, never before readiness.
-        wakeRecovery.start();
+        // Recovered queue notifications are seat deliveries: they start once ready. Windows also waits for its control
+        // publication (started below after the listeners), which may finish before or after this bind.
+        if (process.platform !== "win32" || windowsControlPublished) wakeRecovery.start();
         // PL-004 Phase C: start watchdog scheduler. Joins the supervision
         // tree post-bind so the HTTP surface is ready before the first
         // tick (matches contextMonitor pattern).
@@ -504,6 +515,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // #2940: keep_alive seats are watched from here on; boot-time recovery stays with the kernel boot in createDaemon.
         deps.keepAliveSupervisor?.start();
         deps.networkConnector?.start();
+        // a machine linked to a home that can't reach it dials that home now (dial-home.json; nothing to do otherwise).
+        deps.homeDialer?.start();
+        // The fleet inventory export on its own timer: with no enrollment it makes no call.
+        deps.fleetInventory?.start();
         // Guarded-delivery restart recovery runs in createDaemon, before the hook bridge's sweep can take a claim.
         // S10 — start the gateway subsystem's NETWORK services (replay, outbound poll,
         // Socket Mode inbound) post-bind, contextMonitor pattern: the composed wire is
@@ -515,7 +530,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // fresh data on each request.
         // 5b82324b — the structural pane-activity cache runs on the same cadence.
         // daemon.seat_poll_interval_ms (OPENRIG_SEAT_POLL_INTERVAL_MS) slows both pollers down (default 1 s,
-        // unchanged); startup-only: read once here.
+        // unchanged); read here, then followed live below.
         startSeatPollers(
           { activity: deps.seatActivityService, structural: deps.seatStructuralActivityService },
           deps.rigRepo.db,
@@ -524,8 +539,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // Persists the per-seat pane PID/command verdict so node-inventory
         // gates the running/active projection on verified process identity.
         // daemon.identity_poll_interval_ms (OPENRIG_IDENTITY_POLL_INTERVAL_MS) slows it down (default 5 s,
-        // unchanged); startup-only: read once here.
+        // unchanged); read here, then followed live below.
         startIdentityReconciler(deps.seatIdentityReconciler);
+        // #4671: a saved change to either poll setting reaches the running pollers within about a second.
+        pollIntervals = followPollIntervals({
+          seat: [deps.seatActivityService, deps.seatStructuralActivityService].filter((p): p is NonNullable<typeof p> => p !== undefined),
+          identity: deps.seatIdentityReconciler ? [deps.seatIdentityReconciler] : [],
+        });
         startPeriodicSnapshotScheduler(deps);
         // OPR.0.4.6.FS-1 W2 — boot sweep + daily retention tick (bounded,
         // yields between batches; a sweep failure is logged, never fatal).
@@ -540,13 +560,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // P7 — lifecycle heartbeat (advances last-seen). A write failure logs and
         // continues (the render degrades to an older last-seen honestly); the
         // store guards not-stopped so a tick can never pass stopped_at.
-        heartbeatTimer = setInterval(() => {
-          try {
-            deps.daemonLifecycleStore.recordHeartbeat(new Date().toISOString());
-          } catch (err) {
-            console.error("[lifecycle-heartbeat] write failed (non-fatal)", err);
-          }
-        }, HEARTBEAT_INTERVAL_MS);
+        // #3895: written from a worker connection once it is ready (main thread until then, or if it can't run).
+        heartbeat = startLifecycleHeartbeat(
+          deps.rigRepo.db,
+          (nowIso) => deps.daemonLifecycleStore.recordHeartbeat(nowIso),
+          HEARTBEAT_INTERVAL_MS,
+        );
       }
     });
     exitOnListenFailure(srv, host, p, true);
@@ -559,21 +578,27 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // exit so any in-flight policy evaluation completes (or is awaited).
   // Multi-bind: close every serve() instance in parallel.
   deps.healthDiagnosis?.start();
+  let closeWindowsControl: (() => Promise<void>) | undefined;
   const shutdown = createDaemonShutdown({
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
       // First, so no keep_alive relaunch starts while the daemon goes down; a tick in flight gets a short bounded wait.
-      // Nothing is written to sessions: seats that survive stay as they are.
-      ["keep-alive", () => deps.keepAliveSupervisor?.stop()],
+      // Nothing is written to sessions: seats that survive stay as they are. Queue wake windows stop opening here, at the
+      // start, before this phase waits: a request still admitted can't open one during shutdown (#4490).
+      ["keep-alive", () => { deps.queueRepo?.beginStoppingWakeWindows(); return deps.keepAliveSupervisor?.stop(); }],
       // While transport still works: let the delivery in flight finish; the rest wait for the next start.
-      ["wake-recovery", () => wakeRecovery.stop()],
+      // Open queue wake windows are cancelled too: their rows stay pending for the next start's recovery. A window's
+      // send already under way is awaited, within the same shutdown budget (#4490).
+      ["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
-      ["timers", () => {
+      ["windows-control", () => closeWindowsControl?.()],
+      ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
+        pollIntervals?.stop();
+        await heartbeat?.stop();
       }],
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
@@ -582,7 +607,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
-      ["network-connector", () => deps.networkConnector?.stop()],
+      ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
+      ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
       ["draft-delivery", () => deps.sessionTransport?.guardedDelivery?.stop()],
       ["seat-activity", () => deps.seatActivityService?.stop()],
@@ -593,6 +620,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
       ["event-loop-monitor", () => eventLoopMonitor.stop()],
       ["host-cpu-sampler", () => deps.hostResources?.stop()],
+      // Before the connections close: an open queue wait (rig queue wait, a read's waitSeconds) holds its request for up to
+      // 50 s, so it answers now with what's there, and its caller gets an answer rather than a cut connection.
+      ["queue-waits", () => answerOpenQueueWaits()],
       // HTTP and WebSocket together: an upgraded socket (an open terminal) holds the HTTP server's close until it ends.
       ["connections", () => Promise.all([...servers.map((srv) => closeHttpServer(srv)), closeWebSocketConnections()])],
       // Before tmux control closes: each terminal's pipe stops, including one still opening or still detaching.
@@ -615,6 +645,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   disarmStartupSignals();
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
+  if (process.platform === "win32") closeWindowsControl = await startWindowsDaemonControl(OPENRIG_HOME, requestId => shutdown("Windows control", requestId));
+  lifecycleReady = true;
+  if (process.platform === "win32") {
+    windowsControlPublished = true;
+    if (monitorsStarted) wakeRecovery.start();
+  }
 
   // Backward-compatible single-server return (callers that just need a
   // handle reference; multi-bind shutdown is wired via signal handlers).
@@ -622,12 +658,16 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 }
 
 // Only start the server when this file is executed directly (not imported).
-// pathToFileURL normalizes argv[1] (backslash paths on Windows) into the same
-// shape as import.meta.url — a plain `file://${argv[1]}` never matches on win32,
-// which made the daemon exit silently with code 0.
-const isDirectRun =
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+// Node resolves junctions before loading ESM; argv retains the launch spelling.
+const isDirectRun = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return process.platform === "win32"
+      ? fs.realpathSync.native(fileURLToPath(import.meta.url)) === fs.realpathSync.native(entry)
+      : import.meta.url === pathToFileURL(entry).href;
+  } catch { return false; }
+})();
 
 // The entry takes no arguments: a help or version request is answered before the daemon starts or its database opens;
 // any other argument gets a warning that it was ignored, and the daemon starts as it would without it.

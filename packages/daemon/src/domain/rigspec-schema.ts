@@ -73,7 +73,7 @@ const RIG_KEYS = new Set([
 const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
-  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "pool", "cwd", "restore_policy", "keep_alive",
+  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
   "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start",
   "agent_file", "append_system_prompt_file", "plugin_dirs", "plugin_channels",
 ]);
@@ -83,7 +83,7 @@ const EDGE_KEYS = new Set(["kind", "from", "to"]);
  * unknown structural key before that literal can make accepted input vanish.
  * This stays deliberately small: one check over the four topology object
  * levels, not a second schema framework. */
-function validateManagedBlocks(raw: unknown): string[] {
+export function validateManagedBlocks(raw: unknown): string[] {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return ['managed_blocks: must be a mapping such as { claude-code: CLAUDE.local.md }'];
   }
@@ -619,6 +619,10 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.statusline_throttle: only valid when runtime is "claude-code"`);
     try { validateSpecStatuslineThrottle(member["statusline_throttle"], `${prefix}.statusline_throttle`); }
     catch (error) { errors.push((error as Error).message); }
+  }
+  if (member["claude_remote_control"] !== undefined) {
+    if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_remote_control: only valid when runtime is "claude-code"`);
+    if (typeof member["claude_remote_control"] !== "boolean") errors.push(`${prefix}.claude_remote_control: must be true or false`);
   }
   if (member["codex_config_profile"] !== undefined) {
     if (typeof member["codex_config_profile"] !== "string" || !member["codex_config_profile"].trim()) {
@@ -1415,6 +1419,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     ...(m["launch_wrapper"] === undefined ? {} : { launchWrapper: validateLaunchWrapper(m["launch_wrapper"]) }),
     ...(m["process_limits"] === undefined ? {} : { processLimits: validateProcessLimits(m["process_limits"]) }),
     ...(m["statusline_throttle"] === undefined ? {} : { statuslineThrottle: validateSpecStatuslineThrottle(m["statusline_throttle"]) }),
+    ...(typeof m["claude_remote_control"] === "boolean" ? { claudeRemoteControl: m["claude_remote_control"] } : {}),
     ...normalizePool(m["pool"]),
     env: normalizeSeatEnv(m["env"]),
     cwd: m["cwd"] as string,
@@ -1577,6 +1582,10 @@ export class LegacyRigSpecSchema {
           try { validateSpecStatuslineThrottle(node["statusline_throttle"], `nodes.${nodeWhere}.statusline_throttle`); }
           catch (error) { errors.push((error as Error).message); }
         }
+        if (node["claude_remote_control"] !== undefined) {
+          if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_remote_control: only valid when runtime is "claude-code"`);
+          if (typeof node["claude_remote_control"] !== "boolean") errors.push(`nodes.${nodeWhere}.claude_remote_control: must be true or false`);
+        }
         if (node["effort"] !== undefined) {
           if (typeof node["effort"] !== "string" || !node["effort"].trim()) {
             advisories.push(`nodes.${nodeWhere}.effort: non-string value "${node["effort"]}" ignored; effort must be a text value`);
@@ -1649,6 +1658,7 @@ export class LegacyRigSpecSchema {
       ...(n["launch_wrapper"] === undefined ? {} : { launchWrapper: validateLaunchWrapper(n["launch_wrapper"]) }),
       ...(n["process_limits"] === undefined ? {} : { processLimits: validateProcessLimits(n["process_limits"]) }),
       ...(n["statusline_throttle"] === undefined ? {} : { statuslineThrottle: validateSpecStatuslineThrottle(n["statusline_throttle"]) }),
+      ...(typeof n["claude_remote_control"] === "boolean" ? { claudeRemoteControl: n["claude_remote_control"] } : {}),
       cwd: (n["cwd"] as string) ?? undefined,
       surfaceHint: (n["surface_hint"] as string) ?? undefined,
       workspace: (n["workspace"] as string) ?? undefined,

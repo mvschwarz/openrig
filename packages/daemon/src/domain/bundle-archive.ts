@@ -95,7 +95,7 @@ export async function collectUnsafeArchiveEntries(archivePath: string): Promise<
   const unsafeEntries: string[] = [];
   await tar.list({
     file: archivePath,
-    onReadEntry: (entry) => {
+    onEntry: (entry) => {
       const reason = unsafeArchiveEntryReason(entry.path, entry.type);
       if (reason) unsafeEntries.push(reason);
     },

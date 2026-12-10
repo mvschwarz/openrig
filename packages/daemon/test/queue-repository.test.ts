@@ -1931,7 +1931,7 @@ describe("QueueRepository — resuming a parked row re-stamps the claimant gener
   it("a runtime switch after the resume moves the row's claim to the successor generation", async () => {
     const qitemId = await parkedAndInherited();
     await writeContract.act({ verb: "resolve", qitemId, actorSession: "carol@rig", decision: "x done" });
-    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch")).toBe(1);
+    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch", "bob@rig")).toBe(1);
     expect(stamp(qitemId)).toBe("gen-3");
   });
 

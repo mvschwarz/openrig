@@ -124,16 +124,8 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> \
 
 ## The full plugin
 
-This skill uses the shell. OpenRig also has a full plugin for Claude Code, from OpenRig's own marketplace, that adds
-OpenRig's MCP server: typed tools instead of shell commands, and your address set once in the plugin's settings. If the
-person wants it:
-
-```sh
-claude plugin marketplace add mvschwarz/openrig
-claude plugin install openrig@openrig-app
-```
-
-Then they set the plugin's OpenRig seat (`/plugin`, then configure) and start a new session.
+This skill uses the shell. If the person wants typed tools instead, tell them OpenRig also has a full plugin for Claude
+Code, named `openrig`, described in OpenRig's documentation.
 
 ## What this doesn't do
 

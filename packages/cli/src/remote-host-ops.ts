@@ -1,4 +1,4 @@
-import { DaemonClient, remoteDaemonClient, requestMayHaveArrived } from "./client.js";
+import { DaemonClient, RemoteOutcomeUnconfirmedError, remoteDaemonClient, requestMayHaveArrived } from "./client.js";
 import { loadHostRegistry, resolveHost, classifyHttpFailedStep, classifyHttpError, hostRequestHeaders, type HttpHostEntry } from "./host-registry.js";
 import { redirectNotFollowed } from "@openrig/daemon/host-headers";
 import { resolveOriginSelfHostId, type LifecycleDeps } from "./daemon-lifecycle.js";
@@ -81,6 +81,15 @@ export async function runRemoteHttpOp(
     if (sent.extra && res.status >= 300 && res.status < 400) {
       return { ok: false, failedStep, error: redirectNotFollowed(res.status) };
     }
+    // 202 unconfirmed (ok false, outcome "unconfirmed"): the daemon's convention for a request that may have arrived with no usable
+    // answer (remote talk; this machine's relay for a machine that dials in, when its channel dropped in flight). It's unconfirmed, as a
+    // thrown error after sending is on the direct path: never success, and read the seat before sending again.
+    const answered = res.data as { ok?: unknown; outcome?: unknown; error?: unknown } | null;
+    if (res.status === 202 && answered?.ok === false && answered.outcome === "unconfirmed") {
+      const sender = await carriedSender(client);
+      return { ok: false, failedStep: "remote-outcome-unknown", error: typeof answered.error === "string" ? answered.error : "the outcome is unconfirmed", data: res.data,
+        outcomeUnknown: true, ...(sender ? { sender } : {}) };
+    }
     if (failedStep !== "none") {
       // Carry the origin response body on failures too (additive): the
       // remote route's own error text is the honest detail a caller
@@ -89,6 +98,11 @@ export async function runRemoteHttpOp(
     }
     return { ok: true, failedStep: "none", data: res.data };
   } catch (err) {
+    // A remote client throws 202 unconfirmed (client.ts RemoteOutcomeUnconfirmedError): unconfirmed, the same result as the answer above.
+    if (err instanceof RemoteOutcomeUnconfirmedError) {
+      const sender = await carriedSender(client);
+      return { ok: false, failedStep: "remote-outcome-unknown", error: err.message, data: err.data, outcomeUnknown: true, ...(sender ? { sender } : {}) };
+    }
     const arrived = requestMayHaveArrived(err);
     const sender = arrived ? await carriedSender(client) : undefined;
     return {

@@ -164,17 +164,10 @@ describe("browser entry metadata", () => {
     });
   });
 
-  it("reports the seat polling interval as requiring a daemon restart", () => {
-    expect(browse().entries.find((e) => e.key === "daemon.seat_poll_interval_ms")).toMatchObject({
-      appliesAt: "daemon_restart",
-      application: "Read once at daemon startup; restart the daemon to apply.",
-    });
-  });
-
-  it("reports the identity reconcile interval as requiring a daemon restart", () => {
-    expect(browse().entries.find((e) => e.key === "daemon.identity_poll_interval_ms")).toMatchObject({
-      appliesAt: "daemon_restart",
-      application: "Read once at daemon startup; restart the daemon to apply.",
+  it.each(["daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms"])("reports %s as applied by the running daemon, not at a restart", (key) => {
+    expect(browse().entries.find((e) => e.key === key)).toMatchObject({
+      appliesAt: "unknown",
+      application: "Applied by the running daemon within about a second of a saved change, unless the daemon's environment sets it; rig ps --resources shows the cadence in use.",
     });
   });
 

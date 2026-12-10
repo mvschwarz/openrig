@@ -10,12 +10,10 @@ import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { RUNNER_PERMIT_TAG } from "../src/domain/runner-permissions.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function setup() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const streamStore = new StreamStore(db, bus);
   const queueRepo = new QueueRepository(db, bus);
@@ -1236,4 +1234,39 @@ describe("streamIntakeRecord: where intake recorded an item (rig stream show)", 
     expect(streamIntakeRecord(db, { streamItemId: "obs-1", streamSortKey: "k-1" })).toBeNull();
     expect(streamIntakeRecord(db, { streamItemId: "obs-10", streamSortKey: "k-10" })).toEqual({ qitemId: id, how: "folded", state: "pending" });
   });
+  it("an urgent update that promotes a row found at the seat's other address still wakes the seat (the wake is checked against the row's own address)", async () => {
+    const db = cloneAllMigrationsTestDb();
+    const bus = new EventBus(db);
+    const streamStore = new StreamStore(db, bus);
+    const logical = "intake-worker@rig", physical = "rig-intake-worker-1@rig";
+    const sends: Array<{ to: string; current: boolean | undefined }> = [];
+    const transport = {
+      send: async (to: string, _text: string, opts?: { notificationCurrent?: () => boolean }) => {
+        sends.push({ to, current: opts?.notificationCurrent?.() });
+        return { ok: true, verified: true, sent: true, inputPhase: "written" as const, sessionName: to };
+      },
+    };
+    const queueRepo = new QueueRepository(db, bus, { transport, resolveSessionAddresses: (n) => [logical, physical].includes(n) ? [logical, physical] : [n] });
+    let configured = logical;
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination: () => configured });
+    coordinator.start();
+    try {
+      streamStore.emit({ sourceSession: "dev@rig", body: "Routine observation" });
+      await vi.waitFor(() => expect(queueRepo.list({ destinationSession: logical })).toHaveLength(1));
+      const id = queueRepo.list({ destinationSession: logical })[0]!.qitemId;
+      expect(queueRepo.getById(id)?.destinationSession).toBe(logical);
+      await vi.waitFor(() => expect(sends.length).toBeGreaterThan(0));
+      sends.length = 0;
+      // The setting now names the same seat by its other address; the pending row is found there and promoted.
+      configured = physical;
+      streamStore.emit({ sourceSession: "dev@rig", body: "Urgent update", hintUrgency: "critical" });
+      await vi.waitFor(() => expect(queueRepo.getById(id)?.priority).toBe("urgent"));
+      await vi.waitFor(() => expect(sends.length).toBeGreaterThan(0));
+      expect(sends.map((x) => x.current)).toEqual([true]);
+      expect(sends[0]!.to).toBe(logical);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
 });

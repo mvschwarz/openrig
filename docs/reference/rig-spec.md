@@ -892,11 +892,19 @@ Use `env:` for settings only. Credentials belong in the provider's own login or 
 `rig provider switch` resumes a running seat in its existing home and pane. A stopped Claude Code
 seat isn't relaunched: the switch saves the new reference for its next launch, but only when the
 launch it predicts resumes the seat's conversation. That prediction covers the snapshot that
-launch would use and restore's automatic periodic carry. It then prints the launch that resumes:
-`rig launch <rig> <seat> --snapshot-id <id>` for a saved conversation, or a plain
-`rig launch <rig> <seat>` when the resume comes through the periodic carry, which naming a
-snapshot would turn off. Otherwise it refuses and changes nothing. `rig provider precheck` gives
-the same answer.
+launch would use, restore's automatic periodic carry, and a current conversation newer than that
+snapshot, which a plain launch follows. It then prints the launch that resumes:
+`rig launch <rig> <seat> --snapshot-id <id>` when it resumes that snapshot's own conversation, or a
+plain `rig launch <rig> <seat>` when it resumes through the periodic carry or follows the current
+conversation, because naming a snapshot turns both off. A seat that belongs to no pod is the exception: its plain launch
+restores nothing, so only `--snapshot-id` resumes it, and that launch neither follows a newer conversation nor uses the
+periodic carry. For such a seat the switch predicts what naming the selected snapshot resumes, and prints that
+`--snapshot-id` launch. When only the periodic carry would have resumed it, the switch saves the reference for the seat's
+next Claude start and says only that, with no launch. Otherwise it refuses and changes nothing. `rig provider precheck` gives the same answer.
+After `/clear` in a Claude Code seat in a pod, if the seat stops before an automatic snapshot saves its new conversation, a
+plain `rig launch <rig> <seat>` can resume the older conversation without warning. A newer manual snapshot made with
+`rig snapshot` does not override an older automatic one on a plain launch: to use a manual snapshot that recorded the new
+conversation, name it with `--snapshot-id <id>`.
 A materialized Claude Code seat that has never launched has no conversation to resume: the switch
 saves its reference for its first launch, in the same write that checks the seat still has no
 session, records who asked (`node.claude_token_ref_changed`), and prints `rig launch <rig> <seat>`.
@@ -1076,7 +1084,10 @@ the login a running session uses.
 
 **What it doesn't do.**
 - It doesn't sign in, or create or copy credentials. Signing in on another machine is tracked in #3628.
-- It doesn't assign seats added to the rig later: run the assignment again.
+- It doesn't assign Codex seats added to the rig later: run the assignment again. Since 0.7.31 a Claude seat added later
+  with `rig add`, `rig expand` or `rig grow` starts on the rig's assigned Claude account (if that account hasn't been
+  removed with `rig provider account remove`), unless the member names its own
+  `claude_token` or an absolute `CLAUDE_CONFIG_DIR`.
 - A Codex seat moves in place only on Linux and macOS.
 
 ### Restarting a Claude Code seat in place
@@ -1195,9 +1206,9 @@ as `lastRestart`.
   launch wrapper's relaunch runs in can't be determined.
 - `resume_binding_unverified`: no single Claude process in the pane can be tied to the stored conversation.
 - `pane_unverified`, `pane_shape_unknown`: the pane can't be verified, or isn't one of the two shapes.
-- `restart_in_progress`: another restart ran while this request waited, or one started under this daemon and hasn't
-  finished. A restart left unfinished by an earlier daemon doesn't refuse: the plan shows it as `staleRestart` and the
-  restart goes ahead.
+- `restart_in_progress`: another restart ran while this request waited, or one is still running in this daemon. A
+  restart that started and never recorded a result, under an earlier daemon or this one, doesn't refuse when no
+  restart of that seat is running in this daemon: the plan shows it as `staleRestart` and the restart goes ahead.
 - `tmux_probe_failed`: tmux couldn't be asked about the pane, or its remain-on-exit setting couldn't be read.
 - `permission_selection_refused`: the seat's saved permission selection can't be applied to the relaunch.
 - `runtime_adapter_missing`: this daemon has no Claude runtime adapter that can restart in place.
@@ -1219,7 +1230,7 @@ setting took effect.
   replacement, a Claude later started by hand in the pane, once that replacement is gone, is adopted as the seat's
   launch. After `incomplete`, or `native_unknown` before the replacement was recorded, running the recovery command
   by hand doesn't lift the fence; relaunching the seat through OpenRig does.
-- It restarts one seat; there's no `--rig` or `--runtime` sequencing.
+- It restarts one seat. To restart a rig's Claude Code seats one after another, see the fleet form below.
 - An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
   installs (about 2.1.120 and later) are.
 - A native install under `$XDG_DATA_HOME/claude/versions/` isn't recognised as Claude unless a managed launch pinned
@@ -1229,6 +1240,79 @@ setting took effect.
 - A seat with no launch record and no readable environment (no `PATH` to look `claude` up on) refuses with
   `launch_unreadable` once an update (brew, say) has removed the version it runs, until the seat's next OpenRig launch
   records its launcher.
+
+### Restarting a rig's Claude Code seats in place
+
+`rig seat restart --rig <rig> --keep-conversation` (repeat `--rig`, or `--all-rigs` for every rig on this machine's
+daemon) plans every Claude Code seat in those rigs. Nothing is stopped. Each seat gets one row:
+
+- **would restart**, with its reasons and versions, as its own `--plan` shows them;
+- **nothing to change**;
+- **not running**: no live session, or never launched. Its next launch uses the installed version;
+- **refused**, with its single-seat refusal;
+- **not included**: the seat running the command. The row gives that seat's own single-seat command.
+
+Seats of other runtimes are counted and named as not supported, not checked. `--runtime claude-code` is optional:
+Claude Code is the only runtime the fleet form supports.
+
+The plan ends with a digest. Apply exactly that plan with it:
+
+```sh
+rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800
+rig seat restart --rig my-rig --keep-conversation --wait-for-idle 1800 --apply <digest> --reason "pick up Claude 2.1.301"
+rig seat restart --follow <handle>
+rig seat restart --cancel <handle>
+```
+
+Following and cancelling restart nothing, so they don't take `--keep-conversation`; every other form does.
+
+- **The run.** The daemon accepts the run at once and returns a handle. The command then follows the run, printing
+  each seat's result as it lands. Ctrl-C ends the following, not the run; `--detach` returns the handle without
+  following.
+- **One seat at a time.** Each seat is restarted as `rig seat restart <seat> --keep-conversation` restarts it: pinned
+  to its node, checked against its own plan's fingerprint under its lifecycle lease, and verified afterwards. Its
+  restart events carry the run's handle and the reason, and the seat's plan shows the result as `lastRestart`, naming
+  the run.
+- **Changed plans and outcomes.** A plan that changed since it was shown restarts nothing and is shown again. An
+  `incomplete` or `native_unknown` result is reported with its recovery, and the run carries on with the other seats.
+  An error in one seat's restart is reported as that seat's `native_unknown`, with its own `--plan` to read before
+  acting. Nothing is retried.
+- **Passing refusals.** A seat refused for a passing reason (`restart_in_progress`, `tmux_probe_failed`) when planned
+  or when applied changes the digest, so the run restarts nothing and shows the plan again. The run holds only the
+  digest, not the fingerprint each seat was shown, so it never restarts a seat it can't match to the plan you saw.
+- **A name that reaches another seat too** (`seat_name_shared`): the row says no single-seat command reaches that seat
+  now, rather than printing one that would reach another.
+- **Two runs.** A second run waits for the first. Applying the same digest again follows the run already accepted,
+  while that run is waiting or running. Once it has ended, the same digest starts a new run, which plans again:
+  - if the first run restarted any seat, that seat's plan has changed, so the digest no longer matches and nothing
+    restarts;
+  - if it restarted none (every seat still busy when an idle-only wait ended, say), the new run restarts seats as
+    planned.
+
+  So an apply is never a read-only check: to look at a run, use `--follow <handle>`.
+- **A lost reply.** If the apply's answer is lost, the command asks the daemon once, read-only, for the runs it holds,
+  and follows the one with this digest. It never applies again. With no such run, the run wasn't accepted or has
+  already ended: the plan's `lastRestart` rows name the run that restarted each seat.
+- **`--wait-for-idle <seconds>`** (give it to the plan and the apply alike; it is part of the digest) restarts only
+  seats confirmed idle. It passes over busy seats and returns to them until one deadline for the whole run. Each
+  seat's pane is read once more under its lease before anything stops, and its input box must read empty: a draft,
+  or a box that can't be read, isn't idle (Claude's faint suggestion is an empty box). Text typed after that reading
+  isn't seen.
+  Seats never seen idle are reported as not restarted. Without it, activity is shown, not refused, as for one seat.
+- **`--cancel <handle>`** starts no further seat in that run. A restart already under way finishes.
+- **`--plan`** may be given to the plan form. Beside `--apply` or `--cancel` it is refused, so a command that reads
+  as a preview never acts.
+
+The run lives in the daemon's memory, which keeps the last 20 ended runs. For a run it no longer holds (the daemon
+restarted, or the run is older than those 20), `--follow <handle>` rebuilds what the seats' journals show: the seats
+it restarted. The results of seats it didn't restart, and the live progress, aren't known then, and nothing resumes by
+itself.
+
+Exit codes:
+- 0: every seat ended restarted, nothing to change, not running or not included;
+- 1: otherwise;
+- 2: the daemon or tmux failed;
+- 130: Ctrl-C ended the following before the run ended, so its result isn't known yet.
 
 ### Choosing the Claude instruction file
 
@@ -1249,6 +1333,17 @@ convention the file is kept out of git, for example with a `.gitignore` entry.
 - The setting applies to launch, restore, relaunch, handover, adding members,
   and export. `rig down` removes OpenRig's blocks from the selected file only.
 - OpenRig never edits, moves or deletes blocks in the other file.
+
+A fresh Claude Code launch in an existing rig (an added member,
+`rig seat launch --fresh`, or a restore that starts a new conversation) reads
+this setting again from the original rig spec if that file is still present.
+Removing the setting returns fresh launches to `CLAUDE.md`. If the source file
+moved or the rig came from a bundle, the daemon uses the last saved setting. If
+the file can't be read or its `managed_blocks` is invalid, the seat starts with
+the last saved setting and the launch reports a warning. A Claude seat launched
+before the setting changed keeps its file when its conversation is continued or
+resumed, including a restore from a snapshot taken after the change. A restore
+from a snapshot taken before the change uses the rig's current file.
 
 A rig that already wrote blocks into `CLAUDE.md` keeps them there after you
 switch. Until you remove them, `CLAUDE.md` stays modified and Claude Code loads
@@ -1271,7 +1366,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `summary` | string | no | — | Pod description. |
 | `continuity_policy` | ContinuityPolicy | no | — | Pod-level continuity/restore policy, validated and stored with the pod (see "Continuity Policy"). |
 | `startup` | StartupBlock | no | — | Pod-level startup files and actions. Applied to all members in this pod via the startup layering model. |
-| `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start). A member's own value, including an explicit `false`, wins. See [Queue-driven cold start](#queue-driven-cold-start). |
+| `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start), also for a member added to the pod later (`rig add`, `rig grow`, `rig fork`), including the first member of a pod declared with no members. It is read from the seats' launch recipes, so a member added to a rig with no seats yet takes no pod default. A member's own value, including an explicit `false`, wins. A seat pool's agents never cold-start. See [Queue-driven cold start](#queue-driven-cold-start). |
 | `members` | Member[] | yes | — | The pod's members. It must be an array; validation doesn't refuse an empty one. |
 | `edges` | PodLocalEdge[] | no | `[]` | Edges between members within this pod. Must use unqualified member IDs (not `pod.member`). |
 
@@ -1305,6 +1400,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `launch_wrapper` | string[] | no | — | Local `pi`, `omp-tui`, `codex`, `claude-code` and community-harness members; runner presets must declare wrapper support. Literal argument prefix applied to the native executable and its arguments on fresh launch, relaunch, rebuild, resume, fork, restore and handover; `[]` explicitly clears a stored wrapper when re-applying an authored spec, while omitting the key leaves an existing seat's stored choice unchanged. See [Launch wrapper](#launch-wrapper-runtime-pi-and-codex). |
 | `process_limits` | map | no | — | Linux/systemd hosts only, opt-in for this seat, each key on its own. `{ tasks_max: N }` (an integer from 1 to 4194304) and `{ memory_max: <size> }` (an integer number of bytes, or `<n>K`, `M`, `G` or `T`, base 1024; a whole number of MiB up to 2^53 − 2^20 bytes) put the seat's own processes in a systemd user scope of their own with `TasksMax=N` and `MemoryMax=<bytes>`; both keys together share that one scope. The other seats, the daemon and the terminal server stay outside it. Applies to the seat's new launches; a fresh launch the host can't cap is not started, and a recovery goes ahead with a warning. Any other key (a CPU limit) is refused. `{}` clears the stored limits when re-applying an authored spec, a mapping replaces them whole, and omitting the key leaves them unchanged. Valid on terminal members too. See [Process limits](#process-limits-linuxsystemd). |
 | `statusline_throttle` | integer | no | — | Claude members only, opt-in. Runs OpenRig's context collector from the status line at most once every N seconds (1 to 120); `0` clears a stored throttle when re-applying an authored spec, while omitting the key leaves it unchanged. Also settable with `rig seat set-statusline-throttle`. See [Status line throttle](#status-line-throttle-runtime-claude-code). |
+| `claude_remote_control` | boolean | no | — | Claude members only. Starts Claude Code's Remote Control with this seat (`true`) or keeps it off (`false`), by sending `remoteControlAtStartup` in the seat's own launch settings. Omit it to leave Remote Control to your Claude settings. See [Remote Control per seat](#remote-control-per-seat-runtime-claude-code). |
 | `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored, validated, and acted on by the member's `seat-pool` watchdog job ([Seat pools](seat-pools.md)). Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
 | `permission_policy` | string | no | — | Member-level permission policy; overrides the rig's. Not valid on terminal members. |
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
@@ -1714,6 +1810,11 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   daemon was down is recovered on the daemon's first checks after it starts, once its startup reconcile has run; a rig
   being restored is left to its restore. Once a daemon shutdown begins, a relaunch still waiting for the seat's lease,
   or still preparing its launch, starts nothing, and its attempt isn't counted.
+- **Codex startup timeouts.** A Codex launch can time out during account workspace routing and leave its tmux pane at a
+  shell. Keep-alive can retire the session after it confirms the timeout came from this launch and the managed shell has
+  no child processes. It does so only when that empty shell is the sole pane across all windows in the session, leaving
+  other windows and their jobs alone. It checks again at the stop and then uses the same attempt budget and backoff. A running
+  agent, another shell job, a login prompt, or an unreadable pane stays in place.
 - **Not covered:** a seat attached from outside, joined as an external CLI or through a tmux session OpenRig claimed
   rather than started (`rig attach`), is its owner's, and the daemon never relaunches it. Seats of an archived rig
   aren't watched.
@@ -1834,6 +1935,36 @@ members:
   launch, or the fresh branch of a restore) writes the spec's `statusline_throttle` again over a later
   `rig seat set-statusline-throttle`, as it does for `process_limits`; change the spec too to keep the new value
   there.
+
+### Remote Control per seat (`runtime: claude-code`)
+
+Claude Code's Remote Control lists a session on claude.ai and in the Claude app. If your user settings turn it on with
+`remoteControlAtStartup: true`, every Claude seat in a rig starts with it. `claude_remote_control` sets it per seat:
+
+```yaml
+members:
+  - id: lead
+    agent_ref: local:agents/lead
+    profile: default
+    runtime: claude-code
+    claude_remote_control: true
+  - id: impl
+    agent_ref: local:agents/impl
+    profile: default
+    runtime: claude-code
+    claude_remote_control: false
+```
+
+- OpenRig puts `remoteControlAtStartup` into the seat's own `--settings` value, next to its other launch settings. It
+  writes no settings file, and other seats and your own sessions in the same folder are unaffected.
+- Leave the key out and OpenRig sends nothing, so Claude decides from your settings as it does today.
+- Claude Code 2.1.334 takes the value from managed (policy) settings first, then `--settings`, then your user
+  settings. A `false` in the project's `.claude/settings.json` or `.claude/settings.local.json` still turns Remote
+  Control off, even for a seat set to `true`. A `true` in those files is ignored.
+- A seat that logs in with a subscription token (`claude_token`) can't use Remote Control at all.
+- It takes effect at the seat's next launch, resume or restore. A relaunch that reuses the running process's own launch
+  settings keeps the value it started with. `rig export` and `rig fork` carry the stored value. Applying a spec that
+  leaves the key out clears a stored value.
 
 ### Seat pool (`pool`)
 

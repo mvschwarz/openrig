@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { StreamDeps } from "../src/commands/stream.js";
 import { createProgram } from "../src/index.js";
+import { DaemonClient } from "../src/client.js";
+import { Hono } from "hono";
 
 /**
  * `rig stream` CLI tests — PL-004 Phase A revision (R1).
@@ -187,6 +189,81 @@ describe("rig stream CLI", () => {
     expect(call!.path).toContain("limit=20");
   });
 
+  it.each([false, true])("metadata-only list keeps filters and prints metadata (json=%s)", async (json) => {
+    const path = "/api/stream/list/metadata?sourceSession=alice%40rig&hintDestination=bob%40rig&hintTag=context&since=2026-08-03T09%3A00%3A00Z&until=2026-08-03T10%3A00%3A00Z&limit=2&afterSortKey=key-1&includeArchived=true";
+    const metadata = [{ streamItemId: "obs-1", sourceSession: "alice@rig", tsEmitted: "2026-08-03T09:00:00Z",
+      streamSortKey: "key-2", format: "text", hintType: null, hintUrgency: null,
+      hintDestination: "bob@rig", hintTags: ["context"], interrupt: false, archivedAt: null }];
+    const { deps, calls } = makeDeps({ routes: { [`GET ${path}`]: { status: 200, data: metadata } } });
+    await createProgram({ streamDeps: deps }).parseAsync([
+      "node", "rig", "stream", "list", "--metadata-only", "--source", "alice@rig",
+      "--hint-destination", "bob@rig", "--tag", "context", "--since", "2026-08-03T09:00:00Z",
+      "--until", "2026-08-03T10:00:00Z", "--limit", "2", "--after", "key-1", "--include-archived",
+      ...(json ? ["--json"] : []),
+    ]);
+    expect(calls).toEqual([{ method: "GET", path }]);
+    expect(JSON.parse(logs.join("\n"))).toEqual(metadata);
+    expect(logs.join("\n")).not.toMatch(/body|excerpt/);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(["json", "text"])("metadata-only refuses an older daemon's %s 404 without requesting observation text", async (kind) => {
+    const oldDaemon = new Hono();
+    const bodyReads: string[] = [];
+    // Model the old route: unknown query fields are ignored and a normal list always returns bodies.
+    oldDaemon.get("/api/stream/list", c => {
+      bodyReads.push(c.req.path);
+      return c.json([{ streamItemId: "retained-1", body: "observation text must stay on the daemon" }]);
+    });
+    // A one-segment metadata endpoint would collide with an observation's ID here.
+    oldDaemon.get("/api/stream/:streamItemId", c => {
+      bodyReads.push(c.req.path);
+      return c.json({ streamItemId: c.req.param("streamItemId"), body: "observation text must stay on the daemon" });
+    });
+    if (kind === "json") oldDaemon.notFound(c => c.json({ error: "not_found" }, 404));
+    const requests: string[] = [];
+    const { deps } = makeDeps();
+    deps.clientFactory = baseUrl => new DaemonClient(baseUrl, {
+      fetchImpl: async (input, init) => {
+        const request = new Request(input, init);
+        requests.push(new URL(request.url).pathname);
+        return oldDaemon.request(request);
+      },
+    });
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--metadata-only", "--json"]);
+    expect(requests).toEqual(["/api/stream/list/metadata"]);
+    expect(bodyReads).toEqual([]);
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ error: "stream_metadata_unsupported" });
+    expect([...logs, ...errors].join("\n")).not.toContain("observation text must stay on the daemon");
+
+    // Positive control: the same old daemon still serves bodies to an ordinary list.
+    logs.length = 0;
+    process.exitCode = undefined;
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--json"]);
+    expect(bodyReads).toEqual(["/api/stream/list"]);
+    expect(logs.join("\n")).toContain("observation text must stay on the daemon");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("metadata-only keeps an empty page distinct from an unsupported daemon", async () => {
+    const { deps, calls } = makeDeps();
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--metadata-only", "--json"]);
+    expect(calls).toEqual([{ method: "GET", path: "/api/stream/list/metadata?limit=100" }]);
+    expect(JSON.parse(logs.join("\n"))).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("metadata-only preserves expired-cursor errors without falling back", async () => {
+    const path = "/api/stream/list/metadata?limit=100&afterSortKey=pruned";
+    const error = { error: "stream_cursor_expired", afterSortKey: "pruned" };
+    const { deps, calls } = makeDeps({ routes: { [`GET ${path}`]: { status: 410, data: error } } });
+    await createProgram({ streamDeps: deps }).parseAsync(["node", "rig", "stream", "list", "--metadata-only", "--after", "pruned", "--json"]);
+    expect(calls).toEqual([{ method: "GET", path }]);
+    expect(JSON.parse(logs.join("\n"))).toEqual(error);
+    expect(process.exitCode).toBe(1);
+  });
+
   it("show GETs /api/stream/:id", async () => {
     const { deps, calls } = makeDeps({
       routes: { "GET /api/stream/stream-x": { status: 200, data: { streamItemId: "stream-x" } } },
@@ -350,7 +427,9 @@ describe("rig stream CLI", () => {
       process.exitCode = undefined;
     };
 
-    await runWatch(vi.fn(async () => new Response(null, { status: 503 })));
+    const cancel = vi.fn();
+    await runWatch(vi.fn(async () => new Response(new ReadableStream({ cancel }), { status: 503 })));
+    expect(cancel).toHaveBeenCalledOnce();
     await runWatch(vi.fn(async () => new Response(null, { status: 200 })));
     await runWatch(vi.fn(async () => { throw new Error("socket closed"); }));
 

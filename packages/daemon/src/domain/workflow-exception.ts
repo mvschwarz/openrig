@@ -182,6 +182,12 @@ export function classifyGateTrip(view: GateTripView): WorkflowException | null {
   };
 }
 
+/** The queue rows whose tag text could hold the tag `workflow-exception`: valid JSON writes a string verbatim or with
+ *  backslash escapes (`"workflow\u002dexception"`), so a row that spells it any other way holds a backslash. Readers
+ *  put this beside their exact json_each tests, which decide; it is migration 216's index condition, byte for byte,
+ *  because SQLite uses a partial index only when the query repeats its WHERE term. */
+export const WORKFLOW_EXCEPTION_TAG_ROWS = `(tags LIKE '%"workflow-exception"%' OR tags LIKE '%\\%')`;
+
 /** Tag prefixes: `workflow:`/`instance:` extend the SHIPPED stamp
  *  (workflow-runtime.ts / workflow-projector.ts already emit them);
  *  `step:`/`exception:`/`occurrence:` are WF-5's additions (arch cell 2).

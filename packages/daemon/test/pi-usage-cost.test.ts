@@ -5,8 +5,6 @@ import { describe, it, expect, afterEach } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { extractPiUsageFacts, parsePiSessionHeader, type PiSessionBoundary } from "../src/domain/pi-usage-facts.js";
 import { PiUsageEntriesStore, validPiUsageFact } from "../src/domain/pi-usage-entries-store.js";
 import { computeCostView, PI_COST_COVERAGE } from "../src/domain/usage-series.js";
@@ -18,6 +16,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { buildPiRunnerCommand } from "../src/adapters/pi-runner-protocol.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const usage = (input: number, output: number, cost?: number) => ({
   input, output, cacheRead: 5, cacheWrite: 1, totalTokens: input + output + 6,
@@ -276,8 +275,7 @@ describe("the runner command and args", () => {
 const dbs: Database.Database[] = [];
 afterEach(() => { for (const d of dbs.splice(0)) d.close(); });
 function db(): Database.Database {
-  const d = createDb();
-  migrate(d, ALL_MIGRATIONS);
+  const d = createAllMigrationsTestDb();
   dbs.push(d);
   return d;
 }
