@@ -198,7 +198,7 @@ const COSTS = [
   "The team file isn't rewritten: the database and rig export show the new runtime, the imported YAML keeps the old one, so a later converge reports a deferred change_runtime.",
   "Source settings are cleared, not mapped: model, effort, Codex profile and, when the runtime changes, an explicit native permission choice (an account move within one runtime keeps it). A model or effort the seat's agent spec declares for the source runtime doesn't apply either.",
   "A second process runs on the target's account until cutover.",
-  "A Claude successor runs the switch's own steps (its identity read, the confirmation, its queue reads when it takes over) without a permission prompt, whatever its permission mode; the mode applies to its work after that.",
+  "A Claude successor runs the switch's own steps (its identity read, the confirmation, its queue reads when it takes over) without a permission prompt, whatever its permission mode. The read-only ones stay allowed in that Claude conversation until a fresh launch; its mode covers everything else.",
   "Messages sent to the seat while it switches are held, not typed; rig send says the seat is switching and until when, and they need sending again afterwards.",
   "A failed switch can leave the target runtime's prepared files (its seat storage and projections).",
   "Single-pane seats support Codex, Claude Code, Pi, OMP RPC (omp) and the native OMP UI (omp-tui).",
@@ -653,8 +653,10 @@ export class SeatRuntimeSwitchService {
         // A successor stopped at a prompt (a permission dialog, or a question with choices) is named as that, with where it
         // waited, not only as a missing confirmation.
         const read = screen && (target === "claude-code" || target === "codex") ? classifyPaneActivity(screen, { runtime: target }) : null;
+        // That session closes with this attempt, so the message names it as closed and points a retry at its own session.
         const atPrompt = read?.reason === "permission_prompt" || read?.reason === "selection_prompt" ? ` It was waiting at a prompt that nobody answered, in tmux session `
-          + `${row.staging_session}${read.evidence ? ` (${read.evidence})` : ""}; a prompt there can be answered while the switch waits (tmux attach -t ${row.staging_session}).` : "";
+          + `${row.staging_session}${read.evidence ? ` (${read.evidence})` : ""}, which has now closed. On another try, a prompt can be answered while `
+          + "the switch waits, in that try's own openrig-switch-… session." : "";
         return abandon(`The ${target} successor didn't confirm the handover within ${Math.round(timeoutMs / 1000)} s, so it isn't shown able to carry on.${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
       }
       const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));

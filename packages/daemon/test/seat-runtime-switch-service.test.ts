@@ -1183,6 +1183,10 @@ profiles:
     expect((result as { message: string }).message).toMatch(new RegExp(`didn't confirm the handover within 3 s, so it isn't shown able to carry on\\. `
       + `It was waiting at a prompt that nobody answered, in tmux session openrig-switch-${staging.id.toLowerCase()}`));
     expect((result as { message: string }).message).toContain("Do you want to proceed?");
+    // That session closes with the attempt, so the message says so and doesn't offer to attach to it.
+    expect((result as { message: string }).message).toContain(", which has now closed. On another try, a prompt can be answered while the switch waits");
+    expect((result as { message: string }).message).not.toContain("tmux attach");
+    expect(fakeTmux.killSession).toHaveBeenCalledWith(`openrig-switch-${staging.id.toLowerCase()}`);
     expect(staging).toMatchObject({ phase: "abandoned", committed_at: null });
     expect(nodeRow().runtime).toBe("claude-code");
   });
