@@ -141,6 +141,17 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     expect(code).toBe(0);
   }, 90_000);
 
+  // The refusal is held from the moment it's answered. A runner that posts its turn's Stop and only then, late, the
+  // permission_prompt broke that hold before the notification arrived, so the hold check must still catch it.
+  it("catches a turn-end Stop sent before a late permission_prompt in case 4", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4", ...clock.args], " --break stop-before-late-notification --notify-delay 6000", [], 90_000, clock.env);
+    const result = report.results.find((r) => r.id === "4")!;
+    expect(result.status).toBe("fail");
+    expect(result.checks.filter((c) => !c.ok).map((c) => c.name)).toContainEqual("denied_by_seat: no idle Stop or beat while holding that attention");
+    expect(code).toBe(1);
+  }, 90_000);
+
   // --wait-ms is for slow machines: a larger one must stretch the fake agent's own timings with the check's settling times,
   // so a runner that keeps the contract still passes. With fixed fake timings, a factor of 3 outgrows case 1's handshake
   // delay; case 2's holds would first be outgrown at about a factor of 12.

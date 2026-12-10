@@ -513,8 +513,10 @@ const cases = {
       }
       await waitFor(() => h.log().some((e) => e.dir === "out" && e.msg.result?.stopReason), scale(abort ? 6000 : 4000));
       await sleep(scale(800));
-      r.check(`${label}: no idle Stop or beat while holding that attention`, shown && nonExitStops(h, shown.at).length === 0,
-        `posted ${nonExitStops(h, shown?.at ?? 0).map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
+      // The refusal is held from the moment the runner answers it, so a Stop before a late notification counts too. The
+      // runner's startup reports come before the prompt, so they're not counted.
+      r.check(`${label}: no idle Stop or beat while holding that attention`, shown && nonExitStops(h, answer.at).length === 0,
+        `posted ${nonExitStops(h, answer.at).map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
       const next = Date.now();
       h.paste(message(h, "carry on"));
       r.check(`${label}: the next prompt is accepted as usual, which clears it`,

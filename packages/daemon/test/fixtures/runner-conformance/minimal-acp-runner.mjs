@@ -193,6 +193,12 @@ async function onPermission(msg) {
   if (!breaks.has("silent-permission")) show(`permission asked: ${toolCall?.title}`);
   const refuseAndHold = () => {
     refuse(msg.id); attention = true;
+    // stop-before-late-notification: the late notification goes out on its own timer, so the turn's Stop (which this
+    // break also posts while holding attention) arrives first.
+    if (notifyDelayMs && breaks.has("stop-before-late-notification")) {
+      setTimeout(() => { void post("Notification", "permission_prompt"); }, notifyDelayMs);
+      return;
+    }
     if (notifyDelayMs) holdNextPostMs = notifyDelayMs;
     void post("Notification", "permission_prompt");
   };
@@ -315,7 +321,7 @@ async function prompt(text) {
   } else {
     const reason = breaks.has("cancelled-always") && cancelSent ? "cancelled" : res.result.stopReason;
     const answered = breaks.has("no-end-after-answer") && answeredTurn === turn;
-    if ((!attention || breaks.has("stop-while-attention")) && !stoppedEarly && !answered) await post("Stop", reason);
+    if ((!attention || breaks.has("stop-while-attention") || breaks.has("stop-before-late-notification")) && !stoppedEarly && !answered) await post("Stop", reason);
   }
   if (deferredWithdraw) {
     const { askId, reason } = deferredWithdraw;
