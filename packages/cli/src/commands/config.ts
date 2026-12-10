@@ -1,6 +1,7 @@
 import { Command } from "commander";
 import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
 import { initWorkspaceCommand } from "./config-init-workspace.js";
+import { readOpenRigUrl } from "../openrig-compat.js";
 
 function formatRow(key: string, value: unknown): string {
   const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
@@ -292,9 +293,14 @@ Precedence: CLI flag > environment variable > config file > default`)
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
         }
         if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
-          console.error(resolved.source === "env"
-            ? `note: the running daemon applies '${key}' within about a second unless its own environment sets it, as this shell's does; rig ps --resources shows the cadence it is using.`
-            : `note: the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
+          // OPENRIG_URL names the daemon this shell's commands reach, which reads its own machine's config.json: this
+          // command saved only the file named here, so it can't say that daemon applies it.
+          const target = readOpenRigUrl();
+          console.error(target
+            ? `note: this saved '${key}' in ${store.configPath}; the daemon at ${target} (OPENRIG_URL) applies it within about a second only if that is the config.json it reads, so for a daemon on another machine, set it there. rig ps --resources shows the cadence it is using.`
+            : resolved.source === "env"
+              ? `note: the running daemon applies '${key}' within about a second unless its own environment sets it, as this shell's does; rig ps --resources shows the cadence it is using.`
+              : `note: the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
         }
       } catch (err) {
         console.error((err as Error).message);
