@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import type Database from "better-sqlite3";
@@ -11,6 +12,12 @@ import { recordSlowSyncSite } from "../domain/sync-site-wrap.js";
  * The operation is the statement's first keyword or the PRAGMA's name, and only from a fixed list (otherwise `other`),
  * so a span never carries SQL text, values or a caller-chosen name such as a schema alias.
  *
+ * Statement spans (run, get, all, iterate, exec) end with a statement tag, `.s` plus the first 8 hex digits of the
+ * SHA-256 of the statement's whitespace-collapsed SQL, for example `sqlite.get.select.s1a2b3c4d`. The tag tells slow
+ * statements apart without carrying their text; anyone holding the source can recompute a statement's tag with
+ * `statementTag()`. Bound values never reach the hash. It is computed once per prepare(), and for exec() only when
+ * the call was slow.
+ *
  * A slow span also notes whether the main database file changed while it ran: the site gets `.main_file_changed` when
  * the file's last write came more than 10 ms after the span started (one stat, made only after a call was already
  * slow, so a write just before the call never counts). It is an observation, not a cause: any connection or process
@@ -23,7 +30,8 @@ import { recordSlowSyncSite } from "../domain/sync-site-wrap.js";
  */
 export function withSqliteTiming(db: Database.Database): Database.Database {
   const file = db.memory ? null : db.name;
-  const timed = <T>(site: string, fn: () => T): T => {
+  // `site` may be a function so a name that costs work (a statement tag) is only built for a call that was slow.
+  const timed = <T>(site: string | (() => string), fn: () => T): T => {
     const startedAt = performance.now();
     const startedWall = Date.now();
     let outcome: "ok" | "failed" = "failed";
@@ -33,7 +41,7 @@ export function withSqliteTiming(db: Database.Database): Database.Database {
       return value;
     } finally {
       const durationMs = performance.now() - startedAt;
-      if (durationMs >= SLOW_OPERATION_THRESHOLD_MS) recordSlowSyncSite(site + (mainFileChangedSince(file, startedWall) ? ".main_file_changed" : ""), durationMs, outcome);
+      if (durationMs >= SLOW_OPERATION_THRESHOLD_MS) recordSlowSyncSite((typeof site === "string" ? site : site()) + (mainFileChangedSince(file, startedWall) ? ".main_file_changed" : ""), durationMs, outcome);
     }
   };
 
@@ -52,7 +60,7 @@ export function withSqliteTiming(db: Database.Database): Database.Database {
 
   db.prepare = ((source: string) => {
     const statement = native.prepare().call(db, source) as object;
-    const verb = firstKeyword(source);
+    const verb = `${firstKeyword(source)}.${statementTag(source)}`;
     const methods = statement as Methods;
     const step = { run: driver(statement, "run"), get: driver(statement, "get"), all: driver(statement, "all"), iterate: driver(statement, "iterate") };
     for (const method of ["run", "get", "all"] as const) {
@@ -73,7 +81,7 @@ export function withSqliteTiming(db: Database.Database): Database.Database {
     return statement;
   }) as typeof db.prepare;
 
-  db.exec = ((source: string) => timed(`sqlite.exec.${firstKeyword(source)}`, () => native.exec().call(db, source))) as typeof db.exec;
+  db.exec = ((source: string) => timed(() => `sqlite.exec.${firstKeyword(source)}.${statementTag(source)}`, () => native.exec().call(db, source))) as typeof db.exec;
 
   db.pragma = ((source: string, options?: Database.PragmaOptions) =>
     timed(`sqlite.pragma.${pragmaName(source)}`, () => native.pragma().call(db, source, options))) as typeof db.pragma;
@@ -122,6 +130,11 @@ const PRAGMA_WORD = new RegExp(LEAD + String.raw`(?:[A-Za-z_][A-Za-z0-9_]{0,63}\
 export function firstKeyword(source: string): string {
   const word = FIRST_WORD.exec(source)?.[1]?.toLowerCase();
   return word && SQL_VERBS.has(word) ? word : "other";
+}
+
+/** The statement tag: `s` and the first 8 hex digits of the SHA-256 of the SQL with whitespace runs collapsed. */
+export function statementTag(source: string): string {
+  return "s" + createHash("sha256").update(source.replace(/\s+/g, " ").trim()).digest("hex").slice(0, 8);
 }
 
 /** The PRAGMA's name (after an optional `schema.`, which is never kept), when it is a known PRAGMA; otherwise `other`. */
