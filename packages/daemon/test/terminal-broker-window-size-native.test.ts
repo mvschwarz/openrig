@@ -6,9 +6,10 @@ import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_pro
 import { promisify } from "node:util";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { TerminalSessionBroker, type TerminalSubscriber } from "../src/terminal/TerminalSessionBroker.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-websize-${process.pid}`;
+const SOCK = tmuxFixtureName("websize");
 const env: NodeJS.ProcessEnv = { ...process.env };
 delete env.TMUX;
 const exec = async (cmd: string): Promise<string> =>
