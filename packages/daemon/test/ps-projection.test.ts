@@ -14,7 +14,7 @@ vi.mock("../src/domain/node-inventory.js", async (importOriginal) => {
   };
 });
 import type Database from "better-sqlite3";
-import { monotonicFactory } from "ulid";
+import { decodeTime, monotonicFactory } from "ulid";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { PsProjectionService, deriveRigLifecycleState, seatNeedsAttention, arbitratedNeedsInputSignal } from "../src/domain/ps-projection.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -189,9 +189,12 @@ describe("PsProjectionService", () => {
       .run(`bind-${missing}`, missing, `tmux-${missing}`);
     const missingSession = seedSession(missing, "running"); attention(missingSession);
     bus.emit({ type: "node.startup_failed", rigId, nodeId: missing, error: "refused", sessionId: missingSession, stage: "post_delivery_readiness", freshContextPending: true });
+    // The verdict counts only when it's strictly after the session's creation: its id's millisecond and its stored second.
+    const created = (db.prepare("SELECT created_at FROM sessions WHERE id = ?").get(missingSession) as { created_at: string }).created_at;
+    const observedAt = new Date(Math.max(decodeTime(missingSession), Date.parse(`${created.replace(" ", "T")}Z`)) + 1).toISOString();
     new SeatIdentityStore(db).upsert({ nodeId: missing, verdict: "pane_missing", evidenceSource: "tmux_session", reason: "session_missing",
       evidence: { registeredPane: "%1", observedPid: null, observedCommand: null, matchedLayer: null },
-      sessionName: `tmux-${missing}`, observedAt: new Date().toISOString() });
+      sessionName: `tmux-${missing}`, observedAt });
 
     const inventory = getNodeInventory(db, rigId);
     const node = (id: string) => inventory.find((entry) => entry.logicalId === id)!;
