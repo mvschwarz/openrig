@@ -142,7 +142,8 @@ import {
   USAGE_LIMIT_BLOCKER_TAG,
   type ParkWakeStatus,
 } from "./queue-wake-repository.js";
-import { AUTO_REGISTERED_POLICIES, WatchdogJobsRepository, type WatchdogJob } from "./watchdog-jobs-repository.js";
+import { AUTO_REGISTERED_POLICIES, WatchdogJobsRepository, isGeneratedContinuityWatch, type WatchdogJob } from "./watchdog-jobs-repository.js";
+import { nextDueAt as nextJobDueAt } from "./watchdog-due.js";
 import { isMap, isNode, isScalar, isSeq, parse as parseYaml, parseDocument, visit, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
 import { parseWatchdogSpec, watchdogJobTarget } from "./watchdog-policy-engine.js";
 import { periodicReminderSpecProblem } from "./policies/periodic-reminder.js";
@@ -387,6 +388,7 @@ export interface SeatMoveLastOccurrence {
   status: "delivered" | "retained" | "indeterminate" | "failed" | "not_yet_due";
   targetSession?: string;
   occurrenceId?: string;
+  /** When the scheduler next evaluates the job; absent when it is due now or that time can't be shown as a date. */
   nextDueAt?: string;
 }
 
@@ -448,9 +450,17 @@ export function seatMoveMemberChange(planned: SeatMoveMember, now: SeatMoveMembe
   // its retry still works; the spec isn't checked for it.
   const nowAction = now.action.kind === "move" && planned.action.kind === "move" && planned.action.specDigest === undefined
     ? (({ specDigest: _omit, ...rest }) => rest)(now.action) : now.action;
+  // A move accepted by the version before jobs could move skipped a row its attached watchdog job wakes, in that version's
+  // words: with the row and its wake unchanged (checked above), it is still the same skip (#4420).
+  if (planned.action.kind === "skip" && now.action.kind === "skip" && planned.wake?.kind === "watchdog"
+    && planned.action.reason === earlierWatchdogSkipReason(planned.wake.ref)) return null;
   if (canonicalJson(nowAction) !== canonicalJson(planned.action)) return "planned action changed";
   return null;
 }
+
+/** The skip reason the version before jobs could move gave a row its attached watchdog job wakes. */
+const earlierWatchdogSkipReason = (jobId: string) =>
+  `attached watchdog job ${jobId} wakes this row; move or detach it first (moving jobs comes in a later version)`;
 
 /** JSON with object keys in sorted order, so two equal values compare equal whatever order a tool wrote their keys in. */
 export function canonicalJson(value: unknown): string {
@@ -9165,7 +9175,9 @@ export class QueueRepository {
   private seatMoveJobSkipReason(job: WatchdogJob, recipientSession: string | null, sourceAddresses: Set<string>,
     attachments: string[], selectedIds: Set<string>, shared?: SeatMoveSharedAddresses): string | null {
     if (job.state !== "active") return `job is ${job.state}`;
-    if (job.policy === "seat-pool" || job.specYaml.includes("generated_by: continuity-policy-materializer")) return "rig-derived job";
+    // A continuity watch the daemon generated, by its registration and mode as well as its marker: a reminder whose text
+    // only quotes the marker is an ordinary reminder.
+    if (job.policy === "seat-pool" || isGeneratedContinuityWatch(job)) return "rig-derived job";
     if (AUTO_REGISTERED_POLICIES.includes(job.policy)) return "rig-derived auto-registration";
     if (isQueueWait(job.specYaml)) return "queue-controlled repeating wait";
     if (this.wakeRepo.hasTimerArm(job.jobId)) return "queue-controlled park timer";
@@ -9205,8 +9217,8 @@ export class QueueRepository {
           WHERE audit_pointer = ? AND substr(outbox_id, 1, 20) = 'watchdog-occurrence-'
           ORDER BY ts_dispatched DESC, rowid DESC LIMIT 1`,
       ).get(job.jobId) as { outbox_id: string; destination_session: string; delivery_state: string; ts_dispatched: string } | undefined;
-      // At a queue-only seat the artifact policies keep no receipt (#4420): a later queue row or note made there is in
-      // history alone, untracked by any receipt, and is newer than the receipt of an earlier occurrence.
+      // A queue row or note an artifact policy wrote at a queue-only seat before such a write got its own receipt (#4420)
+      // is in history alone, untracked by any receipt, and is newer than the receipt of an earlier occurrence.
       const history = row && job.policy !== "periodic-reminder" ? latestHistory() : undefined;
       const laterUntracked = !!history && history.evaluated_at >= row!.ts_dispatched
         && isQueueOnlyDeliveryCode(history.delivery_status) && parseNotes(history.evaluation_notes).outboxIds === undefined;
@@ -9228,8 +9240,11 @@ export class QueueRepository {
         return { status, targetSession: row.delivery_target_session };
       }
     }
-    const since = Date.parse(job.lastEvaluationAt ?? job.registeredAt);
-    const nextDueAt = Number.isFinite(since) ? new Date(since + job.intervalSeconds * 1000).toISOString() : undefined;
+    // The scheduler's own due time (watchdog-due.ts). None when the job is due now or its time isn't a date the report can
+    // show; neither stops the move.
+    const due = nextJobDueAt(job);
+    const dueDate = due === null ? null : new Date(due);
+    const nextDueAt = dueDate && Number.isFinite(dueDate.getTime()) ? dueDate.toISOString() : undefined;
     return { status: "not_yet_due", ...(nextDueAt ? { nextDueAt } : {}) };
   }
 

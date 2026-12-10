@@ -1151,7 +1151,7 @@ describe("queue-only seat: a watchdog reminder is never typed (#3076)", () => {
     expect(next.f.submissions).toEqual([]);
   });
 
-  it("an artifact reminder at a queue-only seat becomes its queue row and keeps no occurrence receipt", async () => {
+  it("an artifact reminder at a queue-only seat becomes its queue row, recorded as the occurrence's delivered receipt", async () => {
     const f = fixture();
     const rows: string[] = [];
     const deliver = makeWatchdogDeliver({ sessionTransport: f.transport, outbox: f.outbox, isQueueOnlySeat: name => name === seat,
@@ -1160,7 +1160,10 @@ describe("queue-only seat: a watchdog reminder is never typed (#3076)", () => {
       { jobId: "artifact-job", policy: "artifact-pool-ready", occurrenceId: "artifact-queue-only" });
     expect(result).toMatchObject({ status: "ok", code: "queued_as_row" });
     expect(rows).toEqual(["qitem-watchdog-artifact-queue-only"]);
-    expect(f.outbox.getById("watchdog-occurrence-artifact-queue-only")).toBeFalsy();
+    // Only the written row is recorded: a later pass reconciles it instead of sending it again (#4420).
+    expect(f.outbox.getById("watchdog-occurrence-artifact-queue-only")).toMatchObject({ destinationSession: seat, deliveryState: "delivered" });
+    expect(JSON.parse(f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id = ?").pluck()
+      .get("watchdog-occurrence-artifact-queue-only") as string).watchdog.queueOnly).toEqual({ code: "queued_as_row", qitemId: "qitem-watchdog-artifact-queue-only" });
     expect(f.submissions).toEqual([]);
   });
 

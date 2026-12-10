@@ -22,7 +22,8 @@ type Receipt = { attempts: number; retryAt?: string; message: string; nextAction
   queueOnlyTarget?: boolean };
 
 /** Occurrence custody uses the existing outbox. The watchdog's own loop is its only retry driver.
- * Condition policies keep their existing receipts; this is for scheduled periodic reminders, including digests. */
+ * This is for scheduled periodic reminders, including digests, and for the artifact policies (`artifact-pool-ready`,
+ * `edge-artifact-required`); other condition policies keep their existing receipts. */
 export function withWatchdogReceipts(send: DeliveryFn, deps: {
   outbox: OutboxHandler; now?: () => Date; retryIntervalSeconds?: number; retryCap?: number;
   isQueueOnlySeat?: (sessionName: string) => boolean;
@@ -152,16 +153,41 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         if (receipt) save(member.id, { ...receipt, attempts });
       }
     })();
+    /** A queue-only artifact delivery becomes a delivered receipt, at the seat it was written for. A receipt an attempt
+     *  already holds (in flight or uncertain) is left as it is. */
+    const recordQueued = (members: typeof selected, code: QueueOnlyDeliveryCode, delivery: DeliveryOutcome) => outbox.db.transaction(() => {
+      for (const member of members) {
+        if (!outbox.getById(member.id)) {
+          outbox.record({ outboxId: member.id, senderSession: "watchdog@system", destinationSession: delivery.targetSession ?? activeRequest.targetSession,
+            body: activeRequest.message, auditPointer: member.jobId });
+        }
+        if (!["pending", "failed"].includes(outbox.getById(member.id)!.deliveryState)) continue;
+        // An owed receipt from an earlier no-input attempt at another seat follows the delivery, as a claim's does.
+        outbox.db.prepare("UPDATE outbox_entries SET destination_session = ? WHERE outbox_id = ?")
+          .run(delivery.targetSession ?? activeRequest.targetSession, member.id);
+        const receipt = read(member.id);
+        outbox.claimForDelivery(member.id);
+        outbox.finalizeDelivery(member.id, "delivered");
+        save(member.id, { attempts: receipt?.attempts ?? 0, message: request.message,
+          queueOnly: { code, ...(delivery.queuedQitemId ? { qitemId: delivery.queuedQitemId } : {}) } });
+      }
+    })();
     const initialTarget = resolveTarget();
     if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached" };
     if (source.resolveTarget) activeRequest = { ...activeRequest, refreshTarget: resolveTarget };
-    // At a queue-only seat the artifact policies write their queue row as they do without receipts; queue-only restart
-    // recovery stays with the periodic reminders (#4420).
-    if (source.policy !== "periodic-reminder" && deps.isQueueOnlySeat?.(activeRequest.targetSession)) selected = [];
+    // At a queue-only seat the artifact policies write their queue row or note as they do without receipts; queue-only
+    // restart recovery stays with the periodic reminders (#4420). Only a written row or note is recorded, below.
+    let queued: typeof selected = [];
+    if (source.policy !== "periodic-reminder" && deps.isQueueOnlySeat?.(activeRequest.targetSession)) { queued = selected; selected = []; }
     if (!selected.length) {
       const delivery = await send(activeRequest, source);
-      // Nothing was written and nothing is spent: the job stays due for its current recipient.
-      if (delivery.recipientChanged && (delivery.sent === false || delivery.inputPhase === "not_reached")) return { ...delivery, deferred: true };
+      // Nothing was written and nothing is spent: the job stays due for its current recipient, or until it resolves.
+      if ((delivery.recipientChanged || delivery.recipientUnresolved) && (delivery.sent === false || delivery.inputPhase === "not_reached")) {
+        return { ...delivery, deferred: true };
+      }
+      // The row or note is this occurrence's delivery. Its receipt lets a pass after a failed history write reconcile it,
+      // at this seat or at the typed seat the work moved to, instead of sending it again (#4420).
+      if (delivery.status === "ok" && isQueueOnlyDeliveryCode(delivery.code)) recordQueued(queued, delivery.code, delivery);
       return { ...delivery, targetSession: delivery.targetSession ?? activeRequest.targetSession };
     }
     const prior = reconcile(source);
@@ -203,8 +229,9 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     try { result = await send(source.resolveTarget ? { ...activeRequest, refreshTarget: resolveTarget } : activeRequest, source); }
     catch (error) { result = { status: "failed", error: (error as Error).message }; }
     const noInput = result.sent === false || result.inputPhase === "not_reached";
-    if (result.recipientChanged && noInput) {
-      // Moved before any input: not a failed attempt. The next pass claims it again for the current recipient.
+    if ((result.recipientChanged || result.recipientUnresolved) && noInput) {
+      // Moved, or not resolvable (a draining seat), before any input: not a failed attempt. The next pass claims it again
+      // for the current recipient once it resolves.
       releaseClaim();
       return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession };
     }

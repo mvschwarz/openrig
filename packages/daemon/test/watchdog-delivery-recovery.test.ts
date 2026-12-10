@@ -147,7 +147,7 @@ describe("an undelivered scheduled occurrence remains owed", () => {
       return { action: "send" as const, target: job.target, message: "artifact ready", conditionReceipt: "manifest:one" };
     } };
     const results: SendResult[] = [refused as SendResult];
-    const send = vi.fn(async () => results.shift() ?? delivered);
+    const send = vi.fn(async (_session: string, _body: string) => results.shift() ?? delivered);
     const f = boot(database(), send, false, [artifactPolicy]);
     const job = f.jobs.register({ policy, specYaml: `target: { session: ${seat} }\nmessage: artifact\n`,
       targetSession: seat, intervalSeconds: 3600, registeredBySession: "owner@test" });
@@ -160,6 +160,9 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     expect(send).toHaveBeenCalledTimes(2);
     expect(occurrence(f, job.jobId).deliveryState).toBe("delivered");
     expect(f.jobs.getByIdOrThrow(job.jobId).state).toBe("active");
+    // Its receipt never replays uncertain input, so the typed text doesn't warn that it may repeat.
+    expect(send.mock.calls[1]?.[1]).toContain("artifact ready");
+    expect(send.mock.calls[1]?.[1]).not.toContain("Delivery may repeat");
 
     const reminderSend = vi.fn(async () => refused as SendResult);
     const r = boot(database(), reminderSend), reminder = arm(r);
@@ -413,6 +416,98 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     expect(send).toHaveBeenCalledOnce();
   });
 
+  it.each(["periodic-reminder", "artifact-pool-ready"] as const)("an occurrence of a %s job whose seat starts draining during the send, before input, stays owed without spending an attempt, however often", async (policy) => {
+    const artifactPolicy = { name: "artifact-pool-ready", async evaluate(job: { target: { session: string } }) {
+      return { action: "send" as const, target: job.target, message: "artifact ready", conditionReceipt: "manifest:one" };
+    } };
+    let draining = false, drainsLeft = 5;
+    // The drain starts once the send is under way; the transport's pre-input check then refuses it with nothing written.
+    const send = vi.fn(async (_session: string, _body: string, options?: { beforeWrite?: () => void }) => {
+      if (drainsLeft-- <= 0) return delivered;
+      draining = true;
+      try { options?.beforeWrite?.(); } catch (error) {
+        return { ok: false, sessionName: seat, sent: false, inputPhase: "not_reached", error: (error as Error).message } as SendResult;
+      }
+      return delivered;
+    });
+    const f = boot(database(), send, false, [artifactPolicy], {}, { deliveryDeferred: () => draining });
+    const job = f.jobs.register({ policy, specYaml: `target: { session: ${seat} }\nmessage: Check the work\n`,
+      targetSession: seat, intervalSeconds: 3600, registeredBySession: "owner@test" });
+    later(3600);
+    for (let drain = 1; drain <= 5; drain++) {
+      await f.scheduler.runTickNow();
+      expect(send).toHaveBeenCalledTimes(drain);
+      expect(occurrence(f, job.jobId)).toMatchObject({ deliveryState: "pending" });
+      // While the seat drains, nothing is sent.
+      later(1); await f.scheduler.runTickNow();
+      expect(send).toHaveBeenCalledTimes(drain);
+      draining = false; later(1);
+    }
+    await f.scheduler.runTickNow();
+    expect(send).toHaveBeenCalledTimes(6);
+    expect(occurrence(f, job.jobId)).toMatchObject({ deliveryState: "delivered" });
+    expect(JSON.parse(f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id = ?")
+      .pluck().get(occurrence(f, job.jobId).outboxId) as string).watchdog.attempts).toBe(1);
+    expect(f.jobs.getByIdOrThrow(job.jobId).state).toBe("active");
+    expect(f.history.listForJob(job.jobId).map((entry) => entry.deliveryStatus)).toEqual(["ok"]);
+  });
+
+  it.each([
+    ["periodic-reminder", false], ["artifact-pool-ready", false], ["edge-artifact-required", false], ["workflow-keepalive", true],
+  ] as const)("a typed %s send warns that delivery may repeat: %s", async (policy, warns) => {
+    const f = boot(database(), async () => delivered);
+    const texts: string[] = [];
+    const deliver = makeWatchdogDeliver({ sessionTransport: { send: async (_session: string, text: string) => { texts.push(text); return delivered; } },
+      outbox: f.outbox, now: () => new Date() } as never);
+    // Only a receipt-tracked policy never replays uncertain input; an untracked one keeps the warning.
+    expect(await deliver({ targetSession: seat, message: "the work is ready" }, { jobId: `warn-${policy}`, policy, occurrenceId: `warn-${policy}` }))
+      .toMatchObject({ status: "ok" });
+    expect(texts).toHaveLength(1);
+    expect(texts[0]!.includes("Delivery may repeat after an unconfirmed attempt.")).toBe(warns);
+  });
+
+  it.each([
+    ["an uncertain earlier attempt's receipt is kept as it is", "indeterminate", "indeterminate", seat],
+    ["an owed receipt from a no-input attempt at another seat is delivered at the queue-only seat", "failed", "delivered", "queue-only-successor@test"],
+  ] as const)("when an artifact wake is written at a queue-only seat, %s", async (_case, before, after, destination) => {
+    const f = boot(database(), async () => delivered);
+    const id = "watchdog-occurrence-typed-then-queued", successor = "queue-only-successor@test";
+    f.outbox.record({ outboxId: id, senderSession: "watchdog@system", destinationSession: seat, body: "artifact ready", auditPointer: "typed-then-queued" });
+    f.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ?").run(before, id);
+    const deliver = withWatchdogReceipts(async () => ({ status: "ok" as const, code: "queued_as_row" as const, queuedQitemId: "qitem-watchdog-x", targetSession: successor }),
+      { outbox: f.outbox, isQueueOnlySeat: () => true });
+    const source: WatchdogDeliverySource = { jobId: "typed-then-queued", policy: "edge-artifact-required", occurrenceId: "typed-then-queued" };
+    expect(await deliver({ targetSession: successor, message: "artifact ready" }, source)).toMatchObject({ status: "ok", code: "queued_as_row" });
+    expect(f.outbox.getById(id)).toMatchObject({ deliveryState: after, destinationSession: destination });
+  });
+
+  it.each([
+    ["changed", { recipientChanged: true }], ["stopped resolving", { recipientUnresolved: true }],
+  ] as const)("a queue-only artifact send whose recipient %s only after input started is not deferred: the attempt is the seat's", async (_how, flag) => {
+    const f = boot(database(), async () => delivered);
+    const deliver = withWatchdogReceipts(async () => ({ status: "failed" as const, sent: true, inputPhase: "attempted" as const, error: "late", ...flag }),
+      { outbox: f.outbox, isQueueOnlySeat: () => true });
+    const outcome = await deliver({ targetSession: seat, message: "artifact ready" },
+      { jobId: "late-change", policy: "artifact-pool-ready", occurrenceId: "late-change" });
+    expect(outcome).toMatchObject({ status: "failed", inputPhase: "attempted" });
+    expect(outcome.deferred).toBeUndefined();
+  });
+
+  it("defers a queue-only artifact send that a draining seat stops before any input, with no row written", async () => {
+    const f = boot(database(), async () => delivered);
+    const rows: string[] = [];
+    const deliver = makeWatchdogDeliver({ sessionTransport: { send: async () => delivered }, outbox: f.outbox, now: () => new Date(),
+      isQueueOnlySeat: () => true, createQueueRow: async ({ qitemId }: { qitemId: string }) => { rows.push(qitemId); return { qitemId, state: "pending" }; } } as never);
+    // The recipient resolves for the receipt's first check, then the seat starts draining.
+    const targets: Array<string | null> = [seat];
+    const source: WatchdogDeliverySource = { jobId: "queued-drain", policy: "artifact-pool-ready", occurrenceId: "queued-drain" };
+    Object.defineProperty(source, "resolveTarget", { value: () => targets.length ? targets.shift()! : null, enumerable: false });
+    expect(await deliver({ targetSession: seat, message: "artifact ready" }, source))
+      .toMatchObject({ status: "failed", deferred: true, recipientUnresolved: true, inputPhase: "not_reached" });
+    expect(rows).toEqual([]);
+    expect(f.outbox.getById("watchdog-occurrence-queued-drain")).toBeFalsy();
+  });
+
   it("releases a claimed receipt back to pending if the dispatch target disappears before transport", async () => {
     const targets: Array<string | null> = [seat, null, seat, seat, seat];
     const send = vi.fn(async () => ({ status: "ok" as const }));
@@ -484,7 +579,7 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     }
   });
 
-  it("names an artifact wake's row at a queue-only seat with main's message-based occurrence id, and keeps no receipt there", async () => {
+  it("names an artifact wake's row at a queue-only seat with main's message-based occurrence id, and records the row as its delivered receipt", async () => {
     const directory = mkdtempSync(join(tmpdir(), "rig-artifact-queue-only-"));
     try {
       writeFileSync(join(directory, "ready.md"), "---\nstatus: ready\nentry: queue-only probe\n---\nEvidence is ready.\n");
@@ -504,10 +599,45 @@ describe("an undelivered scheduled occurrence remains owed", () => {
       // Main's id for this wake: the job, the generation and the rendered message (no earlier fire to append).
       const mainId = createHash("sha256").update(JSON.stringify([job.jobId, null, message])).digest("hex");
       expect(rows).toEqual([`qitem-watchdog-${mainId}`]);
-      expect(f.outbox.listForSender("watchdog@system").filter(e => e.auditPointer === job.jobId)).toEqual([]);
+      expect(f.outbox.listForSender("watchdog@system").filter(e => e.auditPointer === job.jobId)
+        .map(e => [e.destinationSession, e.deliveryState])).toEqual([[seat, "delivered"]]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    ["a cold row", {}, "queued_as_row"],
+    ["a note on its earlier open row", { noteQueuedRow: () => "qitem-earlier-row" }, "noted_on_queued_row"],
+  ] as const)("an artifact wake written at a queue-only seat as %s, whose history then failed, is reconciled after a move to a typed seat, never typed", async (_written, writer, code) => {
+    const artifactPolicy = { name: "artifact-pool-ready", async evaluate(job: { target: { session: string } }) {
+      return { action: "send" as const, target: job.target, message: "artifact ready", conditionReceipt: "manifest:one" };
+    } };
+    const typed = "typed-successor@test", rows: string[] = [];
+    const send = vi.fn(async (session: string) => ({ ...delivered, sessionName: session }));
+    const f = boot(database(), send, false, [artifactPolicy], { isQueueOnlySeat: (session: string) => session === seat,
+      createQueueRow: async ({ qitemId }: { qitemId: string }) => { rows.push(qitemId); return { qitemId, state: "pending" }; }, ...writer });
+    const job = f.jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${seat} }\nmessage: artifact\n`,
+      targetSession: seat, intervalSeconds: 3600, registeredBySession: "owner@test" });
+    later(3600);
+    vi.spyOn(f.history, "record").mockImplementationOnce(() => { throw new Error("history interrupted after the queue write"); });
+    await f.scheduler.runTickNow();
+    expect(f.errors).toHaveLength(1);
+    expect(rows).toHaveLength(code === "queued_as_row" ? 1 : 0);
+    expect(f.jobs.getByIdOrThrow(job.jobId).lastFireAt).toBeNull();
+
+    const current = f.jobs.getByIdOrThrow(job.jobId);
+    expect(f.jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: seat,
+      expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: typed })).toBe(true);
+    later(1);
+    await f.scheduler.runTickNow();
+
+    expect(send).not.toHaveBeenCalled();
+    expect(f.history.listForJob(job.jobId)[0]).toMatchObject({ skipReason: "delivery_receipt_reconciled", deliveryStatus: code });
+    expect(f.jobs.getByIdOrThrow(job.jobId)).toMatchObject({ state: "active", lastFireAt: new Date().toISOString() });
+    later(3600);
+    await f.scheduler.runTickNow();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("ends an artifact send intent with no result as indeterminate and never replays it", async () => {

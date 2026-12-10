@@ -117,11 +117,14 @@ export function makeWatchdogDeliver(deps: {
     const recipientMoved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientChanged: true,
       error: "The reminder recipient changed before input; nothing was written, and the next pass delivers it to the current recipient.",
       targetSession, continuityActionCompleted });
-    const unresolved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", error: "The current recipient could not be resolved.", targetSession });
+    // An unresolved recipient (a draining seat) before any input is not a spent attempt: the receipt gives its claim back.
+    let recipientUnresolved = false;
+    const unresolved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientUnresolved: true,
+      error: "The current recipient could not be resolved.", targetSession });
     /** true while the current recipient is still this attempt's; false once a move changed it; null when unresolved. */
     const recipientCurrent = (): boolean | null => {
       const currentTarget = refreshTarget?.();
-      if (currentTarget === null) return null;
+      if (currentTarget === null) { recipientUnresolved = true; return null; }
       if (currentTarget && currentTarget !== targetSession) recipientChanged = true;
       return !recipientChanged;
     };
@@ -176,7 +179,9 @@ export function makeWatchdogDeliver(deps: {
       if (deps.isQueueOnlySeat?.(targetSession) && deps.createQueueRow) {
         return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource), continuityActionCompleted, targetSession };
       }
-      const warning = deps.outbox && source.policy === "periodic-reminder" ? "" : "Delivery may repeat after an unconfirmed attempt.\n";
+      // A receipt-tracked send never replays uncertain input, so only an untracked one can repeat.
+      const tracked = source.policy === "periodic-reminder" || source.policy === "artifact-pool-ready" || source.policy === "edge-artifact-required";
+      const warning = deps.outbox && tracked ? "" : "Delivery may repeat after an unconfirmed attempt.\n";
       const payload = formatWatchdogDeliveryMessage(source, warning + message);
       checkTerminal();
       // SessionTransport still owns recipient, approval and draft protection. Only an occurrence admitted by the
@@ -200,7 +205,9 @@ export function makeWatchdogDeliver(deps: {
         // so a queued reminder would read delivered before anything took it (#3270).
         { actorSession: "watchdog@system", openrigNotice: true, auditPointer: source.jobId, noHookBridge: true, notificationCurrent,
           ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
-      if (recipientChanged && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") return recipientMoved();
+      if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
+        return recipientChanged ? recipientMoved() : unresolved();
+      }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.
       if (result.outcome === "retained") return { status: "retained", outboxIds: result.outboxIds, continuityActionCompleted, fact, targetSession,

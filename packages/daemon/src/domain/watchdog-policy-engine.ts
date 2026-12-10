@@ -95,6 +95,9 @@ export interface DeliveryOutcome {
   /** A seat move changed the recipient before any input (#4420): nothing was written, and the occurrence is still owed
    *  to the current recipient without spending an attempt. */
   recipientChanged?: boolean;
+  /** The recipient couldn't be resolved before any input (a draining seat, #4420): nothing was written, and the
+   *  occurrence stays owed without spending an attempt. */
+  recipientUnresolved?: boolean;
   memberOutcomes?: Record<string, DeliveryOutcome>;
   /** What the attempt's own send result says happened, in the shared words (member-connection.v1); `ok` beside it is
    *  the status, not the fact, so `ok` with `unknown` is unknown. Absent where no send result was read (an exception, or a
