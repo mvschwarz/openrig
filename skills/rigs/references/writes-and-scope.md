@@ -6,7 +6,9 @@ SKILL.md's principle "Say what you'll run and change first" points here. Read it
 
 Tell the person what you're about to run and why before you run it. Don't install system packages or change their
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
-already gave for that same launch counts, so don't ask twice. Starting OpenRig and a team writes files: Codex hooks and settings in
+already gave for that same launch counts, so don't ask twice. A yes covers the steps you described for it (setup,
+starting the daemon, the config writes below, starting the team), so don't ask again for each command; ask again only
+for a change outside what you described. Starting OpenRig and a team writes files: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
 and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
@@ -16,7 +18,11 @@ line in `.claude/settings.local.json` unless that file already sets another one.
 per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
 Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
-before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
+before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
+OpenRig's README). If they'd rather approve each step, a per-seat choice changes it for that seat's future launches:
+`rig seat set-permissions <seat> --mode manual --reason "<why>"` for a Claude Code seat (Claude Code's own Manual
+mode), or `--codex-permissions <file>` for a Codex seat, with the sandbox and approval they choose, such as
+`{"sandbox": "workspace-write", "approval": "on-request"}`.
 
 **What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
 in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
