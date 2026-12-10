@@ -32,6 +32,16 @@ function fixture(recordedCwd: string, opts: { inSessions?: boolean } = {}) {
 }
 
 describe("alignPiSessionCwd", () => {
+  it("recognizes a session inside a folder whose name starts with two dots", () => {
+    const f = fixture("OLD");
+    const dir = path.join(f.sessionsDir, "..archive");
+    fs.mkdirSync(dir);
+    const sessionFile = path.join(dir, path.basename(f.sessionFile));
+    fs.renameSync(f.sessionFile, sessionFile);
+    expect(alignPiSessionCwd({ sessionFile, sessionsDir: f.sessionsDir, cwd: f.newDir, rewrite: true }).kind).toBe("moved");
+    expect(JSON.parse(fs.readFileSync(sessionFile, "utf8").split("\n")[0]!).cwd).toBe(f.newDir);
+  });
+
   it("points the header at the seat's folder and keeps every other byte", () => {
     const f = fixture("OLD");
     const outcome = alignPiSessionCwd({ sessionFile: f.sessionFile, cwd: f.newDir, sessionsDir: f.sessionsDir, rewrite: true });
