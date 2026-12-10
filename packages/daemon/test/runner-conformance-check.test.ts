@@ -152,6 +152,17 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     expect(code).toBe(1);
   }, 90_000);
 
+  // A runner's startup idle report can arrive before its accepted post for the first prompt has. Case 4b's pending ask
+  // counts idle Stops from that accepted post, in the runner's order, so it waits for the post rather than counting the
+  // startup report as an idle Stop while the ask waits.
+  it("passes case 4b for a runner whose accepted post arrives after its startup idle report and the ask", async () => {
+    const clock = scaledClock();
+    const { code, report } = await check(["--cases", "4b", ...clock.args], " --startup-idle 0 --accepted-delay 4000", [], 90_000, clock.env);
+    expect(failing(report)).toEqual([]);
+    expect(report.results.map((r) => [r.id, r.status])).toEqual([["4b", "pass"]]);
+    expect(code).toBe(0);
+  }, 90_000);
+
   // A runner may report idle at startup, and a slow first request can deliver that report after the refusal. It was made
   // before the turn's prompt, not while holding the refusal, so case 4 must still pass.
   it("passes case 4 for a runner whose startup idle report arrives after the refusal", async () => {

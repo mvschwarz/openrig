@@ -16,6 +16,8 @@
 // does, and still sends session/cancel if the turn is open by then.
 // --notify-delay <ms> keeps it another way too: a refusal's Notification/permission_prompt goes out <ms> late, holding the
 // posts behind it, as a slow request does. The agent has its refusal at once.
+// --accepted-delay <ms> keeps it another way too: each UserPromptSubmit/accepted goes out <ms> late, holding the posts
+// behind it. The agent gets the prompt without waiting on that post, so the turn goes on while it's late.
 import { spawn } from "node:child_process";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -30,6 +32,7 @@ const readRetries = argv.includes("--read-retries") ? Number(argv[argv.indexOf("
 const startupIdleMs = argv.includes("--startup-idle") ? Number(argv[argv.indexOf("--startup-idle") + 1]) : null;
 const interruptDelayMs = argv.includes("--interrupt-delay") ? Number(argv[argv.indexOf("--interrupt-delay") + 1]) : 0;
 const notifyDelayMs = argv.includes("--notify-delay") ? Number(argv[argv.indexOf("--notify-delay") + 1]) : 0;
+const acceptedDelayMs = argv.includes("--accepted-delay") ? Number(argv[argv.indexOf("--accepted-delay") + 1]) : 0;
 // --beat: the optional working beat (section 4). While a turn is open and nothing waits on a person, post active/liveness
 // every 10 s with livenessSeconds 30; after delivering an answer to an ask OpenRig opened, post active/permission_resolved
 // first. Breaks: beat-after-stop, beat-during-ask, no-resolve, beat-time-backwards (each beat says it happened 15 s
@@ -311,8 +314,10 @@ async function prompt(text) {
     const late = turn;
     setTimeout(() => { if (beatTurn === late && !attention) void post("active", "liveness", { turnId: String(late), livenessSeconds: 30 }); }, 17_000).unref();
   }
+  if (acceptedDelayMs) holdNextPostMs = acceptedDelayMs;
   const accepted = post("UserPromptSubmit", "accepted", { turnId: String(turn), occurredAt: acceptedAt });
-  if (startupIdleMs === null) await accepted; // with --startup-idle, the agent doesn't wait on the post, as in dsh's runner
+  // With --startup-idle or --accepted-delay, the agent doesn't wait on the post, as in dsh's runner.
+  if (startupIdleMs === null && !acceptedDelayMs) await accepted;
   const res = await call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
   await withdrawLive("turn_ended");
   if (!breaks.has("beat-after-stop")) beatTurn = null;

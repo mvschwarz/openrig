@@ -444,10 +444,11 @@ const cases = {
     if (!r.check("asked: the request is submitted", submitted, "no submit")) return r;
     await waitFor(() => p.hooks("Stop", "end_turn")[0], scale(12000) + quiet + opts.waitMs);
     const resolvedPost = p.hooks("active", "permission_resolved")[0];
+    const askedTurn = await waitFor(() => p.hooks("UserPromptSubmit", "accepted")[0]);
     const before = p.hooks("active", "liveness").filter((b) => at(b) > submitted.at && (!resolvedPost || seqOf(b) < seqOf(resolvedPost)));
     r.check("asked: no beat while the ask waits on a person", before.length === 0, `${before.length} beats while it waited`);
     r.check("asked: after the answer, active/permission_resolved names the turn and the ask, before any beat",
-      resolvedPost && resolvedPost.body.askId && resolvedPost.body.turnId === p.hooks("UserPromptSubmit", "accepted")[0]?.body.turnId,
+      resolvedPost && resolvedPost.body.askId && resolvedPost.body.turnId === askedTurn?.body.turnId,
       resolvedPost ? `permission_resolved: ${JSON.stringify({ turnId: resolvedPost.body.turnId, askId: resolvedPost.body.askId })}` : "no permission_resolved");
 
     // OpenRig permits at submit when no one can be asked: no ask opens, so nothing waits and the beats go on.
@@ -519,9 +520,11 @@ const cases = {
       // report the runner made before this turn's prompt (a runner may report idle at startup) wasn't made while holding,
       // however late its POST arrives, so the count follows the runner's own order as well.
       const turn = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
-      const held = stopsAfter(h, turn).filter((p) => p.at >= answer.at);
-      r.check(`${label}: no idle Stop or beat while holding that attention`, shown && held.length === 0,
-        `posted ${held.map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
+      if (r.check(`${label}: the prompt's accepted post arrives`, turn, "no UserPromptSubmit/accepted for the prompt")) {
+        const held = stopsAfter(h, turn).filter((p) => p.at >= answer.at);
+        r.check(`${label}: no idle Stop or beat while holding that attention`, shown && held.length === 0,
+          `posted ${held.map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
+      }
       const next = Date.now();
       h.paste(message(h, "carry on"));
       r.check(`${label}: the next prompt is accepted as usual, which clears it`,
@@ -652,8 +655,12 @@ const cases = {
         await sleep(scale(1500));
         check(h, "pending: the runner keeps reading the ask", h.permissionCalls("GET").length >= 1, "no read of the ask");
         check(h, "pending: nothing is delivered while no one has answered", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
-        const turn = h.hooks("UserPromptSubmit", "accepted").at(-1);
-        check(h, "pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
+        // Stops count from the prompt's accepted post in the runner's own order, so a startup idle report isn't one made
+        // while the ask waits. That post can arrive late, so it's waited for; a runner that never sends it fails for that.
+        const turn = await waitFor(() => h.hooks("UserPromptSubmit", "accepted").at(-1));
+        if (check(h, "pending: the prompt's accepted post arrives", turn, "no UserPromptSubmit/accepted for the prompt")) {
+          check(h, "pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
+        }
         h.paste(message(h, "allow it"));
         await sleep(scale(800));
         check(h, "pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
@@ -773,7 +780,7 @@ const cases = {
     const exited = await waitFor(() => h.hooks("Stop", `${opts.name}_exited`)[0]);
     r.check(`Stop/${opts.name}_exited is posted`, exited, `posts: ${h.posts().map((p) => `${p.body?.hookEvent}/${p.body?.subtype}`).join(", ")}`);
     // Any idle report for the turn the agent died in counts, before or after the exit; one from before the turn doesn't.
-    const turn = h.hooks("UserPromptSubmit", "accepted")[0];
+    const turn = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
     const idle = turn ? stopsAfter(h, turn) : nonExitStops(h, died.at);
     r.check("no idle report for the turn it died in", idle.length === 0, idle.map((p) => p.body.subtype).join(", "));
     return r;
