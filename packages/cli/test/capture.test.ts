@@ -88,6 +88,31 @@ describe("Capture CLI", () => {
     return prog;
   }
 
+  it("prints a JSON error on stdout when --json is used with a stopped daemon", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const originalExitCode = process.exitCode;
+    const clientFactory = vi.fn();
+    try {
+      process.exitCode = undefined;
+      await captureCommand({
+        lifecycleDeps: { ...mockLifecycleDeps(), fetch: vi.fn(async () => { throw new Error("connection refused"); }) },
+        clientFactory,
+      }).parseAsync(["dev-impl@my-rig", "--json"], { from: "user" });
+      expect(process.exitCode).toBe(1);
+      expect(clientFactory).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(log.mock.calls[0]![0])).toMatchObject({
+        error: { fact: expect.any(String), consequence: expect.any(String), action: expect.any(String) },
+      });
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      process.exitCode = originalExitCode;
+      log.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   it("capture prints pane content", async () => {
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "capture", "dev-impl@my-rig"]);

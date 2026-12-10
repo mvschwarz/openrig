@@ -1,9 +1,11 @@
 import { Command } from "commander";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { execSync } from "node:child_process";
 import { readTerminalsEvidence, resolveDaemonPath } from "../daemon-lifecycle.js";
+import { daemonExposure, daemonListenerLines, interfacesWhenLocal, readDaemonListenerEvidence } from "../daemon-listener-diagnostics.js";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { DaemonClient, ForeignLocalDaemonError, formatDaemonHostForUrl } from "../client.js";
 import { ConfigStore } from "../config-store.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
@@ -14,7 +16,7 @@ import {
   readCmuxSocketControlModeFromText,
   resolveCmuxSettingsPath,
 } from "../cmux-config.js";
-import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl } from "../tmux-health.js";
+import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl, tmuxInstallGuidance } from "../tmux-health.js";
 import { parse as parseYaml } from "yaml";
 import { compareSpecToLive, topologyFromRigSpec, topologyFromLiveLogicalIds } from "@openrig/daemon/spec-conformance";
 import { findRig, loginShellPath, recordedRig } from "@openrig/daemon/rig-lookup";
@@ -36,8 +38,10 @@ export interface DoctorDeps {
   baseDir: string;
   readFile: (path: string) => string | null;
   /** `timeoutMs` bounds one command; without it a command runs to completion, as before. */
-  exec: (cmd: string, opts?: { timeoutMs?: number }) => string;
+  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => string;
   checkPort: (port: number, host: string) => Promise<boolean>;
+  /** This machine's network interfaces (os.networkInterfaces), read only when the daemon checked runs here. */
+  networkInterfaces?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
   configStore: Pick<ConfigStore, "resolve">;
   platform?: NodeJS.Platform;
   /** Same CODEX_HOME and credential environment used by setup. */
@@ -60,7 +64,7 @@ export interface DoctorDeps {
    */
   specPath?: string;
   /** Live seat ids (`<pod>.<member>`) for the spec's rig; null when the topology cannot be read. */
-  fetchLiveLogicalIds?: (rigName: string) => Promise<string[] | null>;
+  fetchLiveSpecNodes?: (rigName: string) => Promise<LiveSpecNode[] | null>;
   /** Where `rig` resolves, read with the openrig plugin's own lookup (#4064). Default: that lookup, with the login shell
    *  run through `exec`, and the real file system's realpath. */
   rigLookup?: RigLookup;
@@ -240,7 +244,7 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
       status: "fail",
       message: "tmux not found.",
       reason: "OpenRig uses tmux to manage agent sessions.",
-      fix: "Install tmux: brew install tmux (macOS), apt install tmux (Linux).",
+      fix: tmuxInstallGuidance(deps.platform),
     });
   } else if (tmuxProbe.code === "not_runnable" || tmuxProbe.code === "check_failed") {
     const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail");
@@ -248,7 +252,8 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
   } else if (tmuxProbe.available && tmuxProbe.version) {
     checks.push({ name: "tmux", status: "pass", message: tmuxProbe.version });
     // #980: a tmux whose server exits on `capture-pane -p` fails every seat at launch.
-    const capture = probeTmuxCapture((cmd, opts) => deps.exec(cmd, opts));
+    const capture = probeTmuxCapture((cmd, opts) => deps.exec(cmd, opts), undefined, platform);
+    if (capture.cleanupWarning) checks.push({ name: "tmux_capture_cleanup", status: "skipped", message: capture.cleanupWarning });
     if (capture.status === "fail") {
       const failure = buildTmuxCaptureFailure(tmuxProbe.version, capture.detail);
       checks.push({ name: "tmux_capture", status: "fail", message: failure.message, reason: failure.reason, fix: failure.fix });
@@ -360,7 +365,7 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
       ]);
     } finally { clearTimeout(timer); }
   };
-  // #3315: the one /healthz body the port check reads also says whether the daemon reaches its tmux server.
+  // Reuse the port check's /healthz body for listener and tmux-server diagnostics.
   let healthBody: unknown = null;
   const portCheck = deps.checkPort(daemonPort, daemonHost).then(async (available): Promise<DoctorCheck> => {
     if (available) {
@@ -427,6 +432,19 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
   }
 
   asyncChecks.push(buildTmuxControlModeCheck(deps, daemonBase));
+  asyncChecks.push(portCheck.then((): DoctorCheck => {
+    const evidence = readDaemonListenerEvidence(healthBody);
+    const lines = daemonListenerLines(evidence);
+    if (evidence) lines.push("For bearer checks, run rig daemon status on the daemon's host using its OpenRig home.");
+    return { name: "daemon_listeners", status: evidence?.bound ? "pass" : "skipped", message: lines.join(" ") };
+  }));
+  asyncChecks.push(portCheck.then((): DoctorCheck => {
+    // This machine's interfaces say which addresses a wildcard listener opens, so they count only when the daemon
+    // checked is this machine's.
+    const interfaces = interfacesWhenLocal(daemonHost, (deps.networkInterfaces ?? networkInterfaces)());
+    const exposure = daemonExposure(readDaemonListenerEvidence(healthBody), interfaces);
+    return { name: "daemon_exposure", status: exposure.status, message: exposure.message, ...(exposure.fix ? { fix: exposure.fix } : {}) };
+  }));
   asyncChecks.push(portCheck.then(() => terminalServerCheck(healthBody)));
   asyncChecks.push(buildSpecConformanceCheck(deps));
 
@@ -556,9 +574,9 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     return { name, status: "fail", message: `Rig spec could not be read at ${deps.specPath}.` };
   }
 
-  let spec: { name?: unknown; pods?: unknown };
+  let spec: { name?: unknown } & Partial<Parameters<typeof topologyFromRigSpec>[0]>;
   try {
-    spec = parseYaml(raw) as { name?: unknown; pods?: unknown };
+    spec = parseYaml(raw) as typeof spec;
   } catch (err) {
     return { name, status: "fail", message: `Rig spec at ${deps.specPath} is not valid YAML: ${(err as Error).message}` };
   }
@@ -567,8 +585,8 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     return { name, status: "fail", message: `Rig spec at ${deps.specPath} declares no name or no pods.` };
   }
 
-  let liveIds: string[] | null;
-  try { liveIds = deps.fetchLiveLogicalIds ? await deps.fetchLiveLogicalIds(rigName) : null; }
+  let liveNodes: LiveSpecNode[] | null;
+  try { liveNodes = deps.fetchLiveSpecNodes ? await deps.fetchLiveSpecNodes(rigName) : null; }
   catch (error) {
     if (error instanceof AmbiguousLiveRigError) return {
       name, status: "skipped",
@@ -579,7 +597,7 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     if (error instanceof ForeignLocalDaemonError) return { name, status: "fail", message: error.message };
     throw error;
   }
-  if (liveIds === null) {
+  if (liveNodes === null) {
     return {
       name,
       status: "skipped",
@@ -588,20 +606,38 @@ async function buildSpecConformanceCheck(deps: DoctorDeps): Promise<DoctorCheck>
     };
   }
 
-  const result = compareSpecToLive(topologyFromRigSpec(spec as never), topologyFromLiveLogicalIds(liveIds));
-  if (result.conforms) {
+  const result = compareSpecToLive(
+    topologyFromRigSpec({ pods: spec.pods }),
+    topologyFromLiveLogicalIds(liveNodes.map(node => node.logicalId)),
+  );
+  const runtimeBySeat = new Map(liveNodes.map(node => [node.logicalId?.trim(), node.runtime]));
+  const runtimeDrift: string[] = [];
+  for (const pod of spec.pods) {
+    if (!pod?.id) continue;
+    for (const member of pod.members ?? []) {
+      if (!member?.id || typeof member.runtime !== "string") continue;
+      const seat = `${pod.id}.${member.id}`;
+      const live = runtimeBySeat.get(seat);
+      if (live !== undefined && live !== member.runtime) {
+        runtimeDrift.push(`${seat}: spec ${member.runtime}, live ${live ?? "(unset)"}`);
+      }
+    }
+  }
+  if (result.conforms && runtimeDrift.length === 0) {
     return {
       name,
       status: "pass",
       message: `Spec matches the running rig '${rigName}' (${result.spec.pods} pods/${result.spec.seats} seats).`,
     };
   }
+  const differences = result.message ? [result.message] : [];
+  if (runtimeDrift.length) differences.push(`seat runtime differs: ${runtimeDrift.join(", ")}`);
   return {
     name,
     status: "warn",
-    message: `Rig '${rigName}': ${result.message}`,
-    reason: "A bundle export copies the SPEC verbatim, so this rig would export smaller than it runs.",
-    fix: "Reconcile the spec with the running topology, then re-run this check to verify the write-back.",
+    message: `Rig '${rigName}': ${differences.join("; ")}`,
+    reason: "A bundle export copies the spec verbatim, including its declared seats and runtimes.",
+    fix: "Reconcile the spec with the running rig, then re-run this check.",
   };
 }
 
@@ -768,8 +804,8 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
 
 /** The standalone doctor's command runner. A command with `timeoutMs` is bounded (the tmux capture probe passes one); others
  *  run to completion, as before. */
-export function doctorExec(c: string, opts?: { timeoutMs?: number }): string {
-  return execSync(c, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], ...(opts?.timeoutMs ? { timeout: opts.timeoutMs } : {}) });
+export function doctorExec(c: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }): string {
+  return execSync(c, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"], ...(opts?.env ? { env: opts.env } : {}), ...(opts?.timeoutMs ? { timeout: opts.timeoutMs } : {}) });
 }
 
 function readTmuxMouseMode(deps: DoctorDeps): "on" | "off" | null {
@@ -787,7 +823,9 @@ class AmbiguousLiveRigError extends Error {
 }
 
 /** Raw topology reads retain their existing headers; the owner policy is shared with the client. */
-export async function readLiveLogicalIds(base: string, rigName: string, ownerClient = new DaemonClient(base)): Promise<string[] | null> {
+type LiveSpecNode = { logicalId?: string | null; runtime?: string | null };
+
+export async function readLiveSpecNodes(base: string, rigName: string, ownerClient = new DaemonClient(base)): Promise<LiveSpecNode[] | null> {
   try {
     await ownerClient.assertLocalOwner();
     let rigs: Array<{ id?: string; name?: string }> = [];
@@ -806,7 +844,7 @@ export async function readLiveLogicalIds(base: string, rigName: string, ownerCli
     const rig = matches[0];
     if (!rig?.id) return null;
     await ownerClient.assertLocalOwner();
-    let nodes: Array<{ logicalId?: string | null }> = [];
+    let nodes: LiveSpecNode[] = [];
     const nodesRes = await fetchWithTimeout(fetch, `${base}/api/rigs/${rig.id}/nodes`, {}, {
       timeoutMs: DOCTOR_HTTP_TIMEOUT_MS,
       timeoutMessage: "Doctor's live node read timed out.",
@@ -816,7 +854,7 @@ export async function readLiveLogicalIds(base: string, rigName: string, ownerCli
       },
     });
     if (!nodesRes.ok) return null;
-    return nodes.map((n) => n.logicalId ?? "");
+    return nodes;
   } catch (error) {
     if (error instanceof ForeignLocalDaemonError || error instanceof AmbiguousLiveRigError) throw error;
     return null;
@@ -830,8 +868,30 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
 
   cmd
     .option("--json", "JSON output for agents")
-    .option("--spec <path>", "Rig spec to check against the running rig of the same name (spec-vs-live topology)")
-    .action(async (opts: { json?: boolean; spec?: string }) => {
+    .option("--community-harnesses", "Check installed community harness presets on the daemon")
+    .option("--spec <path>", "Compare the spec's topology and declared seat runtimes with the running rig of the same name")
+    .action(async (opts: { json?: boolean; spec?: string; communityHarnesses?: boolean }) => {
+      if (opts.communityHarnesses) {
+        const config = (depsOverride?.configStore ?? new ConfigStore()).resolve();
+        const base = `http://${formatDaemonHostForUrl(config.daemon.host ?? "127.0.0.1")}:${config.daemon.port ?? DEFAULT_PORT}`;
+        const { data } = await new DaemonClient(base).get<{
+          dir: string;
+          harnesses: Array<{ name: string; path: string; usable: boolean; problem?: string; command?: string; executable?: string; limits?: string[] }>;
+        }>("/api/community-harnesses?preflight=true");
+        const healthy = data.harnesses.every((preset) => preset.usable);
+        if (opts.json) console.log(JSON.stringify({ healthy, ...data }, null, 2));
+        else {
+          console.log(`Community harness presets in ${data.dir}`);
+          for (const preset of data.harnesses) {
+            console.log(`  [${preset.usable ? "OK" : "FAIL"}] ${preset.name} (${preset.path}): ${preset.problem ?? preset.command}`);
+            if (preset.executable) console.log(`    Windows executable: ${preset.executable}`);
+            for (const limit of preset.limits ?? []) console.log(`    Limit: ${limit}`);
+          }
+          console.log("Preset validation reads the daemon's configuration. It does not launch the command.");
+        }
+        if (!healthy) process.exitCode = 1;
+        return;
+      }
       const deps: DoctorDeps = depsOverride ?? {
         exists: existsSync,
         baseDir: import.meta.dirname,
@@ -840,15 +900,14 @@ export function doctorCommand(depsOverride?: DoctorDeps): Command {
         checkPort: defaultCheckPort,
         configStore: new ConfigStore(),
         mkdirp: (dirPath: string) => mkdirSync(dirPath, { recursive: true }),
-        checkWritable: (dirPath: string) => accessSync(dirPath, constants.W_OK),
         specPath: opts.spec ? path.resolve(opts.spec) : undefined,
         // Returns null when the live side is unavailable; a known foreign owner is reported. The conformance check treats null as
         // "unknown" and skips — an unreachable daemon must never read as a matching topology.
-        fetchLiveLogicalIds: async (rigName: string): Promise<string[] | null> => {
+        fetchLiveSpecNodes: async (rigName: string): Promise<LiveSpecNode[] | null> => {
           try {
             const cfg = new ConfigStore().resolve();
             const base = `http://${formatDaemonHostForUrl(cfg.daemon.host ?? "127.0.0.1")}:${cfg.daemon.port ?? DEFAULT_PORT}`;
-            return await readLiveLogicalIds(base, rigName);
+            return await readLiveSpecNodes(base, rigName);
           } catch (error) {
             if (error instanceof ForeignLocalDaemonError || error instanceof AmbiguousLiveRigError) throw error;
             return null;

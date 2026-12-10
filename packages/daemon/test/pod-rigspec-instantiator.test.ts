@@ -26,7 +26,6 @@ import { ServiceOrchestrator } from "../src/domain/service-orchestrator.js";
 import { ComposeServicesAdapter } from "../src/adapters/compose-services-adapter.js";
 import { ContinuityPolicyMaterializer } from "../src/domain/continuity-policy-materializer.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
-import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
@@ -41,6 +40,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RigSpec } from "../src/domain/types.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function mockTmux(): TmuxAdapter {
   return {
@@ -947,6 +947,139 @@ profiles:
     } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("names a Codex seat's skill file the catalog can't index exactly once in the launch result", async () => {
+    // The instantiator and the startup orchestrator both write the seat's catalog; only the later write, the one the seat
+    // starts with, names what it left out, so each rejected file is one warning, not one per writer.
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "instantiator-rejected-skill-codex-"));
+    let db: ReturnType<typeof createFullTestDb> | undefined;
+    try {
+      const installed = nodePath.join(root, "installed");
+      const plugin = nodePath.join(installed, "agents/impl/plugins/core");
+      const project = nodePath.join(root, "project");
+      fs.mkdirSync(nodePath.join(plugin, ".codex-plugin"), { recursive: true });
+      fs.writeFileSync(nodePath.join(plugin, ".codex-plugin/plugin.json"), '{"name":"core","version":"0.1.4"}');
+      fs.mkdirSync(nodePath.join(plugin, "skills/queue-handoff"), { recursive: true });
+      fs.writeFileSync(nodePath.join(plugin, "skills/queue-handoff/SKILL.md"), "---\nname: queue-handoff\ndescription: Use when handing work to another seat.\n---\nPlugin\n");
+      fs.writeFileSync(nodePath.join(installed, "agents/impl/agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  plugins:\n    - id: core\n      source:\n        kind: local\n        path: plugins/core\nprofiles:\n  default:\n    uses:\n      plugins: [core]\n');
+      fs.mkdirSync(project, { recursive: true });
+      execFileSync("git", ["init", "-q", project]);
+      const fixture = setup(undefined, undefined, undefined, undefined, undefined, {
+        fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: fs.existsSync },
+        skillsRootResolver: () => nodePath.join(root, "no-catalog"), skillReconciler: vi.fn(reconcileSkillLoadout),
+      });
+      db = fixture.db;
+      const rig = makeRigSpec({ pods: [{ id: "dev", label: "Dev", edges: [], members: [
+        { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: project },
+      ] }] });
+      // A skill file already in the seat's storage before this launch (a person's, or from an earlier launch) whose plain
+      // YAML description holds ": ", so the scan can't index it; both catalog writes see it.
+      let rejected = "";
+      const result = await fixture.inst.instantiate(RigSpecCodec.serialize(rig), installed, { prelaunchHook: async (rigId) => {
+        rejected = nodePath.join(seatSkillsRoot(rigId, "dev.impl", "codex"), "tour-guide", "SKILL.md");
+        fs.mkdirSync(nodePath.dirname(rejected), { recursive: true });
+        fs.writeFileSync(rejected, "---\nname: tour-guide\ndescription: folders with tour: true\n---\nbody\n");
+        return { ok: true };
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const seat = seatSkillsRoot(result.ok ? result.result.rigId : "", "dev.impl", "codex");
+      expect(rejected.startsWith(seat)).toBe(true);
+      expect(fs.existsSync(rejected)).toBe(true);
+      expect(fs.readFileSync(nodePath.join(nodePath.dirname(seat), "catalog.md"), "utf8")).not.toContain("tour-guide");
+      const text = JSON.stringify(result);
+      expect(text.split(`seat_skill_not_indexed: ${rejected}: `).length - 1, text).toBe(1);
+    } finally { db?.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  // #4475 r2: a launch that ends before startup's own catalog write keeps the early scan's note, once; one whose final
+  // scan finds the file repaired carries no stale note.
+  async function launchWithRejectedSkill(arrange: (fixture: ReturnType<typeof setup>, rejectedPath: () => string) => void) {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "instantiator-rejected-skill-r2-"));
+    const installed = nodePath.join(root, "installed");
+    const plugin = nodePath.join(installed, "agents/impl/plugins/core");
+    const project = nodePath.join(root, "project");
+    fs.mkdirSync(nodePath.join(plugin, ".codex-plugin"), { recursive: true });
+    fs.writeFileSync(nodePath.join(plugin, ".codex-plugin/plugin.json"), '{"name":"core","version":"0.1.4"}');
+    fs.mkdirSync(nodePath.join(plugin, "skills/queue-handoff"), { recursive: true });
+    fs.writeFileSync(nodePath.join(plugin, "skills/queue-handoff/SKILL.md"), "---\nname: queue-handoff\ndescription: Use when handing work to another seat.\n---\nPlugin\n");
+    fs.writeFileSync(nodePath.join(installed, "agents/impl/agent.yaml"), 'name: impl\nversion: "1.0"\nresources:\n  plugins:\n    - id: core\n      source:\n        kind: local\n        path: plugins/core\nprofiles:\n  default:\n    uses:\n      plugins: [core]\n');
+    fs.mkdirSync(project, { recursive: true });
+    execFileSync("git", ["init", "-q", project]);
+    const fixture = setup(undefined, undefined, undefined, undefined, undefined, {
+      fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf8"), exists: fs.existsSync },
+      skillsRootResolver: () => nodePath.join(root, "no-catalog"), skillReconciler: vi.fn(reconcileSkillLoadout),
+    });
+    let rejected = "";
+    arrange(fixture, () => rejected);
+    const rig = makeRigSpec({ pods: [{ id: "dev", label: "Dev", edges: [], members: [
+      { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: project },
+      // A second seat that launches, so the rig's result carries the failed seat's own warnings.
+      { id: "qa", agentRef: "local:agents/qa", profile: "default", runtime: "claude-code", cwd: project },
+    ] }] });
+    fs.mkdirSync(nodePath.join(installed, "agents/qa"), { recursive: true });
+    fs.writeFileSync(nodePath.join(installed, "agents/qa/agent.yaml"), agentYaml("qa"));
+    try {
+      const result = await fixture.inst.instantiate(RigSpecCodec.serialize(rig), installed, { prelaunchHook: async (rigId) => {
+        rejected = nodePath.join(seatSkillsRoot(rigId, "dev.impl", "codex"), "tour-guide", "SKILL.md");
+        fs.mkdirSync(nodePath.dirname(rejected), { recursive: true });
+        fs.writeFileSync(rejected, "---\nname: tour-guide\ndescription: folders with tour: true\n---\nbody\n");
+        return { ok: true };
+      } });
+      const text = JSON.stringify(result);
+      return { text, rejected, count: text.split(`seat_skill_not_indexed: ${rejected}: `).length - 1 };
+    } finally { fixture.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  }
+
+  it("still names a rejected skill file once when the launch fails at projection, before startup's own catalog write", async () => {
+    const { text, count } = await launchWithRejectedSkill(({ codexAdapter }) => {
+      vi.mocked(codexAdapter.project).mockResolvedValue({ projected: [], skipped: [], failed: [{ effectiveId: "x", error: "disk full" }] } as never);
+    });
+    expect(text).toContain("Projection failed for x: disk full");
+    expect(count, text).toBe(1);
+  });
+
+  it("still names a rejected skill file once when a required pre-launch file isn't delivered", async () => {
+    const { text, count } = await launchWithRejectedSkill(({ codexAdapter }) => {
+      vi.mocked(codexAdapter.deliverStartup).mockResolvedValue({ delivered: 0, failed: [{ path: "startup.md", error: "read-only" }] } as never);
+    });
+    expect(text).toContain("Pre-launch file delivery failed: startup.md: read-only");
+    expect(count, text).toBe(1);
+  });
+
+  it("carries no stale rejection when the file is repaired before startup's own catalog write", async () => {
+    const { text, count } = await launchWithRejectedSkill(({ codexAdapter }, rejectedPath) => {
+      vi.mocked(codexAdapter.project).mockImplementation(async () => {
+        fs.writeFileSync(rejectedPath(), "---\nname: tour-guide\ndescription: \"folders with tour: true\"\n---\nbody\n");
+        return { projected: [], skipped: [], failed: [] } as never;
+      });
+    });
+    expect(count, text).toBe(0);
+  });
+
+  // #4475: the launch says whether startup's own catalog scan ran, so a restore's delegated fresh launch can drop its
+  // own early notes on the same rule.
+  it.each([
+    ["ran", false, true],
+    ["didn't run (projection failed first)", true, undefined],
+  ] as const)("says whether startup's own catalog scan %s", async (_label, failProjection, expected) => {
+    const scanned = new Map<string, true | undefined>();
+    await launchWithRejectedSkill(({ inst, codexAdapter }) => {
+      if (failProjection) {
+        vi.mocked(codexAdapter.project).mockResolvedValue({ projected: [], skipped: [], failed: [{ effectiveId: "x", error: "disk full" }] } as never);
+      }
+      // The agent launch every path ends in: the rig's own launch, launchBinding and launchPersistedFresh.
+      type AgentLaunch = (input: { qualifiedId: string }) => Promise<{ seatCatalogScanned?: true }>;
+      const target = inst as unknown as { launchExistingAgentMember: AgentLaunch };
+      const launch = target.launchExistingAgentMember.bind(inst);
+      vi.spyOn(target, "launchExistingAgentMember").mockImplementation(async (input) => {
+        const launched = await launch(input);
+        scanned.set(input.qualifiedId, launched.seatCatalogScanned);
+        return launched;
+      });
+    });
+    expect(scanned.has("dev.impl")).toBe(true);
+    expect(scanned.get("dev.impl")).toBe(expected);
+  });
+
   it("dedupes role guidance when the same file is referenced by resources.guidance and startup.files", async () => {
     const db = createFullTestDb();
     const rigRepo = new RigRepository(db);
@@ -1157,6 +1290,20 @@ profiles:
       expect(launched.status, JSON.stringify(launched)).toBe("launched");
       expect(native).toHaveBeenCalledWith(rigId, node.logicalId, expect.objectContaining({ keepPane: "%1" }));
       expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
+  it("#3870: a kept-pane launch that fails keeps the launcher's warnings in its result", async () => {
+    const { db, rigRepo, inst } = setup();
+    try {
+      const created = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(created.ok).toBe(true); if (!created.ok) return;
+      const rigId = created.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const warning = "Could not update OPENRIG_SEAT_PROJECT_DIR in tmux session \"x\"; fixture";
+      vi.spyOn((inst as any).deps.nodeLauncher, "launchNode")
+        .mockResolvedValue({ ok: false, code: "pane_not_respawned", message: "fixture respawn failed", warnings: [warning] });
+      const launched = await inst.launchPersistedFresh(rigId, node.id, { keepPane: "%1" });
+      expect(launched).toMatchObject({ status: "failed", code: "pane_not_respawned", warnings: [warning] });
     } finally { db.close(); }
   });
 
@@ -1474,14 +1621,13 @@ profiles:
     const content = readFileSync(assetPath, "utf8");
     // The thin overlay's positive guarantees: identity first, the two peer verbs,
     // the thin-transcript warning (guards a live per-runtime recording condition),
-    // and an explicit ask-don't-infer close.
+    // and a close that points to the rig's own onboarding and says to ask for orientation.
     expect(content).toContain("rig whoami --json");
     expect(content).toContain("rig send");
     expect(content).toContain("rig capture");
     // (wrap-safe fragments: the source is hard-wrapped markdown)
-    expect(content).toContain("transcript capture is unreliable");
-    expect(content).toContain("mean the session was quiet");
-    expect(content).toContain("say so rather than inferring");
+    expect(content).toContain("A short or empty transcript can miss activity");
+    expect(content).toContain("Ask for orientation if your rig hasn't provided it");
     // The product decision to keep the boot overlay thin, pinned as absences: no operating-model SDLC and
     // no skill-library routing may ride the default boot overlay (they are opt-in
     // layers, delivered by profile/startup config, never hardcoded here).
@@ -1489,8 +1635,7 @@ profiles:
     expect(content).not.toContain("plan-lock");
     expect(content).not.toContain("openrig-user");
     expect(content).not.toContain("openrig-skills");
-    expect(content).toContain("openrig-onboarding-01.md");
-    expect(content).toContain("onboarding.default_pack.enabled");
+    expect(content).toContain("Use your rig's onboarding");
     // Thin means thin: a hard ceiling so accretion back toward the 3.6KB pre-trim
     // overlay fails loudly instead of silently.
     expect(content.length).toBeLessThan(2500);
@@ -1554,6 +1699,26 @@ profiles:
       expect(failed.length).toBe(1);
     }
     db.close();
+  });
+
+  it("a member whose selection can't be planned is refused before its terminal exists, and the member beside it still launches (#4352)", async () => {
+    const { inst, tmux } = setup({
+      [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl"),
+      // The planner refuses an absolute path after `openrig-home:`; nothing before it does.
+      [`${RIG_ROOT}/agents/qa/agent.yaml`]: `name: qa\nversion: "1.0.0"\nresources:\n  plugins:\n    - id: bad\n      source: { kind: local, path: "openrig-home:/abs/plugin" }\nprofiles:\n  default:\n    uses:\n      plugins: [bad]`,
+    });
+    const result = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec({ pods: [{ id: "dev", label: "Dev", edges: [], members: [
+      { id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." },
+      { id: "qa", agentRef: "local:agents/qa", profile: "default", runtime: "claude-code", cwd: "." },
+    ] }] })), RIG_ROOT);
+    expect(result.ok, JSON.stringify(result).slice(0, 600)).toBe(true);
+    if (!result.ok) return;
+    const failed = result.result.nodes.filter((n) => n.status === "failed");
+    expect(failed.map((n) => n.logicalId)).toEqual(["dev.qa"]);
+    expect(failed[0]!.error).toContain("openrig-home: requires a relative path");
+    expect(result.result.nodes.filter((n) => n.status === "launched").map((n) => n.logicalId)).toEqual(["dev.impl"]);
+    // Only the good member got a terminal; the refused one never had one to leave behind.
+    expect(vi.mocked(tmux.createSession).mock.calls.map((call) => call[0])).toEqual(["dev-impl@test-rig"]);
   });
 
   // T5: same DB handle shared
@@ -1806,7 +1971,7 @@ edges: []
     }
   });
 
-  it("a pod's cold_start opt-in survives rig export for its seats, and a seat added later without it stays out", async () => {
+  it("a pod's cold_start opts in a seat added to it later, a member's own false still wins, and both survive rig export", async () => {
     const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
     // A seat cold-starts on its recipe's member cold_start, else on its recipe's pod cold_start.
     const optedIn = (rigId: string) => Object.fromEntries(rigRepo.getRig(rigId)!.nodes.map((node) => {
@@ -1834,20 +1999,115 @@ edges: []
       const original = await inst.instantiate(yaml, RIG_ROOT);
       expect(original.ok, JSON.stringify(original)).toBe(true);
       if (!original.ok) return;
-      const added = await inst.addMemberToPod(original.result.rigId, "dev",
-        { id: "extra", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
-      expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
-      expect(optedIn(original.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+      for (const member of [{ id: "extra" }, { id: "quiet", cold_start: false }]) {
+        const added = await inst.addMemberToPod(original.result.rigId, "dev",
+          { ...member, agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+        expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+      }
+      expect(optedIn(original.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": true, "dev.quiet": false });
 
       const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
       const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
       const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "cold-rig-imported" }), RIG_ROOT);
       expect(imported.ok, JSON.stringify(imported)).toBe(true);
       if (!imported.ok) return;
-      expect(optedIn(imported.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+      expect(optedIn(imported.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": true, "dev.quiet": false });
     } finally {
       db.close();
     }
+  });
+
+  it("a seat added to a pod takes the cold_start the rig's recipes state for it, past one that states none, and none when they disagree", async () => {
+    const { db, rigRepo, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    const podColdStart = (nodeId: string) => rigRepo.getNodeLaunchRecipe(nodeId)?.rigSpec.pods.find((p) => p.id === "dev")?.coldStart;
+    const setPodColdStart = (nodeId: string, coldStart: boolean | undefined) => {
+      const recipe = rigRepo.getNodeLaunchRecipe(nodeId)!;
+      const pod = recipe.rigSpec.pods.find((p) => p.id === "dev")!;
+      if (coldStart === undefined) delete pod.coldStart;
+      else pod.coldStart = coldStart;
+      db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), nodeId);
+    };
+    const add = async (rigId: string, id: string) => {
+      const added = await inst.addMemberToPod(rigId, "dev",
+        { id, agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+      expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+      return added.ok ? added.result.node.nodeId : "";
+    };
+    try {
+      const member = (id: string) => `      - id: ${id}\n        agent_ref: local:agents/impl\n        profile: default\n        runtime: claude-code\n        cwd: .`;
+      const yaml = `version: "0.2"\nname: cold-rig\npods:\n  - id: dev\n    label: Dev\n    cold_start: true\n    members:\n${member("impl")}\n${member("impl2")}\n    edges: []\nedges: []\n`;
+      const up = await inst.instantiate(yaml, RIG_ROOT);
+      expect(up.ok, JSON.stringify(up)).toBe(true);
+      if (!up.ok) return;
+      const node = (logicalId: string) => rigRepo.getRig(up.result.rigId)!.nodes.find((n) => n.logicalId === logicalId)!.id;
+
+      // A seat added before this change holds a pod without cold_start; it doesn't stop the next one taking the pod's.
+      setPodColdStart(await add(up.result.rigId, "old"), undefined);
+      expect(podColdStart(await add(up.result.rigId, "next"))).toBe(true);
+
+      // Recipes that state different values leave the new seat's pod without one, as before.
+      setPodColdStart(node("dev.impl2"), false);
+      expect(podColdStart(await add(up.result.rigId, "late"))).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  describe("a pod declared with no members", () => {
+    const member = (id: string, extra = "") =>
+      `      - id: ${id}\n        agent_ref: local:agents/impl\n        profile: default\n        runtime: claude-code\n        cwd: .${extra}`;
+    // A seat cold-starts on its recipe's member cold_start, else on its recipe's pod cold_start.
+    const optedIn = (rigRepo: RigRepository, nodeId: string) => {
+      const node = rigRepo.getNode(nodeId)!;
+      const [podId, memberId] = node.logicalId.split(".");
+      const pod = rigRepo.getNodeLaunchRecipe(nodeId)?.rigSpec.pods.find((p) => p.id === podId);
+      return { pod: pod?.coldStart, optedIn: (pod?.members.find((m) => m.id === memberId)?.coldStart ?? pod?.coldStart) === true };
+    };
+
+    it("takes its declared cold_start on the first add from another pod's seat recipe, and a member's own false still wins", async () => {
+      const { db, rigRepo, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+      try {
+        const yaml = `version: "0.2"\nname: cold-rig\npods:\n  - id: dev\n    label: Dev\n    members:\n${member("impl")}\n    edges: []\n`
+          + `  - id: ops\n    label: Ops\n    cold_start: true\n    members: []\n    edges: []\n`
+          + `  - id: idle\n    label: Idle\n    members: []\n    edges: []\nedges: []\n`;
+        const up = await inst.instantiate(yaml, RIG_ROOT);
+        expect(up.ok, JSON.stringify(up)).toBe(true);
+        if (!up.ok) return;
+        const add = async (pod: string, fragment: Record<string, unknown>) => {
+          const added = await inst.addMemberToPod(up.result.rigId, pod,
+            { agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: ".", ...fragment }, RIG_ROOT);
+          expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+          return added.ok ? added.result.node.nodeId : "";
+        };
+        // dev.impl is the only seat; its recipe holds the whole spec, ops and idle included, and stays readable.
+        const implId = rigRepo.getRig(up.result.rigId)!.nodes.find((n) => n.logicalId === "dev.impl")!.id;
+        expect(rigRepo.getNodeLaunchRecipe(implId)?.rigSpec.pods.map((p) => p.id)).toEqual(["dev", "ops", "idle"]);
+        expect(inst.canLaunchPersistedFresh(up.result.rigId, implId)).toBe(true);
+        expect(optedIn(rigRepo, (await add("ops", { id: "watch" })))).toEqual({ pod: true, optedIn: true });
+        expect(optedIn(rigRepo, (await add("ops", { id: "quiet", cold_start: false })))).toEqual({ pod: true, optedIn: false });
+        expect(optedIn(rigRepo, (await add("idle", { id: "extra" })))).toEqual({ pod: undefined, optedIn: false });
+        expect(optedIn(rigRepo, implId)).toEqual({ pod: undefined, optedIn: false });
+      } finally {
+        db.close();
+      }
+    });
+
+    it("is left without a pod cold_start when the rig has no seat whose recipe declares it", async () => {
+      const { db, rigRepo, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+      try {
+        const yaml = `version: "0.2"\nname: cold-rig\npods:\n  - id: ops\n    label: Ops\n    cold_start: true\n    members: []\n    edges: []\nedges: []\n`;
+        const up = await inst.instantiate(yaml, RIG_ROOT);
+        expect(up.ok, JSON.stringify(up)).toBe(true);
+        if (!up.ok) return;
+        const added = await inst.addMemberToPod(up.result.rigId, "ops",
+          { id: "watch", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+        expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+        if (!added.ok) return;
+        expect(optedIn(rigRepo, added.result.node.nodeId)).toEqual({ pod: undefined, optedIn: false });
+      } finally {
+        db.close();
+      }
+    });
   });
 
   it("#3579 R2: a seat that is not Claude is not resolved against its spec: no warning for a notice it never had", async () => {
@@ -2619,8 +2879,7 @@ profiles:
       skills: []
 `.trim();
       // The watchdog store on its own fully migrated database, as the daemon has it: the instantiator's fixture lacks 074's columns.
-      const jobsDb = new Database(":memory:");
-      migrate(jobsDb, ALL_MIGRATIONS);
+      const jobsDb = cloneAllMigrationsTestDb();
       const jobs = new WatchdogJobsRepository(jobsDb);
       const materializer = new ContinuityPolicyMaterializer(jobs, () => null);
       const arm = vi.spyOn(materializer, "arm");

@@ -114,4 +114,11 @@ describe("selfMachineLabel (Slack sender-line machine label)", () => {
   it("returns the id unchanged when the display name already seeded it", () => {
     expect(selfMachineLabel(configured("uni-pc"), "uni-pc")).toBe("uni-pc");
   });
+
+  it("without a display name, names the machine by its hostname, then its one rig, before the generated id", () => {
+    expect(selfMachineLabel(configured(""), "host-4a409197", { hostname: "lab-box-1" })).toBe("lab-box-1");
+    expect(selfMachineLabel(configured(""), "host-4a409197", { hostname: "localhost", rigNames: ["kernel", "lab"] })).toBe("lab");
+    expect(selfMachineLabel(configured(""), "host-4a409197", { hostname: "", rigNames: ["kernel", "lab", "ops"] })).toBe("host-4a409197");
+    expect(selfMachineLabel(configured("uni-pc"), "host-4a409197", { hostname: "lab-box-1" })).toBe("uni-pc");
+  });
 });

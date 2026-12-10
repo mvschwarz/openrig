@@ -1,6 +1,7 @@
+import { readNamedSessionCommand } from "../adapters/session-pane-lookup.js";
 import { ACCOUNT_HOME_PROVIDER_ENV, PI_ACCOUNT_HOME_PROVIDER_ENV, RUNTIME_HOME_VAR, type HomeRuntime } from "./seat-runtime-home.js";
 import { isLaunchWrapperRuntime, validateLaunchWrapper } from "./launch-wrapper.js";
-import { accessSync, closeSync, constants, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import { accessSync, closeSync, constants, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,12 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
+import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
+import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
+import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
+import { resolveWindowsCommand } from "./windows-command.js";
+import { readPlatformEnv } from "./platform-env.js";
+import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
@@ -29,9 +36,55 @@ export function launchDirEnv(cwd: string | null | undefined): Record<string, str
   return cwd && path.isAbsolute(cwd) ? { [SEAT_LAUNCH_DIR_ENV]: cwd } : {};
 }
 
-export function publicSeatEnvironment(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+/** The seat-folder variables a launch gives its process, which the tmux session's own copy must follow (#3870).
+ *  OPENRIG_NODE goes with the project dir: every launch sets or drops the two together, and the Codex plugin hooks run
+ *  only when both are there, so the session's copy must never hold one launch's project dir beside another's interpreter. */
+export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] as const;
+
+/** #3870: make the tmux session's stored copy of each seat-folder variable this launch's value: set where the launch
+ *  gives one, unset where it doesn't. A replacement process gets its own value with `-e`, which tmux doesn't store in the
+ *  session, so without this a later bare respawn (a Codex restart in place) or a new pane in the session would start
+ *  from an earlier launch's folder. Called after the old process has ended, right before the respawn. Every name is
+ *  tried; the names that couldn't be updated are returned for the caller's warning, and never fail the launch. */
+export async function recordSeatFolderEnvInSession(tmux: Pick<TmuxAdapter, "setSessionEnv" | "unsetSessionEnv">,
+  session: string, launchEnv: Readonly<Record<string, string | undefined>>): Promise<string[]> {
+  const failed: string[] = [];
+  for (const name of SEAT_FOLDER_ENV_NAMES) {
+    const value = launchEnv[name];
+    try {
+      if (value) await tmux.setSessionEnv(session, name, value);
+      else await tmux.unsetSessionEnv(session, name);
+    } catch {
+      failed.push(name);
+    }
+  }
+  return failed;
+}
+
+const SEAT_FOLDER_ENV_WARNING_HEAD = "Could not update ";
+const SEAT_FOLDER_ENV_WARNING_TAIL = "; the seat runs with this launch's value, "
+  + "but a later restart in place or a new pane in that session may start with an earlier launch's folder.";
+
+/** The launch warning for names `recordSeatFolderEnvInSession` couldn't update. It carries no value. */
+export function seatFolderEnvWarning(session: string, failed: readonly string[]): string | undefined {
+  if (!failed.length) return undefined;
+  return `${SEAT_FOLDER_ENV_WARNING_HEAD}${failed.join(" and ")} in tmux session "${session}"${SEAT_FOLDER_ENV_WARNING_TAIL}`;
+}
+
+/** The `seatFolderEnvWarning` inside a stored message, so a later attempt that can't redo the update can still report it. */
+export function seatFolderEnvWarningIn(text: string | null | undefined): string | undefined {
+  const end = text?.indexOf(SEAT_FOLDER_ENV_WARNING_TAIL) ?? -1;
+  if (!text || end < 0) return undefined;
+  const start = text.lastIndexOf(SEAT_FOLDER_ENV_WARNING_HEAD, end);
+  return start < 0 ? undefined : text.slice(start, end + SEAT_FOLDER_ENV_WARNING_TAIL.length);
+}
+
+export function publicSeatEnvironment(env: Readonly<Record<string, string | undefined>>, platform: NodeJS.Platform = process.platform): Record<string, string> {
   const result: Record<string, string> = {};
-  for (const key of SEAT_PUBLIC_ENV_KEYS) if (env[key] !== undefined) result[key] = env[key]!;
+  for (const key of SEAT_PUBLIC_ENV_KEYS) {
+    const value = readPlatformEnv(env, key, platform);
+    if (value !== undefined) result[key] = value;
+  }
   if (result.OPENRIG_URL) {
     try {
       const url = new URL(result.OPENRIG_URL);
@@ -61,38 +114,43 @@ function pairedCli(): { folder: string; rig: string } {
   throw new Error("Paired CLI unavailable");
 }
 
-/** The command that runs this daemon's paired `rig`: the node it runs on, then the CLI's rig file. The daemon records it
- *  in its home's activity-endpoint.json, where the openrig plugin finds it when an app has `rig` on no PATH. Null when
- *  there's no paired CLI. */
+/** The daemon records its paired `rig` command (its Node installation and CLI entry file) in activity-endpoint.json.
+ *  The openrig plugin reads this when an app has `rig` on no PATH. Null when there's no paired CLI. */
 export function pairedRigCommand(): string[] | null {
-  try { return [process.execPath, pairedCli().rig]; } catch { return null; }
+  try { return [durableNodeExecutable(), pairedCli().rig]; } catch { return null; }
 }
 
 /** The folders a seat's rig reads, for the Codex sandbox check (codexRigReach): the OpenRig home holding the seat's
  * rig link, the paired CLI that link resolves to, and the node running this daemon. rig in the seat runs on the first
- * node on the pane's PATH, which may be another one, so that node is a hint, never a definite gap. A folder that can't
- * be found is left out. */
+ * node on the pane's PATH, which may be another one, so that node is a hint, never a definite gap. Keep Homebrew's
+ * stable hook interpreter path rather than resolving it to a keg. A path that can't be found is left out. */
 export function seatRigReachPaths(env: Readonly<Record<string, string | undefined>> = {}): Omit<CodexRigReachPaths, "cwd"> {
   const real = (find: () => string) => { try { return realpathSync(find()); } catch { return undefined; } };
   const openrigHome = path.resolve(getOpenRigHome());
   const rigEntry = real(() => pairedCli().rig);
   return { openrigHome, rigInstall: real(() => pairedCli().folder), rigEntry,
     rigAlias: rigEntry ? path.join(rigAliasDirectory(openrigHome, rigEntry), "rig") : undefined,
-    node: real(() => process.execPath), home: env.HOME ?? os.homedir(),
+    node: homebrewNodeExecutable(process.execPath) ?? real(() => process.execPath), home: env.HOME ?? os.homedir(),
     tmpdir: env.TMPDIR ?? process.env.TMPDIR ?? os.tmpdir() };
 }
 
 /** The same alias path is inspected by the advisory and created by the actual launch. */
-function rigAliasDirectory(home: string, cli: string, cwd = process.cwd()): string {
-  return path.resolve(cwd, home, "run", "seat-bin", createHash("sha256").update(cli).digest("hex"));
+function rigAliasDirectory(home: string, cli: string, cwd = process.cwd(), platform: string = process.platform): string {
+  const identity = createHash("sha256").update(cli);
+  if (platform === "win32") identity.update("\0windows-seat-bin-v5");
+  return path.resolve(cwd, home, "run", "seat-bin", identity.digest("hex"));
 }
 
 /** Pin npm Codex's interpreter as well as its entry file to the probe PATH.
  * Child tools still inherit the pane PATH. Unrecognised env shebang syntax
  * falls back to the old literal-PATH command instead of guessing its meaning.
  */
-function codexEntry(searchPath: string, cwd: string): string {
-  const executable = launchExecutable("codex", searchPath, cwd);
+function codexEntry(searchPath: string, cwd: string, windows = false, env: Readonly<Record<string, string | undefined>> = {}): string {
+  if (windows) {
+    const selected = resolveWindowsProviderCommand("codex", { ...env, PATH: searchPath }, cwd);
+    return [selected.command, ...selected.prefix].map(shellQuote).join(" ");
+  }
+  const executable = launchExecutable("codex", searchPath, cwd, windows);
   const fd = openSync(executable, "r");
   let firstLine: string;
   try {
@@ -107,19 +165,28 @@ function codexEntry(searchPath: string, cwd: string): string {
 }
 
 /** Resolve exactly on the daemon launch PATH, without consulting the pane rc. */
-export function launchExecutable(name: string, searchPath: string, cwd: string): string {
+export function launchExecutable(name: string, searchPath: string, cwd: string, windows = false): string {
   for (const entry of searchPath.split(path.delimiter)) {
-    const file = path.resolve(cwd, entry, name);
-    try { accessSync(file, constants.X_OK); if (statSync(file).isFile()) return file; } catch { /* next entry */ }
+    for (const suffix of windows ? [".exe", ".cmd", ".bat", ""] : [""]) {
+      const file = path.resolve(cwd, entry, name + suffix);
+      try { accessSync(file, constants.X_OK); if (statSync(file).isFile()) return file; } catch { /* next entry */ }
+    }
   }
   throw new Error(`Seat launch requires ${name} on the daemon launch PATH.`);
 }
 
 /** Resolve and validate a `launch_wrapper` argv against the daemon launch PATH and daemon cwd. */
-export function resolveLaunchWrapperArgv(wrapper: readonly string[], searchPath: string, cwd: string): string[] {
+export function resolveLaunchWrapperArgv(wrapper: readonly string[], searchPath: string, cwd: string, platform: NodeJS.Platform = process.platform): string[] {
   if (!searchPath) throw new Error("Seat launch requires a daemon launch PATH.");
   const validated = validateLaunchWrapper([...wrapper]);
   if (validated.length === 0) throw new Error("launch_wrapper: must not be an empty array");
+  if (platform === "win32") {
+    const selected = resolveWindowsCommand(validated, searchPath, readPlatformEnv(process.env, "PATHEXT"), cwd);
+    if (!selected[0] || !path.win32.isAbsolute(selected[0]) || !/\.(exe|com)$/i.test(selected[0]) || !statSync(selected[0]).isFile()) {
+      throw new Error("launch_wrapper requires a native executable or recognized Node npm entry.");
+    }
+    return selected;
+  }
   return [launchExecutable(validated[0]!, searchPath, cwd), ...validated.slice(1)];
 }
 
@@ -132,16 +199,68 @@ export function resolveLaunchWrapperArgv(wrapper: readonly string[], searchPath:
 export const WRAPPED_CLAUDE_LOOKUP_REFUSAL = (kind: "function" | "alias"): string =>
   `OpenRig: claude is a shell ${kind} here, and a launch_wrapper needs claude to be an executable file; no agent started.`;
 
+/** Why a Claude seat's token step was left out in a fish or Nushell pane: the step is POSIX shell. */
+function shellCantRunTokenStep(shell: string): string {
+  return `the seat's pane shell is ${shell === "fish" ? "fish" : "Nushell"}, which can't run the token step`;
+}
+
+/** Why a launch's session isn't proven this seat's: the check that stopped it, for a Claude launch that then leaves its token step out. */
+const notProvenSeat = (why: string): string => `${why}, so the pane wasn't proven to be this seat's`;
+
+/** Fixed names for the pane shells OpenRig recognises, for a launch warning; any other pane command is never named. */
+const SHELL_LABELS: ReadonlyMap<string, string> = new Map([["bash", "bash"], ["zsh", "zsh"], ["sh", "sh"], ["dash", "dash"], ["ksh", "ksh"],
+  ["mksh", "mksh"], ["fish", "fish"], ["nu", "nu"], ["nu.exe", "nu"]]);
+
+/** The OpenRig identity a seat launch reads from the tmux session's environment, or why it doesn't prove the session is
+ *  `nodeId`'s: unset keys or another node's id, in words that carry no value read from the session. A failed read throws. */
+async function readSeatSessionIdentity(tmux: Pick<TmuxAdapter, "getSessionEnv">, session: string, nodeId: string | undefined):
+  Promise<{ identity: Record<string, string | undefined> } | { problem: string }> {
+  const identity: Record<string, string | undefined> = {};
+  for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME", "OPENRIG_OCCUPANT_GENERATION"]) {
+    identity[key] = await tmux.getSessionEnv(session, key);
+  }
+  if (!identity.OPENRIG_NODE_ID || !identity.OPENRIG_SESSION_NAME) {
+    return { problem: notProvenSeat("the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)") };
+  }
+  if (nodeId !== undefined && identity.OPENRIG_NODE_ID !== nodeId) return { problem: notProvenSeat("the tmux session's OPENRIG_NODE_ID names another seat") };
+  return { identity };
+}
+
+/** What one read of a seat's tmux session found for its token step: the session doesn't name the seat (`problem`), or it
+ *  couldn't be checked now (`unchecked`); null when it names the seat. */
+export type ClaudeTokenStepSessionRead = { problem: string } | { unchecked: true } | null;
+
+/** What one read of `session` finds when it would make a classic Claude launch leave the seat's token step out: the session
+ *  doesn't name the seat. `command` makes the same check, and a kept-pane relaunch doesn't change the session's environment,
+ *  so this can be read before anything is stopped; it's an observation at this read, and the launch checks again. Null when
+ *  the session names the seat. `unchecked` when it can't be read now (no tmux adapter, or the read failed), so the
+ *  relaunch's own launch decides; a later read may succeed. */
+export async function claudeTokenStepSessionProblem(tmux: Pick<TmuxAdapter, "getSessionEnv"> | undefined, session: string, nodeId: string):
+  Promise<ClaudeTokenStepSessionRead> {
+  if (!tmux) return { unchecked: true };
+  try {
+    const read = await readSeatSessionIdentity(tmux, session, nodeId);
+    return "problem" in read ? { problem: read.problem } : null;
+  } catch { return { unchecked: true }; }
+}
+
 export class SeatLaunchEnvironment {
+  private readonly launchPlatform: "posix" | "win32";
+  private readonly selectedAccountHome?: (nodeId: string, runtime: string, ignoreAccountHome?: boolean) => string | undefined;
   constructor(private readonly tmux: TmuxAdapter,
     private readonly sessionEnv: Readonly<Record<string, string | undefined>>,
     private readonly daemonCwd: string,
     private readonly cliPath?: string,
     private readonly codexHome?: string,
-    private readonly selectedAccountHome?: (nodeId: string, runtime: string, ignoreAccountHome?: boolean) => string | undefined) {}
+    platformOrAccountHome: "posix" | "win32" | ((nodeId: string, runtime: string, ignoreAccountHome?: boolean) => string | undefined) = "posix",
+    selectedAccountHome?: (nodeId: string, runtime: string, ignoreAccountHome?: boolean) => string | undefined) {
+    this.launchPlatform = typeof platformOrAccountHome === "string" ? platformOrAccountHome : "posix";
+    this.selectedAccountHome = typeof platformOrAccountHome === "function" ? platformOrAccountHome : selectedAccountHome;
+  }
 
   resolveLaunchWrapper(wrapper: readonly string[]): string[] {
-    return resolveLaunchWrapperArgv(wrapper, this.sessionEnv.PATH ?? "", this.daemonCwd);
+    const platform = this.launchPlatform === "win32" ? "win32" : "linux";
+    return resolveLaunchWrapperArgv(wrapper, readPlatformEnv(this.sessionEnv, "PATH", platform) ?? "", this.daemonCwd, platform);
   }
 
   /** The persisted account selection, also used to decide whether a bare launch fallback is safe. */
@@ -152,11 +271,32 @@ export class SeatLaunchEnvironment {
   private rigBin(): string {
     const cli = realpathSync(this.cliPath ?? pairedCli().rig);
     accessSync(cli, constants.X_OK);
-    if (!statSync(cli).isFile() || !this.sessionEnv.OPENRIG_HOME) throw new Error("Paired CLI or instance home unavailable");
+    const instanceHome = readPlatformEnv(this.sessionEnv, "OPENRIG_HOME", this.launchPlatform === "win32" ? "win32" : "linux");
+    if (!statSync(cli).isFile() || !instanceHome) throw new Error("Paired CLI or instance home unavailable");
     // Separate aliases for concurrent installed versions; never retarget another
     // daemon's link. Only rig is exposed, not the other tools in a shared bin.
-    const bin = rigAliasDirectory(this.sessionEnv.OPENRIG_HOME, cli, this.daemonCwd);
+    const bin = rigAliasDirectory(instanceHome, cli, this.daemonCwd, this.launchPlatform);
     mkdirSync(bin, { recursive: true });
+    if (this.launchPlatform === "win32") {
+      // PowerShell, native cmd and Git Bash each need their own argument-preserving entry.
+      // Keep the batch entry ASCII: cmd decodes script literals using its code
+      // page. %~dp0 expands the Unicode sibling path without decoding it again.
+      if (/[\r\n"]/.test(process.execPath + cli)) throw new Error("Unsupported Windows executable path");
+      const shims: Record<string, string> = {
+        // Windows PowerShell 5 needs a BOM to decode non-ASCII fixed paths.
+        "rig.ps1": `\uFEFF${renderWindowsArgvForwarder(process.execPath, [cli])}exit $LASTEXITCODE\n`,
+        "rig.cmd": `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0rig.ps1" %*\r\n`,
+        rig: `#!/bin/sh\nexec ${shellQuote(process.execPath.replace(/\\/g, "/"))} ${shellQuote(cli.replace(/\\/g, "/"))} "$@"\n`,
+      };
+      for (const [name, content] of Object.entries(shims)) {
+        const shim = path.join(bin, name);
+        try { writeFileSync(shim, content, { flag: "wx", mode: 0o700 }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+        if (readFileSync(shim, "utf8") !== content) throw new Error("Seat bin content differs from the paired CLI");
+      }
+      if (readdirSync(bin).some(name => !(name in shims))) throw new Error("Seat bin is not rig-only");
+      return bin;
+    }
     const link = path.join(bin, "rig");
     try { symlinkSync(cli, link); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
@@ -165,7 +305,7 @@ export class SeatLaunchEnvironment {
   }
 
   /** Build an identity-bound child command, scrubbing inherited credentials for a selected account home or refusing its launch. */
-  async command(session: string, command: string, target: { codexCwd?: string; nodeId?: string; generation?: string; runtime?: string;
+  async command(session: string, command: string, target: { cwd?: string; codexCwd?: string; nodeId?: string; generation?: string; runtime?: string;
     /** The seat's own CODEX_HOME when it declares one; it wins over the daemon's. */
     codexHome?: string;
     accountHome?: string | null;
@@ -181,7 +321,14 @@ export class SeatLaunchEnvironment {
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
      *  Nushell pane: a caller whose command comes back without it knows the token wasn't applied, and one whose command
      *  carries it stages it with sendShellCommand's `posix`, so a POSIX shell runs it. */
-    claudeTokenStep?: string } = {}): Promise<string> {
+    claudeTokenStep?: string;
+    /** Told why the returned command leaves `claudeTokenStep` out, for the launch's not-applied warning. The reason names
+     *  the failed check and never a value read from the pane or the session. */
+    onClaudeTokenOmitted?: (reason: string) => void;
+    /** The legacy pod-less Codex resume only (#3703, Root 12-08): when the correction fails for a selected account home or a
+     *  launch wrapper, start anyway on that home with inherited provider keys removed (and through the wrapper), and tell
+     *  this callback what wasn't corrected, instead of refusing. Its text names the failed check, never a value read. */
+    startOnFailedCorrection?: (warning: string) => void } = {}): Promise<string> {
     const accountHome = target.accountHome !== undefined ? target.accountHome : (target.nodeId && target.runtime ? this.accountHome(target.nodeId, target.runtime) : undefined);
     const clearing = target.accountHome === null;
     const wrapped = target.launchWrapper?.length ? target.launchWrapper : undefined;
@@ -189,7 +336,8 @@ export class SeatLaunchEnvironment {
     const homeVar = RUNTIME_HOME_VAR[target.runtime as HomeRuntime];
     const clearStep = clearing && homeVar ? `unset ${homeVar}; ${configuredHome !== undefined ? `export ${homeVar}=${shellQuote(configuredHome)}; ` : ""}` : "";
     const codexHome = (target.runtime === "codex" ? accountHome : undefined) ?? target.codexHome ?? this.codexHome;
-    const searchPath = this.sessionEnv.PATH;
+    const platform = this.launchPlatform === "win32" ? "win32" : "linux";
+    const searchPath = readPlatformEnv(this.sessionEnv, "PATH", platform);
     const selectedPiHome = target.runtime === "pi" ? accountHome ?? configuredHome : undefined;
     const scrub = target.runtime === "pi" ? [...ACCOUNT_HOME_PROVIDER_ENV, ...PI_ACCOUNT_HOME_PROVIDER_ENV] : ACCOUNT_HOME_PROVIDER_ENV;
     const accountStep = clearStep + (accountHome || selectedPiHome ? `unset ${scrub.join(" ")}; ` : "");
@@ -201,24 +349,23 @@ export class SeatLaunchEnvironment {
     let shell = "";
     // Set once the session proves it's this seat's; only then does a failed correction keep the seat's token step.
     let identityProven = false;
+    // Why the session isn't proven this seat's yet, for a Claude launch that then leaves its token step out.
+    let unproven = notProvenSeat("the seat's pane shell couldn't be read");
     try {
       // Nushell does not expand "$PATH". Keep its pre-existing literal command.
-      shell = path.basename(target.launchShell ?? await this.tmux.getPaneCommand(session) ?? "").replace(/^-/, "");
-      if (shell === "nu" || shell === "nu.exe" || ((accountHome || clearing || wrapped || target.failClosed) && !["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell))) throw new Error("Non-POSIX pane");
+      shell = path.basename(target.launchShell ?? await readNamedSessionCommand(this.tmux, session) ?? "").replace(/^-/, "");
+      unproven = notProvenSeat("the tmux session's OpenRig identity couldn't be read");
+      if (shell === "nu" || shell === "nu.exe" || (this.launchPlatform !== "win32" && (accountHome || clearing || wrapped || target.failClosed) && !["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell))) throw new Error("Non-POSIX pane");
       // Pi keeps its existing command on shells where this PATH expression is not supported.
-      if (target.runtime === "pi" && !["bash", "zsh", "sh", "dash", "ksh"].includes(shell)) {
+      if (this.launchPlatform !== "win32" && target.runtime === "pi" && !["bash", "zsh", "sh", "dash", "ksh"].includes(shell)) {
         throw new Error("Unsupported Pi pane shell");
       }
-      const identity: Record<string, string | undefined> = {};
-      for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME", "OPENRIG_OCCUPANT_GENERATION"]) {
-        identity[key] = await this.tmux.getSessionEnv(session, key);
+      const read = await readSeatSessionIdentity(this.tmux, session, target.nodeId);
+      if ("problem" in read) {
+        unproven = read.problem;
+        throw new Error("Seat launch requires the session's OpenRig identity for the intended node.");
       }
-      if (!identity.OPENRIG_NODE_ID || !identity.OPENRIG_SESSION_NAME) {
-        throw new Error("Seat launch requires the session's OpenRig identity.");
-      }
-      if (target.nodeId !== undefined && identity.OPENRIG_NODE_ID !== target.nodeId) {
-        throw new Error("Seat launch identity differs from the intended node.");
-      }
+      const identity = read.identity;
       identityProven = true;
       // Handover respawns an existing pane with -e; tmux's session environment
       // still names the predecessor. The caller owns the reserved generation.
@@ -228,19 +375,51 @@ export class SeatLaunchEnvironment {
       // interpreter selection while child tools retain the user's PATH.
       if (target.codexCwd !== undefined) {
         if (!searchPath || !command.startsWith("codex ")) throw new Error("Expected a Codex launch command and PATH.");
-        command = codexEntry(searchPath, target.codexCwd) + command.slice(5);
+        command = codexEntry(searchPath, target.codexCwd, this.launchPlatform === "win32", this.sessionEnv) + command.slice(5);
       }
-      let prefix = "";
+      let wrapperArgv: string[] = [];
       if (wrapped) {
         if (!isLaunchWrapperRuntime(target.runtime) || target.runtime === "pi") {
           throw new Error("Unsupported launch_wrapper runtime.");
         }
-        prefix = this.resolveLaunchWrapper(wrapped).map((arg) => shellQuote(arg)).join(" ") + " ";
+        wrapperArgv = this.resolveLaunchWrapper(wrapped);
       }
+      const prefix = wrapperArgv.length ? wrapperArgv.map(shellQuote).join(" ") + " " : "";
       const binDir = this.rigBin();
-      const env = publicSeatEnvironment({ OPENRIG_TRANSCRIPTS_LINES: "", OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS: "", ...this.sessionEnv, ...identity });
+      const env: Record<string, string> = { OPENRIG_TRANSCRIPTS_LINES: "", OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS: "", ...publicSeatEnvironment(this.sessionEnv, platform), ...publicSeatEnvironment(identity, platform) };
       if (target.codexCwd !== undefined && codexHome) env.CODEX_HOME = codexHome;
       if (accountHome && target.runtime === "claude-code") env.CLAUDE_CONFIG_DIR = accountHome;
+      if (target.runtime === "pi" && selectedPiHome) env.PI_CODING_AGENT_DIR = selectedPiHome;
+      if (this.launchPlatform === "win32") {
+        if (!searchPath) throw new Error("Launch PATH unavailable");
+        env.PATH = `${binDir}${path.delimiter}${searchPath}`;
+        // Classic Claude prefixes command-scoped assignments (renderer, resume
+        // marker, compaction packet root). Decode every leading assignment word
+        // into the child environment, as a POSIX shell would.
+        if (target.runtime === "claude-code") {
+          const words = parseLiteralLaunchWords(command);
+          while (words[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
+            const assignment = words.shift()!;
+            const equals = assignment.indexOf("=");
+            env[assignment.slice(0, equals)] = assignment.slice(equals + 1);
+          }
+          // The classic builders pin an executable with POSIX `exec`. Native
+          // ProcessStartInfo already starts that executable directly; `exec`
+          // is not a Windows executable and must not become FileName.
+          if (words[0] === "exec") words.shift();
+          if (!words[0]) throw new Error("Pinned Claude launch executable unavailable");
+          command = words.map(shellQuote).join(" ");
+        }
+        if (clearing && homeVar && configuredHome !== undefined) env[homeVar] = configuredHome;
+        // Resolution above pins the selected runtime/interpreter. Its child tools
+        // retain the pane's post-startup PATH, as on POSIX; expose only paired rig.
+        delete env.PATH;
+        return renderWindowsLaunch(prefix + command, env, {
+          prependPath: binDir,
+          remove: [...(accountHome || selectedPiHome ? scrub : []), ...(clearing && homeVar ? [homeVar] : [])],
+          ...(target.claudeTokenStep ? { beforeStart: target.claudeTokenStep } : {}),
+        });
+      }
       if (target.runtime === "pi") {
         if (selectedPiHome) env.PI_CODING_AGENT_DIR = selectedPiHome;
       }
@@ -255,6 +434,7 @@ export class SeatLaunchEnvironment {
         // reads as Claude, as nothing or as another shell keeps it; reading those as "not POSIX" dropped the step while
         // Claude still started.
         const token = !accountHome && target.claudeTokenStep && shell !== "fish" ? [target.claudeTokenStep] : [];
+        if (!accountHome && target.claudeTokenStep && !token.length) target.onClaudeTokenOmitted?.(shellCantRunTokenStep(shell));
         if (target.claudeShellLookup === false) return [...token, launch].join("\n");
         // ksh calls a function without exporting a leading assignment that isn't already
         // exported, so it keeps the form above, where every assignment reaches Claude.
@@ -282,15 +462,40 @@ export class SeatLaunchEnvironment {
             : ['fi', ...token, launch]),
         ].join("\n");
       }
+      // A clear's configured Codex home, which the account step's export would set, is an assignment for the env form below.
+      // A home already assigned keeps winning over it, as it does over the export.
+      if (target.runtime === "codex" && clearing && configuredHome !== undefined && env.CODEX_HOME === undefined) env.CODEX_HOME = configuredHome;
       const assignments = Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`));
-      // A long Pi command is exec'd from a staged script, and exec takes one command: `exec unset …; …` started no agent.
-      // Its account step goes to env as -u instead (the selected home is already an assignment above).
-      if (target.runtime === "pi" && accountStep) {
+      // A Codex or long Pi command is exec'd from a staged script, and exec takes one command: `exec unset …; …` started no
+      // agent. Its account step goes to env as -u instead (the selected home is already an assignment above).
+      if ((target.runtime === "pi" || target.runtime === "codex") && accountStep) {
         const unset = [...(clearing && homeVar ? [homeVar] : []), ...(accountHome || selectedPiHome ? scrub : [])];
         return `/usr/bin/env ${unset.map((name) => `-u ${name}`).join(" ")} ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
       }
       return `${accountStep}/usr/bin/env ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
     } catch {
+      if (this.launchPlatform === "win32") throw new Error("Experimental Windows launch environment could not be prepared; no POSIX fallback was typed.");
+      // #3703 (Root, 12-08): a legacy Codex resume warns and starts. Inherited provider keys are still removed, Codex reads the
+      // selected account's home (never the daemon's or the pane's), and the warning says the session identity wasn't added.
+      // A wrapper that can't be resolved keeps the refusal below; that check isn't the correction.
+      if (target.startOnFailedCorrection && target.runtime === "codex" && target.codexCwd !== undefined && !target.failClosed
+        && target.launchShell === undefined && !clearing && (accountHome || wrapped)) {
+        let wrapper: string | undefined = "";
+        if (wrapped) { try { wrapper = this.resolveLaunchWrapper(wrapped).map((arg) => shellQuote(arg)).join(" ") + " "; } catch { wrapper = undefined; } }
+        if (wrapper !== undefined) {
+          const posix = !["nu", "nu.exe"].includes(shell) && ["bash", "zsh", "sh", "dash", "ksh", "mksh"].includes(shell);
+          // The pane's command is whatever tmux reports, so only a fixed label for a shell OpenRig recognises is named (#3703 r2 F1).
+          const label = SHELL_LABELS.get(shell);
+          const why = !posix ? (label ? `the pane's shell (${label}) isn't one OpenRig corrects a launch in` : "the pane's shell is an unsupported or unreadable one")
+            : !identityProven ? unproven : "the launch environment couldn't be prepared";
+          const kept = [accountHome ? "on the selected account's home (CODEX_HOME) with inherited provider keys removed" : "",
+            wrapped ? "through its launch wrapper" : ""].filter(Boolean).join(", ");
+          console.warn("[seat launch] Environment correction unavailable; legacy Codex resume started with a warning.");
+          target.startOnFailedCorrection(`${session}: OpenRig couldn't correct this Codex resume's launch environment (${why}), so it started without OpenRig's session identity and rig commands, ${kept}.`);
+          const unset = accountHome ? scrub.map((name) => `-u ${name} `).join("") : "";
+          return `env ${unset}${codexEnv.join(" ")} ${wrapper}${program}`;
+        }
+      }
       // This best-effort correction is not a new launch admission gate. Do not
       // include error details: transport errors may contain environment values.
       console.warn(wrapped || target.failClosed ? "[seat launch] launch_wrapper unavailable; no agent started."
@@ -302,6 +507,10 @@ export class SeatLaunchEnvironment {
       // the previous command without it, as before.
       const token = identityProven && target.runtime === "claude-code" && target.claudeTokenStep && !["fish", "nu", "nu.exe"].includes(shell)
         ? `${target.claudeTokenStep}\n` : "";
+      // The launches that start no agent (a wrapper or an isolated account that's unavailable) aren't a token fallback.
+      if (!wrapped && !accountHome && !clearing && target.runtime === "claude-code" && target.claudeTokenStep && !token) {
+        target.onClaudeTokenOmitted?.(["fish", "nu", "nu.exe"].includes(shell) ? shellCantRunTokenStep(shell) : unproven);
+      }
       return wrapped ? "printf '%s\\n' 'OpenRig: launch_wrapper unavailable; no agent started.' >&2; false"
         : accountHome || clearing ? "printf '%s\\n' 'OpenRig: isolated account launch unavailable; no agent started.' >&2; false"
         : token + fallback;

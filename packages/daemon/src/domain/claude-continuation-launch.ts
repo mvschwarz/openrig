@@ -1,3 +1,4 @@
+import { parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { basename } from "node:path";
@@ -7,34 +8,41 @@ import { ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-s
 import { shellWords } from "../adapters/shell-quote.js";
 
 /** Transient argv/config selector only; no general environment values or positional startup input. */
-export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[] }
+export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[];
+  /** What the running launch had that isn't carried: each unmapped option by name (never its value), and "positional
+   *  startup input" for a prompt. */
+  dropped?: string[] }
 const exec = promisify(execFile);
 const identity = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--fork-session", "--from-pr"]);
 
 /** Parse arity from this executable's own help, rather than guessing future flags or replaying a positional prompt. */
-export function continuationArguments(argv: string[], help: string): { args: string[]; warnings: string[] } {
+export function continuationArguments(argv: string[], help: string): { args: string[]; warnings: string[]; dropped: string[] } {
   const options = new Map<string, { value: boolean; required: boolean; many: boolean }>();
   for (const line of help.split("\n")) {
     const syntax = /^  (-\S.*?)(?: {2,}|$)/.exec(line)?.[1];
     if (!syntax) continue;
     for (const [, flag] of syntax.matchAll(/(?:^|,\s+)(--?[A-Za-z][\w-]*)/g)) options.set(flag!, { value: /[<[]/.test(syntax), required: syntax.includes("<"), many: syntax.includes("...") });
   }
-  const args: string[] = [], warnings: string[] = [];
+  const args: string[] = [], warnings: string[] = [], dropped: string[] = [];
   const start = /^node(?:\.exe)?$/.test(basename(argv[0] ?? "")) ? 2 : 1;
   for (let n = start; n < argv.length; n++) {
     const arg = argv[n]!, flag = arg.split("=", 1)[0]!;
     const option = options.get(flag);
-    if (!option) { warnings.push(arg.startsWith("-") ? `Running option ${flag} could not be mapped; not carried.` : "A positional startup input was not replayed."); continue; }
+    if (!option) {
+      warnings.push(arg.startsWith("-") ? `Running option ${flag} could not be mapped; not carried.` : "A positional startup input was not replayed.");
+      dropped.push(arg.startsWith("-") ? flag : "positional startup input");
+      continue;
+    }
     const values: string[] = [];
     if (!arg.includes("=") && option.value) {
       while (n + 1 < argv.length && (!argv[n + 1]!.startsWith("-") || (option.required && values.length === 0))) { values.push(argv[++n]!); if (!option.many) break; }
     }
     if (!identity.has(flag)) args.push(arg, ...values);
   }
-  return { args, warnings: [...new Set(warnings)] };
+  return { args, warnings: [...new Set(warnings)], dropped: [...new Set(dropped)] };
 }
 
-export async function captureClaudeContinuation(pid: number, executable: string, comparePane?: (env: Readonly<Record<string, string>>) => Promise<string[] | null>): Promise<ClaudeContinuationLaunch> {
+export async function captureClaudeContinuation(pid: number, executable: string, comparePane?: (env: Readonly<Record<string, string>>) => Promise<string[] | null>, script?: string): Promise<ClaudeContinuationLaunch> {
   const warnings: string[] = [];
   const launch = await readNativeProcessLaunch(pid);
   if (!launch) return { warnings: ["The running Claude argv/environment could not be read; using the seat's ordinary launch settings."] };
@@ -46,7 +54,7 @@ export async function captureClaudeContinuation(pid: number, executable: string,
       : "Only CLAUDE_CONFIG_DIR is captured; other values use ordinary pane forwarding and current credential/identity channels.");
   const configDir = launch.env.CLAUDE_CONFIG_DIR ?? null;
   try {
-    const { stdout } = await exec(executable, ["--help"], { env: { PATH: process.env.PATH, HOME: process.env.HOME, ...(configDir === null ? {} : { CLAUDE_CONFIG_DIR: configDir }) }, encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await exec(executable, [...(script ? [script] : []), "--help"], { windowsHide: true, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}), ...(configDir === null ? {} : { CLAUDE_CONFIG_DIR: configDir }) }, encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 });
     if (!stdout.includes("--settings") || !stdout.includes("--resume")) throw new Error("unmapped help");
     const mapped = continuationArguments(launch.argv, stdout);
     if (mapped.args.some(a => a === "--settings" || a.startsWith("--settings="))) warnings.push("Custom --settings is retained; its credential precedence is not verified by this switch. Check Claude /status for the active billing source.");
@@ -113,7 +121,8 @@ function isEncodedLaunchPolicy(word: string): boolean {
  *  longer file name, isn't OpenRig's. */
 const isPermissionHookCommand = (hook: unknown): boolean => {
   if (!isObject(hook) || hook["type"] !== "command" || typeof hook["command"] !== "string") return false;
-  const words = shellWords(hook["command"]);
+  const parsed = parseManagedClaudeNodeCommand(hook["command"]);
+  const words = parsed ? [parsed.executable, ...parsed.args] : shellWords(hook["command"]);
   return words.length === 3 && /^node(?:js)?(?:\.exe)?$/.test(basename(words[0]!)) && basename(words[1]!) === PERMISSION_HOOK_SCRIPT
     && (words[2] === "team" || words[2] === "kernel" || isEncodedLaunchPolicy(words[2]!));
 };

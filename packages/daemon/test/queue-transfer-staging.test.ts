@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { QUEUE_TRANSFER_MAX_BYTES, sealQueueTransfer } from "../src/domain/queue-transfer-format.js";
@@ -19,7 +20,7 @@ const work = `INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "openrig-stage-"));
-  db = new Database(join(root, "destination.db"));
+  db = createDb(join(root, "destination.db"));
   migrate(db, ALL_MIGRATIONS);
   db.exec("INSERT INTO rigs (id, name) VALUES ('demo-id','demo')");
   const source = new Database(":memory:");
@@ -46,7 +47,7 @@ it("keeps a staged envelope inactive after reopening the migrated database", () 
   const result = new QueueTransferStaging(db).import(archive);
   expect(result).toMatchObject({ status: "not_ready_for_activation", stage: { status: "staged", rowCount: 1 } });
   db.close();
-  db = new Database(join(root, "destination.db"));
+  db = createDb(join(root, "destination.db"));
   migrate(db, ALL_MIGRATIONS);
   expect(new QueueTransferStaging(db).list()).toEqual([result.stage]);
   expect(db.prepare("SELECT envelope FROM queue_transfer_staging").get()).toEqual({ envelope: Buffer.from(archive) });
@@ -145,7 +146,7 @@ it("counts terminal and scrubbed rows separately and does not project a blocked 
 });
 
 it.each([
-  ["format_unsupported", (file: string) => file.replace('"format":"openrig.queue-transfer/v2"', '"format":"openrig.queue-transfer/v3"')],
+  ["format_unsupported", (file: string) => file.replace('"format":"openrig.queue-transfer/v2"', '"format":"openrig.queue-transfer/v4"')],
   ["digest_mismatch", (file: string) => file.replace("archive body", "changed body")],
   ["origin_identity_missing", (file: string) => file.replace('"hostId":"origin"', '"hostId":null')],
   ["archive_invalid", (file: string) => {
@@ -171,7 +172,7 @@ it("accepts a sealed v2 extension but refuses a digest-valid archive whose selec
 
 it.each([
   ["qitem_id_collision", work],
-  ["qitem_erased_at_destination", "INSERT INTO queue_erased_ids VALUES ('qitem-a','1','delete')"],
+  ["qitem_erased_at_destination", "INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-a','1','delete')"],
 ])("refuses %s without changing destination work", (code, seed) => {
   db.exec(seed);
   const store = new QueueTransferStaging(db);

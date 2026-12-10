@@ -53,7 +53,9 @@ function runningDeps(port: number): StatusDeps {
       }),
       fetch: vi.fn(async () => ({ ok: true })),
     }),
-    clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+    // The stub server answers only the route a case is about and leaves every other request open, so the client's 5 s
+    // default wait is injected as 1 s: those requests end in a second, not five.
+    clientFactory: (baseUrl) => new DaemonClient(baseUrl, { timeoutMs: 1_000 }),
   };
 }
 
@@ -1130,6 +1132,9 @@ describe("Up CLI", () => {
     expect(text.exitCode).toBe(1);
     expect(text.logs.join("\n")).toContain("A preview doesn't start one");
     expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel");
+    // An installing agent took --no-kernel as an equal choice and lost the operator; installation keeps the kernel.
+    expect(text.logs.join("\n")).toContain("Start it with rig daemon start, as installation does");
+    expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel starts it with no agents, for automation or when the person asks for that");
     const json = await run(["--json"]);
     expect(JSON.parse(json.logs.at(-1)!)).toMatchObject({ ok: false, code: "daemon_not_running", plan: true, changed: false });
     expect(spawn).not.toHaveBeenCalled(); // no daemon, so no kernel and no agent turns

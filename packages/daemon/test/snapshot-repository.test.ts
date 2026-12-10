@@ -141,6 +141,31 @@ describe("SnapshotRepository", () => {
     expect(() => repo.listSnapshots("rig-1")).toThrow();
   });
 
+  // #4467 R2-C-F1: reading a snapshot completes its occupant's late native id only for data restore can use, so a
+  // malformed record is refused or skipped exactly as before, and never throws during a healthy selection.
+  it.each([
+    ["a JSON null", "null"],
+    ["an object without the restore structure", JSON.stringify({ rig: { id: "rig-1" } })],
+  ])("an explicitly selected unusable snapshot (%s) is still refused as unusable", (_label, data) => {
+    db.prepare("INSERT INTO snapshots (id, rig_id, kind, data, created_at) VALUES ('unusable', 'rig-1', 'manual', ?, '2026-09-30 01:00:00')").run(data);
+    expect(repo.selectRestoreUsable("rig-1", "unusable")).toEqual(expect.objectContaining({ ok: false, code: "snapshot_unusable" }));
+    expect(repo.getSnapshot("unusable")?.data).toEqual(JSON.parse(data));
+  });
+
+  it("a healthy automatic selection isn't broken by newer unusable alternatives", () => {
+    const good = repo.createSnapshot("rig-1", "auto-pre-down", sampleData());
+    const insert = db.prepare("INSERT INTO snapshots (id, rig_id, kind, data, created_at) VALUES (?, 'rig-1', 'manual', ?, '2099-01-01 00:00:00')");
+    insert.run("newer-null", "null");
+    insert.run("newer-shapeless", JSON.stringify({ rig: { id: "rig-1" } }));
+    // Structurally usable, but its occupant entry is malformed (an ambiguous state with no candidates).
+    insert.run("newer-bad-occupant", JSON.stringify({ ...sampleData(), nodes: [{ id: "n1", logicalId: "lead" }],
+      activeOccupantsByNode: { n1: { kind: "ambiguous" } } }));
+    let selection: ReturnType<SnapshotRepository["selectRestoreUsable"]> | undefined;
+    expect(() => { selection = repo.selectRestoreUsable("rig-1"); }).not.toThrow();
+    expect(selection?.ok && selection.snapshot.id).toBe(good.id);
+    expect(() => repo.selectRestoreUsable("rig-1", "newer-bad-occupant")).not.toThrow();
+  });
+
   it("malformed nested roster data cannot throw or block a healthy fallback", () => {
     const good = repo.createSnapshot("rig-1", "manual", sampleData());
     db.prepare("UPDATE snapshots SET created_at = '2026-01-01 00:00:00' WHERE id = ?").run(good.id);
@@ -454,6 +479,25 @@ describe("SnapshotRepository", () => {
 
       const result = repo.findLatestRestoreUsable("rig-1");
       expect(result).toBeNull();
+    });
+
+    it("reads a snapshot it found not restore-usable only once, and still finds a usable one saved later", () => {
+      insertRaw("s-no-rig", "rig-1", "manual", JSON.stringify({ nodes: [], edges: [], sessions: [], checkpoints: {} }), "2026-04-28 11:00:00");
+      insertRaw("s-broken", "rig-1", "manual", "{ not json", "2026-04-28 12:00:00");
+      const prepare = vi.spyOn(db, "prepare");
+      const rowReads = () => prepare.mock.calls.filter(([sql]) => sql === "SELECT * FROM snapshots WHERE id = ?").length;
+      try {
+        expect(repo.findLatestRestoreUsable("rig-1")).toBeNull();
+        expect(rowReads()).toBe(2);
+        expect(new SnapshotRepository(db).findLatestRestoreUsable("rig-1")).toBeNull(); // per database, not per repository
+        expect(rowReads()).toBe(2);
+        insertRaw("s-good", "rig-1", "manual", JSON.stringify(dataWithSession()), "2026-04-28 13:00:00");
+        expect(repo.findLatestRestoreUsable("rig-1")?.id).toBe("s-good");
+        expect(repo.findLatestRestoreUsable("rig-1")?.id).toBe("s-good"); // a usable snapshot is read again on every call
+        expect(rowReads()).toBe(4);
+      } finally {
+        prepare.mockRestore();
+      }
     });
 
     it("accepts a snapshot with empty sessions array (matches validatePreRestore)", () => {

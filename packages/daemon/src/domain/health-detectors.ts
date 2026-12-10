@@ -15,7 +15,7 @@ import {
   type HealthSeverity,
   type HealthStatus,
 } from "./health-projection.js";
-import type { ContextUsageStore } from "./context-usage-store.js";
+import { hasFullWindowReading, type ContextUsageStore } from "./context-usage-store.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { ContextSampleMemo } from "./health-context-samples.js";
@@ -82,6 +82,14 @@ export type HealthDetectorObservation =
       continuity: string | null;
       warningPercent?: number;
       criticalPercent?: number;
+    })
+  | (ObservationBase & {
+      kind: "saved-setting";
+      setting: "model" | "effort";
+      sessionName: string;
+      saved: string;
+      /** The effort the launch sent (null: no flag), or the model that answered since it. */
+      observed: string | null;
     });
 
 /** How much of its input a source actually evaluated on its latest read. Omitted
@@ -133,6 +141,7 @@ export interface HealthListProjection {
   limit: number;
   truncated: boolean;
   records: HealthRecord[];
+  turnResults?: import("./recent-turn-results.js").HealthTurnResults;
   /** Present when a source bounded its input; see HealthSourceCoverage. */
   coverage?: HealthSourceCoverage[];
 }
@@ -301,7 +310,7 @@ export class LiveContextHealthSource implements HealthObservationSource {
           evaluatedAt,
           newestSourceAt: usage.sampledAt,
           maxAgeSeconds: LIVE_CONTEXT_FRESHNESS_SECONDS,
-          available: usage.availability === "known",
+          available: hasFullWindowReading(usage),
         });
         observations.push({
           kind: "context-pressure",
@@ -378,6 +387,7 @@ function evaluateObservation(observation: HealthDetectorObservation, policy: Hea
     case "directive": return evaluateDirective(observation);
     case "scope-admission": return evaluateAdmission(observation);
     case "context-pressure": return evaluateContext(observation);
+    case "saved-setting": return [evaluateSavedSetting(observation)];
   }
 }
 
@@ -556,11 +566,32 @@ function evaluateContext(
   })];
 }
 
+function evaluateSavedSetting(
+  observation: Extract<HealthDetectorObservation, { kind: "saved-setting" }>,
+): HealthRecord {
+  const { setting, sessionName, saved, observed } = observation;
+  const ran = setting === "model" ? `answered on model ${observed}`
+    : observed === null ? "was launched with no effort flag" : `was launched at effort ${observed}`;
+  return record(observation, {
+    detector: "seat.saved-setting-mismatch",
+    category: "behavioral",
+    severity: "warning",
+    summary: `${sessionName} ${ran}; its saved ${setting} is ${saved}.`,
+    threshold: setting === "model"
+      ? "a model recorded since the running process started differs from the model saved before it started"
+      : "the running process's effort flag differs from the effort saved before it started",
+    explanation: `The running process started at ${observation.episodeStartedAt}, after the saved ${setting} was last set, so this isn't a change waiting for the next launch.`,
+    suggestedInspection: setting === "model"
+      ? `Read the seat's launch history. If ${observed} is intended, save it with rig seat set-model; otherwise relaunch the seat on ${saved}.`
+      : `Run rig seat effort ${sessionName} for the saved, launched and recorded levels, then relaunch the seat or save the level you intend with rig seat set-effort.`,
+  });
+}
+
 function record(
   observation: ObservationBase,
   fields: {
     detector: string;
-    category: "process" | "governance" | "context";
+    category: "behavioral" | "process" | "governance" | "context";
     severity: HealthSeverity;
     status?: HealthStatus;
     confidence?: HealthConfidence;

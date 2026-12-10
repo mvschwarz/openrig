@@ -6,8 +6,6 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -20,6 +18,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const human = "human-founder@external";
 const registry = { ok: true as const, entities: [{ entityId: "human-founder", class: "human" as const, displayName: "Founder", address: human, connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UFOUNDER" }], prefs: { deliveryClass: "A" as const } }] };
@@ -39,7 +38,7 @@ describe("#822: replies answer only the current posted question", () => {
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), "r822-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { loadHumanRegistry: () => registry });
     const secrets = join(home, "fake.env");

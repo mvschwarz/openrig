@@ -756,6 +756,88 @@ describe("TerminalSessionBroker - teardown during seed (honest close)", () => {
   });
 });
 
+describe("TerminalSessionBroker - the last viewer leaves while another attaches", () => {
+  // Two viewers of one seat: A is attached, B opens, A leaves before B has finished attaching. B used to close with
+  // 1011 "terminal broker unavailable" while the seat kept running; an attach in flight now counts as a viewer.
+  it("keeps the broker up for an attach still in its seed, and tears down when that viewer leaves", async () => {
+    let releaseCapture!: () => void;
+    const blocked = new Promise<string | null>((res) => { releaseCapture = () => res("b-screen"); });
+    let captureCalls = 0;
+    let evicted = 0;
+    const stopPipePane = vi.fn(async () => ({ ok: true as const }));
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      stopPipePane,
+      capturePaneScreen: async () => {
+        captureCalls += 1;
+        return captureCalls === 1 ? "a-screen" : blocked;
+      },
+    }), { pollMs: 10, onEmpty: () => { evicted += 1; } }));
+
+    const a = makeSub();
+    await broker.attach(a);
+    const b = makeSub();
+    const bAttach = broker.attach(b); // blocks in its seed
+
+    broker.detach(a); // the last attached viewer leaves while B is still attaching
+    expect(broker.isTorndown).toBe(false);
+    expect(stopPipePane).not.toHaveBeenCalled();
+
+    releaseCapture();
+    await bAttach;
+    expect(b.closed).toEqual([]);
+    expect(broker.subscriberCount).toBe(1);
+    fs.appendFileSync(broker.pipeOutputPath!, "after-a-left");
+    await vi.waitFor(() => { expect(b.received.join("")).toContain("after-a-left"); }, { timeout: 1000 });
+
+    broker.detach(b); // now the last viewer, with no attach in flight
+    await broker.teardownComplete;
+    expect(stopPipePane).toHaveBeenCalledWith("dev@rig");
+    expect(evicted).toBe(1);
+  });
+
+  it("keeps the broker up for an attach that has started but not yet reached its seed", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
+    const a = makeSub();
+    await broker.attach(a);
+    const b = makeSub();
+    const bAttach = broker.attach(b); // still awaiting the (already open) pipe
+    broker.detach(a);
+    await bAttach;
+    expect(b.closed).toEqual([]);
+    expect(broker.subscriberCount).toBe(1);
+    expect(broker.isTorndown).toBe(false);
+  });
+
+  it("registry: B attaching as A leaves gets the same live broker, not a 1011 close", async () => {
+    let releaseCapture!: () => void;
+    const blocked = new Promise<string | null>((res) => { releaseCapture = () => res("b-screen"); });
+    let captureCalls = 0;
+    const startPipePane = vi.fn(async () => ({ ok: true as const }));
+    const registry = new TerminalBrokerRegistry(makeTmux({
+      startPipePane,
+      capturePaneScreen: async () => {
+        captureCalls += 1;
+        return captureCalls === 1 ? "a-screen" : blocked;
+      },
+    }), { pollMs: 10 });
+
+    const a = makeSub();
+    const brokerA = await registry.attach("dev@rig", a);
+    track(brokerA);
+    const b = makeSub();
+    const bAttach = registry.attach("dev@rig", b);
+    await vi.waitFor(() => { expect(captureCalls).toBe(2); }, { timeout: 1000 }); // B is in its seed
+    brokerA.detach(a);
+    releaseCapture();
+    const brokerB = await bAttach;
+
+    expect(b.closed).toEqual([]);
+    expect(brokerB).toBe(brokerA);
+    expect(registry.get("dev@rig")).toBe(brokerA);
+    expect(startPipePane).toHaveBeenCalledTimes(1);
+  });
+});
+
 // The adapter models capture-pane: it returns SGR only when the caller asks for -e.
 describe("terminal snapshot styling (#2598)", () => {
   const styled = "\x1b[2msuggestion\x1b[0m\nplain";

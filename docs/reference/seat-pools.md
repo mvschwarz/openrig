@@ -92,7 +92,8 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     `session_source`, `compaction_strategy`, `mechanic` and `cold_start`, and its launch additions are copied from the
     model; it starts without the model's conversation. Its member `startup` files resolve from the model's launch
     root, also when the rig export leaves them out because that root is not the rig's stored root;
-  - it is never kept alive, whatever the model or its agent spec says about `keep_alive`;
+  - it is never kept alive, whatever the model or its agent spec says about `keep_alive`, and never cold-started,
+    also in a pod with `cold_start: true`;
   - it works in the model's folder or, with `cwd_template`, in the template's folder with `{rig}` (the rig's name)
     and `{slot}` (the agent's member id, such as `impl-s1`) filled in; the daemon only creates that folder;
   - no agent is added, and the notes say why (`add refused: …`), while the model's stored `process_limits` or
@@ -179,6 +180,13 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
 
   A drained agent keeps its node, its sessions and its history: nothing is removed. `rig up` leaves it stopped until
   the pool brings it back.
+
+  Whole-rig restore previews (including `--fresh`) show these agents as `kept-down`, with the drained-slot reason.
+  Human `rig up` and `rig restore status` name them; the JSON result keeps its existing `keptDown` entries.
+  They are not unresolved starts, and keeping them down does not make the rest of the restore partial.
+  A preview reads the current slot state: it does not freeze later pool changes or promise a future pool size.
+  Explicit single-seat and subset launches keep their existing semantics. This is separate from `rig start --last`'s
+  rig-level `keptDown`, which names rigs left down after a deliberate stop.
 - **Bringing a drained agent back.** A `drained` slot is eligible while it has no reuse hold. The add brings the
   lowest-numbered eligible slot back on its own node, under its own name, with its own sessions and stored settings,
   in the folder recorded in the snapshot it comes back from:
@@ -265,6 +273,12 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   - a held `live` slot takes room under `max` like any agent: when held `live` agents take all the room under `max`,
     the pool adds nothing and moves no row until a later change on one of them ends its hold.
 - **A `live` agent whose session ended outside the pool.**
+  - *Measured in one case.* In a pool of one, with a scripted test agent (not a model) and no open work, the agent's
+    tmux session was killed from outside, with no `rig` or pool command. Both times this was run, the pool gave its room
+    back and sent the next new task to a replacement agent in about three minutes, inside a four-minute limit. Nothing
+    wider is established: a real model agent, a pool larger than one, other ways a session ends (such as an agent
+    exiting on its own), macOS, and a person using a pool themselves haven't been measured. What follows is how the
+    pool is meant to get its room back from such an agent.
   - *What is drained.* In any pool, draining or not, a `live` agent with no reuse hold and no work (no open row, no held
     message) whose latest session ended without the pool stopping it (it `exited`, or someone killed it and its node's
     executor is confirmed stopped), not stopped on purpose unless the pool is draining (see below), and that no restore
@@ -302,7 +316,8 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
 - **After `pool: {}`.** Clearing the block on re-apply leaves the job running: it drains the free agents with the
   block it was last ensured with (`context.pool`), leaves busy agents `live` until they are free, and ends
   (`terminal`) once every agent is `drained` and the block is still absent. A `live` agent whose session ended outside
-  the pool is drained as in any pool, above; an unknown or stale status is not gone.
+  the pool is meant to be drained as in any pool, above (measured only in the one case described there); an unknown
+  or stale status is not gone.
 - **Holds.** The whole pool is held, and nothing is moved, drained, added or brought back, while:
   - the job is not `active` (stopped by an operator, or ended);
   - the stored block can't be read (the notes carry an advisory; nothing is removed);

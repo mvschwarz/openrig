@@ -54,7 +54,22 @@ it.each(stores)("%s retains a native config symlink and its target permissions o
   expect(fs.readdirSync(dir).sort()).toEqual(["config.json", "target.json"]);
 });
 
-const alternateGroup = process.getgroups?.().find((gid) => gid !== process.getgid?.());
+// A supplementary gid can be listed yet unusable: a sandbox's user namespace reports unmapped groups (such as 65534),
+// and chown to them fails with EINVAL. Pick only a group this process can actually assign.
+function usableAlternateGroup(): number | undefined {
+  if (process.platform === "win32") return undefined;
+  const probeDir = fs.mkdtempSync(join(tmpdir(), "config-atomic-probe-"));
+  try {
+    const probe = join(probeDir, "probe");
+    fs.writeFileSync(probe, "");
+    for (const gid of process.getgroups?.() ?? []) {
+      if (gid === process.getgid?.()) continue;
+      try { fs.chownSync(probe, process.getuid!(), gid); return gid; } catch { /* Not assignable here. */ }
+    }
+    return undefined;
+  } finally { fs.rmSync(probeDir, { recursive: true, force: true }); }
+}
+const alternateGroup = usableAlternateGroup();
 it.skipIf(process.platform === "win32" || alternateGroup === undefined).each(stores)("%s preserves actual nondefault POSIX group ownership and writes in place if preservation is denied", (Store) => {
   const file = join(dir, "config.json");
   fs.writeFileSync(file, "{}");

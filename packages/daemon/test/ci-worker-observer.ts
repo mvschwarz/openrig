@@ -19,7 +19,7 @@ export default class CiWorkerObserver implements Reporter {
       const available = typeof os.availableParallelism === "function" ? os.availableParallelism() : null;
       const n = available ?? cpus;
       const config = vitest.config;
-      // Vitest 4.1.12's own rule (resolveMaxWorkers in its cli-api chunk): the project's maxWorkers, else the root's,
+      // Vitest 5.1.2's own rule (getDefaultMaxWorkers in its config chunk): the project's maxWorkers, else the root's,
       // else max(n - 1, 1) outside watch mode. Derived here from the same inputs; the pool's own value isn't exposed.
       const derived = (projectMax: number | undefined): number =>
         projectMax || config.maxWorkers || (config.watch ? Math.max(Math.floor(n / 2), 1) : Math.max(n - 1, 1));

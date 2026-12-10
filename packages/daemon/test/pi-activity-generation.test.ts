@@ -75,7 +75,7 @@ describe("Pi occupant-bound activity (#29)", () => {
     }
     f.core.handlePiExit(0);
     const responses = await f.flush();
-    expect(f.payloads).toHaveLength(8); // the run's accepted turn, its five events' hooks, the identity post and the exit
+    expect(f.payloads).toHaveLength(9); // the run's accepted turn, its five events' hooks, the identity post, the exit, and the turn-result report for the runner's own ended turn
     for (const payload of f.payloads) expect(payload).toMatchObject({
       nodeId: NODE, sessionName: SESSION, runtime: "pi", generation: GENERATION,
     });

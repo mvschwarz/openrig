@@ -25,7 +25,7 @@
 //   codex-end             Codex SessionEnd: tell this session's watcher to stop.
 //   codex-watch <session id> <transcript path> <codex pid> <its start time> [instance file] [unpublished predecessor]
 //                         The watcher: the same reads, and it wakes the thread with
-//                         `codex queue --thread <session id> --message … --resume` (exit 0 there means stored, not delivered),
+//                         `codex queue --thread <session id> --message â€¦ --resume` (exit 0 there means stored, not delivered),
 //                         a backlog in batches that each fit one argument.
 //                         A failed read or queue is tried again after a longer wait each time, up to five minutes. On a
 //                         Codex whose `codex queue` has no `--resume`, it queues without it, for the thread's next turn,
@@ -74,7 +74,9 @@ async function post(route, body, { fetchImpl = fetch, env = process.env } = {}) 
   try {
     const res = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/api/hook-bridge/${route}`, { method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ ...seat(env), ...body }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      // Its own pid: on a seat restarted in place the daemon reads this waiter's nearest Claude from it, and admits only
+      // the seat's current Claude launch (#3766).
+      body: JSON.stringify({ ...seat(env), hookPid: process.pid, ...body }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     const json = await res.json().catch(() => ({}));
     return { status: res.status, ...json };
   } catch { return null; }
@@ -105,6 +107,8 @@ function render(sessionName, messages) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** How long a waiter keeps asking to arm while its seat answers "try again" (#3766, #4340). */
+const ARM_RETRY_MS = 2 * 60 * 1000;
 
 /** Write the batch and wait until the stream has taken all of it: a pipe write is asynchronous, so writing isn't
  *  flushing. True once written, false when the write failed. */
@@ -122,20 +126,45 @@ function acked(answer) {
   return answer.status >= 400 && answer.status < 500 ? false : null;
 }
 
+/** An arm or poll answer that ends this waiter: one that says stop, or a refusal for good (a 4xx with no "try again": its seat
+ *  or occupant is gone, or it speaks for another). An unreachable daemon or a server error isn't one; neither is "try again". */
+function ends(answer) {
+  if (!answer) return false;
+  if (answer.stop) return true;
+  return answer.ok !== true && answer.status >= 400 && answer.status < 500 && !(Number(answer.retryAfterMs) > 0);
+}
+
 /** Returns the exit code: 2 after delivering a batch, 0 otherwise. */
 async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   const call = (route, body) => post(route, body, deps);
   const now = deps.now ?? Date.now;
   const wait = deps.sleep ?? sleep;
-  const armed = await call("arm", { hookEvent });
+  // One identity per hook process, retained through handover and in-place restart retries. After the bounded wait,
+  // a launch that never publishes exits 0; the seat's next turn starts another waiter.
+  const requestedArmId = "arm-" + randomUUID();
+  const armBy = now() + ARM_RETRY_MS;
+  let generationPending = false;
+  let armed = await call("arm", { hookEvent, armId: requestedArmId });
+  while (armed && armed.ok !== true && !armed.stop && Number(armed.retryAfterMs) > 0 && now() < armBy) {
+    generationPending ||= armed.code === "hook_bridge_generation_pending" || armed.code === "activity_grant_pending";
+    await wait(Math.min(Number(armed.retryAfterMs), 5000, armBy - now()));
+    armed = await call("arm", { hookEvent, armId: requestedArmId, ...(generationPending ? { generationPending: true } : {}) });
+  }
   if (!armed || armed.ok !== true || armed.stop || typeof armed.armId !== "string") return 0;
   const armId = armed.armId;
   const deadline = now() + Number(armed.expireAfterSeconds ?? 7080) * 1000;
   while (now() < deadline) {
     const answer = await call("poll", { armId });
     if (!answer) { await wait(UNREACHABLE_MS); continue; }
-    if (answer.stop || answer.action === "superseded" || answer.action === "stop") return 0;
-    if (answer.action === "rearm") { await call("arm", { hookEvent: "rearm", armId }); continue; }
+    if (ends(answer) || answer.action === "superseded" || answer.action === "stop") return 0;
+    if (answer.action === "rearm") {
+      // The daemon forgot this arm (it restarted). Its answer to the rearm is read like the first arm's: a stop or a refusal
+      // for good ends this waiter, and anything else waits before the next poll, so a rearm that keeps failing never spins.
+      const rearmed = await call("arm", { hookEvent: "rearm", armId });
+      if (ends(rearmed)) return 0;
+      await wait(rearmed && Number(rearmed.retryAfterMs) > 0 ? Math.min(Number(rearmed.retryAfterMs), 5000) : rearmed ? POLL_MS : UNREACHABLE_MS);
+      continue;
+    }
     if (answer.action === "deliver" && Array.isArray(answer.messages) && answer.messages.length) {
       // Only a batch fully written to the hook's output is acked. A failed write isn't: the daemon then names the batch
       // uncertain, never resent, and this waiter doesn't wake Claude.
@@ -180,7 +209,8 @@ const WATCHER_LIVE_MS = 3 * CONVERSATION_POLL_MS;
 const STATE_KEEP_MS = 7 * 24 * 3600 * 1000;
 /** The most one `codex queue --message` carries, in bytes of UTF-8: half of Linux's limit on one argument (MAX_ARG_STRLEN,
  *  32 pages, so 128 KiB with 4 KiB pages), past which the spawn fails with E2BIG. */
-const QUEUE_MESSAGE_MAX_BYTES = 64 * 1024;
+// CreateProcess has a 32,767 UTF-16-unit command line, including quotes and the executable.
+const QUEUE_MESSAGE_MAX_BYTES = process.platform === "win32" ? 12 * 1024 : 64 * 1024;
 /** Only addresses OpenRig issued for this conversation's own creates are read; a named or inherited route isn't its own. */
 const ISSUED_BASES = new Set(["issued", "issued-actor"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -196,6 +226,24 @@ function inSeat(env = process.env) {
  *  (the start time is the boot id's prefix and the start tick); macOS and the BSDs read one `ps` table; elsewhere nothing
  *  is read, so no key is derived. */
 function processReader({ platform = process.platform, fsImpl = fs, ps } = {}) {
+  if (platform === "win32") {
+    const { parseWindowsProcesses, windowsCensusArgs, windowsPowerShell } = require("./windows-runtime.cjs");
+    let table;
+    return (pid) => {
+      if (!table) {
+        table = new Map();
+        try {
+          const text = ps ? ps() : require("node:child_process").execFileSync(windowsPowerShell(), windowsCensusArgs(),
+            { encoding: "utf8", timeout: 5000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+          for (const row of parseWindowsProcesses(text)) {
+            if (row.identityReadable !== false) table.set(row.pid, { pid: row.pid, ppid: row.ppid,
+              start: row.startedAt, names: [row.executableName, row.executablePath] });
+          }
+        } catch { /* No provable ancestry. */ }
+      }
+      return table.get(pid) ?? null;
+    };
+  }
   if (platform === "linux") {
     let boot = "";
     try { boot = fsImpl.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim().slice(0, 8); } catch { /* unreadable: the tick alone */ }
@@ -358,6 +406,14 @@ function runnable(file) {
  *  Claude Code's CLAUDE_PROJECT_DIR, or the folder given, a Codex session's). Null when there's none: an OpenRig installed
  *  only inside another project, or not at all. */
 function findRig({ env = process.env, projectDir = first(env.CLAUDE_PROJECT_DIR) } = {}) {
+  if (process.platform === "win32") {
+    const { readPlatformEnv, findWindowsExecutable } = require("./windows-runtime.cjs");
+    const search = readPlatformEnv(env, "PATH") ?? "";
+    const extensions = readPlatformEnv(env, "PATHEXT");
+    const find = program => findWindowsExecutable(program, search, extensions, projectDir).selected;
+    const explicit = first(env.OPENRIG_RIG_BIN);
+    return (explicit && find(explicit)) || find("rig") || (projectDir && find(path.resolve(projectDir, "node_modules", ".bin", "rig"))) || null;
+  }
   const onPath = String(env.PATH ?? "").split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, "rig"));
   const inProject = projectDir ? [path.join(projectDir, "node_modules", ".bin", "rig")] : [];
   return [first(env.OPENRIG_RIG_BIN), ...onPath, ...inProject].find((file) => file && runnable(file)) ?? null;
@@ -392,6 +448,7 @@ function runRig(args, { env = process.env, bin = "rig", binArgs = [], spawnSync 
  *  in a folder the login profile adds, such as a `~/.local/bin` made after this app started, runs for the session's agent
  *  while the app's own PATH, which its hooks inherit, lacks it. Null when no login shell answers in time. */
 function loginShellPath({ env = process.env, spawnSync = require("node:child_process").spawnSync } = {}) {
+  if (process.platform === "win32" && !env.SHELL) return null;
   // A profile may print; the PATH is what follows the last mark.
   const mark = "__OPENRIG_LOGIN_PATH__";
   try {
@@ -404,18 +461,29 @@ function loginShellPath({ env = process.env, spawnSync = require("node:child_pro
   } catch { return null; }
 }
 
+function nativeCommand(words, env, cwd) {
+  const { readPlatformEnv, resolveWindowsCommand } = require("./windows-runtime.cjs");
+  return resolveWindowsCommand(words, readPlatformEnv(env, "PATH") ?? "", readPlatformEnv(env, "PATHEXT"), cwd);
+}
+
+function rigInvocation(bin, env, cwd) {
+  if (process.platform !== "win32") return { bin, env };
+  const [file, ...args] = nativeCommand([bin], env, cwd);
+  return { bin: file, ...(args.length ? { binArgs: args } : {}), env };
+}
+
 /** The `rig` this session's own commands would run, with the environment to run it in: findRig's, else the first on a login
  *  shell's PATH, run with that PATH so its `node` resolves the same way, else the one OpenRig's home records (recordedRig),
  *  run as its own `node` (`binArgs`). Null when none has one. The hooks read OpenRig through it, and in Claude Code the
  *  plugin's MCP server launcher (scripts/run-rig.cjs) starts the server with it. */
 function sessionRig(env, projectDir, loginPath = () => loginShellPath({ env })) {
   const bin = findRig({ env, projectDir });
-  if (bin) return { bin, env };
+  if (bin) return rigInvocation(bin, env, projectDir);
   const login = loginPath();
   if (login && login !== env.PATH) {
     const loginEnv = { ...env, PATH: login };
     const found = findRig({ env: loginEnv, projectDir });
-    if (found) return { bin: found, env: loginEnv };
+    if (found) return rigInvocation(found, loginEnv, projectDir);
   }
   const recorded = recordedRig({ env });
   return recorded ? { bin: recorded[0], binArgs: recorded.slice(1), env } : null;
@@ -608,9 +676,9 @@ const DESKTOP_TOLD = "desktop-servers.json";
 
 /** Where Claude Desktop keeps its config: macOS, Windows, and elsewhere the XDG folder its Linux builds use. */
 function desktopConfigPath({ env = process.env, platform = process.platform, home = first(env.HOME, env.USERPROFILE) || os.homedir() } = {}) {
-  if (platform === "darwin") return path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
-  if (platform === "win32") return first(env.APPDATA) ? path.join(env.APPDATA, "Claude", "claude_desktop_config.json") : null;
-  return path.join(first(env.XDG_CONFIG_HOME) || path.join(home, ".config"), "Claude", "claude_desktop_config.json");
+  if (platform === "darwin") return path.posix.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
+  if (platform === "win32") return first(env.APPDATA) ? path.win32.join(env.APPDATA, "Claude", "claude_desktop_config.json") : null;
+  return path.posix.join(first(env.XDG_CONFIG_HOME) || path.posix.join(home, ".config"), "Claude", "claude_desktop_config.json");
 }
 
 /** The names of the OpenRig servers in Claude Desktop's config (an entry that runs `rig mcp serve`), [] when there are none
@@ -805,7 +873,8 @@ const NO_RESUME = "no-resume.json";
  *  or one queued without `--resume`, gets it when its next turn ends. `resumeRejected` when this Codex refused the flag. */
 function codexQueue(sessionId, text, { env = process.env, resume = true, spawnSync = require("node:child_process").spawnSync } = {}) {
   try {
-    const result = spawnSync("codex", ["queue", "--thread", sessionId, "--message", text, ...(resume ? ["--resume"] : [])],
+    const [file, ...prefix] = process.platform === "win32" ? nativeCommand(["codex"], env, process.cwd()) : ["codex"];
+    const result = spawnSync(file, [...prefix, "queue", "--thread", sessionId, "--message", text, ...(resume ? ["--resume"] : [])],
       { env, encoding: "utf8", timeout: 60000, stdio: ["ignore", "pipe", "pipe"] });
     const ok = !result.error && result.status === 0;
     return { ok, detail: oneLine(result.error?.message ?? result.stderr ?? `exit ${result.status}`),

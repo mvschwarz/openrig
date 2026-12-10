@@ -69,6 +69,59 @@ describe("readProcTable", () => {
     ]);
   });
 
+  it("keeps a process's start time when the boot time /proc reports moves; a new process is dated by the boot time read with it", async () => {
+    // A VM's guest clock can run slow and be stepped forward (WSL2: about every 35 s), so /proc/stat's btime, the wall
+    // clock less the uptime, moves while nothing rebooted. A process's start time is half its identity: it must not
+    // move with it, or a running process reads as gone (#3766's restart would resume a second Claude beside it).
+    vi.stubEnv("TZ", "UTC");
+    const btime = Date.UTC(2026, 9, 6, 9, 0, 0) / 1000;
+    const root = fakeProc(btime, { 41: { stat: stat(41, "claude", "S", 1, 41, 41, 360_000), cmdline: "claude\0" } });
+    expect((await readProcTable(root))[0]!.startedAt).toBe("Tue Oct  6 10:00:00 2026");
+
+    fs.writeFileSync(path.join(root, "stat"), `cpu  1 2 3\nintr 0\nbtime ${btime + 3}\nprocesses 9\n`);
+    fs.mkdirSync(path.join(root, "42"));
+    fs.writeFileSync(path.join(root, "42", "stat"), stat(42, "sh", "S", 41, 41, 41, 360_500));
+    fs.writeFileSync(path.join(root, "42", "cmdline"), "sh\0");
+    const byPid = async () => new Map((await readProcTable(root)).map((row) => [row.pid, row.startedAt]));
+    let rows = await byPid();
+    expect(rows.get(41), "the running process keeps its start time").toBe("Tue Oct  6 10:00:00 2026");
+    expect(rows.get(42), "a process first seen now is dated by the boot time read now").toBe("Tue Oct  6 10:00:08 2026");
+
+    // The same pid with another start (a reused pid) is another process: dated afresh.
+    fs.writeFileSync(path.join(root, "41", "stat"), stat(41, "claude", "S", 1, 41, 41, 361_000));
+    rows = await byPid();
+    expect(rows.get(41)).toBe("Tue Oct  6 10:00:13 2026");
+    expect(rows.get(42)).toBe("Tue Oct  6 10:00:08 2026");
+
+    // A whole read without a process forgets its start time, so the record holds only processes that still run.
+    fs.rmSync(path.join(root, "42"), { recursive: true });
+    expect((await byPid()).has(42)).toBe(false);
+    fs.writeFileSync(path.join(root, "stat"), `cpu  1 2 3\nintr 0\nbtime ${btime + 5}\nprocesses 9\n`);
+    fs.mkdirSync(path.join(root, "42"));
+    fs.writeFileSync(path.join(root, "42", "stat"), stat(42, "sh", "S", 41, 41, 41, 360_500));
+    fs.writeFileSync(path.join(root, "42", "cmdline"), "sh\0");
+    rows = await byPid();
+    expect(rows.get(42), "read again after it was forgotten: dated by the btime read now").toBe("Tue Oct  6 10:00:10 2026");
+    expect(rows.get(41), "still running: unchanged").toBe("Tue Oct  6 10:00:13 2026");
+  });
+
+  it.skipIf(process.getuid?.() === 0)("keeps a process's start time across a read that was denied its stat", async () => {
+    vi.stubEnv("TZ", "UTC");
+    const btime = Date.UTC(2026, 9, 6, 9, 0, 0) / 1000;
+    const root = fakeProc(btime, { 41: { stat: stat(41, "claude", "S", 1, 41, 41, 360_000), cmdline: "claude\0" } });
+    expect((await readProcTable(root))[0]!.startedAt).toBe("Tue Oct  6 10:00:00 2026");
+
+    // Denied for one read: the process still runs, so the census names it and its start time is kept.
+    fs.chmodSync(path.join(root, "41", "stat"), 0);
+    const denied = await readProcCensus(root);
+    expect(denied.permissionHiddenPids).toEqual([41]);
+    expect(denied.rows).toEqual([]);
+
+    fs.chmodSync(path.join(root, "41", "stat"), 0o644);
+    fs.writeFileSync(path.join(root, "stat"), `cpu  1 2 3\nintr 0\nbtime ${btime + 3}\nprocesses 9\n`);
+    expect((await readProcTable(root))[0]!.startedAt).toBe("Tue Oct  6 10:00:00 2026");
+  });
+
   it("cuts a long name at 15 bytes, as the kernel cuts it, whatever bytes it holds", async () => {
     // A worker's name with a byte that is no UTF-8 at the 4th place, then a two-byte é across the 15th byte.
     const comm = Buffer.concat([Buffer.from("abc"), Buffer.from([0xff]), Buffer.from("defghijklméxyz")]);

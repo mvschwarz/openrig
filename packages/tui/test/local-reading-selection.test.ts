@@ -18,6 +18,12 @@ function fixture() {
   return { root, requests, controller };
 }
 describe("local reader listing selection", () => {
+  it("renders a line-dense file within the local read byte limit", async () => {
+    const controller = new LocalReadingController(async () => ({ content: "x\n".repeat(160_000) + "last row" }), () => {});
+    await controller.load({ op: "read", root: "fixture", path: "rows.txt" });
+    expect(localLines(controller.state).at(-1)?.text).toBe("last row");
+  });
+
   it("keeps a visible, usable selection when disk refresh removes the selected last entry", async () => {
     const { root, requests, controller } = fixture();
     for (const name of ["a.md", "b.md", "c.md"]) writeFileSync(join(root, name), name);
@@ -30,6 +36,22 @@ describe("local reader listing selection", () => {
     await controller.key("enter");
     expect(requests.at(-1)).toEqual({ op: "read", root: "fixture", path: "b.md" });
   });
+  it("keeps Enter on the same file when siblings change on refresh or Back", async () => {
+    const { root, requests, controller } = fixture();
+    for (const name of ["b.md", "c.md"]) writeFileSync(join(root, name), name);
+    await controller.load({ op: "list", root: "fixture", path: "" });
+    await controller.key("select:1");
+    writeFileSync(join(root, "a.md"), "new sibling");
+    await controller.key("r");
+    await controller.key("enter");
+    expect(requests.at(-1)?.path).toBe("c.md");
+    rmSync(join(root, "a.md"));
+    await controller.key("escape");
+    expect(localLines(controller.state).some(line => line.text === "▶ c.md")).toBe(true);
+    await controller.key("enter");
+    expect(requests.at(-1)?.path).toBe("c.md");
+  });
+
   it("clamps a restored parent selection if its siblings disappear while reading a child", async () => {
     const { root, controller } = fixture();
     for (const name of ["a.md", "b.md", "c.md"]) writeFileSync(join(root, name), name);

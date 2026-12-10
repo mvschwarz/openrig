@@ -22,6 +22,18 @@ const probeEvidence = expect.objectContaining({
   capture: { lines: expect.any(Number), bytes: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/), columns: null, rows: null },
 });
 
+// The launch these resume tests dispatch (the acceptEdits floor, no auto-mode block): a resume kept
+// for attention now carries it on the result (claude-code-adapter.ts:705), so the exact-result
+// expectations below pin it.
+const keptAppliedLaunch = {
+  runtime: "claude-code",
+  axis: "permission",
+  state: "observed",
+  value: "acceptEdits",
+  reason: "emitted_launch_arguments",
+  claudeAutoMode: null,
+};
+
 function mockTmux(): TmuxAdapter {
   return {
     sendText: vi.fn(async () => ({ ok: true as const })),
@@ -892,6 +904,23 @@ describe("Claude Code runtime adapter", () => {
     expect(store["/project/.claude/agents/reviewer.yaml"]).toBe("name: reviewer");
   });
 
+  it("projects two subagents whose source files share a name to two files, the added one under its entry's file name (#4352)", async () => {
+    const fs = mockFs({ "/stock/agents/rev.md": "stock rev", "/mine/other/rev.md": "wrapper rev" });
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fs });
+    const plan: ProjectionPlan = {
+      runtime: "claude-code", cwd: "/project",
+      entries: [
+        makeEntry({ category: "subagent", effectiveId: "implementer:rev", absolutePath: "/stock/agents/rev.md", resourcePath: "agents/rev.md" }),
+        makeEntry({ category: "subagent", effectiveId: "rev", absolutePath: "/mine/other/rev.md", resourcePath: "other/rev.md", fileName: "local-builder-rev.md" }),
+      ],
+      startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [],
+    };
+    await adapter.project(plan, makeBinding());
+    const store = (fs as unknown as { _store: Record<string, string> })._store;
+    expect(store["/project/.claude/agents/rev.md"]).toBe("stock rev");
+    expect(store["/project/.claude/agents/local-builder-rev.md"]).toBe("wrapper rev");
+  });
+
   // T9c: file-shaped subagent under PRODUCTION listFiles semantics. The in-memory
   // mockFs above returns [] for a file path, but production wires listFiles to a
   // recursive fs.readdirSync walk (startup.ts), which throws ENOTDIR on a file —
@@ -1106,6 +1135,7 @@ describe("Claude Code runtime adapter", () => {
       evidence: "● Login expired · Please run /login",
       probe: { status: "failed", code: "login_required", loginRefusal: { message: "Login expired · Please run /login", row: "response" },
         capture: { lines: 4, bytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex"), columns: 100, rows: 30 } },
+      appliedLaunch: keptAppliedLaunch,
     });
     // The refused turn may be the seat's own startup text: the report names the refusal, never the screen around it.
     expect(JSON.stringify(result)).not.toContain("fixture-private-prompt");
@@ -1351,6 +1381,7 @@ describe("Claude Code runtime adapter", () => {
         error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
         recovery: "attention_required",
         evidence: "something Claude draws that no probe knows",
+        appliedLaunch: keptAppliedLaunch,
       });
       // The bound: the 30 polls plus the one read after them, not an open-ended wait.
       expect(reads).toBe(31);
@@ -1598,6 +1629,7 @@ describe("Claude Code runtime adapter", () => {
             error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
             recovery: "attention_required",
             evidence: "No conversation found with session ID: abc-123\n",
+            appliedLaunch: keptAppliedLaunch,
           });
           expect(reads).toBe(31);
         });
@@ -1877,7 +1909,7 @@ describe("Claude Code runtime adapter", () => {
       const { result, reads } = await run({ screen: () => "● Not logged in · Please run /login" });
       expect(result).toEqual({ ok: false, probe: probeEvidence, recovery: "attention_required",
         error: claudeResumeSignInMessage({ loginRefusal: { message: "Not logged in · Please run /login", row: "response" } }),
-        evidence: "● Not logged in · Please run /login" });
+        evidence: "● Not logged in · Please run /login", appliedLaunch: keptAppliedLaunch });
       expect(reads).toBe(17);
     });
 
@@ -1889,7 +1921,7 @@ describe("Claude Code runtime adapter", () => {
       it.each(["claude-login-resume-2.1.330.txt", "claude-login-resume-2.1.330-80x24.txt"])("waits for its person to sign in: %s", async (name) => {
         const { result, tmux } = await run({ paneCommand: "claude", screen: () => screen(name) });
         expect(result).toEqual({ ok: false, probe: probeEvidence, recovery: "attention_required", error: signIn,
-          evidence: "  ⎿  Not logged in · Please run /login" });
+          evidence: "  ⎿  Not logged in · Please run /login", appliedLaunch: keptAppliedLaunch });
         expect(signIn).toBe("The resumed Claude conversation's latest reply is Claude's login refusal (\"Not logged in · Please run /login\"). "
           + "If this seat isn't signed in, open its terminal and run /login there. The conversation was kept, and nothing was typed into it.");
         // Nothing is typed into the login screen: the launch line and its own Enter are all that's sent.
@@ -1923,7 +1955,8 @@ describe("Claude Code runtime adapter", () => {
       const { result, reads } = await run({ screen: (read) => (read < 22 ? "" : gate) });
       // The gate waits on a person, so the launch is kept for one, with the probe's reading.
       expect(result).toEqual({ ok: false, probe: probeEvidence, recovery: "attention_required",
-        error: "Claude is waiting for workspace trust approval before the session can become interactive.", evidence: gate });
+        error: "Claude is waiting for workspace trust approval before the session can become interactive.", evidence: gate,
+        appliedLaunch: keptAppliedLaunch });
       expect(reads).toBeLessThan(26);
     });
 

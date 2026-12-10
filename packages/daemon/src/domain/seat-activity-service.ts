@@ -39,7 +39,8 @@ export const SEAT_POLL_INTERVAL_KEY = "daemon.seat_poll_interval_ms";
 type ReadSeatPollSetting = () => { value: unknown; source?: string };
 /** The cadence of the seat-activity and structural-activity pollers, from the typed setting
  *  `daemon.seat_poll_interval_ms` (config.json, or OPENRIG_SEAT_POLL_INTERVAL_MS; `rig config` shows it with its
- *  source). STARTUP-ONLY: read once when the daemon starts; changing it takes a daemon restart. Each tick both read
+ *  source). Read when the daemon starts, then again whenever config.json changes (followPollIntervals), so a saved
+ *  change applies within about a second; `rig ps --resources` shows the cadence in use. Each tick both read
  *  tmux for the running seats (the sampler in one batch when it can, the structural poller by listing the windows and
  *  capturing panes); on a large fleet those spawned tmux clients are a large share of the daemon's CPU, and a slower
  *  cadence trades activity freshness for that load. Unset keeps the 1 s default. The settings store validates the
@@ -66,7 +67,8 @@ export function resolveSeatPollIntervalMs(
   }
   return ms;
 }
-/** Starts both seat pollers on the cadence of `daemon.seat_poll_interval_ms` (read once, here) and returns it. */
+/** Starts both seat pollers on the cadence of `daemon.seat_poll_interval_ms` and returns it (followPollIntervals moves
+ *  them when the setting changes). */
 export function startSeatPollers(
   pollers: {
     activity?: { start(db: Database.Database, intervalMs?: number): void };
@@ -136,6 +138,7 @@ export class SeatActivityService {
   // seat-structural-activity-service (MUST-FIX 2). A slowed tmux can never accumulate
   // overlapping whole-fleet sweeps — at most one sweep's worth is ever in flight.
   private sweeping = false;
+  private pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
   private samplingAuthorityWindowMs = SAMPLING_AUTHORITY_WINDOW_MS;
   private readonly permissionPromptReader?: SeatActivityServiceDeps["permissionPromptReader"];
   private readonly permissionPromptChanged?: SeatActivityServiceDeps["permissionPromptChanged"];
@@ -248,7 +251,36 @@ export class SeatActivityService {
           && observedAt.getTime() - proofAt < DEFAULT_STRUCTURAL_STALE_MS && frameStarted <= proofAt;
         if (codexFrameWorking) codexFrameProofAt = frame!.codexWorkingFrame!.proofAt;
       }
-      const paneOverridesQuietWindow = codexFrameWorking && !isActiveWithinWindow;
+      let codexIdleSuppressesMotion = false;
+      if (seat && seat.inventory?.runtime === "codex" && this.structuralActivity && isActiveWithinWindow && !codexFrameWorking && frame !== null) {
+        const frameCheckedMs = Date.parse(frame.checkedAt ?? frame.observedAt);
+        const frameFresh = Number.isFinite(frameCheckedMs) && observedAt.getTime() - frameCheckedMs < DEFAULT_STRUCTURAL_STALE_MS;
+        if (frameFresh && frame.state !== "agent_active") {
+          const idleStartMs = frame.state === "agent_idle" && frame.idleFrame?.sessionName === paneId && frame.idleFrame.runtime === "codex"
+            ? Date.parse(frame.idleFrame.captureStartedAt) : NaN;
+          const idleConfirmed = Number.isFinite(idleStartMs)
+            && this.codexFrameQualifies(seat, frame.idleFrame!.captureStartedAt, frame.pane, "if-known")
+            && Math.floor(idleStartMs / 1000) > lastActivityEpochSeconds;
+          // The unchanged proof stands only on a current idle reading; any other frame drops it.
+          const unchangedStartMs = frame.state === "agent_idle" && frame.codexUnchangedFrame
+            ? Date.parse(frame.codexUnchangedFrame.captureStartedAt) : NaN;
+          const unchangedQualified = Number.isFinite(unchangedStartMs)
+            && this.codexFrameQualifies(seat, frame.codexUnchangedFrame!.captureStartedAt, frame.pane, "if-known");
+          const writeAgeMs = observedAt.getTime() - lastActivityEpochSeconds * 1000;
+          // Suppress a Codex window_activity bump when a post-write capture proves the pane text did not change,
+          // or—while an already-idle seat awaits its next structural capture—hold idle briefly so periodic no-op
+          // PTY redraws (e.g. background rate-limit refreshes) never flash a false "working" tick before confirmation.
+          const unconfirmedHoldMs = Math.min(2_000, Math.max(0, silenceWindowSeconds * 1000 - 1_000));
+          const noopRedraw = unchangedQualified && (
+            Math.floor(unchangedStartMs / 1000) > lastActivityEpochSeconds
+            || (seat.arbitrated.activity === "idle-at-prompt"
+              && writeAgeMs >= -1_000 && writeAgeMs < unconfirmedHoldMs)
+          );
+          codexIdleSuppressesMotion = idleConfirmed || noopRedraw;
+        }
+      }
+      const effectiveActiveWithinWindow = isActiveWithinWindow && !codexIdleSuppressesMotion;
+      const paneOverridesQuietWindow = codexFrameWorking && !effectiveActiveWithinWindow;
       this.reportEvidence({
         seatNodeId,
         sessionName: paneId,
@@ -256,7 +288,7 @@ export class SeatActivityService {
         sourceId: paneOverridesQuietWindow ? "codex:working-frame-fallback" : "tmux:window-activity",
         seq,
         observedAt: paneOverridesQuietWindow ? codexFrameProofAt! : record.lastObservedAt,
-        activity: isActiveWithinWindow || codexFrameWorking ? "working" : "idle-at-prompt",
+        activity: effectiveActiveWithinWindow || codexFrameWorking ? "working" : "idle-at-prompt",
       });
       // #2515: a Codex choice prompt can be answered on screen with no hook after it. The same structural frame, under
       // the working frame's boundary (captured after this seat's inventory began, and fresh), says whether a choice is
@@ -514,6 +546,7 @@ export class SeatActivityService {
   }
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private pollDb: Database.Database | null = null;
 
   /**
    * Start the scheduler. Polls every running tmux-bound seat once per
@@ -521,6 +554,8 @@ export class SeatActivityService {
    */
   start(db: Database.Database, intervalMs: number = DEFAULT_POLL_INTERVAL_MS): void {
     if (this.timer) return;
+    this.pollDb = db;
+    this.pollIntervalMs = intervalMs;
     this.samplingAuthorityWindowMs = Math.max(SAMPLING_AUTHORITY_WINDOW_MS, intervalMs * 3);
     this.timer = setInterval(() => {
       void this.pollAllRunningTmuxSeats(db);
@@ -528,6 +563,21 @@ export class SeatActivityService {
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
     }
+  }
+
+  /** The cadence the running scheduler polls at, or null when it isn't running. */
+  runningIntervalMs(): number | null {
+    return this.timer ? this.pollIntervalMs : null;
+  }
+
+  /** Move the running scheduler to a new cadence (daemon.seat_poll_interval_ms changed while the daemon runs), with the
+   *  sampling authority window that goes with it. The next poll comes one new interval after the change. A sweep already
+   *  running finishes, and the single-flight guard skips any tick that comes due before it does, so an old and a new
+   *  sweep never overlap. Nothing happens when the scheduler isn't running or the cadence is unchanged. */
+  setPollIntervalMs(intervalMs: number): void {
+    if (!this.timer || !this.pollDb || intervalMs === this.pollIntervalMs) return;
+    this.stop();
+    this.start(this.pollDb, intervalMs);
   }
 
   /** Stop the scheduler. Safe to call before start or multiple times. */

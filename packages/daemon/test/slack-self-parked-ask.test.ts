@@ -3,10 +3,10 @@
 // subsystem records one (its root in the thread map, keyed by the alert's person, seat and row), and messages are handed
 // to the router as Slack would deliver them.
 import { afterEach, describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -41,7 +41,7 @@ afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
 
 async function fixture() {
   const home = mkdtempSync(join(tmpdir(), "self-parked-ask-"));
-  const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = createDb(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry, sharedChannels: () => [],
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
   const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });

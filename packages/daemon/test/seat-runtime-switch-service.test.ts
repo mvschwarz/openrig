@@ -7,7 +7,11 @@ import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
 import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
 import { createHash } from "node:crypto";
-import { withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { CommunityHarnessRuntimeAdapter, withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { newLaunchAttempt } from "../src/domain/community-harness-launch-result.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { shellQuote } from "../src/adapters/shell-quote.js";
+import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { providerRoutes } from "../src/routes/provider.js";
 // Slice 16: a live seat moves between Codex and Claude Code, successor first. Real repositories on an in-memory
 // database; tmux and the runtime adapters are fakes that keep which pane each session holds, so the exchange, the
@@ -38,7 +42,7 @@ import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
-import { SeatRuntimeSwitchService, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
+import { SeatRuntimeSwitchService, runtimeSwitchOwnStepRules, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
@@ -58,6 +62,8 @@ describe("live seat runtime switch", () => {
   let queueRepo: QueueRepository;
   let panes: Map<string, string>;
   let sessionCreated: Map<string, string>;
+  /** Each tmux session's own environment, as `new-session -e` and set-environment leave it. */
+  let sessionEnvs: Map<string, Record<string, string>>;
   let serverStart: number | null;
   let typed: Array<{ target: string; text: string }>;
   let swaps: Array<{ canonical: string; staged: string }>;
@@ -76,7 +82,10 @@ describe("live seat runtime switch", () => {
     listWindows: vi.fn(async (name: string) => panes.has(name) ? [{ id: "@1", index: 0, name: "main", panes: 1, active: true }] : []),
     probeSession: vi.fn(async (name: string) => ({ state: panes.has(name) ? "present" : "absent" })),
     capturePaneScreen: vi.fn(async () => "predecessor screen tail"),
-    createSession: vi.fn(async (name: string, _cwd?: string, _env?: Record<string, string>) => { panes.set(name, "%5"); return { ok: true }; }),
+    createSession: vi.fn(async (name: string, _cwd?: string, env?: Record<string, string>) => { panes.set(name, "%5"); sessionEnvs.set(name, { ...env }); return { ok: true }; }),
+    getSessionEnv: vi.fn(async (name: string, key: string) => sessionEnvs.get(name)?.[key]),
+    setSessionEnv: vi.fn(async (name: string, key: string, value: string) => { sessionEnvs.set(name, { ...sessionEnvs.get(name), [key]: value }); }),
+    unsetSessionEnv: vi.fn(async (name: string, key: string) => { const { [key]: _gone, ...rest } = sessionEnvs.get(name) ?? {}; sessionEnvs.set(name, rest); }),
     getDefaultShell: vi.fn(async () => "/bin/zsh"),
     getPaneCommand: vi.fn(async () => "zsh"),
     sendText: vi.fn(async (target: string, text: string) => { typed.push({ target, text }); return { ok: true }; }),
@@ -146,6 +155,7 @@ describe("live seat runtime switch", () => {
     queueRepo = new QueueRepository(db, eventBus, { validateRig: () => true, resolveOccupantGeneration: (name) => sessionRegistry.currentOccupantGenerationForSession(name) });
     panes = new Map([[SEAT, "%0"]]);
     sessionCreated = new Map();
+    sessionEnvs = new Map();
     serverStart = Date.parse("2026-10-24T01:00:00Z") / 1000;
     typed = [];
     swaps = [];
@@ -662,6 +672,88 @@ profiles:
     expect((await teardown.teardown(rigId)).launchFolderUnrecorded).toBeUndefined();
   });
 
+  it("#3870: the seat's session takes the successor's launch folder, and loses a project dir the successor wasn't given", async () => {
+    // The predecessor's launch left its folders in the seat's session.
+    sessionEnvs.set(SEAT, { OPENRIG_SEAT_LAUNCH_DIR: "/earlier", OPENRIG_SEAT_PROJECT_DIR: "/earlier" });
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" })).toMatchObject({ ok: true });
+    // The successor was staged in /project without openrig-core selected, so the session now says exactly that.
+    expect(sessionEnvs.get(SEAT)).toMatchObject({ OPENRIG_SEAT_LAUNCH_DIR: "/project" });
+    expect(sessionEnvs.get(SEAT)).not.toHaveProperty("OPENRIG_SEAT_PROJECT_DIR");
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).not.toMatch(/Could not (update|confirm)/);
+  });
+
+  /** The activation message fails once, so the committed finish keeps attention and a recovery finishes it. */
+  const activationFailsOnce = () => {
+    const real = fakeTmux.sendText.getMockImplementation()!;
+    let failed = false;
+    fakeTmux.sendText.mockImplementation(async (target: string, text: string) => {
+      if (!failed && /You now hold/.test(text)) { failed = true; return { ok: false, message: "fixture activation failed" }; }
+      return real(target, text);
+    });
+  };
+
+  it("#3870: a failed folder write, then a retired predecessor and a failed activation, keeps its warning through a recovery with staging gone", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    activationFailsOnce();
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    expect(openSwitch()!.attention).toMatch(/activation message couldn't be delivered.*Could not update OPENRIG_SEAT_LAUNCH_DIR/);
+    expect(panes.has((openSwitch() as unknown as { staging_session: string }).staging_session)).toBe(false);
+    expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
+  });
+
+  it("#3870: a copy an earlier finish verified doesn't warn when the recovery finds staging gone", async () => {
+    activationFailsOnce();
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    expect(openSwitch()!.attention).toMatch(/activation message couldn't be delivered/);
+    expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).not.toMatch(/Could not (update|confirm)/);
+  });
+
+  it("#3870: a session update that fails is a note on the switch's outcome, not a failed finish", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" })).toMatchObject({ ok: true });
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
+  });
+
+  it("#3870: when the finish also has another problem, the failed session update is named in the attention too", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    fakeTmux.setRuntimeSwitchEnvironment.mockResolvedValue({ ok: false, message: "fixture env failed" });
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    const row = openSwitch()!;
+    expect(row.phase).not.toBe("finished");
+    expect(row.attention).toMatch(/couldn't be updated \(fixture env failed\)/);
+    expect(row.attention).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
+  });
+
+  it("#3870: a recovery that can't redo the session update (staging gone) still reports the earlier failure", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    fakeTmux.setRuntimeSwitchEnvironment.mockResolvedValueOnce({ ok: false, message: "fixture env failed" });
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    expect(openSwitch()!.attention).toMatch(/Could not update/);
+    // A recovery that gets stuck before its finish (the seat's pane can't be read) keeps the note in its attention.
+    fakeTmux.listPanes.mockResolvedValueOnce([]);
+    expect(await service().recover(nodeId)).toMatchObject({ ok: false, code: "runtime_switch_pending" });
+    expect(openSwitch()!.attention).toMatch(/isn't the successor's.*Could not update OPENRIG_SEAT_LAUNCH_DIR/);
+    // The first finish retired the staging session, so the recovery's finish skips the session update.
+    fakeTmux.setSessionEnv.mockClear();
+    expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+    expect(fakeTmux.setSessionEnv).not.toHaveBeenCalled();
+    const row = openSwitch()!;
+    expect(row).toMatchObject({ phase: "finished", attention: null });
+    expect(row.outcome).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
+  });
+
   it("an ordinary runtime switch without an account override retains legacy launch semantics", async () => {
     const target = adapter("claude-code");
     vi.mocked(target.launchHarness).mockImplementation(async binding => {
@@ -816,6 +908,86 @@ profiles:
     expect(nodeRow().runtime).toBe("codex");
   });
 
+  function claudeHelpFixture(configDir: string) {
+    const project = path.join(home, "project");
+    fs.mkdirSync(project);
+    db.prepare("UPDATE nodes SET cwd = ? WHERE id = ?").run(project, nodeId);
+    const executable = path.join(home, "claude");
+    const writeHelp = (help?: string) => fs.writeFileSync(executable,
+      ["#!/bin/sh", 'test "$#" -eq 1 && test "$1" = --help || exit 71',
+        `test "$PWD" = ${shellQuote(project)} && test "$HOME" = ${shellQuote(home)} || exit 72`,
+        `test "$CLAUDE_CONFIG_DIR" = ${shellQuote(configDir)} || exit 73`,
+        help === undefined ? "exit 7" : `printf '%s\\n' ${shellQuote(help)}`, ""].join("\n"), { mode: 0o700 });
+    const managed = new ClaudeManagedLaunch(db, { PATH: home, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, "daemon-config") }, {});
+    return { managed, writeHelp };
+  }
+
+  const adjacentOptionHelp = '  --permission-mode <mode>  Permission mode\n  -o, --output-format <format>  Output format (choices: "default", "json")';
+  it.each([
+    { help: '--permission-mode <mode> (choices: "default", "manual")', status: "offered" },
+    { help: '--permission-mode <mode> (choices: "manual")', status: "not_offered", code: "claude_permission_mode_not_offered" },
+    { help: undefined, status: "unverified", code: "claude_permission_mode_unverified" },
+    { help: "Usage: claude [options]", status: "unverified", code: "claude_permission_mode_unverified" },
+    { help: adjacentOptionHelp, mode: "default", status: "unverified", code: "claude_permission_mode_unverified" },
+    { help: adjacentOptionHelp, mode: "manual", status: "unverified", code: "claude_permission_mode_unverified" },
+  ])("previews Claude permission support as $status in the successor account without changing it", async ({ help, mode = "default", status, code }) => {
+    const accountHome = path.join(home, "successor-account");
+    fs.mkdirSync(accountHome);
+    const { managed, writeHelp } = claudeHelpFixture(accountHome);
+    writeHelp(help);
+    const target = { ...adapter("claude-code"), claudeManagedLaunch: managed };
+    const prepare = vi.spyOn(managed, "prepare");
+    const files = fs.readdirSync(home, { recursive: true });
+    const changes = db.prepare("SELECT total_changes() AS count");
+    const before = changes.get();
+    const result = await service({ runtimeAdapters: { "claude-code": target } }).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", permissionMode: mode, accountHome, reason: "Switch runtime", dryRun: true,
+    });
+    expect(result).toMatchObject({ ok: true, dryRun: true, changed: true, accountHome, permission: { mode, source: "explicit" },
+      permissionCheck: { mode, status, ...(code ? { blocker: { code, message: expect.stringContaining(mode) } } : {}) } });
+    if (!code) expect(result).not.toHaveProperty("permissionCheck.blocker");
+    expect(changes.get()).toEqual(before);
+    expect(fs.readdirSync(home, { recursive: true })).toEqual(files);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(target.launchHarness).not.toHaveBeenCalled();
+  });
+
+  it("checks the auto mode selected by the policy when the switch inherits it", async () => {
+    const { managed, writeHelp } = claudeHelpFixture(path.join(home, "daemon-config"));
+    writeHelp('--permission-mode <mode> (choices: "manual")');
+    db.prepare("UPDATE nodes SET permission_policy = 'builtin:auto', policy_origin = 'builtin', policy_launch_posture = 'auto' WHERE id = ?").run(nodeId);
+    const target = { ...adapter("claude-code"), claudeManagedLaunch: managed };
+    expect(await service({ runtimeAdapters: { "claude-code": target } }).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true,
+    })).toMatchObject({ ok: true, permission: { mode: "inherit", source: "member_or_rig_policy" },
+      permissionCheck: { mode: "auto", status: "not_offered", blocker: { code: "claude_permission_mode_not_offered" } } });
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+  });
+
+  it("checks the installed Claude again at switch time and keeps the predecessor if the mode was removed", async () => {
+    const configDir = path.join(home, "member-claude");
+    fs.mkdirSync(configDir);
+    db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(JSON.stringify({ CLAUDE_CONFIG_DIR: configDir }), nodeId);
+    const { managed, writeHelp } = claudeHelpFixture(configDir);
+    writeHelp('--permission-mode <mode> (choices: "default", "manual")');
+    const target = new ClaudeCodeAdapter({ tmux: fakeTmux as unknown as TmuxAdapter, claudeManagedLaunch: managed, fsOps: {
+      readFile: file => fs.readFileSync(file, "utf8"), writeFile: (file, content) => fs.writeFileSync(file, content),
+      exists: fs.existsSync, mkdirp: dir => fs.mkdirSync(dir, { recursive: true }), copyFile: (src, dest) => fs.copyFileSync(src, dest),
+    } });
+    const svc = service({ runtimeAdapters: { "claude-code": target } });
+    const request = { seatRef: SEAT, runtime: "claude-code", permissionMode: "default", reason: "Switch runtime" };
+    expect(await svc.setRuntime({ ...request, dryRun: true })).toMatchObject({ ok: true, permissionCheck: { mode: "default", status: "offered" } });
+    writeHelp('--permission-mode <mode> (choices: "manual")');
+    expect(await svc.setRuntime(request)).toMatchObject({ ok: false, committed: false, code: "runtime_switch_failed",
+      message: expect.stringContaining("Claude permission mode 'default' is not supported by the installed harness") });
+    expect(openSwitch()?.phase).toBe("abandoned");
+    expect(nodeRow().runtime).toBe("codex");
+    expect(panes).toEqual(new Map([[SEAT, "%0"]]));
+    expect(typed).toEqual([]);
+    expect(swaps).toEqual([]);
+  });
+
   it("a Codex seat moves to Claude Code: same address, the successor confirms first, the claim moves, the old runtime retires", async () => {
     const pending = await queueRepo.create({ sourceSession: "orch-lead@seat-rig", destinationSession: SEAT, body: "review #1" });
     const claimed = await queueRepo.create({ sourceSession: "orch-lead@seat-rig", destinationSession: SEAT, body: "review #2" });
@@ -946,6 +1118,137 @@ profiles:
     }
   });
 
+  // An account move within one runtime (to another account home, or back to the configured one) keeps the seat's own permission
+  // choice: a person who chose Manual stays in Manual. Only a change of runtime clears it, since the source runtime's mode means
+  // nothing on another runtime.
+  it.each([
+    ["to another account home", (targetHome: string) => ({ accountHome: targetHome })],
+    ["back to the configured account", () => ({ clearAccountHome: true })],
+  ] as const)("a Claude account move %s keeps the seat's own permission choice", async (_case, move) => {
+    const sourceHome = path.join(home, "claude-api"); fs.mkdirSync(sourceHome);
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', account_home = ?, claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(sourceHome, nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const preview = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", dryRun: true, ...move(targetHome) });
+    expect(preview).toMatchObject({ ok: true, changed: true, permission: { mode: "manual", source: "kept" } });
+    expect(((preview as { dropped?: Array<{ setting: string }> }).dropped ?? []).map((d) => d.setting)).not.toContain("native permission choice");
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", ...move(targetHome) })).toMatchObject({ ok: true, changed: true });
+    expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "manual" }), expect.objectContaining({ name: SEAT }));
+    expect(new NativePermissionStore(db).read(nodeId)).toMatchObject({ runtime: "claude-code", mode: "manual" });
+    // The successor in Manual runs its own switch steps without a prompt: its identity read, the confirmation exactly as
+    // the handover words it, and its queue reads when it takes over. Nothing else is allowed beyond the seat's choice.
+    const id = openSwitch()!.id;
+    const confirmRule = `Bash(rig seat set-runtime ${SEAT} --confirm ${id}:*)`;
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0].runtimeSwitchAllow).toEqual(
+      ["Bash(rig whoami:*)", confirmRule, "Bash(rig queue whoami:*)", "Bash(rig queue list:*)", "Bash(rig queue show:*)"]);
+    const handover = typed.find((t) => t.target.startsWith("openrig-switch-") && t.text.includes("--confirm"))!.text;
+    expect(handover).toContain(`  rig seat set-runtime ${SEAT} --confirm ${id} --note "`);
+  });
+
+  it("a switch to Claude Code with an explicit Manual mode allows the successor's own steps too", async () => {
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), "claude-code": claude } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", permissionMode: "manual", reason: "Try Claude in Manual" }))
+      .toMatchObject({ ok: true, to: "claude-code" });
+    expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "manual",
+      runtimeSwitchAllow: runtimeSwitchOwnStepRules(SEAT, openSwitch()!.id) }), expect.objectContaining({ name: SEAT }));
+  });
+
+  it("the switch's handover leaves out Claude's faint prompt suggestion from the predecessor's screen, which nobody typed", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const screen = (prompt: string) => ["● Appended step-1 to notes.md.", "", "─".repeat(40), prompt, "─".repeat(40), "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    fakeTmux.capturePaneScreen.mockImplementation(async (pane: string, opts?: { escapeSequences?: boolean }) => pane !== "%0" ? "predecessor screen tail"
+      : screen(opts?.escapeSequences ? "\x1b[39m❯ \x1b[2mappend step-2\x1b[0m" : "❯ append step-2"));
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account" })).toMatchObject({ ok: true });
+    const handover = typed.find((t) => t.target.startsWith("openrig-switch-") && t.text.includes("--confirm"))!.text;
+    expect(handover).toContain("● Appended step-1 to notes.md.");
+    expect(handover).not.toContain("append step-2");
+  });
+
+  it("a Codex account move that keeps the seat's mode leaves an envelope recorded while the successor waits", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "floor" }, "the person", "chose the floor");
+    const envelope = { sandbox: "read-only", approval: "on-request" };
+    const svc = service();
+    // While the successor waits to confirm, an operator records a narrower envelope, which replaces the seat's mode as the
+    // setter does. The kept mode isn't a new choice, so the commit leaves that envelope alone.
+    onSleep = () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped()) return;
+      db.prepare("UPDATE nodes SET codex_permissions_json = ? WHERE id = ?").run(JSON.stringify(envelope), nodeId);
+      db.prepare("DELETE FROM node_permission_selections WHERE node_id = ?").run(nodeId);
+      svc.confirm({ seatRef: SEAT, switchId: row.id, note: "carrying on", actorSession: SEAT, generation: row.successor_generation });
+    };
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome })).toMatchObject({ ok: true, changed: true });
+    expect(JSON.parse((db.prepare("SELECT codex_permissions_json j FROM nodes WHERE id = ?").get(nodeId) as { j: string }).j)).toEqual(envelope);
+  });
+
+  it("a Codex successor gets no Claude allow rules", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    const codex = adapter("codex");
+    const codexSvc = service({ runtimeAdapters: { codex, "claude-code": adapter("claude-code") } });
+    successorConfirms(codexSvc);
+    expect(await codexSvc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome })).toMatchObject({ ok: true, to: "codex" });
+    expect(vi.mocked(codex.launchHarness).mock.calls[0]![0].runtimeSwitchAllow).toBeUndefined();
+  });
+
+  it("a successor that stopped at a prompt nobody answered is named as that, with the session it waited in", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const prompt = [
+      "⏺ Bash(cat ~/notes/todo.md)", "", "────────────────────────────────────────", " Bash command", "",
+      "   cat ~/notes/todo.md", "   Read the person's notes", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No, and tell Claude what to do differently (esc)",
+    ].join("\n");
+    fakeTmux.capturePaneScreen.mockImplementation(async (pane: string) => pane === "%5" && handoverTyped() ? prompt : "predecessor screen tail");
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    const staging = openSwitch()!;
+    expect((result as { message: string }).message).toMatch(new RegExp(`didn't confirm the handover within 3 s, so it isn't shown able to carry on\\. `
+      + `It was waiting at a prompt that nobody answered, in tmux session openrig-switch-${staging.id.toLowerCase()}`));
+    expect((result as { message: string }).message).toContain("Do you want to proceed?");
+    // That session closes with the attempt, so the message says so and doesn't offer to attach to it.
+    expect((result as { message: string }).message).toContain(", which belongs to this attempt. On another try, a prompt can be answered while the switch waits");
+    expect((result as { message: string }).message).not.toContain("tmux attach");
+    expect(fakeTmux.killSession).toHaveBeenCalledWith(`openrig-switch-${staging.id.toLowerCase()}`);
+    expect(staging).toMatchObject({ phase: "abandoned", committed_at: null });
+    expect(nodeRow().runtime).toBe("claude-code");
+  });
+
+  it("an explicit permission mode on a Claude account move still replaces the seat's own choice", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    expect(await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }).setRuntime({
+      seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, permissionMode: "acceptEdits", reason: "Select account", dryRun: true,
+    })).toMatchObject({ ok: true, permission: { mode: "acceptEdits", source: "explicit" } });
+  });
+
+  it("an explicit inherit on a Claude account move takes member and rig policy and clears the seat's own choice", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, permissionMode: "inherit", reason: "Select account" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, permission: { mode: "inherit", source: "member_or_rig_policy" } });
+    expect((preview as { dropped?: Array<{ setting: string; value: string }> }).dropped).toEqual(
+      expect.arrayContaining([{ setting: "native permission choice", value: "claude-code:manual" }]));
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, changed: true });
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0].permissionMode).not.toBe("manual");
+    expect(new NativePermissionStore(db).read(nodeId)).toBeNull();
+  });
+
   it.each([undefined, "none"] as const)("carries retained Claude rules and MCP selection (%s) into the target successor", async claudeMcp => {
     const rules = { allow: ["Read(./work/**)"], deny: ["Read(./private/**)"] };
     db.prepare("UPDATE nodes SET claude_permissions_json=? WHERE id=?").run(JSON.stringify(rules), nodeId);
@@ -1003,7 +1306,7 @@ profiles:
     expect(handover).toMatch(/don't act as the seat/);
     expect(handover).toMatch(/predecessor screen tail/);
     expect(handover).toMatch(/The seat's open queue work \(1 rows/);
-    expect(handover).toMatch(new RegExp(`rig seat set-runtime dev\\.impl@seat-rig --confirm ${openSwitch()!.id} --note`));
+    expect(handover).toMatch(new RegExp(`rig seat set-runtime dev-impl@seat-rig --confirm ${openSwitch()!.id} --note`));
   });
 
   it("resolves the authored recap from the bound session folder when the logical ID is dotted (#2579)", async () => {
@@ -1240,6 +1543,61 @@ profiles:
       .toMatchObject({ agent_app: "senpi", resume_type: "community:senpi", resume_token: sessionFile });
   });
 
+  it("#4551: a launch result written after the launch wait but before the confirmation is in the committed snapshot", async () => {
+    const saved = process.env["OPENRIG_HOME"];
+    process.env["OPENRIG_HOME"] = home;
+    try {
+      fs.mkdirSync(presetsDir, { recursive: true });
+      fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+        "format: 1\nname: cursor\ncommand: node C:/fixture/cursor.mjs\nmaintainer: test\nlaunch_result: true\nresume: true\n", "utf8");
+      const attempt = newLaunchAttempt(SEAT);
+      const community = { ...adapter("cursor"), runtime: "cursor",
+        launchHarness: vi.fn(async () => ({ ok: true, launchResultFile: attempt.file })) } as unknown as RuntimeAdapter;
+      const svc = service({ runtimeAdapters: { codex: adapter("codex"), cursor: community } });
+      onSleep = () => {
+        const row = openSwitch();
+        if (row?.phase !== "preparing" || !handoverTyped()) return;
+        // The launcher names its conversation at its first prompt, the handover.
+        fs.writeFileSync(attempt.file, JSON.stringify({ format: 1, attempt: attempt.attempt, harness: "cursor", nativeRef: "chat-late", producer: "cursor 1.0" }));
+        svc.confirm({ seatRef: SEAT, switchId: row.id, note: "Ready", actorSession: SEAT, generation: row.successor_generation });
+      };
+      expect(await svc.setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "Move to the harness" })).toMatchObject({ ok: true, changed: true });
+      expect(db.prepare("SELECT resume_type, resume_token, resume_provenance FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId))
+        .toEqual({ resume_type: "community:cursor", resume_token: "chat-late", resume_provenance: "launcher" });
+      const rigId = (db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string }).rig_id;
+      const snapshot = new SnapshotRepository(db).findLatestRestoreUsable(rigId);
+      expect(snapshot?.kind).toBe("runtime-switch");
+      expect(snapshot?.data.sessions.filter(row => row.nodeId === nodeId).at(-1))
+        .toMatchObject({ resumeType: "community:cursor", resumeToken: "chat-late" });
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
+    }
+  });
+
+  it("#4719: a first_input harness gets the handover at launch, and nothing is typed into its starting screen", async () => {
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+      "format: 1\nname: cursor\ncommand: node /fixture/cursor.mjs\nmaintainer: test\nfirst_input: true\n", "utf8");
+    const community = new CommunityHarnessRuntimeAdapter("cursor", { tmux: fakeTmux as unknown as TmuxAdapter, presetsDir: () => presetsDir });
+    let given: string | undefined;
+    const launch = vi.spyOn(community, "launchHarness").mockImplementation(async (_binding, opts) => {
+      given = opts.firstInputText;
+      return { ok: true, ...(given !== undefined ? { firstInput: { path: path.join(home, "first-input.txt"), sha256: "x", bytes: given.length, submission: "unconfirmed" as const } } : {}) };
+    });
+    vi.spyOn(community, "checkReady").mockImplementation(checkReady);
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), cursor: community } });
+    onSleep = () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !given?.includes(`--confirm ${row.id}`)) return;
+      svc.confirm({ seatRef: SEAT, switchId: row.id, note: "Ready", actorSession: SEAT, generation: row.successor_generation });
+    };
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "Move to the harness" }))
+      .toMatchObject({ ok: true, changed: true, from: "codex", to: "cursor" });
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(given).toContain("staged for runtime switch");
+    expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toEqual([]);
+  });
+
   it.each(["openrig-build-upgrade-1a2b3c4d", "launcher-native-ref-7"])("a switch to a community harness commits the harness and its conversation, and back is accepted (%s)", async nativeRef => {
     // The successor must carry the harness on its session and the preset's own conversation type, or a relaunch, a
     // restore, or a switch back can't resolve any of it. This exercises the commit, which nothing covered before.
@@ -1312,7 +1670,7 @@ profiles:
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     expect((result as { message: string }).message).toMatch(/didn't confirm the handover within 10 s, so it isn't shown able to carry on/);
-    expect((result as { guidance: string }).guidance).toMatch(/dev\.impl@seat-rig is unchanged on codex/);
+    expect((result as { guidance: string }).guidance).toMatch(/dev-impl@seat-rig is unchanged on codex/);
     expect(nodeRow().runtime).toBe("codex");
     expect(sessionRegistry.getBindingForNode(nodeId)).toMatchObject({ tmuxPane: "%0" });
     expect(sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid).toBe(predecessorGeneration);
@@ -1450,6 +1808,15 @@ profiles:
       expect(panes.get(SEAT)).toBe("%5");
       expect(typed.at(-1)!.text).toMatch(/You now hold/);
       expect(openSwitch()).toMatchObject({ phase: "finished" });
+      expect(openSwitch()!.outcome).not.toMatch(/Could not (update|confirm)/);
+    });
+
+    it("#3870: stopped after commit with the staging session already gone and no recorded copy: the folder copy couldn't be confirmed", async () => {
+      record("committed");
+      panes.set(SEAT, "%5");
+      expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+      expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+      expect(openSwitch()!.outcome).toMatch(/Could not confirm that tmux session "dev-impl@seat-rig" holds the successor's seat-folder values/);
     });
 
     it.each(["preparing", "confirmed", "committed"] as const)("recovers a Pi account switch in phase %s from its durable decision", async phase => {
@@ -1681,7 +2048,7 @@ profiles:
       const svc = service();
       expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 })).toMatchObject({
         ok: false, committed: false, recoveryPending: true,
-        guidance: "Recovery is pending for dev.impl@seat-rig. Run rig seat set-runtime dev.impl@seat-rig --recover.",
+        guidance: "Recovery is pending for dev-impl@seat-rig. Run rig seat set-runtime dev-impl@seat-rig --recover.",
       });
       const row = openSwitch();
       expect(row).toMatchObject({ phase: "abandoned", attention: expect.stringMatching(/couldn't be retired/) });

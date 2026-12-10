@@ -132,7 +132,7 @@ describe("GitHub bundle source", () => {
     expect(fs.readFileSync(outside, "utf8")).toBe("synthetic host-only fixture\n");
   });
 
-  it.each(["member-local", "member-path", "import-local", "import-path"])("rejects outside agent references: %s", async kind => {
+  it.each(["member-local", "member-path", "import-local", "import-path", "wraps-local", "wraps-path"])("rejects outside agent references: %s", async kind => {
     const outside = path.join(root, "host-agent");
     writeAgent(outside, "host-fixture");
     const imports = path.join(root, "imports");
@@ -143,7 +143,9 @@ describe("GitHub bundle source", () => {
       if (kind.startsWith("member")) rigWithAgent(folder, ref);
       else {
         rigWithAgent(folder, "local:../../agents/helper");
-        writeAgent(helper, "helper", [ref]);
+        writeAgent(helper, "helper", kind.startsWith("import") ? [ref] : []);
+        // #4314: a wrapper's `wraps` ref is read like an import, so it cannot point outside the repository either.
+        if (kind.startsWith("wraps")) fs.writeFileSync(path.join(helper, "agent.yaml"), `name: helper\nversion: "1.0.0"\nwraps:\n  ref: ${JSON.stringify(ref)}\nprofiles: {}\n`);
       }
     });
     await expect(prepareGitHubBundle(URL, git, imports)).rejects.toThrow(/refs must resolve inside/);

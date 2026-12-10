@@ -8,14 +8,16 @@ import fs from "node:fs";
 import type { CaptureObserver, ObservedBinding } from "./capture-observer.js";
 import type Database from "better-sqlite3";
 import { decodeTime } from "ulid";
-import { resolveActiveOccupantRow } from "./active-occupant.js";
-import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
+import { resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
+import { followCurrentSeatSession, type CurrentSeatSessionFollow } from "./rehydrate-eligibility.js";
+import { carriesDownSeatResumeSources, SnapshotRepository } from "./snapshot-repository.js";
+import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdge, NodeDetailCompactSpec, NodeRestoreOutcome, NodeOriented, NodeLifecycleState, Binding, RestoreResult, NodeRecoveryGuidance, Snapshot, Session, WorkspaceSpec, SeatIdentityVerdict, SeatIdentityVerdictKind, AgentActivity, SeatActivity } from "./types.js";
 import { identityVerdictConfirmsSessionMissing, identityVerdictConfirmsExecutorStopped, identityVerdictDownranksRunning } from "./types.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { buildOrientedMap } from "./startup-proof.js";
-import { getLatestStartupFailedEvent } from "./startup-orchestrator.js";
+import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startup-orchestrator.js";
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
@@ -44,15 +46,18 @@ import {
   resolvePersistedRestorePosture,
 } from "./permission-policy/persisted-restore-posture.js";
 import { readReadyFreshLaunchFences } from "./fresh-occupant-relation.js";
-import { daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
+import { daemonTmuxAttachCommand, daemonTmuxServerArgs, daemonTmuxServerInfo, tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { communityHarnessLabel } from "./community-harness-presets.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { operatorShellWord, shellQuote } from "../adapters/shell-quote.js";
 import { readStandbyStop } from "./seat-standby.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { powershellQuote } from "../adapters/windows-launch.js";
+import { providerRecoveryCommand } from "./provider-recovery-command.js";
 
 // -- Row types for SQL results --
 
@@ -117,10 +122,13 @@ interface InventoryRow {
   resume_type: string | null;
   resume_token: string | null;
   resume_provenance?: string | null;
+  resume_last_verified?: string | null;
+  resume_last_probe_status?: string | null;
   startup_completed_at: string | null;
   binding_attachment_type: string | null;
   binding_id: string | null;
   binding_tmux_pane: string | null;
+  binding_tmux_session: string | null;
 }
 
 interface EventRow {
@@ -298,6 +306,10 @@ function readPermissionSelectionsMap(db: Database.Database): PermissionSelection
 const CODEX_DAEMON_CHOICE_NOT_RECORDED = "Not recorded whether this seat's last managed launch used --no-daemon. If `codex --help` lists --no-daemon, "
   + "add it right after `codex`, as the managed launch does.";
 
+function recoveryDirectoryCommand(cwd: string): string {
+  return process.platform === "win32" ? `Set-Location -LiteralPath ${powershellQuote(cwd)}` : `cd ${operatorShellWord(cwd)}`;
+}
+
 function computeRecoveryGuidance(input: {
   runtime: string | null;
   resumeToken: string | null;
@@ -320,7 +332,7 @@ function computeRecoveryGuidance(input: {
       if (cmd) commands.push(cmd);
     }
     if (cwd) {
-      commands.push(`cd ${cwd}`);
+      commands.push(recoveryDirectoryCommand(cwd));
     }
     commands.push(["claude --resume", ...claudeMcpArgs(claudeMcp).map(shellQuote)].join(" "));
 
@@ -333,7 +345,7 @@ function computeRecoveryGuidance(input: {
       summary: resumeToken
         ? "Try native Claude resume first, then fall back to the workspace-local picker if needed."
         : "No stored Claude resume token. Use the workspace-local Claude picker fallback.",
-      commands,
+      commands: commands.map(command => providerRecoveryCommand(command)!),
       notes,
     };
   }
@@ -363,7 +375,7 @@ function computeRecoveryGuidance(input: {
       commands.push(primaryDisplay.command);
     }
     if (cwd) {
-      commands.push(`cd ${cwd}`);
+      commands.push(recoveryDirectoryCommand(cwd));
     }
     if (!resumeToken) {
       commands.push(primaryDisplay.command);
@@ -387,7 +399,7 @@ function computeRecoveryGuidance(input: {
       summary: resumeToken
         ? `Try native Codex resume first (${primaryDisplay.command}).`
         : `No stored Codex resume token. Try ${primaryDisplay.command} from the seat workspace.`,
-      commands,
+      commands: commands.map(command => providerRecoveryCommand(command)!),
       notes,
     };
   }
@@ -439,6 +451,9 @@ export function deriveNodeLifecycleState(input: {
    *  `attention_required` (no false-green). `verified`, `tmux_unavailable`,
    *  and an absent verdict leave the projection unchanged. */
   identityVerdict?: SeatIdentityVerdictKind | null;
+  /** What an explicit relaunch resumes when the snapshot's choice predates the seat's current session
+   *  (followCurrentSeatSession), so recoverable says what `rig launch <rig> <seat>` will do. */
+  currentSeatSession?: CurrentSeatSessionFollow;
 }): NodeLifecycleState {
   // L3: the explicit `attention_required` outcome (Claude resume-selection
   // prompt) and the L2 proxy (failed + alive tmux session) both surface as
@@ -458,6 +473,8 @@ export function deriveNodeLifecycleState(input: {
     if (identityVerdictDownranksRunning(input.identityVerdict)) return "attention_required";
     return "running";
   }
+  if (input.currentSeatSession?.kind === "resume") return "recoverable";
+  if (input.currentSeatSession?.kind === "decide") return "detached";
   if (input.usableSnapshot) {
     // OPR.0.5.7.1 — recoverability follows the RESOLVED occupant (the same
     // four-way ladder execution consumes), never the first matching row: a
@@ -501,6 +518,75 @@ function deriveOccupantLifecycle(
   return "unknown";
 }
 
+/** NodeInventoryEntry.conversationUnverified (#4443). The context monitor promotes a Codex seat's startup to ready from its
+ *  pane alone, which reads the runtime, not the conversation. The receipt is the session's own record that its start
+ *  couldn't prove the requested conversation (unprovenResumeFailure). Only proof of that conversation ordered after it
+ *  clears it: a strict reconcile of this occupant's restore recorded after it while the session still holds that token,
+ *  or a later `resumable` stamp for that token from a reader of live state. A node's stored continuity label is a
+ *  historical fact with no order against this failure, so it doesn't count. */
+function deriveConversationUnverified(
+  db: Database.Database,
+  row: Pick<InventoryRow, "runtime" | "node_id" | "session_id" | "resume_token" | "resume_last_verified" | "resume_last_probe_status">,
+  sessionStatus: string | null,
+  startupStatus: string | null,
+  restore: RestoreProjection | undefined,
+): NodeInventoryEntry["conversationUnverified"] {
+  if (row.runtime !== "codex" || sessionStatus !== "running" || startupStatus !== "ready" || !row.session_id) return undefined;
+  const failed = unprovenResumeFailure(db, row.node_id, row.session_id);
+  if (!failed) return undefined;
+  const requested = failed.requestedResumeToken;
+  if (restore && !restore.retiredOccupant && restore.resumedRuntime === row.runtime && (restore.reconciledSeq ?? 0) > failed.seq
+    && row.resume_token?.trim() === requested) return undefined;
+  if (laterResumableStamp(db, row, row.session_id, requested, failed.createdAt)) return undefined;
+  return { since: sqliteUtcToIso(failed.createdAt), detail: failed.error ?? "" };
+}
+
+/** The current session's own record that its start couldn't prove the conversation it was asked to resume: its newest
+ *  `node.startup_failed` at the harness launch (where the resume itself is checked) that requested a token. A Codex
+ *  resume launch succeeds only with that proof, so a failure at a later step doesn't count. The harness launches once per
+ *  session, so a later `node.startup_ready` for it (a completed continue, or a readiness promotion) proves nothing and
+ *  doesn't end the receipt. */
+function unprovenResumeFailure(db: Database.Database, nodeId: string, sessionId: string):
+  { requestedResumeToken: string; error?: string; createdAt: string; seq: number } | undefined {
+  const row = db.prepare(
+    "SELECT payload, created_at, seq FROM events WHERE node_id = ? AND type = 'node.startup_failed' AND json_extract(payload, '$.sessionId') = ? AND json_extract(payload, '$.stage') = 'harness_launch' ORDER BY seq DESC LIMIT 1",
+  ).get(nodeId, sessionId) as { payload: string; created_at: string; seq: number } | undefined;
+  if (!row) return undefined;
+  try {
+    const event = JSON.parse(row.payload) as { requestedResumeToken?: unknown; error?: unknown };
+    const requested = typeof event.requestedResumeToken === "string" ? event.requestedResumeToken.trim() : "";
+    if (!requested) return undefined;
+    return { requestedResumeToken: requested, ...(typeof event.error === "string" ? { error: event.error } : {}), createdAt: row.created_at, seq: row.seq };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the session's `resumable` stamp is later proof of the requested conversation: written after the failure, for the
+ *  same token, and not by an operator's token write. `rig seat set-resume-token` stamps the same fields without observing
+ *  the process or Codex's records, and records `session.resume_token_set`, so a stamp no later than the session's newest
+ *  such event doesn't count. A stamp inside the failure's own second can't be ordered against it either; the next
+ *  stamp is later. */
+function laterResumableStamp(
+  db: Database.Database,
+  row: Pick<InventoryRow, "node_id" | "resume_token" | "resume_last_verified" | "resume_last_probe_status">,
+  sessionId: string,
+  requested: string,
+  failedAt: string,
+): boolean {
+  const stampedAt = row.resume_last_verified;
+  if (row.resume_last_probe_status !== "resumable" || !stampedAt || stampedAt <= failedAt || row.resume_token?.trim() !== requested) return false;
+  const operatorSet = db.prepare(
+    "SELECT created_at FROM events WHERE node_id = ? AND type = 'session.resume_token_set' AND json_extract(payload, '$.sessionId') = ? ORDER BY seq DESC LIMIT 1",
+  ).get(row.node_id, sessionId) as { created_at: string } | undefined;
+  return !operatorSet || stampedAt > operatorSet.created_at;
+}
+
+/** SQLite's datetime('now') text ("YYYY-MM-DD HH:MM:SS", UTC) as ISO; any other text unchanged. */
+function sqliteUtcToIso(text: string): string {
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? `${text.replace(" ", "T")}Z` : text;
+}
+
 function deriveContinuityOutcome(
   row: InventoryRow,
   restore: RestoreProjection | undefined,
@@ -530,6 +616,8 @@ function deriveContinuityOutcome(
 interface RestoreProjection {
   outcome: NodeRestoreOutcome;
   resumedRuntime?: "claude-code" | "codex" | "pi" | "omp";
+  /** With `resumedRuntime`: the sequence of the strict reconcile receipt that set it, so a reader can order it. */
+  reconciledSeq?: number;
   /** The attempt started before the node's latest completed handover, so it restored an earlier occupant. */
   retiredOccupant?: true;
 }
@@ -611,7 +699,8 @@ function buildRestoreOutcomeMap(db: Database.Database, rigId?: string): Map<stri
       const key = restoreKey(row.rig_id, event.nodeId);
       map.set(key, {
         outcome: mapStatus(event.to),
-        ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp" } : {}),
+        ...(strict ? { resumedRuntime: evidence!.fgProcess === "claude" ? "claude-code" as const : evidence!.fgProcess as "codex" | "pi" | "omp",
+          reconciledSeq: row.seq } : {}),
       });
       // A zero attemptId names no attempt (every subset clear writes it): it acknowledges the outcome it
       // replaces, so it is as current as that outcome. With nothing replaced, it describes no attempt.
@@ -704,6 +793,32 @@ function deriveHeldReason(db: Database.Database, rigId: string, nodeId: string, 
   } catch {
     return null;
   }
+}
+
+/** SQLite's `YYYY-MM-DD HH:MM:SS` (UTC) as ISO; anything else as given. */
+function isoUtc(value: string): string {
+  const ms = Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? `${value.replace(" ", "T")}Z` : value);
+  return Number.isNaN(ms) ? value : new Date(ms).toISOString();
+}
+
+/** A session that has ended (the vocabulary seat-lifecycle-service's clean verb and the watchdog share). */
+const ENDED_SESSION_STATUSES = new Set(["superseded", "detached", "exited"]);
+
+/** Whether this session's owed startup can be continued: the continue route's first check (a binding with a tmux session, and Core
+ *  holding its startup context for `rig seat continue`), and a session that hasn't ended, which the route's live pane check would
+ *  refuse. The route then checks the seat is ready, signed in included. A stop or clean removes the binding and leaves the startup
+ *  record as it was, so that record alone isn't enough. Null when no startup is owed; false with the reason Core recorded, or a
+ *  plain one. */
+function startupContinue(db: Database.Database, row: { node_id: string; session_id: string | null; startup_status: string | null;
+  session_status: string | null; binding_tmux_session: string | null }): { startupContinuable: boolean | null; startupContinuableReason?: string } {
+  if (!row.session_id || (row.startup_status !== "attention_required" && row.startup_status !== "failed")) return { startupContinuable: null };
+  if (!row.binding_tmux_session || ENDED_SESSION_STATUSES.has(row.session_status ?? "")) {
+    return { startupContinuable: false, startupContinuableReason: "the seat's session has ended, so its startup can't be continued; launch the seat to start it again" };
+  }
+  if (readPendingStartupContext(db, row.node_id, row.session_id)) return { startupContinuable: true };
+  const event = getLatestStartupFailedEvent(db, row.node_id, row.session_id);
+  return { startupContinuable: false, startupContinuableReason: event?.notContinuable
+    ?? (event ? "this start didn't keep its startup context for continuing" : "this session has no startup failure of its own on record") };
 }
 
 function getLatestError(db: Database.Database, rigId: string, nodeId: string): string | null {
@@ -844,6 +959,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
   const currentLaunchObservations = new AppliedLaunchObservationStore(db).readCurrentObservations();
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
+  const launchSnapshotByRig = new Map<string, Snapshot | null>();
 
   const rows = queryInventoryRows(db, rigId);
 
@@ -857,6 +973,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string): Project
       currentLaunchObservations,
       permissionSelections,
       customPolicyCache,
+      launchSnapshotByRig,
     }),
   );
 }
@@ -960,10 +1077,13 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.resume_type,
       s.resume_token,
       s.resume_provenance,
+      s.resume_last_verified,
+      s.resume_last_probe_status,
       s.startup_completed_at,
       b.attachment_type as binding_attachment_type,
       b.id as binding_id,
-      b.tmux_pane as binding_tmux_pane
+      b.tmux_pane as binding_tmux_pane,
+      b.tmux_session as binding_tmux_session
     FROM nodes n
     JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN pods p ON p.id = n.pod_id
@@ -1016,6 +1136,9 @@ interface InventoryBuildContext {
   permissionSelections: PermissionSelectionsLookup;
   /** Per-inventory-build custom-policy target cache so shared targets are probed/read at most once per build. */
   customPolicyCache: Map<string, string | null>;
+  /** Per-inventory-build cache of each rig's launch snapshot selection (`findLatestRestoreUsable`), so a rig's stopped
+   *  seats share one selection per build instead of each reading and decoding the rig's snapshots again. */
+  launchSnapshotByRig: Map<string, Snapshot | null>;
 }
 
 interface ProjectedNodeInventoryItem {
@@ -1043,6 +1166,7 @@ function buildInventoryItem(
     currentLaunchObservations,
     permissionSelections,
     customPolicyCache,
+    launchSnapshotByRig,
   } = ctx;
   const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.node_id} launch_wrapper`);
   if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
@@ -1112,6 +1236,8 @@ function buildInventoryItem(
   const stopConfirmed = row.intentionally_stopped === 1 && row.stop_attempt === null
     && (row.session_status === "exited" || row.session_status === "superseded") && row.binding_id === null;
   const standbyStopped = row.intentionally_stopped === 1 && row.session_status === "exited" && readStandbyStop(db, row.node_id) !== null;
+  // A stop recorded before the seat ever started. A shell still running from a failed start reads running.
+  const stoppedBeforeStart = sessionStatus !== "running" ? stopBeforeStart(db, row.node_id) : null;
   const lifecycleState = keepAliveIncident?.exhausted && sessionStatus !== "running" ? "attention_required"
     : externallyAttached && startupStatus !== "attention_required" && restoreOutcome !== "attention_required" ? "unknown" : deriveNodeLifecycleState({
     sessionStatus,
@@ -1120,10 +1246,15 @@ function buildInventoryItem(
     nodeId: row.node_id,
     usableSnapshot,
     identityVerdict: identityVerdict?.verdict ?? null,
+    currentSeatSession: sessionStatus !== "running"
+      ? psCurrentSeatSession(db, row.rig_id, row.node_id, row.runtime, row.restore_policy, usableSnapshot, launchSnapshotByRig) : undefined,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
+  const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
+    ...(row.runtime === "claude-code" && recordedLaunch?.statusLineDecision
+      ? { statusLineDecision: recordedLaunch.statusLineDecision } : {}),
     rigId: row.rig_id,
     rigName: row.rig_name,
     logicalId: row.logical_id,
@@ -1144,7 +1275,8 @@ function buildInventoryItem(
     storedSessionStatus: row.session_status,
     ...(externallyAttached ? { externalAttachment: { liveness: "unknown" as const, ...lastOwnQueueAction(db, row.session_name) } } : {}),
     // An explicit down records a failed start's rolled-back session without changing its superseded status.
-    intentionallyStopped: stopConfirmed,
+    intentionallyStopped: stopConfirmed || stoppedBeforeStart !== null,
+    ...(stoppedBeforeStart ? { stoppedBeforeFirstStart: stoppedBeforeStart } : {}),
     ...(standbyStopped ? { standbyStopped: true as const } : {}),
     // #2940: a stop recorded but not confirmed yet (the session not yet gone, the daemon lost mid-stop, or a request
     // recorded on a row already exited or superseded that no probe has proven absent: its attempt is still set).
@@ -1167,6 +1299,8 @@ function buildInventoryItem(
     handoverResult: row.handover_result as NodeInventoryEntry["handoverResult"] ?? null,
     previousOccupant: row.previous_occupant,
     handoverAt: row.handover_at,
+    ...(row.binding_attachment_type === "tmux" && row.session_name
+      ? { tmuxCommand: daemonTmuxAttachCommand() } : {}),
     tmuxAttachCommand: row.binding_attachment_type === "tmux" && row.session_name ? tmuxAttachCommand(row.session_name) : null,
     ...(row.binding_attachment_type === "tmux" && row.session_name && daemonTmuxServerArgs().length
       ? { tmuxServerArgs: [...daemonTmuxServerArgs()] } : {}),
@@ -1185,6 +1319,10 @@ function buildInventoryItem(
     // attention never inherits an earlier session's stage.
     latestErrorStage: row.startup_status === "attention_required" && row.session_id
       ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
+    sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
+    // The effective session status, as reported above: a stored running whose tmux session the identity check found
+    // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.
+    ...startupContinue(db, { ...row, session_status: sessionStatus }),
     // Extended fields
     model: row.model,
     // Configured launch effort only; an observed level is reported by the
@@ -1210,6 +1348,7 @@ function buildInventoryItem(
     // never observed; carries evidence on mismatch/missing.
     identityVerdict,
     ...(agentLiveness ? { agentLiveness } : {}),
+    ...(conversationUnverified ? { conversationUnverified } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
   };
@@ -1218,6 +1357,32 @@ function buildInventoryItem(
     codexResolution,
     codexDaemonOptOut: recordedLaunch?.daemonOptOut,
   };
+}
+
+/** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot
+ *  as the launch reads its occupant and carried source. When the newest snapshot names no running occupant (every seat
+ *  was down), this projection has none, and the launch's own selection is read instead, once per rig per build. */
+function psCurrentSeatSession(db: Database.Database, rigId: string, nodeId: string, runtime: string | null,
+  restorePolicy: string | null, usable: Snapshot | null, launchSnapshotByRig: Map<string, Snapshot | null>): CurrentSeatSessionFollow | undefined {
+  if ((restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return undefined;
+  try {
+    let snapshot = usable;
+    if (!snapshot) {
+      if (!launchSnapshotByRig.has(rigId)) launchSnapshotByRig.set(rigId, new SnapshotRepository(db).findLatestRestoreUsable(rigId));
+      snapshot = launchSnapshotByRig.get(rigId) ?? null;
+    }
+    if (!snapshot) return undefined;
+    const captured = resolveActiveSnapshotSession(snapshot.data, nodeId);
+    if (captured.kind === "ambiguous") return undefined;
+    const carried = captured.kind === "none" && carriesDownSeatResumeSources(snapshot.kind) ? snapshot.data.periodicResumeSourcesByNode?.[nodeId] : undefined;
+    if (carried && carried.nodeId !== nodeId) return undefined; // a contradictory carried source keeps the launch's own decision
+    const sessions = db.prepare("SELECT id, node_id AS nodeId, status, resume_type AS resumeType, resume_token AS resumeToken FROM sessions WHERE node_id = ?")
+      .all(nodeId) as Session[];
+    const source = captured.kind === "resolved" ? captured.session : carried?.nodeId === nodeId ? carried : null;
+    return followCurrentSeatSession(db, sessions, rigId, nodeId, source?.id ?? null, runtime, source?.resumeToken);
+  } catch {
+    return undefined; // a projection read never fails on this forecast
+  }
 }
 
 function buildInventoryEntry(
@@ -1291,6 +1456,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
   const currentLaunchObservations = new AppliedLaunchObservationStore(db).readCurrentObservations(); // one launch-fact read
   const permissionSelections = readPermissionSelectionsMap(db);
   const customPolicyCache = new Map<string, string | null>();
+  const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {
@@ -1302,6 +1468,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
       currentLaunchObservations,
       permissionSelections,
       customPolicyCache,
+      launchSnapshotByRig,
     });
     let list = out.get(row.rig_id);
     if (!list) { list = []; out.set(row.rig_id, list); }
@@ -2152,14 +2319,19 @@ export function capturelessSeatActivity(input: {
   // target and started in a later second than the last write, distinguishes idle redraw from resumed work.
   // window_activity has second precision: same-second ordering is unknown. Poll/completion time is not write time.
   const capturedMs = Date.parse(structural?.idleFrame?.captureStartedAt ?? "");
+  const unchangedMs = runtime === "codex" ? Date.parse(structural?.codexUnchangedFrame?.captureStartedAt ?? "") : NaN;
   const motionMs = Date.parse(motion?.lastActivityAt ?? "");
   const currentIdleFrame = structural?.state === "agent_idle"
-    && structural.idleFrame?.sessionName === sessionName
-    && structural.idleFrame?.runtime === runtime
-    && Number.isFinite(capturedMs) && capturedMs <= sampledAt.getTime()
-    && sampledAt.getTime() - capturedMs < DEFAULT_STRUCTURAL_STALE_MS
-    && (!motionRunning || (Number.isFinite(motionMs)
-      && Math.floor(capturedMs / 1000) > Math.floor(motionMs / 1000)));
+    && ((structural.idleFrame?.sessionName === sessionName
+      && structural.idleFrame?.runtime === runtime
+      && Number.isFinite(capturedMs) && capturedMs <= sampledAt.getTime()
+      && sampledAt.getTime() - capturedMs < DEFAULT_STRUCTURAL_STALE_MS
+      && (!motionRunning || (Number.isFinite(motionMs)
+        && Math.floor(capturedMs / 1000) > Math.floor(motionMs / 1000))))
+      || (runtime === "codex" && Number.isFinite(unchangedMs) && unchangedMs <= sampledAt.getTime()
+        && sampledAt.getTime() - unchangedMs < DEFAULT_STRUCTURAL_STALE_MS
+        && (!motionRunning || (Number.isFinite(motionMs)
+          && Math.floor(unchangedMs / 1000) > Math.floor(motionMs / 1000)))));
 
   // A current Claude auth or billing failure stands over the pane reading and motion, as a limit does (#3571).
   const providerFailure = providerFailureActivity(input.providerFailure, structural, runtime);

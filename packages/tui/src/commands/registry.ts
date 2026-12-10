@@ -23,7 +23,10 @@ export function availableTabs(state: ViewState, snap: FleetSnapshot): ViewTab[] 
 
 function resourceNames(resource: ResourceKind, snap: FleetSnapshot): string[] {
   if (resource === "spec") return snap.specs.map((s) => s.name);
-  if (resource === "host") return snap.hosts.map((h) => h.name);
+  if (resource === "host") {
+    const names = new Set(snap.hosts.map((h) => h.name));
+    return snap.hosts.map((h) => h.pullReceiver && h.id && !names.has(h.id) ? h.id : h.name);
+  }
   const entries: Array<{ name: string; qualified: string }> = [];
   for (const h of snap.hosts) for (const r of h.rigs) {
     if (resource === "rig") entries.push({ name: r.name, qualified: `${h.name}/${r.name}` });

@@ -9,11 +9,13 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 // OPR.0.5.5.5 — end-to-end money proof for the two NEW executable handover
 // sources against an ISOLATED tmux server (same D15 isolation discipline as
@@ -28,7 +30,7 @@ import { createDb } from "../src/db/connection.js";
 // set recorded on the result.
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-s05e2e-${process.pid}`;
+const SOCK = tmuxFixtureName("s05e2e");
 const cleanEnv: any = { ...process.env };
 delete cleanEnv.TMUX;
 // Keep the caller's isolated socket root; -L still names only this test's server.
@@ -75,7 +77,7 @@ async function seedPane(seat: string): Promise<string> {
 
 describe("seat-handover source execution e2e (isolated tmux)", () => {
   it.runIf(tmuxAvailableSync())(
-    "FORK end-to-end: the resolved native id reaches the real launch in the preserved pane; continuity records forked",
+    "#4265 checked FORK end-to-end: the resolved native id reaches the real launch in the preserved pane; continuity records forked",
     async () => {
       const SEAT = "dev-impl@fork-e2e-rig";
       const pane = await seedPane(SEAT);
@@ -84,7 +86,7 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
       const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
       const rig = rigRepo.createRig("fork-e2e-rig");
-      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", cwd: "/tmp" });
+      const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", cwd: tmpdir() });
       const session = sessionRegistry.registerSession(node.id, SEAT);
       sessionRegistry.updateStatus(session.id, "running");
       sessionRegistry.updateStartupStatus(session.id, "ready", new Date("2026-08-07T09:00:00Z").toISOString());
@@ -104,13 +106,23 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
         },
         async checkReady() { return { ready: true }; },
       };
+      const adapter = new TmuxAdapter(exec);
+      adapter.deliveryGuard = new SeatDeliveryGuard(db, ref => resolveGuardTarget(db, ref));
       const service = new SeatHandoverService({
         db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
-        tmuxAdapter: new TmuxAdapter(exec) as any, runtimeAdapters: { codex: marker as any },
+        tmuxAdapter: adapter, runtimeAdapters: { codex: marker as any },
         readinessTimeoutMs: 3000, sleep,
       });
 
-      const result: any = await service.handover({ seatRef: SEAT, reason: "context-wall", source: `fork:${SEAT}`, operator: "orch@e2e" });
+      const expected = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const before = await tmux(`capture-pane -p -t ${q(pane)} -S -400`);
+      const stale = await service.handover({ seatRef: SEAT, reason: "stale observation", source: `fork:${SEAT}`,
+        expectOccupant: "18e2bc3c-4498-49f1-bcdc-174ea8ea624c" });
+      expect(stale).toMatchObject({ ok: false, code: "occupant_changed", noEffect: true });
+      expect(await tmux(`capture-pane -p -t ${q(pane)} -S -400`)).toBe(before);
+      expect(sessionRegistry.currentOccupantTenure(node.id)!.generationUuid).toBe(expected);
+      const result: any = await service.handover({ seatRef: SEAT, reason: "context-wall", source: `fork:${SEAT}`,
+        operator: "orch@e2e", expectOccupant: expected });
       await sleep(400);
       const paneAfter = (await tmux(`list-panes -t ${q(SEAT)} -F '#{pane_id}'`)).trim();
       const cap = await tmux(`capture-pane -p -t ${q(pane)} -S -400`);

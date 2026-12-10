@@ -198,6 +198,18 @@ describe("startWalCheckpointer", () => {
     await checkpointer!.stop();
   });
 
+  it("a main connection closed before the worker is ready is a failed start, with one warning and nothing thrown", async () => {
+    const { db } = fileDb(64);
+    const warn = vi.fn();
+    // startWalCheckpointer runs synchronously up to its wait for readiness, so the connection is closed before the
+    // worker's "ready" can be handled, and turning the main connection's checkpoint off then throws.
+    const starting = startWalCheckpointer(db, { pollMs: 20, warn });
+    db.close();
+    expect(await starting).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toMatch(/could not take over/);
+  });
+
   it("a worker that dies after it started gives the automatic checkpoint back, with one warning", async () => {
     const { db } = fileDb(64);
     const warn = vi.fn();
