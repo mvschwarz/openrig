@@ -50,7 +50,7 @@ import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSw
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
-import { classifyPaneActivity } from "./session-transport.js";
+import { classifyPaneActivity, screenWithoutPromptSuggestion } from "./session-transport.js";
 
 /** A Claude successor's own switch steps, as allow rules for its launch: its identity read, this switch's confirmation as
  *  the handover words it, and the queue reads it makes when it takes over. They're OpenRig's steps, not the person's work,
@@ -517,7 +517,10 @@ export class SeatRuntimeSwitchService {
     if (!successorGeneration) return failed("No occupant generation could be reserved for the successor (the tenure ledger is unavailable).");
 
     // Facts the handover carries, read while the predecessor still holds the seat.
-    const screen = await tmux.capturePaneScreen(ctx.predecessorPane).catch(() => null);
+    // Without Claude's faint prompt suggestion, so the successor isn't told the person typed it.
+    const plainScreen = await tmux.capturePaneScreen(ctx.predecessorPane).catch(() => null);
+    const screen = plainScreen === null ? null : screenWithoutPromptSuggestion(plainScreen,
+      await tmux.capturePaneScreen(ctx.predecessorPane, { escapeSequences: true }).catch(() => null));
     const recap = this.deps.predecessorRecapResolver?.({ nodeId: node.id, runtime: node.runtime, sessionName });
     // Recap directories follow the bound canonical session member, which may differ from the logical ID.
     const authored = this.deps.authoredRecapResolver?.(sessionName);

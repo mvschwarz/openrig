@@ -1158,6 +1158,20 @@ profiles:
       runtimeSwitchAllow: runtimeSwitchOwnStepRules(SEAT, openSwitch()!.id) }), expect.objectContaining({ name: SEAT }));
   });
 
+  it("the switch's handover leaves out Claude's faint prompt suggestion from the predecessor's screen, which nobody typed", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const screen = (prompt: string) => ["● Appended step-1 to notes.md.", "", "─".repeat(40), prompt, "─".repeat(40), "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    fakeTmux.capturePaneScreen.mockImplementation(async (pane: string, opts?: { escapeSequences?: boolean }) => pane !== "%0" ? "predecessor screen tail"
+      : screen(opts?.escapeSequences ? "\x1b[39m❯ \x1b[2mappend step-2\x1b[0m" : "❯ append step-2"));
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account" })).toMatchObject({ ok: true });
+    const handover = typed.find((t) => t.target.startsWith("openrig-switch-") && t.text.includes("--confirm"))!.text;
+    expect(handover).toContain("● Appended step-1 to notes.md.");
+    expect(handover).not.toContain("append step-2");
+  });
+
   it("a Codex successor gets no Claude allow rules", async () => {
     const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
     const codex = adapter("codex");
