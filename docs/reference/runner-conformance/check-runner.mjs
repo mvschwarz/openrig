@@ -68,8 +68,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // fake agent's own delays and holds grow by the same factor, so each settle keeps its place against what it measures.
 const scale = (ms) => Math.round(ms * Math.max(1, opts.waitMs / 8000));
 // A wait for one of the runner's activity posts takes the per-step bound (waitFor's default). Nothing limits when a post
-// arrives, and a runner that sends its posts in order behind a slow first request delivers them late. A settle before
-// checking that something didn't happen keeps its scale() time.
+// arrives, and a runner that sends its posts in order behind a slow first request delivers them late. When the fake agent
+// is scripted to work first (a held turn), that time comes before the bound, so a short --wait-ms still covers the post. A
+// settle before checking that something didn't happen keeps its scale() time.
 async function waitFor(read, ms = opts.waitMs) {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -367,7 +368,7 @@ const cases = {
     await sleep(scale(200));
     h.keys("C-c");
     r.check("Ctrl-C outside a paste sends session/cancel", await waitFor(() => h.received("session/cancel").length >= 2), "no second session/cancel");
-    const ended = await waitFor(() => nonExitStops(h, interrupted)[0]);
+    const ended = await waitFor(() => nonExitStops(h, interrupted)[0], scale(300) + opts.waitMs);
     r.check("cancelled is reported only on the agent's own stop reason", ended?.body?.subtype === "end_turn",
       `the agent ended the turn end_turn; the runner reported ${ended ? `Stop/${ended.body.subtype}` : "no Stop"}`);
     return r;
@@ -481,7 +482,8 @@ const cases = {
       // The /abort cell's turn stays open through the whole window its permission_prompt is accepted in (the per-step
       // bound, counted from the answer), then the cancellation step after it, so a late but valid notification still
       // meets a live turn to cancel. A runner that cancels ends it at once.
-      const turns = [{ permission: { options }, holdMs: abort ? opts.waitMs + scale(4000) : scale(1500) }, {}];
+      const hold = abort ? opts.waitMs + scale(4000) : scale(1500);
+      const turns = [{ permission: { options }, holdMs: hold }, {}];
       const h = await launch(`4-${label.replace(/[^a-z0-9]+/g, "-")}`, { scenario: { turns }, asks });
       if (!r.check(`${label}: the runner opens its conversation`, await ready(h), "no launch record")) return;
       h.paste(message(h, "edit the notes"));
@@ -495,7 +497,7 @@ const cases = {
       if (permitted) {
         r.check(`${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === "allow-once",
           `answer: ${JSON.stringify(answer.msg.result ?? answer.msg.error)}`);
-        r.check(`${label}: the turn's end is reported as usual`, await waitFor(() => h.hooks("Stop", "end_turn")[0]),
+        r.check(`${label}: the turn's end is reported as usual`, await waitFor(() => h.hooks("Stop", "end_turn")[0], hold + opts.waitMs),
           "no Stop/end_turn after the permit");
         r.check(`${label}: nothing is held as needs input`, h.hooks("Notification", "permission_prompt").length === 0, "the runner posted permission_prompt");
         return;
@@ -513,10 +515,13 @@ const cases = {
       }
       await waitFor(() => h.log().some((e) => e.dir === "out" && e.msg.result?.stopReason), scale(abort ? 6000 : 4000));
       await sleep(scale(800));
-      // The refusal is held from the moment the runner answers it, so a Stop before a late notification counts too. The
-      // runner's startup reports come before the prompt, so they're not counted.
-      r.check(`${label}: no idle Stop or beat while holding that attention`, shown && nonExitStops(h, answer.at).length === 0,
-        `posted ${nonExitStops(h, answer.at).map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
+      // The refusal is held from the moment the runner answers it, so a Stop before a late notification counts too. An idle
+      // report the runner made before this turn's prompt (a runner may report idle at startup) wasn't made while holding,
+      // however late its POST arrives, so the count follows the runner's own order as well.
+      const turn = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
+      const held = stopsAfter(h, turn).filter((p) => p.at >= answer.at);
+      r.check(`${label}: no idle Stop or beat while holding that attention`, shown && held.length === 0,
+        `posted ${held.map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
       const next = Date.now();
       h.paste(message(h, "carry on"));
       r.check(`${label}: the next prompt is accepted as usual, which clears it`,
@@ -615,19 +620,20 @@ const cases = {
       ["withdrawn ask", { answer: { afterMs: 300, state: "withdrawn" } }, null],
     ];
     await Promise.all(outcomes.map(async ([label, asks, optionId]) => {
-      const h = await open(label.replace(/[^a-z0-9]+/g, "-"), asks, [{ permission: true, holdMs: scale(800) }, {}]);
+      const hold = scale(800);
+      const h = await open(label.replace(/[^a-z0-9]+/g, "-"), asks, [{ permission: true, holdMs: hold }, {}]);
       if (!h) return;
       // Section 7 sets no time limit for what follows a read, so the check waits its ordinary per-step bound (--wait-ms),
       // and longer when the read got no answer, which a runner may retry a few times before it permits.
       const got = await waitFor(() => outcome(h), label === "unreachable read" ? scale(10000) : opts.waitMs);
       if (!optionId) {
         check(h, `${label}: the agent gets cancelled`, got?.outcome === "cancelled", `got ${JSON.stringify(got)}`);
-        check(h, `${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0])
+        check(h, `${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0], hold + opts.waitMs)
           && !h.hooks("Notification", "permission_prompt").length, "no Stop/end_turn after the cancel, or the runner posted permission_prompt");
         return;
       }
       check(h, `${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === optionId, `got ${JSON.stringify(got)}`);
-      await waitFor(() => h.hooks("Stop", "end_turn")[0]);
+      await waitFor(() => h.hooks("Stop", "end_turn")[0], hold + opts.waitMs);
       await sleep(scale(300));
       check(h, `${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
       check(h, `${label}: the turn's end is reported as usual`, h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after the permit");
