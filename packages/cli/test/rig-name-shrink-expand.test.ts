@@ -30,12 +30,12 @@ function lifecycleDeps(): LifecycleDeps {
 }
 
 /** A daemon that answers shrink and expand only for an exact rig id. */
-function fakeDaemon(rigs: Array<{ id: string; name: string }>) {
+function fakeDaemon(rigs: Array<{ id: string; name: string } | null>) {
   const requests: string[] = [];
   const client = {
     get: vi.fn(async (path: string) => {
       requests.push(`GET ${path}`);
-      if (path.startsWith("/api/rigs/summary")) return { status: 200, data: rigs.map((r) => ({ ...r, archivedAt: null })) };
+      if (path.startsWith("/api/rigs/summary")) return { status: 200, data: rigs.map((r) => r && ({ ...r, archivedAt: null })) };
       return { status: 404, data: { error: "not found" } };
     }),
     delete: vi.fn(async (path: string) => {
@@ -85,6 +85,13 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 afterEach(() => { process.exitCode = undefined; });
 
 describe("rig shrink", () => {
+  it("can still address the exact rig ID when the summary contains a null entry", async () => {
+    const d = fakeDaemon([null]);
+    const { exitCode } = await run(shrinkCommand(d.deps), ["shrink", RIG_ID, "infra"]);
+    expect(d.requests).toContain(`DELETE /api/rigs/${RIG_ID}/pods/infra`);
+    expect(exitCode).toBeUndefined();
+  });
+
   it("removes a pod from the rig named on the command line", async () => {
     const d = fakeDaemon([{ id: RIG_ID, name: "demo" }]);
     const { out, exitCode } = await run(shrinkCommand(d.deps), ["shrink", "demo", "infra"]);
