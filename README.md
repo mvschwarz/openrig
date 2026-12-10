@@ -37,6 +37,8 @@ npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs --s
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
+skills.sh may show a security review before installing the skill. See [What OpenRig changes on your machine](#what-openrig-changes-on-your-machine) for the setup changes and default permissions.
+
 Then type `/rigs` in Claude Code, `$rigs` in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already
 open), and say what you want built. The skill has your agent tell you what it will run and change before it does,
 install OpenRig, open the OpenRig view and pass your goal to OpenRig's operator. If Claude Code was already running
@@ -47,6 +49,28 @@ a new session: a session doesn't see a skills folder created after it started.
 skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
 folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
 install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
+
+**Or install OpenRig directly, without installing the skill first.** Follow [Before you start](docs/reference/getting-started.md#before-you-start) first, including the Node.js instructions for a Mac where you aren't an administrator. In a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh
+```
+
+The first line shows the plan and changes nothing. The second installs the latest published OpenRig and runs setup. It checks both Claude Code and Codex; to set up only one provider, use [the step-by-step route](#install-it-yourself).
+
+If setup reports that it isn't complete, follow its listed fixes and sign-in steps before continuing. If npm reports a permission error on a shared Mac, use the Node.js setup described in [Before you start](docs/reference/getting-started.md#before-you-start).
+
+**Before starting:** OpenRig also starts its operator and other kernel agents. Their default permissions allow work without asking at every step and can reach beyond your project. Review [the defaults and settings that change them](#what-openrig-changes-on-your-machine).
+
+```sh
+rig daemon start
+rig terminal open saved:kernel --window
+```
+
+On a desktop, the last command requests a terminal window or tab with the OpenRig view and operator. If it cannot open one, follow the printed next step. Over SSH, no desktop window opens; use the connection and attachment command it prints. Tell the operator what you want to build.
+
+Starting OpenRig also adds the `rigs` skill for Claude Code and Codex. In a new session, type `/rigs` in Claude Code or `$rigs` in Codex, or ask your agent for OpenRig.
 
 You need Node.js 22 (22.14.0 or newer) or 24, tmux, macOS or Linux (WSL2 on Windows), and Claude Code or Codex
 signed in. Use Node.js 22 on Apple silicon. One provider is enough to start.
