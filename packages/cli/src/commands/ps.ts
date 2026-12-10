@@ -2206,7 +2206,7 @@ interface HostResources {
     settingsReloadError?: string | null;
   };
   /** From daemons that apply the poll settings live; older ones leave it out. */
-  polls?: Record<"seatActivity" | "seatIdentity", { configuredMs: unknown; source: string | null; runningMs: number | null }>;
+  polls?: Record<"seatActivity" | "seatIdentity", { configuredMs: unknown; source: string | null; runningMs: number | null; unreadable?: string }>;
   // Absent from daemons that predate them. A null value comes with its reason in `unavailable`.
   cpu?: { busyPercent: number | null; from: string | null; to: string | null; unavailable: string | null };
   memory?: { totalBytes: number | null; freeBytes: number | null; note: string; unavailable: string | null };
@@ -2260,8 +2260,11 @@ async function handleResources(client: DaemonClient, json?: boolean, headers?: R
   console.log(`Effective capture: ${capture.activeIntervalMs ?? "unavailable"} ms active · ${capture.maxIdleIntervalMs ?? "unavailable"} ms idle ceiling · ${capture.lines ?? "unavailable"} trailing lines`);
   if (capture.settingsReloadError) console.log(capture.settingsReloadError);
   if (data.polls) {
-    const poll = (p: { configuredMs: unknown; source: string | null; runningMs: number | null }) =>
-      `${p.runningMs === null ? "(not running)" : `${p.runningMs} ms`} (setting ${String(p.configuredMs ?? "unavailable")}${p.source ? ` from ${p.source}` : ""})`;
+    const poll = (p: { configuredMs: unknown; source: string | null; runningMs: number | null; unreadable?: string }) =>
+      `${p.runningMs === null ? "(not running)" : `${p.runningMs} ms`} (setting ${p.unreadable !== undefined ? "unreadable"
+        : String(p.configuredMs ?? "unavailable")}${p.source ? ` from ${p.source}` : ""})`;
     console.log(`Seat polls: activity every ${poll(data.polls.seatActivity)} · identity every ${poll(data.polls.seatIdentity)}`);
+    const unreadable = data.polls.seatActivity.unreadable ?? data.polls.seatIdentity.unreadable;
+    if (unreadable !== undefined) console.log(`Poll settings unreadable (${unreadable}); the pollers keep the cadence they're running at until it can be read.`);
   }
 }

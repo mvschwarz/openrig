@@ -101,6 +101,18 @@ it("prints each poll setting beside the cadence the daemon is running, and nothi
   expect(log.mock.calls.flat().join("\n")).not.toContain("Seat polls");
 });
 
+it("says when the daemon can't read the poll settings, beside the cadence it keeps", async () => {
+  const why = "Config file at /home/u/.openrig/config.json is malformed. Fix the JSON or reset with: rig config reset";
+  const polls = { seatActivity: { configuredMs: null, source: null, runningMs: 2000, unreadable: why },
+    seatIdentity: { configuredMs: null, source: null, runningMs: 5000, unreadable: why } };
+  const { command } = await remoteFixture(200, { polls });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  await command.parseAsync(["node", "rig", "ps", "--resources", "--host", "fixture-host"]);
+  const out = log.mock.calls.flat().join("\n");
+  expect(out).toContain("Seat polls: activity every 2000 ms (setting unreadable) · identity every 5000 ms (setting unreadable)");
+  expect(out).toContain(`Poll settings unreadable (${why}); the pollers keep the cadence they're running at until it can be read.`);
+});
+
 it("names the registered remote host in successful human resource output", async () => {
   const { command } = await remoteFixture(200);
   const log = vi.spyOn(console, "log").mockImplementation(() => {});

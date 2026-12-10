@@ -287,7 +287,10 @@ The setting `daemon.seat_poll_interval_ms` slows both down, from the 1000 ms def
 which overrides the saved value. A running daemon checks `config.json` about once a second and
 moves both pollers to a changed value, with no restart; `rig ps --resources` shows the saved
 setting beside the cadence the pollers are running at. A value the daemon's environment sets
-stays in force until the daemon restarts without it. `rig config set` refuses a value outside
+stays in force until the daemon restarts without it. If `config.json` can't be read (malformed
+JSON, say), the pollers keep the cadence they're running at, not the default a daemon start would
+use: the daemon logs a warning once, `rig ps --resources` shows why, and the cadence follows the
+file again as soon as it reads. `rig config set` refuses a value outside
 1000..2000; an environment value outside it is dropped with a warning and the daemon keeps the
 saved value or the default.
 A slower cadence makes activity and idle changes show up later, and a Codex permission prompt

@@ -294,7 +294,7 @@ Precedence: CLI flag > environment variable > config file > default`)
         if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
           console.error(resolved.source === "env"
             ? `note: the running daemon applies '${key}' within about a second unless its own environment sets it, as this shell's does; rig ps --resources shows the cadence it is using.`
-            : `note: the running daemon applies '${key}' within about a second; rig ps --resources shows the cadence it is using.`);
+            : `note: the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
         }
       } catch (err) {
         console.error((err as Error).message);

@@ -2,7 +2,7 @@
 // a saved change (set or reset) moves the pollers within about a second, an environment override keeps them where they
 // are, and a change never leaves two timers running or two sweeps overlapping.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -185,6 +185,42 @@ describe("followPollIntervals with the real settings store and config.json", () 
       expect(identity.runningIntervalMs()).toBe(20000);
     } finally { f.stop(); }
   });
+
+  it("a malformed config.json keeps the running cadence, warns once per failure without quoting the file, and recovers when fixed", () => {
+    const path = join(dir, "config.json");
+    const store = new SettingsStore(path);
+    const activity = fakePoller(1000); const identity = fakePoller(5000);
+    const log = vi.fn(); const warn = vi.fn();
+    const f = followPollIntervals({ seat: [activity], identity: [identity], store, log, warn });
+    try {
+      store.set(SEAT as never, "2000");
+      f.check();
+      expect(activity.runningIntervalMs()).toBe(2000);
+
+      // A hand edit that leaves the file unterminated, with a value that must never reach the log.
+      writeFileSync(path, '{"daemon":{"seatPollIntervalMs":1500,"note":"not-for-the-log"');
+      f.check(); f.check(); f.check();
+      expect(activity.runningIntervalMs()).toBe(2000);
+      expect(identity.runningIntervalMs()).toBe(5000);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const first = String(warn.mock.calls[0]![0]);
+      expect(first).toContain("config.json could not be read");
+      expect(first).toContain("is malformed");
+      expect(first).toContain("seat polls stay at 2000 ms and identity polls at 5000 ms");
+      expect(first).not.toContain("not-for-the-log");
+
+      // A different broken file is a new failure, reported again once.
+      writeFileSync(path, '{"daemon":{"seatPollIntervalMs":');
+      f.check(); f.check();
+      expect(warn).toHaveBeenCalledTimes(2);
+
+      writeFileSync(path, JSON.stringify({ daemon: { seatPollIntervalMs: 1500 } }));
+      f.check();
+      expect(activity.runningIntervalMs()).toBe(1500);
+      expect(log).toHaveBeenCalledWith("[poll settings] config.json can be read again; the poll settings follow it from now on");
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally { f.stop(); }
+  });
 });
 
 describe("a cadence change on the running pollers", () => {
@@ -296,6 +332,13 @@ describe("GET /api/ps/resources shows each poll setting beside the cadence in us
         seatActivity: { configuredMs: 2000, source: "file", runningMs: 1000 },
         seatIdentity: { configuredMs: 5000, source: "default", runningMs: 5000 },
       });
+
+      // An unreadable config.json: the running cadence is still reported, with the store's reason and none of the file.
+      writeFileSync(join(dir, "config.json"), '{"daemon":{"note":"not-for-the-output"');
+      const broken = await (await app.request("/api/ps/resources")).json() as { polls: Record<string, { configuredMs: unknown; runningMs: number; unreadable?: string }> };
+      expect(broken.polls.seatActivity).toMatchObject({ configuredMs: null, runningMs: 1000 });
+      expect(broken.polls.seatActivity.unreadable).toContain("is malformed");
+      expect(JSON.stringify(broken.polls)).not.toContain("not-for-the-output");
     } finally {
       vi.unstubAllEnvs();
       db.close();

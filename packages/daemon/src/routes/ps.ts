@@ -12,15 +12,19 @@ import { IDENTITY_POLL_INTERVAL_KEY } from "../domain/seat-identity-reconciler.j
 type RunningPoller = { runningIntervalMs(): number | null } | undefined;
 
 /** One poll setting as saved (the daemon's own resolution: environment > config.json > default) beside the cadence the
- *  poller is actually running at. They differ for a moment after a save, and when a saved value is out of range. */
+ *  poller is actually running at. They differ for a moment after a save, and when a saved value is out of range. When
+ *  config.json can't be read, `unreadable` says why (the store's message, which never quotes the file) and the running
+ *  cadence is still reported. */
 function pollCadence(c: { get(key: never): unknown }, key: string, poller: string) {
   let configuredMs: unknown = null;
   let source: string | null = null;
+  let unreadable: string | undefined;
   try {
     const resolved = (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne(key as never);
     if (resolved) ({ value: configuredMs, source } = resolved);
-  } catch { /* the running cadence is still reported */ }
-  return { configuredMs, source, runningMs: (c.get(poller as never) as RunningPoller)?.runningIntervalMs() ?? null };
+  } catch (err) { unreadable = err instanceof Error ? err.message : String(err); }
+  return { configuredMs, source, runningMs: (c.get(poller as never) as RunningPoller)?.runningIntervalMs() ?? null,
+    ...(unreadable !== undefined ? { unreadable } : {}) };
 }
 
 export const psRoutes = new Hono();

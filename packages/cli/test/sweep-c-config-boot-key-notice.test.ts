@@ -40,7 +40,7 @@ describe("SWEEP-c — boot-only config keys warn while the daemon runs", () => {
     await runSet(key, value, true);
     const out = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
     vi.unstubAllEnvs();
-    expect(out).toContain(`the running daemon applies '${key}' within about a second; rig ps --resources shows the cadence it is using.`);
+    expect(out).toContain(`the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
     expect(out).not.toMatch(/restart/i);
   });
 

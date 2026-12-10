@@ -19,8 +19,10 @@ type ResolveInterval = (read: ReadSetting, warn: (message: string) => void) => n
  * restart. Once a second it checks config.json's size and modification time. When the file changed, it resolves both
  * settings the way the daemon start does (environment > config.json > default; a value outside the range keeps the
  * default, with a warning) and moves each poller whose cadence differs. The environment can't change under a running
- * daemon, so a saved value it masks changes nothing. A read that fails, such as config.json caught mid-write, keeps the
- * running cadence and is tried again at the next check. Warnings come once per change of the file, not every second.
+ * daemon, so a saved value it masks changes nothing. A read that fails (config.json malformed, unreadable or caught
+ * mid-write) keeps the running cadence, not the startup default, and is tried again at the next check. It's reported once,
+ * and again only when the file or the failure changes; a read that works again after one says so. Other warnings come
+ * once per change of the file, not every second.
  */
 export function followPollIntervals(opts: {
   seat: Poller[];
@@ -44,8 +46,14 @@ export function followPollIntervals(opts: {
     }
   });
   let lastStamp: string | null = null;
+  // The failure last reported, as the file stamp and the store's message, so each one is reported once.
+  let reported: string | null = null;
+  const cadence = (pollers: Poller[]): string => {
+    const ms = pollers.map((poller) => poller.runningIntervalMs()).find((value) => value !== null);
+    return ms === undefined || ms === null ? "their current cadence" : `${ms} ms`;
+  };
 
-  const follow = (key: string, resolve: ResolveInterval, pollers: Poller[], label: string): void => {
+  const follow =(key: string, resolve: ResolveInterval, pollers: Poller[], label: string): void => {
     const setting = store.resolveOne(key as never);
     const ms = resolve(() => setting, warn);
     for (const poller of pollers) {
@@ -63,8 +71,19 @@ export function followPollIntervals(opts: {
       follow(SEAT_POLL_INTERVAL_KEY, resolveSeatPollIntervalMs, opts.seat, "seat-activity");
       follow(IDENTITY_POLL_INTERVAL_KEY, resolveIdentityPollIntervalMs, opts.identity, "seat-identity");
       lastStamp = stamp;
-    } catch {
-      // config.json unreadable or caught mid-write: keep the running cadence and look again at the next check.
+      if (reported !== null) {
+        reported = null;
+        log("[poll settings] config.json can be read again; the poll settings follow it from now on");
+      }
+    } catch (err) {
+      // Keep the running cadence and look again at the next check. The store's messages name the file and the problem,
+      // never its contents.
+      const reason = err instanceof Error ? err.message : String(err);
+      if (`${stamp} ${reason}` !== reported) {
+        reported = `${stamp} ${reason}`;
+        warn(`[poll settings] config.json could not be read (${reason}); seat polls stay at ${cadence(opts.seat)} and `
+          + `identity polls at ${cadence(opts.identity)} until it can`);
+      }
     }
   };
 
