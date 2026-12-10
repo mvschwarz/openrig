@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { replaceWindowsPrivateTextFile } from "../domain/private-text-file.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 
 export interface ClaudeSettingsSeat { openrigHome?: string | null; session: string }
@@ -40,6 +41,7 @@ function readStagedSettings(value: string, seat: ClaudeSettingsSeat | undefined,
 }
 
 function publishSettings(file: string, value: string): void {
+  if (process.platform === "win32") return replaceWindowsPrivateTextFile(file, value);
   const temporary = `${file}.${randomUUID()}.tmp`;
   const fd = fs.openSync(temporary, "wx", 0o600);
   try {

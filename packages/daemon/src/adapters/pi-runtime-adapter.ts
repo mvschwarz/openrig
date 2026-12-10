@@ -656,11 +656,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
           this.preserveMode(nodePath.join(entry.absolutePath, file), dest);
         }
       } else {
-        this.fs.writeFile(
-          nodePath.join(targetDir, nodePath.basename(entry.absolutePath)),
-          this.fs.readFile(entry.absolutePath),
-        );
-        this.preserveMode(entry.absolutePath, nodePath.join(targetDir, nodePath.basename(entry.absolutePath)));
+        const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
+        this.fs.writeFile(destFile, this.fs.readFile(entry.absolutePath));
+        this.preserveMode(entry.absolutePath, destFile);
       }
       return true;
     }

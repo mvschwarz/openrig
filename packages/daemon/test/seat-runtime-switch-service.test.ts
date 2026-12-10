@@ -7,7 +7,7 @@ import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
 import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
 import { createHash } from "node:crypto";
-import { withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
+import { CommunityHarnessRuntimeAdapter, withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
 import { newLaunchAttempt } from "../src/domain/community-harness-launch-result.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -1175,7 +1175,7 @@ profiles:
     expect(handover).toMatch(/don't act as the seat/);
     expect(handover).toMatch(/predecessor screen tail/);
     expect(handover).toMatch(/The seat's open queue work \(1 rows/);
-    expect(handover).toMatch(new RegExp(`rig seat set-runtime dev\\.impl@seat-rig --confirm ${openSwitch()!.id} --note`));
+    expect(handover).toMatch(new RegExp(`rig seat set-runtime dev-impl@seat-rig --confirm ${openSwitch()!.id} --note`));
   });
 
   it("resolves the authored recap from the bound session folder when the logical ID is dotted (#2579)", async () => {
@@ -1443,6 +1443,30 @@ profiles:
     }
   });
 
+  it("#4719: a first_input harness gets the handover at launch, and nothing is typed into its starting screen", async () => {
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+      "format: 1\nname: cursor\ncommand: node /fixture/cursor.mjs\nmaintainer: test\nfirst_input: true\n", "utf8");
+    const community = new CommunityHarnessRuntimeAdapter("cursor", { tmux: fakeTmux as unknown as TmuxAdapter, presetsDir: () => presetsDir });
+    let given: string | undefined;
+    const launch = vi.spyOn(community, "launchHarness").mockImplementation(async (_binding, opts) => {
+      given = opts.firstInputText;
+      return { ok: true, ...(given !== undefined ? { firstInput: { path: path.join(home, "first-input.txt"), sha256: "x", bytes: given.length, submission: "unconfirmed" as const } } : {}) };
+    });
+    vi.spyOn(community, "checkReady").mockImplementation(checkReady);
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), cursor: community } });
+    onSleep = () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !given?.includes(`--confirm ${row.id}`)) return;
+      svc.confirm({ seatRef: SEAT, switchId: row.id, note: "Ready", actorSession: SEAT, generation: row.successor_generation });
+    };
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "Move to the harness" }))
+      .toMatchObject({ ok: true, changed: true, from: "codex", to: "cursor" });
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(given).toContain("staged for runtime switch");
+    expect(typed.filter((t) => t.target.startsWith("openrig-switch-"))).toEqual([]);
+  });
+
   it.each(["openrig-build-upgrade-1a2b3c4d", "launcher-native-ref-7"])("a switch to a community harness commits the harness and its conversation, and back is accepted (%s)", async nativeRef => {
     // The successor must carry the harness on its session and the preset's own conversation type, or a relaunch, a
     // restore, or a switch back can't resolve any of it. This exercises the commit, which nothing covered before.
@@ -1515,7 +1539,7 @@ profiles:
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     expect((result as { message: string }).message).toMatch(/didn't confirm the handover within 10 s, so it isn't shown able to carry on/);
-    expect((result as { guidance: string }).guidance).toMatch(/dev\.impl@seat-rig is unchanged on codex/);
+    expect((result as { guidance: string }).guidance).toMatch(/dev-impl@seat-rig is unchanged on codex/);
     expect(nodeRow().runtime).toBe("codex");
     expect(sessionRegistry.getBindingForNode(nodeId)).toMatchObject({ tmuxPane: "%0" });
     expect(sessionRegistry.currentOccupantTenure(nodeId)!.generationUuid).toBe(predecessorGeneration);
@@ -1893,7 +1917,7 @@ profiles:
       const svc = service();
       expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "limit", confirmTimeoutMs: 10_000 })).toMatchObject({
         ok: false, committed: false, recoveryPending: true,
-        guidance: "Recovery is pending for dev.impl@seat-rig. Run rig seat set-runtime dev.impl@seat-rig --recover.",
+        guidance: "Recovery is pending for dev-impl@seat-rig. Run rig seat set-runtime dev-impl@seat-rig --recover.",
       });
       const row = openSwitch();
       expect(row).toMatchObject({ phase: "abandoned", attention: expect.stringMatching(/couldn't be retired/) });

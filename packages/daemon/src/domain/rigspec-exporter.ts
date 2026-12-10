@@ -259,6 +259,7 @@ export class RigSpecExporter {
       // An unreadable stored limit has no processLimits here; processLimitsNotCarried names it.
       if (node.processLimits) specNode.processLimits = { ...node.processLimits };
       if (node.runtime === "claude-code" && node.statuslineThrottle) specNode.statuslineThrottle = node.statuslineThrottle;
+      if (node.runtime === "claude-code" && typeof node.claudeRemoteControl === "boolean") specNode.claudeRemoteControl = node.claudeRemoteControl;
       if (node.cwd) specNode.cwd = node.cwd;
       if (node.surfaceHint) specNode.surfaceHint = node.surfaceHint;
       if (node.workspace) specNode.workspace = node.workspace;
@@ -340,6 +341,7 @@ export class RigSpecExporter {
     // An unreadable stored limit has no processLimits here; processLimitsNotCarried names it.
     if (node.processLimits) member.processLimits = { ...node.processLimits };
     if (node.runtime === "claude-code" && node.statuslineThrottle) member.statuslineThrottle = node.statuslineThrottle;
+    if (node.runtime === "claude-code" && typeof node.claudeRemoteControl === "boolean") member.claudeRemoteControl = node.claudeRemoteControl;
     // #2044: unlike the copied files, a seat's plugin channels are names the record keeps as the spec gave them, so
     // an export carries the ones its launch passes.
     const channels = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.rigRepo.db, node.id).additions?.pluginChannels : undefined;

@@ -45,6 +45,7 @@ import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
 import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
 import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
+import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
@@ -275,7 +276,9 @@ export class SeatRuntimeSwitchService {
         throw error;
       }
     }
-    const seatRef = `${node.logicalId}@${status.status.rig_name}`;
+    // The seat's address (pod-member@rig): every direction below names it, and seat status resolves it to this node. No other
+    // seat can hold it as a tmux name (registration refuses that), unlike the dotted logical-id spelling.
+    const seatRef = `${node.logicalId.replace(/\./g, "-")}@${status.status.rig_name}`;
     const open = this.openSwitch(node.id);
     if (open) {
       return { ...refuse("runtime_switch_pending",
@@ -525,6 +528,25 @@ export class SeatRuntimeSwitchService {
     const targetNode = { id: node.id, runtime: target };
     const corePluginDir = seatCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
     const codexCorePluginDir = seatCodexCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
+    // The handover, as the successor's first turn; the confirmation it asks for is the evidence it can carry on.
+    const queue = db.prepare(`SELECT qitem_id, state, priority, source_session FROM queue_items WHERE destination_session = ?
+      AND state IN ('pending', 'in-progress', 'blocked') ORDER BY ts_created, qitem_id`).all(sessionName) as Array<{ qitem_id: string; state: string; priority: string; source_session: string }>;
+    const handover = (notes: string[]) => [
+      `You are ${ctx.seatRef}'s successor on ${target}, staged for runtime switch ${id}. The ${node.runtime} occupant still holds the seat: until OpenRig tells you the switch committed, don't act as the seat (queue changes and sends are refused).`,
+      materials.firstTurn,
+      // #2456: a guidance block the preparation kept is named here, as a start tells its seat.
+      keptGuidanceSeatLine(notes),
+      buildRestorePacket({ seatRef: ctx.seatRef, reason: ctx.input.reason, departingSession: sessionName, handoverAt: stamp(), capturedContext: screen ?? "",
+        ...(recap && "recap" in recap ? recap : { recapUnavailableReason: recap?.unavailableReason ?? "no provider recap available" }),
+        ...(authored ? ("address" in authored ? { authoredRecap: authored } : { authoredRecapAbsentReason: authored.absentReason }) : {}) }),
+      `The seat's open queue work (${queue.length} rows; its claims become yours at commit):`,
+      ...queue.slice(0, 100).map((item) => `- ${item.qitem_id}: ${item.state}, ${item.priority}, from ${item.source_session}`),
+      [
+        "When you've read this handover and can carry on the seat's work, confirm it, saying what you'll do first:",
+        `  rig seat set-runtime ${ctx.seatRef} --confirm ${id} --note "<what you'll do first>"`,
+        "Then wait for OpenRig's activation message. If you can't carry on (an unusable model, a login or permission problem), don't confirm; the switch then stops and the current occupant keeps the seat.",
+      ].join("\n"),
+    ].filter(Boolean).join("\n\n");
     const launcher = new SuccessorSessionLauncher(tmux, this.deps.discoveryRepo, {
       sessionEnv: this.deps.sessionEnv, runtimeSessionEnv: this.deps.runtimeSessionEnv, runtimeAdapters: this.deps.runtimeAdapters,
       tmuxOptionDefaults: this.deps.tmuxOptionDefaults, readinessTimeoutMs: this.deps.readinessTimeoutMs, sleep: this.deps.sleep,
@@ -569,7 +591,8 @@ export class SeatRuntimeSwitchService {
         return materials.prepare(binding, adapter).then((notes) => [...coreCopyNotes, ...notes]);
       },
         binding: { ...materials.bindingAdditions(), ...ctx.accountBinding,
-          runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration } } },
+          runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration } },
+        firstInputText: handover },
     });
     stagedLimits = launch.processLimits;
     if (!launch.ok) {
@@ -580,33 +603,18 @@ export class SeatRuntimeSwitchService {
     const warnings = [...ctx.plan.warnings, ...(launch.notes ?? [])];
     const processLimits = launch.processLimits;
 
-    // 2. The handover, as the successor's first turn; the confirmation it asks for is the evidence it can carry on.
-    const queue = db.prepare(`SELECT qitem_id, state, priority, source_session FROM queue_items WHERE destination_session = ?
-      AND state IN ('pending', 'in-progress', 'blocked') ORDER BY ts_created, qitem_id`).all(sessionName) as Array<{ qitem_id: string; state: string; priority: string; source_session: string }>;
-    const packet = [
-      `You are ${ctx.seatRef}'s successor on ${target}, staged for runtime switch ${id}. The ${node.runtime} occupant still holds the seat: until OpenRig tells you the switch committed, don't act as the seat (queue changes and sends are refused).`,
-      materials.firstTurn,
-      // #2456: a guidance block the preparation kept is named here, as a start tells its seat.
-      keptGuidanceSeatLine(launch.notes ?? []),
-      buildRestorePacket({ seatRef: ctx.seatRef, reason: ctx.input.reason, departingSession: sessionName, handoverAt: stamp(), capturedContext: screen ?? "",
-        ...(recap && "recap" in recap ? recap : { recapUnavailableReason: recap?.unavailableReason ?? "no provider recap available" }),
-        ...(authored ? ("address" in authored ? { authoredRecap: authored } : { authoredRecapAbsentReason: authored.absentReason }) : {}) }),
-      `The seat's open queue work (${queue.length} rows; its claims become yours at commit):`,
-      ...queue.slice(0, 100).map((item) => `- ${item.qitem_id}: ${item.state}, ${item.priority}, from ${item.source_session}`),
-      [
-        "When you've read this handover and can carry on the seat's work, confirm it, saying what you'll do first:",
-        `  rig seat set-runtime ${ctx.seatRef} --confirm ${id} --note "<what you'll do first>"`,
-        "Then wait for OpenRig's activation message. If you can't carry on (an unusable model, a login or permission problem), don't confirm; the switch then stops and the current occupant keeps the seat.",
-      ].join("\n"),
-    ].filter(Boolean).join("\n\n");
+    // 2. The handover. A first_input harness was given it at launch (#4719); any other successor has it typed in.
+    const packet = handover(launch.notes ?? []);
     // The handover is a fresh Claude's first input, so it gets startup's protections: wait for Claude's input box before
     // the paste, and after the Enter, a guarded Enter while the composer still holds exactly the handover.
     const claudeSuccessor = target === "claude-code";
-    const drawnPane = successorPane;
-    if (claudeSuccessor && drawnPane) await waitForClaudeInputBox(() => tmux.capturePaneScreen(drawnPane), this.sleep);
-    const entered = await this.sendRuntimeInput(row.staging_session, packet, target);
-    if (!entered.ok) return abandon(`The handover couldn't be submitted to the successor: ${entered.message}.`);
-    if (claudeSuccessor) await this.submitStagedHandover(row.staging_session, packet);
+    if (!launch.firstInput) {
+      const drawnPane = successorPane;
+      if (claudeSuccessor && drawnPane) await waitForClaudeInputBox(() => tmux.capturePaneScreen(drawnPane), this.sleep);
+      const entered = await this.sendRuntimeInput(row.staging_session, packet, target);
+      if (!entered.ok) return abandon(`The handover couldn't be submitted to the successor: ${entered.message}.`);
+      if (claudeSuccessor) await this.submitStagedHandover(row.staging_session, packet);
+    }
 
     // 3. Wait for the confirmation (P2's evidence), bounded.
     const timeoutMs = confirmTimeoutMs;
@@ -704,8 +712,7 @@ export class SeatRuntimeSwitchService {
       // One explicit Codex choice: the switch's mode replaces the seat's envelope here, and the event says so.
       const replaced = target === "codex" && ctx.selection ? clearCodexMemberPermissions(db, node.id) : undefined;
       db.prepare(`INSERT OR REPLACE INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)`)
-        .run(node.id, JSON.stringify(materials.plan.entries.map((e) => ({ category: e.category, effectiveId: e.effectiveId, sourceSpec: e.sourceSpec, sourcePath: e.sourcePath,
-          resourcePath: e.resourcePath, absolutePath: e.absolutePath, resourceType: e.resourceType, mergeStrategy: e.mergeStrategy, target: e.target }))),
+        .run(node.id, JSON.stringify(materials.plan.entries.map(savedProjectionEntry)),
           JSON.stringify(materials.files), JSON.stringify(materials.actions), target);
       db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status NOT IN ('superseded', 'detached', 'exited')").run(node.id);
       db.prepare("UPDATE bindings SET tmux_pane = ?, tmux_window = NULL, updated_at = datetime('now') WHERE node_id = ?").run(ctx.successorPane, node.id);

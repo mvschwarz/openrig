@@ -257,6 +257,17 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("keeps the file name a subagent was planned under when a seat's saved selection is read back (#4352)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-subagent-file-name-"));
+    try {
+      const seat = seedSeat({ clean: true, cwd: root });
+      const saved = [{ ...startupEntry("guidance", "rev"), category: "subagent", fileName: "local-builder-rev.md" }, { ...startupEntry("guidance", "plain"), category: "subagent" }];
+      db.prepare("UPDATE node_startup_context SET projection_entries_json = ? WHERE node_id = ?").run(JSON.stringify(saved), seat.node.id);
+      const context = service.readStartupContext(seat.node.id, root);
+      expect(context.ok && context.context.plan.entries.map(entry => [entry.effectiveId, entry.fileName])).toEqual([["rev", "local-builder-rev.md"], ["plain", undefined]]);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each(["no launch recipe", "unresolved selection"] as const)("warns and keeps launching with %s", async mode => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-claude-fragment-fallback-"));
     try {

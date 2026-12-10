@@ -52,6 +52,8 @@ export interface Node {
   /** #3416 (3): the seat's status line throttle in seconds (spec `statusline_throttle`, `rig seat set-statusline-throttle`);
    *  null/absent = none. */
   statuslineThrottle?: number | null;
+  /** #3871: a Claude seat's Remote Control at startup (spec `claude_remote_control`); null/absent = Claude decides. */
+  claudeRemoteControl?: boolean | null;
   /** OPR.0.7.0.7: the seat's explicit effort choice (rig seat set-effort); null = none. */
   effortChoice?: string | null;
   /** Explicit native account-home selection; a path only, not credential data. */
@@ -520,6 +522,8 @@ export interface PersistedProjectionEntry {
   resourceType?: string;
   mergeStrategy?: string;
   target?: string;
+  /** The file a subagent is written to when another selected subagent's source file has its name (#4352). */
+  fileName?: string;
   /** A skill or supported runtime fragment whose resource follows today's source. */
   onRestore?: SkillOnRestore;
 }
@@ -992,6 +996,8 @@ export interface NodeInventoryEntry {
   tmuxAttachCommand: string | null;
   /** Structured server identity for clients that attach without a shell. */
   tmuxServerArgs?: string[];
+  /** Executable and prefix arguments for direct local attachment. */
+  tmuxCommand?: string[];
   /** Effective mode; inherited non-default sockets also have server arguments. */
   tmuxServerMode?: "inherit" | "isolated";
   resumeCommand: string | null;
@@ -1231,6 +1237,12 @@ export interface ImportSpec {
   version?: string;
 }
 
+/** #4314: the one stock spec a wrapper spec extends (`wraps:`), by the same kind of ref an import uses. */
+export interface WrapsSpec {
+  ref: string;
+  version?: string;
+}
+
 export interface StartupFile {
   /** Explicit per-seat role orientation; never inferred from the filename. */
   orientation?: "role";
@@ -1339,6 +1351,15 @@ export interface ProfileSpec {
     plugins: string[];
     runtimeResources: string[];
   };
+  /** #4314: selections a wrapper spec adds to this profile of its base (`adds.uses`); they are resolved in the wrapper's scope,
+   *  never merged into `uses`, so the base's own selections keep their meaning. */
+  adds?: {
+    skills: string[];
+    guidance: string[];
+    subagents: string[];
+    plugins: string[];
+    runtimeResources: string[];
+  };
   /**
    * Per-seat activity-detection tuning. `silenceWindowSeconds` is the
    * threshold below which terminal output reads as "terminal-active".
@@ -1356,6 +1377,8 @@ export interface AgentSpec {
   name: string;
   summary?: string;
   imports: ImportSpec[];
+  /** #4314: present on a wrapper spec: the one stock spec it extends. */
+  wraps?: WrapsSpec;
   defaults?: {
     runtime?: string;
     model?: string;
@@ -1398,6 +1421,8 @@ export interface LegacyRigSpecNode {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   cwd?: string;
   surfaceHint?: string;
   workspace?: string;
@@ -1530,6 +1555,8 @@ export interface RigSpecPodMember {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   /** #3395: the seat pool this member is the model of (`pool:`), stored on its node; `null` is `pool: {}`, which
    *  clears a stored block on re-apply; absent leaves it unchanged. */
   pool?: import("./seat-pool-spec.js").SeatPoolSpec | null;

@@ -144,6 +144,15 @@ export function keptHandoffRecordOf(t: KeptHandoffCandidate): KeptHandoffFields 
   } catch { return null; }
 }
 
+/** Whether this transition is one the daemon wrote as a delivery record (its actor, no identity provenance, no closure reason, the record's
+ *  note prefix) whose note can't be read as one: the JSON doesn't parse, a required field is missing or of the wrong type, or the note isn't
+ *  the record's exact form. Such a transition is not a record (`keptHandoffRecordOf` is null for it), but it is not an absent one either. A
+ *  caller's own transition that only looks like one fails the first test, so it is neither. */
+export function keptHandoffRecordUnreadable(t: KeptHandoffCandidate): boolean {
+  return t.actorSession === REPLY_TO_CHOICE_ACTOR && (t.identityProvenance ?? null) === null && (t.closureReason ?? null) === null
+    && !!t.transitionNote?.startsWith(KEPT_HANDOFF_NOTE_PREFIX) && keptHandoffRecordOf(t) === null;
+}
+
 /** The note a scrub (and a transfer export of a scrubbed row) leaves on a transition: a delivery record's own note, with its destination as
  *  `keptDestination` leaves it, else nothing. A note with anything more in it is cleared whole, never trimmed into a record. What a record
  *  keeps is the host, the destination (or its digest), the successor id and the receiver identity, so a retry after a scrub still finds

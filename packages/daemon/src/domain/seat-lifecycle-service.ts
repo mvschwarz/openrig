@@ -1,3 +1,4 @@
+import { readPlatformEnv } from "./platform-env.js";
 import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
 import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
@@ -856,7 +857,7 @@ export class SeatLifecycleService {
         warnings.push(`The launch wrapper is saved for future launches and the running process is unchanged. The community preset "${node.runtime}" is unavailable or incompatible, so its launch-wrapper capability is unknown.`);
       }
       try {
-        resolveLaunchWrapperArgv(to, process.env.PATH ?? "", process.cwd());
+        resolveLaunchWrapperArgv(to, readPlatformEnv(process.env, "PATH") ?? "", process.cwd());
       } catch {
         warnings.push(`The wrapper executable ${JSON.stringify(to[0])} is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch.`);
       }
@@ -1147,7 +1148,7 @@ export class SeatLifecycleService {
         if (own === undefined && process.startedAt) {
           const io = { ...defaultInPlaceRestartIo(), ...this.inPlaceRestartIo };
           const facts = await io.readProcess(process.pid);
-          const home = facts?.env.CODEX_HOME ?? (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
+          const home = facts?.env.CODEX_HOME || (facts?.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : undefined);
           own = home ? await io.readThreadId(process.pid, process.startedAt, home) : undefined;
         }
         if (own !== recorded) return { detail: mismatch };
@@ -3011,6 +3012,7 @@ export class SeatLifecycleService {
         || !hasStrings(raw, ["effectiveId", "sourceSpec", "sourcePath", "resourcePath", "absolutePath"])
         || !isOptionalString(raw["resourceType"])
         || !isOptionalString(raw["target"])
+        || !isOptionalString(raw["fileName"])
         || !isOptionalOneOf(raw["mergeStrategy"], ["managed_block", "append"] as const)
         || !isOptionalOneOf(raw["pluginType"], ["claude", "codex", "auto"] as const)) {
         return this.malformedStartupContext(nodeId, "projection_entries_json contains an invalid entry");
@@ -3030,6 +3032,7 @@ export class SeatLifecycleService {
         ...(typeof raw["resourceType"] === "string" ? { resourceType: raw["resourceType"] } : {}),
         ...(typeof raw["mergeStrategy"] === "string" ? { mergeStrategy: raw["mergeStrategy"] as ProjectionEntry["mergeStrategy"] } : {}),
         ...(typeof raw["target"] === "string" ? { target: raw["target"] } : {}),
+        ...(typeof raw["fileName"] === "string" ? { fileName: raw["fileName"] } : {}),
         ...(typeof raw["pluginType"] === "string" ? { pluginType: raw["pluginType"] as ProjectionEntry["pluginType"] } : {}),
         ...(raw["onRestore"] === "follow_source" ? { onRestore: "follow_source" as const } : {}),
       }));

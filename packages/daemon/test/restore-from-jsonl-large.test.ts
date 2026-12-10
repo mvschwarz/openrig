@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { constants } from "node:buffer";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "assets", "plugins", "openrig-core", "skills",
@@ -52,7 +52,8 @@ describe("restore-from-jsonl reads the transcript a line at a time", () => {
     expect(narrative.trimEnd().endsWith("The last turn, past the string limit.")).toBe(true);
     // The tool output is truncated as before, so the packet is far smaller than the transcript.
     expect(statSync(result.packet!.transcript).size).toBeLessThan(statSync(file).size / 50);
-    expect(readdirSync(out)).toEqual([`large-fixture-2026-11-20T06-00-00-000Z`]);
+    expect(readdirSync(out)).toEqual([basename(result.packet!.outputDir)]);
+    expect(basename(result.packet!.outputDir)).toMatch(/^large-fixture-2026-11-20T06-00-00-000Z-.+$/);
   }, 300_000);
 
   it("counts records as before: blank lines skipped, CRLF line ends read, an unreadable line kept as a record", () => {
@@ -66,7 +67,8 @@ describe("restore-from-jsonl reads the transcript a line at a time", () => {
     const summary = JSON.parse(readFileSync(join(result.packet!.outputDir, "restore-summary.json"), "utf8")) as { records: number };
     expect(summary.records).toBe(4);
     expect(readFileSync(result.packet!.narrative, "utf8")).toBe("\n## user\n\nfirst\n\n## assistant\n\nsecond\n\n## user\n\nthird");
-    expect(existsSync(join(out, `lines-fixture-2026-11-20T06-00-00-000Z`, "transcript.txt"))).toBe(true);
+    expect(basename(result.packet!.outputDir)).toMatch(/^lines-fixture-2026-11-20T06-00-00-000Z-.+$/);
+    expect(existsSync(join(result.packet!.outputDir, "transcript.txt"))).toBe(true);
     expect(readdirSync(out).filter(entry => entry.startsWith(".partial-"))).toEqual([]);
   });
 

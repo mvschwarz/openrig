@@ -5,6 +5,7 @@ import { isTypedGateBlocker } from "./queue-blocker.js";
 import { isHumanSeatSessionRef } from "./session-name.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress } from "./gateway/human-registry.js";
 import { hasParkWakeRetirements, localQueueWakeSource, parkWakeNotRetiredSql, readWithCurrentParkBoundary } from "./current-park-arm.js";
+import { isoOrNull } from "./watchdog-due.js";
 
 export type ParkWakeKind = "watchdog" | "timer" | "blocker";
 export type ParkWakePhase = "armed" | "fired";
@@ -20,7 +21,8 @@ export const USAGE_LIMIT_POOL_TAG_PREFIX = "usage-limit-pool:";
 export function timerExpiresAt(registeredAt: string, intervalSeconds: number): string | undefined {
   const registeredAtMs = Date.parse(registeredAt);
   if (!Number.isFinite(registeredAtMs) || !Number.isFinite(intervalSeconds)) return undefined;
-  return new Date(registeredAtMs + intervalSeconds * 1000).toISOString();
+  // A cadence too long for a Date has no expiry to show (undefined), never a thrown RangeError.
+  return isoOrNull(registeredAtMs + intervalSeconds * 1000) ?? undefined;
 }
 
 export interface QueueWakeRecord {

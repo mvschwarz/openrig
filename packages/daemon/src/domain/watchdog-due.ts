@@ -1,5 +1,14 @@
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 
+/** The latest time a JavaScript Date can hold, in epoch milliseconds (ECMAScript's time value range). */
+export const LAST_DATE_MS = 8.64e15;
+
+/** A time in epoch milliseconds as an ISO string, or null when a Date can't hold it (a stored cadence too long to
+ *  schedule): a reader shows that due time as unknown rather than throwing. */
+export function isoOrNull(ms: number): string | null {
+  return Number.isFinite(ms) && Math.abs(ms) <= LAST_DATE_MS ? new Date(ms).toISOString() : null;
+}
+
 /**
  * Upgrade bridge (#860): builds predating the first-interval rule marked a
  * pending wake by writing a null lastEvaluationAt. Fresh arms always start

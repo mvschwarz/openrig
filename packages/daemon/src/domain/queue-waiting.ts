@@ -5,7 +5,7 @@ import type Database from "better-sqlite3";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
-import { nextDueAt } from "./watchdog-due.js";
+import { isoOrNull, nextDueAt } from "./watchdog-due.js";
 import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
@@ -246,9 +246,14 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
     const timerDue = timer ? nextDueAt({ policy: timer.policy, specYaml: timer.spec_yaml, registeredAt: timer.registered_at,
       intervalSeconds: timer.interval_seconds, scanIntervalSeconds: timer.scan_interval_seconds, lastEvaluationAt: timer.last_evaluation_at }) : null;
     const liveBlocker = blocker && ["pending", "in-progress", "blocked"].includes(blocker.state);
+    // A cadence stored too long for a Date (written before updates were bounded) has no due time to show: it reads as
+    // unknown and says why, and the view stays readable.
+    const timerDueAt = timer ? isoOrNull(timerDue ?? Date.now()) : null;
     view.nextBackstop = timer ? {
-      owner: row.destination_session, mechanism: `watchdog:${timer.job_id}`, intervalSeconds: timer.interval_seconds,
-      dueAt: new Date(timerDue ?? Date.now()).toISOString(),
+      owner: row.destination_session, intervalSeconds: timer.interval_seconds, dueAt: timerDueAt,
+      mechanism: timerDueAt === null
+        ? `watchdog:${timer.job_id} (due time unknown: its ${timer.scan_interval_seconds ?? timer.interval_seconds}s cadence reaches past the latest date a timer can hold)`
+        : `watchdog:${timer.job_id}`,
     } :{ owner: liveBlocker ? blocker.destination_session : row.destination_session, mechanism: liveBlocker ? "blocker-transition / queue-stuck-sweep" : NO_TIMED_BACKSTOP, dueAt: null, intervalSeconds: liveBlocker ? sweepInterval : null };
     if (timer) {
       let notice: { at: string; deliveryStatus: string } | undefined;

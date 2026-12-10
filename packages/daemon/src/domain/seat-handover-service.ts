@@ -2684,7 +2684,9 @@ export class SeatHandoverService {
     }
 
     this.eventBus.notifySubscribers(committed.event);
-    const postStatus = this.statusService.getStatus(`${input.status.logical_id}@${input.status.rig_name}`);
+    // Read back the node this handover selected, by its id: a rebuilt name can find another seat (a dotted logical-id spelling
+    // matches a seat whose tmux session holds that exact name, as delivery does).
+    const postStatus = this.statusService.getStatusByNodeId(input.node.id);
     const currentStatus = postStatus.ok
       ? {
           sessionStatus: postStatus.status.session_status,

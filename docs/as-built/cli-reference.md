@@ -725,7 +725,7 @@ herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside
 |---|---|---|
 | `rig watchdog` | — | — |
 | `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--threshold-compactions <n>`<br>`--threshold-floor-tokens <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
-| `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--json` |
+| `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--state <states>`<br>`--target <session>`<br>`--json` |
 | `rig watchdog show <jobId>` | — | `--json` |
 | `rig watchdog status <jobId>` | — | `--json` |
 | `rig watchdog stop <jobId>` | — | `--reason <text>`<br>`--json` |
@@ -1228,6 +1228,22 @@ OpenRig sends no Pi restore or audit prompts and offers no Pi cancellation here.
 This extension is Pi-only: OMP and other non-Claude runtimes remain unsupported.
 See [Pi native compaction](architecture/plugin-agent-image-context-pack.md#pi-native-compaction)
 for producer/consumer wiring and launch-scoped state lifetime.
+
+### compaction-packets
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig compaction-packets preview` | — | `--limit <n>`<br>`--json` |
+| `rig compaction-packets apply` | — | `--limit <n>` **required**<br>`--json` |
+| `rig compaction-packets claim` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--occupant <occupant>` **required**<br>`--attempt <attemptId>`<br>`--json` |
+| `rig compaction-packets release` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--claim <claimId>` **required**<br>`--attempt <attemptId>` **required**<br>`--occupant <occupant>` **required**<br>`--json` |
+
+- The restore packets the PreCompact hook leaves under the packet root. Nothing here runs on its own, and OpenRig never removes a packet by default: `apply` takes an explicit per-session count and there is no standing setting.
+- `preview` shows, per session, what the limit would remove (count, and bytes by file size, not disk space freed) and which packet folders were covered. Default output aggregates kept reasons by count and omits packet job IDs; use `--json` for per-packet reasons and eligible job IDs. It removes nothing. Without `--limit` it says the limit is off.
+- `apply` checks each packet again under its own lock before it removes it, marks it unavailable first, and skips a packet a restore has taken a hold on since the preview. The recheck needs as many newer physical packet folders as the limit, each still complete (all writer files and a valid completion summary are present and readable). Shared canonical folders are kept and count once. An unreadable result or keep record protects every packet of that session; an unreadable claim record protects only its packet. Always kept: the newest published packet per session, packets held by a restore, builds still running, failed or incomplete builds, manual exports and anything whose session is unclear. A session whose kept folders exceed the limit is reported as over it; nothing held or protected is removed to meet the number.
+- A restore takes a hold on the packet it is handed (the bridge hook and the daemon's restore request both do), and the restore skill ends it with `release` after its audit and its last lookup in the packet. `release` is bound to the packet, the attempt and the occupant the hold was taken for; any other identity is refused and the hold stays open. A hold nobody released only keeps the packet.
+- Each lookup without an attempt ID takes a distinct claim. Supplying the same explicit attempt, occupant and reader reuses an open claim for retries. A release whose claim is not found cannot confirm that a hold remains open or that the packet is protected.
+- Packets without a keep reason (made before this feature, or whose build did not publish) are never selected.
 
 ### heartbeat
 

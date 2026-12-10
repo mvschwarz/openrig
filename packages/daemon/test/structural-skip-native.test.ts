@@ -8,14 +8,16 @@ import { expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const exec = promisify(execFile);
-const socket = `openrig-structural-skip-${process.pid}-${Date.now()}`;
+const socket = tmuxFixtureName(`ss-${randomUUID().slice(0, 6)}`);
 const run = async (...args: string[]) => (await exec("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

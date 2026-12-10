@@ -3,8 +3,8 @@
   "version": "0.1.3",
   "description": "Work with your OpenRig team from Claude Code: hand it work, follow it, answer its questions and read what it returns, through the rig command.",
   "author": {
-    "name": "Mike Schwarz",
-    "url": "https://github.com/mvschwarz"
+    "name": "OpenRig Inc.",
+    "url": "https://openrig.dev"
   },
   "homepage": "https://openrig.dev",
   "repository": "https://github.com/mvschwarz/openrig",
