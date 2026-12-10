@@ -138,7 +138,8 @@ function lstart(epochSeconds: number): string {
  *  /proc/stat's btime is the wall clock less the uptime, so it moves when a VM's slow guest clock is stepped forward
  *  (WSL2: a few seconds about every 35 s) though nothing rebooted. A start time is half a process's identity, so a
  *  process keeps the one it was first read with; one first seen now is dated by the btime read now. An entry goes once
- *  a whole read finishes without its process, unless a later read added it. */
+ *  a whole read finishes without its process, unless a later read added it. A process whose stat that read was
+ *  denied still runs, so its entry stays. */
 const startTimes = new Map<string, Map<string, { startedAt: string; addedBy: number }>>();
 
 function startedAtFor(root: string, read: number, pid: string, ticks: number, bootTime: number): string {
@@ -152,10 +153,13 @@ function startedAtFor(root: string, read: number, pid: string, ticks: number, bo
   return startedAt;
 }
 
-function forgetExited(root: string, read: number, seen: Set<string>): void {
+function forgetExited(root: string, read: number, seen: Set<string>, hiddenPids: number[]): void {
   const known = startTimes.get(root);
   if (!known) return;
-  for (const [key, entry] of known) if (entry.addedBy < read && !seen.has(key)) known.delete(key);
+  const hidden = new Set(hiddenPids.map(String));
+  for (const [key, entry] of known) {
+    if (entry.addedBy < read && !seen.has(key) && !hidden.has(key.slice(0, key.indexOf(":")))) known.delete(key);
+  }
 }
 
 /** What ps prints in the C locale of a name or command line read one character a byte (latin1): a control character
@@ -265,7 +269,7 @@ function startReader(): Worker {
     asked.delete(part.id);
     if (asked.size === 0) worker.unref();
     if ("files" in part) {
-      forgetExited(ask.root, part.id, ask.seen);
+      forgetExited(ask.root, part.id, ask.seen, ask.census.permissionHiddenPids);
       ask.resolve(ask.census);
     }
     else ask.reject(new Error(part.error));

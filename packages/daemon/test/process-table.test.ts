@@ -105,6 +105,23 @@ describe("readProcTable", () => {
     expect(rows.get(41), "still running: unchanged").toBe("Tue Oct  6 10:00:13 2026");
   });
 
+  it.skipIf(process.getuid?.() === 0)("keeps a process's start time across a read that was denied its stat", async () => {
+    vi.stubEnv("TZ", "UTC");
+    const btime = Date.UTC(2026, 9, 6, 9, 0, 0) / 1000;
+    const root = fakeProc(btime, { 41: { stat: stat(41, "claude", "S", 1, 41, 41, 360_000), cmdline: "claude\0" } });
+    expect((await readProcTable(root))[0]!.startedAt).toBe("Tue Oct  6 10:00:00 2026");
+
+    // Denied for one read: the process still runs, so the census names it and its start time is kept.
+    fs.chmodSync(path.join(root, "41", "stat"), 0);
+    const denied = await readProcCensus(root);
+    expect(denied.permissionHiddenPids).toEqual([41]);
+    expect(denied.rows).toEqual([]);
+
+    fs.chmodSync(path.join(root, "41", "stat"), 0o644);
+    fs.writeFileSync(path.join(root, "stat"), `cpu  1 2 3\nintr 0\nbtime ${btime + 3}\nprocesses 9\n`);
+    expect((await readProcTable(root))[0]!.startedAt).toBe("Tue Oct  6 10:00:00 2026");
+  });
+
   it("cuts a long name at 15 bytes, as the kernel cuts it, whatever bytes it holds", async () => {
     // A worker's name with a byte that is no UTF-8 at the 4th place, then a two-byte é across the 15th byte.
     const comm = Buffer.concat([Buffer.from("abc"), Buffer.from([0xff]), Buffer.from("defghijklméxyz")]);
