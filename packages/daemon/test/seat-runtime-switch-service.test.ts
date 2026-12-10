@@ -42,7 +42,7 @@ import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
-import { SeatRuntimeSwitchService, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
+import { SeatRuntimeSwitchService, runtimeSwitchOwnStepRules, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
@@ -1138,6 +1138,53 @@ profiles:
     expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", ...move(targetHome) })).toMatchObject({ ok: true, changed: true });
     expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "manual" }), expect.objectContaining({ name: SEAT }));
     expect(new NativePermissionStore(db).read(nodeId)).toMatchObject({ runtime: "claude-code", mode: "manual" });
+    // The successor in Manual runs its own switch steps without a prompt: its identity read, the confirmation exactly as
+    // the handover words it, and its queue reads when it takes over. Nothing else is allowed beyond the seat's choice.
+    const id = openSwitch()!.id;
+    const confirmRule = `Bash(rig seat set-runtime ${SEAT} --confirm ${id}:*)`;
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0].runtimeSwitchAllow).toEqual(
+      ["Bash(rig whoami:*)", confirmRule, "Bash(rig queue whoami:*)", "Bash(rig queue list:*)", "Bash(rig queue show:*)"]);
+    const handover = typed.find((t) => t.target.startsWith("openrig-switch-") && t.text.includes("--confirm"))!.text;
+    expect(handover).toContain(`  rig seat set-runtime ${SEAT} --confirm ${id} --note "`);
+  });
+
+  it("a switch to Claude Code with an explicit Manual mode allows the successor's own steps too", async () => {
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), "claude-code": claude } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", permissionMode: "manual", reason: "Try Claude in Manual" }))
+      .toMatchObject({ ok: true, to: "claude-code" });
+    expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: "manual",
+      runtimeSwitchAllow: runtimeSwitchOwnStepRules(SEAT, openSwitch()!.id) }), expect.objectContaining({ name: SEAT }));
+  });
+
+  it("a Codex successor gets no Claude allow rules", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    const codex = adapter("codex");
+    const codexSvc = service({ runtimeAdapters: { codex, "claude-code": adapter("claude-code") } });
+    successorConfirms(codexSvc);
+    expect(await codexSvc.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome })).toMatchObject({ ok: true, to: "codex" });
+    expect(vi.mocked(codex.launchHarness).mock.calls[0]![0].runtimeSwitchAllow).toBeUndefined();
+  });
+
+  it("a successor that stopped at a prompt nobody answered is named as that, with the session it waited in", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const prompt = [
+      "⏺ Bash(cat ~/notes/todo.md)", "", "────────────────────────────────────────", " Bash command", "",
+      "   cat ~/notes/todo.md", "   Read the person's notes", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No, and tell Claude what to do differently (esc)",
+    ].join("\n");
+    fakeTmux.capturePaneScreen.mockImplementation(async (pane: string) => pane === "%5" && handoverTyped() ? prompt : "predecessor screen tail");
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    const staging = openSwitch()!;
+    expect((result as { message: string }).message).toMatch(new RegExp(`didn't confirm the handover within 3 s, so it isn't shown able to carry on\\. `
+      + `It was waiting at a prompt that nobody answered, in tmux session openrig-switch-${staging.id.toLowerCase()}`));
+    expect((result as { message: string }).message).toContain("Do you want to proceed?");
+    expect(staging).toMatchObject({ phase: "abandoned", committed_at: null });
+    expect(nodeRow().runtime).toBe("claude-code");
   });
 
   it("an explicit permission mode on a Claude account move still replaces the seat's own choice", async () => {
