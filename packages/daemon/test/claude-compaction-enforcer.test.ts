@@ -903,7 +903,12 @@ describe("ClaudeCompactionEnforcer", () => {
 
   it.each([true, false])("high-usage manual drain keeps the operator exemption actor-gated: %s", async operatorInitiated => {
     const { transport, send } = makeSessionTransport();
-    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_DISABLED), transport);
+    // Only a modeled wait spends the 50 ms budget, not runner scheduling or fixture file writes.
+    let now = 1_700_000_000_000;
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_DISABLED), transport, {
+      now: () => now,
+      sleep: async ms => { now += ms; },
+    });
     expect(await enforcer.triggerManualCompact({ sessionName: "manual@rig", runtime: "claude-code", usedPercentage: 95 },
       { operatorInitiated })).toEqual({ triggered: true, stage: "compact-sent" });
     const before = send.mock.calls.length;
