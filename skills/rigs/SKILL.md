@@ -127,9 +127,11 @@ has the cases.
   check that fails falsely in a sandbox: [references/install-and-plugin.md](references/install-and-plugin.md).
 - **Then go on to step 2:** say it's installed and ask what they want worked on, and in which
   repository. A plain "install OpenRig" includes this. Stop here only if they say not to start a team.
-- **If something fails:** `rig context get help` is the help guide for the installed version; read it first. Only if
-  `rig` itself won't run, read the same guide on OpenRig's own site: https://www.openrig.dev/help/agents. Getting
-  started: `rig context get reference/getting-started.md`, or https://openrig.dev/docs/getting-started when `rig` won't run.
+- **If something fails:** `rig context get help` is the help guide for the installed version; read it first. It reads
+  from OpenRig's daemon and doesn't start it, so when that command can't retrieve the guide (before the daemon is
+  running, or when `rig` itself won't run), read the same guide on OpenRig's own site: https://www.openrig.dev/help/agents.
+  Getting started: `rig context get reference/getting-started.md`, or https://openrig.dev/docs/getting-started when that
+  command can't retrieve it.
 
 ## 2. Open OpenRig and give its operator the goal
 
