@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect } from "vitest";
 import { promisify } from "node:util";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -17,7 +17,7 @@ const pexec = promisify(execFile);
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 delete cleanEnv.TMUX;
 const q = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-const exec = async (cmd: string): Promise<string> => (await pexec("sh", ["-c", cmd], { env: cleanEnv })).stdout;
+const exec = async (cmd: string): Promise<string> => (await pexec("sh", ["-c", cmd], { env: cleanEnv, timeout: 10_000 })).stdout;
 const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { env: cleanEnv, stdio: "ignore" }); return true; } catch { return false; } })();
 const posix = process.platform === "linux" || process.platform === "darwin";
 
@@ -29,16 +29,23 @@ const deadPid = (() => {
   return undefined;
 })();
 
-// tmux puts `-L` sockets in <TMUX_TMPDIR or /tmp>/tmux-<uid>; assert in every candidate.
-const socketDirs = tmuxSocketDirs();
+const tmux = (name: string, ...args: string[]) => pexec("tmux", ["-L", name, ...args], { env: cleanEnv, timeout: 5_000 });
 const startServer = async (name: string): Promise<void> => {
-  await exec(`tmux -L ${q(name)} new-session -d -x 80 -y 24 ${q("sleep 300")}`);
+  await tmux(name, "new-session", "-d", "-x", "80", "-y", "24", "sleep 300");
+};
+const serverGone = (error: unknown): boolean => {
+  const failure = error as { code?: unknown; stderr?: unknown };
+  return failure?.code === 1 && /no server running|No such file or directory/i.test(String(failure.stderr));
 };
 const serverAlive = async (name: string): Promise<boolean> => {
-  try { await exec(`tmux -L ${q(name)} list-sessions`); return true; } catch { return false; }
+  try { await tmux(name, "list-sessions"); return true; }
+  catch (error) { if (serverGone(error)) return false; throw error; }
 };
 const cleanup = async (...names: string[]): Promise<void> => {
-  for (const name of names) await exec(`tmux -L ${q(name)} kill-server 2>/dev/null || true`);
+  const results = await Promise.allSettled(names.map(name => tmux(name, "kill-server")));
+  for (const result of results) {
+    if (result.status === "rejected" && !serverGone(result.reason)) throw result.reason;
+  }
 };
 
 // GitHub macOS runners confine the suite with sandbox-exec: unix-socket connects are allowed only
@@ -93,14 +100,34 @@ describe("tmux fixture sweep naming", () => {
 });
 
 describe("tmux fixture sweep", () => {
+  let socketRoot: string;
+  let previousTmuxTmpdir: string | undefined;
+  beforeEach(() => {
+    // Other workers sweep the shared socket directory, not subdirectories of TMUX_TMPDIR.
+    // Stay under CI's permitted IPC root while keeping the deliberately dead fixtures private.
+    previousTmuxTmpdir = process.env.TMUX_TMPDIR;
+    const base = previousTmuxTmpdir && fs.existsSync(previousTmuxTmpdir) ? previousTmuxTmpdir : "/tmp";
+    socketRoot = fs.mkdtempSync(path.join(base, "s-"));
+    process.env.TMUX_TMPDIR = cleanEnv.TMUX_TMPDIR = socketRoot;
+  });
+  afterEach(() => {
+    if (previousTmuxTmpdir === undefined) {
+      delete process.env.TMUX_TMPDIR;
+      delete cleanEnv.TMUX_TMPDIR;
+    } else {
+      process.env.TMUX_TMPDIR = cleanEnv.TMUX_TMPDIR = previousTmuxTmpdir;
+    }
+    fs.rmSync(socketRoot, { recursive: true, force: true });
+  });
+
   it.runIf(available && deadPid !== undefined)("kills a fixture whose worker pid is dead", async () => {
     const name = tmuxFixtureNameFor(deadPid!, "sweeptest");
-    await startServer(name);
-    expect(await serverAlive(name)).toBe(true);
     try {
+      await startServer(name);
+      expect(await serverAlive(name)).toBe(true);
       sweepStaleTmuxServers();
       expect(await serverAlive(name)).toBe(false);
-      expect(socketDirs.every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
+      expect(tmuxSocketDirs().every((dir) => !fs.existsSync(path.join(dir, name)))).toBe(true);
     } finally {
       await cleanup(name);
     }
@@ -114,8 +141,8 @@ describe("tmux fixture sweep", () => {
       sweepStaleTmuxServers();
       expect(await serverAlive(name)).toBe(true);
     } finally {
-      await cleanup(name);
       holder.kill("SIGKILL");
+      await cleanup(name);
     }
   });
 
@@ -131,7 +158,7 @@ describe("tmux fixture sweep", () => {
       killOwnTmuxServers(process.pid);
       expect(await serverAlive(name)).toBe(true);
       expect(await serverAlive(mine)).toBe(true);
-      expect(socketDirs.some((dir) => fs.existsSync(path.join(dir, name)))).toBe(true);
+      expect(tmuxSocketDirs().some((dir) => fs.existsSync(path.join(dir, name)))).toBe(true);
     } finally {
       await cleanup(name, mine);
     }
@@ -144,12 +171,14 @@ describe("tmux fixture sweep", () => {
     try {
       await startServer(liveWorker);
       await startServer(deadWorker);
+      expect(fs.statSync(path.join(socketRoot, `tmux-${process.getuid?.()}`, deadWorker)).isSocket()).toBe(true);
+      expect(await serverAlive(deadWorker)).toBe(true);
       sweepStaleTmuxServers();
       expect(await serverAlive(liveWorker)).toBe(true);
       expect(await serverAlive(deadWorker)).toBe(false);
     } finally {
-      await cleanup(liveWorker, deadWorker);
       holder.kill("SIGKILL");
+      await cleanup(liveWorker, deadWorker);
     }
   });
 
@@ -166,8 +195,8 @@ describe("tmux fixture sweep", () => {
       expect(await serverAlive(other)).toBe(true);
       expect(await serverAlive(own)).toBe(false);
     } finally {
-      await cleanup(other, own);
       holder.kill("SIGKILL");
+      await cleanup(other, own);
     }
   });
 
