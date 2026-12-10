@@ -19,6 +19,8 @@ const REGISTRY = {
     { id: "box5", transport: "http" as const, url: "http://box5.test:7433", typing_off: ["lead-tmux"] },
     // A seat listed by its attached terminal's name, which has an "@" but isn't the seat's address.
     { id: "box6", transport: "http" as const, url: "http://box6.test:7433", typing_off: ["alice@laptop"] },
+    // A seat whose address is its pod alone (logical id "lead", no member part after it).
+    { id: "box7", transport: "http" as const, url: "http://box7.test:7433", typing_off: ["lead@team"] },
   ],
   pullReceivers: [],
 };
@@ -625,4 +627,25 @@ it("a broadcast without a wait runs on at that machine after its caller goes awa
   const res = await pending;
   expect(res.status).toBe(200);
   expect(await res.json()).toMatchObject({ host: "box2", sent: 1 });
+});
+
+// #4718 r3: two ways the group check could miss a listed seat that machine's pod broadcast still reaches.
+it("reads an empty rig as no rig, as that machine's pod broadcast does, by its seat record and by an ordinary address", async () => {
+  // By that machine's seat record (lead-desk@team is in pod lead of rig team).
+  answer = withSeats({ "lead-desk@team": LEAD }, fanned("worker-a@other"));
+  expect(await broadcast({ pod: "lead", rig: "", text: "private words", host: "box4" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "lead", rig: "other", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+  // When that machine can't place it, by the listed address.
+  answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@other")();
+  expect(await broadcast({ pod: "lead", rig: "", text: "private words", host: "box4" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "lead", rig: "other", text: "hello", host: "box4" }, "sender-a@team")).toMatchObject({ status: 200 });
+});
+
+it("counts a listed address whose member part is the pod itself (lead@team for pod lead) when that machine can't place it", async () => {
+  answer = async (call) => call.method === "GET" ? json(404, { ok: false, code: "seat_not_found" }) : fanned("worker-a@team")();
+  const held = await broadcast({ pod: "lead", rig: "team", text: "private words", host: "box7" }, "sender-a@team");
+  expect(held).toMatchObject({ status: 403, data: { error: "protected_target" } });
+  expect(held.data.detail).toContain("lead@team");
+  expect(await broadcast({ pod: "lead", text: "private words", host: "box7" }, "sender-a@team")).toMatchObject({ status: 403 });
+  expect(await broadcast({ pod: "ops", rig: "team", text: "hello", host: "box7" }, "sender-a@team")).toMatchObject({ status: 200 });
 });

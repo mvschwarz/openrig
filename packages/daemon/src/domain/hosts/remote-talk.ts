@@ -217,7 +217,8 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
     // that machine's own seat status places it: a listed name isn't read as the seat's address just because it has an "@" (an
     // attached terminal's name can, while its seat is in another rig). When that machine can't place it, the listed name is
     // read as an ordinary address, pod-member@rig; a name that isn't one isn't counted, since not knowing refuses nothing.
-    const rig = "rig" in spec ? spec.rig : undefined;
+    // An empty rig is no rig, as that machine's pod broadcast reads it (it then searches every rig).
+    const rig = "rig" in spec && spec.rig ? spec.rig : undefined;
     const pod = "pod" in spec ? spec.pod : undefined;
     const inScope = async (seat: string): Promise<boolean> => {
       const known = await seatOn(target.host, seat, deps);
@@ -226,7 +227,8 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
       }
       const at = seat.lastIndexOf("@");
       if (at <= 0) return false;
-      return (rig === undefined || seat.slice(at + 1) === rig) && (pod === undefined || seat.slice(0, at).startsWith(`${pod}-`));
+      const member = seat.slice(0, at);
+      return (rig === undefined || seat.slice(at + 1) === rig) && (pod === undefined || member === pod || member.startsWith(`${pod}-`));
     };
     const whole = rig === undefined && pod === undefined;
     const counted = whole ? [] : await Promise.all(listed.map(inScope));
