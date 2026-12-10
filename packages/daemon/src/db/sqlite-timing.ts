@@ -15,8 +15,8 @@ import { recordSlowSyncSite } from "../domain/sync-site-wrap.js";
  * Statement spans (run, get, all, iterate, exec) end with a statement tag, `.s` plus the first 8 hex digits of the
  * SHA-256 of the statement's whitespace-collapsed SQL, for example `sqlite.get.select.s1a2b3c4d`. The tag tells slow
  * statements apart without carrying their text; anyone holding the source can recompute a statement's tag with
- * `statementTag()`. Bound values never reach the hash. It is computed once per prepare(), and for exec() only when
- * the call was slow.
+ * `statementTag()`. Bound values never reach the hash. It is computed only for a call that was already slow, at most
+ * once per prepared statement, so fast statements never hash.
  *
  * A slow span also notes whether the main database file changed while it ran: the site gets `.main_file_changed` when
  * the file's last write came more than 10 ms after the span started (one stat, made only after a call was already
@@ -30,7 +30,7 @@ import { recordSlowSyncSite } from "../domain/sync-site-wrap.js";
  */
 export function withSqliteTiming(db: Database.Database): Database.Database {
   const file = db.memory ? null : db.name;
-  // `site` may be a function so a name that costs work (a statement tag) is only built for a call that was slow.
+  // `site` may be a function, so a name that costs work (a statement tag) is built only for a call that was slow.
   const timed = <T>(site: string | (() => string), fn: () => T): T => {
     const startedAt = performance.now();
     const startedWall = Date.now();
@@ -60,16 +60,18 @@ export function withSqliteTiming(db: Database.Database): Database.Database {
 
   db.prepare = ((source: string) => {
     const statement = native.prepare().call(db, source) as object;
-    const verb = `${firstKeyword(source)}.${statementTag(source)}`;
+    const keyword = firstKeyword(source);
+    let tag: string | undefined;
+    const verb = () => `${keyword}.${tag ??= statementTag(source)}`;
     const methods = statement as Methods;
     const step = { run: driver(statement, "run"), get: driver(statement, "get"), all: driver(statement, "all"), iterate: driver(statement, "iterate") };
     for (const method of ["run", "get", "all"] as const) {
-      methods[method] = (...args: unknown[]) => timed(`sqlite.${method}.${verb}`, () => step[method]().apply(statement, args));
+      methods[method] = (...args: unknown[]) => timed(() => `sqlite.${method}.${verb()}`, () => step[method]().apply(statement, args));
     }
     // iterate() is lazy: making the iterator, each next() and return() (which ends the statement on an early break)
     // are each timed.
     methods.iterate = (...args: unknown[]) => {
-      const site = `sqlite.iterate.${verb}`;
+      const site = () => `sqlite.iterate.${verb()}`;
       const rows = timed(site, () => step.iterate().apply(statement, args)) as IterableIterator<unknown>;
       const timedRows: IterableIterator<unknown> = {
         next: (...step: [] | [unknown]) => timed(site, () => rows.next(...step)),
