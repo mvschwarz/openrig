@@ -19,10 +19,15 @@ per-seat choice or (for Codex) a named profile applies, the kernel's own seats r
 Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
-OpenRig's README). If they'd rather approve each step, a per-seat choice changes it for that seat's future launches:
-`rig seat set-permissions <seat> --mode manual --reason "<why>"` for a Claude Code seat (Claude Code's own Manual
-mode), or `--codex-permissions <file>` for a Codex seat, with the sandbox and approval they choose, such as
-`{"sandbox": "workspace-write", "approval": "on-request"}`.
+OpenRig's README). If they'd rather approve more themselves, a per-seat choice selects different native permission
+settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
+The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,
+`rig seat set-permissions <seat> --mode manual --reason "<why>"` selects Claude Code's own Manual mode (checked against the
+modes the installed Claude Code offers when it's set); the seat's existing allow rules, and the read grants OpenRig adds so
+the seat can restore, still apply. For a Codex seat, `rig seat set-permissions <seat> --codex-permissions <file> --reason
+"<why>"` takes the sandbox and approval they choose: with `{"sandbox": "workspace-write", "approval": "on-request"}`, Codex
+asks when it wants to go past its sandbox, not at each step. From a shell that hasn't joined OpenRig, add
+`--operator <address>` to either command, or have OpenRig's operator run it.
 
 **What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
 in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
