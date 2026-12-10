@@ -95,6 +95,9 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       codexResume: new CodexResumeAdapter(tmux as any),
       listProcesses,
       readExecutablePaths: async (pids) => new Map(pids.flatMap((pid) => osFiles.has(pid) ? [[pid, osFiles.get(pid)!] as [number, string]] : [])),
+      // The fixture's pids are made up: the OS's real process at one (under a test runner, often the runner itself)
+      // must not be read as the fixture's Claude, so no launch is readable and the listed command line is used.
+      readProcessLaunch: async () => null,
     });
   }
 
