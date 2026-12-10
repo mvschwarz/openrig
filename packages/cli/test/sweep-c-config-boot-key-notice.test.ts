@@ -21,13 +21,19 @@ describe("SWEEP-c — boot-only config keys warn while the daemon runs", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it.each([["daemon.port", "9999"], ["daemon.db_conflict", "stop"]])("%s with a RUNNING daemon prints the restart-required notice", async (key, value) => {
+    vi.stubEnv("OPENRIG_URL", "");
+    vi.stubEnv("RIGGED_URL", "");
     await runSet(key, value, true);
+    vi.unstubAllEnvs();
     const out = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
     expect(out).toMatch(/next daemon restart|restart the daemon/i);
   });
 
   it("tmux selection reports both restart and pending live-session migration", async () => {
+    vi.stubEnv("OPENRIG_URL", "");
+    vi.stubEnv("RIGGED_URL", "");
     await runSet("terminal.tmux_server", "isolated", true);
+    vi.unstubAllEnvs();
     const out = errSpy.mock.calls.map(c => c.join(" ")).join("\n");
     expect(out).toMatch(/next daemon restart/);
     expect(out).toMatch(/surviving sessions keep their previous server/);
@@ -71,8 +77,30 @@ describe("SWEEP-c — boot-only config keys warn while the daemon runs", () => {
       }
       const out = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
       expect(out).toContain(`note: this saved 'daemon.seat_poll_interval_ms' in ${file}; the daemon at http://10.20.30.40:7433 (OPENRIG_URL) `
-        + "applies it within about a second only if that is the config.json it reads, so for a daemon on another machine, set it there.");
+        + "applies it within about a second only if that is the config.json it reads and its own environment doesn't set it, "
+        + "so for a daemon on another machine, set it there.");
       expect(out).not.toContain("the running daemon applies");
+    });
+
+  it.each([["daemon.port", "9999"], ["terminal.tmux_server", "isolated"]])(
+    "with OPENRIG_URL naming the daemon, boot-only %s's notice names the file it saved, not a restart here that applies it",
+    async (key, value) => {
+      vi.stubEnv("OPENRIG_URL", "http://10.20.30.40:7433");
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sweepc-"));
+      const file = path.join(dir, "config.json");
+      try {
+        await configCommand(file, { probeDaemonRunning: async () => true }).parseAsync(["node", "rig", "set", key, value]);
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+      const out = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+      expect(out).toContain(`note: this saved '${key}' in ${file}; '${key}' is read at daemon boot, so the daemon at http://10.20.30.40:7433 `
+        + "(OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; "
+        + "for a daemon on another machine, set it there and restart it there.");
+      expect(out).not.toContain("the running daemon keeps its current value");
+      expect(out).not.toContain("rig daemon stop && rig daemon start");
+      if (key === "terminal.tmux_server") expect(out).toContain("surviving sessions keep their previous server");
     });
 
   it("a non-boot key prints NO notice; boot key with daemon down prints NO notice", async () => {

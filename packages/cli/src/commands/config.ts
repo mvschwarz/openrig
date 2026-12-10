@@ -285,19 +285,21 @@ Precedence: CLI flag > environment variable > config file > default`)
               : `${key} = ${resolved.value}`);
         }
         if (key === "daemon.allowed_origins") for (const note of ignoredOriginEntries(value)) console.error(`warning: ${note}`);
+        // OPENRIG_URL names the daemon this shell's commands reach, which reads its own machine's config.json: this command
+        // saved only the file named here, so the notices below can't say that daemon applies it.
+        const target = isBootOnlyKey(key) || LIVE_POLL_KEYS.includes(key) ? readOpenRigUrl() : undefined;
         // SWEEP-c: boot-only key + running daemon = stale-until-restart; say so loudly.
         if (isBootOnlyKey(key) && (await probeDaemonRunning())) {
-          console.error(resolved.source === "env"
-            ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
-            : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (rig daemon stop && rig daemon start).`);
+          console.error(target
+            ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
+            : resolved.source === "env"
+              ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
+              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (rig daemon stop && rig daemon start).`);
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
         }
         if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
-          // OPENRIG_URL names the daemon this shell's commands reach, which reads its own machine's config.json: this
-          // command saved only the file named here, so it can't say that daemon applies it.
-          const target = readOpenRigUrl();
           console.error(target
-            ? `note: this saved '${key}' in ${store.configPath}; the daemon at ${target} (OPENRIG_URL) applies it within about a second only if that is the config.json it reads, so for a daemon on another machine, set it there. rig ps --resources shows the cadence it is using.`
+            ? `note: this saved '${key}' in ${store.configPath}; the daemon at ${target} (OPENRIG_URL) applies it within about a second only if that is the config.json it reads and its own environment doesn't set it, so for a daemon on another machine, set it there. rig ps --resources shows the cadence it is using.`
             : resolved.source === "env"
               ? `note: the running daemon applies '${key}' within about a second unless its own environment sets it, as this shell's does; rig ps --resources shows the cadence it is using.`
               : `note: the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
