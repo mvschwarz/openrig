@@ -29,7 +29,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
-import { nativeAskHoldsPrompt } from "../src/domain/runner-permissions.js";
+import { nativeAskHoldsPrompt, openStagedAsk, withdrawStagedSuccessorAsks } from "../src/domain/runner-permissions.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const require = createRequire(import.meta.url);
@@ -1440,5 +1440,86 @@ describe("routed recovery prompt context", () => {
       expect(submitted.body).toMatchObject({ ok: true, state: "not_asked" });
       expect(f.asks()).toHaveLength(0);
     }
+  });
+});
+
+// A runtime switch's staged successor (started beside the occupant, before the switch commits) hits its own permission
+// prompt. It asks the seat's person as the occupant would, and the answer reaches it through its own hook, until the
+// switch commits (its ask stays) or ends (its ask is withdrawn, naming the move).
+describe("a runtime switch's staged successor asks the seat's person", () => {
+  const STAGED = "22222222-2222-4222-8222-222222222222";
+  const STAGING = "openrig-switch-01staged";
+  /** A switch in progress on the seat, as the switch service records it, with the successor's reserved generation. */
+  const stage = (f: ReturnType<typeof fixture>, phase = "preparing") => f.db.prepare(`INSERT INTO seat_runtime_switches (id, node_id,
+    canonical_session, staging_session, predecessor_pane, predecessor_generation, successor_generation, from_runtime, to_runtime, phase,
+    reason, plan_json, deadline_at) VALUES (?, ?, ?, ?, '%1', ?, ?, 'claude-code', 'claude-code', ?, 'account move', '{}', ?)`)
+    .run("01STAGEDSWITCH", f.node.id, SEAT, STAGING, f.generation(), STAGED, phase, new Date(Date.now() + 600_000).toISOString());
+
+  it.each([
+    ["Allow once", "allow"],
+    ["Deny", "deny"],
+  ])("opens an ask for the same person, and their %s reaches the successor's hook", async (_label, optionId) => {
+    const f = fixture();
+    stage(f);
+    const submitted = await f.submit({ generation: STAGED });
+    expect(submitted).toMatchObject({ status: 200, body: { ok: true, askedOf: PERSON } });
+    const askId = askIdOf(submitted);
+    expect(f.queueRepo.getById(askId)).toMatchObject({ state: "pending", sourceSession: SEAT, destinationSession: PERSON });
+    expect(openStagedAsk(f.db, f.node.id, STAGED)).toMatchObject({ askId, askedOf: PERSON });
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(await f.answer(askId, { optionId })).toMatchObject({ status: 200 });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId, native: { answeredAs: "person", by: PERSON } });
+  });
+
+  it("is refused as before once its switch has ended, and when no switch names it", async () => {
+    const f = fixture();
+    expect(await f.submit({ generation: STAGED })).toMatchObject({ status: 409, body: { code: "stale_generation" } });
+    stage(f, "abandoned");
+    expect(await f.submit({ generation: STAGED })).toMatchObject({ status: 409, body: { code: "stale_generation" } });
+  });
+
+  it("leaves the occupant's ask and the successor's ask open beside each other", async () => {
+    const f = fixture();
+    stage(f);
+    const occupantAsk = askIdOf(await f.submit());
+    const successorAsk = askIdOf(await f.submit({ generation: STAGED }));
+    const laterOccupantAsk = askIdOf(await f.submit());
+    for (const askId of [occupantAsk, successorAsk, laterOccupantAsk]) {
+      expect(f.queueRepo.getById(askId)?.state).toBe("pending");
+      expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    }
+  });
+
+  it("keeps its ask answerable when the switch commits and it becomes the occupant", async () => {
+    const f = fixture();
+    stage(f, "confirmed");
+    const askId = askIdOf(await f.submit({ generation: STAGED }));
+    new SessionRegistry(f.db).registerSession(f.node.id, SEAT, "handover", STAGED);
+    f.db.prepare("UPDATE seat_runtime_switches SET phase = 'committed', committed_at = ? WHERE id = ?").run(new Date().toISOString(), "01STAGEDSWITCH");
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(await f.answer(askId, { optionId: "allow" })).toMatchObject({ status: 200 });
+    expect((await f.read(askId)).body).toMatchObject({ state: "answered", optionId: "allow" });
+  });
+
+  it("withdraws its ask when the switch ends before commit, naming the move", async () => {
+    const f = fixture();
+    stage(f);
+    const askId = askIdOf(await f.submit({ generation: STAGED }));
+    f.db.prepare("UPDATE seat_runtime_switches SET phase = 'abandoned' WHERE id = ?").run("01STAGEDSWITCH");
+    expect(withdrawStagedSuccessorAsks(f.db, f.queueRepo, f.node.id, STAGED, "Moving dev-impl@perm-rig to claude-code (switch 01STAGEDSWITCH) stopped: the successor didn't confirm.")).toBe(1);
+    expect(f.queueRepo.getById(askId)?.state).toBe("canceled");
+    expect(f.notes(askId).join("\n")).toContain("switch 01STAGEDSWITCH");
+    expect(f.notes(askId).join("\n")).toContain("an answer here would reach no one");
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn" });
+    expect(openStagedAsk(f.db, f.node.id, STAGED)).toBeNull();
+  });
+
+  it("with nobody to ask, asks no one and names the staging session where its prompt stays open", async () => {
+    const f = fixture({ owner: null });
+    stage(f);
+    const submitted = await f.submit({ generation: STAGED });
+    expect(submitted.body).toMatchObject({ ok: true, state: "not_asked" });
+    expect(String(submitted.body.reason)).toContain(`tmux session ${STAGING}`);
+    expect(f.asks()).toHaveLength(0);
   });
 });

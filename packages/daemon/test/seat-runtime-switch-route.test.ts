@@ -111,4 +111,26 @@ describe("the runtime switch routes", () => {
     expect((await read()).runtimeSwitch).toMatchObject({ id: "sw1", phase: "preparing", from: "codex", to: "claude-code", committed: false,
       deadlineAt: "2026-10-24T03:00:00.000Z" });
   });
+
+  // The staged successor's own permission question can wait on a person for about a day. The switch keeps waiting in the
+  // daemon; the call answers at once (202), naming the question and who has it, instead of blocking that long.
+  it("answers at once, naming the question, when the staged successor waits on a person; the switch goes on", async () => {
+    let finish!: (value: unknown) => void;
+    const run = vi.spyOn(SeatRuntimeSwitchService.prototype, "setRuntime").mockImplementation(async (input) => {
+      input.onWaitingForPerson?.({ switchId: "sw1", seat: SEAT, askId: "qitem-permission-ask", askedOf: "mike@external",
+        answerBy: "2026-12-11T18:00:00.000Z", stagingSession: "openrig-switch-sw1" });
+      return new Promise((resolve) => { finish = resolve; }) as never;
+    });
+    const res = await post(`set-runtime/${encodeURIComponent(SEAT)}`, { runtime: "claude-code", reason: "Select account" });
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ ok: true, waiting: true, switchId: "sw1", seat: { ref: SEAT },
+      ask: { id: "qitem-permission-ask", askedOf: "mike@external", answerBy: "2026-12-11T18:00:00.000Z" } });
+    expect(String(res.body.message)).toContain("held in mike@external's Needs you (qitem-permission-ask, answerable until 2026-12-11T18:00:00.000Z)");
+    expect(String(res.body.message)).toContain(`Follow it with rig seat status ${SEAT}.`);
+    expect(res.body).not.toHaveProperty("changed");
+    // The switch itself is still running in the daemon; it settles later on its own.
+    expect(run).toHaveBeenCalledTimes(1);
+    finish({ ok: false, code: "runtime_switch_failed", message: "settled later" });
+    run.mockRestore();
+  });
 });

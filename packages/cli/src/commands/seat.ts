@@ -1795,7 +1795,10 @@ The seat keeps its address, connections, queue rows and claims. Its successor
 starts on the target runtime beside the current occupant, reads a handover, and
 confirms it; only then does the seat move to it and the old runtime retire.
 Without a confirmation in time, nothing changes and the current occupant keeps
-the seat.
+the seat. If a Claude Code successor asks a permission question while it starts,
+the question goes to the seat's person in Needs you and the switch waits for it,
+until it's answered or its window ends. The command returns at once and names
+the question; follow the switch with rig seat status.
 
 Costs: a new conversation (history isn't converted, only the handover carries
 over); the seat's pane and scrollback change; the team file isn't rewritten (a
@@ -1915,6 +1918,11 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       const seatInfo = data["seat"] as { ref?: string } | undefined;
       const name = seatInfo?.ref ?? seat;
+      // The successor's own permission question is waiting on a person; the switch goes on in the daemon.
+      if (data["waiting"] === true) {
+        console.log(String(data["message"]));
+        return;
+      }
       if (data["changed"] === false) {
         console.log(`${name} already runs ${String(data["to"])}. Nothing changed.`);
         return;

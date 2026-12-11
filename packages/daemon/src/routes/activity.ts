@@ -19,7 +19,7 @@ import type { EventBus } from "../domain/event-bus.js";
 import type { StreamStore } from "../domain/stream-store.js";
 import { verifyStartupProof } from "../domain/startup-proof.js";
 import { ActivityGrantStore, grantGeneration, type ActivityGrant } from "../domain/activity-grants.js";
-import { RunnerPermissions, parseRunnerPermissionRequest, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
+import { RunnerPermissions, parseRunnerPermissionRequest, stagedSuccessorGeneration, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
 import { daemonStopping } from "../daemon-shutdown.js";
 import { RigRepository } from "../domain/rig-repository.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -1317,7 +1317,8 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
     } catch {
       return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
     }
-    if (!generation || generation !== current) {
+    // A runtime switch's staged successor asks the seat's person too, as the occupant does, until the switch commits or ends.
+    if (!generation || (generation !== current && stagedSuccessorGeneration(ctx.store.db, resolved.nodeId) !== generation)) {
       return c.json({ ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant; nothing was asked." }, 409);
     }
     seat = { nodeId: resolved.nodeId, sessionName: resolved.sessionName, generation };

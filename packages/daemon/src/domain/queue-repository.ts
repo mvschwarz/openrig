@@ -117,7 +117,7 @@ import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { parseSessionName, isHumanSeatSessionRef } from "./session-name.js";
 import { isEpisodeRelay, isIssuedConversationAddress, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, splitRoute } from "./return-route.js";
 import { isSelfRoutedAddress } from "./issued-conversation-address.js";
-import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, plainYesOrNo, runnerPermissionOrigin } from "./runner-permissions.js";
+import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, plainYesOrNo, runnerPermissionOrigin, stagedSuccessorGeneration } from "./runner-permissions.js";
 import { isHostPairingAsk } from "./hosts/pairing-ask.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { renderRelayedAnswers, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
@@ -4665,6 +4665,8 @@ export class QueueRepository {
    *  nor that it is stale: they are unknown. */
   runnerPermissionAuthority(origin: { nodeId: string; generation: string }): "current" | "replaced" | "absent" | "no-tenure" | "unreadable" {
     try {
+      // A runtime switch's staged successor holds the seat's asks with the occupant until the switch commits or ends.
+      if (stagedSuccessorGeneration(this.db, origin.nodeId) === origin.generation) return "current";
       const tenure = new SessionRegistry(this.db).currentOccupantTenure(origin.nodeId);
       if (tenure) return tenure.generationUuid === origin.generation ? "current" : "replaced";
       return this.db.prepare("SELECT 1 FROM nodes WHERE id = ?").get(origin.nodeId) ? "no-tenure" : "absent";

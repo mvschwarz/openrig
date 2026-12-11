@@ -10,7 +10,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { observeClaudePaneStartedAt } from "../domain/native-process-lineage.js";
 import { SeatStatusService } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
-import { SeatRuntimeSwitchService, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
+import { SeatRuntimeSwitchService, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { SeatSwitchClientService } from "../domain/seat-switch-client-service.js";
@@ -420,7 +420,12 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
   if (timeout !== undefined && (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 10 || timeout > 3600)) {
     return c.json({ ok: false, code: "invalid_runtime_settings", message: "confirmTimeoutSeconds must be a whole number from 10 to 3600." }, 400);
   }
-  const result = await runtimeSwitchService(c).setRuntime({
+  // The staged successor's own permission question can wait on a person for up to its answer window (about a day): the switch
+  // keeps waiting in the daemon, and this call answers at once, naming the question and who has it.
+  let announce: (waiting: RuntimeSwitchWaiting) => void = () => {};
+  const waitingOnPerson = new Promise<RuntimeSwitchWaiting>((resolve) => { announce = resolve; });
+  const run = runtimeSwitchService(c).setRuntime({
+    onWaitingForPerson: (waiting) => announce(waiting),
     seatRef: c.req.param("seatRef")!, runtime: fields.runtime ?? "", reason: fields.reason ?? "",
     requestedBy: transportSenderSession(c) ?? null, dryRun: body["dryRun"] === true,
     ...(fields.model ? { model: fields.model } : {}), ...(fields.effort ? { effort: fields.effort } : {}),
@@ -431,6 +436,19 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
     ...(fields.tokenFile !== undefined ? { accountToken: { label: fields.accountLabel ?? "selected-account", tokenFile: fields.tokenFile! } } : {}),
     ...(typeof timeout === "number" ? { confirmTimeoutMs: timeout * 1000 } : {}),
   });
+  const first = await Promise.race([run.then((result) => ({ result })), waitingOnPerson.then((waiting) => ({ waiting }))]);
+  if ("waiting" in first) {
+    const w = first.waiting;
+    // The switch goes on here; its outcome is recorded on the switch, shown by rig seat status.
+    run.catch((error: unknown) => console.warn(`[seat] runtime switch ${w.switchId} for ${w.seat} ended with an error: ${(error as Error).message}`));
+    return c.json({ ok: true, waiting: true, switchId: w.switchId, seat: { ref: w.seat }, to: fields.runtime,
+      ask: { id: w.askId, askedOf: w.askedOf, answerBy: w.answerBy },
+      message: `Waiting on a person: the ${fields.runtime} successor asked a permission question, held in ${w.askedOf}'s Needs you (${w.askId}`
+        + `${w.answerBy ? `, answerable until ${w.answerBy}` : ""}). The switch keeps waiting for it in the daemon. Once it's answered, the successor goes on, `
+        + `and the seat moves when it confirms. If it isn't answered in time, the switch stops and the current occupant keeps the seat. `
+        + `Follow it with rig seat status ${w.seat}.` }, 202);
+  }
+  const result = first.result;
   if (result.ok) return c.json(result, "recoveryPending" in result && result.recoveryPending ? 202 : 200);
   return c.json(result, (RUNTIME_SWITCH_STATUS[result.code] ?? 409) as 400);
 });
