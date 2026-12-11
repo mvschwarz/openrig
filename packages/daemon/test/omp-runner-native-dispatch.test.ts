@@ -5,11 +5,16 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import { OmpResumeAdapter } from "../src/adapters/omp-resume.js";
+import { startPiRecoveryServer } from "../src/adapters/pi-recovery-rpc.js";
+import { verifyPiRecovery } from "../src/adapters/pi-runtime-recovery.js";
 import { buildPiChildEnv, piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import { resolveRuntimeExecutable } from "../src/adapters/pi-runner.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { windowsPowerShell } from "../assets/plugins/openrig/hooks/scripts/windows-runtime.cjs";
+import { createFullTestDb } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -29,8 +34,11 @@ it.runIf(process.platform === "win32")("starts and resumes the OMP runner from a
     + `fs.writeFileSync(${JSON.stringify(observed)},JSON.stringify({node:process.execPath,args:a,launchPath:process.env.OPENRIG_LAUNCH_PATH}));`
     + `fs.writeFileSync(${JSON.stringify(seat.runnerStatePath)},JSON.stringify({ready:true,updatedAt:new Date().toISOString(),launchId:a[a.indexOf('--launch-id')+1],sessionFile:${JSON.stringify(sessionFile)}}));`);
   const commands: string[] = [];
+  let paneCommand = "omp";
   const tmux = {
     isNativeWindows: true,
+    hasSession: async () => true,
+    getPaneCommand: async () => paneCommand,
     capturePaneContent: async () => "",
     sendShellCommand: async (_target: string, command: string) => {
       commands.push(command);
@@ -65,6 +73,52 @@ it.runIf(process.platform === "win32")("starts and resumes the OMP runner from a
   expect(value(run.args, "--runtime")).toBe("omp");
   // Neither launch typed the POSIX `env … node` form into the PowerShell pane.
   for (const command of commands) expect(command.startsWith("& {\n")).toBe(true);
+  const binding = { tmuxSession: session, cwd } as NodeBinding;
+  expect(await adapter.checkReady(binding)).toEqual({ ready: true });
+  paneCommand = "PowerShell.EXE";
+  expect(await adapter.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+});
+
+it.runIf(process.platform === "win32")("proves a native OMP recovery through pane lineage and a loopback RPC", async () => {
+  const db = createFullTestDb();
+  const sessionRegistry = new SessionRegistry(db);
+  const rigs = new RigRepository(db);
+  const rig = rigs.createRig("native-recovery");
+  const node = rigs.addNode(rig.id, "worker", { runtime: "omp" });
+  const sessionName = "worker@native-recovery";
+  sessionRegistry.registerSession(node.id, sessionName);
+  const stateRoot = path.resolve("native-state");
+  const entryPath = path.join(stateRoot, "pi-runner.js");
+  const sessionFile = path.join(stateRoot, "history.jsonl");
+  const launchId = "native-recovery-fixture";
+  const startedAt = new Date().toISOString();
+  let calls = 0;
+  const server = await startPiRecoveryServer(launchId, async requested => {
+    calls++;
+    return { ok: true, sessionFile: requested, sessionId: "fixture-session" };
+  });
+  const tmux = { isNativeWindows: true, listPanes: async () => [{ id: "%1" }], getPanePid: async () => 10 } as unknown as TmuxAdapter;
+  try {
+    let runnerParent = 99;
+    const input = { db, sessionRegistry, tmux, nodeId: node.id, sessionName, expectedResumeToken: sessionFile,
+      resumeType: "omp_session_file", rotation: null, assertCurrent: () => true,
+      listProcesses: () => [
+        { pid: 10, ppid: 1, command: "powershell.exe", startedAt, platform: "win32" as const },
+        { pid: 20, ppid: runnerParent, command: "node.exe", startedAt, platform: "win32" as const,
+          argv: [process.execPath, entryPath, "--session-name", sessionName, "--state-root", stateRoot, "--launch-id", launchId, "--runtime", "omp"] },
+        { pid: 30, ppid: 20, command: "omp.exe", startedAt, platform: "win32" as const },
+      ] };
+    const adapter = { runtime: "omp" as const, stateRoot, entryPath,
+      readState: () => ({ ready: true, updatedAt: startedAt, sessionFile, launchId, recovery: { port: server.port, pid: 20, childPid: 30 } }) };
+    expect(await verifyPiRecovery(input, adapter)).toMatchObject({ ok: false, code: "runner_identity_mismatch" });
+    expect(calls).toBe(0);
+    runnerParent = 10;
+    expect(await verifyPiRecovery(input, adapter)).toMatchObject({ ok: true, evidence: { runner: { rpcConfirmed: true, identityConfirmed: true } } });
+    expect(calls).toBe(1);
+  } finally {
+    await server.close();
+    db.close();
+  }
 });
 
 it("resolves a Windows runtime name through PATHEXT to an executable spawn can start, never a script shim", () => {

@@ -38,6 +38,7 @@ import {
 } from "./pi-runner-protocol.js";
 
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
+const WINDOWS_SHELL_COMMANDS = new Set(["cmd", "powershell", "pwsh"]);
 
 export interface PiAdapterFsOps {
   readFile(path: string): string;
@@ -513,7 +514,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     // pane at the shell; READY scrollback and a stale ready sidecar do not
     // make a stopped seat ready).
     const paneCommand = (await this.tmux.getPaneCommand(binding.tmuxSession)) ?? "";
-    const atShell = SHELL_COMMANDS.has(paneCommand);
+    // psmux reports the PowerShell pane again after its native OMP child exits.
+    const atShell = SHELL_COMMANDS.has(paneCommand) || (this.runtime === "omp" && this.tmux.isNativeWindows
+      && WINDOWS_SHELL_COMMANDS.has(nodePath.win32.basename(paneCommand).toLowerCase().replace(/\.exe$/, "")));
     const state = this.readRunnerState(this.runnerLocation(binding).sessionName, this.runnerLocation(binding).stateRoot);
     if (state?.exited) {
       return { ready: false, reason: `${this.runtime}-runner exited (code ${state.exited.code ?? "unknown"})`, code: "runner_exited" };
