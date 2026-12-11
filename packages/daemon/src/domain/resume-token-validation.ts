@@ -38,6 +38,7 @@ const MAX_TOKEN_LEN = 200;
 // user@host parsing would matter (that ambiguity is why `rig file` excludes
 // it; this surface has no such parse).
 const SESSION_FILE_CHARSET_RE = /^[A-Za-z0-9._/@-]+$/;
+const WINDOWS_SESSION_FILE_CHARSET_RE = /^[\p{L}\p{N}\p{M} ._/@~\\'‘’‚‛(),+-]+$/u;
 const MAX_SESSION_FILE_LEN = 1024;
 const SESSION_FILE_SUFFIX = ".jsonl";
 
@@ -87,7 +88,9 @@ export function validateSessionFileFormat(rawToken: unknown, label = "Pi", optio
     return { ok: false, error: `${label} session-file token must not contain a '..' path segment.` };
   }
   if (windowsPath) {
-    if (/^[\\/]{2}[?.][\\/]/.test(token) || !/^[\p{L}\p{N}\p{M} ._/@~\\-]+$/u.test(token.replace(/^[A-Za-z]:/, ""))) {
+    const operand = token.replace(/^[A-Za-z]:/, "");
+    const checked = options.allowFormatCharacters ? operand.replace(/\p{Cf}/gu, "") : operand;
+    if (/^[\\/]{2}[?.][\\/]/.test(token) || !WINDOWS_SESSION_FILE_CHARSET_RE.test(checked)) {
       return { ok: false, error: `${label} session-file token contains disallowed characters or device/stream syntax; use an ordinary absolute Windows session-file path.` };
     }
   } else {

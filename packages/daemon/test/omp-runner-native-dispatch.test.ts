@@ -17,10 +17,11 @@ afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursiv
 // The pane is psmux's PowerShell: the launch is staged as a script it runs, so the fixture runs it the same way.
 it.runIf(process.platform === "win32")("starts and resumes the OMP runner from a native PowerShell pane with literal argv and the daemon's Node", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-native-dispatch-")); roots.push(root);
-  const cwd = path.join(root, "working '用户 & space"), stateRoot = path.join(root, "state"), session = "omp@native rig";
+  const cwd = path.join(root, "working '用户 & space"), stateRoot = path.join(root, "O’Neil (x86)+, state"), session = "omp@native rig";
   fs.mkdirSync(cwd);
   const seat = piSeatPaths(stateRoot, session);
-  const sessionFile = path.join(root, "owned session.jsonl");
+  fs.mkdirSync(stateRoot);
+  const sessionFile = path.join(stateRoot, "owned session.jsonl");
   fs.writeFileSync(sessionFile, "owned synthetic history");
   // Stands in for the runner entry: records what it was started with, then reports ready as the runner does.
   const entry = path.join(root, "runner entry.cjs"), observed = path.join(root, "observed.json");

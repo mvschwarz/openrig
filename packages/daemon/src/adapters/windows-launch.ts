@@ -28,7 +28,7 @@ export function parseLiteralLaunchWords(command: string): string[] {
 }
 
 export function powershellQuote(value: string): string {
-  return "'" + value.replace(/'/g, "''") + "'";
+  return "'" + value.replace(/['‘’‚‛]/g, "$&$&") + "'";
 }
 
 /** A script shim must encode its dynamic $args too: PowerShell 5's native
