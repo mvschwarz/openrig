@@ -900,6 +900,32 @@ describe("one item across push and pull: identity is the sending daemon and its 
       const ofA = await readBack(id);
       expect(ofA.status).toBe(200);
       expect(await ofA.json()).toMatchObject({ qitemId: B, senderQitemId: id, sideApplied: "seat" });
+      // Once the create under B has arrived, a reference qualified by the sender finds what its retry finds: the seat
+      // side's read-back of B confirms the new item, and a seat's reply and lineage naming B link to it. The relay side
+      // still meets the moved item, a reference to A still reaches B, and a read or a write by the local id B still
+      // means B.
+      const ofB = await readBack(B);
+      expect(ofB.status).toBe(200);
+      expect(await ofB.json()).toMatchObject({ qitemId: mine.qitemId, senderQitemId: B, body: "new work under B", sideApplied: "seat" });
+      const ofBRelay = await readBack(B, "relay");
+      expect(ofBRelay.status).toBe(404);
+      expect(await ofBRelay.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "moved-item", sideApplied: "relay" });
+      const reply = { destinationSession: "human-founder@external", humanIntent: "update", summary: "Status", evidenceRef: "/proof.md" };
+      const replyTo = async (rid: string, parent: string) => (await (await localCreate(rid, { "X-OpenRig-Session": seat },
+        { ...reply, sourceSession: seat, body: `a reply to ${parent}`, replyTo: parent, chainOfRecord: [parent] })).json()) as Created & { replyTo: string | null; chainOfRecord: string[] };
+      expect(await replyTo(`${id}-to-b`, B)).toMatchObject({ replyTo: mine.qitemId, chainOfRecord: [mine.qitemId] });
+      expect(await replyTo(`${id}-to-a`, id)).toMatchObject({ replyTo: B, chainOfRecord: [B] });
+      const read = await as("host-laptop", () => laptop.app.request(`/api/queue/${B}`, {}, LOCAL));
+      expect(await read.json()).toMatchObject({ qitemId: B, body: "local work" });
+      const write = await as("host-laptop", () => laptop.app.request(`/api/queue/${B}/update`, { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenRig-Session": seat }, body: JSON.stringify({ transitionNote: "a note on B" }) }, LOCAL));
+      expect(write.status).toBe(200);
+      expect(await write.json()).toMatchObject({ qitemId: B });
+      // With the new item gone, the read-back of B names it, so the create isn't sent again.
+      laptop.db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(mine.qitemId);
+      const gone = await readBack(B);
+      expect(gone.status).toBe(404);
+      expect(await gone.json()).toMatchObject({ error: "qitem_not_found", localQitemId: mine.qitemId, sideApplied: "seat" });
     });
 
     // A create that must keep its id (a late answer, found by it) can't move to a new one: under a seat's moved item's id
@@ -919,6 +945,27 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(await as("host-laptop", () => decidePush(laptop.db, B, { ...seat, keepsId: false }))).toMatchObject({ kind: "reassign" });
       expect(rows()).toBe(count);
       expect(laptop.repo.getById(B)?.body).toBe("local work");
+    });
+
+    // The seat side takes a seat receipt only under a known moved item's id. An item moved by a receipt from before this
+    // host told the two creates apart keeps its earlier answers, even with a seat receipt for its id beside it (a state
+    // this host doesn't write; made here directly).
+    it("a seat receipt beside an older unclassified moved item doesn't take the seat side: its read-back and a seat's reply answer as before", async () => {
+      const id = "qitem-self-moved-unkinded-seat-receipt";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const B = ((await (await local(id)).json()) as Created).qitemId;
+      unkindAll(id);
+      const C = "qitem-self-moved-unkinded-other";
+      await laptop.repo.create({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "other work", nudge: false, qitemId: C } as never);
+      laptop.db.prepare("INSERT INTO queue_pull_receipts (local_qitem_id, sender_entry, remote_qitem_id, digest, sender_host_id, accepted_at, create_kind) VALUES (?, '', ?, ?, 'host-laptop', '2026-12-11T00:00:00.000Z', 'seat')")
+        .run(C, B, LOCAL_CREATE_ORIGIN_DIGEST);
+      const res = await as("host-laptop", () => laptop.app.request(`/api/queue/by-sender/${B}?sender=host-laptop&side=seat`, {}, LOCAL));
+      expect(res.status).toBe(404);
+      expect(await res.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "unchecked", sideApplied: "seat" });
+      const reply = await localCreate(`${id}-r`, { "X-OpenRig-Session": "orch@rig-a" }, { destinationSession: "human-founder@external", humanIntent: "update",
+        summary: "Status", evidenceRef: "/proof.md", body: "a reply", replyTo: B, chainOfRecord: [B] });
+      expect(reply.status).toBe(201);
+      expect(await reply.json()).toMatchObject({ replyTo: B, chainOfRecord: [B] });
     });
 
     it("a relay's moved item answers a read-back of its new id from either side as a moved item, not as the other side's or an older record", async () => {
