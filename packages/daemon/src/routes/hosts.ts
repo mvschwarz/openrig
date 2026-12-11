@@ -67,6 +67,7 @@ import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/defau
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
+import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { broadcastTargetOf, broadcastTypingOff, relayedInputOf, relayedSeatCommandOf, sendIsTypingOff, typingOffReadBack, typingOffSendRefusal, withLeftOut } from "../domain/hosts/typing-off.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "../domain/hosts/host-headers.js";
@@ -875,8 +876,12 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       // The machine whose seats this input reaches. That machine's transport routes send a body naming another machine (`host`) on
       // to it, so this relay's choice for the named machine applies there, not this entry's; with no other machine named, it's
       // this entry. A seat command reaches this entry's seat.
+      // A `host` the dial-home machine resolves as itself (none or empty, "local", or its own id) is this entry: the same local
+      // rule that machine applies (resolvesToLocalHost), with its id as this registry knows it (the entry's id, or its recorded
+      // hostId). Only another machine is onward.
       const onward = !command && typeof asked.host === "string" ? asked.host.trim() : "";
-      const targetId = onward && onward !== hostId ? onward : hostId;
+      const itself = onward === hostId || resolvesToLocalHost(onward, entry.hostId ?? null);
+      const targetId = itself ? hostId : onward;
       // That machine as every other remote path reaches it (a dial-home machine by its projected address, pairing token and door's
       // pass), so the seat-name lookup goes the same way. Only a machine with a list here is checked.
       const via = hub.registryVia(() => loaded)();
