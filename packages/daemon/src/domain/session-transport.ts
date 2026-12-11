@@ -42,6 +42,7 @@ import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError } from "./ou
 import { declaredCapabilities, readSendOutcome, type WrittenFact } from "./connection-contract.js";
 import { DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
 import type Database from "better-sqlite3";
+import { reusedStatement } from "../db/reused-statement.js";
 import type { RigRepository } from "./rig-repository.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { claudeResumeRotation, codexResumeRotation, sessionCommunityHarnessSelect, type SessionRegistry } from "./session-registry.js";
@@ -2682,7 +2683,7 @@ export class SessionTransport {
     sessionName = physicalSessionName(this.db, sessionName);
     // One existing statement; P2 reads the binding columns it already joins plus the
     // same current-occupant subselect the delivery guard uses. No extra query.
-    const row = this.db.prepare(`
+    const row = reusedStatement(this.db, `
       SELECT
         n.runtime AS runtime,
         ${sessionCommunityHarnessSelect(this.db)} AS community_harness,
