@@ -330,6 +330,8 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
         return;
       }
 
+      // Include messages that arrive while discovering the daemon or resolving the rig.
+      const waitStartedAt = Date.now();
       const client = await getClient();
       if (!client) return;
 
@@ -350,7 +352,7 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
       let cursor = opts.after ?? "";
       if (!cursor) {
         const { encodeTime } = await import("ulid");
-        cursor = encodeTime(Date.now() - 1, 10) + "ZZZZZZZZZZZZZZZZ";
+        cursor = encodeTime(waitStartedAt - 1, 10) + "ZZZZZZZZZZZZZZZZ";
       }
 
       // Build filter params
