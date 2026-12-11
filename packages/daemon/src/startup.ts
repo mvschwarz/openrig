@@ -28,7 +28,7 @@ import { SeatDeliveryGuard, resolveExternalCliOccupant, resolveGuardTarget } fro
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { queueRecoveryOwnedAmong, queueRecoveryOwnsWake } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -2827,6 +2827,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const { loadHumanRegistry: loadHumanRegistryForDelivery } = await import("./domain/gateway/human-registry.js");
   void loadHumanRegistryForDelivery; // consumed inside the sessionTransport block below
 
+  // Attach before the sweep or ladder starts; both read the same current-occupant permission evidence.
+  queueRepoInstance.attachPermissionPromptReader(makePermissionPromptReader({ db,
+    getLatestHook: (sessionName, runtime) => agentActivityStore.getLatestForNode({ sessionName,
+      order: runtime === "claude-code" ? "source" : "arrival" }),
+    getPromptStart: (sessionName, generation) => agentActivityStore.findPermissionPromptStart({ sessionName, generation }),
+    getCodexPermissionState: (nodeId, raisedAt) => seatActivityService.codexPermissionState(nodeId, raisedAt),
+    getSeatState: nodeId => seatActivityService.getSeatState(nodeId),
+  }));
   const sessionTransport = deps.sessionTransport;
   let wakeRecovery: WakeRecovery = { start() {}, stop: async () => {} };
   if (sessionTransport) {

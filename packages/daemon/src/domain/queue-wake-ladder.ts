@@ -1536,36 +1536,6 @@ function gatewayOwnsEscalation(deps: WakeLadderDeps, row: QueueItem): boolean {
     || Boolean(deps.deliveryEngine?.hasAcceptedEscalation?.(row));
 }
 
-/** The seat's own claimed work (in progress, or pending with its claim kept), which waits on the answer to the seat's prompt.
- *  A row whose recovery another open row already holds (not a prompt alert) keeps that custody and isn't included. */
-function claimedWorkAt(deps: WakeLadderDeps, dest: string): QueueItem[] {
-  const ids = deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE destination_session = ? AND claimed_at IS NOT NULL
-    AND state IN ('in-progress', 'pending')`).all(dest) as Array<{ qitem_id: string }>;
-  const rows: QueueItem[] = [];
-  for (const { qitem_id } of ids) {
-    const row = deps.queueRepo.getById(qitem_id, { waiting: false });
-    if (!row) continue;
-    const recovery = findQueueRecovery(deps.db, qitem_id);
-    if (recovery && ["pending", "in-progress", "blocked"].includes(recovery.state)
-      && !deps.queueRepo.getById(recovery.qitemId, { waiting: false })?.tags?.includes(PROMPT_ALERT_TAG)) continue;
-    rows.push(row);
-  }
-  return rows;
-}
-
-/** A prompt alert retired because the seat's prompt read clear gives up its custody (`recovery-for:<id>`) of the work that
- *  seat itself holds (claimed and still open). That work waited on the person's answer; with the answer given, a stall after
- *  it is ordinary stuck work and gets the stuck sweep's finding. The alert's other rows keep its custody, as before. */
-function releaseClaimedWork(db: Database.Database, alertId: string, dest: string): void {
-  const alert = db.prepare("SELECT tags FROM queue_items WHERE qitem_id = ? AND json_valid(tags)").get(alertId) as { tags: string } | undefined;
-  if (!alert) return;
-  const tags = JSON.parse(alert.tags) as unknown[];
-  const held = db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ? AND destination_session = ? AND claimed_at IS NOT NULL
-    AND state IN ('in-progress', 'pending')`);
-  const kept = tags.filter(tag => !(typeof tag === "string" && tag.startsWith("recovery-for:") && held.get(tag.slice("recovery-for:".length), dest)));
-  if (kept.length !== tags.length) db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(kept), alertId);
-}
-
 // The operator engine owns actual human delivery. Its non-nudged queue carrier
 // must still be locally admissible; cross-host source provenance is not a local destination.
 function humanAlertCarrier(deps: WakeLadderDeps, dest: string, source?: string, avoidSubject = false): string {
@@ -1740,10 +1710,7 @@ async function advancePromptRefusals(
       group.keys.push(key);
       group.permissionHook = key;
       group.other = true;
-      // The seat's own claimed work waits on the same answer. The alert carries it, so the stuck sweep leaves that work to the
-      // alert (shared recovery custody) while the prompt is open, rather than calling it stalled, and takes it back once the
-      // prompt reads clear and the alert retires.
-      for (const row of claimedWorkAt(deps, observation.destination)) if (!group.rows.has(row.qitemId)) group.rows.set(row.qitemId, row);
+
     }
   } catch { /* An unreadable hook is unknown; existing obligations keep their own evidence. */ }
 
@@ -1887,7 +1854,6 @@ async function advancePromptRefusals(
     if (cleared && aggregate.state !== "blocked") {
       await deps.queueRepo.update({ qitemId: qitem_id, actorSession: aggregate.sourceSession, state: "done",
         closureReason: "no-follow-on", transitionNote: PROMPT_RETIRED_NOTE });
-      releaseClaimedWork(deps.db, qitem_id, dest);
     }
   }
 

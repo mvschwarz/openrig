@@ -38,9 +38,12 @@ describe("a permission prompt is the person's to answer", () => {
 
   const prompt = (state: "blocked" | "clear") => () => [{ destination: SEAT, episode: "e1", state,
     observedAt: new Date().toISOString(), evidenceRef: "permission hook" }];
-  const ladder = (state: "blocked" | "clear") => runWakeLadderTick({ db, queueRepo: repo, resolveOrchestrator: () => LEAD,
+  const ladder = (state: "blocked" | "clear") => {
+    repo.attachPermissionPromptReader(prompt(state));
+    return runWakeLadderTick({ db, queueRepo: repo, resolveOrchestrator: () => LEAD,
     readPermissionPrompts: prompt(state), attemptWake: async () => "failed:inert", retryIntervalSeconds: 300, retryCap: 3,
     unconfirmedWindowMinutes: 30, swapGraceSeconds: 0, log: () => {} });
+  };
   const sweep = () => runStuckSweep({ db, queueRepo: repo, status: createStuckSweepStatus(), resolveOrchestrator: () => LEAD,
     unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false });
   const alerts = () => repo.list({ limit: 500 }).filter(r => (r.tags ?? []).includes(PROMPT_ALERT_TAG)
@@ -48,7 +51,7 @@ describe("a permission prompt is the person's to answer", () => {
   const sweepFindingsFor = (qitemId: string) => repo.list({ limit: 500 })
     .filter(r => (r.tags ?? []).includes(`stuck-sweep:stalled-after-claim:${qitemId}`));
 
-  it("its alert says it waits on the person and carries the seat's claimed work, which the sweep leaves to it", async () => {
+  it("its alert asks the person while current permission evidence keeps claimed work out of the sweep", async () => {
     const work = await claimedWork();
     await ladder("blocked");
     const [alert] = alerts();
@@ -58,9 +61,8 @@ describe("a permission prompt is the person's to answer", () => {
     expect(alert!.summary).toMatch(/^Waiting on the person: Seat dev-review@starter is waiting on the person at a permission prompt/);
     expect(alert!.body).toContain("WAITING ON THE PERSON (a permission prompt)");
     expect(alert!.body).toContain("Tell them what it asks; don't answer it for them.");
-    expect(alert!.body).toContain(`- ${work.qitemId}: `);
     expect(alert!.body).not.toContain("WAKE ESCALATION");
-    expect(alert!.tags).toContain(`recovery-for:${work.qitemId}`);
+    expect(repo.waitingView(work.qitemId)?.nextBackstop.mechanism).toBe("waiting on the person at a permission prompt");
 
     const result = await sweep();
     expect(result.findings.filter(f => f.qitemId === work.qitemId && f.action === "created")).toEqual([]);

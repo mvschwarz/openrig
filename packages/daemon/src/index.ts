@@ -28,7 +28,6 @@ import { seatEvidenceReader } from "./domain/seat-evidence.js";
 import { seatSignedOut } from "./domain/agent-activity-store.js";
 import {
   createWakeLadderStatus,
-  makePermissionPromptReader,
   makePromptKindReader,
   makePromptStateReader,
   resolveWakeRetryIntervalSeconds,
@@ -284,13 +283,7 @@ export function startWakeLadderScheduler(deps: {
           getSeatState: nodeId => deps.seatActivityService?.getSeatState(nodeId),
           getStructuralActivity: session => deps.seatStructuralActivityService?.getStructuralActivity(session) }),
       } : {}),
-      readPermissionPrompts: makePermissionPromptReader({ db,
-        getLatestHook: (sessionName, runtime) => deps.agentActivityStore?.getLatestForNode({ sessionName,
-          order: runtime === "claude-code" ? "source" : "arrival" }),
-        getPromptStart: (sessionName, generation) => deps.agentActivityStore?.findPermissionPromptStart?.({ sessionName, generation }),
-        getCodexPermissionState: (nodeId, raisedAt) => deps.seatActivityService?.codexPermissionState?.(nodeId, raisedAt),
-        getSeatState: (nodeId) => deps.seatActivityService?.getSeatState(nodeId),
-      }),
+      readPermissionPrompts: destination => queueRepo.readPermissionPrompts(destination),
       readPromptState: makePromptStateReader({
         db,
         getSeatState: (nodeId) => deps.seatActivityService?.getSeatState(nodeId),
