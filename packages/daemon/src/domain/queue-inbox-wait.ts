@@ -42,7 +42,8 @@ export function readInboxWork(repo: QueueRepository, seat: string, since: number
        ORDER BY q.ts_created, q.qitem_id`).all(...addresses) as Array<{ id: string }>;
     let ids = pending;
     if (since !== null) {
-      const changed = lastMeaningfulTransitionMany(db, pending.map(({ id }) => id));
+      // Folded stream observations change inbox work without counting as a seat's progress.
+      const changed = lastMeaningfulTransitionMany(db, pending.map(({ id }) => id), "inbox");
       ids = pending.filter(({ id }) => (changed.get(id)?.id ?? 0) > since);
     }
     // A row a transfer relinquished to another host stays pending here behind its fence, and a claim of it is refused

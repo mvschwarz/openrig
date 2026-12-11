@@ -4,6 +4,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { formatIntakeNote, streamIntakeQitemId, streamIntakeRecord, StreamIntakeCoordinator, STREAM_INTAKE_TAG } from "../src/domain/stream-intake.js";
+import { readInboxWork } from "../src/domain/queue-inbox-wait.js";
+import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import type { StreamItem } from "../src/domain/stream-store.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
@@ -191,10 +193,15 @@ describe("StreamIntakeCoordinator", () => {
       expect(rowBefore.priority).toBe("routine");
       expect(sends).toHaveLength(1);
 
+      const { cursor } = readInboxWork(queueRepo, "queue.worker", null);
+      const progress = lastMeaningfulTransition(db, rowBefore.qitemId);
       streamStore.emit({ sourceSession: "dev@s", body: "Urgent problem!", hintUrgency: "critical", hintDestination: "reviewer@kernel" });
       await new Promise((r) => setTimeout(r, 50));
       const rowAfter = queueRepo.getById(rowBefore.qitemId)!;
       expect(rowAfter.priority).toBe("urgent");
+      expect(readInboxWork(queueRepo, "queue.worker", cursor).items)
+        .toMatchObject([{ qitemId: rowBefore.qitemId, priority: "urgent" }]);
+      expect(lastMeaningfulTransition(db, rowBefore.qitemId)).toEqual(progress);
 
       // Verify re-wake was triggered with urgent admission
       expect(sends).toHaveLength(2);

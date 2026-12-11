@@ -23,8 +23,9 @@ export { reusedStatement };
 /** Keep both reads' meaning identical. Compare with the immediately preceding row, including fired wakes,
  * before excluding bookkeeping. The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
-function meaningfulTransitionPredicate(hasWakes: boolean): string {
+function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false): string {
   return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+    ${includeIntakeUpdates ? "OR (t.actor_session = 'daemon@kernel' AND t.qitem_id GLOB 'qitem-stream-intake-*' AND t.transition_note GLOB 'Stream observation added: *')" : ""}
     OR t.state IS NOT (SELECT p.state FROM queue_transitions p
       WHERE p.qitem_id = t.qitem_id AND p.transition_id < t.transition_id ORDER BY p.transition_id DESC LIMIT 1))
     ${hasWakes ? "AND NOT EXISTS (SELECT 1 FROM queue_transition_wakes w WHERE w.transition_id = t.transition_id AND w.phase = 'fired')" : ""}`;
@@ -59,7 +60,7 @@ export function lastInboxCheckInAt(db: Database.Database, session: string): stri
 
 /** lastMeaningfulTransition for many rows in one read: one indexed newest-first lookup per requested id.
  * Every requested id is a key of the result; an id without a meaningful transition maps to null. */
-export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[]): Map<string, { id: number; at: string } | null> {
+export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[], view: "progress" | "inbox" = "progress"): Map<string, { id: number; at: string } | null> {
   const unique = [...new Set(ids)];
   const out = new Map<string, { id: number; at: string } | null>(unique.map((id) => [id, null]));
   if (unique.length === 0) return out;
@@ -68,7 +69,7 @@ export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonl
   const rows = reusedStatement(db, `SELECT found.qitem_id, found.transition_id, found.ts
     FROM json_each(?) requested JOIN queue_transitions found ON found.transition_id = (
       SELECT t.transition_id FROM queue_transitions t
-      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes)}
+      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes, view === "inbox")}
       ORDER BY t.transition_id DESC LIMIT 1
     )`).all(JSON.stringify(unique)) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
   for (const row of rows) out.set(row.qitem_id, { id: row.transition_id, at: row.ts });
