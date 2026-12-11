@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { RigRepository } from "./rig-repository.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import type { RigSpecWatchdog } from "./types.js";
@@ -51,6 +51,16 @@ export function declaredWatchdogSpecYaml(decl: RigSpecWatchdog, rigName: string,
     message: decl.message,
     context: { declared_by: "rigspec", rig: rigName, declaration_id: decl.id, target_member: decl.target },
   });
+}
+
+/** The `pod.member` a declared job's spec names, or null when its spec doesn't. */
+function declaredTargetMember(specYaml: string): string | null {
+  try {
+    const member = (parseYaml(specYaml) as { context?: { target_member?: unknown } } | null)?.context?.target_member;
+    return typeof member === "string" ? member : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The canonical session a `pod.member` target has in a rig. */
@@ -181,19 +191,19 @@ export class DeclaredWatchdogs {
     return stopped;
   }
 
-  /** Archive, delete and `rig remove`: retire the rig's active and rig-down jobs (only those for `targetSession` when
-   *  given). A job a person stopped stays stopped. */
-  retireForRig(rigId: string, reason: DeclaredRetiredReason, targetSession?: string): void {
+  /** Archive, delete and `rig remove`: retire the rig's active and rig-down jobs (only those declared for `targetMember`
+   *  when given). A job a person stopped stays stopped. */
+  retireForRig(rigId: string, reason: DeclaredRetiredReason, targetMember?: string): void {
     for (const row of this.deps.jobsRepo.listDeclaredOwnedBy(rigId)) {
-      if (targetSession !== undefined && row.targetSession !== targetSession) continue;
+      if (targetMember !== undefined && declaredTargetMember(row.specYaml) !== targetMember) continue;
       if (row.state === "active" || row.terminalReason === RIG_DOWN_STOP_REASON) this.deps.jobsRepo.markTerminal(row.jobId, reason);
     }
   }
 
-  /** `rig remove`: retire the rig's jobs that target the removed member. Only a `pod.member` can be a target. */
-  retireForMember(rigId: string, rigName: string, logicalId: string): void {
-    if (!logicalId.includes(".")) return;
-    this.retireForRig(rigId, "member removed", declaredTargetSession(logicalId, rigName));
+  /** `rig remove`: retire the rig's jobs declared for the removed member. Matched on the member, not the session name:
+   *  `a-b.c` and `a.b-c` share a session name. */
+  retireForMember(rigId: string, logicalId: string): void {
+    this.retireForRig(rigId, "member removed", logicalId);
   }
 
   /** The launch warning for each declaration whose target did not start: its job stays unregistered until it does. */

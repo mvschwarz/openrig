@@ -520,6 +520,30 @@ describe("declared watchdog jobs (#4398)", () => {
     expect(jobs.getByIdOrThrow(byHand.jobId)).toEqual(byHand);
   });
 
+  it("removing a member keeps the jobs of another member that derives the same session name", async () => {
+    const { db, deps } = await startDaemon(path.join(scratch, "member-remove-collision.sqlite"));
+    const rig = rigOver(db, deps);
+    const jobs = new WatchdogJobsRepository(db);
+    const member = (id: string) => ({ id, agent_ref: "local:agents/worker", profile: "default", runtime: "codex", cwd: "." });
+    // ops.worker-x and ops-worker.x both derive ops-worker-x@ops-rig, which the schema only warns about
+    const a = await rig.up(stringifyYaml({
+      version: "0.2", name: "ops-rig",
+      pods: [
+        { id: "ops", label: "Ops", members: [member("optimiser"), member("worker-x")], edges: [] },
+        { id: "ops-worker", label: "Ops worker", members: [member("x")], edges: [] },
+      ],
+      edges: [],
+      watchdogs: [{ ...REVIEW, target: "ops-worker.x" }],
+    }));
+    // ops-worker.x took the session; ops.worker-x never started
+    expect(a.warnings).not.toContainEqual(expect.stringContaining("not registered"));
+    const review = declaredJobs(db)[0]!;
+    expect(review).toMatchObject({ state: "active", targetSession: "ops-worker-x@ops-rig" });
+
+    expect(await rig.lifecycle.removeNode(a.rigId, "ops.worker-x")).toMatchObject({ ok: true });
+    expect(jobs.getByIdOrThrow(review.jobId)).toEqual(review);
+  });
+
   it("an exported spec makes a fresh rig with its own job for its own member, which wakes it on its interval", async () => {
     const { db, deps } = await startDaemon(path.join(scratch, "round-trip.sqlite"));
     const rig = rigOver(db, deps);
