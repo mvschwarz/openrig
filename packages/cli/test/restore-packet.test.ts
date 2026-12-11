@@ -97,15 +97,15 @@ describe("M2 restore-packet schema-validator", () => {
     delete (summary as Record<string, unknown>)["source_session_id"];
     const result = validateRestoreSummary(summary);
     expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => /source_session_id|required/.test(e.field) || /source_session_id|required/i.test(e.rule))).toBe(true);
+    expect(result.errors).toContainEqual(expect.objectContaining({ field: "source_session_id", value: "<undefined>" }));
   });
 
   it("rejects when source_runtime is not one of the enum values", () => {
     const summary = validSummary();
-    summary["source_runtime"] = "bash";
+    summary["source_runtime"] = "ba\nsh";
     const result = validateRestoreSummary(summary);
     expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => /source_runtime/.test(e.field))).toBe(true);
+    expect(result.errors).toContainEqual(expect.objectContaining({ field: "source_runtime", value: "ba\\nsh" }));
   });
 
   it("rejects when source_cwd is not absolute", () => {
@@ -162,7 +162,7 @@ describe("M2 restore-packet schema-validator", () => {
     (summary as Record<string, unknown>)["new_field"] = "leaked";
     const result = validateRestoreSummary(summary);
     expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => /new_field|additional/.test(e.field) || /additional/i.test(e.rule))).toBe(true);
+    expect(result.errors).toContainEqual(expect.objectContaining({ field: "new_field", value: "leaked" }));
   });
 
   it("accepts a summary with optional full_transcript present", () => {
