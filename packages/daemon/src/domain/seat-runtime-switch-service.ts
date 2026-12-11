@@ -77,6 +77,10 @@ export function runtimeSwitchOwnStepRules(seatRef: string, switchId: string): st
  */
 
 export const RUNTIME_SWITCH_CONFIRM_TIMEOUT_MS_DEFAULT = 180_000;
+/** How long, from its start, a switch waits on its staged successor's permission question: the set-runtime route's own
+ *  ceiling for a confirmation window. The seat's messages and queue wakes are held while a switch runs, so a question nobody
+ *  answers mustn't hold them for its whole answer window. */
+export const RUNTIME_SWITCH_PERSON_WAIT_MAX_MS = 3_600_000;
 
 export interface SeatRuntimeSwitchDeps {
   db: Database.Database;
@@ -542,6 +546,7 @@ export class SeatRuntimeSwitchService {
     const row: Pick<SwitchRow, "id" | "staging_session"> = { id, staging_session: `openrig-switch-${id.toLowerCase()}` };
     const stamp = () => this.now().toISOString();
     const confirmTimeoutMs = ctx.input.confirmTimeoutMs ?? RUNTIME_SWITCH_CONFIRM_TIMEOUT_MS_DEFAULT;
+    const switchStartedMs = this.now().getTime();
     // An upper estimate a waiting send can quote: the successor's start and readiness, then its confirmation window.
     const deadlineAt = new Date(this.now().getTime() + (this.deps.readinessTimeoutMs ?? 60_000) + confirmTimeoutMs + 30_000).toISOString();
     db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane, predecessor_generation,
@@ -553,10 +558,11 @@ export class SeatRuntimeSwitchService {
     let stagedLimits: import("../adapters/tmux.js").SeatProcessLimitsNotice | undefined;
     const abandon = async (why: string): Promise<RuntimeSwitchRefusal> => {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_abandoned");
-      if (this.deps.queueRepo) withdrawStagedSuccessorAsks(db, this.deps.queueRepo, node.id, successorGeneration, `Moving ${ctx.seatRef} to ${target} (switch ${id}) stopped: ${why}`);
       const retired = await this.retireStaging(row.staging_session, node.id, "Uncommitted successor", target);
       db.prepare(`UPDATE seat_runtime_switches SET phase = 'abandoned', outcome = ?, attention = ?, updated_at = ? WHERE id = ? AND committed_at IS NULL`)
         .run(why, retired.ok ? null : `The staged successor couldn't be retired: ${retired.message}`, stamp(), id);
+      // After the switch reads abandoned, as recovery does: an ask the successor made while it was being retired is withdrawn too.
+      if (this.deps.queueRepo) withdrawStagedSuccessorAsks(db, this.deps.queueRepo, node.id, successorGeneration, `Moving ${ctx.seatRef} to ${target} (switch ${id}) stopped: ${why}`);
       tmux.finishLaunchBinding(row.staging_session);
       return { ...failed(`${why}${retired.ok ? "" : ` The staged successor couldn't be retired (${retired.message}); recover with rig seat set-runtime ${ctx.seatRef} --recover.`}`, retired.ok ? undefined : `Recovery is pending for ${ctx.seatRef}. Run rig seat set-runtime ${ctx.seatRef} --recover.`), switchId: id, ...(!retired.ok ? { recoveryPending: true } : {}),
         ...(stagedLimits ? { processLimits: stagedLimits } : {}) };
@@ -665,11 +671,12 @@ export class SeatRuntimeSwitchService {
     while (!confirmation) {
       const current = db.prepare("SELECT phase, confirmation_note, confirmed_at FROM seat_runtime_switches WHERE id = ?").get(id) as Pick<SwitchRow, "phase" | "confirmation_note" | "confirmed_at">;
       if (current.phase === "confirmed" && current.confirmation_note && current.confirmed_at) { confirmation = { note: current.confirmation_note, at: current.confirmed_at }; break; }
-      // The successor's own permission ask, waiting on a person: the switch waits for it too, until it's answered or its answer
-      // window ends, and then still gives the successor its usual time to confirm. The caller hears once which ask it waits on.
+      // The successor's own permission ask, waiting on a person: the switch waits for it too, until it's answered, its answer
+      // window ends or the switch has run an hour, and then still gives the successor its usual time to confirm. The caller
+      // hears once which ask it waits on.
       const ask = target === "claude-code" ? openStagedAsk(db, node.id, successorGeneration, this.now().getTime()) : null;
       if (ask) {
-        const until = this.now().getTime() + timeoutMs;
+        const until = Math.min(this.now().getTime() + timeoutMs, switchStartedMs + RUNTIME_SWITCH_PERSON_WAIT_MAX_MS);
         if (until > deadline) {
           deadline = until;
           db.prepare("UPDATE seat_runtime_switches SET deadline_at = ?, updated_at = ? WHERE id = ?").run(new Date(deadline + 30_000).toISOString(), stamp(), id);
@@ -692,8 +699,15 @@ export class SeatRuntimeSwitchService {
         const atPrompt = read?.reason === "permission_prompt" || read?.reason === "selection_prompt" ? ` It was waiting at a prompt that nobody answered, in tmux session `
           + `${row.staging_session}${read.evidence ? ` (${read.evidence})` : ""}, which belongs to this attempt. On another try, a prompt can be answered `
           + "while the switch waits, in that try's own openrig-switch-… session." : "";
-        const asked = askSeen ? ` Its permission question (${askSeen.askId}) went to ${askSeen.askedOf}'s Needs you and wasn't answered in time for it to carry on.` : "";
-        return abandon(`The ${target} successor didn't confirm the handover within ${Math.round(timeoutMs / 1000)} s, so it isn't shown able to carry on.${asked}${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
+        // Whether the person's question is still open says which it was: a question nobody answered, or a successor that
+        // didn't confirm after its question closed.
+        const askState = askSeen ? (db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(askSeen.askId) as { state: string } | undefined)?.state : undefined;
+        const unanswered = askState === "pending" || askState === "in-progress" || askState === "blocked";
+        const asked = !askSeen ? ""
+          : unanswered ? ` Its permission question (${askSeen.askId}) in ${askSeen.askedOf}'s Needs you wasn't answered while the switch waited (up to an hour from its start), so it's withdrawn.`
+          : ` Its permission question (${askSeen.askId}) in ${askSeen.askedOf}'s Needs you was closed, and the successor didn't confirm after that.`;
+        const within = askSeen ? "in time" : `within ${Math.round(timeoutMs / 1000)} s`;
+        return abandon(`The ${target} successor didn't confirm the handover ${within}, so it isn't shown able to carry on.${asked}${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
       }
       const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
       if (probe.state === "absent") return abandon(`The ${target} successor's session ended before it confirmed the handover.`);

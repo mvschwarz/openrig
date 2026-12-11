@@ -399,7 +399,8 @@ export function stagedSuccessor(db: Database.Database, nodeId: string): { genera
 }
 
 /** The staged successor's open native ask, newest first, while it's still in its answer window: who has it, and until when.
- *  A runtime switch waits on it rather than on its own deadline. Null when there's none, or it can't be read. */
+ *  A runtime switch waits on it rather than on its own deadline. An ask without a readable answer-by isn't waited on, so the
+ *  wait always has an end. Null when there's none, or it can't be read. */
 export function openStagedAsk(db: Database.Database, nodeId: string, generation: string, now = Date.now()):
   { askId: string; askedOf: string; answerBy: string | null } | null {
   try {
@@ -411,7 +412,7 @@ export function openStagedAsk(db: Database.Database, nodeId: string, generation:
       const tags = JSON.parse(row.tags ?? "[]") as unknown;
       if (!Array.isArray(tags) || !tags.includes(RUNNER_PERMISSION_TAG) || !tags.some((tag) => typeof tag === "string" && tag.startsWith(NATIVE_HOOK_TAG))) continue;
       const by = tags.find((tag): tag is string => typeof tag === "string" && tag.startsWith(ANSWER_BY_TAG))?.slice(ANSWER_BY_TAG.length) ?? null;
-      if (by && Number.isFinite(Date.parse(by)) && Date.parse(by) < now) continue;
+      if (!by || !Number.isFinite(Date.parse(by)) || Date.parse(by) < now) continue;
       return { askId: row.qitem_id, askedOf: row.destination_session, answerBy: by };
     }
   } catch { /* unreadable: no ask is known to wait */ }
@@ -1173,13 +1174,17 @@ export class RunnerPermissions {
 
   /** A relaunch makes every open ask from the seat's earlier generations stale, so none of them can still be answered.
    *  While a runtime switch waits, the occupant and its staged successor both hold the seat's asks: neither closes the
-   *  other's. */
+   *  other's. If the occupant's generation can't be read then, an ask closes only on the authority helper's positive
+   *  evidence that its generation was replaced or is absent; an occupant nobody can name keeps its asks answerable. */
   private withdrawEarlierGenerations(seat: RunnerPermissionSeat): void {
     const kept = new Set([seat.generation]);
     const staged = stagedSuccessorGeneration(this.deps.db, seat.nodeId);
+    let occupantUnknown = false;
     if (staged) {
       kept.add(staged);
-      try { const current = this.deps.currentGeneration(seat.nodeId); if (current) kept.add(current); } catch { /* unknown: only the asker's own */ }
+      let current: string | null;
+      try { current = this.deps.currentGeneration(seat.nodeId); } catch { current = null; }
+      if (current) kept.add(current); else occupantUnknown = true;
     }
     const open = this.deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state = 'pending'
       AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)`)
@@ -1187,7 +1192,12 @@ export class RunnerPermissions {
     for (const { qitem_id } of open) {
       const item = this.deps.queueRepo.getById(qitem_id);
       const origin = item ? runnerPermissionOrigin(item) : null;
-      if (item && origin && !kept.has(origin.generation)) this.close(item, STALE_NOTE, "relaunched: a later occupant holds this seat");
+      if (!item || !origin || kept.has(origin.generation)) continue;
+      if (occupantUnknown) {
+        const authority = this.deps.queueRepo.runnerPermissionAuthority(origin);
+        if (authority !== "replaced" && authority !== "absent") continue;
+      }
+      this.close(item, STALE_NOTE, "relaunched: a later occupant holds this seat");
     }
   }
 

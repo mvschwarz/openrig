@@ -420,7 +420,7 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
   if (timeout !== undefined && (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 10 || timeout > 3600)) {
     return c.json({ ok: false, code: "invalid_runtime_settings", message: "confirmTimeoutSeconds must be a whole number from 10 to 3600." }, 400);
   }
-  // The staged successor's own permission question can wait on a person for up to its answer window (about a day): the switch
+  // The staged successor's own permission question can wait on a person for up to an hour from the switch's start: the switch
   // keeps waiting in the daemon, and this call answers at once, naming the question and who has it.
   let announce: (waiting: RuntimeSwitchWaiting) => void = () => {};
   const waitingOnPerson = new Promise<RuntimeSwitchWaiting>((resolve) => { announce = resolve; });
@@ -444,9 +444,9 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
     return c.json({ ok: true, waiting: true, switchId: w.switchId, seat: { ref: w.seat }, to: fields.runtime,
       ask: { id: w.askId, askedOf: w.askedOf, answerBy: w.answerBy },
       message: `Waiting on a person: the ${fields.runtime} successor asked a permission question, held in ${w.askedOf}'s Needs you (${w.askId}`
-        + `${w.answerBy ? `, answerable until ${w.answerBy}` : ""}). The switch keeps waiting for it in the daemon. Once it's answered, the successor goes on, `
-        + `and the seat moves when it confirms. If it isn't answered in time, the switch stops and the current occupant keeps the seat. `
-        + `Follow it with rig seat status ${w.seat}.` }, 202);
+        + `). The switch keeps waiting for it in the daemon, up to an hour from the switch's start, and until it ends, messages and queue wakes to `
+        + `${w.seat} are held, not typed. Once it's answered, the successor goes on, and the seat moves when it confirms. If it isn't answered `
+        + `within that hour, the switch stops, withdraws the question, and the current occupant keeps the seat. Follow it with rig seat status ${w.seat}.` }, 202);
   }
   const result = first.result;
   if (result.ok) return c.json(result, "recoveryPending" in result && result.recoveryPending ? 202 : 200);

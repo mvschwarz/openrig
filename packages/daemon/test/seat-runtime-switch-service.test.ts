@@ -1223,8 +1223,8 @@ profiles:
     expect(nodeRow().runtime).toBe("claude-code");
   });
 
-  // The staged successor's own permission question goes to the seat's person, and the switch
-  // waits for it, until it's answered or its answer window ends, rather than timing out at its confirmation deadline.
+  // The staged successor's own permission question goes to the seat's person, and the switch waits for it, until it's
+  // answered, its answer window ends or the switch has run an hour, rather than timing out at its confirmation deadline.
   const stagedAsk = async (generation: string, answerBy: number) => (await queueRepo.create({ sourceSession: SEAT, destinationSession: "lead@seat-rig",
     body: "Allow Bash(printf QA_PERMISSION_PROBE)?", nudge: false, tags: ["runner-permission", `permission-node:${nodeId}`,
       `permission-generation:${generation}`, "permission-native-hook:claude-code", `permission-answer-by:${new Date(answerBy).toISOString()}`] })).qitemId;
@@ -1268,13 +1268,58 @@ profiles:
       .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     const message = (result as { message: string }).message;
-    expect(message).toContain(`Its permission question (${askId}) went to lead@seat-rig's Needs you and wasn't answered in time for it to carry on.`);
+    expect(message).toContain(`Its permission question (${askId}) in lead@seat-rig's Needs you wasn't answered while the switch waited (up to an hour from its start), so it's withdrawn.`);
     // It waited past its own 3 s window, for the question's 8 s, and then the successor's usual 3 s.
     expect(clock - started).toBeGreaterThan(8_000);
     const switchRow = openSwitch()!;
     expect(switchRow).toMatchObject({ phase: "abandoned", committed_at: null });
     expect(queueRepo.getById(askId!)?.state).toBe("canceled");
     expect(queueRepo.listTransitions(askId!).map((t) => t.transitionNote ?? "").join("\n")).toContain(`(switch ${switchRow.id}) stopped:`);
+  });
+
+  // The seat's messages and queue wakes are held while it switches, so a question nobody answers holds the switch for at most
+  // an hour from its start, however long the question itself stays answerable.
+  it("a staged successor's unanswered question holds the switch at most an hour from its start, then it's withdrawn", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    let askId: string | null = null;
+    onSleep = async () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped() || askId) return;
+      askId = await stagedAsk(row.successor_generation, clock + 86_400_000);
+    };
+    const started = clock;
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 60_000 })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    expect((result as { message: string }).message).toContain(`Its permission question (${askId}) in lead@seat-rig's Needs you wasn't answered while the switch waited (up to an hour from its start), so it's withdrawn.`);
+    // An hour, give or take one poll: not the question's day.
+    expect(clock - started).toBeGreaterThanOrEqual(3_600_000);
+    expect(clock - started).toBeLessThan(3_600_000 + 180_000);
+    expect(openSwitch()).toMatchObject({ phase: "abandoned", committed_at: null });
+    expect(queueRepo.getById(askId!)?.state).toBe("canceled");
+  });
+
+  it("a staged successor that doesn't confirm after its question is answered isn't said to have gone unanswered", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    let askId: string | null = null, polls = 0;
+    onSleep = async () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped()) return;
+      polls++;
+      if (polls === 1) askId = await stagedAsk(row.successor_generation, clock + 3_600_000);
+      if (polls === 5) db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = ?").run(askId);
+    };
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    const message = (result as { message: string }).message;
+    expect(message).toContain(`Its permission question (${askId}) in lead@seat-rig's Needs you was closed, and the successor didn't confirm after that.`);
+    expect(message).not.toContain("wasn't answered");
+    expect(queueRepo.getById(askId!)?.state).toBe("done");
   });
 
   it("an explicit permission mode on a Claude account move still replaces the seat's own choice", async () => {

@@ -1490,6 +1490,19 @@ describe("a runtime switch's staged successor asks the seat's person", () => {
     }
   });
 
+  // When the seat's current generation can't be read, the successor's ask is no evidence that the occupant was replaced, so
+  // the occupant's ask stays open for the person to answer.
+  it("leaves the occupant's ask open when the successor asks while the seat's current generation is unknown", async () => {
+    const f = fixture();
+    stage(f);
+    const occupantAsk = askIdOf(await f.submit());
+    f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE node_id = ?").run(f.node.id);
+    const successorAsk = askIdOf(await f.submit({ generation: STAGED }));
+    expect(f.queueRepo.getById(occupantAsk)?.state).toBe("pending");
+    expect(f.notes(occupantAsk).join("\n")).not.toContain("relaunched");
+    expect(f.queueRepo.getById(successorAsk)?.state).toBe("pending");
+  });
+
   it("keeps its ask answerable when the switch commits and it becomes the occupant", async () => {
     const f = fixture();
     stage(f, "confirmed");

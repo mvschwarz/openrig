@@ -1797,8 +1797,9 @@ confirms it; only then does the seat move to it and the old runtime retire.
 Without a confirmation in time, nothing changes and the current occupant keeps
 the seat. If a Claude Code successor asks a permission question while it starts,
 the question goes to the seat's person in Needs you and the switch waits for it,
-until it's answered or its window ends. The command returns at once and names
-the question; follow the switch with rig seat status.
+up to an hour from the switch's start; until the switch ends, messages and queue
+wakes to the seat are held, not typed. The command returns at once and names the
+question; follow the switch with rig seat status.
 
 Costs: a new conversation (history isn't converted, only the handover carries
 over); the seat's pane and scrollback change; the team file isn't rewritten (a
