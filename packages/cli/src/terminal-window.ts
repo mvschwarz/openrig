@@ -239,7 +239,7 @@ async function openWindowsTerminalView(client: DaemonClient, view: string, deps:
   const viewport = Number.isSafeInteger(measured) && measured! > 0 ? `&viewportColumns=${measured}` : "";
   const preview = await client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr${viewport}`, { headers: terminalAuthHeaders() });
   if (preview.status >= 400 || !("composed" in preview.data)) return refused((preview.data as OpenViewResult).error ?? "Could not compose the requested view.");
-  const { composed, planId, remote } = preview.data;
+  const { composed, planId } = preview.data;
   if (expectedPlan !== undefined && expectedPlan !== planId) return failure("tmux", "The terminal view changed since preview. Refresh the preview before opening.");
   await assertLocalTmux(client, preview.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
   const server = readTmuxServerArgs(composed.localTmuxServer);
@@ -281,7 +281,7 @@ async function openWindowsTerminalView(client: DaemonClient, view: string, deps:
     return { ...failure("tmux", `Terminal window status is unknown. ${(error as Error).message} Inspect the desktop before retrying: ${recovery}`), windowAttempted: true, absent: composed.absent, degraded };
   }
   return {
-    provider: "tmux", ok: true, opened, ...(Array.isArray(remote) ? { remote } : {}), absent: composed.absent, degraded, pages: pages.length,
+    provider: "tmux", ok: true, opened, remote: [], absent: composed.absent, degraded, pages: pages.length,
     window: { app: "Windows Terminal", surface: "window-requested" },
     notes: ["Requested a new Windows Terminal window; each pane attaches to its seat's own session. Existing conversations were preserved.",
       "Check the new terminal shows the intended view; window creation alone is not visual confirmation."],

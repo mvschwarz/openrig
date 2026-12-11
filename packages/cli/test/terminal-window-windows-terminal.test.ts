@@ -16,7 +16,8 @@ function setup(composed: ReturnType<typeof composeView>, env: NodeJS.ProcessEnv 
     throw new Error(`unexpected ${file}`);
   });
   const deps = { platform: "win32", env, exists: () => false, exec, launch, sleep: async () => {}, id: () => "id", herdrConfig: () => "", columns: async () => 120 } as WindowDeps;
-  const get = vi.fn(async () => ({ status: 200, data: { planId: "plan", status: {}, tmux: { mode: "inherit" }, composed } }));
+  const remote = composed.opened.flatMap(({ seat, host }) => host ? [{ seat, host }] : []);
+  const get = vi.fn(async () => ({ status: 200, data: { planId: "plan", status: {}, tmux: { mode: "inherit" }, composed, remote } }));
   const client = { baseUrl: "http://127.0.0.1:7433", isLocalInstance: async () => true, get } as unknown as DaemonClient;
   return { deps, client, launch, get };
 }
@@ -66,12 +67,14 @@ describe("Windows Terminal view", () => {
   it("opens a tab per page and reports remote seats instead of attaching them", async () => {
     const composed = composeView("saved:pages", ["a", "b", "c"].map(seat => ({ seat, label: seat, tmuxSession: seat, host: null, readOnly: true, alive: true })),
       { resolveHost: () => null, panesPerPage: 2, localTmux: psmux, localTmuxServer: server });
-    composed.pages[1]!.push({ seat: "remote", label: "remote", paneCommand: "ssh -t host tmux", readOnly: true, host: "box" });
+    const remote = { seat: "remote", label: "remote", paneCommand: "ssh -t host tmux", readOnly: true, host: "box" };
+    composed.opened.push(remote);
+    composed.pages[1]!.push(remote);
     const { deps, client, launch } = setup(composed);
 
     const result = await openTerminalWindow(client, "saved:pages", "tmux", deps);
 
-    expect(result).toMatchObject({ ok: true, opened: ["a", "b", "c"], pages: 2, degraded: [{ seat: "remote", host: "box" }] });
+    expect(result).toMatchObject({ ok: true, opened: ["a", "b", "c"], remote: [], pages: 2, degraded: [{ seat: "remote", host: "box" }] });
     const steps = commands(launch.mock.calls[0]![1]);
     expect(steps.map(step => step.filter(word => ["new-tab", "split-pane", "focus-tab"].includes(word)))).toEqual([["new-tab"], ["split-pane"], ["new-tab"], ["focus-tab"]]);
     expect(steps.flat()).not.toContain("ssh");
