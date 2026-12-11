@@ -2341,6 +2341,8 @@ function openEscalationOwner(deps: WakeLadderDeps, dedupTag: string): string | n
   return row && (!knownPerson(deps, row.destinationSession) || gatewayOwnsEscalation(deps, row)) ? row.destinationSession : null;
 }
 
+const PERMISSION_PROMPT_GUIDANCE = "Only the person can answer it, at that seat's prompt or where they answer its questions. Tell them what it asks; don't answer it for them.";
+
 async function ensureEscalationRow(
   deps: WakeLadderDeps,
   dest: string,
@@ -2366,15 +2368,27 @@ async function ensureEscalationRow(
   if (existing) {
     const row = deps.queueRepo.getById(existing.qitem_id);
     const permissionHook = extraTags.some(t => t.startsWith(`${PROMPT_EPISODE_TAG}${dest}|permission-hook:`));
-    const publishPermissionGuidance = permissionHook && row && !row.summary?.startsWith("Waiting on the person: ");
-    if (row && (publishPermissionGuidance || permissionHook && evidenceRef && !row.evidenceRef))
-      await deps.queueRepo.update({ qitemId: row.qitemId, actorSession: row.sourceSession, state: row.state,
-        ...(permissionHook && evidenceRef && !row.evidenceRef ? { evidenceRef } : {}),
-        ...(publishPermissionGuidance ? { summary: `Waiting on the person: ${reason}` } : {}),
-        // Keep the original body and delivery receipt; the current guidance is visible in this alert's history too.
-        transitionNote: publishPermissionGuidance
-          ? `Permission prompt observed: ${reason}\nOnly the person can answer it, at that seat's prompt or where they answer its questions. Tell them what it asks; don't answer it for them.`
-          : "permission-hook evidence recorded" });
+    const publishPermissionGuidance = permissionHook && row && !row.body.includes(PERMISSION_PROMPT_GUIDANCE)
+      && !deps.queueRepo.transitionLog.listForQitem(row.qitemId).some(t => t.transitionNote?.includes(PERMISSION_PROMPT_GUIDANCE));
+    const addEvidence = permissionHook && evidenceRef && !row?.evidenceRef;
+    if (row && (publishPermissionGuidance || addEvidence)) {
+      // The owner keeps the park's timer and the claim's retained gate. This is metadata, not another state write.
+      const events = deps.db.transaction(() => {
+        const result = deps.queueRepo.updateWithinTransaction({ qitemId: row.qitemId, actorSession: LADDER_ACTOR,
+          ...(publishPermissionGuidance ? { summary: `Waiting on the person: ${reason}` } : {}),
+          transitionNote: publishPermissionGuidance
+            ? `Permission prompt observed: ${reason}\n${PERMISSION_PROMPT_GUIDANCE}`
+            : "permission-hook evidence recorded" });
+        if (addEvidence) {
+          deps.db.prepare("UPDATE queue_items SET evidence_ref = ? WHERE qitem_id = ?").run(evidenceRef, row.qitemId);
+          // This daemon-generated reference carries no writer's shared-root authority. Older fixtures predate that column.
+          if (deps.db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'evidence_ref_roots'").get())
+            deps.db.prepare("UPDATE queue_items SET evidence_ref_roots = NULL WHERE qitem_id = ?").run(row.qitemId);
+        }
+        return result.persistedEvents;
+      })();
+      deps.queueRepo.notifyCommitted(events);
+    }
     const localFeed = permissionHook && orch === "human@kernel" && row?.destinationSession === orch;
     if (row && !gatewayOwnsEscalation(deps, row) && (permissionHook && row.destinationSession === dest
         || knownPerson(deps, row.destinationSession) && !localFeed)) {
@@ -2405,7 +2419,7 @@ async function ensureEscalationRow(
     ? `WAITING ON THE PERSON (a permission prompt)\n` +
       `seat: ${dest}\n` +
       `reason: ${reason}\n` +
-      `Only the person can answer it, at that seat's prompt or where they answer its questions. Tell them what it asks; don't answer it for them.` +
+      `${PERMISSION_PROMPT_GUIDANCE}` +
       (members.length ? `\nwork waiting on the answer (${members.length}):\n${members.map((m) => `- ${m.row.qitemId}: ${m.row.summary ?? "outstanding work"}`).join("\n")}` : "") +
       (jobs.size ? `\nwatchdog reminders held at its prompt (${jobs.size}):\n${[...jobs.keys()].map(id => `- ${id}`).join("\n")}` : "") +
       (waiting.length ? `\nwork handed over with a return route, waiting on the answer (${waiting.length}):\n${waiting.map(w => `- ${w.qitemId}: ${w.summary ?? "routed work"}`).join("\n")}` : "") +

@@ -16,13 +16,13 @@ describe("roster rule path spelling", () => {
   });
 
   it("quotes both configured and resolved directory spellings", () => {
-    const base = mkdtempSync(join(tmpdir(), "roster-spellings-"));
+    const base = mkdtempSync(join(tmpdir(), "roster-spellings-(qa)-"));
     try {
       const target = join(base, "target[one]");
       const link = join(base, "link[one]");
       mkdirSync(target);
       symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
-      const escaped = (value: string) => value.replaceAll(sep, "/").replace(/[\\[\]]/g, "\\$&");
+      const escaped = (value: string) => value.replaceAll(sep, "/").replace(/[\\*?\[\]()!{}]/g, "\\$&");
       expect(teamRosterEditRules({ teamPermissionDefault: true }, link)).toEqual([
         `Edit(/${escaped(link)}/rosters/*.json)`,
         `Edit(/${escaped(realpathSync(link))}/rosters/*.json)`,

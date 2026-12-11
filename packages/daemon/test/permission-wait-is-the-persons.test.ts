@@ -5,6 +5,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
+import { QueueWakeRepository } from "../src/domain/queue-wake-repository.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { runWakeLadderTick, PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
 import { runStuckSweep, createStuckSweepStatus } from "../src/domain/queue-stuck-sweep.js";
@@ -85,6 +87,47 @@ describe("a permission prompt is the person's to answer", () => {
     await ladder("blocked");
     const next = repo.listTransitions(alert.qitemId);
     expect(next.filter(note => note.transitionNote?.includes("Tell them what it asks; don't answer it for them."))).toHaveLength(1);
+  });
+
+
+  it.each(["parked-external", "parked-row", "claimed"] as const)("guidance preserves an owner's %s gate and wake", async disposition => {
+    const alert = await repo.create({ sourceSession: LEAD, destinationSession: LEAD,
+      body: "Earlier choice alert body", summary: "A choice waits",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${SEAT}`], nudge: false });
+    const blocker = disposition === "parked-external" ? "external:person-answer"
+      : (await repo.create({ sourceSession: LEAD, destinationSession: LEAD, body: "Wait for the person's reply", nudge: false })).qitemId;
+    await repo.update({ qitemId: alert.qitemId, actorSession: LEAD, state: "blocked",
+      blockedOn: blocker, wakeAfterSeconds: 90, transitionNote: "Owner will revisit the prompt" });
+    const wakes = new QueueWakeRepository(db);
+    const jobs = new WatchdogJobsRepository(db);
+    if (disposition === "claimed") repo.claim({ qitemId: alert.qitemId, destinationSession: LEAD });
+    const before = repo.getById(alert.qitemId)!;
+    const wake = wakes.getStatus(alert.qitemId);
+    expect(wake?.ref).toBeTruthy();
+    const job = jobs.getById(wake!.ref);
+    const gate = repo.retainedClaimBlocker(alert.qitemId);
+    if (disposition === "claimed") expect(gate).toBe(blocker);
+    await ladder("blocked");
+    const after = repo.getById(alert.qitemId)!;
+    expect(after.summary).toMatch(/^Waiting on the person:/);
+    expect(after.evidenceRef).toBe("permission hook");
+    expect(after.state).toBe(before.state);
+    expect(after.blockedOn).toBe(before.blockedOn);
+    expect(wakes.getStatus(alert.qitemId)).toEqual(wake);
+    expect(jobs.getById(wake!.ref)).toEqual(job);
+    expect(repo.retainedClaimBlocker(alert.qitemId)).toBe(gate);
+  });
+
+  it("does not repeat permission guidance or undo the owner's later title", async () => {
+    const alert = await repo.create({ sourceSession: LEAD, destinationSession: LEAD,
+      body: "Earlier choice alert body", summary: "A choice waits",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${SEAT}`], nudge: false });
+    await ladder("blocked");
+    await repo.update({ qitemId: alert.qitemId, actorSession: LEAD, summary: "Person will answer after lunch" });
+    await ladder("blocked");
+    expect(repo.getById(alert.qitemId)!.summary).toBe("Person will answer after lunch");
+    expect(repo.listTransitions(alert.qitemId).filter(t => t.transitionNote?.includes("Tell them what it asks; don't answer it for them.")))
+      .toHaveLength(1);
   });
 
   it.each(["stalled-after-claim", "overdue-claim"] as const)("keeps an existing %s finding through a temporary permission wait", async kind => {
