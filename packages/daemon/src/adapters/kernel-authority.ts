@@ -1,3 +1,4 @@
+import { literalPath } from "../domain/managed-restore-read-access.js";
 import { validateClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, validateClaudeAutoMode } from "../domain/claude-auto-mode.js";
 import type { NodeBinding } from "../domain/runtime-adapter.js";
@@ -132,12 +133,24 @@ export function teamRosterEditRules(choice: Pick<LaunchChoice, "teamPermissionDe
   workspaceRoot: string | null | undefined): string[] {
   if (choice.kernelAuthority || !choice.teamPermissionDefault || choice.permissionMode
     || (choice.launchPosture && choice.launchPosture !== "floor")) return [];
-  const root = workspaceRoot?.trim();
+  // `//` anchors a Claude path rule at the filesystem root. The directory is literal; only the JSON suffix is a glob.
+  return rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`);
+}
+
+function rosterDirectories(root: string | null | undefined): string[] {
   if (!root || !path.isAbsolute(root)) return [];
   let real = root;
   try { real = realpathSync(root); } catch { /* not there yet: the configured spelling only */ }
-  // `//` anchors a Claude path rule at the filesystem root.
-  return [...new Set([root, real])].map(dir => `Edit(/${path.join(dir, "rosters")}/*.json)`);
+  return [...new Set([root, real])];
+}
+
+/** Exact automatic rules a captured launch may carry for this workspace. Reconcile them before applying the current
+ *  selection, including the earlier unescaped, trimmed spelling; unrelated authored rules are left alone. */
+export function replacedTeamRosterEditRules(workspaceRoot: string | null | undefined): string[] {
+  return [...new Set([
+    ...rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`),
+    ...rosterDirectories(workspaceRoot?.trim()).map(dir => `Edit(/${path.join(dir, "rosters")}/*.json)`),
+  ])];
 }
 
 /** Adds allow rules to the launch's one --settings value, beside any already there. Native deny and ask rules still win. */

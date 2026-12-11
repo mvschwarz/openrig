@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { resumedClaudeArguments } from "../src/domain/claude-continuation-launch.js";
+import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { shellWords } from "../src/adapters/shell-quote.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -56,4 +58,73 @@ describe("the team's roster file at launch", () => {
     await adapter.launchHarness(binding, { name });
     expect(allowOf(sent[0]!).some((rule) => rule.includes("/rosters/"))).toBe(false);
   });
+});
+
+describe("a continuation uses the selected roster allowance", () => {
+  it.each(["settings", "allowedTools", "allowed-tools"])("reconciles the previous automatic allowance in %s and preserves other rules", async form => {
+    const roster = "Edit(//fixture/workspace/rosters/*.json)";
+    const authored = "Read(//fixture/reference.md)";
+    const settings = { permissions: { allow: form === "settings" ? [roster, authored] : [authored],
+      ask: ["Edit(//fixture/manual.json)"], deny: ["Read(//fixture/private.txt)"] }, statusLine: { type: "command", command: "status" } };
+    const captured = ["--settings", JSON.stringify(settings), ...(form === "settings" ? [] : [`--${form}`, roster, "Read(//fixture/another.md)"])];
+    const { adapter, binding, typed } = launch({ teamPermissionDefault: false, launchPosture: "floor",
+      claudeExecutable: "/fixture/claude", claudeLaunch: { args: captured, warnings: [] } });
+    await adapter.launchHarness(binding, { name, resumeToken: token });
+    expect(typed).toHaveLength(1);
+    const args = shellWords(typed[0]!);
+    const current = JSON.parse(args[args.indexOf("--settings") + 1]!);
+    expect(current.permissions.allow).toContain(authored);
+    expect(current.permissions.allow).not.toContain(roster);
+    expect(args).not.toContain(roster);
+    expect(current.permissions.ask).toEqual(settings.permissions.ask);
+    expect(current.permissions.deny).toEqual(settings.permissions.deny);
+    expect(current.statusLine).toEqual(settings.statusLine);
+    if (form !== "settings") expect(args).toContain("Read(//fixture/another.md)");
+  });
+});
+
+it.each(["settings", "allowedTools"])("provider resume reconciles the automatic roster rule in %s", async form => {
+  const roster = "Edit(//fixture/workspace/rosters/*.json)";
+  const authored = "Read(//fixture/reference.md)";
+  const settings = { permissions: { allow: form === "settings" ? [roster, authored] : [authored] } };
+  const sent: string[][] = [];
+  const tmux = { sendShellCommand: vi.fn(async () => ({ ok: false as const, message: "inert boundary" })) } as unknown as TmuxAdapter;
+  const adapter = new ClaudeResumeAdapter(tmux, {
+    restoreReadPolicy: () => ({ workspaceRoot: "/fixture/workspace" }),
+    claudeManagedLaunch: { prepare: async () => ({ command: (args: readonly string[]) => { sent.push([...args]); return "claude"; },
+      assertCurrent: () => {}, configDir: "/fixture" }) } as never,
+  });
+  const args: Parameters<ClaudeResumeAdapter["resume"]> = [name, "claude_id", token, "/fixture/project", "floor"];
+  args[6] = "manual";
+  args[7] = "node";
+  args[11] = false;
+  args[16] = "/fixture/claude";
+  args[19] = { args: ["--settings", JSON.stringify(settings), ...(form === "settings" ? [] : ["--allowedTools", roster])], warnings: [] };
+  await adapter.resume(...args);
+  expect(sent).toHaveLength(1);
+  expect(allowOf(sent[0]!)).toContain(authored);
+  expect(allowOf(sent[0]!)).not.toContain(roster);
+  expect(sent[0]).not.toContain(roster);
+});
+
+it("keeps an explicitly authored current roster rule after reconciling captured automatic rules", () => {
+  const roster = "Edit(//fixture/workspace/rosters/*.json)";
+  const policy = { lists: { allow: [roster, "Read(//fixture/reference.md)"] }, hooks: [] };
+  const captured = { args: [`--settings=${JSON.stringify({ permissions: { allow: [roster] }, custom: "keep" })}`,
+    `--allowed-tools=${roster}`], warnings: [] };
+  const sent = resumedClaudeArguments(captured, [], token, undefined, undefined, undefined, undefined, policy, [], [roster]);
+  const settings = JSON.parse(sent.find(a => a.startsWith("--settings="))!.slice("--settings=".length));
+  expect(settings.permissions.allow).toEqual(policy.lists.allow);
+  expect(settings.custom).toBe("keep");
+  expect(sent).not.toContain(`--allowed-tools=${roster}`);
+});
+
+it("reapplies the eligible team's roster rule exactly once on repeated continuation", () => {
+  const roster = "Edit(//fixture/workspace/rosters/*.json)";
+  const original = { args: [`--allowedTools=${roster}`, "--model", "opus"], warnings: [] };
+  const sent = resumedClaudeArguments(original, [], token, undefined, undefined, undefined, undefined, undefined, [roster], [roster]);
+  expect(sent).toEqual(["--model", "opus", "--allowedTools", roster, "--resume", token]);
+  const continued = { args: sent.slice(0, -2), warnings: [] };
+  expect(resumedClaudeArguments(continued, [], token, undefined, undefined, undefined, undefined, undefined, [roster], [roster]))
+    .toEqual(sent);
 });

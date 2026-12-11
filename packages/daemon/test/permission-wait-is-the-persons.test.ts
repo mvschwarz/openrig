@@ -69,6 +69,60 @@ describe("a permission prompt is the person's to answer", () => {
     expect(sweepFindingsFor(work.qitemId)).toEqual([]);
   });
 
+  it.each(["pending", "in-progress", "blocked"] as const)("a permission prompt updates an existing %s alert without replacing its history", async state => {
+    const alert = await repo.create({ sourceSession: LEAD, destinationSession: LEAD,
+      body: "Earlier choice alert body", summary: "Wake escalation: a choice waits",
+      tags: [PROMPT_ALERT_TAG, `prompt-destination:${SEAT}`], nudge: false });
+    db.prepare("UPDATE queue_items SET state = ?, last_nudge_result = ? WHERE qitem_id = ?")
+      .run(state, "delivered:original-receipt", alert.qitemId);
+    await ladder("blocked");
+    const updated = repo.getById(alert.qitemId)!;
+    expect(updated.summary).toMatch(/^Waiting on the person:/);
+    expect(updated.body).toBe("Earlier choice alert body");
+    expect(updated.lastNudgeResult).toBe("delivered:original-receipt");
+    const notes = repo.listTransitions(alert.qitemId);
+    expect(notes.some(note => note.transitionNote?.includes("Tell them what it asks; don't answer it for them."))).toBe(true);
+    await ladder("blocked");
+    const next = repo.listTransitions(alert.qitemId);
+    expect(next.filter(note => note.transitionNote?.includes("Tell them what it asks; don't answer it for them."))).toHaveLength(1);
+  });
+
+  it.each(["stalled-after-claim", "overdue-claim"] as const)("keeps an existing %s finding through a temporary permission wait", async kind => {
+    needsInput = { count: 0, reason: null };
+    repo.attachPermissionPromptReader(prompt("clear"));
+    const work = await claimedWork();
+    db.prepare("UPDATE queue_items SET state = 'in-progress', closure_required_at = ? WHERE qitem_id = ?")
+      .run(kind === "overdue-claim" ? new Date(Date.now() - 30 * 60_000).toISOString() : null, work.qitemId);
+    // A recent heartbeat leaves only the deadline overdue, so the stall candidate does not replace it.
+    if (kind === "overdue-claim") db.prepare("UPDATE queue_items SET last_heartbeat = ? WHERE qitem_id = ?")
+      .run(new Date().toISOString(), work.qitemId);
+    const first = await sweep();
+    const created = first.findings.find(f => f.qitemId === work.qitemId && f.kind === kind && f.action === "created");
+    expect(created, JSON.stringify(first)).toBeDefined();
+    const id = created!.findingQitemId!;
+    const original = repo.getById(id)!;
+
+    needsInput = { count: 1, reason: "permission_prompt" };
+    repo.attachPermissionPromptReader(prompt("blocked"));
+    const held = await sweep();
+    expect(held.outcome).not.toBe("failed");
+    expect(repo.getById(id)?.state).toBe(original.state);
+    expect(held.findings.some(f => f.findingQitemId === id && f.action === "closed")).toBe(false);
+
+    needsInput = { count: 0, reason: null };
+    repo.attachPermissionPromptReader(prompt("clear"));
+    const resumed = await sweep();
+    expect(resumed.outcome).not.toBe("failed");
+    expect(repo.getById(id)?.state).toBe(original.state);
+    expect(repo.list({ limit: 500 }).filter(r => r.tags?.includes(`stuck-sweep:${kind}:${work.qitemId}`)))
+      .toHaveLength(1);
+
+    await repo.update({ qitemId: work.qitemId, actorSession: SEAT, state: "done", closureReason: "no-follow-on" });
+    repo.attachPermissionPromptReader(prompt("blocked"));
+    await sweep();
+    expect(repo.getById(id)?.state).toBe("done");
+  });
+
   it("once the prompt reads clear, the alert retires and the sweep takes the work back", async () => {
     const work = await claimedWork();
     await ladder("blocked");

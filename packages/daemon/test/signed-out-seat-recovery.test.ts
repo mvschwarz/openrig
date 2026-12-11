@@ -33,7 +33,7 @@ describe("stall recovery for a seat signed out of its provider", () => {
   }
   const sweep = (signedOut: (session: string) => boolean) => runStuckSweep({ db, queueRepo: repo, status: createStuckSweepStatus(),
     resolveOrchestrator: (s) => s === SEAT ? PARENT : null, unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false,
-    seatSignedOut: signedOut });
+    seatSignedOut: signedOut, resolveRecoveryAgentSeat: () => "recovery@team", resolveOperatorSeat: () => "operator@team" });
   const findingFor = (qitemId: string) => repo.list({ limit: 500 })
     .find(r => (r.tags ?? []).includes(`stuck-sweep:stalled-after-claim:${qitemId}`));
 
@@ -49,6 +49,23 @@ describe("stall recovery for a seat signed out of its provider", () => {
     const work = await stalledClaim();
     await sweep(() => { throw new Error("activity store unreadable"); });
     expect(findingFor(work.qitemId)?.destinationSession).toBe(SEAT);
+  });
+
+  it.each([
+    [[SEAT, PARENT], "recovery@team"],
+    [[SEAT, PARENT, "recovery@team"], "operator@team"],
+    [[SEAT, PARENT, "recovery@team", "operator@team"], "person@team"],
+    [[SEAT, PARENT, "recovery@team", "operator@team", "person@team"], SEAT],
+  ] as const)("skips confirmed signed-out recipients %j, choosing %s", async (unavailable, expected) => {
+    const work = await stalledClaim();
+    await sweep(s => (unavailable as readonly string[]).includes(s));
+    expect(findingFor(work.qitemId)?.destinationSession).toBe(expected);
+  });
+
+  it("keeps a parent whose sign-in state is unknown eligible", async () => {
+    const work = await stalledClaim();
+    await sweep(s => { if (s === PARENT) throw new Error("unreadable"); return s === SEAT; });
+    expect(findingFor(work.qitemId)?.destinationSession).toBe(PARENT);
   });
 
   it("reads signed out only from a current sign-in failure, and unknown otherwise", () => {

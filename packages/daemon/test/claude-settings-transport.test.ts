@@ -229,3 +229,22 @@ describe("Claude settings file transport", () => {
     expect(ownClaudeSettings(owned, context)).toBeUndefined();
   });
 });
+
+it.each([false, true])("reconciles an automatic roster allowance in the seat's staged settings (inline flag=%s)", inline => {
+  const context = seat();
+  const roster = "Edit(//fixture/workspace/rosters/*.json)";
+  const authored = "Read(//fixture/reference.md)";
+  const original = JSON.stringify({ custom: "x".repeat(70000), permissions: { allow: [roster, authored], ask: ["Edit(//fixture/manual.json)"] } });
+  const warnings: string[] = [];
+  const captured = transportClaudeSettings(inline ? [`--settings=${original}`] : ["--settings", original], context, warnings);
+  const oldFile = inline ? captured[0]!.slice(11) : captured[1]!;
+  expect(path.isAbsolute(oldFile)).toBe(true);
+  const resumed = resumedClaudeArguments({ args: captured, warnings }, [], "same", undefined, undefined, undefined, context,
+    undefined, [], [roster]);
+  const next = transportClaudeSettings(resumed, context, warnings, captured);
+  const newFile = inline ? next[0]!.slice(11) : next[1]!;
+  expect(JSON.parse(fs.readFileSync(newFile, "utf8"))).toEqual({ ...JSON.parse(original),
+    permissions: { allow: [authored], ask: ["Edit(//fixture/manual.json)"] } });
+  expect(fs.readFileSync(oldFile, "utf8")).toBe(original);
+  expect(warnings).toEqual([]);
+});

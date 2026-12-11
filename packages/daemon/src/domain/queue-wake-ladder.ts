@@ -2366,9 +2366,15 @@ async function ensureEscalationRow(
   if (existing) {
     const row = deps.queueRepo.getById(existing.qitem_id);
     const permissionHook = extraTags.some(t => t.startsWith(`${PROMPT_EPISODE_TAG}${dest}|permission-hook:`));
-    if (row && permissionHook && evidenceRef && !row.evidenceRef)
-      deps.queueRepo.update({ qitemId: row.qitemId, actorSession: row.sourceSession, state: row.state,
-        evidenceRef, transitionNote: "permission-hook evidence recorded" });
+    const publishPermissionGuidance = permissionHook && row && !row.summary?.startsWith("Waiting on the person: ");
+    if (row && (publishPermissionGuidance || permissionHook && evidenceRef && !row.evidenceRef))
+      await deps.queueRepo.update({ qitemId: row.qitemId, actorSession: row.sourceSession, state: row.state,
+        ...(permissionHook && evidenceRef && !row.evidenceRef ? { evidenceRef } : {}),
+        ...(publishPermissionGuidance ? { summary: `Waiting on the person: ${reason}` } : {}),
+        // Keep the original body and delivery receipt; the current guidance is visible in this alert's history too.
+        transitionNote: publishPermissionGuidance
+          ? `Permission prompt observed: ${reason}\nOnly the person can answer it, at that seat's prompt or where they answer its questions. Tell them what it asks; don't answer it for them.`
+          : "permission-hook evidence recorded" });
     const localFeed = permissionHook && orch === "human@kernel" && row?.destinationSession === orch;
     if (row && !gatewayOwnsEscalation(deps, row) && (permissionHook && row.destinationSession === dest
         || knownPerson(deps, row.destinationSession) && !localFeed)) {
