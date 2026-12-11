@@ -31,7 +31,7 @@ export function fileCommand(deps: FileCommandDeps = {}): Command {
   file
     .command("copy <src> <dst>")
     .description(
-      "Copy a file or a folder. A folder source copies the folder itself; dir/, dir/. or . copies its contents. <hostId>:<absolute-path> = remote (ssh registry entry); bare path = local; local files with a colon need the ./ prefix. Valid shapes: local→remote, remote→local, local→local. An existing destination is OVERWRITTEN — preview with --dry-run.",
+      "Copy a file or a folder. A folder source copies the folder itself; dir/, dir/. or . copies its contents. <hostId>:<absolute-path> = remote (ssh registry entry); bare path = local; drive and UNC paths are local on native Windows; other local colon names need the ./ prefix. Valid shapes: local→remote, remote→local, local→local. An existing destination is OVERWRITTEN — preview with --dry-run.",
     )
     .option("--dry-run", "Print the exact planned transfer (src, dst, host, files/bytes) and move nothing")
     .option("--json", "JSON output for agents")
@@ -72,9 +72,10 @@ IPv6 targets:
             bytesTransferred: result.bytesTransferred ?? null,
             filesTransferred: result.filesTransferred ?? null,
             exitCode: result.exitCode,
-            error: result.ok ? null : result.stderr.trim() || `rsync failed (${result.failedStep})`,
+            error: result.ok ? null : result.stderr.trim() || `file copy failed (${result.failedStep})`,
             hint: result.hint ?? null,
-            rsyncArgv: buildRsyncArgv(plan), // transparency for agents; the builder is closed
+            transport: result.transport ?? "rsync",
+            rsyncArgv: result.transport === "native-local" ? null : buildRsyncArgv(plan), // transparency for agents; the builder is closed
           }),
         );
         if (!result.ok) process.exitCode = 1;

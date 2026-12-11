@@ -45,6 +45,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { loadHostRegistry, resolveHost, type SshHostEntry } from "./../host-registry.js";
 import { looksLikePermissionGate } from "./../cross-host-executor.js";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./../openrig-compat.js";
+import { runNativeLocalCopy } from "./native-local-copy.js";
 
 // ── grammar ────────────────────────────────────────────────────────────────
 
@@ -71,6 +72,11 @@ export function parseFilePathArg(raw: string, isRegisteredHost: (id: string) => 
       ok: false,
       error: `path operand '${raw}' begins with '-' and could be mistaken for an option. If this is a real local file, address it with the ./ prefix (./${raw}).`,
     };
+  }
+  // Windows drive-relative, drive-absolute, UNC and backslash operands are local
+  // before a one-letter host qualifier can claim "C:".
+  if (process.platform === "win32" && (/^[A-Za-z]:/.test(raw) || raw.startsWith("\\") || raw.startsWith(".\\") || raw.startsWith("..\\"))) {
+    return { ok: true, arg: { kind: "local", path: raw } };
   }
   // Local-prefix escapes: these are ALWAYS local, colon or not (N18-1).
   if (raw.startsWith("/") || raw.startsWith("./") || raw.startsWith("../") || raw.startsWith("~")) {
@@ -100,7 +106,7 @@ export function parseFilePathArg(raw: string, isRegisteredHost: (id: string) => 
 
 function expandLocalTilde(p: string): string {
   if (p === "~") return os.homedir();
-  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return path.join(os.homedir(), p.slice(2));
   return p;
 }
 
@@ -113,7 +119,18 @@ export function checkLocalPath(raw: string): PathCheck {
   const home = os.homedir();
   const activeOpenRigHome = path.resolve(getOpenRigHome());
   const activeHostsRegistry = path.resolve(getDefaultOpenRigPath("hosts.yaml"));
-  if (resolved === activeHostsRegistry) {
+  // Windows paths are case-insensitive; spelling changes must not bypass the wall.
+  const comparable = (p: string) => {
+    if (process.platform !== "win32") return p;
+    // Extended-length spelling names the same filesystem location. Keep the
+    // original path for I/O, but compare the ordinary drive/UNC spelling.
+    const ordinary = /^\\\\\?\\UNC\\/i.test(p) ? "\\\\" + p.slice(8)
+      : /^\\\\\?\\[A-Za-z]:\\/.test(p) ? p.slice(4) : p;
+    return ordinary.toLowerCase();
+  };
+  const within = (candidate: string, root: string) => comparable(candidate) === comparable(root)
+    || comparable(candidate).startsWith(comparable(root.endsWith(path.sep) ? root : root + path.sep));
+  if (comparable(resolved) === comparable(activeHostsRegistry)) {
     return {
       ok: false,
       error: `refused: '${raw}' resolves to the active hosts registry (${activeHostsRegistry}) — the registry itself is not a copy source/target in v0. This is the FR-4 default-deny wall (live OpenRig state; extension requires a ruling).`,
@@ -121,7 +138,7 @@ export function checkLocalPath(raw: string): PathCheck {
   }
   for (const segment of DENIED_SEGMENTS) {
     const deniedRoot = path.join(home, segment);
-    if (resolved === deniedRoot || resolved.startsWith(deniedRoot + path.sep)) {
+    if (within(resolved, deniedRoot)) {
       return {
         ok: false,
         error: `refused: '${raw}' resolves into ${deniedRoot} — ${segment === ".openrig" ? "live OpenRig state (incl. the hosts registry) is not a copy source/target in v0 (crash-safety)" : "credential/agent-home directories are not copy sources/targets"}. This is the FR-4 default-deny wall (a short closed list; extension requires a ruling).`,
@@ -129,8 +146,8 @@ export function checkLocalPath(raw: string): PathCheck {
     }
   }
   if (
-    activeOpenRigHome !== path.join(home, ".openrig") &&
-    (resolved === activeOpenRigHome || resolved.startsWith(activeOpenRigHome + path.sep))
+    comparable(activeOpenRigHome) !== comparable(path.join(home, ".openrig")) &&
+    within(resolved, activeOpenRigHome)
   ) {
     return {
       ok: false,
@@ -138,7 +155,7 @@ export function checkLocalPath(raw: string): PathCheck {
     };
   }
   // Both dir/ and dir/. ask rsync to copy the contents of the directory.
-  const contentsOnly = raw.endsWith(path.sep) || path.basename(raw) === ".";
+  const contentsOnly = raw.endsWith(path.sep) || raw.endsWith("/") || path.basename(raw) === ".";
   const normalizedPath = contentsOnly && !resolved.endsWith(path.sep)
     ? resolved + path.sep : resolved;
   return { ok: true, normalizedPath };
@@ -290,7 +307,7 @@ export function buildRsyncArgv(plan: CopyPlan): string[] {
 
 // ── execution + classification ──────────────────────────────────────────────
 
-export type FileCopyFailedStep = "none" | "rsync-missing" | "permission-gate" | "ssh-unreachable" | "remote-command-failed";
+export type FileCopyFailedStep = "none" | "rsync-missing" | "permission-gate" | "ssh-unreachable" | "remote-command-failed" | "local-copy-failed";
 
 export interface FileCopyResult {
   ok: boolean;
@@ -302,6 +319,7 @@ export interface FileCopyResult {
   bytesTransferred?: number;
   filesTransferred?: number;
   hint?: string;
+  transport?: "rsync" | "native-local";
 }
 
 type SpawnFn = typeof nodeSpawn;
@@ -345,6 +363,10 @@ export function classifyRsyncResult(exitCode: number | null, stdout: string, std
 }
 
 export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn } = {}): Promise<FileCopyResult> {
+  // Native Windows has no rsync; a local-to-local copy needs no remote shell.
+  if (process.platform === "win32" && !deps.spawn && plan.src.kind === "local" && plan.dst.kind === "local") {
+    return runNativeLocalCopy(plan);
+  }
   const argv = buildRsyncArgv(plan);
   const spawn = deps.spawn ?? nodeSpawn;
   const child = spawn("rsync", argv, { stdio: ["ignore", "pipe", "pipe"] });
