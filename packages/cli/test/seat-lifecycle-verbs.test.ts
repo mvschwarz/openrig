@@ -835,6 +835,16 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
     const help = restart.helpInformation().replace(/\s+/g, " ");
     expect(help).toContain("Restart one Codex or Claude Code seat in place");
     expect(help).toContain("--restart-anyway Claude seats: restart even when the plan finds nothing to change");
+    // The restart history applies to both runtimes, so it's stated once for both, not under Codex alone.
+    let after = "";
+    restart.configureOutput({ writeOut: output => { after += output; } }).outputHelp();
+    const both = after.replace(/\s+/g, " ");
+    expect(both).toContain("Claude Code and Codex seats alike: a restart is refused with restart_in_progress");
+    expect(both).toContain("or when another restart ran while this request waited");
+    expect(both).toContain("is shown as staleRestart; it does not block a new restart.");
+    expect(both).toContain("lastRestart is the last restart that recorded a result, so it can be older than a staleRestart.");
+    expect(both).toContain("--plan can also refuse before it shows either, for example with resume_binding_unverified");
+    expect(both.indexOf("staleRestart")).toBeLessThan(both.indexOf("Codex seats: restarts so the seat"));
   });
 
   it("prints the --no-daemon launch evidence and a named startup gate's kind", async () => {

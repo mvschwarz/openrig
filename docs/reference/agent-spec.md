@@ -189,7 +189,7 @@ defaults:
 | `compaction_strategy` | string | `default-compaction` | `default-compaction`, `managed-compaction`, `handover`, `apprentice-handover`; deprecated aliases accepted with a validation advisory: `harness_native` → `default-compaction`, `pod_continuity` → `handover` (`custom_prompt` is explicitly rejected in v1). `managed-compaction` and `apprentice-handover` create their jobs only for `claude-code` seats; see [Codex compaction and sizing](agent-startup-guide.md#codex-compaction-and-sizing) |
 | `restore_policy` | string | `resume_if_possible` | `resume_if_possible`, `relaunch_fresh`, `checkpoint_only` |
 | `mechanic` | string | — | A canonical `seat@rig` session address; needed by `apprentice-handover` |
-| `keep_alive` | boolean | — (off) | `true` or `false`. When `true`, the daemon relaunches a seat using this agent if it falls while the daemon is running, and leaves it down if it was stopped on purpose. Absent means off. See [Keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive). |
+| `keep_alive` | boolean | — (off) | `true` or `false`. When `true`, the daemon relaunches a seat using this agent if it falls while the daemon is running, including when its agent exits to the shell (`/exit` too), and leaves it down if it was stopped with `rig seat stop` or `rig down`. Absent means off. See [Keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive). |
 
 ---
 

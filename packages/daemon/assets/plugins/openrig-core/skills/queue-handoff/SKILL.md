@@ -161,8 +161,11 @@ recipient.
   `--body-file <path>` for a body, or `--note-file <path>` for a transition
   note (`update`, `block`, `handoff`, `handoff-and-complete`); `-` reads
   stdin, for one of them at a time. `unclaim` and `fallback` take
-  `--reason-file`, and `rig send` takes `--text-file`. The shell never
-  parses text that arrives this way.
+  `--reason-file`, and `rig send` takes `--text-file`. `rig` reads that
+  text as it is; the shell doesn't parse it. The shell can still expand it
+  on the way into the file or pipe, so write it with your file tool, or a
+  heredoc with a quoted delimiter (`cat <<'EOF'`), not an unquoted heredoc
+  or an `echo` in double quotes.
 - **No raw backticks or `$(...)` in inline text.** Inside double quotes the
   shell treats them as command substitution: it **runs** the command
   before `rig` starts and passes on its output, so the result is more than

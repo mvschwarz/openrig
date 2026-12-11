@@ -9,8 +9,8 @@ applies-when: |
   the source that implements a command. Use command help for invocation details.
 siblings: [README.md, codemap.md]
 prerequisite-reads: [../reference/help.md]
-last-verified-against-source: 50b0168877a3d8cbce11de842f2b91e5309e68a8
-last-updated: 2026-12-07
+last-verified-against-source: 99c84f139c22a199f9381ebfcf7ca6d63ec389f1
+last-updated: 2026-12-11
 ---
 
 # CLI Reference — Registered Commands and Options
@@ -21,18 +21,20 @@ The inventory below comes from the actual Commander tree returned by
 [`createProgram()`](../../packages/cli/src/index.ts), not a grep of command
 strings or an installed CLI from a different commit.
 
-There are **94 top-level registrations**, **498 registered command objects**
+There are **96 top-level registrations**, **508 registered command objects**
 below `rig` (including groups and the hidden `restore apply` and `exec connector` commands), and
-**1,739 explicitly registered option objects**, including the root version
+**1,792 explicitly registered option objects**, including the root version
 option. Aliases do not add command objects; short and long spellings of one option do not add option
 objects. Commander-generated help is additional. These counts were taken from `createProgram()` at
-`50b01688`, not from a deployed release. The snapshot covers the `exec`, `environment`
+`99c84f13`, not from a deployed release. The snapshot covers the `exec`, `environment`
 and `network` families, the `roster` and `telemetry` rows, `host edit`, `host remove`,
 `terminal attach`, the `terminal open --all` and `terminal close --all` flags, the herdr-app
 provider's `terminal close` row and `--app-home` options, and `scope slice close --in-place`;
 since `e16972d7` it adds `queue wait`, `queue relay-answer`, `queue tag`, `queue export`,
 `queue import` and `queue staging`, `mcp token rotate`, `scope mission parent`, and the file
-forms (`--text-file`, `--body-file`, `--note-file`, `--reason-file`) beside their inline options.
+forms (`--text-file`, `--body-file`, `--note-file`, `--reason-file`) beside their inline options;
+since `50b01688` it adds `claude-context-collector`, the `compaction-packets` group, `host dial-home`
+and `seat move-work`.
 
 ## Reading this reference
 
@@ -324,7 +326,7 @@ runtime.
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig attach` | — | `--self` **required**<br>`--rig <rigId>` **required**<br>`--node <logicalId>`<br>`--pod <namespace>`<br>`--member <name>`<br>`--runtime <runtime>`<br>`--cwd <path>`<br>`--display-name <name>`<br>`--print-env`<br>`--json` |
+| `rig attach` | — | `--self` **required**<br>`--rig <rigId>` **required**<br>`--node <logicalId>`<br>`--pod <namespace>`<br>`--member <name>`<br>`--runtime <runtime>`<br>`--cwd <path>`<br>`--display-name <name>`<br>`--print-env`<br>`--shell <shell>` (`sh`, `powershell`)<br>`--json` |
 
 ### bind
 
@@ -390,9 +392,10 @@ terminal then closed is the stop's own result: the session count and any warning
 | `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
 | `rig host select <id>` | — | `--json` |
 | `rig host rename <name>` | — | `--json` |
-| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
+| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
 | `rig host remove <id>` | — | `--json` |
-| `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--json` |
+| `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--headers-file <path>`<br>`--json` |
+| `rig host dial-home [address]` | — | `--attempt <id>`<br>`--status`<br>`--remove`<br>`--headers-file <path>`<br>`--bearer <token>`<br>`--json` |
 | `rig host approve <request>` | — | `--bearer <token>`<br>`--json` |
 | `rig host deny <request>` | — | `--bearer <token>`<br>`--json` |
 | `rig host list` | `ls` | `--json` |
@@ -471,6 +474,12 @@ than an invalid command. `--json` keeps its single JSON result without these hin
 The host CLI tests execute the advertised command against an isolated config and cover
 registration, reserved names and JSON output; pairing responses are simulated, so they
 do not establish connectivity to a live peer.
+
+### claude-context-collector
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig claude-context-collector <context-output-path-or-dir> [provider-usage-dir]` | — | — |
 
 ### ps
 
@@ -563,7 +572,7 @@ for retry and waiting behavior, including the external client's need to check ag
 |---|---|---|
 | `rig stream` | — | — |
 | `rig stream emit` | — | `--source <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--hint-destination <session>`<br>`--hint-type <type>`<br>`--hint-urgency <urgency>`<br>`--hint-tags <tags>`<br>`--format <fmt>`<br>`--interrupt`<br>`--id <streamItemId>`<br>`--json` |
-| `rig stream list` | — | `--source <session>`<br>`--hint-destination <session>`<br>`--tag <tag>`<br>`--since <iso>`<br>`--until <iso>`<br>`--limit <n>`<br>`--after <sortKey>`<br>`--include-archived`<br>`--json` |
+| `rig stream list` | — | `--source <session>`<br>`--hint-destination <session>`<br>`--tag <tag>`<br>`--since <iso>`<br>`--until <iso>`<br>`--limit <n>`<br>`--after <sortKey>`<br>`--include-archived`<br>`--metadata-only`<br>`--json` |
 | `rig stream watch` | — | `--json` |
 | `rig stream show <streamItemId>` | — | `--json` |
 | `rig stream archive <streamItemId>` | — | `--json` |
@@ -625,7 +634,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue overdue` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
 | `rig queue undelivered` | — | `--rig <name>`<br>`-A, --all-rigs`<br>`--full`<br>`--limit <n>`<br>`--json` |
 | `rig queue pull` | — | `--host <id>` (repeatable)<br>`--json` |
-| `rig queue staged` | — | `--for <host>`<br>`--state <state>` (`awaiting-pull`, `accepted`, `all`)<br>`--limit <n>`<br>`--after <qitemId>`<br>`--json` |
+| `rig queue staged` | — | `--for <host>`<br>`--state <state>` (`awaiting-pull`, `accepted`, `all`)<br>`--limit <n>`<br>`--after <qitemId>`<br>`--push`<br>`--json` |
 | `rig queue staged-ack` | — | `--for <host>` **required**<br>`--sender <hostId>` **required**<br>`--json` |
 | `rig queue inbox-drop <destinationSession>` | — | `--sender <session>`<br>`--body <text>`<br>`--body-file <path>`<br>`--tags <tags>`<br>`--urgency <urgency>`<br>`--audit <pointer>`<br>`--id <inboxId>`<br>`--json` |
 | `rig queue inbox-absorb <inboxId>` | — | `--receiver <session>` **required**<br>`--json` |
@@ -1039,7 +1048,7 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig doctor` | — | `--json`<br>`--spec <path>` |
+| `rig doctor` | — | `--json`<br>`--community-harnesses`<br>`--spec <path>` |
 
 ### expand
 
@@ -1233,6 +1242,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
+| `rig compaction-packets` | — | — |
 | `rig compaction-packets preview` | — | `--limit <n>`<br>`--json` |
 | `rig compaction-packets apply` | — | `--limit <n>` **required**<br>`--json` |
 | `rig compaction-packets claim` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--occupant <occupant>` **required**<br>`--attempt <attemptId>`<br>`--json` |
@@ -1271,6 +1281,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat switch-client <seat>` | — | `--to-window <n>`<br>`--client <id>`<br>`--json` |
 | `rig seat clear-attention <session>` | — | `--reason <text>`<br>`--json` |
 | `rig seat set-terminal-policy <seat>` | — | `--preset <preset>` **required**<br>`--helper <addresses...>`<br>`--rig-default`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json`<br>`--peer-compaction <decision>`<br>`--peer-model <decision>`<br>`--self-compaction <decision>`<br>`--self-model <decision>`<br>`--openrig-compaction <decision>`<br>`--openrig-model <decision>` |
+| `rig seat move-work <source>` | — | `--to <destination>` **required**<br>`--dry-run`<br>`--plan <file>`<br>`--strict`<br>`--move-id <id>`<br>`--reason <text>`<br>`--operator <address>`<br>`--json` |
 | `rig seat set-permissions <seat>` | — | `--mode <mode>`<br>`--rules <file>`<br>`--auto-mode <file>`<br>`--clear-auto-mode`<br>`--codex-permissions <file>`<br>`--codex-profile <name>`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-effort <seat>` | — | `--effort <level>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-statusline-throttle <seat>` | — | `--seconds <n>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
@@ -1393,7 +1404,7 @@ reports launch intent, not the model actually used by the successor. Older daemo
 | `rig network sharing <network> [choice]` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |
-| `rig network request [binding-or-seat] <peer>` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>`<br>`--json` |
+| `rig network request [binding-or-seat] [peer]` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>` (excludes a peer; without it, a peer is required)<br>`--json` |
 
 ### startup-proof
 
