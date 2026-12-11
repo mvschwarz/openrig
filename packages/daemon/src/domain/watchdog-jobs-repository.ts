@@ -1169,6 +1169,13 @@ export class WatchdogJobsRepository {
     ).run(jobId, reason).changes > 0;
   }
 
+  /** Undo a `markTerminal(jobId, reason)`: put back the state and reason the job had, only while `reason` is still its own. */
+  restoreTerminal(jobId: string, reason: string, state: WatchdogJobState, terminalReason: string | null): boolean {
+    return this.db.prepare(
+      `UPDATE watchdog_jobs SET state = ?, terminal_reason = ? WHERE job_id = ? AND state = 'terminal' AND terminal_reason = ?`,
+    ).run(state, terminalReason, jobId, reason).changes > 0;
+  }
+
   markTerminal(jobId: string, reason: string): void {
     this.db
       .prepare(

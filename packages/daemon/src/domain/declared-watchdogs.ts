@@ -16,7 +16,7 @@ import type { WatchdogJob, WatchdogJobsRepository } from "./watchdog-jobs-reposi
 // - `rig down` stops the rig's active declared jobs with RIG_DOWN_STOP_REASON; only those resume.
 // - Archive and delete retire the rig's active and rig-down jobs (terminal, history kept); a later generation of the
 //   same rig name, or the unarchived rig, puts the same job back when its target starts. A person's stop is left as is.
-// - An apply retires the jobs of declarations the new spec no longer has.
+// - An apply retires the jobs of declarations the new spec no longer has; a rolled-back apply puts them back as they were.
 
 /** Who registers a declared job. `rig watchdog update` refuses the daemon's jobs, so they are edited through the spec. */
 export const DECLARED_WATCHDOG_REGISTRAR = "daemon@kernel";
@@ -29,6 +29,14 @@ export interface DeclaredWatchdogDeps {
   db: Database.Database;
   rigRepo: Pick<RigRepository, "getRig" | "getRigWatchdogs">;
   jobsRepo: WatchdogJobsRepository;
+}
+
+/** A job an apply retired, with the state and reason it had before. */
+export interface RetiredDeclaredJob {
+  jobId: string;
+  retiredReason: string;
+  state: WatchdogJob["state"];
+  terminalReason: string | null;
 }
 
 export type DeclaredEnsureOutcome = "registered" | "updated" | "unchanged" | "resumed" | "kept_stopped" | "replaced" | "revived";
@@ -138,17 +146,26 @@ export class DeclaredWatchdogs {
     })();
   }
 
-  /** At apply: retire the jobs of this rig name whose declaration the rig's list no longer has. */
-  retireUndeclared(rigId: string, rigName: string, declared: readonly RigSpecWatchdog[]): void {
+  /** At apply: retire the jobs of this rig name whose declaration the rig's list no longer has. Returns what it retired,
+   *  for `restoreRetired` if the apply is rolled back. */
+  retireUndeclared(rigId: string, rigName: string, declared: readonly RigSpecWatchdog[]): RetiredDeclaredJob[] {
     const ids = new Set(declared.map((decl) => decl.id));
+    const retired: RetiredDeclaredJob[] = [];
     for (const row of this.deps.jobsRepo.listDeclared(rigName)) {
       if (ids.has(row.declarationId ?? "")) continue;
       if (row.declaredRigId !== rigId && this.ownerIsLive(row.declaredRigId)) continue;
       // An archive or delete retirement would be put back by a later start; a removed declaration's never is.
       if (row.state === "terminal" && !(DECLARED_RETIRED_REASONS as readonly string[]).includes(row.terminalReason ?? "")) continue;
-      this.deps.jobsRepo.markTerminal(row.jobId,
-        `declaration "${row.declarationId}" removed from rig ${rigName}; was ${row.state}${row.terminalReason ? ` (${row.terminalReason})` : ""}`);
+      const reason = `declaration "${row.declarationId}" removed from rig ${rigName}; was ${row.state}${row.terminalReason ? ` (${row.terminalReason})` : ""}`;
+      this.deps.jobsRepo.markTerminal(row.jobId, reason);
+      retired.push({ jobId: row.jobId, retiredReason: reason, state: row.state, terminalReason: row.terminalReason });
     }
+    return retired;
+  }
+
+  /** A rolled-back apply: put each job `retireUndeclared` retired back as it was, unless something has changed it since. */
+  restoreRetired(retired: readonly RetiredDeclaredJob[]): void {
+    for (const job of retired) this.deps.jobsRepo.restoreTerminal(job.jobId, job.retiredReason, job.state, job.terminalReason);
   }
 
   /** `rig down`: stop the rig's active declared jobs, recording that the rig's lifecycle stopped them. */

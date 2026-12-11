@@ -380,6 +380,29 @@ describe("declared watchdog jobs (#4398)", () => {
     expect(declaredJobs(db)).toEqual([expect.objectContaining({ jobId: job!.jobId, state: "stopped", terminalReason: "operator_stopped" })]);
   });
 
+  it("a replacement that drops a declaration and fails prelaunch leaves the stopped job as it was", async () => {
+    const { db, deps } = await startDaemon(path.join(scratch, "replacement-rollback.sqlite"));
+    const rig = rigOver(db, deps);
+    const a = await rig.up(spec([REVIEW]));
+    const [job] = declaredJobs(db);
+    db.prepare("UPDATE watchdog_jobs SET last_evaluation_at = ?, last_fire_at = ? WHERE job_id = ?")
+      .run("2026-12-01T08:00:00.000Z", "2026-12-01T06:00:00.000Z", job!.jobId);
+    await rig.down(a.rigId);
+    new WatchdogJobsRepository(db).stop(job!.jobId);
+    const before = declaredJobs(db);
+    expect(before).toEqual([expect.objectContaining({ jobId: job!.jobId, state: "stopped", terminalReason: "operator_stopped" })]);
+
+    const outcome = await rig.inst.instantiate(spec(undefined), RIG_ROOT, {
+      prelaunchHook: async () => ({ ok: false, code: "service_boot_failed", message: "services refused" }),
+    });
+    expect(outcome).toMatchObject({ ok: false, code: "service_boot_failed" });
+    expect(rig.rigRepo.findUnarchivedRigsByName("ops-rig").map((r) => r.id)).toEqual([a.rigId]);
+    expect(declaredJobs(db)).toEqual(before);
+
+    expect(await rig.restoreSeat(a.rigId, a.optimiser, "ops-optimiser@ops-rig")).toBeNull();
+    expect(declaredJobs(db)).toEqual(before);
+  });
+
   it("two rigs share a declaration id without touching each other's job", async () => {
     const { db, deps } = await startDaemon(path.join(scratch, "two-rigs.sqlite"));
     const rig = rigOver(db, deps);
