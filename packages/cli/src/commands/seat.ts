@@ -1070,7 +1070,7 @@ identity remains unverified; a version number alone cannot clear it.
   // Thin CLI over the daemon's SeatLifecycleService; refusals print message +
   // guidance + match list exactly as the daemon named them.
   const runLifecycleVerb = async (
-    path: "set-terminal-policy" | "set-model" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
+    path: "set-terminal-policy" | "set-model" | "set-env" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
     seat: string,
     body: Record<string, unknown>,
     opts: { json?: boolean },
@@ -1454,6 +1454,56 @@ Examples:
         const to = data["to"] as number | null;
         const state = to === null ? "no throttle" : `at most once every ${to} s`;
         console.log(data["changed"] === false ? `Status line throttle for ${name} is already ${state}. No change recorded.` : `Status line throttle for ${name}: ${state}.`);
+        console.log(String(data["effect"]));
+      });
+    });
+
+  cmd
+    .command("set-env")
+    .argument("<seat>", "Canonical session name or logical seat ref")
+    .argument("[assignments...]", "KEY=VALUE to save; the value is everything after the first =")
+    .option("--unset <name>", "Remove a name from this seat's own env (repeatable); a value its rig declares applies again", (value: string, all: string[]) => [...all, value], [] as string[])
+    .requiredOption("--reason <text>", "Audit reason recorded on the node.env_changed event")
+    .option("--operator <address>", "Operator recorded on the audit event")
+    .option("--json", "JSON output for agents")
+    .description("Save one seat's launch environment for its next launch, restore or handover (audited); no restart")
+    .addHelpText("after", `
+Edits the seat's own env:, the member env: its rig spec declared, without a new
+launch: other names keep their values, its peers and its rig's env: are
+unchanged, and a seat value still wins over the rig's. Names and values follow
+the spec's env: rules. The values are written on the seat's launch command line,
+where local processes can read them, so never save a secret here. The seat's
+runtime home (CLAUDE_CONFIG_DIR, CODEX_HOME, PI_CODING_AGENT_DIR) isn't changed
+here; use rig seat record-runtime-home.
+
+The running process keeps the environment it started with. The seat gets the
+saved values at its next managed launch, restore or handover: rig seat launch
+<seat> --fresh --stop --reason <text> for this seat alone (a blank
+conversation), rig seat handover <seat> --source fork:<seat> or rebuild, or a
+restore of the whole rig (rig down, then rig up <rig> --existing). rig export
+carries the saved values; a rig made again from a spec file takes that spec's
+env: instead, so change the spec too to keep them there.
+Examples:
+  rig seat set-env dev-impl@my-rig CLAUDE_CODE_AUTO_COMPACT_WINDOW=180000 --reason "longer window"
+  rig seat set-env dev.impl --unset HTTPS_PROXY --reason "proxy retired" --json`)
+    .action(async (seat: string, assignments: string[], opts: { unset: string[]; reason: string; operator?: string; json?: boolean }) => {
+      if (assignments.length === 0 && opts.unset.length === 0) {
+        console.error("Pass at least one KEY=VALUE or --unset KEY.");
+        process.exitCode = 1;
+        return;
+      }
+      await runLifecycleVerb("set-env", seat, { set: assignments, unset: opts.unset, reason: opts.reason, operator: opts.operator }, opts, (data) => {
+        const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        const name = `${s?.logicalId}@${s?.rigName}`;
+        const listing = (env: Record<string, string>) => Object.keys(env).length === 0 ? "  (none)"
+          : Object.entries(env).map(([key, value]) => `  ${key}=${value}`).join("\n");
+        console.log(data["changed"] === false ? `Launch environment for ${name} already says that. No change recorded.` : `Launch environment for ${name} saved.`);
+        console.log(`This seat's own env:\n${listing(data["saved"] as Record<string, string>)}`);
+        console.log(`Its next launch gets (with its rig's env:):\n${listing(data["nextLaunch"] as Record<string, string>)}`);
+        const rigDefaults = data["rigDefaults"] as string[] | undefined;
+        if (rigDefaults?.length) console.log(`From the rig's env: now: ${rigDefaults.join(", ")}`);
+        const running = data["running"] === "yes" ? "running now" : data["running"] === "no" ? "not running now" : `running state unknown (${String(data["runningDetail"] ?? "probe failed")})`;
+        console.log(`Seat ${running}.`);
         console.log(String(data["effect"]));
       });
     });
@@ -2424,6 +2474,12 @@ each seat's recorded origin. Stopping ends that agent's session and any work in 
 check it first (rig capture <seat>) and stop only a seat you own or were asked to
 stop. rig seat launch <seat> --fresh --reason <text> starts
 a fresh occupant there; it does not resume the stopped conversation.
+To change only a setting such as the seat's model or launch environment, save
+it first (rig seat set-model, rig seat set-env) and choose how the seat takes it
+before you stop anything: rig seat handover <seat> --source fork:<seat> or
+rebuild carries its work into a successor, and a restore of the whole rig
+(rig down, then rig up <rig> --existing) resumes each conversation it can.
+Whether a stopped seat's conversation can still be resumed depends on its runtime.
 A community harness stop closes its managed pane; its native processes or compute
 may outlive it. Inspect their own lifecycle receipts.
 An intentionally stopped seat does not degrade an otherwise running rig.

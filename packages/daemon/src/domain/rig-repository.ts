@@ -1113,6 +1113,26 @@ export class RigRepository {
     return storedStatuslineThrottle(row?.statusline_throttle_seconds);
   }
 
+  /** #4273: a seat's own `env:` exactly as stored, read before an edit so nothing in it is dropped: `{}` when it declares
+   *  none (or no longer exists), "unreadable" when the stored value isn't a JSON object of string values, and undefined
+   *  without the column. */
+  readNodeEnv(nodeId: string): SeatEnv | "unreadable" | undefined {
+    if (!this.hasNodeColumn("env_json")) return undefined;
+    const row = this.db.prepare("SELECT env_json FROM nodes WHERE id = ?").get(nodeId) as { env_json: string | null } | undefined;
+    if (!row?.env_json) return {};
+    let value: unknown;
+    try { value = JSON.parse(row.env_json); } catch { return "unreadable"; }
+    if (value === null || typeof value !== "object" || Array.isArray(value)
+      || Object.values(value as Record<string, unknown>).some(entry => typeof entry !== "string")) return "unreadable";
+    return value as SeatEnv;
+  }
+
+  /** #4273: replace a seat's own `env:` (null when it declares none). Its launches, restores and handovers read it. */
+  setNodeEnv(nodeId: string, env: SeatEnv | null): boolean {
+    if (!this.hasNodeColumn("env_json")) return false;
+    return this.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(env ? JSON.stringify(env) : null, nodeId).changes > 0;
+  }
+
   /** #3871: persist or clear (null) a Claude seat's Remote Control choice. Its launches read it. */
   setNodeClaudeRemoteControl(nodeId: string, value: boolean | null): boolean {
     if (!this.hasNodeColumn("claude_remote_control")) {

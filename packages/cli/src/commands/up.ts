@@ -153,7 +153,7 @@ wait expires, check rig ps before deciding what to do next.
     .option("--yes", "Auto-approve trusted actions")
     .option("--timeout <seconds>", "Positive whole seconds to wait for the daemon's whole launch, restore or plan; timing out does not cancel it", String(LONG_RUNNING_UP_TIMEOUT_MS / 1000))
     .option("--cwd <path>", "Override launch working directory for all members for this run only")
-    .option("--env <KEY=VALUE>", "Set a launch environment variable on every seat for this run only; repeatable. Not saved: a later restore uses the spec's env: block. Values are visible to local processes, so never pass secrets", (v: string, all: string[]) => [...all, v], [] as string[])
+    .option("--env <KEY=VALUE>", "Set a launch environment variable on every seat for this run only; repeatable. Not saved: a later restore uses the saved env: (rig seat set-env changes a seat's). Values are visible to local processes, so never pass secrets", (v: string, all: string[]) => [...all, v], [] as string[])
     .option("--name <rig>", "Launch the spec as a rig with this name instead of its name: field; the rig keeps it for --existing, snapshots and restore. The spec file is not changed")
     .option("--target <root>", "Install target for a .rigbundle (default: current directory). A v2 bundle is materialized there and relative member cwds resolve against it; --cwd still overrides launch cwd")
     .option("--preset <name>", "For a GitHub bundle link, choose a declared configuration")
@@ -271,7 +271,7 @@ wait expires, check rig ps before deciding what to do next.
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
         if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
-          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps the rig's own env: block; to change it, edit env: in the spec and launch again.");
+          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:; to change one seat's for its next launch, restore or handover, run rig seat set-env <seat> KEY=VALUE --reason <text>.");
           process.exitCode = 1;
           return;
         }
@@ -446,7 +446,7 @@ wait expires, check rig ps before deciding what to do next.
       // A restore brings the rig back from its own spec, so there is no launch to apply --env to.
       const refuseEnvOnRestore = (): boolean => {
         if (!envOverrideBody) return false;
-        console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps the rig's own env: block; to change it, edit env: in the spec and launch again.");
+        console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:; to change one seat's for its next launch, restore or handover, run rig seat set-env <seat> KEY=VALUE --reason <text>.");
         process.exitCode = 1;
         return true;
       };

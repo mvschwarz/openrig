@@ -16,6 +16,8 @@ import type { CurrentModelReader } from "./model-divergence/current-model-reader
 import type Database from "better-sqlite3";
 import { clearStartupTextOverride, editSavedStartupText, inspectSavedStartupText, type StartupTextLayer } from "./seat-startup-text.js";
 import type { RigRepository } from "./rig-repository.js";
+import { parseSeatEnvAssignment, validateSeatEnvName, type SeatEnv } from "./seat-env.js";
+import { RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
@@ -235,6 +237,9 @@ export interface SeatRefusal {
     | "invalid_statusline_throttle"
     | "statusline_throttle_unsupported_runtime"
     | "statusline_throttle_unavailable"
+    | "missing_env"
+    | "invalid_env"
+    | "env_unavailable"
     /** #3253: an explicit fresh launch whose process limit can't be applied, refused before anything is stopped. */
     | ProcessLimitsCode
     | "runtime_home_unsupported"
@@ -330,6 +335,17 @@ export interface EffortReport {
 /** #3416 (3): the result of `rig seat set-statusline-throttle`. */
 export type SetStatuslineThrottleResult =
   | { ok: true; seat: SeatDescriptor; from: number | null; to: number | null; changed: boolean; effect: string }
+  | SeatRefusal;
+
+/** #4273: the result of `rig seat set-env`. `from` and `saved` are the seat's own `env:`; `rig` is its rig's; `nextLaunch`
+ *  is what its next managed launch, restore or handover gets from them (a one-off `rig up --env` aside). */
+export type SetEnvResult =
+  | {
+      ok: true; seat: SeatDescriptor; changed: boolean; from: SeatEnv; saved: SeatEnv; rig: SeatEnv; nextLaunch: SeatEnv;
+      /** Names removed from the seat that its rig still declares, so the rig's value applies again. */
+      rigDefaults?: string[];
+      running: "yes" | "no" | "unknown"; runningDetail?: string; effect: string;
+    }
   | SeatRefusal;
 
 export type SetEffortResult =
@@ -1017,6 +1033,76 @@ export class SeatLifecycleService {
       : `Saved: the seat's status line runs the context collector at most once every ${input.seconds} s`)
       + " from its next launch, resume or restore. The running process is unchanged; nothing was restarted.";
     return { ok: true, seat, from, to: input.seconds, changed, effect };
+  }
+
+  /** #4273: save values in (and remove names from) one seat's own launch environment, its member `env:`, for its next
+   *  managed launch, restore or handover. The edit merges into what's stored, so other names keep their values, and it
+   *  is written with an audited event in one transaction. It never restarts the seat or touches its peers. */
+  async setEnv(input: SeatSettingTarget & { assignments: readonly string[]; unset: readonly string[]; reason: string; operator?: string | null }): Promise<SetEnvResult> {
+    const required = this.requireReason(input.reason);
+    if (required) return required;
+    if (input.assignments.length === 0 && input.unset.length === 0) {
+      return { ok: false, code: "missing_env", message: "Name what to change: KEY=VALUE to save a value, --unset KEY to remove one, or both." };
+    }
+    const set: SeatEnv = {};
+    for (const assignment of input.assignments) {
+      const parsed = parseSeatEnvAssignment(assignment);
+      if (!parsed.ok) return { ok: false, code: "invalid_env", message: `${parsed.error}; nothing was saved.` };
+      if (parsed.name in set) return { ok: false, code: "invalid_env", message: `${parsed.name} is given more than once; nothing was saved.` };
+      set[parsed.name] = parsed.value;
+    }
+    const unset = [...new Set(input.unset)];
+    for (const name of unset) {
+      const nameError = validateSeatEnvName(name);
+      if (nameError) return { ok: false, code: "invalid_env", message: `--unset ${nameError}; nothing was saved.` };
+      if (name in set) return { ok: false, code: "invalid_env", message: `${name} is both set and unset; nothing was saved.` };
+    }
+    // The seat's runtime home has its own checked record, which restore, handover and rig seat status read.
+    const homeName = [...Object.keys(set), ...unset].find(name => (Object.values(RUNTIME_HOME_VAR) as string[]).includes(name));
+    if (homeName) {
+      return { ok: false, code: "invalid_env", message: `${homeName} is the seat's runtime home, which this command doesn't change; nothing was saved. Use rig seat record-runtime-home for an existing seat's home.` };
+    }
+    const resolved = this.resolveSettingTarget(input);
+    if ("code" in resolved) return resolved;
+    const seat = this.describe(resolved);
+
+    const write = this.db.transaction((): SeatRefusal | { from: SeatEnv; saved: SeatEnv; persisted: PersistedEvent | null } => {
+      const stored = this.rigRepo.readNodeEnv(seat.nodeId);
+      if (stored === undefined || stored === "unreadable") {
+        return { ok: false, code: "env_unavailable", message: stored === undefined
+          ? "This daemon's database has no saved launch environment for this seat (checked: nodes.env_json); nothing was saved."
+          : `The saved launch environment of seat "${this.settingTargetLabel(input)}" can't be read as NAME -> value; nothing was saved.` };
+      }
+      const next: SeatEnv = { ...stored, ...set };
+      for (const name of unset) delete next[name];
+      const setNames = Object.keys(set).filter(name => stored[name] !== set[name]);
+      const unsetNames = unset.filter(name => name in stored);
+      if (setNames.length === 0 && unsetNames.length === 0) return { from: stored, saved: stored, persisted: null };
+      if (!this.rigRepo.setNodeEnv(seat.nodeId, Object.keys(next).length > 0 ? next : null)) {
+        return { ok: false, code: "env_unavailable", message: `The launch environment of seat "${this.settingTargetLabel(input)}" was not saved (no node row was updated); nothing changed.` };
+      }
+      const persisted = this.eventBus.persistWithinTransaction({
+        type: "node.env_changed", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId,
+        set: setNames, unset: unsetNames, reason: input.reason.trim(), operator: input.operator ?? null,
+      });
+      return { from: stored, saved: next, persisted };
+    })();
+    if ("code" in write) return write;
+    const { from, saved, persisted } = write;
+    if (persisted) this.eventBus.notifySubscribers(persisted);
+    const changed = persisted !== null;
+    const rigEnv = this.rigRepo.getRigEnv(seat.rigId) ?? {};
+    const nextLaunch = this.rigRepo.getEffectiveSeatEnv(seat.nodeId);
+    const fromRig = unset.filter(name => name in rigEnv);
+    const running = await this.runningState(seat.nodeId);
+    const effect = `${changed ? "Saved" : "Already saved"} for the seat's next managed launch, restore or handover. `
+      + "The running process hasn't received it; nothing was restarted. "
+      + "A rig made again from a spec file takes that spec's env: instead; rig export carries the saved values.";
+    return {
+      ok: true, seat, changed, from, saved, rig: rigEnv, nextLaunch,
+      ...(fromRig.length > 0 ? { rigDefaults: fromRig } : {}),
+      running: running.state, ...(running.detail ? { runningDetail: running.detail } : {}), effect,
+    };
   }
 
   /** OPR.0.7.0.7 — requested, saved, emitted at launch and observed in the native session, each from
