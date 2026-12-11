@@ -736,7 +736,12 @@ export interface RestoreNodeResult {
   /** #3253: the seat was launched without its requested process limit (the request stays stored; a fresh launch
    *  applies it). */
   processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+  /** The model this launch was given for itself (`keepModel`) and launched the seat with, and the saved model it ran in
+   *  place of (null: none saved). The seat's saved model is unchanged. */
+  keptModel?: KeptModel;
 }
+
+export interface KeptModel { model: string; insteadOf: string | null }
 
 export type RestoreOutcome =
   | { ok: true; result: RestoreResult }

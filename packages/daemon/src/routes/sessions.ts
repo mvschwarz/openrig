@@ -364,16 +364,22 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
   if (!seat.ok) return c.json({ ok: false, code: seat.code, error: seat.error }, seat.code === "seat_ambiguous" ? 409 : 404);
   const node = rig.nodes.find((entry) => entry.logicalId === seat.logicalId)!;
 
-  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
+  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; keepModel?: unknown; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
   if (body.retryStartupFrom !== undefined) {
     const retry = body.retryStartupFrom;
-    if (body.snapshotId || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
-      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId." }, 400);
+    if (body.snapshotId || body.keepModel !== undefined || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
+      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId or keepModel." }, 400);
     }
     const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
     if (!instantiator) return c.json({ ok: false, code: "internal_error", message: "Pod instantiator unavailable" }, 500);
     const result = await instantiator.retryFirstStart(rigId, node.id, retry.member, retry.rigRoot);
     return c.json(result, result.ok ? 201 : processLimitsStatus(result.code) ?? (result.code === "failed" ? 500 : 409));
+  }
+
+  // A model the seat's original process ran, for this launch from that exact snapshot only.
+  const keepModel = typeof body.keepModel === "string" ? body.keepModel.trim() : undefined;
+  if (body.keepModel !== undefined && (!keepModel || body.snapshotId === undefined)) {
+    return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 
   if (node.podId || body.snapshotId !== undefined) {
@@ -390,7 +396,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }

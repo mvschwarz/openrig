@@ -85,17 +85,25 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
     .option("--seats <ids>", "Comma-separated logical IDs for subset launch")
     .option("--hold-reason <reason>", "Reason for holding non-target seats")
     .option("--snapshot-id <id>", "Use this exact restore-usable snapshot")
+    .option("--keep-model <model>", "With one seat and --snapshot-id: launch on this model (the one its original process ran) for this launch only; the seat's saved model is unchanged")
     .option("--retry-startup-from <member-file>", "Retry a stopped first start that failed during projection, using its original member fragment")
     .option("--rig-root <path>", "Original absolute source root for --retry-startup-from")
     .option("--plan", "Show restore selection and non-target effects without mutation; does not preview first start of a never-started materialized seat")
     .option("--json", "JSON output")
     .option("--host <id>", "Run on a remote host declared in ~/.openrig/hosts.yaml")
-    .action(async (rigHandle: string, nodeRef: string | undefined, opts: { json?: boolean; holdReason?: string; seats?: string; host?: string; snapshotId?: string; plan?: boolean; retryStartupFrom?: string; rigRoot?: string }) => {
+    .action(async (rigHandle: string, nodeRef: string | undefined, opts: { json?: boolean; holdReason?: string; seats?: string; host?: string; snapshotId?: string; keepModel?: string; plan?: boolean; retryStartupFrom?: string; rigRoot?: string }) => {
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
       // selection = today exactly.
       opts.host = resolveEffectiveHost(opts.host);
       const deps = getDeps();
+      const keepModel = opts.keepModel?.trim();
+      if (opts.keepModel !== undefined
+        && (!keepModel || !nodeRef || !opts.snapshotId || opts.seats || opts.plan || opts.retryStartupFrom || opts.rigRoot)) {
+        console.error("--keep-model needs a model id, one seat and --snapshot-id; it doesn't combine with --seats, --plan or --retry-startup-from.");
+        process.exitCode = 1;
+        return;
+      }
       let retryBody: { retryStartupFrom: { member: Record<string, unknown>; rigRoot: string } } | undefined;
       if (opts.retryStartupFrom || opts.rigRoot) {
         if (!nodeRef || !opts.retryStartupFrom || !opts.rigRoot || !isAbsolute(opts.rigRoot) || opts.seats || opts.snapshotId || opts.plan || opts.holdReason) {
@@ -174,7 +182,7 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
             return;
           }
           route = "single";
-          body = retryBody ?? (opts.snapshotId ? { snapshotId: opts.snapshotId } : {});
+          body = retryBody ?? (opts.snapshotId ? { snapshotId: opts.snapshotId, ...(keepModel ? { keepModel } : {}) } : {});
         } else {
           console.error("Either a node reference or --seats is required for launch --host");
           process.exitCode = 1;
@@ -395,6 +403,7 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
       if (!(await resolveLocalRig())) return;
       const body: Record<string, unknown> = retryBody ?? {};
       if (opts.snapshotId) body.snapshotId = opts.snapshotId;
+      if (keepModel) body.keepModel = keepModel;
 
       const res = await client.post<LaunchResponse>(`/api/rigs/${encodeURIComponent(rigId)}/nodes/${encodeURIComponent(nodeRef)}/launch`, body, { timeoutMs: 120_000 });
       if (opts.json) {
