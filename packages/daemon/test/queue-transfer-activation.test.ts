@@ -1,7 +1,5 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -18,14 +16,14 @@ import { QueueWakeRepository } from "../src/domain/queue-wake-repository.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { replayTransfer } from "../src/domain/queue-transfer-recovery.js";
 import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let source: Database.Database;
 let db: Database.Database;
 let service: QueueTransferActivation;
 beforeEach(() => {
-  source = new Database(":memory:");
-  db = new Database(":memory:");
-  for (const store of [source, db]) migrate(store, ALL_MIGRATIONS);
+  source = cloneAllMigrationsTestDb();
+  db = cloneAllMigrationsTestDb();
   source.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
   db.exec("INSERT INTO self_host_identity VALUES (1, 'target', 'minted', 'reconciled')");
   service = new QueueTransferActivation(new QueueRepository(db, new EventBus(db)));

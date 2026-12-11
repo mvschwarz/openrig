@@ -1,7 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
@@ -9,13 +7,14 @@ import { SeatStructuralActivityService } from "../src/domain/seat-structural-act
 import { hookOrPaneActivity } from "../src/domain/node-inventory.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import type { AgentActivity } from "../src/domain/types.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const destination = "worker@demo";
 const databases: ReturnType<typeof createDb>[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 function fixture(resolveSessionAddresses?: (name: string) => string[], hasPendingPostCompactStage?: (name: string) => boolean) {
-  const db = createDb(); databases.push(db); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb(); databases.push(db);
   const bus = new EventBus(db), outbox = new OutboxHandler(db);
   let refused = true;
   const send = vi.fn(async () => refused

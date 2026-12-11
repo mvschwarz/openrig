@@ -27,6 +27,7 @@ import {
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
 
@@ -43,8 +44,9 @@ const LAPTOP_REGISTRY: HostRegistry = {
 
 interface Side { db: Database.Database; repo: QueueRepository; app: Hono; fetchSpy: ReturnType<typeof vi.fn> }
 
-function makeSide(registry: HostRegistry, bindings: Record<string, { hostId: string; observedUrl?: string }> = {}, db = new Database(":memory:")): Side {
-  migrate(db, ALL_MIGRATIONS);
+function makeSide(registry: HostRegistry, bindings: Record<string, { hostId: string; observedUrl?: string }> = {}, restored?: Database.Database): Side {
+  if (restored) migrate(restored, ALL_MIGRATIONS);
+  const db = restored ?? cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   const fetchSpy = vi.fn(async () => new Response("{}", { status: 201, headers: { "Content-Type": "application/json" } }));

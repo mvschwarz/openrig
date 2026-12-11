@@ -1,14 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { deriveCrossHostSuccessorId, matchesRecordedHandoffTarget, QueueRepository } from "../src/domain/queue-repository.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("recorded legacy cross-host custody", () => {
   const databases: ReturnType<typeof createDb>[] = [];
@@ -17,9 +16,8 @@ describe("recorded legacy cross-host custody", () => {
   afterEach(() => { setSelfHostId(null); for (const db of databases.splice(0)) db.close(); });
 
   function harness(remote?: Hono) {
-    const db = createDb();
+    const db = createAllMigrationsTestDb();
     databases.push(db);
-    migrate(db, ALL_MIGRATIONS);
     const bus = new EventBus(db);
     const repo = new QueueRepository(db, bus, { validateRig: () => true });
     repo.attachOutbox(new OutboxHandler(db));

@@ -8,15 +8,13 @@ import { HealthDiagnosisService } from "../src/domain/health-diagnosis.js";
 import { HealthProjectionService, type HealthDetectorObservation } from "../src/domain/health-detectors.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { adaptQueueTransitionEvidence, boundHealthEvidence, deriveHealthSourceFreshness } from "../src/domain/health-projection.js";
 import { HealthCheckpointSource, type HealthCheckpoint } from "../src/domain/health-checkpoints.js";
 import { Hono } from "hono";
 import { healthDiagnosisRoutes } from "../src/routes/health-diagnosis.js";
 import { healthAuthority } from "../src/domain/health-context.js";
 import { healthRoutes } from "../src/routes/health.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { vi.useRealTimers(); cleanup.splice(0).reverse().forEach((f) => f()); });
@@ -24,9 +22,8 @@ afterEach(() => { vi.useRealTimers(); cleanup.splice(0).reverse().forEach((f) =>
 function setup() {
   const home = mkdtempSync(join(tmpdir(), "health-diagnosis-"));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-  const db = createDb();
   // Receipt tests need migration 076; the shared "full" fixture intentionally omits it.
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   cleanup.push(() => db.close());
   const queue = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => ({ ok: true, entities: [
     { entityId: "operator", class: "human", displayName: "Fixture operator", address: "operator@external", connectorBindings: [{ kind: "slack", connectorRef: "fixture", secretsRef: "fixture", role: "primary" }], prefs: { deliveryClass: "A" } },

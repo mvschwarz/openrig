@@ -1,8 +1,6 @@
 // The real watchdog loop and receipt store; terminal input is inert.
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -14,6 +12,7 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@test";
 const unavailable: SendResult = { ok: false, sessionName: seat, sent: false, inputPhase: "not_reached",
@@ -25,8 +24,7 @@ beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new 
 afterEach(() => { for (const db of stores.splice(0)) if (db.open) db.close(); vi.useRealTimers(); });
 const later = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000);
 function database(saved?: Buffer) {
-  const db = new Database(saved ?? ":memory:"); stores.push(db);
-  if (!saved) migrate(db, ALL_MIGRATIONS);
+  const db = saved ? new Database(saved) : cloneAllMigrationsTestDb(); stores.push(db);
   return db;
 }
 function boot(db: Database.Database, send: (session: string, body: string) => Promise<SendResult>, digest = false) {

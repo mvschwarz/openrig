@@ -19,6 +19,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SELF = "host-primary";
 const KEY = `oik1_cust_inst-1_${"k".repeat(43)}`;
@@ -30,8 +31,7 @@ let clock: number;
 const now = () => new Date(clock);
 
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   home = mkdtempSync(join(tmpdir(), "openrig-fleet-inventory-"));
   clock = Date.parse("2026-12-03T19:00:00.000Z");
 });

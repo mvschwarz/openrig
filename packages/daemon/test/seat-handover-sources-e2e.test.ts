@@ -12,10 +12,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { createDb } from "../src/db/connection.js";
 import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // OPR.0.5.5.5 — end-to-end money proof for the two NEW executable handover
 // sources against an ISOLATED tmux server (same D15 isolation discipline as
@@ -82,7 +80,7 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
       const SEAT = "dev-impl@fork-e2e-rig";
       const pane = await seedPane(SEAT);
 
-      const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+      const db = createAllMigrationsTestDb(); db.pragma("foreign_keys = ON");
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
       const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
       const rig = rigRepo.createRig("fork-e2e-rig");
@@ -154,7 +152,7 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
       const recapAddress = join(seatDir, "RECAP.md");
       const learnedAddress = join(seatDir, "LEARNED.md"); // not written — a real gap
 
-      const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+      const db = createAllMigrationsTestDb(); db.pragma("foreign_keys = ON");
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
       const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
       const rig = rigRepo.createRig("rebuild-e2e-rig");
@@ -214,7 +212,7 @@ describe("seat-handover source execution e2e (isolated tmux)", () => {
   async function forkSeat(seat: string, launch: { ok: boolean; error?: string; token?: string }, ready: { ready: boolean; code?: string; reason?: string },
     opts: { forkFrom?: { seat: string; token: string } } = {}) {
     const pane = await seedPane(seat);
-    const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb(); db.pragma("foreign_keys = ON");
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
     const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
     const rig = rigRepo.createRig(seat.split("@")[1]!);

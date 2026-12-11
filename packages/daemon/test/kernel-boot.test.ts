@@ -26,13 +26,13 @@ import {
 } from "../src/domain/kernel-boot.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import Database from "better-sqlite3";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
 import type { SessionRegistry } from "../src/domain/session-registry.js";
 import type { EventBus } from "../src/domain/event-bus.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function makeRigRepo(existingRigs: Array<{ id?: string; name: string }>): RigRepository {
   return {
@@ -139,9 +139,8 @@ describe("kernel variant from existing bootstrap history", () => {
     ["rig.yaml", false], ["rig-claude-only.yaml", false], ["rig-codex-only.yaml", false],
     ["rig.yaml", true], ["rig-claude-only.yaml", true], ["rig-codex-only.yaml", true],
   ] as const)("reads an older kernel's %s selection (opt-out: %s)", async (variant, optOut) => {
-    const db = new Database(":memory:");
+    const db = cloneAllMigrationsTestDb();
     try {
-      migrate(db, ALL_MIGRATIONS);
       const rigRepo = new RigRepository(db);
       const rig = rigRepo.createRig("kernel");
       db.prepare("INSERT INTO bootstrap_runs (id, source_kind, source_ref, rig_id, status) VALUES (?, ?, ?, ?, ?)")
@@ -205,9 +204,8 @@ describe("kernel variant persistence", () => {
   });
 
   it("records a partially launched kernel by the bootstrap result's id", async () => {
-    const db = new Database(":memory:");
+    const db = cloneAllMigrationsTestDb();
     try {
-      migrate(db, ALL_MIGRATIONS);
       const rigRepo = new RigRepository(db);
       const bootstrap = makeBootstrapMock();
       let rigId = "";
@@ -233,9 +231,8 @@ describe("kernel variant persistence", () => {
   });
 
   it("leaves an existing kernel without a recorded selection unmarked", async () => {
-    const db = new Database(":memory:");
+    const db = cloneAllMigrationsTestDb();
     try {
-      migrate(db, ALL_MIGRATIONS);
       const rigRepo = new RigRepository(db);
       const rig = rigRepo.createRig("kernel");
       const tracker = await bootKernelIfNeeded(makeBaseDeps({ rigRepo }, tmpSpecsDir));

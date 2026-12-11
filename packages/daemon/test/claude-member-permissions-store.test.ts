@@ -19,13 +19,14 @@ import { NativePermissionStore } from "../src/domain/native-permission-store.js"
 import { readClaudePermissionRules, validateClaudePermissionRules } from "../src/domain/claude-permission-rules.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const opened: Database.Database[] = [];
 afterEach(() => { for (const db of opened.splice(0)) db.close(); });
 const rules = { allow: ["Bash(node lane.mjs *)"], deny: ["Read(./private/**)"] };
 function fixture(withMigration = true) {
-  const db = new Database(":memory:"); opened.push(db);
-  migrate(db, withMigration ? ALL_MIGRATIONS : ALL_MIGRATIONS.filter(m => m.name !== "139_node_claude_permissions.sql"));
+  const db = withMigration ? cloneAllMigrationsTestDb() : new Database(":memory:"); opened.push(db);
+  if (!withMigration) migrate(db, ALL_MIGRATIONS.filter(m => m.name !== "139_node_claude_permissions.sql"));
   const rigRepo = new RigRepository(db), rig = rigRepo.createRig("rules");
   const a = rigRepo.addNode(rig.id, "dev.a", { runtime: "claude-code", cwd: "/same/project" });
   const b = rigRepo.addNode(rig.id, "dev.b", { runtime: "claude-code", cwd: "/same/project" });

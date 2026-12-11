@@ -21,7 +21,6 @@ import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
@@ -41,6 +40,7 @@ import { removeHostEntry as daemonRemoveHostEntry } from "../src/domain/hosts/ho
 import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
 import type { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { hostsRoutes } from "../src/routes/hosts.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const BEARER = "test-bearer-token-fixture";
 
@@ -486,9 +486,8 @@ describe("pair-request — the target-side issuance handshake (FR-6)", () => {
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
     // The full schema: the approval item carries its question (human_questions) and records the person's answer.
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     // The REAL gate composition (startup.ts shape): human seats pass
     // before parse — pairing's approval item rides it.
     repo = new QueueRepository(db, new EventBus(db), {
