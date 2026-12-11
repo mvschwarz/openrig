@@ -1,6 +1,7 @@
 import type { EventBus } from "./event-bus.js";
 import type { QueueRepository } from "./queue-repository.js";
 import { queueWaitsEnded, trackQueueWait } from "./queue-read-wait.js";
+import { lastMeaningfulTransitionMany } from "./queue-waiting.js";
 
 /** One row of new work, as the waiter needs it to decide and claim: never its body (read it with rig queue show). */
 export interface InboxWork {
@@ -26,18 +27,24 @@ export interface InboxWaitResult {
 }
 
 /** The seat's new work: pending rows addressed to it whose latest change is past the cursor, and the cursor now. One read
- *  of the queue's own tables, so a row and the cursor can't disagree. A claimed row is in progress, so it isn't new work. */
+ *  of the queue's own tables, so a row and the cursor can't disagree. A claimed row is in progress, so it isn't new work.
+ *  A change is what the wake ladder and the stuck sweep count as one (lastMeaningfulTransition): OpenRig's own delivery
+ *  bookkeeping on the row, such as a wake attempt's note, doesn't make unchanged work new again. */
 export function readInboxWork(repo: QueueRepository, seat: string, since: number | null): { items: InboxWork[]; cursor: number } {
   const db = repo.db;
   // The seat's current addresses, as list and claim read them, so work addressed to an attached seat's physical name counts.
   const addresses = repo.sessionAddresses(seat);
   return db.transaction(() => {
     const cursor = (db.prepare("SELECT COALESCE(MAX(transition_id), 0) AS id FROM queue_transitions").get() as { id: number }).id;
-    const ids = db.prepare(`
+    const pending = db.prepare(`
       SELECT q.qitem_id AS id FROM queue_items q
        WHERE q.destination_session IN (${addresses.map(() => "?").join(",")}) AND q.state = 'pending'
-         AND (? IS NULL OR COALESCE((SELECT MAX(t.transition_id) FROM queue_transitions t WHERE t.qitem_id = q.qitem_id), 0) > ?)
-       ORDER BY q.ts_created, q.qitem_id`).all(...addresses, since, since ?? 0) as Array<{ id: string }>;
+       ORDER BY q.ts_created, q.qitem_id`).all(...addresses) as Array<{ id: string }>;
+    let ids = pending;
+    if (since !== null) {
+      const changed = lastMeaningfulTransitionMany(db, pending.map(({ id }) => id));
+      ids = pending.filter(({ id }) => (changed.get(id)?.id ?? 0) > since);
+    }
     // A row a transfer relinquished to another host stays pending here behind its fence, and a claim of it is refused
     // (qitem_fenced), so it isn't this seat's work, as dispatch doesn't count it either.
     const items = ids.flatMap(({ id }) => {
