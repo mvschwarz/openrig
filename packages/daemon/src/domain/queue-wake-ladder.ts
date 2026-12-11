@@ -2368,14 +2368,21 @@ async function ensureEscalationRow(
   if (existing) {
     const row = deps.queueRepo.getById(existing.qitem_id);
     const permissionHook = extraTags.some(t => t.startsWith(`${PROMPT_EPISODE_TAG}${dest}|permission-hook:`));
-    const publishPermissionGuidance = permissionHook && row && !row.body.includes(PERMISSION_PROMPT_GUIDANCE)
-      && !deps.queueRepo.transitionLog.listForQitem(row.qitemId).some(t => t.transitionNote?.includes(PERMISSION_PROMPT_GUIDANCE));
+    const needsGuidance = permissionHook && row && !row.body.includes(PERMISSION_PROMPT_GUIDANCE);
+    const transitions = needsGuidance ? deps.queueRepo.transitionLog.listForQitem(row.qitemId) : [];
+    const publishPermissionGuidance = needsGuidance
+      && !transitions.some(t => t.transitionNote?.includes(PERMISSION_PROMPT_GUIDANCE));
+    // Guidance is independent of the title. Once someone has handled an alert, keep their title: a state write can
+    // change it without a separate summary-change receipt. Only an untouched generated title is ours to replace.
+    const replaceGeneratedTitle = publishPermissionGuidance && isOpenRigSender(row.sourceSession)
+      && row.summary?.startsWith("Wake escalation: ")
+      && transitions.every(t => t.actorSession === LADDER_ACTOR || isOpenRigSender(t.actorSession));
     const addEvidence = permissionHook && evidenceRef && !row?.evidenceRef;
     if (row && (publishPermissionGuidance || addEvidence)) {
       // The owner keeps the park's timer and the claim's retained gate. This is metadata, not another state write.
       const events = deps.db.transaction(() => {
         const result = deps.queueRepo.updateWithinTransaction({ qitemId: row.qitemId, actorSession: LADDER_ACTOR,
-          ...(publishPermissionGuidance ? { summary: `Waiting on the person: ${reason}` } : {}),
+          ...(replaceGeneratedTitle ? { summary: `Waiting on the person: ${reason}` } : {}),
           transitionNote: publishPermissionGuidance
             ? `Permission prompt observed: ${reason}\n${PERMISSION_PROMPT_GUIDANCE}`
             : "permission-hook evidence recorded" });

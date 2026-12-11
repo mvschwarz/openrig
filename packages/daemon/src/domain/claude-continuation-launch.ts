@@ -299,12 +299,20 @@ export function continuationPermission(launch: ClaudeContinuationLaunch): string
   return mode ? `--permission-mode ${mode}` : "";
 }
 
-export function continuationChoiceNotes(launch: ClaudeContinuationLaunch | undefined, posture: string, model?: string | null): string[] {
+export function continuationChoiceNotes(launch: ClaudeContinuationLaunch | undefined, posture: string, model?: string | null,
+  roster?: { rules: readonly string[]; sentArgs: string[]; seat?: ClaudeSettingsSeat }): string[] {
   if (!launch?.args) return [];
   const notes: string[] = [], running = continuationPermission(launch);
   if (running !== posture) notes.push(`The saved permission posture ${posture} replaces the running ${running || "(no explicit posture)"}.`);
   const at = launch.args.lastIndexOf("--model"), inline = [...launch.args].reverse().find(a => a.startsWith("--model="));
   const runningModel = inline?.slice("--model=".length) ?? (at >= 0 ? launch.args[at + 1] : undefined);
   if (model && model !== runningModel) notes.push(`The running model ${runningModel ?? "(no --model flag)"} is kept instead of the saved model ${model}.`);
+  // Use the same reconciliation as the launch, before settings transport. A current team or authored rule can keep
+  // the allowance; an unreadable captured file alone is not evidence that one was removed.
+  if (roster?.rules.length
+    && JSON.stringify(withoutAllowRules(launch.args, roster.rules, roster.seat)) !== JSON.stringify(launch.args)
+    && JSON.stringify(withoutAllowRules(roster.sentArgs, roster.rules, roster.seat)) === JSON.stringify(roster.sentArgs)) {
+    notes.push("This seat's permission choices no longer include the team's automatic roster edit allowance, so Claude may ask before editing the roster.");
+  }
   return notes;
 }

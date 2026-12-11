@@ -109,3 +109,35 @@ it("a continuation adds only the Read grants its captured --allowedTools lacks, 
   expect(resumedClaudeArguments({ args: ["--allowed-tools", rules[0]!, `--allowedTools=${rules[1]}`], warnings: [] }, [], "same",
     undefined, undefined, undefined, undefined, undefined, rules)).toEqual(["--allowed-tools", rules[0], `--allowedTools=${rules[1]}`, "--resume", "same"]);
 });
+
+
+describe("a continuation explains a dropped automatic roster allowance", () => {
+  const rule = "Edit(//fixture/workspace/rosters/*.json)";
+  const note = "This seat's permission choices no longer include the team's automatic roster edit allowance, so Claude may ask before editing the roster.";
+  const forms = [
+    ["--settings", JSON.stringify({ permissions: { allow: [rule, "Read(//fixture/reference.md)"] } })],
+    [`--settings=${JSON.stringify({ permissions: { allow: [rule] } })}`],
+    ["--allowedTools", rule], ["--allowed-tools", rule],
+    [`--allowedTools=${rule}`], [`--allowed-tools=${rule}`],
+  ];
+  it.each(forms.map(args => [args]))("reports a removed allowance from %j once", args => {
+    const launch = { args, warnings: [] };
+    const sentArgs = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [rule]);
+    expect(continuationChoiceNotes(launch, "", undefined, { rules: [rule], sentArgs })).toEqual([note]);
+    expect(launch.args).toEqual(args);
+  });
+  it("stays silent when the team or the current authored rules keep the allowance", () => {
+    const launch = { args: ["--allowedTools", rule], warnings: [] };
+    for (const policy of [undefined, { lists: { allow: [rule] }, hooks: [] }]) {
+      const sentArgs = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, policy, policy ? [] : [rule], [rule]);
+      expect(continuationChoiceNotes(launch, "", undefined, { rules: [rule], sentArgs })).toEqual([]);
+    }
+  });
+  it("does not invent a removal for absent, unavailable or opaque captured rules", () => {
+    for (const launch of [{ args: ["--model", "opus"], warnings: [] }, { warnings: [] },
+      { args: ["--settings", "/fixture/owner-settings.json"], warnings: [] }]) {
+      const sentArgs = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [rule]);
+      expect(continuationChoiceNotes(launch, "", undefined, { rules: [rule], sentArgs })).toEqual([]);
+    }
+  });
+});
