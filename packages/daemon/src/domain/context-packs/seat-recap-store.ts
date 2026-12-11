@@ -43,6 +43,8 @@ export class RecapWriteError extends Error {
   }
 }
 
+class RecapReservationBusy extends RecapWriteError {}
+
 export interface RecapChainEntry {
   /** Absolute path of the superseded recap. */
   path: string;
@@ -86,7 +88,7 @@ async function withSeatRecapLock<T>(seatDir: string, work: () => T): Promise<T> 
         // Retry acquisition only. A failing publication must never get another write.
         if (!hasCode(error, "SQLITE_BUSY")) throw error;
         const remaining = deadline - performance.now();
-        if (remaining <= 0) throw new RecapWriteError(`recap reservation at ${seatDir} is still busy after ${RECAP_RESERVATION_WAIT_MS / 1000}s; no recap was written`);
+        if (remaining <= 0) throw new RecapReservationBusy(`recap reservation at ${seatDir} is still busy after ${RECAP_RESERVATION_WAIT_MS / 1000}s`);
         await sleep(Math.min(RECAP_RESERVATION_RETRY_MS, remaining));
       }
     }
@@ -110,9 +112,13 @@ function realDirectory(path: string): void {
   if (!lstatSync(path).isDirectory()) throw new RecapWriteError(`${path} is not a real directory; no link is followed`);
 }
 
+function validateSnapshotGeneration(generation: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(generation)) throw new RecapWriteError("invalid recap snapshot generation");
+}
+
 /** Give the successor paths with a lifetime independent of the live archive. */
 export async function snapshotRecapHistory(seatDir: string, generation: string): Promise<RecapChainEntry[]> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(generation)) throw new RecapWriteError("invalid recap snapshot generation");
+  validateSnapshotGeneration(generation);
   const chainDir = join(seatDir, CHAIN_DIRNAME);
   return withSeatRecapLock(seatDir, () => {
     let entries: RecapChainEntry[];
@@ -153,6 +159,25 @@ export async function snapshotRecapHistory(seatDir: string, generation: string):
   });
 }
 
+/** Call only after physical replacement has proved this generation's reader has exited. */
+export function retireRebuildRecapHistory(seatDir: string, generation: string): string[] {
+  try {
+    validateSnapshotGeneration(generation);
+    realDirectory(seatDir);
+    const root = join(seatDir, REBUILD_SNAPSHOTS_DIRNAME);
+    realDirectory(root);
+    const attempt = join(root, generation);
+    realDirectory(attempt);
+    // Only the proven-ended generation: other readers and unproven copies stay intact.
+    // rm unlinks nested links rather than traversing them.
+    rmSync(attempt, { recursive: true });
+    return [];
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return [];
+    return [`Rebuild recap history retained for ${generation}: ${errorMessage(error)}`];
+  }
+}
+
 /** Write a complete new recap, then apply best-effort history retention under the same lock. */
 export async function writeSeatRecap(opts: { seatDir: string; content: string; now?: () => number; keepSuperseded?: number }): Promise<{ superseded: number; warnings: string[] }> {
   const findings = validateMarkdownAddressability(opts.content);
@@ -166,19 +191,29 @@ export async function writeSeatRecap(opts: { seatDir: string; content: string; n
   const keep = opts.keepSuperseded ?? 0;
   if (!Number.isSafeInteger(keep) || keep < 0) throw new RecapWriteError("superseded recap limit must be an integer >= 0");
   const warnings: string[] = [];
-  const superseded = await withSeatRecapLock(opts.seatDir, () => {
-    publishSeatRecap(opts);
-    if (keep > 0) {
-      // A cleanup failure must never look like a write refusal to the local CLI.
-      try { pruneRecapHistory(opts.seatDir, keep, warnings); }
-      catch (error) { warnings.push(`Recap written; history cleanup incomplete: ${errorMessage(error)}`); }
-    }
-    return listRecapChain(opts.seatDir).length;
-  });
+  let superseded: number;
+  try {
+    superseded = await withSeatRecapLock(opts.seatDir, () => {
+      publishSeatRecap(opts);
+      if (keep > 0) {
+        // A cleanup failure must never look like a write refusal to the local CLI.
+        try { pruneRecapHistory(opts.seatDir, keep, warnings); }
+        catch (error) { warnings.push(`Recap written; history cleanup incomplete: ${errorMessage(error)}`); }
+      }
+      return listRecapChain(opts.seatDir).length;
+    });
+  } catch (error) {
+    if (!(error instanceof RecapReservationBusy)) throw error;
+    // Preserve the live holder's reservation and history. Publication still uses a
+    // complete staged file and atomic rename; only archiving/pruning is deferred.
+    publishSeatRecap(opts, false);
+    warnings.push(`Recap written; history archiving and cleanup deferred: ${errorMessage(error)}`);
+    superseded = listRecapChain(opts.seatDir).length;
+  }
   return { superseded, warnings };
 }
 
-function publishSeatRecap(opts: { seatDir: string; content: string; now?: () => number }): void {
+function publishSeatRecap(opts: { seatDir: string; content: string; now?: () => number }, archiveHistory = true): void {
   // No link is followed inside the seat folder: a seat may write its own folder (a Codex writable root), and the daemon
   // writes here for it through the recap route, so a link at RECAP.md or recap-superseded/ could carry that write out of
   // the folder. Checked before anything is touched (dangling links included); a change between this check and the write
@@ -211,7 +246,7 @@ function publishSeatRecap(opts: { seatDir: string; content: string; now?: () => 
     stagedOwned = true;
     closeSync(stagedFd);
     writeFileSync(staged, opts.content);
-    if (existsSync(current)) {
+    if (archiveHistory && existsSync(current)) {
       const chainDir = join(opts.seatDir, CHAIN_DIRNAME);
       mkdirSync(chainDir, { recursive: true });
       const candidate = join(chainDir, `.RECAP-${randomUUID()}.tmp`);

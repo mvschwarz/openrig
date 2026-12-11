@@ -431,13 +431,20 @@ To bound the files kept on disk, set `rig config set retention.recaps_keep 20`
 for this OpenRig installation. The same limit applies separately to each seat
 after a successful `rig context recap-write`. The default `0` keeps all history.
 The current `RECAP.md` stays outside the limit. Removed history cannot be recovered.
-A rebuild takes a separate snapshot of its selected history. Recap writes can
-then prune the live history while the successor reads the snapshot. Snapshots
-stay in the seat's `.recap-rebuilds/` folder outside the live history limit.
-Keep a snapshot while its handover remains recoverable or its conversation can
-be resumed. Prompt submission leaves the snapshot available for a later read.
-If live history cleanup cannot finish, the write still succeeds and reports
-why it kept the extra history.
+With retention enabled, a rebuild takes a separate snapshot of its selected
+history in `.recap-rebuilds/<generation>/`. Recap writes can then prune the live
+history while the successor reads its copy. With retention off, rebuilds use
+the stable live history without copying it. During a handover, physical replacement removes only
+the departed generation's copy, after its process has been proved gone.
+Prompt submission alone does not retire a copy. Copies whose readers cannot
+be shown finished remain outside the live history limit; cleanup failures are
+reported and keep the copy.
+If the recap reservation remains busy after 30 seconds, the new recap is still
+published atomically, with a warning that history archiving and cleanup were
+deferred. That save does not archive the previous current recap or prune any
+history, and never removes or takes over the holder's reservation. A later
+normal save resumes history handling. Cleanup failures after publication also
+leave the save successful and report the extra retained history.
 
 For Codex rebuilds, OpenRig also carries a complete supported native permission policy read from the live
 predecessor's own conversation and process, without adding fresh-launch grants. A later recorded seat permission

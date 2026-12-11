@@ -391,6 +391,8 @@ interface SeatHandoverServiceDeps {
    * topology.root seat layout.
    */
   rebuildPrimingResolver?: (seatRef: string, generation: string | null) => RebuildPrimingChain | Promise<RebuildPrimingChain>;
+  /** Physical cutover only: the predecessor process has been proved gone. */
+  retireRebuildHistory?: (seatRef: string, generation: string) => string[];
   /** OPR.0.5.5.5 — filesystem existence check for declared rebuild artifacts
    *  (the session-source-rebuild-resolver seam). Default: node:fs existsSync;
    *  tests inject. */
@@ -415,6 +417,7 @@ export class SeatHandoverService {
   private authoredRecapResolver: SeatHandoverServiceDeps["authoredRecapResolver"] | null;
   private activityOracle: SeatHandoverServiceDeps["activityOracle"] | null;
   private rebuildPrimingResolver: SeatHandoverServiceDeps["rebuildPrimingResolver"] | null;
+  private retireRebuildHistory: SeatHandoverServiceDeps["retireRebuildHistory"];
   private rebuildArtifactExists: (path: string) => boolean;
   /** Injectable sleep (tests): also carries the shared paste-then-submit settle in deliverRestorePacket. */
   private sleep: (ms: number) => Promise<void>;
@@ -443,6 +446,7 @@ export class SeatHandoverService {
     this.predecessorRecapResolver = deps.predecessorRecapResolver ?? null;
     this.authoredRecapResolver = deps.authoredRecapResolver ?? null;
     this.rebuildPrimingResolver = deps.rebuildPrimingResolver ?? null;
+    this.retireRebuildHistory = deps.retireRebuildHistory;
     this.rebuildArtifactExists = deps.rebuildArtifactExists ?? existsSync;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.appliedLaunchObservations = new AppliedLaunchObservationStore(deps.db);
@@ -842,6 +846,10 @@ export class SeatHandoverService {
       ...(forkSource ? { forkSource } : {}),
       onReplacementStarted: () => {
         if (predecessorGeneration) this.appliedLaunchObservations.invalidateGeneration(predecessorGeneration);
+        if (predecessorGeneration && this.retireRebuildHistory) {
+          try { coreCopyNotes.push(...this.retireRebuildHistory(input.seatRef, predecessorGeneration)); }
+          catch (error) { coreCopyNotes.push(`Rebuild recap history retained: ${error instanceof Error ? error.message : String(error)}`); }
+        }
         if (corePluginDir) coreCopyNotes.push(...retireSeatCoreSkillCopiesForNode(this.db, node.id, corePluginDir));
       },
     };

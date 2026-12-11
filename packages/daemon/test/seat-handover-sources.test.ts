@@ -15,7 +15,7 @@ import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { observeCodexSandbox } from "../src/domain/permission-drift.js";
 import { buildRebuildPrimingChain } from "../src/domain/rebuild-priming-chain.js";
-import { listRecapChain, writeSeatRecap } from "../src/domain/context-packs/seat-recap-store.js";
+import { listRecapChain, snapshotRecapHistory, retireRebuildRecapHistory, writeSeatRecap } from "../src/domain/context-packs/seat-recap-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
@@ -303,7 +303,36 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     });
   });
 
+  it.each([true, false])("retires only the physically ended generation's history (replacement=%s)", async (replacement) => {
+    const { node } = seedSeat();
+    const predecessor = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+    const seatDir = mkdtempSync(join(tmpdir(), "rebuild-retirement-"));
+    try {
+      await writeSeatRecap({ seatDir, content: "## Decisions\nold" });
+      await writeSeatRecap({ seatDir, content: "## Decisions\ncurrent" });
+      const obsolete = await snapshotRecapHistory(seatDir, predecessor);
+      const delayed = await snapshotRecapHistory(seatDir, "unproven-reader");
+      const retire = vi.fn((_seatRef: string, generation: string) => retireRebuildRecapHistory(seatDir, generation));
+      service = newService({ retireRebuildHistory: retire });
+      isPaneDead.mockImplementation(async () => {
+        expect(readFileSync(obsolete[0]!.path, "utf8")).toContain("old");
+        return replacement;
+      });
+      respawnPane.mockImplementation(async () => {
+        expect(existsSync(obsolete[0]!.path)).toBe(false);
+        return { ok: true };
+      });
+      const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "recover work", source: "rebuild" });
+      expect(result).toMatchObject({ ok: replacement });
+      expect(retire).toHaveBeenCalledTimes(replacement ? 1 : 0);
+      if (replacement) expect(retire).toHaveBeenCalledWith("dev-impl@seat-rig", predecessor);
+      expect(existsSync(obsolete[0]!.path)).toBe(!replacement);
+      expect(readFileSync(delayed[0]!.path, "utf8")).toContain("old");
+    } finally { rmSync(seatDir, { recursive: true, force: true }); }
+  });
+
   it.each([true, false])("recap retention continues through rebuild delivery (%s)", async (delivered) => {
+    vi.stubEnv("OPENRIG_RETENTION_RECAPS_KEEP", "1");
     seedSeat();
     const topologyRoot = mkdtempSync(join(tmpdir(), "rebuild-retention-"));
     const seatDir = join(topologyRoot, "rigs", "seat-rig", "seats", "dev-impl");
@@ -331,6 +360,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
   });
 
   it("keeps the selected recap bytes readable after submission and a later prune", async () => {
+    vi.stubEnv("OPENRIG_RETENTION_RECAPS_KEEP", "1");
     seedSeat();
     const topologyRoot = realpathSync(mkdtempSync(join(tmpdir(), "rebuild-delayed-history-")));
     const seatDir = join(topologyRoot, "rigs", "seat-rig", "seats", "dev-impl");

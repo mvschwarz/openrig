@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import Database from "better-sqlite3";
 import { ConfigStore } from "../../cli/src/config-store.js";
-import { listRecapChain, snapshotRecapHistory, writeSeatRecap, writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.js";
+import { listRecapChain, snapshotRecapHistory, retireRebuildRecapHistory, writeSeatRecap, writeSeatRecapAt } from "../src/domain/context-packs/seat-recap-store.js";
 import { buildRebuildPrimingChain } from "../src/domain/rebuild-priming-chain.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
@@ -38,6 +38,45 @@ function fixture() {
 const content = (n: number) => `## Decisions\nrecap ${n}`;
 const history = (dir: string) => listRecapChain(dir).map(entry => readFileSync(entry.path, "utf8"));
 const storeUrl = new URL("../src/domain/context-packs/seat-recap-store.ts", import.meta.url).href;
+
+it.each(["generation", null])("uses live stable history without rebuild copies when retention is off (%s)", async (generation) => {
+  vi.stubEnv("OPENRIG_RETENTION_RECAPS_KEEP", "0");
+  const topologyRoot = fixture();
+  const seatDir = join(topologyRoot, "rigs", "test", "seats", "dev");
+  mkdirSync(seatDir, { recursive: true });
+  await writeSeatRecap({ seatDir, content: content(0) });
+  await writeSeatRecap({ seatDir, content: content(1) });
+  const chain = await buildRebuildPrimingChain("dev@test", { topologyRoot, openrigHome: topologyRoot }, generation);
+  expect(chain).toMatchObject({ artifacts: expect.arrayContaining([{ address: listRecapChain(seatDir)[0]!.path, label: expect.any(String), optional: true }]) });
+  expect(chain).not.toHaveProperty("historyGap");
+  expect(readdirSync(seatDir)).not.toContain(".recap-rebuilds");
+});
+
+it.each(["root link", "generation link", "invalid generation"])("retirement keeps unsafe paths untouched (%s)", (kind) => {
+  const seatDir = fixture();
+  const outside = fixture();
+  writeFileSync(join(outside, "keep.md"), "untouched");
+  const root = join(seatDir, ".recap-rebuilds");
+  if (kind === "root link") symlinkSync(outside, root);
+  else {
+    mkdirSync(root);
+    if (kind === "generation link") symlinkSync(outside, join(root, "reader"));
+  }
+  expect(retireRebuildRecapHistory(seatDir, kind === "invalid generation" ? "../outside" : "reader").join(" ")).toContain("retained");
+  expect(readFileSync(join(outside, "keep.md"), "utf8")).toBe("untouched");
+});
+
+it("keeps required rebuild artifacts and reports a gap when retention policy cannot be read", async () => {
+  const root = fixture();
+  const setting = vi.spyOn(SettingsStore.prototype, "resolveOne").mockImplementationOnce(() => { throw new Error("policy unavailable"); });
+  try {
+    const chain = await buildRebuildPrimingChain("dev@test", { topologyRoot: root, openrigHome: root }, "reader");
+    expect(chain).toMatchObject({
+      artifacts: expect.arrayContaining([expect.objectContaining({ address: join(root, "rigs", "test", "seats", "dev", "RECAP.md") })]),
+      historyGap: expect.stringContaining("policy unavailable"),
+    });
+  } finally { setting.mockRestore(); }
+});
 
 function startWriter(seatDir: string, n: number, keep: number, pause: boolean) {
   const source = `
@@ -196,7 +235,7 @@ describe("superseded recap count retention", () => {
     }
   });
 
-  it("refuses an expired reservation wait without superseding the current recap", async () => {
+  it.each([0, 1])("publishes after an expired reservation wait and defers history (keep=%s)", async (keepSuperseded) => {
     const seatDir = fixture();
     await writeSeatRecap({ seatDir, content: content(0) });
     const holder = new Database(join(seatDir, ".recap-write.sqlite"), { fileMustExist: true });
@@ -206,9 +245,15 @@ describe("superseded recap count retention", () => {
     const clock = vi.spyOn(performance, "now").mockReturnValueOnce(started).mockReturnValue(started + 31_000);
     const release = setTimeout(() => holder.close(), 150);
     try {
-      await expect(writeSeatRecap({ seatDir, content: content(1) })).rejects.toThrow(/still busy after 30s; no recap was written/);
-      expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(0));
+      await expect(writeSeatRecap({ seatDir, content: content(1), keepSuperseded })).resolves.toMatchObject({
+        superseded: 0, warnings: [expect.stringMatching(/history.*deferred/i)],
+      });
+      expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(1));
       expect(history(seatDir)).toEqual([]);
+      // The original holder still owns the very same reservation.
+      const contender = new Database(join(seatDir, ".recap-write.sqlite"), { timeout: 0 });
+      try { expect(() => contender.exec("BEGIN IMMEDIATE")).toThrow(/locked/); }
+      finally { contender.close(); }
     } finally {
       clock.mockRestore();
       clearTimeout(release);
@@ -405,6 +450,7 @@ describe("superseded recap count retention", () => {
   });
 
   it("gives each rebuild the history it selected while allowing live retention", async () => {
+    vi.stubEnv("OPENRIG_RETENTION_RECAPS_KEEP", "1");
     const topologyRoot = fixture();
     const seatDir = join(topologyRoot, "rigs", "r", "seats", "s");
     mkdirSync(seatDir, { recursive: true });
@@ -419,10 +465,16 @@ describe("superseded recap count retention", () => {
     const readSelected = (artifacts: typeof first.artifacts) => artifacts.filter(a => a.optional).map(a => readFileSync(a.address, "utf8"));
     expect(readSelected(first.artifacts)).toEqual([2, 1, 0].map(content));
     expect(readSelected(second.artifacts)).toEqual([content(3)]);
+    // reader-two has received its paths but has not opened them again yet.
+    // Physical replacement proved reader-one ended; no such proof exists for two.
+    expect(retireRebuildRecapHistory(seatDir, "reader-one")).toEqual([]);
+    expect(readdirSync(join(seatDir, ".recap-rebuilds"))).toEqual(["reader-two"]);
+    expect(readSelected(second.artifacts)).toEqual([content(3)]);
     expect(history(seatDir)).toEqual([content(4)]);
   });
 
   it("snapshots regular archive files without including links", async () => {
+    vi.stubEnv("OPENRIG_RETENTION_RECAPS_KEEP", "1");
     const topologyRoot = fixture();
     const seatDir = join(topologyRoot, "rigs", "r", "seats", "s");
     mkdirSync(seatDir, { recursive: true });
