@@ -362,11 +362,12 @@ describe("a queue create that got no answer is read back once by its ID", () => 
   });
 
   // #4658 review: a lost create is read back for its own side (a create this CLI's own daemon took from its seat is a seat's),
-  // and the daemon's row under its own host id that is the other create's, or was recorded before the two were told apart,
-  // never confirms it, even with equal content.
+  // and the daemon's row under its own host id that is the other create's, an item moved there from another id, or one
+  // recorded before the two were told apart, never confirms it, even with equal content.
   it.each([
     ["other-side", "the row with this ID there is the other create's under that host's own ID"],
     ["unchecked", "was recorded before that host told a seat's create from a relayed one"],
+    ["moved-item", "is an item that moved there from another ID, not this create"],
   ])("a lost local create read back as %s stays unknown, with the same-ID retry", async (rowUnderId, text) => {
     const READ = `/api/queue/by-sender/${ID}?sender=host-a&side=seat`;
     const { calls, error } = await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], {

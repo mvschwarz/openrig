@@ -31,7 +31,7 @@ import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -3314,7 +3314,13 @@ export function queueRoutes(): Hono {
     // applies), so a caller can tell this daemon's answer from one by a daemon that ignores `side`.
     const applied = side !== undefined ? { sideApplied: sided ? side : null } : {};
     const found = senderLocalItem(db, qitemId, sender, sided ? side === "seat" : undefined);
+    // An item moved here from another id is that create's work, never a create sent under its new id, for either side. One
+    // whose receipt has no kind is from before this host told the two creates apart, and answers as before.
+    const movedItem = () => knownMovedItem(db, qitemId);
     if (sided && side === "seat" && found && !seatItemProven(db, qitemId, sender, found.localQitemId)) {
+      if (found.localQitemId === qitemId && movedItem()) {
+        return c.json({ ...applied, error: "qitem_not_found", rowUnderId: "moved-item", message: `the row under ${qitemId} here is an item that moved here from another id, so it can't be shown to be this create` }, 404);
+      }
       return c.json({ ...applied, error: "qitem_not_found", rowUnderId: "unchecked", message: `the item under ${qitemId} here was recorded before this host told a seat's create from a relayed one, so it can't be shown to be this create` }, 404);
     }
     if (found?.ambiguousWith) {
@@ -3325,10 +3331,11 @@ export function queueRoutes(): Hono {
       // Who holds a row under this id, when it isn't this sender's: another recorded sender's work, or a row whose sender
       // wasn't recorded (it may still be this sender's, made before senders were recorded or when its sender wasn't proven).
       const row = !found && db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(qitemId);
-      // Under this host's own id, a row a side doesn't reach is the other create's (a relay's row for a seat, a seat's row
-      // for a relay), or one recorded before the two were told apart, which a relay's read-back doesn't reach either.
+      // Under this host's own id, a row a side doesn't reach is an item moved there from another id, the other create's (a
+      // relay's row for a seat, a seat's row for a relay), or one recorded before the two were told apart, which a relay's
+      // read-back doesn't reach either.
       const heldBy = !row ? "none" : sided && itemOrigin(db, qitemId)?.senderHostId === sender
-        ? side === "seat" || seatItemProven(db, qitemId, sender, qitemId) ? "other-side" : "unchecked"
+        ? movedItem() ? "moved-item" : side === "seat" || seatItemProven(db, qitemId, sender, qitemId) ? "other-side" : "unchecked"
         : itemOrigin(db, qitemId) ? "another-sender" : rowCameFromAnotherHost(db, qitemId) ? "cross-host-unrecorded" : "sender-unrecorded";
       return c.json({ ...applied, error: "qitem_not_found", message: found
         ? `${sender}'s item ${qitemId} arrived here as ${found.localQitemId}, which is no longer on this host`

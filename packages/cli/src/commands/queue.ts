@@ -1019,9 +1019,10 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
     // its relay header, say) and any other.
     if (heldBy === "sender-unrecorded" || heldBy === "cross-host-unrecorded") mayDeliverAgain = true;
     if (heldBy === "none") return unknown(`No row for ${qitemId} from this sender${where} yet (read back once); it may still commit.`);
-    // #4345 item 10: under the receiving host's own id, the row there is the other create's (a seat's or a relayed one), or
-    // was recorded before that host told them apart: neither is shown to be this create.
+    // #4345 item 10: under the receiving host's own id, the row there is the other create's (a seat's or a relayed one), an
+    // item moved there from another id, or was recorded before that host told them apart: none is shown to be this create.
     if (heldBy === "other-side") return unknown(`No row for ${qitemId} from this create's side${where} can be shown: the row with this ID there is the other create's under that host's own ID (a seat's or a relayed one), not this create. Don't reuse this ID for other work.`);
+    if (heldBy === "moved-item") return unknown(`The row for ${qitemId}${where} is an item that moved there from another ID, not this create. Don't reuse this ID for other work.`);
     if (heldBy === "unchecked") return unknown(`The item for ${qitemId}${where} was recorded before that host told a seat's create from a relayed one, so it can't be shown to be this create. Don't reuse this ID for other work.`);
     return unknown(`No row for ${qitemId} from this sender${where} can be shown: a row with this ID there is ${heldBy === "another-sender" ? "another sender's work" : "work whose sender wasn't recorded"}, not shown to be this create. Don't reuse this ID for other work.`);
   } catch (err) {

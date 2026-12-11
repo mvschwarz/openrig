@@ -22,7 +22,7 @@ import { RETURN_ROUTE_NOT_CARRIED_TAG } from "../src/domain/return-route.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import {
-  LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, getPullReceipt, holdsReceiptUnder, listStagedPulls, originUncheckedMessage, pullPayloadDigest, recordItemOrigin, resolvePulledReference, senderLocalItem, stagePull, stagedPullGroups, type StagedPullPayload,
+  LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, decidePush, getPullReceipt, holdsReceiptUnder, listStagedPulls, originUncheckedMessage, pullPayloadDigest, recordItemOrigin, resolvePulledReference, senderLocalItem, stagePull, stagedPullGroups, type StagedPullPayload,
 } from "../src/domain/queue-pull.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -862,6 +862,80 @@ describe("one item across push and pull: identity is the sending daemon and its 
       },
     );
 
+    // #4658 round 3 review (CodeRabbit): a seat's item moved to a new local id is neither side's under that id. A seat's create
+    // sent under it is other work, and a lost create's read-back of that id doesn't confirm from the moved item. Before, the
+    // same seat's create got the moved item back (its text not saved) and another seat's was refused as a reused id.
+    it.each([
+      ["the same seat", "orch@rig-a", "same"],
+      ["another seat", "ops@rig-a", "other"],
+    ])("a create from %s sent under the new id of a seat's moved item arrives under its own new id; the moved item answers only its own id", async (_label, seat, key) => {
+      const id = `qitem-self-moved-seat-new-id-${key}`;
+      const create = (rid: string, body: string) => localCreate(rid, { "X-OpenRig-Session": seat }, { sourceSession: seat, body });
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const moved = (await (await local(id)).json()) as Created;
+      expect(moved).toMatchObject({ body: "local work", senderQitemId: id });
+      const B = moved.qitemId;
+      expect(B).not.toBe(id);
+      const readBack = (rid: string, side = "seat") => as("host-laptop", () => laptop.app.request(`/api/queue/by-sender/${rid}?sender=host-laptop&side=${side}`, {}, LOCAL));
+      // Before any create under B: the moved item doesn't confirm a create of B from either side, and says what it is.
+      for (const side of ["seat", "relay"]) {
+        const before = await readBack(B, side);
+        expect(before.status).toBe(404);
+        expect(await before.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "moved-item", sideApplied: side });
+      }
+      const count = rows();
+      const res = await create(B, "new work under B");
+      expect(res.status).toBe(201);
+      const mine = (await res.json()) as Created & { createWarning?: unknown };
+      expect(mine).toMatchObject({ body: "new work under B", senderQitemId: B, sourceSession: seat });
+      expect(new Set([id, B, mine.qitemId]).size).toBe(3);
+      expect(codes(mine)).toContain("qitem_id_reassigned");
+      expect(mine.createWarning).toBeUndefined();
+      expect(rows()).toBe(count + 1);
+      expect(laptop.repo.getById(B)?.body).toBe("local work");
+      // Each create's retry finds its own row, and the read-back of A still confirms the moved item.
+      expect(((await (await create(B, "new work under B")).json()) as Created)).toMatchObject({ qitemId: mine.qitemId, body: "new work under B" });
+      expect(((await (await local(id)).json()) as Created)).toMatchObject({ qitemId: B, body: "local work" });
+      expect(rows()).toBe(count + 1);
+      const ofA = await readBack(id);
+      expect(ofA.status).toBe(200);
+      expect(await ofA.json()).toMatchObject({ qitemId: B, senderQitemId: id, sideApplied: "seat" });
+    });
+
+    // A create that must keep its id (a late answer, found by it) can't move to a new one: under a seat's moved item's id
+    // it gets the existing qitem_id_held answer, not the moved item, and nothing is written. Which seats sent it doesn't
+    // enter this decision, so one case covers the same seats and other seats. (Main gave the moved item back for the same
+    // seats, without saving the text, and refused other seats with qitem_id_reuse.)
+    it("a create that keeps its id, sent under a seat's moved item's id, is refused as held; the moved item is unchanged", async () => {
+      const id = "qitem-self-moved-seat-keeps-id";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const B = ((await (await local(id)).json()) as Created).qitemId;
+      expect(B).not.toBe(id);
+      const count = rows();
+      const seat = { hostId: "host-laptop", provenLocal: true, localCaller: true, selfHostId: "host-laptop", digest: LOCAL_CREATE_ORIGIN_DIGEST };
+      expect(await as("host-laptop", () => decidePush(laptop.db, B, { ...seat, keepsId: true })))
+        .toMatchObject({ kind: "refuse", code: "qitem_id_held", message: expect.stringContaining("this create keeps its id") });
+      // The same create that may move gets its own item, as above.
+      expect(await as("host-laptop", () => decidePush(laptop.db, B, { ...seat, keepsId: false }))).toMatchObject({ kind: "reassign" });
+      expect(rows()).toBe(count);
+      expect(laptop.repo.getById(B)?.body).toBe("local work");
+    });
+
+    it("a relay's moved item answers a read-back of its new id from either side as a moved item, not as the other side's or an older record", async () => {
+      const id = "qitem-self-moved-relay-new-id";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const moved = (await (await relayed(id)).json()) as Created;
+      expect(moved).toMatchObject({ body: "relayed work", senderQitemId: id });
+      expect(moved.qitemId).not.toBe(id);
+      for (const side of ["seat", "relay"]) {
+        const res = await as("host-laptop", () => laptop.app.request(`/api/queue/by-sender/${moved.qitemId}?sender=host-laptop&side=${side}`, {}, LOCAL));
+        expect(res.status).toBe(404);
+        expect(await res.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "moved-item", sideApplied: side });
+      }
+      const ofA = await as("host-laptop", () => laptop.app.request(`/api/queue/by-sender/${id}?sender=host-laptop&side=relay`, {}, LOCAL));
+      expect(await ofA.json()).toMatchObject({ qitemId: moved.qitemId, senderQitemId: id, sideApplied: "relay" });
+    });
+
     // A pull entry that reports this host's own id (pointed back at this host): its earlier reply waits for the relay's item
     // under the id, never for a seat's create here.
     it("a reply pulled from this host's own id waits for the relay's moved item, not the seat's", async () => {
@@ -1425,6 +1499,48 @@ describe("one item across push and pull: identity is the sending daemon and its 
             expect(await res.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "unchecked", sideApplied: side });
           }
         }
+      });
+
+      // #4658 follow-up: a seat's moved item whose receipt is from before receipts had a kind doesn't establish whose it is,
+      // so a create under its new id and a read-back of that id answer as before, byte for byte.
+      it("a seat's moved item with an older receipt without a kind answers a create under its new id and its read-back as before", async () => {
+        const id = "qitem-self-legacy-moved-seat";
+        expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+        const moved = ((await (await local(id)).json()) as Created).qitemId;
+        expect(moved).not.toBe(id);
+        unkindAll(id);
+        const before = rows();
+        const res = await local(moved, "new work under the moved id");
+        const out = (await res.json()) as Created;
+        expect(out.qitemId).toBe(moved);
+        expect(codes(out)).toContain("push_origin_unchecked");
+        expect(laptop.repo.getById(moved)?.body).toBe("local work");
+        expect(rows()).toBe(before);
+        const seatBack = await readBack(moved, "seat");
+        expect(seatBack.status).toBe(404);
+        expect(await seatBack.text()).toBe(JSON.stringify({ sideApplied: "seat", error: "qitem_not_found", rowUnderId: "unchecked",
+          message: `the item under ${moved} here was recorded before this host told a seat's create from a relayed one, so it can't be shown to be this create` }));
+        const relayBack = await readBack(moved, "relay");
+        expect(relayBack.status).toBe(404);
+        expect(await relayBack.text()).toBe(JSON.stringify({ sideApplied: "relay", error: "qitem_not_found",
+          message: `no item ${moved} from host-laptop is here`, rowUnderId: "unchecked" }));
+      });
+
+      // The moved-item answer is about this host's own row under the id. When the row under the id is another host's moved
+      // item and this sender's item is another row, by a receipt without a kind, the answer is about that item: it was
+      // recorded before the two creates were told apart.
+      it("a seat read-back whose own item is another row by an older receipt says unchecked, even when another host's moved item is under the id", async () => {
+        const id = "qitem-self-legacy-own-elsewhere";
+        expect((await local(id)).status).toBe(201);
+        const theirs = (await (await push(id, { body: "other host's work" }, "host-sender")).json()) as Created;
+        const moved = theirs.qitemId;
+        expect(moved).not.toBe(id);
+        const mine = (await (await local(moved, "new work under the moved id")).json()) as Created;
+        expect(new Set([id, moved, mine.qitemId]).size).toBe(3);
+        unkindAll(moved);
+        const back = await readBack(moved, "seat");
+        expect(back.status).toBe(404);
+        expect(await back.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "unchecked", sideApplied: "seat" });
       });
 
       it("a read-back that names no side answers as before; an unknown side is refused", async () => {

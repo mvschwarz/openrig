@@ -753,7 +753,8 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
     const movedHere = !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId);
     const rowKind = selfRowKind(db, qitemId, digest);
     if (seat) {
-      if (rowKind === "seat") return { kind: "as-is", possibleDuplicateOf: [] };
+      // A seat's row the seat's create keeps, unless it is itself a moved item: under its new id it is neither side's.
+      if (rowKind === "seat" && !movedHere) return { kind: "as-is", possibleDuplicateOf: [] };
       if (rowKind === "unknown") return { kind: "as-is", possibleDuplicateOf: [], originUnchecked: true };
       // A relay's row (or a relay's moved item): the seat's create is other work, found by its own receipt or moved below.
       // Beside an older push receipt without a kind and no seat receipt, which create made that receipt isn't known: the
@@ -877,14 +878,26 @@ export function senderLocalItem(db: Database.Database, qitemId: string, senderHo
 }
 
 /**
+ * #4658 follow-up: whether the row under this id is itself a moved item whose receipt says whose create it was (a seat's
+ * or a relay's, or a pull). Such an item is that create's work, never a create sent under its new id. One moved by a push
+ * receipt without a kind is from before this host told the two creates apart, and its read-back answers as before.
+ */
+export function knownMovedItem(db: Database.Database, qitemId: string): boolean {
+  const moved = !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId);
+  return moved && selfRowKind(db, qitemId, null) !== "unknown";
+}
+
+/**
  * #4345 item 10: whether the item the seat side reads under this host's own id (`senderLocalItem` with `provenLocal`)
  * is the seat's by a record that says so: the seat's row under the id, or a seat receipt. An item reached through a
  * record from before this host told the two creates apart (a row without a digest, a push receipt without a kind, or
- * a relay's row beside one) can't be shown to be the seat's, so a lost create's read-back doesn't confirm from it.
+ * a relay's row beside one) can't be shown to be the seat's, so a lost create's read-back doesn't confirm from it. Nor
+ * does a moved item under its new id: it is the work of the create that moved, not of a create sent under that id.
  */
 export function seatItemProven(db: Database.Database, qitemId: string, senderHostId: string, localQitemId: string): boolean {
   const origin = itemOrigin(db, qitemId);
-  if (localQitemId === qitemId && origin?.senderHostId === senderHostId && selfRowKind(db, qitemId, origin.digest) === "seat") return true;
+  if (localQitemId === qitemId && origin?.senderHostId === senderHostId && selfRowKind(db, qitemId, origin.digest) === "seat"
+    && !db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId)) return true;
   return receiptIfTable(db, senderHostId, qitemId, true)?.localQitemId === localQitemId;
 }
 
