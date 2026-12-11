@@ -268,6 +268,16 @@ export class NodeLauncher {
       OPENRIG_NODE_ID: node.id,
       OPENRIG_SESSION_NAME: sessionName,
       OPENRIG_RUNTIME: node.runtime ?? undefined,
+      // The node's own logicalId/permissionPolicy, straight from this launch's DB record -
+      // true for a statically-declared member and a dynamically rig-add/grow'd one alike,
+      // since both are the same `node` row by the time launchNode runs. A community-harness
+      // launcher (e.g. kimchi-tui) previously had no reliable way to learn either without
+      // re-deriving them by scanning on-disk rig.yaml, which a dynamically-added member was
+      // never written back into (OPR.0.3.3.24 deliberately dropped that YAML round-trip) -
+      // so this was silently empty for any dynamic member. Passing both directly here removes
+      // the need for a launcher to guess or scan anything at all.
+      OPENRIG_AGENT_LOGICAL_ID: logicalId,
+      OPENRIG_PERMISSION_POLICY: node.permissionPolicy ?? undefined,
       ...this.sessionEnv,
       ...(node.runtime ? this.runtimeSessionEnv[node.runtime] : undefined),
       // A one-off CLAUDE_CONFIG_DIR or CODEX_HOME is left out: a seat's home comes from its stored env: alone.
