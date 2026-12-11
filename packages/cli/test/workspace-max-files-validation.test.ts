@@ -55,6 +55,7 @@ describe("parseMaxFilesStrict — pure helper", () => {
     expect(parseMaxFilesStrict("1")).toBe(1);
     expect(parseMaxFilesStrict("12")).toBe(12);
     expect(parseMaxFilesStrict("10000")).toBe(10000);
+    expect(parseMaxFilesStrict(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
   });
   it("rejects garbage tails (BC-1 root cause)", () => {
     expect(() => parseMaxFilesStrict("12abc")).toThrow(/positive integer/);
@@ -102,9 +103,9 @@ describe("rig workspace validate --max-files — CLI-side discriminator (BLOCK 1
     expect(parsed.error.action).toMatch(/--max-files/);
   });
 
-  it("rejects 'abc', '0', '-1' equivalently", async () => {
+  it("rejects invalid counts before contacting the daemon", async () => {
     for (const bad of ["abc", "0", "-1"]) {
-      const post = vi.fn();
+      const post = vi.fn(async () => ({ status: 200, data: { gapCount: 0 } }));
       const deps = fakeRunningDeps(post);
       const out = captureStdout();
       const root = workspaceCommand(deps);
@@ -138,11 +139,14 @@ describe("rig workspace validate --max-files — CLI-side discriminator (BLOCK 1
     expect(joined).toMatch(/Pass a positive integer/);
   });
 
-  // Positive case is covered by parseMaxFilesStrict pure-helper test
-  // above ("accepts positive integers"); driving end-to-end here
-  // requires stubbing the daemon-status check too, which is covered
-  // by the daemon-lifecycle adopt/expand test pattern (out of scope
-  // for this BC discriminator).
+  it.each(["9007199254740993", "9".repeat(310)])("sends a finite cap for an oversized count", async count => {
+    const post = vi.fn(async () => ({ status: 200, data: { gapCount: 0 } }));
+    const out = captureStdout();
+    try {
+      await workspaceCommand(fakeRunningDeps(post)).parseAsync(["validate", "/tmp/ws", "--max-files", count, "--json"], { from: "user" });
+      expect(post).toHaveBeenCalledWith("/api/workspace/validate", expect.objectContaining({ maxFiles: Number.MAX_SAFE_INTEGER }));
+    } finally { out.restore(); }
+  });
 });
 
 describe("rig workspace validate daemon error reporting", () => {
