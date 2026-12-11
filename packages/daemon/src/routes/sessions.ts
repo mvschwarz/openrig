@@ -378,7 +378,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
 
   // A model the seat's original process ran, for this launch from that exact snapshot only.
   const keepModel = typeof body.keepModel === "string" ? body.keepModel.trim() : undefined;
-  if (body.keepModel !== undefined && (!keepModel || body.snapshotId === undefined)) {
+  if (body.keepModel !== undefined && (!keepModel || typeof body.snapshotId !== "string" || !body.snapshotId.trim())) {
     return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 

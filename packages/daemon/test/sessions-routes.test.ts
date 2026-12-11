@@ -238,6 +238,9 @@ describe("Session routes", () => {
 
   it.each([
     [{ keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: null, keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "", keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "  ", keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
     [{ snapshotId: "snap-1", keepModel: "  " }, "invalid_keep_model"],
     [{ snapshotId: "snap-1", keepModel: 7 }, "invalid_keep_model"],
     [{ keepModel: "gpt-6.1-sol", retryStartupFrom: { member: { id: "worker" }, rigRoot: "/project" } }, "invalid_retry"],

@@ -98,6 +98,14 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
       opts.host = resolveEffectiveHost(opts.host);
       const deps = getDeps();
       const keepModel = opts.keepModel?.trim();
+      // A daemon from before --keep-model ignores it and launches the seat's usual model, so a launched seat whose result
+      // reports no kept model is said out loud; the launch itself stands.
+      const reportUnkeptModel = (ok: boolean, data: unknown) => {
+        const launched = (data as { launched?: Array<{ keptModel?: unknown }> } | null | undefined)?.launched ?? [];
+        if (keepModel && ok && launched.length > 0 && !launched.some((seat) => seat.keptModel)) {
+          console.warn(`Warning: the daemon didn't report a kept model, so the seat may be on its usual model; a daemon older than --keep-model ignores the option.`);
+        }
+      };
       if (opts.keepModel !== undefined
         && (!keepModel || !nodeRef || !opts.snapshotId || opts.seats || opts.plan || opts.retryStartupFrom || opts.rigRoot)) {
         console.error("--keep-model needs a model id, one seat and --snapshot-id; it doesn't combine with --seats, --plan or --retry-startup-from.");
@@ -213,6 +221,7 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
           ? `/api/rigs/${encodeURIComponent(rigId)}/nodes/launch-subset`
           : `/api/rigs/${encodeURIComponent(rigId)}/nodes/${encodeURIComponent(nodeRef!)}/launch`;
         const result = await runRemoteHttpOp(opts.host, "POST", apiPath, body, deps, opts);
+        reportUnkeptModel(result.ok && (result.data as { ok?: unknown } | undefined)?.ok === true, result.data);
         const notAPlan = Boolean(opts.plan && !isPlanAnswer(result.data) && answerShowsAction(result.ok, result.data));
         if (notAPlan) {
           console.error(`Host ${opts.host}: ${notAPlanMessage(opts.host)}`);
@@ -406,6 +415,7 @@ export function launchCommand(depsOverride?: StatusDeps): Command {
       if (keepModel) body.keepModel = keepModel;
 
       const res = await client.post<LaunchResponse>(`/api/rigs/${encodeURIComponent(rigId)}/nodes/${encodeURIComponent(nodeRef)}/launch`, body, { timeoutMs: 120_000 });
+      reportUnkeptModel(res.status < 400 && res.data.ok === true, res.data);
       if (opts.json) {
         console.log(JSON.stringify(res.data, null, 2));
         if (res.status >= 400) process.exitCode = 1;

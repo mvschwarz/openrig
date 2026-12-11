@@ -319,6 +319,8 @@ export interface RestoreOrchestratorDeps {
     beforeNativeDispatch?: () => boolean;
     /** Told the new session's id as soon as its row is committed (NodeLauncher's onSessionRegistered). */
     onSessionRegistered?: (sessionId: string) => void;
+    /** A model given for this launch only (`keepModel`), launched in place of the seat's own; nothing is saved. */
+    model?: string;
   }) => Promise<{
     status: "launched" | "failed" | "attention_required";
     error?: string;
@@ -2597,19 +2599,20 @@ export class RestoreOrchestrator {
       return restoreEffort.effort;
     };
     // The model `rig seat set-model` saved after the snapshot is the newer choice, and it says so when it differs. A model
-    // this launch was given (`keepModel`) wins over both, for this launch only, and says what it ran in place of.
+    // this launch was given (`keepModel`) wins over both, for this launch only, and names the model it's selected in place of.
+    // Selected, not yet dispatched: the seat's status says whether its agent started.
     let restoreModel: string | null | undefined;
     const modelForRestore = (): string | null => {
       if (restoreModel === undefined) {
-        const saved = this.liveModel(rigId, node, selected?.nodeId);
+        const otherwise = this.liveModel(rigId, node, selected?.nodeId);
         const kept = opts?.keepModel;
-        restoreModel = kept ?? saved;
+        restoreModel = kept ?? otherwise;
         if (kept) {
-          if (kept !== saved) {
-            warnings?.push(`Restore: ${node.logicalId}: runs ${kept} for this launch only, ${saved
-              ? `in place of its saved model ${saved}; the saved model is unchanged.` : "and has no saved model; none is saved now."}`);
+          if (kept !== otherwise) {
+            warnings?.push(`Restore: ${node.logicalId}: selected ${kept} for this launch (--keep-model) in place of ${otherwise
+              ? `${otherwise}, the model it would otherwise use` : "the runtime's default model"}; the seat's saved model is unchanged.`);
           }
-          opts?.onKeptModel?.({ model: kept, insteadOf: saved });
+          opts?.onKeptModel?.({ model: kept, insteadOf: otherwise });
         } else if (node.model && restoreModel !== node.model) {
           warnings?.push(`Restore: ${node.logicalId}: this restore launched the seat's saved model ${restoreModel}, not ${node.model} from the snapshot.`);
         }
@@ -3113,6 +3116,7 @@ export class RestoreOrchestrator {
           // shell did: this run's `--cwd`, else the saved folder.
           const fresh = await this.freshLaunch(rigId, launchResult.session.nodeId,
             { processLimitsMode: "recovery", ...(opts?.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}),
+              ...(opts?.keepModel ? { model: modelForRestore() ?? undefined } : {}),
               ...(opts?.keepPane && launchResult.binding.tmuxPane ? { keepPane: launchResult.binding.tmuxPane, sessionName } : {}),
               ...(replacementNativeAllowed ? { beforeNativeDispatch: replacementNativeAllowed } : {}),
               ...((opts?.keepPane || onSessionLaunched) ? { onSessionRegistered: (sessionId: string) => {

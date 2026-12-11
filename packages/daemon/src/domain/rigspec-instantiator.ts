@@ -2453,6 +2453,9 @@ export class PodRigInstantiator {
     keepPane?: string;
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
+    /** A model given for this launch only (a restore's `keepModel`): the member's model for this launch; the node and the
+     *  recipe are unchanged. */
+    model?: string;
     },
   ): Promise<{ status: "launched" | "failed" | "attention_required"; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
     processLimits?: SeatProcessLimitsNotice; seatCatalogScanned?: true }> {
@@ -2478,7 +2481,7 @@ export class PodRigInstantiator {
       };
     }
 
-    const member = this.persistedMember(node, context.member);
+    const member = { ...this.persistedMember(node, context.member), ...(opts?.model ? { model: opts.model } : {}) };
 
     // A fresh launch from the recipe runs no rig preflight, so the agent spec it resolves reports its own advisories.
     // The launch uses this same resolution rather than reading the spec again.

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { createFullTestDb } from "./helpers/test-app.js";
+import { createFullTestDb, createTestApp, mockNativeRuntime } from "./helpers/test-app.js";
+import type { RigSpec } from "../src/domain/types.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -69,8 +70,7 @@ describe("A launch from an exact snapshot keeps a given model for that launch on
       expect(result.ok).toBe(true);
       expect(launchedModel).toBe(s.c.kept);
       expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: s.c.kept, insteadOf: s.c.saved } });
-      expect(text).toContain(`runs ${s.c.kept} for this launch only`);
-      expect(text).toContain(s.c.saved);
+      expect(text).toContain(`selected ${s.c.kept} for this launch (--keep-model) in place of ${s.c.saved}, the model it would otherwise use`);
       expect(text).not.toContain("launched the seat's saved model");
       expect(s.savedModel()).toBe(s.c.saved);
       expect(s.modelEvents().n).toBe(0);
@@ -78,14 +78,13 @@ describe("A launch from an exact snapshot keeps a given model for that launch on
     });
   }
 
-  it("codex: a seat with no saved model launches the kept one and says it has no saved model", async () => {
+  it("codex: a seat with no saved model launches the kept one in place of the runtime's default", async () => {
     const s = seat("codex", null);
     const { result, launchedModel, text } = await s.launch(s.c.kept);
     expect(result.ok).toBe(true);
     expect(launchedModel).toBe(s.c.kept);
     expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: s.c.kept, insteadOf: null } });
-    expect(text).toContain(`runs ${s.c.kept} for this launch only`);
-    expect(text).toContain("no saved model");
+    expect(text).toContain(`selected ${s.c.kept} for this launch (--keep-model) in place of the runtime's default model`);
     expect(s.savedModel()).toBeNull();
     s.db.close();
   });
@@ -96,7 +95,7 @@ describe("A launch from an exact snapshot keeps a given model for that launch on
     expect(result.ok).toBe(true);
     expect(launchedModel).toBe(s.c.saved);
     expect(text).not.toContain("keptModel");
-    expect(text).not.toContain("for this launch only");
+    expect(text).not.toContain("for this launch (--keep-model)");
     s.db.close();
   });
 
@@ -118,5 +117,52 @@ describe("A launch from an exact snapshot keeps a given model for that launch on
     expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: s.c.kept, insteadOf: "gpt-6.1-terra" } });
     expect(s.savedModel()).toBe("gpt-6.1-terra");
     s.db.close();
+  });
+
+  it("codex: with no saved model now, the kept model is named in place of the snapshot's, the model the launch would otherwise use", async () => {
+    const s = seat("codex", runtimes.codex.saved);
+    s.db.prepare("UPDATE nodes SET model = NULL WHERE id = ?").run(s.node.id);
+    const { result, launchedModel, text } = await s.launch(s.c.kept);
+    expect(launchedModel).toBe(s.c.kept);
+    expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: s.c.kept, insteadOf: s.c.saved } });
+    expect(text).toContain(`in place of ${s.c.saved}, the model it would otherwise use`);
+    expect(s.savedModel()).toBeNull();
+    s.db.close();
+  });
+});
+
+// A pod seat that relaunches fresh (its restore policy) and has no saved startup context is launched from its persisted recipe.
+// The kept model reaches that launch too, as the member's model for this launch only; the recipe and the saved model are unchanged.
+describe("A kept model reaches a pod seat's fresh launch from its recipe", () => {
+  it("launches the kept model and reports it, leaving the recipe and the saved model as they were", async () => {
+    const db = createFullTestDb();
+    let setup!: ReturnType<typeof createTestApp>;
+    const freshLaunch = vi.fn(async (rigId: string, nodeId: string, launchOpts?: Parameters<typeof setup.podInstantiator.launchPersistedFresh>[2]) =>
+      setup.podInstantiator.launchPersistedFresh(rigId, nodeId, launchOpts));
+    const freshLaunchAvailable = vi.fn((rigId: string, nodeId: string) => setup.podInstantiator.canLaunchPersistedFresh(rigId, nodeId));
+    setup = createTestApp(db, { ...mockNativeRuntime(() => "codex"), freshLaunch, freshLaunchAvailable });
+    const rig = setup.rigRepo.createRig("keep-recipe");
+    db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES (?, ?, ?, ?)").run("pod-keep", rig.id, "dev", "Development");
+    const rigRoot = process.cwd();
+    const rigSpec: RigSpec = { version: "0.2", name: "keep-recipe", edges: [], pods: [{ id: "dev", label: "Development", edges: [],
+      members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: "." }] }] };
+    const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", model: "gpt-6-astra", agentRef: "local:agents/impl",
+      profile: "default", cwd: rigRoot, podId: "pod-keep", launchRecipe: { version: 1, rigRoot, rigSpec } });
+    db.prepare("UPDATE nodes SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(node.id);
+    const session = setup.sessionRegistry.registerSession(node.id, "dev-impl@keep-recipe");
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateBinding(node.id, { tmuxPane: "%7" });
+    const snapshot = setup.snapshotCapture.captureSnapshot(rig.id, "manual");
+    setup.sessionRegistry.updateStatus(session.id, "exited");
+    const launchBinding = vi.spyOn(setup.podInstantiator, "launchBinding").mockResolvedValue({ status: "launched" });
+
+    const result = await setup.restoreOrchestrator.launchSingleNode(rig.id, "dev.impl", { snapshotId: snapshot.id, keepModel: "gpt-6.1-sol" });
+
+    expect(freshLaunch).toHaveBeenCalledWith(rig.id, node.id, expect.objectContaining({ model: "gpt-6.1-sol" }));
+    expect(launchBinding).toHaveBeenCalledWith(expect.objectContaining({ member: expect.objectContaining({ model: "gpt-6.1-sol" }) }));
+    expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: "gpt-6.1-sol", insteadOf: "gpt-6-astra" } });
+    expect((db.prepare("SELECT model FROM nodes WHERE id = ?").get(node.id) as { model: string }).model).toBe("gpt-6-astra");
+    expect(setup.rigRepo.getNodeLaunchRecipe(node.id)).toEqual({ version: 1, rigRoot, rigSpec });
+    db.close();
   });
 });

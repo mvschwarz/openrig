@@ -736,8 +736,9 @@ export interface RestoreNodeResult {
   /** #3253: the seat was launched without its requested process limit (the request stays stored; a fresh launch
    *  applies it). */
   processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
-  /** The model this launch was given for itself (`keepModel`) and launched the seat with, and the saved model it ran in
-   *  place of (null: none saved). The seat's saved model is unchanged. */
+  /** The model this launch was given for itself (`keepModel`) and selected for the seat, and the model it would otherwise
+   *  have used: the seat's saved model, else the snapshot's (null: the runtime's default). Selected, not proof of dispatch:
+   *  the seat's status says whether its agent started. The seat's saved model is unchanged. */
   keptModel?: KeptModel;
 }
 
