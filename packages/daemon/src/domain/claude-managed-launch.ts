@@ -257,7 +257,7 @@ export class ClaudeManagedLaunch {
     const checked: string[] = opts.settingsOnly ? [] : [opts.storedLogin ? "the launch environment"
       : "the launch environment (a pane shell's own exports are unset for Claude's process when the token applies)"];
     const notChecked = ["managed settings (a managed-settings.json file, MDM or the server)",
-      ...(opts.storedLogin ? ["the pane shell's own exports (its startup files), which a launch without an explicit permission mode keeps"] : [])];
+      ...(opts.storedLogin ? ["the pane shell's own exports (its startup files), whose CLAUDE_CODE_OAUTH_TOKEN a seat on its default login keeps"] : [])];
     const root = projectRootForLocalSettings(cwd);
     const files: Array<[string, string]> = [
       [path.join(this.configPaths(cwd, nodeId).configDir, "settings.json"), "user"],
@@ -518,6 +518,11 @@ export class ClaudeManagedLaunch {
       ...(target.recordToken && target.session ? { recordFor: target.session } : {}),
       ...(target.accountHome !== undefined ? { ref: target.accountHome === null ? target.accountToken : target.accountToken ?? null, required: !!target.accountHome } : {}) });
     const tokenStep = token ? `${token.step} && ` : "";
+    // A seat on its default login (no account home, no token of its own) keeps a CLAUDE_CODE_OAUTH_TOKEN its pane shell
+    // exports (for example from `claude setup-token` in its startup files), as a launch without an explicit permission mode
+    // does: that token is the login the seat had before it chose Manual or Auto. An account home or a seat token still
+    // decides the login, so neither keeps it.
+    const paneLogin = !accountHome && !token ? ["CLAUDE_CODE_OAUTH_TOKEN"] : [];
     const warnings = Object.freeze([...(token?.warnings ?? []), ...(token ? await this.tokenPrecedenceWarnings(target.nodeId, token.ref) : [])]);
     return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, ...(context.launcher ? { launcher: context.launcher } : {}), executableIsScript: context.executableIsScript, selectedScript: context.prefix[0], command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
       assertCurrent();
@@ -534,7 +539,8 @@ export class ClaudeManagedLaunch {
       }
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
       const keep = [...selectedKeys, ...terminalKeys, "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
-        ...Object.keys(launchEnv).filter(key => !credentialKeys.includes(key)), ...(token ? [token.ref.kind === "api-key" ? "ANTHROPIC_API_KEY" : "CLAUDE_CODE_OAUTH_TOKEN"] : [])];
+        ...Object.keys(launchEnv).filter(key => !credentialKeys.includes(key)), ...(token ? [token.ref.kind === "api-key" ? "ANTHROPIC_API_KEY" : "CLAUDE_CODE_OAUTH_TOKEN"] : []),
+        ...paneLogin];
       // env -0 keeps multiline values out of the name parser. The existing daemon's Node reads
       // that pipe with an empty environment (no pane NODE_OPTIONS); only removal names reach argv.
       const removalArgs = `const data=require("node:fs").readFileSync(0,"utf8"); if(!data.endsWith("\\0"))process.exit(1); `
