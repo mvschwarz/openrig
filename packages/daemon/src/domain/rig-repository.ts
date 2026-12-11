@@ -15,6 +15,8 @@ import { ulid } from "ulid";
 import { deriveComposeProjectName } from "./compose-project-name.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 import { mergeSeatEnv, parseStoredSeatEnv, type SeatEnv } from "./seat-env.js";
+import { parseStoredRigWatchdogs } from "./rigspec-watchdogs.js";
+import type { RigSpecWatchdog } from "./types.js";
 import { seatAccountHome, RUNTIME_HOME_VAR, withoutIgnoredRuntimeHomes } from "./seat-runtime-home.js";
 import { claudeSeatTokenRefProblem, parseClaudeSeatTokenRef, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
 import type {
@@ -507,6 +509,23 @@ export class RigRepository {
   }
 
   /** Persist the rig-level `env:` block from the spec, or null to clear. */
+  /** #4398: the rig's applied `watchdogs:` list; an empty list or null clears it. */
+  setRigWatchdogs(rigId: string, watchdogs: readonly RigSpecWatchdog[] | null): void {
+    if (!this.hasRigColumn("watchdogs_json")) {
+      if (watchdogs && watchdogs.length > 0) throw new Error("Cannot persist watchdogs: database migration is required");
+      return;
+    }
+    this.db.prepare("UPDATE rigs SET watchdogs_json = ?, updated_at = ? WHERE id = ?")
+      .run(watchdogs && watchdogs.length > 0 ? JSON.stringify(watchdogs) : null, new Date().toISOString(), rigId);
+  }
+
+  /** #4398: the rig's applied `watchdogs:` list (empty when none), or the reason the stored list can't be read. */
+  getRigWatchdogs(rigId: string): { list: RigSpecWatchdog[] } | { error: string } {
+    if (!this.hasRigColumn("watchdogs_json")) return { list: [] };
+    const row = this.db.prepare("SELECT watchdogs_json FROM rigs WHERE id = ?").get(rigId) as { watchdogs_json: string | null } | undefined;
+    return parseStoredRigWatchdogs(row?.watchdogs_json);
+  }
+
   setRigEnv(rigId: string, env: SeatEnv | null): void {
     if (!this.hasRigColumn("env_json")) return;
     this.db.prepare("UPDATE rigs SET env_json = ?, updated_at = ? WHERE id = ?")

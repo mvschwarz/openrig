@@ -359,6 +359,7 @@ import type {
   CompactionStrategy,
   ContinuityPolicyMaterializer,
 } from "./continuity-policy-materializer.js";
+import { DeclaredWatchdogs, type RetiredDeclaredJob } from "./declared-watchdogs.js";
 import { isKeptPluginSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
 import { claudeSeatSkillsNote, ensureSeatSkillPlugin, seatCatalogKeptNote, seatSkillRejectionNotes, migrateLegacyProjectSkills, refusedSeatSkillsRootForNode, seatSkillLocation, seatSkillPaths, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, packagedSeatSkills } from "./seat-skill-storage.js";
 import { carrySeatLaunchAdditions, prepareSeatLaunchAdditions, type SeatLaunchAdditionsCarry } from "./seat-launch-additions.js";
@@ -433,6 +434,9 @@ interface PodInstantiatorDeps {
   /** #3395: arms one model node's seat-pool job on launch and re-apply; returns the launch warning, or null. Not on a
    *  member add or an expansion: a block stored there arms at the next re-apply or daemon start. */
   seatPoolArm?: (nodeId: string) => string | null;
+  /** #4398: the rig's declared watchdogs. A started target's are ensured where its continuity notice is armed, and an
+   *  apply retires the declarations its spec dropped. */
+  declaredWatchdogs?: Pick<DeclaredWatchdogs, "armForNode" | "retireUndeclared" | "restoreRetired">;
 }
 
 export interface MaterializeResult {
@@ -741,6 +745,9 @@ export class PodRigInstantiator {
   ): Promise<MaterializeOutcome> {
     const persistedEvents: Array<ReturnType<EventBus["persistWithinTransaction"]>> = [];
     const nodeResults: Array<{ logicalId: string; status: "materialized" }> = [];
+    if (opts?.targetRigId && rigSpec.watchdogs?.length) {
+      preflightWarnings.push(`watchdogs: ${rigSpec.watchdogs.map((w) => w.id).join(", ")} not applied: adding to an existing rig keeps the rig's own watchdogs; declare them in the rig's spec`);
+    }
 
     // S5b running-name guard (OPR.0.5.4.11) — CREATE branch only: an expansion
     // (targetRigId) adds to an existing rig and never mints a name, so the
@@ -779,6 +786,8 @@ export class PodRigInstantiator {
         if (!opts?.targetRigId) this.persistRigStartupLayers(materializedRigId, rigSpec, rigRoot);
         // #80: the rig's seat grouping, read at each seat launch (both pod-aware rig-create sites; an expansion keeps it).
         if (!opts?.targetRigId && rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(materializedRigId, rigSpec.seatSlice);
+        // #4398: both pod-aware rig-create sites; an expansion keeps the rig's own list.
+        if (!opts?.targetRigId) this.persistRigWatchdogs(materializedRigId, rigSpec);
 
         // OPR.0.4.8.3 Seam B: persist the rig-level permission_policy REF (raw, like role) —
         // this is ONE of TWO rig-persist sites (materializeValidatedSpec + instantiate); missing
@@ -1692,7 +1701,12 @@ export class PodRigInstantiator {
       }
       archivedGenerations = stopped.rigIds;
     }
-    const restoreArchived = () => { for (const id of archivedGenerations) this.deps.rigRepo.unarchiveRig(id); };
+    let retiredJobs: RetiredDeclaredJob[] = [];
+    const restoreArchived = () => {
+      for (const id of archivedGenerations) this.deps.rigRepo.unarchiveRig(id);
+      // #4398: the restored rig's declared jobs come back too, with their ids, stops and timing.
+      this.deps.declaredWatchdogs?.restoreRetired(retiredJobs);
+    };
 
     let rigId: string;
     let createdRigId: string | null = null;
@@ -1710,10 +1724,12 @@ export class PodRigInstantiator {
         const rig = this.deps.rigRepo.createRig(rigSpec.name, opts?.installRoot);
         // Grouping must persist with creation, so a missing migration leaves no partial rig.
         if (rigSpec.seatSlice) this.deps.rigRepo.setRigSeatSlice(rig.id, rigSpec.seatSlice);
+        const retired = this.persistRigWatchdogs(rig.id, rigSpec);
         opts?.recordCreated?.(rig.id);
-        return rig;
+        return { rig, retired };
       });
-      const rig = create();
+      const { rig, retired } = create();
+      retiredJobs = retired;
       rigId = rig.id;
       createdRigId = rig.id;
       const nonInterruptive = opts?.nonInterruptive ?? rigSpec.nonInterruptive;
@@ -2013,6 +2029,12 @@ export class PodRigInstantiator {
 
     if (edgesRecorded && Object.keys(nodeIdMap).length === rigSpec.pods.reduce((count, pod) => count + pod.members.length, 0)) {
       opts?.recordRosterComplete?.();
+    }
+
+    // #4398: a declaration whose target did not start stays unregistered, and says so; its target's next start registers it.
+    if (this.deps.declaredWatchdogs && rigSpec.watchdogs?.length) {
+      const started = new Set(nodeResults.filter((n) => n.status !== "failed").map((n) => n.logicalId));
+      podInstantiateWarnings.push(...DeclaredWatchdogs.unstartedWarnings(rigSpec.watchdogs, started));
     }
 
     // OPR.0.3.2.CT (conveyor-trust-minimal-fix):
@@ -2665,6 +2687,13 @@ export class PodRigInstantiator {
     return resolvePermissionPolicyAttachment(ref, rigRoot, {
       readFile: (p) => this.deps.fsOps.readFile(p),
     });
+  }
+
+  /** #4398: store the rig's `watchdogs:` list and retire the jobs of declarations it dropped, in the creating transaction,
+   *  so a database without the migration refuses the rig instead of dropping the list. */
+  private persistRigWatchdogs(rigId: string, rigSpec: PodRigSpec): RetiredDeclaredJob[] {
+    this.deps.rigRepo.setRigWatchdogs(rigId, rigSpec.watchdogs ?? null);
+    return this.deps.declaredWatchdogs?.retireUndeclared(rigId, rigSpec.name, rigSpec.watchdogs ?? []) ?? [];
   }
 
   /** Store the rig's authored startup layers, with the absolute root their paths resolve against. */
@@ -3322,6 +3351,10 @@ export class PodRigInstantiator {
         );
       }
     }
+    if ((startupResult.ok || startupResult.startupStatus === "attention_required") && this.deps.declaredWatchdogs) {
+      const declared = this.deps.declaredWatchdogs.armForNode(input.rigId, input.nodeId);
+      if (declared.length > 0) (launchResult.warnings ??= []).push(...declared);
+    }
 
     // OPR.0.3.2.CT — preserve the attention_required distinction so
     // the instantiator can leave a recoverable rig + sessions instead
@@ -3467,6 +3500,10 @@ export class PodRigInstantiator {
       startupActions: startup.actions,
       isRestore: false,
     });
+    if (startupResult.ok && this.deps.declaredWatchdogs) {
+      const declared = this.deps.declaredWatchdogs.armForNode(input.rigId, input.nodeId);
+      if (declared.length > 0) (launchResult.warnings ??= []).push(...declared);
+    }
 
     return {
       status: startupResult.ok ? "launched" : "failed",

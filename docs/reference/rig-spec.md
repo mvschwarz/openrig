@@ -189,6 +189,7 @@ edges:
 | `services` | ServicesBlock | no | — | Optional managed services (Docker Compose). When present, `rig up` boots them before any agent launches; `rig import` doesn't boot them. |
 | `pods` | Pod[] | yes | — | At least one pod required. Each pod is a bounded context containing members and pod-local edges. |
 | `edges` | CrossPodEdge[] | no | `[]` | Cross-pod edges connecting members in different pods. Must use fully-qualified `pod.member` IDs. |
+| `watchdogs` | Watchdog[] | no | — | Recurring jobs the rig owns, each `{id, policy, target, interval_seconds, message}`. Only `policy: periodic-reminder` can be declared in this version. Each job is registered once its `pod.member` target has started. See "Recurring watchdog jobs" below. |
 
 **Launching one spec under another name.** `rig up <spec> --name <rig>` creates the rig as `<rig>` instead of the spec's `name:`, so one spec can run as several rigs at once, for example `--name alpha` and `--name beta`, with seats `{pod}-{member}@alpha` and `{pod}-{member}@beta`. The spec file is not changed. The rig keeps the chosen name from then on: `rig ps`, `rig down alpha`, `rig up alpha --existing`, snapshots and restore all use it. The same checks as a launch without `--name` apply to the chosen name: a running rig of that name refuses the launch, and a stopped one is archived and replaced, as an explicit spec import does today. `--name` does not rename an existing rig, so the CLI refuses it with the name of an existing rig to restore, with a topology and with a GitHub bundle link. A library spec name works: `rig up starter --name beta` launches the library spec as `beta` even while a rig named `starter` exists. Over `--host`, pass the spec path or bundle file with `--name`. A spec that sets `services.project_name` refuses `--name`: every rig launched from it would share that Compose project, and `rig down` or a failed service boot of one would stop the others' services. Without `project_name`, each rig gets its own project. Two launches of the same spec started at the same moment can answer 409 (already in progress for this source) even under different names; start them one after the other.
 
@@ -1354,6 +1355,41 @@ instead run `git restore CLAUDE.md`; that command discards every unstaged change
 to the file, not only OpenRig's blocks. Running `rig down` on a rig that still uses
 the default is not a substitute: it strips every OpenRig block from that
 directory's `CLAUDE.md`, including blocks written by other rigs.
+
+### Recurring watchdog jobs (`watchdogs`)
+
+A rig can declare its own recurring wakes. The rig owns each job, so `rig up` on a fresh machine, `rig export` and
+bundles all carry it:
+
+```yaml
+watchdogs:
+  - id: rig-review
+    policy: periodic-reminder
+    target: ops.optimiser          # pod.member, like a cross-pod edge
+    interval_seconds: 7200
+    message: "Run the rig review."
+```
+
+- `id` is required and unique within the list. It may use letters, digits, `.`, `_` and `-`. The rig's name and the
+  `id` identify the job: running `rig up` on the spec again, a daemon restart or a retry finds the same job, with its
+  history and timing. Two rigs can use the same `id` without affecting each other.
+- `policy` must be `periodic-reminder` in this version. `rig spec validate` reports any other policy, an unknown key,
+  a target that isn't a member of the rig, an `interval_seconds` that isn't a positive integer and a missing `message`.
+  For other policies, use `rig watchdog register`.
+- The job is registered when its target starts: on the first start, a restore or a seat start. If the target fails to
+  start, the launch warns `declared watchdog "<id>" not registered`, and the target's next start registers it.
+  Validating, exporting or bundling a spec never starts a job.
+- The daemon registers the job as `daemon@kernel`, so `rig watchdog update` refuses it. Edit the spec instead: a new
+  `interval_seconds` or `message` updates the same job when its target next starts. A new `target` retires the old job
+  and registers a replacement. If you stopped the old job by hand, the replacement is stopped too.
+- `rig down` stops the rig's declared jobs, and `rig up` resumes them. A job you stopped with `rig watchdog stop` stays
+  stopped through `rig down`, `rig up` and spec edits.
+- Removing a declaration retires its job when the spec is next applied. Archiving or deleting the rig retires the rig's
+  jobs too. Retired jobs keep their history in `rig watchdog list`. A rig of the same name, or the unarchived rig, puts
+  an archived or deleted rig's job back when its target starts.
+- `rig export` writes the list as you declared it, without job ids, timestamps or history. A rig created from the
+  exported spec gets its own job for its own member.
+- Jobs registered with `rig watchdog register` are never changed by any of this, even for the same seat.
 
 ---
 
@@ -2532,6 +2568,8 @@ spec can pass `rig spec validate` and then fail at preflight or import. Run
 26. `applies_on` values must be from: `fresh_start`, `restore`.
 27. `launch_wrapper` is valid on `pi`, `omp-tui`, `codex`, `claude-code` and supported community-harness members (`[]` included); see the [runner contract](harness-runner-contract.md#2-declare-it-what-the-preset-says-fixed-at-launch) for community capability requirements. It must be an array of strings without NUL/CR/LF, and `launch_wrapper[0]` (when non-empty) must be an absolute path or a bare command name on the daemon `PATH`.
 28. What is inside a member's `pool` block is checked as advisories only, never as errors; see [Seat pool](#seat-pool-pool).
+29. Each `watchdogs` entry needs a unique `id`, `policy: periodic-reminder`, a `target` that is a `pod.member` of the
+    rig, a positive integer `interval_seconds` and a non-empty `message`, and no other keys.
 
 ---
 

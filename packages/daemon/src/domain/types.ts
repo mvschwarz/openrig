@@ -1693,8 +1693,21 @@ export interface RigSpec {
   services?: RigServicesSpec;
   /** PL-007 Workspace Primitive — optional typed workspace declaration. */
   workspace?: WorkspaceSpec;
+  /** #4398: recurring watchdog jobs the rig owns (spec `watchdogs:`); see rigspec-watchdogs.ts. */
+  watchdogs?: RigSpecWatchdog[];
   pods: RigSpecPod[];
   edges: RigSpecCrossPodEdge[];
+}
+
+/** #4398: one entry of a rig's `watchdogs:` list. Only `periodic-reminder` can be declared in this version. */
+export interface RigSpecWatchdog {
+  /** Stable within the rig: the rig's name and this id are the job's identity across applies. */
+  id: string;
+  policy: "periodic-reminder";
+  /** `pod.member` in the same rig. */
+  target: string;
+  intervalSeconds: number;
+  message: string;
 }
 
 /** The validated source needed to recreate a fresh pod-aware seat. */

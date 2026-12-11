@@ -194,6 +194,7 @@ import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
 import { makeSeatPoolExecutor, readSeatPoolDispatchWindow, readSeatPoolHold, seatPoolQueueEffects, type SeatPoolStateReads } from "./domain/seat-pool-executor.js";
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
+import { DeclaredWatchdogs } from "./domain/declared-watchdogs.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
 import { convergeOp } from "./domain/topology-converge.js";
@@ -1615,7 +1616,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // #3395: the seat-pool arm the launch and the re-apply call, bound once the pool is composed below (with the session
   // transport); until then, and without it, nothing is armed.
   const lateSeatPoolArm: { fn?: (nodeId: string) => string | null } = {};
+  // #4398: the rig's declared watchdogs, ensured at each target start and stopped by `rig down`.
+  const declaredWatchdogs = new DeclaredWatchdogs({ db, rigRepo, jobsRepo: watchdogJobsRepoInstance });
   const podInstantiator = new PodRigInstantiator({
+    declaredWatchdogs,
     db, rigRepo, podRepo,
     rosterReadyNotice: (rigId, sessions) => noticeRosterReady(queueRepoInstance, rigId, sessions),
     seatPoolArm: (nodeId) => lateSeatPoolArm.fn?.(nodeId) ?? null,
@@ -1660,6 +1664,24 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       targetSession: live.sessionName, sessionId: live.sessionId });
     return null;
   };
+  // #4398: every start that arms continuity (restore, seat start) ensures the seat's declared watchdogs too; this is how
+  // `rig up <name>` resumes the jobs `rig down` stopped. Declared jobs don't depend on the continuity policy, so a seat
+  // with none still gets them.
+  {
+    const armContinuityOnly = persistedArmSeatContinuity;
+    persistedArmSeatContinuity = async (rigId, nodeId) => {
+      let continuity: string | null = null;
+      try {
+        continuity = await armContinuityOnly!(rigId, nodeId);
+      } catch (err) {
+        continuity = `continuity policy was not armed for node ${nodeId}: ${(err as Error).message}`;
+      }
+      const declared = sessionRegistry.getLatestLiveSessions(rigId).some((session) => session.nodeId === nodeId)
+        ? declaredWatchdogs.armForNode(rigId, nodeId) : [];
+      const problems = [...(continuity ? [continuity] : []), ...declared];
+      return problems.length > 0 ? problems.join("; ") : null;
+    };
+  }
 
   const podBundleSourceResolver = new PodBundleSourceResolver();
 
@@ -2040,6 +2062,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     teardownOrchestrator: new RigTeardownOrchestrator({
       db, rigRepo, sessionRegistry, tmuxAdapter, snapshotCapture, eventBus, resumeMetadataRefresher, serviceOrchestrator,
       claudeCollectorAssetPath,
+      stopDeclaredWatchdogs: (rigId) => { declaredWatchdogs.stopForRigDown(rigId); },
       releaseClaimedSession: async (sessionId) => {
         const released = await rigLifecycleService.unclaimSession(sessionId);
         return released.ok ? { ok: true } : { ok: false, error: released.error };
@@ -3249,8 +3272,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           if (job.state === "active") watchdogJobsRepoInstance.markTerminal(job.jobId, reason);
         }
       };
-      rigRepo.onRigArchived = (rig) => retireWhenUnwatched(rig.name, "rig archived");
-      rigRepo.onRigDeleted = (rig) => retireWhenUnwatched(rig.name, "rig deleted");
+      // #4398: declared watchdogs follow their own rig on the same hooks (declared-watchdogs.ts).
+      rigRepo.onRigArchived = (rig) => {
+        retireWhenUnwatched(rig.name, "rig archived");
+        declaredWatchdogs.retireForRig(rig.id, "rig archived");
+      };
+      rigRepo.onRigDeleted = (rig) => {
+        retireWhenUnwatched(rig.name, "rig deleted");
+        declaredWatchdogs.retireForRig(rig.id, "rig deleted");
+      };
       rigRepo.onRigUnarchived = (rig) => {
         arm(rig.name, (job) => watchdogJobsRepoInstance.ensureAutoRegistrationAtStartup(job, warn));
       };
