@@ -1,3 +1,4 @@
+import { registerAnswerQuestion, checkAnswerQuestionRetry, type AnswerConversation } from "./queue-answer-conversation.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
@@ -965,6 +966,7 @@ export interface QueueCreateInput {
   writerRuntime?: string;
   /** Explicit opt-in by the local authenticated adapter, bound to its grant's registered person. */
   lateAnswerRecipient?: string;
+  answerConversation?: AnswerConversation;
   /** The conversation a person chose to answer this goal from, already resolved by the create route (return-route.ts),
    *  and how it was established. A cancel-and-replace successor (handedOffFrom) without one keeps the original's. */
   returnRoute?: string | null;
@@ -4189,6 +4191,10 @@ export class QueueRepository {
         this.markLateAnswerQueued(late);
         followUpEvents = this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(late.question_id), { ...late, queued: 1 }, true);
       }
+      const stoppedQuestion = input.answerConversation ? this.lateAnswerRecord("question_id", created.qitemId) : undefined;
+      if (stoppedQuestion?.stopped) {
+        followUpEvents.push(...this.reconcileLateAnswer(this.getByIdOrThrow(created.qitemId), stoppedQuestion, true).followUpEvents);
+      }
       if (this.outbox && input.nudge !== false && !startsBlocked) {
         try {
           // A savepoint removes any partial intent when staging fails, while
@@ -4229,6 +4235,7 @@ export class QueueRepository {
             existing.destinationSession === input.destinationSession &&
             existing.sourceSession === input.sourceSession
           ) {
+            checkAnswerQuestionRetry(this.db, existing.qitemId, input);
             const late = this.lateAnswerRecord("question_id", existing.qitemId);
             if (input.lateAnswerRecipient !== undefined && (late?.principal !== input.identityPrincipal
               || late?.recipient !== input.lateAnswerRecipient)) {
@@ -4455,6 +4462,7 @@ export class QueueRepository {
     this.persistReturnRoute(id, input.returnRoute ?? replaced?.returnRoute ?? null,
       input.returnRoute ? input.returnRouteBasis ?? null : replaced?.returnRouteBasis ?? null);
     if (input.lateAnswerRecipient !== undefined) this.registerLateAnswer(id, input, input.lateAnswerRecipient);
+    registerAnswerQuestion(this.db, id, input);
     this.persistMintingGeneration(id, input.sourceSession);
     const notification = this.classifyOwnerNotification({
       action: "create",

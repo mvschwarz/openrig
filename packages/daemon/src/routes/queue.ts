@@ -1,3 +1,4 @@
+import { QueueAnswerConversation, parseAnswerConversation, answerQuestionMembership } from "../domain/queue-answer-conversation.js";
 import { createHash } from "node:crypto";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
@@ -66,7 +67,7 @@ import { sharedChannelFor } from "../domain/gateway/participants.js";
 import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
 import { listCommitTransitions } from "../domain/queue-commit-transitions.js";
 import { feedPerspective } from "../domain/feed-perspective.js";
-import { waitForQueueItem } from "../domain/queue-read-wait.js";
+import { waitForAnswerConversation, waitForQueueItem } from "../domain/queue-read-wait.js";
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 import { conversationPluginOffer, type CodexConfigChanges } from "../domain/codex-config-changes.js";
@@ -1351,6 +1352,7 @@ export function queueRoutes(): Hono {
       humanDetail?: string | null;
       replyTo?: string | null;
       humanQuestions?: HumanQuestion[] | null; // shape validated by the repository (invalid_human_questions)
+      answerConversation?: unknown;
       lateAnswerRecipient?: unknown; // supplied by the authenticated local MCP adapter from its grant
       summary?: string | null;
       evidenceRef?: string | null;
@@ -1427,6 +1429,14 @@ export function queueRoutes(): Hono {
       || typeof lateAnswerRecipient !== "string" || !/^[a-z0-9][a-z0-9._-]*@external$/.test(lateAnswerRecipient)
       || (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())))) {
       return c.json({ error: "late_answer_refused", message: "A late answer needs an authenticated local caller with a registered person." }, 400);
+    }
+
+    let answerConversation;
+    try { answerConversation = parseAnswerConversation(body.answerConversation); }
+    catch (error) { return errorResponse(c, error); }
+    if (answerConversation && (!recorded.identityPrincipal || recorded.identityProvenance !== "principal:v1"
+      || (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())))) {
+      return c.json({ error: "answer_conversation_refused", message: "An answer conversation needs an authenticated local caller." }, 400);
     }
 
     const parkRequested = body.blockedOn != null || body.wakeAfterSeconds != null;
@@ -1717,6 +1727,7 @@ export function queueRoutes(): Hono {
           wakeWindow: true, // #4490: an agent's own row may share its destination's wake window
           ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
           ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
+          ...(answerConversation ? { answerConversation } : {}),
           ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
         }, createId ? () => {
             // #3269: an id staged on this host for a pull receiver isn't also made a queue row by this route (staging refuses
@@ -1817,10 +1828,12 @@ export function queueRoutes(): Hono {
         codexConfigAdvisory(c, () => isConversation(responseItem.sourceSession))].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
+      const membership = answerConversation ? answerQuestionMembership(getRepo(c).db, responseItem.qitemId) : undefined;
       return c.json({
         ...responseItem,
         ...(finalId !== createId ? { senderQitemId: createId } : {}),
         ...(lateAnswer ? { lateAnswer } : {}),
+        ...(membership ? { answerConversation: membership } : {}),
         ...(parkRequested ? { parkWarning: parkConfirmed && !parkWarning ? null : parkWarning } : {}),
         ...(advisories.length ? { advisories } : {}),
         // Whether this work's creator is the person's conversation, for the receipt's no-wake advice: one OpenRig issued an
@@ -2398,6 +2411,44 @@ export function queueRoutes(): Hono {
     } catch (err) {
       return errorResponse(c, err);
     }
+  });
+
+  // These writes belong only to the authenticated local principal and seat that created the questions.
+  // Conversation names are caller chosen; the repository namespaces them by both principal and seat.
+  app.post("/answer-conversations/:conversationId/:action", async c => {
+    const identity = requireSenderIdentity(c, { verb: "wait for conversation answers" });
+    if (!identity.ok) return identity.response;
+    const { identityPrincipal } = resolveRecordedIdentity(c, identity);
+    if (!identityPrincipal) return c.json({ error: "answer_conversation_refused", message: "An authenticated local caller must own the conversation." }, 403);
+    const body: unknown = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
+    const conversation = new QueueAnswerConversation(getRepo(c), {
+      id: c.req.param("conversationId"), principal: identityPrincipal, caller: identity.session,
+    });
+    try {
+      const action = c.req.param("action");
+      if (action !== "read" && action !== "stop") return c.json({ error: "not_found" }, 404);
+      const confirmed = "confirmedAnswerIds" in body ? body.confirmedAnswerIds : [];
+      if (!Array.isArray(confirmed) || !confirmed.every((id): id is string => typeof id === "string")) {
+        return c.json({ error: "invalid_answer_confirmation" }, 400);
+      }
+      if (action === "stop") {
+        const recipient = "recipient" in body && typeof body.recipient === "string" ? body.recipient : undefined;
+        conversation.confirm(confirmed);
+        return c.json({ followUps: conversation.stop(recipient) });
+      }
+      const seconds = "waitSeconds" in body ? body.waitSeconds : 0;
+      const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+      const configured = store?.resolveOne(QUEUE_WAIT_MAX_SECONDS_KEY).value;
+      const ceiling = isQueueWaitCeiling(configured) ? configured : DEFAULT_QUEUE_WAIT_MAX_SECONDS;
+      if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 0 || seconds > ceiling) {
+        return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
+      }
+      conversation.confirm(confirmed);
+      const result = await waitForAnswerConversation(() => conversation.next(), getEventBus(c), seconds, c.req.raw.signal);
+      if (seconds > 0) exemptSlowOpRequest(c);
+      return c.json(result);
+    } catch (error) { return errorResponse(c, error); }
   });
 
   // The MCP adapter writes this independently of the canceled read's signal.

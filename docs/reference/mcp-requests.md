@@ -47,6 +47,48 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
 - **Say how the recipient picks requests up** when the team list says (when its person asks it, or on its check-in
   schedule). When the list doesn't say, it's unknown: don't promise a time.
 
+## Waiting for answers in one conversation
+
+An authenticated local HTTP connection with a seat can group new questions using
+`rig_queue_create` with `answerConversation: { id: "call-unique-id", position: 0 }`.
+Append the next question at position 1, then 2, and so on. Each still has its own
+`qitemId`; retry with the same question id, conversation id and position. A retry
+neither duplicates the question nor moves it. Membership is stored with the question.
+The same conversation name under a different principal or seat names a separate set.
+
+Call `rig_queue_show` with `conversationId` instead of `qitemId`, and optionally a
+positive `waitSeconds`. It returns the next unconfirmed answer in question order as
+soon as that answer is ready. A does not wait for B; an early B remains behind A.
+Another concurrent HTTP create can append a question while the wait is open.
+`rig_queue_wait` is still the seat's work inbox, not this answer stream.
+
+An `outcome: "answer"` includes the queue `item` and a stable `answerId`. Deduplicate
+by that id before presenting it. On the next call, pass the ids the client confirms
+it received/presented in `confirmedAnswerIds`. Until confirmed, retrying returns the
+same answer; reading alone does not consume it. Only previously offered answer ids
+can be confirmed. `waiting`, `attention`, `empty`, `timeout` and `stopped` are not
+answers. `attention` includes the blocking or handed-off item: follow it separately
+with `qitemId`, within the connection's existing permissions.
+
+At an orderly call end, use `conversationId`, `stop: true`, and any final
+`confirmedAnswerIds`. Timeout, cancellation and disconnect also stop that
+conversation. Every unconfirmed question opted into `lateAnswer: true` is then
+armed through the existing native late-answer path, including an already answered
+B waiting behind A. A create arriving after the stop is armed too. Late answers
+require the grant's registered person and an explicit local lead destination.
+Questions without that opt-in remain readable but have no promised follow-up.
+
+A returned `followUps` array names each eligible question and whether its stop was
+`recorded` or `unconfirmed`. A failed stop request reports `followUp: "unconfirmed"`;
+do not rely on those follow-ups. Disconnect failures are also logged by the HTTP
+adapter because it can no longer return a response. `recorded` means native recovery
+intent is saved, not that the person has received an update. Confirmation lost before
+it is recorded can cause an answer to be presented again through recovery.
+A stopped conversation stays stopped; use a new id for the next call. The question
+records and confirmations survive a daemon restart. Whether a particular voice app
+can issue a concurrent create while its tool call is open needs qualification in
+that app; HTTP server support alone does not establish that.
+
 ## Answering what's addressed to you
 
 Items addressed to your seat are yours; `rig_queue_list` with `owned` set lists them. For each, claim it
