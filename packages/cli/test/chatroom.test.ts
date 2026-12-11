@@ -354,15 +354,21 @@ describe("Chatroom CLI", () => {
     expect(output).toContain("hello");
   });
 
-  it("includes a new message in the default cursor's millisecond regardless of its random suffix", async () => {
+  it.each([
+    { lookupMs: 0, messageMs: 0, arrival: "in the starting millisecond" },
+    { lookupMs: 100, messageMs: 50, arrival: "while resolving the rig" },
+  ])("includes a message arriving $arrival", async ({ lookupMs, messageMs }) => {
     vi.useFakeTimers();
     const now = Date.parse("2026-12-05T00:00:00Z");
     vi.setSystemTime(now);
-    const id = factory(() => 0)(now);
+    const id = factory(() => 0)(now + messageMs);
     const older = { ...chatMessages[0]!, id: factory(() => 0.999999)(now - 1), body: "old message" };
-    const arriving = { ...chatMessages[0]!, id, body: "same millisecond" };
+    const arriving = { ...chatMessages[0]!, id, body: "new message" };
     const get = vi.spyOn(DaemonClient.prototype, "get")
-      .mockResolvedValueOnce({ status: 200, data: rigSummary })
+      .mockImplementationOnce(async () => {
+        vi.setSystemTime(now + lookupMs);
+        return { status: 200, data: rigSummary } as never;
+      })
       .mockImplementation(async (url) => {
         const after = new URL(url, "http://localhost").searchParams.get("after") ?? "";
         return { status: 200, data: [older, arriving].filter((message) => message.id > after) } as never;
@@ -373,7 +379,7 @@ describe("Chatroom CLI", () => {
       ]));
       await vi.advanceTimersByTimeAsync(1000);
       const { logs, exitCode } = await run;
-      expect(logs.join("\n")).toContain("[alice] same millisecond");
+      expect(logs.join("\n")).toContain("[alice] new message");
       expect(logs.join("\n")).not.toContain("old message");
       expect(exitCode).toBeUndefined();
     } finally {
