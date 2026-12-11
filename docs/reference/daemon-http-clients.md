@@ -47,7 +47,7 @@ in the case named:
 | `slowOperations` | When the slow-operation recorder runs. |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
 | `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
-| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones. |
+| `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). A complete pass with none of those actions is `clean`. Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones, except a task whose seat's delivery is held by an active [delivery drain](#per-rig-delivery-drain), which it skips. |
 | `terminals` | Whether the daemon reaches its tmux server, from what it last observed (healthz doesn't call tmux). `state` is `ok`, `degraded` (a server doesn't answer) or `unknown` (none observed yet, or a server's last reading couldn't be made); each entry of `servers` has `socket`, `state` (`reachable`, `unreachable`, or `unknown` when the return probe couldn't be read: not held, with the loss it was watching in `lastLoss`), `since` (when that state began), `lastCheckedAt`, `transitions`, and in `cause` the tmux diagnostic while unreachable or why the reading is unknown. `status` stays `"ok"`: the daemon is up even when its terminals can't be reached. |
 | `backgroundWork` | Running seats with a positively observed missing pane or session. Each entry has `nodeId`, `rigId`, `sessionName`, `state: "unknown"`, `reason`, `observedAt`, and `processes`: previously sampled descendants still matching their process identity, with PID, start time and executable name only. Arguments and paths are omitted. The list is not exhaustive: sampling gaps, unavailable process information, unobserved descendants, restarts and reparenting can leave it empty even when work remains. No process is stopped. `backgroundWorkUnavailable: true` means the diagnostic itself could not be read. |
 
@@ -242,8 +242,10 @@ scope and returns its own snapshot and truncation flag.
 The read uses one local database snapshot and includes closed rows and archived transitions. Both row participants
 must belong to the named rig. Both `member@rig` and `member@rig@host` use the segment after the first
 `@` as the rig, regardless of host. A transition match contains the row ID and participants, the transition ID,
-note, actor and provenance. Only possible mentions by the row's destination seat with recorded
-`transport:v1` provenance can match. Transitions without that provenance are excluded from transition matching.
+note, actor, provenance and `identityPrincipal` (the recorded JSON string, or null). Possible mentions by the row's
+destination seat with recorded `transport:v1` or `principal:v1` provenance can match. Other provenance is excluded
+from transition matching. The principal is preserved from both live and archived history; consumers must validate
+its source and grant against their own reviewer policy before counting an MCP verdict.
 Imported transitions carry `importedFrom` with the original `hostId`, `mintedAt` and `transitionId`,
 alongside the recorded actor and provenance. The consumer still interprets the note and decides whether it grants anything.
 `namesCommit` records whether the request, summary or resolution literally mentions the commit. A row that
@@ -617,6 +619,16 @@ Detail reads remain separate; clients need not fetch every body just to label co
   started, and a restart counts again from zero. A job with no quiet decision yet reads `total: 0` and
   `lastReason: null`. Two reads give a rate of quiet decisions; that rate alone doesn't show the scheduler's cadence
   or health, and the loud outcomes stay in `recentHistory`.
+- **Watchdog jobs:** `GET /api/watchdog/list` with no query returns every job as an array, stopped and terminal
+  history included, so on a long-lived daemon it grows with every job ever registered. To read only what you need, add
+  any of `state` (`active`, `stopped` or `terminal`; repeat it or separate several with commas), `target` (a session)
+  and `limit` (1 to 1,000). The answer is then one page, `{ jobs, nextAfter }`, in registration order (then job id),
+  chosen by the database rather than filtered after reading every job. `nextAfter` is a job id: pass it as `after` for
+  the next page. It is `null` when the page completes the selection, so a short page with a `null` `nextAfter` is the
+  whole answer. Without `limit`, the page holds every match, and an empty `state` (such as `state=`) filters no state.
+  An unknown state returns 400 `state_invalid` and a bad `limit` 400 `limit_invalid`, each with the reason in
+  `message`, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
+  way, and `--state` and `--target` pass through.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
 - **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take

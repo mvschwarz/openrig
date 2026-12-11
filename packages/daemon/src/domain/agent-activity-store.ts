@@ -841,19 +841,32 @@ export class AgentActivityStore {
 
 /** Whether this occupant's runtime hooks have already reported, read from the node's retained activity. Only a hook
  *  stamped with a generation `fromThisOccupant` accepts counts: an unstamped one can't be told from a previous
- *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report. */
+ *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report.
+ *
+ *  Each distinct text generation the node's runtime hooks reported is offered to `fromThisOccupant`, in generation
+ *  order, until one is accepted. idx_events_runtime_hook_generation (migration 222) holds exactly those rows keyed by
+ *  generation, so each step is one index seek: a node with a long history and no accepted generation costs a few
+ *  seeks rather than a walk of every activity row it ever recorded. */
 export function occupantRuntimeHookRecorded(db: Database.Database, nodeId: string, fromThisOccupant: (generation: string) => boolean): boolean {
-  // SQLite streams DISTINCT generations in seq order through the existing node/type/seq index, so a match can stop early.
-  const rows = db.prepare(`SELECT DISTINCT json_extract(payload, '$.activity.generation') AS generation
-    FROM events WHERE node_id = ? AND type = 'agent.activity'
-      AND json_valid(payload) AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
-      AND json_type(payload, '$.activity.generation') = 'text'
-    ORDER BY seq DESC`).iterate(nodeId) as IterableIterator<{ generation: string }>;
-  for (const row of rows) {
+  const first = db.prepare(RUNTIME_HOOK_FIRST_GENERATION_SQL);
+  const next = db.prepare(RUNTIME_HOOK_NEXT_GENERATION_SQL);
+  for (let row = first.get(nodeId) as { generation: string | null } | undefined; row?.generation != null;
+    row = next.get(nodeId, row.generation) as { generation: string | null } | undefined) {
     if (fromThisOccupant(row.generation)) return true;
   }
   return false;
 }
+
+// The WHERE terms repeat the index's own, so SQLite can use the partial index; INDEXED BY holds it there, since the
+// planner otherwise prefers the node/type/seq index's two equality terms.
+const RUNTIME_HOOK_GENERATION = `json_extract(payload, '$.activity.generation')`;
+const RUNTIME_HOOK_ROWS = `FROM events INDEXED BY idx_events_runtime_hook_generation
+  WHERE node_id = ? AND type = 'agent.activity' AND json_valid(payload)
+    AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
+    AND json_type(payload, '$.activity.generation') = 'text'`;
+const RUNTIME_HOOK_FIRST_GENERATION_SQL = `SELECT MIN(${RUNTIME_HOOK_GENERATION}) AS generation ${RUNTIME_HOOK_ROWS}`;
+const RUNTIME_HOOK_NEXT_GENERATION_SQL = `SELECT MIN(${RUNTIME_HOOK_GENERATION}) AS generation ${RUNTIME_HOOK_ROWS}
+    AND ${RUNTIME_HOOK_GENERATION} > ?`;
 
 /** The activity a runtime hook event means, before freshness or generation checks. The one mapping behind
  *  ingest, the send gate and the wake ladder. `seatRuntime` is the managed seat's runtime: runtime_error is

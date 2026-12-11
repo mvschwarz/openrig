@@ -131,7 +131,7 @@ export class CodexResumeAdapter {
     if (codexConfigProfile?.trim()) {
       const { verifyCodexProfileLoads } = await import("../domain/codex-profile-preflight.js");
       const execFn = this.options.exec ?? ((cmd: string) => execRuntimeProbe("codex.resume.profile_preflight", cmd,
-        codexHome ? { cwd, env: { ...process.env, CODEX_HOME: codexHome, ...(this.options.launchPath ? { PATH: this.options.launchPath } : {}) } } : {}));
+        { cwd, env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), ...(this.options.launchPath !== undefined ? { PATH: this.options.launchPath } : {}) } }));
       const probeResult = await verifyCodexProfileLoads(codexConfigProfile, execFn, undefined, codexHome);
       if (!probeResult.ok) {
         return {
@@ -188,7 +188,7 @@ export class CodexResumeAdapter {
       effort,
     ) + ` -C ${shellQuote(cwd)}` + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
 
-    const launchEnv = [this.options.launchPath ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
+    const launchEnv = [this.options.launchPath !== undefined ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
     let correctionWarning: string | undefined;
     const staged = this.options.seatLaunchEnvironment
       // #3703 (Root, 12-08): a failed correction for a selected account home or a wrapper starts with a warning, not a refusal.
@@ -196,9 +196,10 @@ export class CodexResumeAdapter {
           startOnFailedCorrection: (warning: string) => { correctionWarning = warning; } })
       : launchEnv.length ? `env ${launchEnv.join(" ")} ${cmd}` : cmd;
     if (beforeNativeDispatch && !beforeNativeDispatch()) return { ok: false, code: "attention_required", message: "Selected history changed during Codex resume preparation; no native command was sent." };
+    // The staged script execs Codex, so Codex replaces the staging shell and the pane's foreground is Codex (#4731).
     const textResult = beforeNativeDispatch
-      ? await this.tmux.sendShellCommand(tmuxSessionName, staged, () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Codex resume input"); })
-      : await this.tmux.sendShellCommand(tmuxSessionName, staged);
+      ? await this.tmux.sendShellCommand(tmuxSessionName, staged, () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Codex resume input"); }, { execInScript: true })
+      : await this.tmux.sendShellCommand(tmuxSessionName, staged, undefined, { execInScript: true });
     if (!textResult.ok) {
       return { ok: false, code: "resume_failed", message: textResult.message };
     }
@@ -339,6 +340,21 @@ export class CodexResumeAdapter {
         ok: false,
         code: "attention_required",
         message: "Codex resume could not be verified; launch retained: the pane shows a shell that isn't a proven idle shell, so a launch script may still be starting Codex.",
+        evidence: finalContent.split("\n").slice(-12).join("\n"),
+      };
+    }
+
+    // The staged launch execs Codex (#4731), so a resume still drawing, or waiting at one of Codex's own screens (workspace
+    // trust, hook review, model selection, an update), holds the pane as Codex rather than behind a shell label.
+    // Unconfirmed isn't failed: as at the managed resume's bound, the launch is kept for attention. A failed resume would
+    // have restore stop the session as a blank agent, though a person could answer the screen.
+    if (finalProbe.status === "inconclusive") {
+      return {
+        ok: false,
+        code: "attention_required",
+        message: finalProbe.code === "awaiting_runtime"
+          ? "Codex resume could not be verified; launch retained: the pane's foreground isn't a shell, and Codex hasn't shown its interactive screen, so it may still be starting."
+          : `Codex resume could not be verified; launch retained: ${finalProbe.detail}`,
         evidence: finalContent.split("\n").slice(-12).join("\n"),
       };
     }

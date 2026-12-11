@@ -866,6 +866,21 @@ describe("SeatHandoverService", () => {
     },
   );
 
+  // #4692 r3: another seat's tmux session can hold this seat's dotted logical-id spelling, and seat status then finds that seat by
+  // that name, as delivery does. The handover reads its own seat back by node, never by a rebuilt name.
+  it("reports the handed-over seat's own status, even when another seat's tmux session holds its dotted spelling", async () => {
+    const { rig } = seedSeat();
+    const other = rigRepo.addNode(rig.id, "other.seat", { runtime: "codex", cwd: "/project" });
+    const otherSession = sessionRegistry.registerSession(other.id, "dev.impl@seat-rig");
+    sessionRegistry.updateStatus(otherSession.id, "running");
+    sessionRegistry.updateBinding(other.id, { tmuxSession: "dev.impl@seat-rig", tmuxPane: "%5" });
+    const discovered = seedDiscovery();
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "identity check", source: `discovered:${discovered.id}`, operator: "lead@seat-rig" });
+    if (!result.ok || !("result" in result)) throw new Error("expected handover result");
+    expect(result.result.currentStatus).toMatchObject({ handoverResult: "complete", previousOccupant: "dev-impl@seat-rig", startupStatus: "ready",
+      handoverAt: "2026-04-24T18:30:00.000Z" });
+  });
+
   it("neutralizes the retired watchdog when a real handover admits a noncanonical discovered successor", async () => {
     const now = new Date("2026-04-24T18:30:00.000Z");
     db.exec(watchdogHistorySchema.sql);
@@ -1331,6 +1346,21 @@ describe("SeatHandoverService", () => {
     expect(packet).toContain("--- Predecessor recap unavailable: no resume token recorded for the departing codex session ---");
     // the base packet still delivers the captured predecessor terminal.
     expect(packet).toContain("predecessor screen tail");
+  });
+
+  it("the captured predecessor terminal leaves out Claude's faint prompt suggestion, which nobody typed", async () => {
+    seedSeat({ runtime: "codex" });
+    // Claude draws its suggested next prompt faint in the input box; a plain capture can't tell it from typed text.
+    const screen = (prompt: string) => ["● Appended step-1 to notes.md.", "", "─".repeat(40), prompt, "─".repeat(40), "  ⏵⏵ accept edits on (shift+tab to cycle)"].join("\n");
+    capturePaneScreen.mockImplementation(async (_target: string, opts?: { escapeSequences?: boolean }) =>
+      opts?.escapeSequences ? screen("\x1b[39m❯ \x1b[2mappend step-2\x1b[0m") : screen("❯ append step-2"));
+
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh" });
+
+    expect(result.ok).toBe(true);
+    const [, packet] = sendText.mock.calls[0]!;
+    expect(packet).toContain("● Appended step-1 to notes.md.");
+    expect(packet).not.toContain("append step-2");
   });
 
   it("B16 rework: packet delivery uses the shared paste-then-submit sequencing — a settle sleep BETWEEN send_text and Enter (r2 live: without it the packet sat staged-unsent 46s)", async () => {

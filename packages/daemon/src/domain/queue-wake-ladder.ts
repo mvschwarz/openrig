@@ -19,7 +19,7 @@ import { isTypedGateBlocker } from "./queue-blocker.js";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
 import { HELD_SENDER_NOTICE_PREFIX } from "./outbox-handler.js";
 import { readWakeOutcome } from "./connection-contract.js";
-import { runSyncSite } from "./sync-site-wrap.js";
+import { recordSlowSyncSite, runSyncSite } from "./sync-site-wrap.js";
 // S01 (OPR.0.5.5.1) — WAKE OR ESCALATE ON BATONS. A handoff whose wake fails must never
 // silently park: today one failed nudge is recorded and nothing follows (the measured
 // dominant 0.5.3 failure class — a perfect surviving packet, a recipient never woken).
@@ -818,6 +818,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
   const status = deps.status;
   try {
     const now = deps.now ?? new Date();
+    const mark = tickPhaseClock();
     // Retire only aggregates whose explicitly tagged underlying members all
     // resolved. Legacy untagged history is not interpreted from its body.
     const aggregates = deps.db.prepare("SELECT qitem_id, source_session, tags, ts_created FROM queue_items WHERE state IN ('pending','in-progress','blocked') AND tags LIKE ?").all(`%"${WAKE_ESCALATION_TAG}"%`) as Array<{ qitem_id: string; source_session: string; tags: string; ts_created: string }>;
@@ -829,6 +830,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
         return row && (!["pending", "in-progress", "blocked"].includes(row.state) || row.lastNudgeResult === "verified" || Boolean(row.claimedAt && row.claimedAt > aggregate.ts_created));
       })) await deps.queueRepo.update({ qitemId: aggregate.qitem_id, actorSession: aggregate.source_session, state: "done", closureReason: "no-follow-on", transitionNote: "wake recovery resolved: tagged obligations no longer require delivery recovery" });
     }
+    mark("retire_aggregates");
     const intervalS = deps.retryIntervalSeconds ?? resolveWakeRetryIntervalSeconds();
     const cap = deps.retryCap ?? resolveWakeRetryCap();
     const windowMin = deps.unconfirmedWindowMinutes ?? resolveWakeUnconfirmedWindowMinutes();
@@ -863,11 +865,13 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     } catch (err) {
       log(`[wake-ladder] prompt refusal pass failed; continuing existing ladder: ${err instanceof Error ? err.message : String(err)}`);
     }
+    mark("prompt_refusals");
     try {
       await deliverOwedSenderNotices(deps, now, intervalS, cap);
     } catch (err) {
       log(`[wake-ladder] held sender notice pass failed; continuing existing ladder: ${err instanceof Error ? err.message : String(err)}`);
     }
+    mark("sender_notices");
     let exhaustedThisTick = 0;
     const usagePoolBySeat = new Map<string, UsageLimitPool>();
     if (deps.getProviderReadModel) {
@@ -887,6 +891,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
         log(`[wake-ladder] provider signal read unavailable; preserving shipped ladder: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    mark("usage_pools");
     const blockerByPool = new Map<string, QueueItem>();
 
     // Batons: handed-off rows still pending and unclaimed. Created-with-destination rows
@@ -929,6 +934,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       due: boolean;
       suspended: string | null;
     }
+    mark("candidate_reads");
     /** Escalation-phase members grouped per destination (F3 aggregation). */
     const escalating = new Map<string, Member[]>();
     /** Per-destination wake attempts inside the current window, across ALL ladders (F3
@@ -1101,6 +1107,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       escalating.get(dest)!.push({ row, view, mode, reason, due, suspended });
     }
 
+    mark("ladders");
     // F3 — per-destination aggregation: ONE escalation carrying the row list, refreshed
     // not duplicated (the S02 idempotency shape), and rung markers on every member baton.
     for (const [dest, members] of escalating) {
@@ -1207,6 +1214,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       }
     }
 
+    mark("escalations");
     const escalationsOpen = (
       deps.db
         .prepare(
@@ -1215,6 +1223,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
         )
         .get(`%"${WAKE_ESCALATION_TAG}"%`) as { n: number }
     ).n;
+    mark("finish");
     const outcome = actions.length > 0 ? "actions" : "clean";
     status?.record(outcome, { active: activeLadders, escalations: escalationsOpen, exhausted: exhaustedThisTick });
     return { outcome, actions };
@@ -1371,7 +1380,34 @@ const PROMPT_NEW_NOTE = "prompt escalation: a new permission prompt joined this 
 /** Rows whose tag text could hold the prompt alert tag: valid JSON stores a string verbatim or with backslash
  * escapes, so this superset (LIKE also ignores case) loses no row the exact json_each test below accepts. It only
  * spares JSON parsing of the rows that cannot match. The alert tag holds no LIKE wildcard. */
-const PROMPT_ALERT_ROWS = `(tags LIKE '%"${PROMPT_ALERT_TAG}"%' OR tags LIKE '%\\%')`;
+/** Byte-identical to idx_queue_items_prompt_alert's WHERE (migration 223), so the tick's alert reads use that partial
+ *  index instead of walking every queue row. */
+export const PROMPT_ALERT_ROWS = `(tags LIKE '%"${PROMPT_ALERT_TAG}"%' OR tags LIKE '%\\%')`;
+
+/** Every tag of every closed choice-prompt alert with the time it closed, read once per tick (`closedEpisode`). */
+export const CLOSED_PROMPT_ALERT_TAGS_SQL = `WITH alerts AS MATERIALIZED (
+        SELECT qitem_id, tags, state, source_session, handed_off_from FROM queue_items WHERE ${PROMPT_ALERT_ROWS}
+          AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)),
+      closed AS MATERIALIZED (
+        SELECT tags, (SELECT MIN(f.ts) FROM queue_transitions f WHERE f.qitem_id = q.qitem_id AND f.state = q.state) AS closed_at
+          FROM alerts q WHERE state NOT IN ('pending','in-progress','blocked')
+          AND (state != 'handed-off' OR NOT EXISTS (
+            SELECT 1 FROM alerts successor WHERE successor.handed_off_from = q.qitem_id))
+          -- A tagged local successor carries custody; replaced tags or no local successor leave a final disposition.
+          -- Older automatic retirements without a clear
+          -- marker likewise cannot silence a prompt that is still positively blocked. Manual closes stay final.
+          AND NOT EXISTS (SELECT 1 FROM queue_transitions t WHERE t.qitem_id = q.qitem_id
+            AND t.actor_session = q.source_session AND t.transition_note = ?
+            AND NOT EXISTS (SELECT 1 FROM queue_transitions c WHERE c.qitem_id = q.qitem_id
+              AND c.actor_session = ? AND c.transition_note = ?)))
+      SELECT j.value, closed.closed_at FROM closed, json_each(closed.tags) j`;
+
+/** Each choice-prompt alert's permission-hook episode tags, newest first, read when a permission prompt reads clear. */
+export const PERMISSION_PROMPT_ALERT_TAGS_SQL = `SELECT q.qitem_id, j.value FROM (
+            SELECT qitem_id, tags, ts_created FROM queue_items WHERE ${PROMPT_ALERT_ROWS}
+              AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)) q, json_each(q.tags) j
+          WHERE j.type = 'text' AND substr(j.value, 1, ?) = ? AND instr(j.value, '|permission-hook:') > 0
+          ORDER BY q.ts_created DESC, q.qitem_id DESC`;
 
 /** The rows a prompt refusal can still concern: open rows, and the rows an open prompt alert recovers (its exact
  * `recovery-for:<id>` tags), each kept when one of its own transitions carries a refusal note. Read from the open rows
@@ -1393,6 +1429,19 @@ export const PROMPT_REFUSAL_CANDIDATES_SQL = `WITH scored AS MATERIALIZED (
         AND j.type = 'text' AND substr(j.value, 1, 13) = 'recovery-for:'
     ) c JOIN queue_items q ON q.qitem_id = c.qitem_id)
   SELECT qitem_id, destination_session FROM scored WHERE first_refusal IS NOT NULL ORDER BY first_refusal`;
+
+/** Names a tick's phases in the slow-operation log. Each mark records the time since the previous one (or since the
+ *  clock started) as `queue.wake_ladder.tick.<phase>`, only when it reaches the recorder's slow threshold, as a sync site
+ *  does. A phase can include awaited work, so a span is the phase's elapsed time, not proof the loop was held for all of
+ *  it; lined up with the event-loop gaps, it says which part of the tick was running during a freeze. */
+export function tickPhaseClock(now: () => number = () => performance.now()): (phase: string) => void {
+  let last = now();
+  return (phase) => {
+    const at = now();
+    recordSlowSyncSite(`queue.wake_ladder.tick.${phase}`, at - last, "ok");
+    last = at;
+  };
+}
 
 /** Named in the slow-operation log, so a stall during it is attributed to this read: one begin and one end record per tick. */
 export function readPromptRefusalCandidates(db: Database.Database): Array<{ qitem_id: string; destination_session: string }> {
@@ -1543,22 +1592,7 @@ async function advancePromptRefusals(
   let closedAlertAt: Map<string, string> | undefined;
   const closedEpisode = (episodeTag: string, promptStart?: string): boolean => {
     if (!closedAlertTags) {
-      const closedRows = deps.db.prepare(`WITH alerts AS MATERIALIZED (
-        SELECT qitem_id, tags, state, source_session, handed_off_from FROM queue_items WHERE ${PROMPT_ALERT_ROWS}
-          AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)),
-      closed AS MATERIALIZED (
-        SELECT tags, (SELECT MIN(f.ts) FROM queue_transitions f WHERE f.qitem_id = q.qitem_id AND f.state = q.state) AS closed_at
-          FROM alerts q WHERE state NOT IN ('pending','in-progress','blocked')
-          AND (state != 'handed-off' OR NOT EXISTS (
-            SELECT 1 FROM alerts successor WHERE successor.handed_off_from = q.qitem_id))
-          -- A tagged local successor carries custody; replaced tags or no local successor leave a final disposition.
-          -- Older automatic retirements without a clear
-          -- marker likewise cannot silence a prompt that is still positively blocked. Manual closes stay final.
-          AND NOT EXISTS (SELECT 1 FROM queue_transitions t WHERE t.qitem_id = q.qitem_id
-            AND t.actor_session = q.source_session AND t.transition_note = ?
-            AND NOT EXISTS (SELECT 1 FROM queue_transitions c WHERE c.qitem_id = q.qitem_id
-              AND c.actor_session = ? AND c.transition_note = ?)))
-      SELECT j.value, closed.closed_at FROM closed, json_each(closed.tags) j`)
+      const closedRows = deps.db.prepare(CLOSED_PROMPT_ALERT_TAGS_SQL)
         .all(PROMPT_ALERT_TAG, LEGACY_PROMPT_RETIRED_NOTE, LADDER_ACTOR, PROMPT_CLEARED_NOTE) as Array<{ value: unknown; closed_at: string | null }>;
       closedAlertTags = new Set(closedRows.map(row => row.value));
       closedAlertAt = new Map();
@@ -1654,11 +1688,7 @@ async function advancePromptRefusals(
       // without reopening or changing the owner's disposition; the next prompt gets a new key.
       if (state === "clear") {
         const prefix = `${PROMPT_EPISODE_TAG}${observation.destination}|permission-hook:${observation.episode}|`;
-        permissionAlertTags ??= deps.db.prepare(`SELECT q.qitem_id, j.value FROM (
-            SELECT qitem_id, tags, ts_created FROM queue_items WHERE ${PROMPT_ALERT_ROWS}
-              AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)) q, json_each(q.tags) j
-          WHERE j.type = 'text' AND substr(j.value, 1, ?) = ? AND instr(j.value, '|permission-hook:') > 0
-          ORDER BY q.ts_created DESC, q.qitem_id DESC`)
+        permissionAlertTags ??= deps.db.prepare(PERMISSION_PROMPT_ALERT_TAGS_SQL)
           .all(PROMPT_ALERT_TAG, PROMPT_EPISODE_TAG.length, PROMPT_EPISODE_TAG) as Array<{ qitem_id: string; value: string }>;
         const latest = permissionAlertTags.find(tag => tag.value.startsWith(prefix));
         const row = latest && deps.queueRepo.getById(latest.qitem_id);

@@ -66,7 +66,8 @@ function fixture() {
     expect(command).not.toContain(env.ANTHROPIC_API_KEY);
     // This starts a shell, a Node fixture and its CLI child before the local HTTP check.
     const { stdout } = await exec("/bin/bash", ["--noprofile", "--rcfile", rc, "-ic", command], { env, cwd: binding.cwd, timeout: 15_000 });
-    const observed = JSON.parse(stdout);
+    // The last line: an interactive bash also prints what /etc/bash.bashrc prints (Ubuntu: a sudo hint).
+    const observed = JSON.parse(stdout.trimEnd().split("\n").at(-1)!);
     expect(observed).toMatchObject({ body: { node: "node-current" }, home: env.OPENRIG_HOME, node: "node-current", OPENRIG_DB: env.OPENRIG_DB, TMUX_TMPDIR: env.TMUX_TMPDIR });
     if (!managed) expect(observed).toMatchObject({ generation: "successor-generation", HOME: "/user/home", CODEX_HOME: "/user/codex", CLAUDE_CONFIG_DIR: "/user/claude", USER_VALUE: "keep" });
     if (!managed) {
@@ -302,7 +303,7 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
     const command = await f.launch.command("seat@rig", "claude --resume 'same-id'", { nodeId: "node-current", runtime: "claude-code" });
     const result = await runStaged(f, command, "alias claude='FOO=keep claude --alias-flag'");
     expect(result.code, result.stderr).toBe(0);
-    expect(result.stdout.trim().split("\n")).toEqual(["keep", "--alias-flag", "--resume", "same-id"]);
+    expect(result.stdout.trim().split("\n").slice(-4)).toEqual(["keep", "--alias-flag", "--resume", "same-id"]);
   });
   it("a pinned classic Claude continuation puts the wrapper in front of the pinned executable", async () => {
     const f = fixture(); const w = loggingWrapper(f);

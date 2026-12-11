@@ -16,13 +16,8 @@ Then ask your agent something like "have my OpenRig team look into X".
 
 ## The full plugin
 
-OpenRig's own marketplace has the full plugin, which adds OpenRig's MCP server (typed tools, and the address set once
-in the plugin's settings):
-
-```sh
-claude plugin marketplace add mvschwarz/openrig
-claude plugin install openrig@openrig-app
-```
+OpenRig also has a full plugin for Claude Code, named `openrig`, which adds OpenRig's MCP server: typed tools instead of
+shell commands. It isn't in the Claude directory; OpenRig's documentation covers it.
 
 ## What it doesn't do
 

@@ -1,6 +1,7 @@
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { processLimitsToSpec } from "./process-limits.js";
 import { serializePoolBlock } from "./seat-pool-spec.js";
+import { serializeRigSpecWatchdogs } from "./rigspec-watchdogs.js";
 import type {
   RigSpec,
   LegacyRigSpec,
@@ -179,6 +180,7 @@ export class RigSpecCodec {
         if (m.launchWrapper !== undefined) member["launch_wrapper"] = [...m.launchWrapper];
         if (m.processLimits !== undefined) member["process_limits"] = processLimitsToSpec(m.processLimits);
         if (m.statuslineThrottle !== undefined) member["statusline_throttle"] = m.statuslineThrottle;
+        if (m.claudeRemoteControl !== undefined) member["claude_remote_control"] = m.claudeRemoteControl;
         // #3395: a usable block, or `{}` (the clear); a block that can't be used is never written back.
         if (m.pool !== undefined) member["pool"] = m.pool === null ? {} : serializePoolBlock(m.pool);
         if (m.agentFile) member["agent_file"] = m.agentFile;
@@ -212,6 +214,8 @@ export class RigSpecCodec {
     });
 
     doc["edges"] = spec.edges.map((e) => ({ kind: e.kind, from: e.from, to: e.to }));
+    // #4398: the declaration only, so an exported or bundled spec carries no live job state.
+    if (spec.watchdogs && spec.watchdogs.length > 0) doc["watchdogs"] = serializeRigSpecWatchdogs(spec.watchdogs);
 
     return stringifyYaml(doc);
   }
@@ -272,6 +276,7 @@ export class LegacyRigSpecCodec {
         if (node.launchWrapper !== undefined) n["launch_wrapper"] = [...node.launchWrapper];
         if (node.processLimits !== undefined) n["process_limits"] = processLimitsToSpec(node.processLimits);
         if (node.statuslineThrottle !== undefined) n["statusline_throttle"] = node.statuslineThrottle;
+        if (node.claudeRemoteControl !== undefined) n["claude_remote_control"] = node.claudeRemoteControl;
         if (node.cwd != null) n["cwd"] = node.cwd;
         if (node.surfaceHint != null) n["surface_hint"] = node.surfaceHint;
         if (node.workspace != null) n["workspace"] = node.workspace;

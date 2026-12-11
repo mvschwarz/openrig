@@ -5,11 +5,11 @@
 // Test-only: real hosts routes, Mission Control HTTP route and write contract (Steering's and the TUI's answer path),
 // the real Slack inbound router (a button and a thread reply) and migrated SQLite. No Slack network, no real token.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -37,7 +37,7 @@ afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
  *  session state when the request is made (none: no session row). */
 async function fixture({ kernel = true, operator, ownershipUnreadable = false, requester = "requester@far-host", described }: { kernel?: boolean; operator?: "running" | "exited"; ownershipUnreadable?: boolean; requester?: string; described?: Record<string, unknown> } = {}) {
   const home = mkdtempSync(join(tmpdir(), "pair-explicit-"));
-  const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = createDb(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   if (operator) {
     db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run("rig-kernel", "kernel");
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES (?, ?, ?)").run("node-operator", "rig-kernel", "operator.agent");

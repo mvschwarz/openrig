@@ -15,7 +15,7 @@
 // resolveWorkspacePaths) project the raw strings into structured data
 // the daemon's UEP routes + Slice Story View consume.
 
-import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, realpathSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -759,6 +759,16 @@ function deriveLegacyWorkspaceDefault(key: SettingsValidKey, workspaceRoot: stri
   }
 }
 
+// The same migration predicate as the CLI's config store: a file value that names the derived legacy default (on Windows,
+// by normalized path or the same real file) is the default, not an override. Distinct values stay overrides.
+function matchesLegacyWorkspaceDefault(value: unknown, expected: string): boolean {
+  if (value === expected) return true;
+  if (process.platform !== "win32" || typeof value !== "string") return false;
+  if (path.normalize(value) === path.normalize(expected)) return true;
+  try { return realpathSync.native(value) === realpathSync.native(expected); }
+  catch { return false; }
+}
+
 const WORKSPACE_DERIVED_KEYS: ReadonlySet<SettingsValidKey> = new Set([
   "workspace.slices_root",
   "workspace.steering_path",
@@ -1496,7 +1506,7 @@ export class SettingsStore {
     const fileVal = getNestedValue(fc, KEY_TO_PATH[key]);
     if (fileVal !== undefined && fileVal !== null && fileVal !== "") {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, wr);
-      if (legacyDefault !== null && fileVal === legacyDefault) {
+      if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return { value: defaultValue, source: "default", defaultValue };
       }
       // Validate the file-source value too. Hand-edited config.json

@@ -31,7 +31,7 @@ import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
 import { pullReceiverId, resolveQueueWriteHost } from "../domain/hosts/queue-route.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { LOCAL_CREATE_ORIGIN_DIGEST, RECEIPT_MATCH_UNCHECKED_NOTE, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, knownMovedItem, possibleMatchesUnderId, pushReceiptKind, seatItemProven, originUncheckedMessage, holdsReceiptUnder, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, linkRepliesToPushedItem, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -69,7 +69,7 @@ import { feedPerspective } from "../domain/feed-perspective.js";
 import { waitForQueueItem } from "../domain/queue-read-wait.js";
 import { destinationReachability, waitForInboxWork } from "../domain/queue-inbox-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
-import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
+import { conversationPluginOffer, type CodexConfigChanges } from "../domain/codex-config-changes.js";
 
 /**
  * Coordination L3 — Queue HTTP routes (PL-004 Phase A).
@@ -459,12 +459,15 @@ export function queueRoutes(): Hono {
   }
   /** What OpenRig changed in a Codex config that no person's conversation has heard yet (CodexConfigChanges): the
    *  conversation's next handover or close carries it, once. OpenRig writes it while starting a Codex seat, and that start
-   *  prints nothing the person's agent reads, as the kernel's own doesn't at `rig daemon start`. */
+   *  prints nothing the person's agent reads, as the kernel's own doesn't at `rig daemon start`. When a changed config records
+   *  no choice about the person's optional conversation plugin, the same message ends with that question for a Codex agent. */
   function codexConfigAdvisory(c: { get: (key: string) => unknown }, isConversation: () => boolean) {
     const changes = c.get("codexConfigChanges") as CodexConfigChanges | undefined;
     if (!changes?.hasPending() || !isConversation()) return null;
+    const unanswered = changes.conversationPluginUnanswered();
     const message = changes.take();
-    return message ? { code: "codex_config_changed", message } : null;
+    if (!message) return null;
+    return { code: "codex_config_changed", message: unanswered.length > 0 ? `${message} ${conversationPluginOffer(unanswered)}` : message };
   }
   /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
    *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the
@@ -1611,11 +1614,22 @@ export function queueRoutes(): Hono {
       // Otherwise the id is read as a local id, as before (and a replyTo on anything but a human update is refused).
       let unresolvedReplyTo: string | null = null;
       if (createSender !== null) {
+        // #4345 item 10: under this host's own id, a row there that is the other create's (a seat's for a relay, a relay's
+        // for a seat) is never this sender's item: an id that names only it maps to nothing here.
+        // An id this host holds anything under for itself (a row with this host as origin, or a receipt of either kind)
+        // that isn't this side's own item is the other side's, or can't be shown to be this side's: it maps to nothing.
+        // A row with no recorded sender that a seat's create takes (a local create here against it keeps the ordinary
+        // retry rule, decidePush) is the seat's reference too, as its create would read it.
+        const seatTakesRow = (id: string) => pushSender.provenLocal && itemOrigin(db, id) === null
+          && !!db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(id) && !rowCameFromAnotherHost(db, id);
+        const otherSide = (id: string) => createSender === getSelfHostId() && !seatTakesRow(id)
+          && (itemOrigin(db, id)?.senderHostId === createSender || holdsReceiptUnder(db, createSender, id));
         const mapped = (id: string) => {
           const own = senderLocalItem(db, id, createSender, pushSender.provenLocal);
           // A gone item links nothing. One gone from under the sender's own id (its pushed row a pull adopted, #4345) is the
           // erased case below: a replyTo on anything but a human update is still refused.
           if (own) return own.present ? own.localQitemId : own.localQitemId !== id || body.humanIntent === "update" ? null : id;
+          if (body.humanIntent === "update" && otherSide(id)) return null;
           return body.humanIntent === "update" && createSender !== getSelfHostId() && erasedFromSender(db, id, createSender) ? null : id;
         };
         if (typeof body.replyTo === "string" && body.replyTo) {
@@ -1625,7 +1639,10 @@ export function queueRoutes(): Hono {
         }
         // Lineage keeps the moved item's id even when it is gone here: never the other row that holds the sender's id.
         if (Array.isArray(body.chainOfRecord)) {
-          body.chainOfRecord = body.chainOfRecord.map((id) => typeof id === "string" ? senderLocalItem(db, id, createSender, pushSender.provenLocal)?.localQitemId ?? id : id);
+          // An id that names only the other create's row here is kept qualified by its sender (`pushed:<host>:<id>`), as a
+          // pull keeps an unmapped one, so no lineage check reads it as that row.
+          body.chainOfRecord = body.chainOfRecord.map((id) => typeof id === "string"
+            ? senderLocalItem(db, id, createSender, pushSender.provenLocal)?.localQitemId ?? (otherSide(id) ? `pushed:${createSender}:${id}` : id) : id);
         }
         if (unresolvedReplyTo) body.tags = [...(body.tags ?? []), `${REPLY_TO_UNRESOLVED_TAG}${unresolvedReplyTo}`];
       }
@@ -1664,7 +1681,8 @@ export function queueRoutes(): Hono {
           return c.json({ ...existing, senderQitemId: createId, advisories: [
             ...(possibleMatchOf.length > 0 ? [{ code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) }] : []),
             { code: "qitem_id_reassigned", message: reassignedMessage(createId!, existing.qitemId, false) },
-            ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : [])] }, 201);
+            ...(decision.matchUnchecked ? [{ code: "receipt_match_unchecked", message: receiptMatchUncheckedMessage(createId!, existing.qitemId) }] : []),
+            ...(decision.originUnchecked ? [{ code: "push_origin_unchecked", message: originUncheckedMessage(createId!) }] : [])] }, 201);
         }
         finalId = decision?.kind === "retry-at" ? decision.localQitemId : decision?.kind === "reassign" ? newLocalQitemId() : createId;
         // An issued route from the create's id follows the item to its own id, so two senders' items don't share one.
@@ -1710,7 +1728,7 @@ export function queueRoutes(): Hono {
             if (decided!.kind === "retry-scrubbed-local") return "retry-scrubbed-local";
             possibleDuplicateOf = decided!.kind === "as-is" || decided!.kind === "reassign" ? decided!.possibleDuplicateOf : [];
             if (decided!.kind === "reassign") {
-              recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest, new Date(), body.replyTo ?? null);
+              recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest, new Date(), body.replyTo ?? null, pushReceiptKind(pushSender));
             } else if (decided!.kind === "as-is" && createSender !== null) {
               const provenSender = (relayedBy && createSender === relayedBy) || createSender === mintedSender;
               recordItemOrigin(getRepo(c).db, createId, createSender, provenSender ? pushDigest
@@ -1729,6 +1747,11 @@ export function queueRoutes(): Hono {
           if (err instanceof QueueRepositoryError && err.code === "qitem_id_reuse" && decided?.kind === "retry-at" && decided.matchUnchecked) {
             throw new QueueRepositoryError(err.code, `${err.message.replace(/\.?$/, ".")} ${RECEIPT_MATCH_UNCHECKED_NOTE}`,
               { ...(err.meta ?? {}), advisories: [receiptMatchUncheckedAdvisory(createId!, decided.localQitemId)] });
+          }
+          // #4345 item 10: today's rule refused the create against what was recorded before this host told a seat's create
+          // from a relay's under its id; the refusal says the match couldn't be checked.
+          if (err instanceof QueueRepositoryError && err.code === "qitem_id_reuse" && decision && "originUnchecked" in decision && decision.originUnchecked) {
+            throw new QueueRepositoryError(err.code, `${err.message}. ${originUncheckedMessage(createId!)}`, err.meta);
           }
           throw err;
         }
@@ -1783,6 +1806,9 @@ export function queueRoutes(): Hono {
           ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null,
         created === true && possibleDuplicateOf.length > 0 ? { code: "possible_duplicate", message: possibleDuplicateMessage(createId!, possibleDuplicateOf, finalId) } : null,
         possibleMatchOf.length > 0 ? { code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) } : null,
+        // #4345: a row or receipt under this host's own id from before it told a seat's create from a relayed one.
+        decision && "originUnchecked" in decision && decision.originUnchecked
+          ? { code: "push_origin_unchecked", message: originUncheckedMessage(createId!) } : null,
         // The item is here under another id than its sender's: say which, on the first delivery and on every retry.
         finalId !== createId && !(created === true && possibleDuplicateOf.length > 0)
           ? { code: "qitem_id_reassigned", message: reassignedMessage(createId!, finalId!, created === true) } : null,
@@ -1881,6 +1907,72 @@ export function queueRoutes(): Hono {
     }
     const results = ackStagedPulls(getRepo(c).db, receiver, acks as PullAck[]);
     return c.json({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: getSelfHostId(), receiver, results });
+  });
+
+  // POST /pull/staged/push — rows staged here for a receiver that now has an http route (a home this machine dials, paired
+  // since): each awaiting row goes over that route through the create path's own forward, as its own create, with its id,
+  // sender, recipient, body and options. Only an answer that names the row it made marks the stage accepted; an unknown
+  // outcome or a refusal leaves it staged, so running this again sends the same id. The receiver resolves that to the same row
+  // when the row's sender was proven here (docs/reference/queue-pull.md, "One sender's item arrives by push and by pull"); each
+  // result says whether it was (sameIdReconciles). `for` takes the receiver's registry id or its host id.
+  app.post("/pull/staged/push", async (c) => {
+    const refused = localPullClient(c);
+    if (refused) return refused;
+    const raw = await c.req.json<unknown>().catch(() => ({}));
+    if (!isObjectRecord(raw) || typeof raw.for !== "string" || !raw.for.trim()) return c.json({ error: "for is required: the receiver the rows were staged for" }, 400);
+    const receiver = raw.for.trim();
+    if (pullReceiverFor(c, receiver)) {
+      return c.json({ error: "pull_receiver_still_pull", message: `'${receiver}' still receives queue rows by pull (queue_delivery: pull), so its rows wait for its pull; nothing was sent.` }, 409);
+    }
+    const registryLoader = (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+    const bindingsLoader = (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ?? loadLearnedHostBindings;
+    const reg = registryLoader();
+    if (!reg.ok) return c.json({ error: "host_registry_unreadable", message: reg.error }, 409);
+    const route = resolveQueueWriteHost(reg.registry, receiver, bindingsLoader());
+    if (!route.ok) return c.json({ error: "push_route_unknown", message: `no http entry here reaches '${receiver}': ${route.detail}; nothing was sent.` }, 404);
+    // Rows are staged under the receiver's registry id, so a host id given here names them through the entry it resolves to.
+    const alias = route.host.id;
+    const selfId = getSelfHostId();
+    if (!selfId) return c.json({ error: "self_host_id_unknown", message: "this daemon doesn't know its own host id yet, so it can't send as the rows' sender; nothing was sent." }, 409);
+    const db = getRepo(c).db;
+    const results: Array<{ qitemId: string; outcome: "delivered" | "unknown" | "refused"; sameIdReconciles: boolean; remoteQitemId?: string; detail?: string }> = [];
+    let after: string | undefined;
+    for (;;) {
+      const page = listStagedPulls(db, { receiver: alias, state: "awaiting-pull", limit: 200, after });
+      for (const listed of page.items) {
+        const item = getStagedPull(db, listed.qitemId);
+        if (!item || item.state !== "awaiting-pull" || item.payload.scrubbed) continue;
+        // The row's own sender, as its stage recorded it: never the caller of this route.
+        const provenance = item.payload.carriedProvenance;
+        // The receiver resolves a repeat of this id to the row it already made only when it can identify the sender: a
+        // create with no proven sender (none recorded, origin-unknown, or claimed from another host) arrives as its own row
+        // each time (the receiving create's createSender). The report says so, row by row.
+        const sameIdReconciles = provenance !== null && provenance !== "origin-unknown:v1" && provenance !== "claimed:v1";
+        const sender: Record<string, string> = provenance === null ? {} : {
+          [SENDER_IDENTITY_HEADER]: String(item.payload.create.sourceSession ?? item.sourceSession),
+          [RELAY_HEADER]: selfId, via: selfId, [IDENTITY_PROVENANCE_HEADER]: provenance,
+          ...(provenance === "origin-unknown:v1" ? { [ORIGIN_UNKNOWN_HEADER]: "true" } : {}),
+        };
+        const fwd = await forwardQueueWrite(c, alias, "/api/queue/create", item.payload.create, false, sender);
+        const made = fwd.ok && isObjectRecord(fwd.payload) && typeof fwd.payload.qitemId === "string" ? fwd.payload.qitemId : null;
+        if (made) {
+          ackStagedPulls(db, alias, [{ qitemId: item.qitemId, digest: item.digest, localQitemId: made }]);
+          results.push({ qitemId: item.qitemId, outcome: "delivered", sameIdReconciles, remoteQitemId: made });
+          continue;
+        }
+        const answer = fwd.ok ? null : await fwd.response.clone().json().catch(() => null) as { failureClass?: string; outcome?: string; detail?: string; error?: string; remoteStatus?: number } | null;
+        // A receiver's server error can come after its create committed (the create route's own work after the write runs
+        // in the same handler), so it's unknown, like an answer that never came. Only a definite refusal (a 4xx: validation,
+        // authentication, conflict) or a send that never left (registry, resolution) reads as refused.
+        const serverError = answer?.failureClass === "remote-error" && typeof answer.remoteStatus === "number" && answer.remoteStatus >= 500;
+        const unknown = fwd.ok || answer?.failureClass === "unreachable" || answer?.outcome === "indeterminate" || serverError;
+        results.push({ qitemId: item.qitemId, outcome: unknown ? "unknown" : "refused", sameIdReconciles,
+          detail: fwd.ok ? "the receiver's answer named no row" : (answer?.detail ?? answer?.error ?? "refused") });
+      }
+      if (!page.nextAfter) break;
+      after = page.nextAfter;
+    }
+    return c.json({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: selfId, receiver: alias, results }, results.every((r) => r.outcome === "delivered") ? 200 : 207);
   });
 
   // POST /pull/accept — on the receiving host: accept one item `rig queue pull` listed from a registered SSH entry.
@@ -3212,21 +3304,44 @@ export function queueRoutes(): Hono {
     const sender = c.req.query("sender")?.trim();
     if (!sender) return c.json({ error: "sender_required", message: "Name the sending daemon's host id: ?sender=<host id>." }, 400);
     const db = getRepo(c).db;
-    const found = senderLocalItem(db, qitemId, sender);
+    // #4345 item 10: a caller that says which create it read back for (`side`: a seat's create here, or a relay's) gets
+    // only that side's item under this host's own id, and never one it can't be shown to be: a lost create isn't
+    // confirmed from the other create's row, or from a record from before this host told the two apart.
+    const side = c.req.query("side");
+    if (side !== undefined && side !== "seat" && side !== "relay") return c.json({ error: "invalid_side", message: "side is seat or relay." }, 400);
+    const sided = side !== undefined && sender === getSelfHostId();
+    // Every answer to a sided read says which side it applied (null: the sender isn't this host's id, so no side
+    // applies), so a caller can tell this daemon's answer from one by a daemon that ignores `side`.
+    const applied = side !== undefined ? { sideApplied: sided ? side : null } : {};
+    const found = senderLocalItem(db, qitemId, sender, sided ? side === "seat" : undefined);
+    // An item moved here from another id is that create's work, never a create sent under its new id, for either side. One
+    // whose receipt has no kind is from before this host told the two creates apart, and answers as before.
+    const movedItem = () => knownMovedItem(db, qitemId);
+    if (sided && side === "seat" && found && !seatItemProven(db, qitemId, sender, found.localQitemId)) {
+      if (found.localQitemId === qitemId && movedItem()) {
+        return c.json({ ...applied, error: "qitem_not_found", rowUnderId: "moved-item", message: `the row under ${qitemId} here is an item that moved here from another id, so it can't be shown to be this create` }, 404);
+      }
+      return c.json({ ...applied, error: "qitem_not_found", rowUnderId: "unchecked", message: `the item under ${qitemId} here was recorded before this host told a seat's create from a relayed one, so it can't be shown to be this create` }, 404);
+    }
     if (found?.ambiguousWith) {
-      return c.json({ error: "sender_item_ambiguous", localQitemIds: [found.localQitemId, found.ambiguousWith],
+      return c.json({ ...applied, error: "sender_item_ambiguous", localQitemIds: [found.localQitemId, found.ambiguousWith],
         message: `${sender} has two items under ${qitemId} here (a local create and a relayed one): ${found.localQitemId} and ${found.ambiguousWith}. Neither is assumed; read each by its id.` }, 409);
     }
     if (!found || !found.present) {
       // Who holds a row under this id, when it isn't this sender's: another recorded sender's work, or a row whose sender
       // wasn't recorded (it may still be this sender's, made before senders were recorded or when its sender wasn't proven).
       const row = !found && db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(qitemId);
-      const heldBy = !row ? "none" : itemOrigin(db, qitemId) ? "another-sender" : rowCameFromAnotherHost(db, qitemId) ? "cross-host-unrecorded" : "sender-unrecorded";
-      return c.json({ error: "qitem_not_found", message: found
+      // Under this host's own id, a row a side doesn't reach is an item moved there from another id, the other create's (a
+      // relay's row for a seat, a seat's row for a relay), or one recorded before the two were told apart, which a relay's
+      // read-back doesn't reach either.
+      const heldBy = !row ? "none" : sided && itemOrigin(db, qitemId)?.senderHostId === sender
+        ? movedItem() ? "moved-item" : side === "seat" || seatItemProven(db, qitemId, sender, qitemId) ? "other-side" : "unchecked"
+        : itemOrigin(db, qitemId) ? "another-sender" : rowCameFromAnotherHost(db, qitemId) ? "cross-host-unrecorded" : "sender-unrecorded";
+      return c.json({ ...applied, error: "qitem_not_found", message: found
         ? `${sender}'s item ${qitemId} arrived here as ${found.localQitemId}, which is no longer on this host`
         : `no item ${qitemId} from ${sender} is here`, ...(found ? { localQitemId: found.localQitemId } : { rowUnderId: heldBy }) }, 404);
     }
-    return c.json({ ...getRepo(c).getById(found.localQitemId)!, senderQitemId: qitemId });
+    return c.json({ ...getRepo(c).getById(found.localQitemId)!, senderQitemId: qitemId, ...applied });
   });
 
   app.get("/:qitemId", async (c) => {

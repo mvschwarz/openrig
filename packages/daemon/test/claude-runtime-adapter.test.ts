@@ -904,6 +904,23 @@ describe("Claude Code runtime adapter", () => {
     expect(store["/project/.claude/agents/reviewer.yaml"]).toBe("name: reviewer");
   });
 
+  it("projects two subagents whose source files share a name to two files, the added one under its entry's file name (#4352)", async () => {
+    const fs = mockFs({ "/stock/agents/rev.md": "stock rev", "/mine/other/rev.md": "wrapper rev" });
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fs });
+    const plan: ProjectionPlan = {
+      runtime: "claude-code", cwd: "/project",
+      entries: [
+        makeEntry({ category: "subagent", effectiveId: "implementer:rev", absolutePath: "/stock/agents/rev.md", resourcePath: "agents/rev.md" }),
+        makeEntry({ category: "subagent", effectiveId: "rev", absolutePath: "/mine/other/rev.md", resourcePath: "other/rev.md", fileName: "local-builder-rev.md" }),
+      ],
+      startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [],
+    };
+    await adapter.project(plan, makeBinding());
+    const store = (fs as unknown as { _store: Record<string, string> })._store;
+    expect(store["/project/.claude/agents/rev.md"]).toBe("stock rev");
+    expect(store["/project/.claude/agents/local-builder-rev.md"]).toBe("wrapper rev");
+  });
+
   // T9c: file-shaped subagent under PRODUCTION listFiles semantics. The in-memory
   // mockFs above returns [] for a file path, but production wires listFiles to a
   // recursive fs.readdirSync walk (startup.ts), which throws ENOTDIR on a file —

@@ -22,6 +22,11 @@ export interface QualifiedResource {
   sourceSpec: string;
   sourcePath: string;
   resource: SkillResource | GuidanceResource | SubagentResource | RuntimeResource | PluginResource;
+  /** A selected subagent that shares its source file's name with another selected subagent (a wrapper's and its stock spec's, #4352):
+   *  the file it is written to, named after its effective id, so the two stay two files. Absent: the source file's own name. */
+  projectedFile?: string;
+  /** A wrapper's inherited selection was resolved in this stock spec's own pool, not the wrapper's imports. */
+  inheritedFrom?: string;
 }
 
 export interface ResolvedResources {
@@ -111,9 +116,11 @@ export function resolveProfileRuntimeResources(
   const profile = base.spec.profiles[profileName];
   if (!profile) return { ok: false, errors: [`Profile "${profileName}" not found in spec "${base.spec.name}"`] };
   const errors: string[] = [];
-  const selected = resolveProfileUses({ ...profile, uses: {
-    skills: [], guidance: [], subagents: [], plugins: [], runtimeResources: profile.uses.runtimeResources,
-  } }, buildResourcePool(base, imports), base.spec.name, errors);
+  const only = (uses: ProfileSpec["uses"]): ProfileSpec["uses"] => ({
+    skills: [], guidance: [], subagents: [], plugins: [], runtimeResources: uses.runtimeResources,
+  });
+  const selected = resolveSelections({ ...profile, uses: only(profile.uses), ...(profile.adds ? { adds: only(profile.adds) } : {}) },
+    buildPools(base, imports), base.spec.name, errors);
   return selected ? { ok: true, resources: selected.runtimeResources } : { ok: false, errors };
 }
 
@@ -164,12 +171,15 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
     return { ok: false, errors: [`Profile "${profileName}" not found in spec "${spec.name}". Available: ${Object.keys(spec.profiles).join(", ") || "(none)"}` ] };
   }
 
-  if (profile.uses.skills.some((ref) => typeof ref !== "string")) {
+  if ([...profile.uses.skills, ...(profile.adds?.skills ?? [])].some((ref) => typeof ref !== "string")) {
     return { ok: false, errors: [`Profile "${profileName}" has a non-string skill ID`] };
   }
 
   // 2. Build combined resource pool
-  const pool = buildResourcePool(baseSpec, importedSpecs);
+  const pools = buildPools(baseSpec, importedSpecs);
+  const { pool } = pools;
+  // #4314: a wrapper's profile also selects what it adds; the catalog and skill discovery see both lists.
+  const topologySkills = [...new Set([...profile.uses.skills, ...(profile.adds?.skills ?? [])])];
 
   // V0.3.0 daemon-skill-discovery (SC-29 #7): runtime + cwd must be
   // resolved BEFORE the pool is queried, so the filesystem skill scan
@@ -221,17 +231,22 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
     };
     // #1653: only skills the profile names can be selected, so look those up by folder. Scanning every skill on the
     // machine, once per member, froze the daemon on a large user folder; it now runs only for a name not found that way.
-    const wanted = new Set(profile.uses.skills.filter((ref) => !pool.skills.has(ref)));
+    // #4314: each selection is looked up where it will resolve: a stock selection in the stock spec's own pool, an addition in the
+    // wrapper's. A same-named resource the wrapper declares but does not select must not hide a discoverable stock skill.
+    const missing = (refs: readonly string[], target: ResourcePool) => refs.filter((ref) => !target.skills.has(ref));
+    const wanted = new Set([...missing(profile.uses.skills, pools.inherited), ...missing(profile.adds?.skills ?? [], pool)]);
     const named = findNamedSkillsForRuntime(discoveryPaths, wanted);
     const discovery = named.length === wanted.size ? { skills: named, rejected: [] } : discoverSkillsForRuntime(discoveryPaths, scanCache);
     for (const discovered of discovery.skills) {
-      if (pool.skills.has(discovered.id)) continue; // rig-local-wins
-      pool.skills.set(discovered.id, [{
-        effectiveId: discovered.id,
-        sourceSpec: "discovered",
-        sourcePath: discovered.path,
-        resource: discovered,
-      }]);
+      for (const target of new Set([pool, pools.inherited])) {
+        if (target.skills.has(discovered.id)) continue; // rig-local-wins
+        target.skills.set(discovered.id, [{
+          effectiveId: discovered.id,
+          sourceSpec: "discovered",
+          sourcePath: discovered.path,
+          resource: discovered,
+        }]);
+      }
     }
     // Index rejected skills by directory basename so a profile that
     // references the same name as a structurally-broken SKILL.md gets
@@ -251,7 +266,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   const catalogResult = resolveSkillLoadout({
     catalogRoot,
     ...(ctx.systemSkills !== undefined ? { systemSkills: ctx.systemSkills } : {}),
-    topologySkills: profile.uses.skills,
+    topologySkills,
     projectRoot: cwd,
     allowMissingTopology: true,
     scanCache,
@@ -263,14 +278,14 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
     : []);
 
   // 3. Resolve profile uses against the augmented pool
-  const selectedResult = resolveProfileUses(profile, pool, spec.name, errors, skippedTopology);
+  const selectedResult = resolveSelections(profile, pools, spec.name, errors, skippedTopology);
   if (errors.length > 0) {
     // Augment "skills: \"<id>\" not found in resource pool" errors
     // with the structural-rejection reason when the basename matches
     // a discovered-but-rejected SKILL.md directory. Operators see
     // exactly what to fix instead of a vague pool miss.
     const enhanced = errors.map((err) => {
-      const m = err.match(/^Profile uses skills: "([^"]+)" not found in resource pool$/);
+      const m = err.match(/^Profile (?:uses|adds) skills: "([^"]+)" not found in resource pool$/);
       if (!m) return err;
       const ref = m[1]!;
       const rejection = rejectedSkillsByBasename.get(ref);
@@ -483,6 +498,137 @@ interface PoolEntry {
 
 type ResourcePool = Record<ResourceCategory, Map<string, PoolEntry[]>>;
 
+/** `pool` is where a profile's own selections resolve. For a wrapper (#4314) the stock spec's selections resolve in `inherited`,
+ *  the stock spec's own pool, exactly as for the stock spec alone, so nothing the wrapper declares can change what they mean. */
+interface ResourcePools { pool: ResourcePool; inherited: ResourcePool; inheritedFrom?: string }
+
+function buildPools(base: ResolvedAgentSpec, imports: ResolvedAgentSpec[]): ResourcePools {
+  const pool = buildResourcePool(base, imports);
+  const wrapped = base.wrapped;
+  return { pool, inherited: wrapped ? buildResourcePool(wrapped.base, wrapped.baseImports) : pool,
+    ...(wrapped ? { inheritedFrom: wrapped.base.spec.name } : {}) };
+}
+
+/** The same resource reached by two names: one origin, one copy. */
+function sameResource(a: QualifiedResource, b: QualifiedResource): boolean {
+  return a.sourcePath === b.sourcePath && (a.resource as { id: string }).id === (b.resource as { id: string }).id;
+}
+
+/** A subagent is projected as one file named after its source file, whatever its id, so two selected subagents whose files share a
+ *  name would overwrite one another (#4352: the one the wrapper adds is then written under its effective id, `projectedFile`).
+ *  Skills, plugins and extensions are projected under their effective id, and guidance is merged by it, so distinct ids keep those apart. */
+function subagentFile(entry: QualifiedResource): string {
+  return entry.projectedFile ?? nodePath.basename((entry.resource as { path: string }).path);
+}
+
+/** The file a subagent is written to when its source file's name is taken by another selected subagent: its effective id, with any
+ *  character a file name should not carry (the qualifier's colon among them) turned into a dash, and the source file's extension.
+ *  The package preview names the destination with the same function. */
+export function projectedSubagentFile(effectiveId: string, sourceFile: string): string {
+  return `${effectiveId.replace(/[^A-Za-z0-9._-]/g, "-")}${nodePath.extname(sourceFile)}`;
+}
+
+/** Keep the preferred name when free, otherwise choose its first unused numeric suffix, in selection order. */
+export function unusedResourceName(preferred: string, taken: (name: string) => boolean): string {
+  let name = preferred;
+  for (let suffix = 2; taken(name); suffix++) name = `${preferred}-${suffix}`;
+  return name;
+}
+
+/** One selected subagent as the allocation sees it. `candidates` is present for a subagent the wrapper adds: the names it may be
+ *  written under (its effective id first, then the wrapper's own name) when its source file's name is already held. */
+export interface SubagentFileClaim {
+  key: string;
+  file: string;
+  candidates?: string[];
+}
+
+/** The one rule for which file each subagent is written to (#4352), shared by the resolver and the package preview. The claims come
+ *  in selection order, the stock ones first, then each addition in turn: an addition keeps its source file's name unless an earlier
+ *  claim holds it, then takes its first free candidate or a numeric suffix of the last candidate. Only changed additions appear
+ *  in the result; earlier destinations stay as they are. */
+export function allocateSubagentFiles(claims: SubagentFileClaim[]): Map<string, { file: string }> {
+  const placed: Array<{ key: string; file: string }> = [];
+  const result = new Map<string, { file: string }>();
+  for (const claim of claims) {
+    const holder = (name: string) => placed.find((other) => other.key !== claim.key && other.file === name);
+    let file = claim.file;
+    if (claim.candidates && holder(file)) {
+      const taken = (name: string) => holder(projectedSubagentFile(name, claim.file)) !== undefined;
+      const name = claim.candidates.find(candidate => !taken(candidate))
+        ?? unusedResourceName(claim.candidates[claim.candidates.length - 1] ?? claim.key, taken);
+      file = projectedSubagentFile(name, claim.file);
+      result.set(claim.key, { file });
+    }
+    placed.push({ key: claim.key, file });
+  }
+  return result;
+}
+
+function resolveSelections(
+  profile: ProfileSpec,
+  pools: ResourcePools,
+  baseSpecName: string,
+  errors: string[],
+  skippedSkills: ReadonlySet<string> = new Set(),
+): ResolvedResources | null {
+  const inherited = resolveProfileUses(profile, pools.inherited, baseSpecName, errors, skippedSkills);
+  if (inherited && pools.inheritedFrom) for (const cat of RESOURCE_CATEGORIES) {
+    inherited[cat] = inherited[cat].map(entry => ({ ...entry, inheritedFrom: pools.inheritedFrom }));
+  }
+  if (!profile.adds) return inherited;
+  const added = resolveProfileUses({ ...profile, uses: profile.adds }, pools.pool, baseSpecName, errors, skippedSkills, "Profile adds");
+  if (!inherited || !added) return null;
+  for (const cat of RESOURCE_CATEGORIES) {
+    // One resource is one copy, whatever it was called or however often the stock profile selects it: the same-id check below
+    // then sees each stock resource once.
+    inherited[cat] = inherited[cat].filter((entry, at, all) => all.findIndex((first) => sameResource(first, entry)) === at);
+    const addedHere: QualifiedResource[] = [];
+    for (const entry of added[cat]) {
+      if (inherited[cat].some((existing) => sameResource(existing, entry))) continue;
+      const clashAt = inherited[cat].findIndex((existing) => existing.effectiveId === entry.effectiveId);
+      if (clashAt >= 0) {
+        // Two different resources under one id, both selected: the stock one is shown under the stock spec's qualifier,
+        // exactly the name the wrapper's pool already gives it, and the added one keeps the id the wrapper's author wrote.
+        const clash = inherited[cat][clashAt]!;
+        const resourceId = (clash.resource as { id: string }).id;
+        const qualified = `${clash.sourceSpec}:${resourceId}`;
+        const taken = (name: string) => inherited[cat].some((existing) => existing.effectiveId === name) || addedHere.some((existing) => existing.effectiveId === name);
+        if (clash.sourceSpec !== "discovered" && qualified !== clash.effectiveId && !taken(qualified)) {
+          inherited[cat][clashAt] = { ...clash, effectiveId: qualified };
+        } else {
+          // #4352: a stock resource found on disk has no spec name to qualify it by, and a stock qualifier can already be taken. Either way
+          // the added resource takes the wrapper's own name instead: `<wrapper>:<id>`. The stock resource keeps what it has.
+          const own = unusedResourceName(`${baseSpecName}:${entry.resource.id}`, taken);
+          inherited[cat].push({ ...entry, effectiveId: own });
+          addedHere.push({ ...entry, effectiveId: own });
+          continue;
+        }
+      }
+      inherited[cat].push(entry);
+      addedHere.push(entry);
+    }
+    // #4352: a subagent is written as one file named after its source file. An added subagent whose file name another selected subagent
+    // already holds is written under its effective id instead, so both land in their own files with their own content.
+    if (cat === "subagents") {
+      // Its effective id first; when that is the very name already held (an id that equals the other file's stem), the wrapper's own name.
+      const keyOf = (entry: QualifiedResource) => `${entry.sourcePath}#${(entry.resource as { id: string }).id}`;
+      const addedKeys = new Set(addedHere.map(keyOf));
+      const all = inherited[cat];
+      const allocation = allocateSubagentFiles(all.map((entry) => ({
+        key: keyOf(entry), file: subagentFile(entry),
+        ...(addedKeys.has(keyOf(entry)) ? { candidates: [entry.effectiveId, `${baseSpecName}:${(entry.resource as { id: string }).id}`] } : {}),
+      })));
+      inherited[cat] = all.map((entry) => {
+        const got = allocation.get(keyOf(entry));
+        if (!got) return entry;
+        return { ...entry, projectedFile: got.file };
+      });
+    }
+  }
+  return errors.length > 0 ? null : inherited;
+}
+
 function buildResourcePool(base: ResolvedAgentSpec, imports: ResolvedAgentSpec[]): ResourcePool {
   const pool: ResourcePool = {
     skills: new Map(),
@@ -544,6 +690,7 @@ function resolveProfileUses(
   errors: string[],
   /** Skill references the managed catalog skipped for uncommitted content: reported there, never missing here. */
   skippedSkills: ReadonlySet<string> = new Set(),
+  label = "Profile uses",
 ): ResolvedResources | null {
   const result: ResolvedResources = {
     skills: [],
@@ -567,13 +714,13 @@ function resolveProfileUses(
       const entries = pool[cat].get(ref);
       if (!entries || entries.length === 0) {
         if (cat === "skills" && skippedSkills.has(ref)) continue;
-        errors.push(`Profile uses ${cat}: "${ref}" not found in resource pool`);
+        errors.push(`${label} ${cat}: "${ref}" not found in resource pool`);
         continue;
       }
       if (entries.length > 1) {
         // Ambiguous unqualified reference
         const sources = entries.map((e) => e.sourceSpec).join(", ");
-        errors.push(`Profile uses ${cat}: "${ref}" is ambiguous (declared in: ${sources}). Use a qualified id like "specname:${ref}"`);
+        errors.push(`${label} ${cat}: "${ref}" is ambiguous (declared in: ${sources}). Use a qualified id like "specname:${ref}"`);
         continue;
       }
       result[cat].push({

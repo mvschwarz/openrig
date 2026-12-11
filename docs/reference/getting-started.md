@@ -215,15 +215,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.30/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.30` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.31` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -249,11 +249,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.30/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -569,6 +569,11 @@ On Linux, a local graphical display and a supported hosting terminal are require
 what actually appeared. SSH, headless, CI and unsupported Linux hosts get a
 no-window result with the reason, a command for the person to run, and any
 follow-up the agent needs to perform.
+
+On native Windows, `--window` without `--provider herdr` asks Windows Terminal (`wt.exe`) for one
+new window: a tab per page and a pane per local seat, each running the same psmux attach as
+`rig attach` (read-only seats with `-r`). It reports a window request, as on Linux; verify what
+appeared. Seats on other hosts are listed as degraded rather than attached.
 
 OpenRig's Herdr launch and its printed manual command keep your personal Herdr
 config when present. If it is absent, OpenRig creates private sidebar defaults;
@@ -981,9 +986,25 @@ What it costs:
 - **Source settings are cleared, not mapped.** The model, effort, Codex profile
   and an explicit native permission choice don't carry over, and neither does a
   model or effort the agent spec declares for the source runtime. Member and rig
-  permission policy are kept.
+  permission policy are kept. An account move within one runtime (`--account-home`,
+  or back to the configured account) keeps the seat's own permission choice, so a
+  seat set to Manual stays in Manual.
 - **Two processes until cutover.** The successor runs on the target's account
   while the switch is open.
+- **OpenRig adds allow rules for the switch's own steps.** A Claude successor reads
+  its identity, confirms the handover and reads its queue under those rules, so in
+  any permission mode those steps don't normally ask. Two exceptions: Claude checks
+  a seat's own deny and ask rules before any allow rule, so a deny rule of the seat's
+  that matches a step still blocks it and a matching ask rule still prompts (in
+  Claude's `dontAsk` mode it denies the step instead, with no prompt to answer); and
+  the confirmation gets no rule when the seat's name can't be written literally in
+  one (it has characters other than letters, digits, `_`, `.`, `:`, `@` and `-`), so
+  it follows the seat's permission mode: it can ask, or under `dontAsk` be denied. The read-only ones (`rig whoami`, `rig queue whoami`,
+  `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
+  until a fresh launch, including a relaunch that continues it unless the seat
+  records Claude rules of its own. Everything else follows the mode. If it stops
+  at any other prompt nobody answers, the switch ends without moving the seat and
+  says which prompt it was waiting at.
 - **Messages are held during the switch.** A `rig send` to the seat while it
   switches isn't typed; it says the seat is switching and until when. Send it
   again afterwards to reach whoever holds the seat.

@@ -16,6 +16,7 @@ import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { SEAT_LAUNCH_DIR_ENV, SeatLaunchEnvironment, launchDirEnv } from "../src/domain/seat-launch-environment.js";
 import { SEAT_ENV_KEYS_VAR } from "../src/domain/seat-env.js";
 import { SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
+import { killTmuxServerAndWait } from "./helpers/tmux-server-exit.js";
 
 // #3328: OPENRIG_SEAT_LAUNCH_DIR is the absolute folder a seat's launch started it in, for every seat OpenRig launches
 // (Claude Code and Codex, with or without the openrig-core plugin), so a seat-scoped tool such as a stdio MCP server can
@@ -70,7 +71,9 @@ describe.skipIf(process.platform === "win32")("OPENRIG_SEAT_LAUNCH_DIR on real s
   });
   afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
   afterAll(async () => {
-    await tmux(["kill-server"]).catch(() => {});
+    // kill-server returns while the panes' shells are still exiting, and a shell can write its history into HOME as it goes
+    // (ENOTEMPTY on macOS): wait until the server and every process under it are gone before removing the folder.
+    await killTmuxServerAndWait(socket, serverEnv);
     rmSync(join(root, ".."), { recursive: true, force: true });
   });
 

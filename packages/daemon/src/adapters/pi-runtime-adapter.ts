@@ -32,12 +32,13 @@ import { guidanceFileSharedByLink } from "../domain/restore-guidance.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 import { insideMissingFolder } from "../domain/cwd-resolution.js";
 import {
-  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState, type PiRunnerLaunchOpts,
+  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type PiRunnerLaunchOpts,
   PI_RUNNER_READY_MARKER, PI_RUNNER_ERROR_MARKER, PI_RUNNER_EXIT_MARKER,
   type PiRunnerState, type RunnerRuntime,
 } from "./pi-runner-protocol.js";
 
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
+const WINDOWS_SHELL_COMMANDS = new Set(["cmd", "powershell", "pwsh"]);
 
 export interface PiAdapterFsOps {
   readFile(path: string): string;
@@ -411,10 +412,14 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         openRouterCharge: this.runtime === "pi" && this.openRouterChargeEnabled(),
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
       };
-      const cmd = buildPiRunnerCommand({ ...runnerOpts, launchPath: this.launchPath });
+      // A native Windows pane runs PowerShell, which starts the daemon's own Node directly. OMP takes no seat launch
+      // environment, so its command is complete here; Pi's goes through that environment and stays POSIX.
+      const native = this.runtime === "omp" && this.tmux.isNativeWindows;
+      const cmd = native ? buildWindowsPiRunnerLaunch({ ...runnerOpts, launchPath: this.launchPath }, process.execPath)
+        : buildPiRunnerCommand({ ...runnerOpts, launchPath: this.launchPath });
       // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
-      // keeps the pane's own lookup, as before.
-      const fallback = buildPiRunnerCommand(runnerOpts);
+      // keeps the pane's own lookup, as before. A native launch is staged by its file path, not its length.
+      const fallback = native ? cmd : buildPiRunnerCommand(runnerOpts);
       // Every Pi-protocol runtime (Pi and its pi-rpc forks) takes the seat launch environment; OMP unchanged.
       let command = this.runtime !== "omp" && this.seatLaunchEnvironment
         ? await this.seatLaunchEnvironment.command(sessionName, cmd, { nodeId: binding.nodeId, generation: authority?.generation ?? binding.launchGeneration, runtime: this.runtime, accountHome })
@@ -509,7 +514,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     // pane at the shell; READY scrollback and a stale ready sidecar do not
     // make a stopped seat ready).
     const paneCommand = (await this.tmux.getPaneCommand(binding.tmuxSession)) ?? "";
-    const atShell = SHELL_COMMANDS.has(paneCommand);
+    // psmux reports the PowerShell pane again after its native OMP child exits.
+    const atShell = SHELL_COMMANDS.has(paneCommand) || (this.runtime === "omp" && this.tmux.isNativeWindows
+      && WINDOWS_SHELL_COMMANDS.has(nodePath.win32.basename(paneCommand).toLowerCase().replace(/\.exe$/, "")));
     const state = this.readRunnerState(this.runnerLocation(binding).sessionName, this.runnerLocation(binding).stateRoot);
     if (state?.exited) {
       return { ready: false, reason: `${this.runtime}-runner exited (code ${state.exited.code ?? "unknown"})`, code: "runner_exited" };
@@ -656,11 +663,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
           this.preserveMode(nodePath.join(entry.absolutePath, file), dest);
         }
       } else {
-        this.fs.writeFile(
-          nodePath.join(targetDir, nodePath.basename(entry.absolutePath)),
-          this.fs.readFile(entry.absolutePath),
-        );
-        this.preserveMode(entry.absolutePath, nodePath.join(targetDir, nodePath.basename(entry.absolutePath)));
+        const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
+        this.fs.writeFile(destFile, this.fs.readFile(entry.absolutePath));
+        this.preserveMode(entry.absolutePath, destFile);
       }
       return true;
     }

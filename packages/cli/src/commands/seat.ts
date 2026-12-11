@@ -52,7 +52,7 @@ interface SeatStatusResponse {
   processLimits?: { state: "applied" | "not_applied" | "unsupported" | "unknown" | "invalid";
     requested?: { tasksMax?: number; memoryMax?: number };
     reason?: string; pidsMax?: string; pidsCurrent?: number; limitHits?: number;
-    memoryMax?: string; memoryCurrent?: number; memoryLimitHits?: number; oomKills?: number; scope?: string; readFrom?: string };
+    memoryMax?: string; memoryCurrent?: number; memoryLimitHits?: number; oomKills?: number; memoryAccounting?: "job_commit"; scope?: string; readFrom?: string };
   typingGuard?: { desired: boolean; effective: boolean; pending: boolean; heldCount: number;
     desiredMode?: string; effectiveMode?: string; desiredLevel?: string; effectiveLevel?: string; };
   terminalPolicy?: {
@@ -327,8 +327,9 @@ function printHuman(status: SeatStatusResponse): void {
   if (status.processLimits) {
     const l = status.processLimits;
     const read = l.pidsMax !== undefined ? ` (pids.max ${l.pidsMax}, current ${l.pidsCurrent ?? "?"}, limit hit ${l.limitHits ?? 0} times)` : "";
-    const readMemory = l.memoryMax !== undefined ? ` (memory.max ${l.memoryMax}, current ${l.memoryCurrent ?? "?"}, at the limit ` +
-      `${l.memoryLimitHits ?? 0} times, OOM kills ${l.oomKills ?? 0})` : "";
+    const readMemory = l.memoryMax === undefined ? "" : l.memoryAccounting === "job_commit"
+      ? ` (Windows Job committed-memory limit ${l.memoryMax} bytes; accounting differs from Linux cgroup memory)`
+      : ` (memory.max ${l.memoryMax}, current ${l.memoryCurrent ?? "?"}, at the limit ${l.memoryLimitHits ?? 0} times, OOM kills ${l.oomKills ?? 0})`;
     const state = l.state === "not_applied" ? "requested, not applied" : l.state === "invalid" ? "stored value invalid" : l.state;
     const asked = askedLimits(l.requested);
     console.log(`Process limits: ${asked}: ${state}${read}${readMemory}${l.reason ? `; ${l.reason}` : ""}${l.readFrom ? ` (read from ${l.readFrom})` : ""}`);
@@ -1069,7 +1070,7 @@ identity remains unverified; a version number alone cannot clear it.
   // Thin CLI over the daemon's SeatLifecycleService; refusals print message +
   // guidance + match list exactly as the daemon named them.
   const runLifecycleVerb = async (
-    path: "set-terminal-policy" | "set-model" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
+    path: "set-terminal-policy" | "set-model" | "set-env" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
     seat: string,
     body: Record<string, unknown>,
     opts: { json?: boolean },
@@ -1085,7 +1086,7 @@ identity remains unverified; a version number alone cannot clear it.
     let res;
     try {
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
-      res = path === "launch" || path === "continue" || path === "restart"
+      res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
         ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
@@ -1195,6 +1196,108 @@ identity remains unverified; a version number alone cannot clear it.
       exceptions, rigDefault: opts.rigDefault === true, reason: opts.reason, operator: opts.operator }, opts,
       data => { console.log(String(data["effect"])); console.log(`Read the account: rig seat status ${shellQuote(seat)}`); });
   });
+
+  // #4420: move a seat's open queue rows to a differently named seat on this daemon.
+  cmd
+    .command("move-work")
+    .argument("<source>", "The seat whose open work moves (canonical session name or logical id)")
+    .requiredOption("--to <destination>", "The seat that receives it, on this daemon (another rig is fine)")
+    .option("--dry-run", "Show the plan (each row's state and planned action, attached watchdog jobs, and what is left out) and change nothing; with --json, also row facts and job targets, hashes and attachments")
+    .option("--plan <file>", "Move only the rows and watchdog jobs in this dry run's JSON output; changed entries are skipped and reported")
+    .option("--strict", "With --plan: if any row or watchdog job changed or arrived since the preview, move nothing")
+    .option("--move-id <id>", "Retry a move whose answer was lost: the same id finishes that move and never moves new work")
+    .option("--reason <text>", "Why the work moves; recorded on each moved row")
+    .option("--operator <address>", "Operator recorded when no session identity is present")
+    .option("--json", "JSON output for agents")
+    .description("Move a seat's open queue rows and eligible watchdog jobs to another seat on this daemon; the source keeps running and keeps its address")
+    .action(async (source: string, opts: { to: string; dryRun?: boolean; plan?: string; strict?: boolean; moveId?: string; reason?: string; operator?: string; json?: boolean }) => {
+      let plan: unknown;
+      if (opts.plan !== undefined) {
+        try {
+          const parsed = JSON.parse(readFileSync(opts.plan, "utf8")) as { source?: { nodeId?: unknown }; destination?: { nodeId?: unknown }; members?: unknown; jobs?: unknown };
+          if (typeof parsed.source?.nodeId !== "string" || typeof parsed.destination?.nodeId !== "string" || !Array.isArray(parsed.members)
+            || (parsed.jobs !== undefined && !Array.isArray(parsed.jobs))) throw new Error("not a dry run");
+          plan = { sourceNodeId: parsed.source.nodeId, destinationNodeId: parsed.destination.nodeId, members: parsed.members,
+            ...(Array.isArray(parsed.jobs) ? { jobs: parsed.jobs } : {}) };
+        } catch { console.error(`Cannot read a dry run's rows and watchdog jobs from ${opts.plan}; save the output of --dry-run --json and pass that file.`); process.exitCode = 1; return; }
+      }
+      if (opts.strict && plan === undefined) { console.error("--strict needs --plan <file>."); process.exitCode = 1; return; }
+      const moveId = opts.dryRun ? undefined : opts.moveId ?? `move-${randomUUID()}`;
+      // Printed before sending, so an interrupted caller still has it; on stderr in JSON mode, so stdout stays JSON.
+      if (moveId) (opts.json ? console.error : console.log)(`Move id: ${moveId} (if the answer is lost, run the same command with --move-id ${moveId})`);
+      const deps = getDeps();
+      const daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon)) return;
+      const client = deps.clientFactory(getDaemonUrl(daemon));
+      let res;
+      try {
+        res = await client.post<Record<string, unknown>>("/api/seat/move-work", {
+          source, destination: opts.to, dryRun: Boolean(opts.dryRun), ...(moveId ? { moveId } : {}),
+          ...(plan !== undefined ? { plan } : {}), strict: Boolean(opts.strict),
+          ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.operator ? { operator: opts.operator } : {}),
+        }, { timeoutMs: 60_000 });
+      } catch (err) {
+        if (moveId && (err instanceof DaemonTimeoutError || err instanceof DaemonConnectionError || err instanceof DaemonResponseError)) {
+          console.error(`The move's answer was lost (${(err as Error).message}). Its outcome is unknown: run the same command with --move-id ${moveId} to finish it; nothing moves twice.`);
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+      const data = res.data;
+      const refused = data["ok"] !== true || res.status >= 400;
+      if (opts.json) { console.log(JSON.stringify(data, null, 2)); if (refused) process.exitCode = 1; return; }
+      if (refused) {
+        console.error(`${String(data["code"] ?? res.status)}: ${String(data["message"] ?? data["error"] ?? "the daemon refused the move")}`);
+        for (const d of (data["drift"] as Array<{ qitemId?: string; jobId?: string; change: string }> | undefined) ?? []) console.error(`  ${d.qitemId ?? `watchdog ${d.jobId ?? "unknown"}`}: ${d.change}`);
+        process.exitCode = 1;
+        return;
+      }
+      const from = (data["source"] as { session: string }).session;
+      const to = (data["destination"] as { session: string }).session;
+      type Member = { qitemId: string; state: string; action: { kind: string; wake?: string; reason?: string } };
+      type Outcome = { qitemId: string; outcome: string; state?: string; wake?: string; reason?: string; alreadyRecorded?: boolean; reconcile?: string };
+      type JobPlan = { jobId: string; policy: string; action: { kind: string; reason?: string }; lastOccurrence?: { status: string; targetSession?: string | null; occurrenceId?: string } };
+      type JobOutcome = { jobId: string; outcome: string; targetSession?: string; reason?: string; lastOccurrence?: JobPlan["lastOccurrence"] };
+      const omitted = (data["omitted"] as Array<{ qitemId: string; state: string; reason: string }> | undefined) ?? [];
+      const nothing = data["nothingToMove"] as { message: string } | undefined;
+      if (nothing) { console.log(`${nothing.message.charAt(0).toUpperCase()}${nothing.message.slice(1)}. Nothing changed.`); return; }
+      if (data["dryRun"]) {
+        const members = data["members"] as Member[];
+        const jobs = (data["jobs"] as JobPlan[] | undefined) ?? [];
+        console.log(`Plan: move ${members.filter(m => m.action.kind === "move").length} of ${members.length} open row(s), retarget ${jobs.filter(j => j.action.kind === "move").length} of ${jobs.length} watchdog job(s) from ${from} to ${to}. Nothing changed.`);
+        for (const m of members) console.log(`  ${m.qitemId} (${m.state}): ${m.action.kind === "move" ? `move; ${m.action.wake}` : `skip: ${m.action.reason}`}`);
+        for (const j of jobs) {
+          const last = j.lastOccurrence ? `; last occurrence ${j.lastOccurrence.status}${j.lastOccurrence.targetSession ? ` to ${j.lastOccurrence.targetSession}` : ""}` : "";
+          console.log(`  watchdog ${j.jobId} (${j.policy}): ${j.action.kind === "move" ? `retarget to ${to}` : `skip: ${j.action.reason ?? "not eligible"}`}${last}`);
+        }
+        for (const o of omitted) console.log(`  ${o.qitemId} (${o.state}): left out: ${o.reason}`);
+        return;
+      }
+      const outcomes = data["outcomes"] as Outcome[];
+      const jobOutcomes = (data["jobOutcomes"] as JobOutcome[] | undefined) ?? [];
+      console.log(`${data["retry"] ? "Retried" : "Moved"} ${outcomes.filter(o => o.outcome === "moved").length} of ${outcomes.length} row(s) and retargeted ${jobOutcomes.filter(o => o.outcome === "moved").length} of ${jobOutcomes.length} watchdog job(s) from ${from} to ${to} (move ${String(data["moveId"])}).`);
+      for (const o of outcomes) console.log(`  ${o.qitemId}: ${o.outcome}${o.alreadyRecorded ? " (already recorded)" : ""}${o.outcome === "moved" ? `; ${o.wake ?? ""}` : `: ${o.reason ?? ""}`}`);
+      for (const j of jobOutcomes) {
+        const last = j.lastOccurrence ? `; last occurrence ${j.lastOccurrence.status}${j.lastOccurrence.targetSession ? ` to ${j.lastOccurrence.targetSession}` : ""}` : "";
+        console.log(`  watchdog ${j.jobId}: ${j.outcome}${j.targetSession ? ` to ${j.targetSession}` : ""}${j.reason ? `: ${j.reason}` : ""}${last}`);
+      }
+      for (const d of (data["drift"] as Array<{ qitemId?: string; jobId?: string; change: string }> | undefined) ?? []) console.log(`  ${d.qitemId ?? `watchdog ${d.jobId ?? "unknown"}`}: changed since the preview: ${d.change}`);
+      const notIncluded = (data["notIncluded"] as string[] | undefined) ?? [];
+      if (notIncluded.length) console.log(`  Rows not in the plan, so not moved: ${notIncluded.join(", ")}`);
+      const notIncludedJobs = (data["notIncludedJobs"] as string[] | undefined) ?? [];
+      if (notIncludedJobs.length) console.log(`  Watchdog jobs not in the plan, so not retargeted: ${notIncludedJobs.join(", ")}`);
+      for (const o of omitted) console.log(`  ${o.qitemId} (${o.state}): left out: ${o.reason}`);
+      // An in-progress row gets no wake of its own: the move makes one pending row for the destination that lists them.
+      const inProgress = outcomes.filter(o => o.outcome === "moved" && o.reconcile);
+      if (inProgress.length) {
+        console.log(`In progress, moved without a wake of their own; ${to} should check each before continuing:`);
+        for (const o of inProgress) console.log(`  ${o.qitemId}: ${o.reconcile}`);
+      }
+      const notice = data["notice"] as { qitemId: string; alreadyRecorded?: boolean; erased?: boolean } | undefined;
+      if (notice?.alreadyRecorded) console.log(`An earlier try of this move sent ${to} the queue row ${notice.qitemId} that lists them${notice.erased ? "; that row has since been erased" : ""}.`);
+      else if (notice) console.log(`${to} has a new queue row that lists them: ${notice.qitemId}`);
+    });
 
   cmd
     .command("set-permissions")
@@ -1351,6 +1454,59 @@ Examples:
         const to = data["to"] as number | null;
         const state = to === null ? "no throttle" : `at most once every ${to} s`;
         console.log(data["changed"] === false ? `Status line throttle for ${name} is already ${state}. No change recorded.` : `Status line throttle for ${name}: ${state}.`);
+        console.log(String(data["effect"]));
+      });
+    });
+
+  cmd
+    .command("set-env")
+    .argument("<seat>", "Canonical session name or logical seat ref")
+    .argument("[assignments...]", "KEY=VALUE to save; the value is everything after the first =")
+    .option("--unset <name>", "Remove a name from this seat's own env (repeatable)", (value: string, all: string[]) => [...all, value], [] as string[])
+    .requiredOption("--reason <text>", "Audit reason recorded on the node.env_changed event")
+    .option("--operator <address>", "Operator recorded on the audit event")
+    .option("--json", "JSON output for agents")
+    .description("Save one seat's launch environment for its next launch, restore or handover (audited); no restart")
+    .addHelpText("after", `
+Edits the seat's own env:, the member env: its rig spec declared, without a new
+launch: other names keep their values, its peers and its rig's env: are
+unchanged, and a seat value still wins over the rig's. Names and values follow
+the spec's env: rules. The values are written on the seat's launch command line,
+where local processes can read them, so never save a secret here.
+For CLAUDE_CONFIG_DIR on Claude Code or CODEX_HOME on Codex, use
+rig seat record-runtime-home with a replacement absolute path. This command
+cannot unset those matching homes. Pi's PI_CODING_AGENT_DIR is editable.
+Removing a member value exposes any rig default. A selected account home
+still takes precedence.
+
+The running process keeps the environment it started with. The seat gets the
+saved values at its next managed launch, restore or handover: rig seat launch
+<seat> --fresh --stop --reason <text> for this seat alone (a blank
+conversation), rig seat handover <seat> --source fork:<seat> or rebuild, or a
+restore of the whole rig (rig down, then rig up <rig> --existing). rig export
+carries the saved values; a rig made again from a spec file takes that spec's
+env: instead, so change the spec too to keep them there.
+Examples:
+  rig seat set-env dev-impl@my-rig CLAUDE_CODE_AUTO_COMPACT_WINDOW=180000 --reason "longer window"
+  rig seat set-env dev.impl --unset HTTPS_PROXY --reason "proxy retired" --json`)
+    .action(async (seat: string, assignments: string[], opts: { unset: string[]; reason: string; operator?: string; json?: boolean }) => {
+      if (assignments.length === 0 && opts.unset.length === 0) {
+        console.error("Pass at least one KEY=VALUE or --unset KEY.");
+        process.exitCode = 1;
+        return;
+      }
+      await runLifecycleVerb("set-env", seat, { set: assignments, unset: opts.unset, reason: opts.reason, operator: opts.operator }, opts, (data) => {
+        const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        const name = `${s?.logicalId}@${s?.rigName}`;
+        const listing = (env: Record<string, string>) => Object.keys(env).length === 0 ? "  (none)"
+          : Object.entries(env).map(([key, value]) => `  ${key}=${terminalJson(value)}`).join("\n");
+        console.log(data["changed"] === false ? `Launch environment for ${name} already says that. No change recorded.` : `Launch environment for ${name} saved.`);
+        console.log(`This seat's own env:\n${listing(data["saved"] as Record<string, string>)}`);
+        console.log(`Saved launch settings (including rig defaults and any selected account home; runtimes may override values):\n${listing(data["nextLaunch"] as Record<string, string>)}`);
+        const rigDefaults = data["rigDefaults"] as string[] | undefined;
+        if (rigDefaults?.length) console.log(`From the rig's env: now: ${rigDefaults.join(", ")}`);
+        const running = data["running"] === "yes" ? "running now" : data["running"] === "no" ? "not running now" : `running state unknown (${String(data["runningDetail"] ?? "probe failed")})`;
+        console.log(`Seat ${running}.`);
         console.log(String(data["effect"]));
       });
     });
@@ -1695,7 +1851,7 @@ resume/successor launch reads it at call time. Examples:
     .option("--account-home <path>", "Target Codex/Claude home or Pi account directory containing auth.json; also permits a same-runtime successor")
     .option("--token-file <path>", "With a Claude account home, its required subscription token reference")
     .option("--account-label <label>", "With --token-file, the selected account's label")
-    .option("--permission-mode <mode>", "Target native permission choice; default: inherit the seat's member and rig policy")
+    .option("--permission-mode <mode>", "Target native permission choice, or inherit for member and rig policy; default: an account move within one runtime keeps the seat's own choice, otherwise member and rig policy")
     .option("--confirm-timeout <seconds>", "How long the successor has to confirm the handover (default 180)")
     .option("--dry-run", "Show the plan and any Claude permission mode blocker without changing anything")
     .option("--confirm <switch-id>", "For the staged successor only: confirm the handover (with --note)")
@@ -1713,8 +1869,9 @@ the seat.
 Costs: a new conversation (history isn't converted, only the handover carries
 over); the seat's pane and scrollback change; the team file isn't rewritten (a
 later converge reports a deferred change_runtime); the source runtime's model,
-effort, Codex profile and native permission choice are cleared, not mapped; two
-processes run until cutover; messages sent to the seat during the switch are
+effort, Codex profile and native permission choice are cleared, not mapped (an
+account move within one runtime keeps the permission choice); two processes run
+until cutover; messages sent to the seat during the switch are
 held, not typed, and need sending again afterwards.
 Codex, Claude Code, Pi, OMP RPC (omp), the native OMP UI (omp-tui) and installed community-harness seats, single-pane seats only. --dry-run lists the details.
 A seat that has never started has no pane to switch: declare the other runtime for it in its rig spec and bring the team
@@ -1847,7 +2004,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
         console.log(`  ${title}: ${setting.value ?? "none"} (${label(setting.source)})`);
       }
       const permission = data["permission"] as { mode: string; source: string } | undefined;
-      if (permission) console.log(`  permissions: ${permission.source === "explicit" ? `${permission.mode} (as given)` : "the seat's member and rig policy"}`);
+      if (permission) console.log(`  permissions: ${permission.source === "explicit" ? `${permission.mode} (as given)` : permission.source === "kept" ? `${permission.mode} (the seat's own choice, kept)` : "the seat's member and rig policy"}`);
       const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; blocker?: { code: string; message: string } } | undefined;
       if (data["dryRun"] && permissionCheck?.blocker) {
         console.log(`Blocker (${permissionCheck.blocker.code}). ${permissionCheck.blocker.message}`);
@@ -2109,6 +2266,16 @@ restart_outcome_unknown and sends nothing again: --plan refuses with
 restart_in_progress while it runs, then shows its result as lastRestart.
 More: "Restarting a Claude Code seat in place" in the RigSpec reference.
 
+Claude Code and Codex seats alike: a restart is refused with restart_in_progress
+while a restart of the seat is running in this daemon, or when another restart ran
+while this request waited, even if that one has finished (read what --plan shows
+first). A restart that started and never recorded a result, and isn't running in
+this daemon, is shown as staleRestart; it does not block a new restart.
+lastRestart is the last restart that recorded a result, so it can be older than a
+staleRestart. --plan can also refuse before it shows either, for example with
+resume_binding_unverified after a restart that left no replacement process: then
+look at the pane with rig capture <seat>.
+
 Codex seats: restarts so the seat reads its Codex home's current account.
 The seat's own conversation resumes in its own pane with the settings the running
 Codex uses now (model, effort, profile, permissions, cwd, Codex home), with one
@@ -2137,8 +2304,6 @@ resume the earlier one: check the pane with rig capture <seat> first.
 --plan starts no Codex process: the network override, --no-daemon and add-dirs are
 taken from the running Codex's own command line, not probed again. Building the
 command can create OpenRig's own seat-bin link, as every managed launch does.
-A restart that started and never recorded a result, and isn't running in this
-daemon, is shown as staleRestart; it does not block a new restart.
 Linux and macOS: the running Codex's arguments, Codex home and working directory are
 read from /proc on Linux, and on macOS from its launch record (KERN_PROCARGS2) and
 lsof, for a Codex running as the daemon's own user. Elsewhere, or when the OS gives no
@@ -2312,6 +2477,12 @@ each seat's recorded origin. Stopping ends that agent's session and any work in 
 check it first (rig capture <seat>) and stop only a seat you own or were asked to
 stop. rig seat launch <seat> --fresh --reason <text> starts
 a fresh occupant there; it does not resume the stopped conversation.
+To change only a setting such as the seat's model or launch environment, save
+it first (rig seat set-model, rig seat set-env) and choose how the seat takes it
+before you stop anything: rig seat handover <seat> --source fork:<seat> or
+rebuild carries its work into a successor, and a restore of the whole rig
+(rig down, then rig up <rig> --existing) resumes each conversation it can.
+Whether a stopped seat's conversation can still be resumed depends on its runtime.
 A community harness stop closes its managed pane; its native processes or compute
 may outlive it. Inspect their own lifecycle receipts.
 An intentionally stopped seat does not degrade an otherwise running rig.

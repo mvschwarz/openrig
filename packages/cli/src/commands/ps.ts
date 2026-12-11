@@ -1,4 +1,6 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
+import { turnResultLine } from "../lib/turn-results.js";
+import type { RecentTurnResults } from "@openrig/daemon/health-detectors";
 import { formatCheckIn } from "../lib/check-in.js";
 import { fitCell } from "../lib/terminal-cell.js";
 import { Command } from "commander";
@@ -66,6 +68,7 @@ export interface NodeEntry {
   configuredAccount?: string | null;
   model: string | null;
   modelObservation?: ModelObservation;
+  turnResults?: RecentTurnResults;
   /** #3513: the Remote Control session the seat's own hooks last reported (null sessionId: seen absent); null or absent
    *  when no observation applies. A last-seen observation, not proof of a live connection. */
   remoteControl?: { sessionId: string | null; observedAt: string } | null;
@@ -251,6 +254,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "launchWrapper",
   "model",
   "modelObservation",
+  "turnResults",
   "remoteControl",
   "sessionStatus",
   "intentionallyStopped",
@@ -832,6 +836,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       modelObservation: !observation ? null : observation.status === "observed"
         ? [observation.model, observation.source, observation.observedAt]
         : { status: "unknown", reason: observation.reason },
+      ...(n.turnResults ? { turnResults: n.turnResults } : {}),
       // Provenance remains on --full / --fields; the compact read keeps the served flag.
       ...(n.needsAttention === undefined ? {} : { needsAttention: n.needsAttention }),
       // lifecycle + session/startup state.
@@ -1126,7 +1131,7 @@ Exit codes:
   cmd
     .option("--json", "JSON output for agents")
     .option("--no-cleanup", "Preserve stale daemon state files during observation")
-    .option("--resources", "Show this host’s CPU, memory and storage, its load, and transcript capture cost (also supports --host)")
+    .option("--resources", "Show this host’s CPU, memory and storage, its load, transcript capture cost and seat poll cadence (also supports --host)")
     .option("--nodes", "Show per-node detail (current rig; -A for all rigs)")
     .option("--full", "Show all rig rows without cell truncation, or all node-list fields with --nodes (recoveryGuidance/currentUsage live on node detail)")
     .option("--verbose", "Alias for --full")
@@ -1689,6 +1694,9 @@ async function handleNodes(
   }
   for (const line of modelLines(humanList as NodeEntry[])) console.log(line);
   for (const n of humanList as NodeEntry[]) {
+    if (n.turnResults && (n.turnResults.state !== "no-sample" || ["pi", "omp", "omp-tui"].includes(n.runtime ?? ""))) {
+      console.log(turnResultLine(n.canonicalSessionName ?? n.logicalId, n.turnResults));
+    }
     if (n.statusLineDecision?.decision === "kept_custom") {
       const layer = n.statusLineDecision.layer ? ` (${n.statusLineDecision.layer})` : "";
       const usage = n.contextUsage;
@@ -2205,6 +2213,8 @@ interface HostResources {
     activeIntervalMs: number | null; lines: number | null; maxIdleIntervalMs: number | null;
     settingsReloadError?: string | null;
   };
+  /** From daemons that apply the poll settings live; older ones leave it out. */
+  polls?: Record<"seatActivity" | "seatIdentity", { configuredMs: unknown; source: string | null; runningMs: number | null; unreadable?: string }>;
   // Absent from daemons that predate them. A null value comes with its reason in `unavailable`.
   cpu?: { busyPercent: number | null; from: string | null; to: string | null; unavailable: string | null };
   memory?: { totalBytes: number | null; freeBytes: number | null; note: string; unavailable: string | null };
@@ -2257,4 +2267,12 @@ async function handleResources(client: DaemonClient, json?: boolean, headers?: R
   console.log(`Capture cost for currently rotating seats: ${capture.capturedBytes} bytes · ${capture.captureDurationMs.toFixed(1)} ms elapsed across captures (not daemon CPU time)`);
   console.log(`Effective capture: ${capture.activeIntervalMs ?? "unavailable"} ms active · ${capture.maxIdleIntervalMs ?? "unavailable"} ms idle ceiling · ${capture.lines ?? "unavailable"} trailing lines`);
   if (capture.settingsReloadError) console.log(capture.settingsReloadError);
+  if (data.polls) {
+    const poll = (p: { configuredMs: unknown; source: string | null; runningMs: number | null; unreadable?: string }) =>
+      `${p.runningMs === null ? "(not running)" : `${p.runningMs} ms`} (setting ${p.unreadable !== undefined ? "unreadable"
+        : String(p.configuredMs ?? "unavailable")}${p.source ? ` from ${p.source}` : ""})`;
+    console.log(`Seat polls: activity every ${poll(data.polls.seatActivity)} · identity every ${poll(data.polls.seatIdentity)}`);
+    const unreadable = data.polls.seatActivity.unreadable ?? data.polls.seatIdentity.unreadable;
+    if (unreadable !== undefined) console.log(`Poll settings unreadable (${unreadable}); the pollers keep the cadence they're running at until it can be read.`);
+  }
 }

@@ -1,8 +1,6 @@
 // Real migrated queue/watchdog accounting, with inert terminal input and a deterministic clock.
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -19,6 +17,7 @@ import { readWatchdogUsageLimitState, type WatchdogUsageLimitState } from "../sr
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { hookOrPaneActivity } from "../src/domain/node-inventory.js";
 import type { StructuralObservation } from "../src/domain/seat-structural-activity-service.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@test", stores: Database.Database[] = [];
 const absent: SendResult = { ok: false, sessionName: seat, sent: false, inputPhase: "not_reached", reason: "tmux_unavailable", error: "Terminal service not yet listening" };
@@ -29,7 +28,7 @@ afterEach(() => { for (const db of stores.splice(0)) if (db.open) db.close(); vi
 const later = (s: number) => vi.setSystemTime(Date.now() + s * 1000);
 function fixture(send: (session: string, body: string) => Promise<SendResult>, saved?: Buffer, digest = false,
   readUsageLimitState?: (session: string) => WatchdogUsageLimitState | null) {
-  const db = new Database(saved ?? ":memory:"); stores.push(db); if (!saved) migrate(db, ALL_MIGRATIONS);
+  const db = saved ? new Database(saved) : cloneAllMigrationsTestDb(); stores.push(db);
   const bus = new EventBus(db), outbox = new OutboxHandler(db), jobs = new WatchdogJobsRepository(db), history = new WatchdogHistoryLog(db);
   const repo = new QueueRepository(db, bus);
   repo.attachWatchdogJobsRepository(jobs);

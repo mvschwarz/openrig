@@ -480,3 +480,21 @@ describe("rig queue staged and staged-ack refuse a daemon that isn't this home's
     expect("entries" in report && report.entries[0]).toMatchObject({ entry: "team-a", outcome: "failed", acked: 0, listed: 0 });
   });
 });
+
+describe("rig queue staged --push: the report's retry advice follows whether the receiver can match a repeat", () => {
+  it("a proven sender's unknown outcome is safe to send again; an unproven one says to check the receiver first", async () => {
+    const { deps, calls } = makeDeps({ post: (path) => (path === "/api/queue/pull/staged/push" ? { status: 207, data: { receiver: "home", results: [
+      { qitemId: "q-proven", outcome: "unknown", sameIdReconciles: true, detail: "the home didn't answer in time" },
+      { qitemId: "q-unproven", outcome: "unknown", sameIdReconciles: false, detail: "the home didn't answer in time" },
+      { qitemId: "q-delivered", outcome: "delivered", sameIdReconciles: false, remoteQitemId: "q-home" },
+    ] } } : { status: 404, data: {} }) });
+    await rig(deps, ["staged", "--push", "--for", "host-home"]);
+    expect(calls).toContainEqual({ method: "POST", path: "/api/queue/pull/staged/push", body: { for: "host-home" } });
+    expect(process.exitCode).toBe(1);
+    const line = (id: string) => stdout.find((l) => l.startsWith(`${id} `)) ?? "";
+    expect(line("q-proven")).toContain("still staged; run this again to send the same id, which home resolves to the row it made");
+    expect(line("q-unproven")).toContain("still staged; its sender wasn't proven here, so home can't match a repeat of it, so check whether home already has it before running this again");
+    expect(line("q-unproven")).not.toContain("run this again to send the same id");
+    expect(line("q-delivered")).toContain("delivered to home as q-home (its sender wasn't proven here, so home can't match a repeat of it: if a pull already took it, home now has it twice)");
+  });
+});

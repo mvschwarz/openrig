@@ -46,7 +46,7 @@ function answerHereLine(command: ReplyCommand, sender: string, host: string, rou
   return `${lead} This machine has no reply route to ${host}, so ${unsent} can't be sent from here; a route isn't needed to answer.`;
 }
 
-/** A path as one shell word: as it is when it needs no quoting, else single-quoted. */
+/** A path or URL as one shell word: as it is when it needs no quoting, else single-quoted. */
 function shellWord(s: string): string {
   return /^[A-Za-z0-9_/.:@%+=,-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -54,10 +54,11 @@ function shellWord(s: string): string {
 /** A person's reply (a queue create) to the home this machine dials, with no route here that delivers it. What this machine
  *  knows: the dial-home link itself doesn't collect a row staged here, and the home pulls one only through an ssh entry of its
  *  own with queue_pull, which this machine can't see; nothing here routes a create there otherwise. The line says that, names
- *  the route a native run proved (pair outward, the home's person approves, then doctor so the home's id resolves), with the
- *  door pass the link uses, and keeps the reply's own command. */
+ *  the route a native run proved (pair outward, the home's person approves; pairing learns the home's id), with the door pass
+ *  the link uses, and the push for rows already staged, and keeps the reply's own command. A receiver that is an http entry
+ *  set to receive by pull already has the home's address: it switches to push rather than being removed and paired again. */
 function dialHomeLine(line: string, host: string, home: { homeUrl: string; headersFile?: string }, receiver: string | null,
-  paired: { alias: string; detail: string | null } | null): string {
+  receiverHttp: boolean, paired: { alias: string; detail: string | null } | null): string {
   const then = line.replace(/^↩ Reply/, "Then reply");
   // Paired already (an http entry at the home's address) whose identity doesn't resolve the home: not doctored yet, or a
   // learned binding that disagrees or isn't used, which doctor reports with its fix.
@@ -67,6 +68,13 @@ function dialHomeLine(line: string, host: string, home: { homeUrl: string; heade
       : `↩ No reply route to ${host} yet: ${host} is the home this machine dials, and its entry here (${paired.alias}) doesn't know that id. ` +
         `Run rig host doctor ${paired.alias} so ${host} resolves. ${then}`;
   }
+  const pushStaged = receiver ? ` Rows already staged for ${receiver} then go with rig queue staged --push --for ${receiver}.` : "";
+  if (receiver && receiverHttp) {
+    return `↩ No reply route to ${host} yet: a queue create here is only staged for ${receiver}, which is set to receive by pull. ${host}, ` +
+      `the home this machine dials, can't collect it over that link; unless ${host} pulls from this machine over ssh, nothing collects ` +
+      `the row. To reply by queue without that, have ${receiver} receive by push: rig host edit ${receiver} --queue-delivery "", then ` +
+      `rig host doctor ${receiver} to check that it reaches ${host}.${pushStaged} ${then}`;
+  }
   const alias = receiver ?? "<alias>";
   const door = home.headersFile ? ` --headers-file ${shellWord(home.headersFile)}` : "";
   const why = receiver
@@ -74,31 +82,37 @@ function dialHomeLine(line: string, host: string, home: { homeUrl: string; heade
       `pulls from this machine over ssh, nothing collects the row. To reply by queue without that, pair with it: rig host remove ${receiver} ` +
       `(a pull receiver for ${host} keeps every create staged, even after pairing), then `
     : `${host} is the home this machine dials, and nothing here routes a queue create to it. To reply by queue, pair with it: `;
-  return `↩ No reply route to ${host} yet: ${why}rig host pair ${home.homeUrl} --id ${alias}${door} (a person on ${host} approves; ` +
-    `pairing gives this machine full access to ${host}'s API, not only replies), then rig host doctor ${alias} so ${host} resolves. ${then}`;
+  return `↩ No reply route to ${host} yet: ${why}rig host pair ${shellWord(home.homeUrl)} --id ${alias}${door} (a person on ${host} approves; ` +
+    `pairing gives this machine full access to ${host}'s API, not only replies, and learns its id; if it says it couldn't, run rig host doctor ${alias}).` +
+    `${pushStaged} ${then}`;
 }
 
-/** The learned identity of the paired entry at the home's address, when one is recorded but doesn't resolve the home: doctor
- *  reports it with its fix. Null when nothing is recorded (not doctored yet). */
+/** The paired entry's own learned identity, when one is recorded but doesn't resolve the home: doctor reports it with its fix.
+ *  Null when nothing is recorded for it (not doctored yet). Another alias's binding isn't this entry's state, so it isn't named. */
 function pairedBindingDetail(registry: HostRegistryLoadResult, learned: LearnedHostBindingsFile | null, alias: string, host: string): string | null {
   if (!registry.ok || !learned) return null;
-  const unused = ineligibleBindingDetail(registry.registry, learned, host);
-  if (unused) return unused;
   const binding = learned.bindings[alias];
-  if (binding && binding.hostId !== host) {
+  if (!binding) return null;
+  if (binding.hostId !== host) {
     return `it has learned another host id ('${binding.hostId}'). rig host doctor ${alias} reports the conflict and how to resolve it.`;
   }
-  return null;
+  return ineligibleBindingDetail(registry.registry, { ...learned, bindings: { [alias]: binding } }, host);
 }
 
-/** The http entry this machine already has at its home's address (as `rig host pair` writes it: the URL's origin), or null. */
+/** The http entry this machine already has at its home's address, or null: one at the home's base URL, or at its origin alone,
+ *  as `rig host pair` writes it. Another path at the same origin is another daemon (behind a path-routing proxy, say). An
+ *  entry whose URL doesn't parse is skipped, so it can't hide the one that matches. */
 function entryAtHome(registry: HostRegistryLoadResult, homeUrl: string): string | null {
   if (!registry.ok) return null;
-  try {
-    const origin = new URL(homeUrl).origin;
-    const found = registry.registry.hosts.find((h) => h.transport === "http" && new URL(h.url).origin === origin);
-    return found ? found.id : null;
-  } catch { return null; }
+  const base = (u: URL) => `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  let home: URL;
+  try { home = new URL(homeUrl); } catch { return null; }
+  const wanted = new Set([base(home), home.origin]);
+  const found = registry.registry.hosts.find((h) => {
+    if (h.transport !== "http") return false;
+    try { return wanted.has(base(new URL(h.url))); } catch { return false; }
+  });
+  return found ? found.id : null;
 }
 
 function noRouteLine(command: ReplyCommand, sender: string, host: string): string {
@@ -164,7 +178,8 @@ export function correctReplyRouteHint(input: ReplyRouteHintInput): string {
     if (home?.homeHostId && home.homeHostId === host) {
       const pairedAlias = route === "none" && registry ? entryAtHome(registry, home.homeUrl) : null;
       const paired = pairedAlias && registry ? { alias: pairedAlias, detail: pairedBindingDetail(registry, learned, pairedAlias, host) } : null;
-      return keep + dialHomeLine(match.line, host, home, receiver, paired);
+      const receiverHttp = receiver !== null && registry?.ok === true && registry.registry.hosts.some((h) => h.id === receiver && h.transport === "http");
+      return keep + dialHomeLine(match.line, host, home, receiver, receiverHttp, paired);
     }
   }
   if (route !== "none") return text;

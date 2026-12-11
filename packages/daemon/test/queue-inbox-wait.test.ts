@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { destinationReachability, LISTENING_GRACE_MS, readInboxWork, waitForInboxWork } from "../src/domain/queue-inbox-wait.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // New work addressed to a seat, waited for: rig queue wait and the MCP wait tool. It subscribes before it reads, returns
 // work already waiting on a call with no cursor, and carries a cursor so a row is never returned twice unless it changes.
@@ -21,8 +20,7 @@ describe("waiting for new work addressed to a seat", () => {
     waitForInboxWork(repo, bus, SEAT, since, seconds, signal);
 
   beforeEach(() => {
-    db = createDb(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true });
   });

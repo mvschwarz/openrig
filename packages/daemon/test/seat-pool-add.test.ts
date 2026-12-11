@@ -174,10 +174,10 @@ function addWorld(opts: { agentYaml?: string } = {}) {
 
   type Model = { rigId: string; nodeId: string; logicalId: string; session: string };
   /** The model member, materialized and launched through the instantiator, with its job. */
-  const model = async (opts: { member?: Record<string, unknown>; pool?: Record<string, unknown> } = {}) => {
+  const model = async (opts: { member?: Record<string, unknown>; pool?: Record<string, unknown>; pod?: Record<string, unknown> } = {}) => {
     const spec = stringifyYaml({
       version: "0.2", name: RIG,
-      pods: [{ id: "dev", label: "Dev", edges: [], members: [{
+      pods: [{ id: "dev", label: "Dev", edges: [], ...opts.pod, members: [{
         id: "impl", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: modelCwd,
         pool: opts.pool ?? { max: 3, min: 1 }, ...opts.member,
       }] }],
@@ -308,7 +308,25 @@ describe("seat-pool add: a new agent from the model member (#3395 Piece 1)", () 
     await w.executor.idle();
 
     const member = w.converge.mock.calls[0]![1].member;
-    for (const key of ["compaction_strategy", "mechanic", "cold_start"]) expect(member).not.toHaveProperty(key);
+    for (const key of ["compaction_strategy", "mechanic"]) expect(member).not.toHaveProperty(key);
+    expect(member).toMatchObject({ cold_start: false });
+  });
+
+  it("A new pool agent in a pod with `cold_start: true` is not opted in, while the model member is.", async () => {
+    const w = addWorld();
+    const m = await w.model({ pod: { cold_start: true } });
+    await w.notesOf(m.jobId);
+    await w.executor.idle();
+
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    expect(agent).toBeDefined();
+    // A seat cold-starts on its recipe's member cold_start, else on its recipe's pod cold_start.
+    const optedIn = (nodeId: string, memberId: string) => {
+      const pod = w.rigRepo.getNodeLaunchRecipe(nodeId)?.rigSpec.pods.find((p) => p.id === "dev");
+      return (pod?.members.find((member) => member.id === memberId)?.coldStart ?? pod?.coldStart) === true;
+    };
+    expect(optedIn(m.nodeId, "impl")).toBe(true);
+    expect(optedIn(agent.id, "impl-s1")).toBe(false);
   });
 });
 

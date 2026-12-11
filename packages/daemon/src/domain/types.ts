@@ -52,6 +52,8 @@ export interface Node {
   /** #3416 (3): the seat's status line throttle in seconds (spec `statusline_throttle`, `rig seat set-statusline-throttle`);
    *  null/absent = none. */
   statuslineThrottle?: number | null;
+  /** #3871: a Claude seat's Remote Control at startup (spec `claude_remote_control`); null/absent = Claude decides. */
+  claudeRemoteControl?: boolean | null;
   /** OPR.0.7.0.7: the seat's explicit effort choice (rig seat set-effort); null = none. */
   effortChoice?: string | null;
   /** Explicit native account-home selection; a path only, not credential data. */
@@ -206,6 +208,8 @@ export type RigEvent =
       reason: string; operator: string | null }
   | { type: "node.effort_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.statusline_throttle_changed"; rigId: string; nodeId: string; logicalId: string; from: number | null; to: number | null; reason: string; operator: string | null }
+  /** #4273: names only; the values stay in the seat's saved env. */
+  | { type: "node.env_changed"; rigId: string; nodeId: string; logicalId: string; set: string[]; unset: string[]; reason: string; operator: string | null }
   | { type: "node.permissions_to_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.permission_rules_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.claude_auto_mode_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
@@ -376,7 +380,7 @@ export type RigEvent =
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
-  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
+  | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
       readinessCode?: string }
   // OPR.0.4.3.06 — startup proof (challenge-verified orientation). Append-only.
@@ -520,6 +524,8 @@ export interface PersistedProjectionEntry {
   resourceType?: string;
   mergeStrategy?: string;
   target?: string;
+  /** The file a subagent is written to when another selected subagent's source file has its name (#4352). */
+  fileName?: string;
   /** A skill or supported runtime fragment whose resource follows today's source. */
   onRestore?: SkillOnRestore;
 }
@@ -992,6 +998,8 @@ export interface NodeInventoryEntry {
   tmuxAttachCommand: string | null;
   /** Structured server identity for clients that attach without a shell. */
   tmuxServerArgs?: string[];
+  /** Executable and prefix arguments for direct local attachment. */
+  tmuxCommand?: string[];
   /** Effective mode; inherited non-default sockets also have server arguments. */
   tmuxServerMode?: "inherit" | "isolated";
   resumeCommand: string | null;
@@ -1002,6 +1010,14 @@ export interface NodeInventoryEntry {
   latestError: string | null;
   /** The stage of this session's own startup failure, read only while startup needs attention (`harness_not_started`: no harness). */
   latestErrorStage?: string | null;
+  /** When the current session began (its session row, ISO UTC): a startup error from before it belongs to an earlier session. */
+  sessionStartedAt?: string | null;
+  /** Whether this session's owed startup can be continued (`rig seat continue`; POST /api/seat/continue/<seat>): the route's first
+   *  check passes (a binding with a tmux session, and Core holding its startup context), and the session hasn't ended, which the
+   *  route's live pane check would refuse. The route still checks the seat is ready (signed in) first. Null when no startup is owed. */
+  startupContinuable?: boolean | null;
+  /** Why not, when startupContinuable is false. */
+  startupContinuableReason?: string;
   // Extended fields
   model: string | null;
   /** The effort a managed launch sends: the seat's explicit choice, else the authored value.
@@ -1231,6 +1247,12 @@ export interface ImportSpec {
   version?: string;
 }
 
+/** #4314: the one stock spec a wrapper spec extends (`wraps:`), by the same kind of ref an import uses. */
+export interface WrapsSpec {
+  ref: string;
+  version?: string;
+}
+
 export interface StartupFile {
   /** Explicit per-seat role orientation; never inferred from the filename. */
   orientation?: "role";
@@ -1339,6 +1361,15 @@ export interface ProfileSpec {
     plugins: string[];
     runtimeResources: string[];
   };
+  /** #4314: selections a wrapper spec adds to this profile of its base (`adds.uses`); they are resolved in the wrapper's scope,
+   *  never merged into `uses`, so the base's own selections keep their meaning. */
+  adds?: {
+    skills: string[];
+    guidance: string[];
+    subagents: string[];
+    plugins: string[];
+    runtimeResources: string[];
+  };
   /**
    * Per-seat activity-detection tuning. `silenceWindowSeconds` is the
    * threshold below which terminal output reads as "terminal-active".
@@ -1356,6 +1387,8 @@ export interface AgentSpec {
   name: string;
   summary?: string;
   imports: ImportSpec[];
+  /** #4314: present on a wrapper spec: the one stock spec it extends. */
+  wraps?: WrapsSpec;
   defaults?: {
     runtime?: string;
     model?: string;
@@ -1398,6 +1431,8 @@ export interface LegacyRigSpecNode {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   cwd?: string;
   surfaceHint?: string;
   workspace?: string;
@@ -1530,6 +1565,8 @@ export interface RigSpecPodMember {
   processLimits?: import("./process-limits.js").SpecProcessLimits;
   /** #3416 (3): Claude members only, the status line throttle in seconds (`statusline_throttle`); 0 explicitly clears. */
   statuslineThrottle?: number;
+  /** #3871: Claude members only, `remoteControlAtStartup` in the launch's --settings (`claude_remote_control`). */
+  claudeRemoteControl?: boolean;
   /** #3395: the seat pool this member is the model of (`pool:`), stored on its node; `null` is `pool: {}`, which
    *  clears a stored block on re-apply; absent leaves it unchanged. */
   pool?: import("./seat-pool-spec.js").SeatPoolSpec | null;
@@ -1658,8 +1695,21 @@ export interface RigSpec {
   services?: RigServicesSpec;
   /** PL-007 Workspace Primitive — optional typed workspace declaration. */
   workspace?: WorkspaceSpec;
+  /** #4398: recurring watchdog jobs the rig owns (spec `watchdogs:`); see rigspec-watchdogs.ts. */
+  watchdogs?: RigSpecWatchdog[];
   pods: RigSpecPod[];
   edges: RigSpecCrossPodEdge[];
+}
+
+/** #4398: one entry of a rig's `watchdogs:` list. Only `periodic-reminder` can be declared in this version. */
+export interface RigSpecWatchdog {
+  /** Stable within the rig: the rig's name and this id are the job's identity across applies. */
+  id: string;
+  policy: "periodic-reminder";
+  /** `pod.member` in the same rig. */
+  target: string;
+  intervalSeconds: number;
+  message: string;
 }
 
 /** The validated source needed to recreate a fresh pod-aware seat. */

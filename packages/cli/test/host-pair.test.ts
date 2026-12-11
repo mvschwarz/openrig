@@ -338,14 +338,15 @@ describe("rig host pair (OPR.0.4.6.MH1 FR-6)", () => {
   it("--headers-file: its headers go on the request and every poll (read each time), no redirect is followed, and the entry keeps it", async () => {
     const file = path.join(dir, "door.headers");
     fs.writeFileSync(file, "Openrig-Door-Pass: pass-one\n", { mode: 0o600 });
-    const seen: Array<{ kind: string; headers?: Record<string, string>; redirect?: string }> = [];
+    const seen: Array<{ kind: string; url?: string; headers?: Record<string, string>; redirect?: string }> = [];
     let polls = 0;
     const deps: DoctorDeps = {
       run: async () => ({ ok: true, stdout: "", stderr: "", exitCode: 0 }) as never,
       tcpProbe: async () => "open" as const,
       httpPost: async (_url, _body, headers, redirect) => { seen.push({ kind: "post", headers, redirect }); return { status: 200, body: JSON.stringify({ pairId: "p-1", code: "424242" }) }; },
-      httpGet: async (_url, headers, redirect) => {
-        seen.push({ kind: "get", headers, redirect });
+      httpGet: async (url, headers, redirect) => {
+        seen.push({ kind: "get", url, headers, redirect });
+        if (!url.includes("/api/hosts/pair-request/")) return { status: 200, body: JSON.stringify({ ok: true }) };
         polls += 1;
         if (polls === 1) { fs.writeFileSync(file, "Openrig-Door-Pass: pass-two\n"); return { status: 200, body: JSON.stringify({ status: "pending" }) }; }
         return { status: 200, body: JSON.stringify({ status: "approved", token: "issued-bearer" }) };
@@ -353,7 +354,12 @@ describe("rig host pair (OPR.0.4.6.MH1 FR-6)", () => {
     };
     const { err, exitCode } = await capture(() => run(deps, ["pair", "door-a:8443", "--id", "door-a", "--timeout", "10", "--headers-file", file]));
     expect(exitCode).toBeUndefined(); expect(err).toEqual([]);
-    expect(seen.map((x) => [x.kind, x.headers?.["Openrig-Door-Pass"], x.redirect])).toEqual([["post", "pass-one", "manual"], ["get", "pass-one", "manual"], ["get", "pass-two", "manual"]]);
+    expect(seen.slice(0, 3).map((x) => [x.kind, x.headers?.["Openrig-Door-Pass"], x.redirect])).toEqual([["post", "pass-one", "manual"], ["get", "pass-one", "manual"], ["get", "pass-two", "manual"]]);
+    // Then pairing's identity check reads the new entry (doctor's legs, starting at its /healthz): the entry's own door pass goes
+    // with each read, and no redirect is followed.
+    const identityReads = seen.slice(3);
+    expect(identityReads[0]?.url).toBe("http://door-a:8443/healthz");
+    expect(identityReads.every((x) => x.headers?.["Openrig-Door-Pass"] === "pass-two" && x.redirect === "manual")).toBe(true);
     expect(fs.readFileSync(path.join(dir, "hosts.yaml"), "utf8")).toContain(`headers_file: ${file}`);
   }, 15_000);
 

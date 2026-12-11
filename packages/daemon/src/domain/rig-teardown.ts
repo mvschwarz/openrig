@@ -86,6 +86,8 @@ interface TeardownDeps {
   /** #3901: the process table each agent's own exit is read from, and its bounded wait (tests); the OS's and 3 s by default. */
   listProcesses?: NativeProcessLister;
   runtimeExitTiming?: RuntimeExitTiming;
+  /** #4398: stops the rig's active declared watchdog jobs, recording that `rig down` stopped them. */
+  stopDeclaredWatchdogs?: (rigId: string) => void;
 }
 
 interface LatestNodeSession {
@@ -146,6 +148,14 @@ export class RigTeardownOrchestrator {
 
     // 2. Get latest session per node
     const liveSessions = this.deps.sessionRegistry.getLatestLiveSessions(rigId, true);
+
+    // #4398: `rig down` stops the rig's declared jobs first, so none wakes a seat this down is stopping; `rig up` resumes
+    // them. A failure is reported and doesn't stop the down.
+    try {
+      this.deps.stopDeclaredWatchdogs?.(rigId);
+    } catch (err) {
+      result.errors.push(`Declared watchdogs could not be stopped: ${(err as Error).message}`);
+    }
 
     // 3. Check if already stopped
     if (liveSessions.length === 0) {

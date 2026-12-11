@@ -58,6 +58,7 @@ import { recapSectionLines } from "./predecessor-recap-resolver.js";
 import { SnapshotCapture } from "./snapshot-capture.js";
 import { SnapshotRepository } from "./snapshot-repository.js";
 import { CheckpointStore } from "./checkpoint-store.js";
+import { screenWithoutPromptSuggestion } from "./session-transport.js";
 
 const FORK_STAGE = "OPENRIG_HANDOVER_FORK_STAGE";
 const FORK_STAGE_PANE = "OPENRIG_HANDOVER_FORK_PANE";
@@ -2151,7 +2152,9 @@ export class SeatHandoverService {
   private async captureDepartingContext(departingSession: string): Promise<string> {
     try {
       const screen = await this.tmuxAdapter.capturePaneScreen(departingSession);
-      return screen ?? "";
+      if (!screen) return "";
+      // Without Claude's faint prompt suggestion, so the successor isn't told the person typed it.
+      return screenWithoutPromptSuggestion(screen, await this.tmuxAdapter.capturePaneScreen(departingSession, { escapeSequences: true }).catch(() => null));
     } catch {
       return "";
     }
@@ -2692,7 +2695,9 @@ export class SeatHandoverService {
     }
 
     this.eventBus.notifySubscribers(committed.event);
-    const postStatus = this.statusService.getStatus(`${input.status.logical_id}@${input.status.rig_name}`);
+    // Read back the node this handover selected, by its id: a rebuilt name can find another seat (a dotted logical-id spelling
+    // matches a seat whose tmux session holds that exact name, as delivery does).
+    const postStatus = this.statusService.getStatusByNodeId(input.node.id);
     const currentStatus = postStatus.ok
       ? {
           sessionStatus: postStatus.status.session_status,

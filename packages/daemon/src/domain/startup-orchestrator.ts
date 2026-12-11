@@ -16,7 +16,7 @@ import type {
   ProjectionResult, StartupDeliveryResult, ForkSource, ReadinessResult, PreparedInput,
 } from "./runtime-adapter.js";
 import { isAttentionRequiredReadinessCode, resolveConcreteHint } from "./runtime-adapter.js";
-import { isClaudeFragmentEntry, type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
+import { isClaudeFragmentEntry, savedProjectionEntry, type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { hasVerifiedStartupProof, issueStartupChallenge, STARTUP_PROOF_INSTRUCTION_LINE } from "./startup-proof.js";
 import { resolveStartupProof } from "./startup-resolver.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
@@ -150,6 +150,7 @@ export function getLatestStartupFailedEvent(db: Database.Database, nodeId: strin
   forkContextPending?: { parentToken: string; isRestore: boolean };
   hasPendingWork?: boolean;
   stage?: StartupFailureStage;
+  notContinuable?: string;
   requestedResumeToken?: string | null;
   requestedResumeType?: string | null;
   readinessCode?: string;
@@ -809,7 +810,7 @@ export class StartupOrchestrator {
         "INSERT OR REPLACE INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)"
       ).run(
         input.nodeId,
-        JSON.stringify(input.plan.entries.map((e) => ({ category: e.category, effectiveId: e.effectiveId, sourceSpec: e.sourceSpec, sourcePath: e.sourcePath, resourcePath: e.resourcePath, absolutePath: e.absolutePath, resourceType: e.resourceType, mergeStrategy: e.mergeStrategy, target: e.target, ...(e.onRestore ? { onRestore: e.onRestore } : {}) }))),
+        JSON.stringify(input.plan.entries.map(savedProjectionEntry)),
         JSON.stringify(input.resolvedStartupFiles),
         JSON.stringify(input.startupActions),
         input.adapter.runtime,
@@ -1031,8 +1032,9 @@ export class StartupOrchestrator {
             // but do not certify it: attention also covers runner exits/timeouts.
             // retry_fresh already cleared launchResumeToken; ordinary failures
             // skip this branch.
-            const normalizedResumeToken = launchResumeToken?.trim();
-            const normalizedResumeType = input.resumeType?.trim();
+            // A launch that captured its identity before it failed (a composer not yet verified) records that identity too.
+            const normalizedResumeToken = (launchResult.resumeToken ?? launchResumeToken)?.trim();
+            const normalizedResumeType = (launchResult.resumeType ?? input.resumeType)?.trim();
             if (normalizedResumeToken && normalizedResumeType) {
               try {
                 this.sessionRegistry.recordResumeAttempt(
@@ -1503,7 +1505,7 @@ export class StartupOrchestrator {
   }
 
   private fail(
-    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap },
+    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
     status: "attention_required" | "failed",
     errors: string[],
     evidence?: string,
@@ -1532,6 +1534,12 @@ export class StartupOrchestrator {
     if (status === "attention_required" && pendingContext && input.binding.tmuxSession) {
       errors.push(`After resolving it in ${input.binding.tmuxSession}, run: rig seat continue ${shellQuote(input.binding.tmuxSession)}`);
     }
+    // Why continuing isn't offered, when it's known, for readers that show the choice (node inventory's startupContinuableReason).
+    const notContinuable = status === "attention_required" && !pendingContext
+      ? input.inputDeliveryFailure ? "a startup input may already be in the input box, so the startup isn't sent again"
+        : input.firstInputPassed ? "the first startup input was passed at launch and its submission is unconfirmed"
+        : input.notContinuable
+      : undefined;
     this.sessionRegistry.updateStartupStatus(input.sessionId, status);
     this.eventBus.emit({
       type: "node.startup_failed",
@@ -1546,6 +1554,7 @@ export class StartupOrchestrator {
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),
       ...(hasPendingWork !== undefined ? { hasPendingWork } : {}),
+      ...(notContinuable ? { notContinuable } : {}),
       requestedResumeToken: input.resumeToken ?? null,
       requestedResumeType: input.resumeType ?? null,
       ...(probe ? { probe } : {}),
@@ -1788,7 +1797,8 @@ export class StartupOrchestrator {
     const why = input.oneShotSent ? "a one-shot startup action already ran and must not run twice"
       : input.refusedWithStagedInput ? "the next startup input may still be in the input box"
       : "this start was a restore, and continuing delivers a fresh start's context";
-    return this.fail(input, "attention_required", [
+    const notContinuable = continuable ? undefined : continuity !== "fresh" ? `continuing isn't offered for a ${continuity} start` : why;
+    return this.fail({ ...input, ...(notContinuable ? { notContinuable } : {}) }, "attention_required", [
       refused.reason ?? "The runtime refused a startup turn.",
       ...also,
       ...(input.refusedWithStagedInput ? [

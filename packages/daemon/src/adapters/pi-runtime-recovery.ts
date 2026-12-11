@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, win32 } from "node:path";
 import { listNativeProcesses, type NativeProcessRow } from "../domain/native-process-lineage.js";
 import { readNativeProcessArguments } from "../domain/native-process-arguments.js";
 import { observeSolePane } from "../domain/pane-binding-observation.js";
@@ -30,6 +30,7 @@ export async function verifyPiRecovery(input: RecoveryVerificationInput, adapter
   if (!pane.ok) return fail("runner_missing", pane.detail);
   const panePid = await input.tmux.getPanePid(pane.pane);
   if (!panePid) return fail("runner_missing", "The seat's pane has no live process.");
+  const nativeWindows = adapter.runtime === "omp" && input.tmux.isNativeWindows;
 
   const observe = async () => {
     const rows = await (input.listProcesses ?? listNativeProcesses)();
@@ -43,10 +44,18 @@ export async function verifyPiRecovery(input: RecoveryVerificationInput, adapter
       seen.add(ancestor.pid);
       ancestor = rows.find((row) => row.pid === ancestor!.ppid);
     }
+    // Windows has no POSIX foreground group. It still needs the same pane ancestry, direct RPC child,
+    // process start times and exact launch arguments, checked on both sides of the recovery probe.
     if (ancestor?.pid !== panePid || child.ppid !== runner.pid || !runner.startedAt || !child.startedAt
-      || !runner.pgid || runner.pgid !== runner.tpgid) return fail("runner_identity_mismatch", "The pane does not own the recorded foreground runner and its RPC child.");
+      || (!nativeWindows && (!runner.pgid || runner.pgid !== runner.tpgid))) {
+      return fail("runner_identity_mismatch", "The pane does not own the recorded foreground runner and its RPC child.");
+    }
     const argv = runner.argv ?? (input.listProcesses ? null : (await readNativeProcessArguments([pid])).get(pid));
-    if (!argv || basename(argv[0] ?? "") !== "node" || argv[1] !== adapter.entryPath) return fail("runner_identity_mismatch", "The recorded process is not this adapter's runner.");
+    const executable = argv?.[0] ?? "";
+    const isNode = nativeWindows
+      ? win32.normalize(executable).toLowerCase() === win32.normalize(process.execPath).toLowerCase()
+      : basename(executable) === "node";
+    if (!isNode || !argv || argv[1] !== adapter.entryPath) return fail("runner_identity_mismatch", "The recorded process is not this adapter's runner.");
     const value = (flag: string) => argv.filter((arg) => arg === flag).length === 1 ? argv[argv.indexOf(flag) + 1] : undefined;
     if (value("--session-name") !== input.sessionName || value("--state-root") !== adapter.stateRoot
       || value("--launch-id") !== state.launchId

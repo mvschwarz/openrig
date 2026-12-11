@@ -172,13 +172,16 @@ Claude Code's documentation gives about 367K tokens for a 400K window and about
 
 OpenRig's preparation turn, which writes the restore map before `/compact`, adds
 tokens of its own, so keep the threshold at least about 40K tokens below Claude's
-point. That margin is OpenRig's estimate, not a Claude figure. The default 80
-suits windows of 400K and larger: 80% of 400K is 320K, about 47K below Claude's
-point. `rig compact-plan` shows this room for each Claude seat (`thresholdRoom` in `--json`) and names
-the seats where it may be too small. On a 200K window, use about 60 or lower (120K, about 47K below). That
+point. That margin is OpenRig's estimate, not a Claude figure. The default of 80
+suits windows of 400K and larger. On current Claude models with a native 1M context
+window, `auto` typically uses a 400K window, so OpenRig's 80% threshold is about
+320K tokens, 47K below Claude's point. `rig compact-plan` shows this room for each
+Claude seat (`thresholdRoom` in `--json`) and names the seats where it may be too
+small. On a 200K window, use about 60 or lower (120K, about 47K below). That
 figure is inferred: Claude's documentation doesn't give the 200K point, and the
-same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's `autoCompactWindow`
-rather than the threshold. When that window is already the model's full window,
+same 33K buffer would put it near 167K, about 83%. To compact later, raise Claude's
+`autoCompactWindow` first, for example by setting `modelSettings.<model>.autoCompactWindow`
+to `750000` in Claude's settings. When that window is already the model's full window,
 Claude caps it there, so raise the threshold instead, as long as it still leaves
 the room above (about 40K, OpenRig's estimate): on a 1M window, 90 moves the trigger
 from 800K to 900K, about 67K below the documented 967K point.

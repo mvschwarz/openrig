@@ -1,5 +1,6 @@
-import { fieldLine, sectionRule, sliceWhole, wrapDetailLines, type ContentLine } from "../detail.js";
+import { fieldLine, sectionRule, wrapDetailLines, type ContentLine } from "../detail.js";
 import type { FleetSnapshot, ViewState } from "../types.js";
+import { columns, columnIndex } from "../visual-layout.js";
 import { pairingLines } from "./pairing.js";
 
 export interface ConfigEntry {
@@ -130,7 +131,11 @@ export function configValue(entry: ConfigEntry, defaultValue = false): string {
   return String(v);
 }
 function clip(text: string, width: number): string {
-  return text.length <= width ? text : sliceWhole(text, Math.max(0, width - 1)) + "…";
+  return columns(text) <= width ? text : text.slice(0, columnIndex(text, width - 1)) + "…";
+}
+function cell(text: string, width: number): string {
+  const value = clip(text, width);
+  return value + " ".repeat(width - columns(value));
 }
 export function configListLines(entries: ConfigEntry[], width: number, selectedKey?: string): ContentLine[] {
   const room = Math.max(20, width);
@@ -138,8 +143,8 @@ export function configListLines(entries: ConfigEntry[], width: number, selectedK
   const valueWidth = Math.max(5, room - labelWidth - 16);
   return entries.map((e) => {
     const segs: NonNullable<ContentLine["segs"]> = [
-      { text: (e.key === selectedKey ? "> " : "  ") + clip(configLabel(e), labelWidth).padEnd(labelWidth) + " ", token: "bright" },
-      { text: clip(configValue(e), valueWidth).padEnd(valueWidth), token: e.visibility === "shown" ? "accentBright" : "dim", bold: true },
+      { text: (e.key === selectedKey ? "> " : "  ") + cell(configLabel(e), labelWidth) + " ", token: "bright" },
+      { text: cell(configValue(e), valueWidth), token: e.visibility === "shown" ? "accentBright" : "dim", bold: true },
       { text: " " + clip(e.source, 11), token: "dim" },
     ];
     return { text: segs.map(s => s.text).join(""), segs };

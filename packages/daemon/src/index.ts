@@ -4,9 +4,9 @@ import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import path from "node:path";
 import { networkInterfaces } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
-import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, occupiedPortGuidance } from "./daemon-shutdown.js";
 import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
@@ -44,6 +44,7 @@ import type { ProviderService } from "./domain/provider/provider-service.js";
 import { SettingsStore } from "./domain/user-settings/settings-store.js";
 import { startSeatPollers } from "./domain/seat-activity-service.js";
 import { startIdentityReconciler } from "./domain/seat-identity-reconciler.js";
+import { followPollIntervals } from "./domain/live-poll-intervals.js";
 import {
   ensureOpenRigInstance,
   formatInstanceInitializationConflicts,
@@ -452,13 +453,20 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     bindPlan,
   });
 
+  let lifecycleReady = process.platform !== "win32";
+  deps.startupReady = () => lifecycleReady;
+
   // Multi-bind via N serve() instances sharing the same Hono app.
   // Hono's serve() targets a single host:port; for multi-bind we spawn
   // one per host. The contextMonitor + watchdog scheduler only start
   // once after the first successful bind callback fires.
   let monitorsStarted = false;
+  // On Windows a woken agent reaches the daemon through both its control publication and its HTTP listener, so wake
+  // recovery starts once both are up, whichever comes last.
+  let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
   let stuckSweepTimer: { stop(): void } | null = null;
+  let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
   let heartbeat: LifecycleHeartbeat | null = null;
@@ -496,8 +504,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       if (!monitorsStarted) {
         monitorsStarted = true;
         contextMonitor.start();
-        // Recovered queue notifications are seat deliveries: they run once listening, never before readiness.
-        wakeRecovery.start();
+        // Recovered queue notifications are seat deliveries: they start once ready. Windows also waits for its control
+        // publication (started below after the listeners), which may finish before or after this bind.
+        if (process.platform !== "win32" || windowsControlPublished) wakeRecovery.start();
         // PL-004 Phase C: start watchdog scheduler. Joins the supervision
         // tree post-bind so the HTTP surface is ready before the first
         // tick (matches contextMonitor pattern).
@@ -521,7 +530,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // fresh data on each request.
         // 5b82324b — the structural pane-activity cache runs on the same cadence.
         // daemon.seat_poll_interval_ms (OPENRIG_SEAT_POLL_INTERVAL_MS) slows both pollers down (default 1 s,
-        // unchanged); startup-only: read once here.
+        // unchanged); read here, then followed live below.
         startSeatPollers(
           { activity: deps.seatActivityService, structural: deps.seatStructuralActivityService },
           deps.rigRepo.db,
@@ -530,8 +539,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // Persists the per-seat pane PID/command verdict so node-inventory
         // gates the running/active projection on verified process identity.
         // daemon.identity_poll_interval_ms (OPENRIG_IDENTITY_POLL_INTERVAL_MS) slows it down (default 5 s,
-        // unchanged); startup-only: read once here.
+        // unchanged); read here, then followed live below.
         startIdentityReconciler(deps.seatIdentityReconciler);
+        // #4671: a saved change to either poll setting reaches the running pollers within about a second.
+        pollIntervals = followPollIntervals({
+          seat: [deps.seatActivityService, deps.seatStructuralActivityService].filter((p): p is NonNullable<typeof p> => p !== undefined),
+          identity: deps.seatIdentityReconciler ? [deps.seatIdentityReconciler] : [],
+        });
         startPeriodicSnapshotScheduler(deps);
         // OPR.0.4.6.FS-1 W2 — boot sweep + daily retention tick (bounded,
         // yields between batches; a sweep failure is logged, never fatal).
@@ -564,6 +578,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // exit so any in-flight policy evaluation completes (or is awaited).
   // Multi-bind: close every serve() instance in parallel.
   deps.healthDiagnosis?.start();
+  let closeWindowsControl: (() => Promise<void>) | undefined;
   const shutdown = createDaemonShutdown({
     receiptPath: path.join(OPENRIG_HOME, DAEMON_SHUTDOWN_RECEIPT),
     phases: [
@@ -577,10 +592,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],
       ["terminal-following", () => deps.terminalService?.stop()],
       ["rex-status", () => deps.rexStatusRelay?.stop()],
+      ["windows-control", () => closeWindowsControl?.()],
       ["timers", async () => {
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
+        pollIntervals?.stop();
         await heartbeat?.stop();
       }],
       ["runtime-probes", () => stopRuntimeProbes()],
@@ -628,6 +645,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   disarmStartupSignals();
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
+  if (process.platform === "win32") closeWindowsControl = await startWindowsDaemonControl(OPENRIG_HOME, requestId => shutdown("Windows control", requestId));
+  lifecycleReady = true;
+  if (process.platform === "win32") {
+    windowsControlPublished = true;
+    if (monitorsStarted) wakeRecovery.start();
+  }
 
   // Backward-compatible single-server return (callers that just need a
   // handle reference; multi-bind shutdown is wired via signal handlers).
@@ -635,12 +658,16 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 }
 
 // Only start the server when this file is executed directly (not imported).
-// pathToFileURL normalizes argv[1] (backslash paths on Windows) into the same
-// shape as import.meta.url — a plain `file://${argv[1]}` never matches on win32,
-// which made the daemon exit silently with code 0.
-const isDirectRun =
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+// Node resolves junctions before loading ESM; argv retains the launch spelling.
+const isDirectRun = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return process.platform === "win32"
+      ? fs.realpathSync.native(fileURLToPath(import.meta.url)) === fs.realpathSync.native(entry)
+      : import.meta.url === pathToFileURL(entry).href;
+  } catch { return false; }
+})();
 
 // The entry takes no arguments: a help or version request is answered before the daemon starts or its database opens;
 // any other argument gets a warning that it was ignored, and the daemon starts as it would without it.

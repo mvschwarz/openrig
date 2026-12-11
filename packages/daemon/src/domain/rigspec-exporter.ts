@@ -7,7 +7,7 @@ import type { SessionRegistry } from "./session-registry.js";
 import type { PodRepository } from "./pod-repository.js";
 import type {
   LegacyRigSpec, LegacyRigSpecNode, LegacyRigSpecEdge,
-  RigSpec, RigSpecPod, RigSpecPodMember, RigSpecPodEdge, RigSpecCrossPodEdge,
+  RigSpec, RigSpecPod, RigSpecPodMember, RigSpecPodEdge, RigSpecCrossPodEdge, RigSpecWatchdog,
 } from "./types.js";
 import { RigNotFoundError } from "./errors.js";
 import { seatLaunchAdditionsForLaunch, seatLaunchAdditionsForNode } from "./seat-launch-additions.js";
@@ -185,6 +185,31 @@ export class RigSpecExporter {
       .map((node) => node.logicalId).sort();
   }
 
+  /** #4398: the stored declarations an export writes, and why it leaves out the rest. Pod-aware exports only. */
+  private exportedWatchdogs(rigId: string, rig: import("./types.js").RigWithRelations): { list: RigSpecWatchdog[]; notCarried: string[] } {
+    const stored = this.rigRepo.getRigWatchdogs(rigId);
+    if ("error" in stored) return { list: [], notCarried: [`${stored.error}; they stay stored as they are`] };
+    if (!this.isPodAware(rigId, rig)) {
+      return { list: [], notCarried: stored.list.map((decl) => `"${decl.id}": a rig without pods can't carry watchdogs`) };
+    }
+    const members = new Set(rig.nodes.filter((node) => node.podId != null).map((node) => node.logicalId));
+    return {
+      list: stored.list.filter((decl) => members.has(decl.target)),
+      notCarried: stored.list.filter((decl) => !members.has(decl.target))
+        .map((decl) => `"${decl.id}": its target ${decl.target} is not an exported member; it stays stored`),
+    };
+  }
+
+  /** #4398: why the export leaves out stored watchdog declarations, one reason per omission. */
+  watchdogsNotCarried(rigId: string): string[] {
+    const rig = this.exportableNodes(rigId);
+    return rig ? this.exportedWatchdogs(rigId, rig).notCarried : [];
+  }
+
+  private isPodAware(rigId: string, rig: import("./types.js").RigWithRelations): boolean {
+    return Boolean(this.podRepo) && (rig.nodes.some((n) => n.podId != null) || (this.podRepo?.getPodsForRig(rigId).length ?? 0) > 0);
+  }
+
   /** #3253: seats whose stored process_limits can't be read. The export leaves the field out of that seat, exports the
    *  rest of the rig, and keeps the stored value as it is. */
   processLimitsNotCarried(rigId: string): string[] {
@@ -205,9 +230,7 @@ export class RigSpecExporter {
     }
 
     // Detect pod-aware: any node has a non-null podId, or pods exist explicitly.
-    const isPodAware = rig.nodes.some((n) => n.podId != null) || (this.podRepo?.getPodsForRig(rigId).length ?? 0) > 0;
-
-    if (isPodAware && this.podRepo) {
+    if (this.isPodAware(rigId, rig)) {
       return this.exportPodAware(rigId, rig);
     }
 
@@ -259,6 +282,7 @@ export class RigSpecExporter {
       // An unreadable stored limit has no processLimits here; processLimitsNotCarried names it.
       if (node.processLimits) specNode.processLimits = { ...node.processLimits };
       if (node.runtime === "claude-code" && node.statuslineThrottle) specNode.statuslineThrottle = node.statuslineThrottle;
+      if (node.runtime === "claude-code" && typeof node.claudeRemoteControl === "boolean") specNode.claudeRemoteControl = node.claudeRemoteControl;
       if (node.cwd) specNode.cwd = node.cwd;
       if (node.surfaceHint) specNode.surfaceHint = node.surfaceHint;
       if (node.workspace) specNode.workspace = node.workspace;
@@ -340,6 +364,7 @@ export class RigSpecExporter {
     // An unreadable stored limit has no processLimits here; processLimitsNotCarried names it.
     if (node.processLimits) member.processLimits = { ...node.processLimits };
     if (node.runtime === "claude-code" && node.statuslineThrottle) member.statuslineThrottle = node.statuslineThrottle;
+    if (node.runtime === "claude-code" && typeof node.claudeRemoteControl === "boolean") member.claudeRemoteControl = node.claudeRemoteControl;
     // #2044: unlike the copied files, a seat's plugin channels are names the record keeps as the spec gave them, so
     // an export carries the ones its launch passes.
     const channels = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.rigRepo.db, node.id).additions?.pluginChannels : undefined;
@@ -487,6 +512,8 @@ export class RigSpecExporter {
     // #1631: culture_file and rig-level startup block round-trip through export.
     const cultureFile = startupLayers?.cultureFile;
     const startup = startupLayers?.startup;
+    // #4398: the applied declaration, never a job id, timestamp or history. What's left out is named by watchdogsNotCarried.
+    const watchdogs = this.exportedWatchdogs(rigId, rig).list;
 
     return {
       version: "0.2",
@@ -502,6 +529,7 @@ export class RigSpecExporter {
       ...(startup ? { startup } : {}),
       pods: podSpecs,
       edges: crossPodEdges,
+      ...(watchdogs.length > 0 ? { watchdogs } : {}),
     };
   }
 }

@@ -457,6 +457,8 @@ export interface AppDeps {
   /** The host's CPU sampler and the home and database paths `GET /api/ps/resources` measures. Constructed in startup.ts;
    *  absent in direct-construction test harnesses, where the route leaves its host figures out. */
   hostResources?: import("./domain/host-resources.js").HostResources;
+  /** Bound HTTP is not startup-ready until native lifecycle control is published. */
+  startupReady?: () => boolean;
   /**
    * OPR.0.4.3.21 — request-duration recorder for the expensive topology
    * routes. Optional (same rationale). When present, one timing middleware is
@@ -754,6 +756,7 @@ export function createApp(deps: AppDeps): Hono {
     // hasAssignedWork via attachTerminalActivityAndWork.
     c.set("seatActivityService" as never, deps.seatActivityService);
     c.set("seatStructuralActivityService" as never, deps.seatStructuralActivityService);
+    c.set("seatIdentityReconciler" as never, deps.seatIdentityReconciler);
     c.set("activityHookToken" as never, deps.activityHookToken);
     c.set("hookBridge" as never, deps.hookBridge);
     c.set("serviceOrchestrator" as never, deps.serviceOrchestrator);
@@ -831,6 +834,7 @@ export function createApp(deps: AppDeps): Hono {
   app.use("/api/*", hostReadThrough());
 
   app.get("/healthz", (c) => {
+    if (deps.startupReady?.() === false) return c.json({ status: "starting", pid: process.pid }, 503);
     // OPR.0.4.3.21 — enrich the health surface with event-loop wedge evidence
     // when the monitor is wired. Process identity is additive with or without the monitor.
     // OPR.0.4.4.11 FR-7 — a STAMPED build additionally carries

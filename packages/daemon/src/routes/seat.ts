@@ -586,14 +586,15 @@ function seatLifecycleStatus(code: string): 400 | 404 | 409 | 422 | 500 | 502 {
     || code === "missing_cwd" || code === "invalid_cwd" || code === "invalid_launch_wrapper" || code === "invalid_expectation" || code === "invalid_stop_precondition"
     || code === "missing_permissions_to" || code === "permissions_to_not_a_person"
     || code === "missing_home" || code === "invalid_home" || code === "missing_expectation" || code === "invalid_operation_id"
-    || code === "plan_required") return 400;
+    || code === "plan_required" || code === "missing_env" || code === "invalid_env") return 400;
   if (code === "seat_not_found") return 404;
   if (code === "tmux_probe_failed") return 502;
   // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry (409).
   if (code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_invalid") return 422;
   if (code === "launch_unavailable" || code === "runtime_adapter_missing" || code === "launch_failed" || code === "startup_failed"
     || code === "effort_unavailable" || code === "statusline_throttle_unavailable" || code === "cwd_check_failed" || code === "cwd_persistence_failed"
-    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed") return 500;
+    || code === "permissions_to_unavailable" || code === "runtime_home_unavailable" || code === "launch_wrapper_persistence_failed"
+    || code === "env_unavailable") return 500;
   // seat_ambiguous / session_live / session_not_live / no_session / claimed_session /
   // nothing_to_clean — state conflicts, not client syntax errors.
   return 409;
@@ -635,6 +636,48 @@ const setPermissionsHandler = async (c: Context) => {
   return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
 };
 seatRoutes.post("/set-permissions/:seatRef", setPermissionsHandler);
+
+// #4420 `rig seat move-work`: move a seat's open queue rows and eligible recipient watchdog jobs to a differently named seat on this daemon.
+// A dry run reads only; an apply needs the move id the CLI minted, and a retry with that id works on the accepted manifest only.
+seatRoutes.post("/move-work", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
+  const actor = transportSenderSession(c) ?? (typeof body?.operator === "string" ? body.operator.trim() : undefined);
+  if (!actor) return c.json({ ok: false, code: "actor_required", message: "Sender identity is required; pass --operator <address> when running outside a managed seat." }, 400);
+  if (typeof body.source !== "string" || typeof body.destination !== "string") {
+    return c.json({ ok: false, code: "seats_required", message: "source and destination are required" }, 400);
+  }
+  // A control that isn't true or false is refused, not read as false: that would run an apply or a lenient move.
+  for (const control of ["dryRun", "strict"] as const) {
+    if (body[control] !== undefined && typeof body[control] !== "boolean") {
+      return c.json({ ok: false, code: "invalid_request", message: `${control} must be true or false` }, 400);
+    }
+  }
+  const queueRepo = c.get("queueRepo" as never) as import("../domain/queue-repository.js").QueueRepository | undefined;
+  if (!queueRepo) return c.json({ ok: false, code: "queue_unavailable", message: "the queue isn't available on this daemon" }, 503);
+  const plan = body.plan as { sourceNodeId?: unknown; destinationNodeId?: unknown; members?: unknown; jobs?: unknown } | undefined;
+  if (plan !== undefined && (typeof plan !== "object" || plan === null || typeof plan.sourceNodeId !== "string"
+    || typeof plan.destinationNodeId !== "string" || !Array.isArray(plan.members) || (plan.jobs !== undefined && !Array.isArray(plan.jobs)))) {
+    return c.json({ ok: false, code: "invalid_plan", message: "plan must be a dry run's sourceNodeId, destinationNodeId, members, and optional jobs" }, 400);
+  }
+  const lifecycle = seatLifecycleService(c);
+  const { SeatMoveWorkService } = await import("../domain/seat-move-work.js");
+  const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+  const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(ref),
+    ...(registry ? { admitAddress: (nodeId: string, sessionName: string) => registry.assertAddressAvailable(nodeId, sessionName, true) } : {}) });
+  const result = service.run({
+    source: body.source, destination: body.destination, actor,
+    reason: typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "seat move",
+    dryRun: body.dryRun === true,
+    ...(typeof body.moveId === "string" ? { moveId: body.moveId } : {}),
+    ...(plan !== undefined ? { plan: plan as import("../domain/seat-move-work.js").SeatMovePlan } : {}),
+    strict: body.strict === true,
+  });
+  if (result.ok) return c.json(result, 200);
+  const status = result.code === "seat_not_found" ? 404
+    : result.code === "move_id_reused" || result.code === "plan_changed" || result.code === "plan_seats_mismatch"
+      || result.code === "seat_address_conflict" ? 409 : 400;
+  return c.json(result, status);
+});
 seatRoutes.post("/set-permissions/node/:nodeId", setPermissionsHandler);
 
 // `rig policy apply <name> --seat`: re-point an existing seat's stored permission_policy; the running process is unchanged.
@@ -771,6 +814,30 @@ const setStatuslineThrottleHandler = async (c: Context) => {
 };
 seatRoutes.post("/set-statusline-throttle/:seatRef", setStatuslineThrottleHandler);
 seatRoutes.post("/set-statusline-throttle/node/:nodeId", setStatuslineThrottleHandler);
+
+// #4273: save KEY=VALUE assignments in (and remove names from) one seat's launch environment for its next launch.
+// A distinct route fails closed against daemons without it.
+const setEnvHandler = async (c: Context) => {
+  const parsed: unknown = await c.req.json().catch(() => ({}));
+  const body: Record<string, unknown> = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown> : {};
+  const list = (value: unknown): string[] | null =>
+    value === undefined ? [] : Array.isArray(value) && value.every(entry => typeof entry === "string") ? value : null;
+  const assignments = list(body["set"]);
+  const unset = list(body["unset"]);
+  if (!assignments || !unset) return c.json({ ok: false, code: "invalid_env", message: "set and unset must be lists of strings." }, 400);
+  const result = await seatLifecycleService(c).setEnv({
+    ...settingTarget(c),
+    assignments,
+    unset,
+    reason: typeof body["reason"] === "string" ? body["reason"] : "",
+    operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
+  });
+  if (result.ok) return c.json(result);
+  return c.json(result, seatLifecycleStatus(result.code));
+};
+seatRoutes.post("/set-env/:seatRef", setEnvHandler);
+seatRoutes.post("/set-env/node/:nodeId", setEnvHandler);
 
 // Choose (or, with clear: true, remove) the registered person who answers this seat's runner permission requests.
 // Audited; like set-permissions, the actor is required.

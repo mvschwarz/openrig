@@ -51,16 +51,17 @@ async function withClient<T>(
 // fact/consequence/action error; does NOT call the daemon on invalid
 // input. Keeps positive cases (`10000`, `12`, etc.) flowing through.
 export function parseMaxFilesStrict(raw: string): number {
+  const count = Number(raw);
   if (!/^[1-9][0-9]*$/.test(raw)) {
     const err = new Error(
       `--max-files must be a positive integer (got "${raw}").`,
     ) as Error & { fact: string; consequence: string; action: string };
     err.fact = `--max-files must be a positive integer (got "${raw}").`;
     err.consequence = "rig workspace validate did not run; daemon was not contacted.";
-    err.action = "Pass a positive integer like --max-files 10000.";
+    err.action = `Pass a positive integer, like --max-files 10000.`;
     throw err;
   }
-  return Number.parseInt(raw, 10);
+  return Math.min(count, Number.MAX_SAFE_INTEGER);
 }
 
 function emit3PartError(json: boolean, fact: string, consequence: string, action: string): void {

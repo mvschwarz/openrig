@@ -3,7 +3,6 @@ import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
@@ -27,6 +26,7 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import type { PersistedEvent } from "../src/domain/types.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("QueueRepository", () => {
   let db: Database.Database;
@@ -784,9 +784,8 @@ describe("QueueRepository", () => {
 
     it("A row rerouted back to a seat with a wake gets that reroute's wake only, not the create's or an earlier reroute's wake again.", async () => {
       // The recovery pass reads the whole outbox schema, so this case runs on a fully migrated database.
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -815,9 +814,8 @@ describe("QueueRepository", () => {
 
     it("A row that leaves a seat while its creation wake is still staged and comes back with a wake gets the new wake only, not the creation wake.", async () => {
       // The recovery pass reads the whole outbox schema, so this case runs on a fully migrated database.
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -846,9 +844,8 @@ describe("QueueRepository", () => {
     });
 
     it("An older wake that finishes after a reroute with a wake does not overwrite the row's newer wake result.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const storedResult = (qitemId: string) =>
@@ -882,9 +879,8 @@ describe("QueueRepository", () => {
     });
 
     it("A held wake for a seat the row has since left does not overwrite the later reroute's not-retained result.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const outbox = new OutboxHandler(full);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(outbox);
@@ -927,9 +923,8 @@ describe("QueueRepository", () => {
     });
 
     it.each([false, true])("An unpark's wake from before the row moved away and back with wakes settles as superseded instead of being delivered beside the latest reroute's wake, also after later moves without a wake (%s); a later unpark's wake is.", async (laterMoves) => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -981,9 +976,8 @@ describe("QueueRepository", () => {
     });
 
     it.each([false, true])("An unpark's wake still sending while the row moves away and back with wakes does not overwrite the newer wake's result, also after later moves without a wake (%s), and its own entry is settled.", async (laterMoves) => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const storedResult = (qitemId: string) =>
@@ -1030,9 +1024,8 @@ describe("QueueRepository", () => {
     });
 
     it("An older wake that finishes after a first reroute whose wake a full quota refused does not overwrite the not-retained result.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const outbox = new OutboxHandler(full);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(outbox);
@@ -1071,9 +1064,8 @@ describe("QueueRepository", () => {
     });
 
     it("A send for the seat a move without options took the row from does not overwrite the row's result, and its own entry is settled.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const stateOf = (outboxId: string) =>
@@ -1102,9 +1094,8 @@ describe("QueueRepository", () => {
     });
 
     it("A row moved away with a wake and back by a caller that passes no options gets its creation wake again, and not the wake for the seat it left.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -1931,7 +1922,7 @@ describe("QueueRepository — resuming a parked row re-stamps the claimant gener
   it("a runtime switch after the resume moves the row's claim to the successor generation", async () => {
     const qitemId = await parkedAndInherited();
     await writeContract.act({ verb: "resolve", qitemId, actorSession: "carol@rig", decision: "x done" });
-    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch")).toBe(1);
+    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch", "bob@rig")).toBe(1);
     expect(stamp(qitemId)).toBe("gen-3");
   });
 

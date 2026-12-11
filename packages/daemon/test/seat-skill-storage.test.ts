@@ -15,7 +15,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { withPluginDirs } from "../src/domain/claude-core-plugin-env.js";
 import {
   ensureSeatSkillPlugin, listSeatSkillRoots, rehydrateSeatSkills, seatSkillDiffers, seatSkillLocation, seatSkillName, seatSkillPaths, seatSkillsToKeep, cleanSeatSkills, recordSeatSkillWrite, hasSeatSkillRecords,
-  seatSkillPluginDir, seatSkillPluginDirForNode, writeSeatSkillCatalog,
+  seatSkillPluginDir, seatSkillPluginDirForNode, writeSeatSkillCatalog, seatSkillReplay,
 } from "../src/domain/seat-skill-storage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { discoverSkillsWithProvenance } from "../src/domain/skill-discovery.js";
@@ -189,6 +189,24 @@ describe("a restore keeps a Claude seat's selected skills, and repairs only what
     writeFileSync(paths.manifestPath, JSON.stringify({ skills: [{ id: "x", target: outside, sourceDir: home, files: { "a": sha("a") } }] }));
     expect(rehydrateSeatSkills(paths)).toEqual({ restored: [], kept: [], missing: [], refused: [] });
     expect(existsSync(outside)).toBe(false);
+  });
+
+  it("on a fresh relaunch, leaves an unresolvable Windows skill target alone and continues with the other skills", () => {
+    const { paths, source } = seatWith({ "SKILL.md": "skill" });
+    writeFileSync(join(paths.skillsRoot, "blocked"), "a regular file where a skill folder was");
+    const entries = ["blocked", "not-there-yet"].map((id) => ({ category: "skill", effectiveId: id, absolutePath: source }));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const warning = `Restore: kept blocked: its skill folder can't be resolved in ${paths.skillsRoot}; nothing was written`;
+      expect(seatSkillsToKeep(entries, paths)).toEqual({ keep: new Set(["blocked"]), warnings: [warning] });
+      const replay = seatSkillReplay({ entries, files: [], paths, rehydration: { missing: [], refused: [] } });
+      expect(replay.skipEntryIds).toEqual(new Set(["blocked"]));
+      expect(replay.warnings).toEqual([warning]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    expect(readFileSync(join(paths.skillsRoot, "blocked"), "utf8")).toBe("a regular file where a skill folder was");
   });
 
   it("on a fresh relaunch, leaves a skill already in storage alone (naming an edited one) and projects only a missing one", () => {

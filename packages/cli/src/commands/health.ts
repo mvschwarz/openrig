@@ -7,6 +7,7 @@ import {
   type HealthScope,
 } from "@openrig/daemon/health-projection";
 import type { HealthListProjection } from "@openrig/daemon/health-detectors";
+import { turnResultLine } from "../lib/turn-results.js";
 import {
   DaemonClient,
   DaemonConnectionError,
@@ -255,6 +256,10 @@ function scopeLabel(scope: HealthScope): string {
 function renderList(projection: HealthListProjection): void {
   const evaluated = projection.evaluatedAt ?? "unavailable";
   console.log(`Fleet health — evaluated=${evaluated} findings=${projection.total} limit=${projection.limit}`);
+  for (const seat of projection.turnResults?.seats ?? []) {
+    console.log(turnResultLine(seat.sessionName ?? `${seat.logicalId}@${seat.rigName}`, seat.turnResults));
+  }
+  if (projection.turnResults?.truncated) console.log(`Turn results truncated at ${projection.turnResults.limit} seats; narrow the scope or raise --limit.`);
   for (const c of projection.coverage ?? []) {
     if (!c.partial) continue;
     if (c.status === "unavailable") {

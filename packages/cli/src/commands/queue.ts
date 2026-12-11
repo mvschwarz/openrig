@@ -17,6 +17,7 @@ import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
+import { queueRecoveryCommand, quoteQueueRecoveryValue } from "../queue-recovery-command.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-input.js";
@@ -956,8 +957,11 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       : direct ? "This create was sent straight to another host's daemon, which recorded no sender for it."
       : null;
     let own: { status: number; data?: Record<string, unknown> };
+    // #4345 item 10: which create this was, as the receiving daemon tells them apart under its own host id: a create
+    // this CLI's own daemon took from its seat is a seat's; one forwarded to another host is relayed there.
+    const side = target.remote ? "relay" : "seat";
     try {
-      own = await target.reader.get<Record<string, unknown>>(`/api/queue/by-sender/${encodeURIComponent(qitemId)}?sender=${encodeURIComponent(noRecordedSender === null ? sender! : sessionHost ?? sender ?? "unknown")}`, target.options);
+      own = await target.reader.get<Record<string, unknown>>(`/api/queue/by-sender/${encodeURIComponent(qitemId)}?sender=${encodeURIComponent(noRecordedSender === null ? sender! : sessionHost ?? sender ?? "unknown")}&side=${side}`, target.options);
     } catch (err) {
       if (!(err instanceof DaemonResponseError)) throw err;
       // Only the plain-text 404 a daemon from before the route answers says the route is missing. An unreadable answer
@@ -968,7 +972,12 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       }
       return unknown(`Reading this sender's row for ${qitemId}${where} back gave an unreadable answer (HTTP ${err.status}).`);
     }
-    const answer = own.data as { error?: unknown; rowUnderId?: unknown; localQitemId?: unknown; qitemId?: unknown; senderQitemId?: unknown } | undefined;
+    const answer = own.data as { error?: unknown; rowUnderId?: unknown; localQitemId?: unknown; qitemId?: unknown; senderQitemId?: unknown; sideApplied?: unknown } | undefined;
+    // A daemon with the route from before it read `side` answers by sender alone, so under its own id that may be the
+    // other create's item. Only an answer that says it applied this create's side (or that no side applies there: null)
+    // can settle the outcome.
+    const sideShown = !!answer && "sideApplied" in answer && (answer.sideApplied === side || answer.sideApplied === null);
+    const sideNotShown = `The daemon${where} didn't say it read this create's side back (a daemon from before this version ignores it), so its answer can't be shown to be about this create.`;
     const fromRoute = own.status === 200 || own.status === 409 || (own.status === 404 && answer?.error === "qitem_not_found"
       && (typeof answer.rowUnderId === "string" || typeof answer.localQitemId === "string"));
     if (!fromRoute) return unknown(`Reading this sender's row for ${qitemId}${where} back answered ${own.status}.`);
@@ -978,6 +987,7 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       if (answer?.senderQitemId !== qitemId || typeof answer.qitemId !== "string") {
         return unknown(`Reading this sender's row for ${qitemId}${where} back gave an answer that doesn't name it.`);
       }
+      if (!sideShown) return unknown(sideNotShown);
       const row = own.data!;
       const localId = String(row.qitemId);
       // A pulled item arrived from this sender's staged copy, whose fields this CLI can't compare with this write.
@@ -992,11 +1002,14 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
         return unconfirmed(`This sender's row for ${qitemId}${where} is ${localId}, but it isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.`);
       }
       // As a create's own answer: the sender's id is named only when the item is under another id there.
-      const { senderQitemId: _sentAs, ...unmoved } = row;
-      return { row: localId === qitemId ? unmoved : row, note: `An equal create from this sender is there: row ${localId}${where}${localId !== qitemId ? ` (this create was sent as ${qitemId})` : ""}, read back by its sender.`,
+      // `sideApplied` is the read-back's own answer, not part of the row: it isn't printed as the create's.
+      const { senderQitemId: _sentAs, sideApplied: _side, ...unmoved } = row;
+      const { sideApplied: _sideToo, ...moved } = row;
+      return { row: localId === qitemId ? unmoved : moved, note: `An equal create from this sender is there: row ${localId}${where}${localId !== qitemId ? ` (this create was sent as ${qitemId})` : ""}, read back by its sender.`,
         remoteConfirmed: target.remoteConfirmed };
     }
     if (typeof answer?.localQitemId === "string") {
+      if (!sideShown) return unknown(sideNotShown);
       return unconfirmed(`This sender's item ${qitemId} arrived${where} as ${answer.localQitemId}, which is no longer there (erased or moved); nothing was made again. Don't retry it as new work.`);
     }
     const heldBy = answer?.rowUnderId;
@@ -1006,6 +1019,11 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
     // its relay header, say) and any other.
     if (heldBy === "sender-unrecorded" || heldBy === "cross-host-unrecorded") mayDeliverAgain = true;
     if (heldBy === "none") return unknown(`No row for ${qitemId} from this sender${where} yet (read back once); it may still commit.`);
+    // #4345 item 10: under the receiving host's own id, the row there is the other create's (a seat's or a relayed one), an
+    // item moved there from another id, or was recorded before that host told them apart: none is shown to be this create.
+    if (heldBy === "other-side") return unknown(`No row for ${qitemId} from this create's side${where} can be shown: the row with this ID there is the other create's under that host's own ID (a seat's or a relayed one), not this create. Don't reuse this ID for other work.`);
+    if (heldBy === "moved-item") return unknown(`The row for ${qitemId}${where} is an item that moved there from another ID, not this create. Don't reuse this ID for other work.`);
+    if (heldBy === "unchecked") return unknown(`The item for ${qitemId}${where} was recorded before that host told a seat's create from a relayed one, so it can't be shown to be this create. Don't reuse this ID for other work.`);
     return unknown(`No row for ${qitemId} from this sender${where} can be shown: a row with this ID there is ${heldBy === "another-sender" ? "another sender's work" : "work whose sender wasn't recorded"}, not shown to be this create. Don't reuse this ID for other work.`);
   } catch (err) {
     return unknown(`Reading row ${qitemId}${where} back didn't answer (${(err as Error).message}).`);
@@ -1131,8 +1149,8 @@ async function printQueueItemResult(
     body = {
       ...body,
       hint: `Queue item ${JSON.stringify(qitemId)} was not found on ${daemon}.\n`
-        + `If it came from another host, run rig host list; replace <daemon-url> with its registered daemon URL and run: OPENRIG_URL='<daemon-url>' rig queue show ${shellQuote(qitemId)} --full --json`
-        + (remoteHost ? "" : `\nOr name that host: rig queue show ${shellQuote(qitemId)} --host <host-id> --full --json`),
+        + `If it came from another host, run rig host list; replace <daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<daemon-url>")}`
+        + (remoteHost ? "" : `\nOr name that host: rig queue show ${quoteQueueRecoveryValue(qitemId)} --host <host-id> --full --json`),
     };
   }
   await printWriteResult(client, json, body, status, receipt && remoteHost ? { ...receipt, remoteHost } : receipt, remoteHost !== undefined);
@@ -1966,7 +1984,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // Keep timestamp-based fallback consumers, with 64 random bits so an
         // accidental collision is not mistaken for an intentional retry.
         const qitemId = opts.id ?? `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
-        const show = `rig queue show ${shellQuote(qitemId)} --full --json`;
+        const show = queueRecoveryCommand(qitemId);
         // #3269: a create for a host that receives by pull is staged on the daemon this command reached, never sent there.
         // This CLI's registry is the hint's only evidence; an unreadable registry keeps the ordinary text.
         const remoteToken = hostResolved.hostId && hostResolved.hostId !== "local" ? hostResolved.hostId : undefined;
@@ -1977,7 +1995,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const reconcile = pullReceiver
           ? `This CLI's host registry says destination host ${shellQuote(remoteToken!)} receives by pull. If the daemon this command reached does too, this create is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while ${shellQuote(qitemId)} isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to ${shellQuote(remoteToken!)} instead, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
           : remoteToken
-          ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
+          ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: ${queueRecoveryCommand(qitemId, "<destination-daemon-url>")}.`
           : `At the same endpoint and OPENRIG_HOME, run: ${show}.`;
         // #3269: a receiving daemon that can't identify this create's sender can't match a retry to it, and delivers each
         // one as its own item.
@@ -1985,7 +2003,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const recovery = (mayDeliverAgain = unknownSender) => {
           const retry = mayDeliverAgain
             ? `${checkFirstCreateRetry(qitemId)} Keep the source, destination, body and options unchanged.`
-            : `If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options.`;
+            : `If retrying, repeat the same create with --id ${quoteQueueRecoveryValue(qitemId)} and unchanged source, destination, body and options.`;
           return `${reconcile} ${retry} A missing row does not rule out a pending commit; retrying without this ID creates new work.`;
         };
         // Keep the ID available if the caller interrupts the wait. Save the
@@ -2133,8 +2151,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           for (const advisory of advisories) {
             if (status < 400 && advisory.code === "shared_channel_correspondence" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
             // #3269: the item is held under another id than this create's on the receiving daemon, or may duplicate other work;
-            // #4345: or may match an item from a host whose id changed (information only).
-            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate" || advisory.code === "possible_match")
+            // #4345: or may match an item from a host whose id changed (information only), or couldn't be checked against an older
+            // row under this host's id.
+            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate" || advisory.code === "possible_match"
+              || advisory.code === "push_origin_unchecked")
               && typeof advisory.message === "string") {
               console.error(`Note: ${advisory.message}`);
             }
@@ -3410,10 +3430,41 @@ Examples:
     .option("--state <state>", "awaiting-pull (default), accepted or all", enumArg(["awaiting-pull", "accepted", "all"]))
     .option("--limit <n>", "Result limit", positiveIntArg, 200)
     .option("--after <qitemId>", "Only rows staged after this one: the previous page's nextAfter")
+    .option("--push", "With --for: send that receiver's waiting rows over its http entry now (after it was paired), each with its own id")
     .option("--json", "JSON output for agents")
-    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.")
-    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean }) => {
+    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.\n\n" +
+      "--push --for <receiver>: for a receiver that can't pull but has an http entry here now (a home this machine dials, once paired), " +
+      "send its waiting rows over that entry, each as its own create with its id, sender, recipient, body and options. A row is marked " +
+      "accepted only when the receiver's answer names the row it made. An unknown outcome or a refusal leaves the row staged, and " +
+      "running this again sends the same id. The receiver resolves that to the same row when this machine proved the row's sender. " +
+      "A row without a proven sender (staged with no seat, marked origin-unknown, or relayed here from another host) arrives as a " +
+      "new row each time, so after an unknown outcome for one, check the receiver before running this again; the report names those rows.")
+    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean; push?: boolean }) => {
       const deps = getDeps();
+      if (opts.push) {
+        if (!opts.for) { printResult(opts.json ?? false, { error: "--push needs --for <receiver>: the receiver the rows were staged for" }, 400); return; }
+        await withClient(deps, async (client) => {
+          if (await pullSenderNotLocal(client, opts.json ?? false)) return;
+          // Each row is one forward of up to 10 s; a timeout here leaves each row as the daemon decided, and running this again is safe.
+          const res = await client.post<Record<string, unknown>>("/api/queue/pull/staged/push", { for: opts.for }, { timeoutMs: 600_000 });
+          const data = (res.data ?? {}) as { results?: Array<{ qitemId: string; outcome: string; sameIdReconciles?: boolean; remoteQitemId?: string; detail?: string }>; receiver?: string };
+          if (opts.json || !Array.isArray(data.results)) { printResult(opts.json ?? false, res.data, res.status); if (res.status >= 400 || (Array.isArray(data.results) && data.results.some((r) => r.outcome !== "delivered"))) process.exitCode = 1; return; }
+          if (data.results.length === 0) { console.log(`Nothing waiting for ${opts.for}.`); return; }
+          // The receiver matches a repeat of an id only from a sender it can identify (sameIdReconciles); without one, the
+          // advice is to check the receiver before sending again, never a promise of one row.
+          const unproven = `its sender wasn't proven here, so ${data.receiver} can't match a repeat of it`;
+          for (const r of data.results) {
+            console.log(r.outcome === "delivered" ? `${r.qitemId}  delivered to ${data.receiver} as ${r.remoteQitemId}`
+                + (r.sameIdReconciles === false ? ` (${unproven}: if a pull already took it, ${data.receiver} now has it twice)` : "")
+              : r.outcome === "unknown" ? (r.sameIdReconciles === false
+                ? `${r.qitemId}  outcome unknown (${r.detail}): still staged; ${unproven}, so check whether ${data.receiver} already has it before running this again`
+                : `${r.qitemId}  outcome unknown (${r.detail}): still staged; run this again to send the same id, which ${data.receiver} resolves to the row it made`)
+              : `${r.qitemId}  refused (${r.detail}): still staged`);
+          }
+          if (data.results.some((r) => r.outcome !== "delivered")) process.exitCode = 1;
+        });
+        return;
+      }
       const params = new URLSearchParams();
       if (opts.for) params.set("for", opts.for);
       if (opts.state) params.set("state", opts.state);

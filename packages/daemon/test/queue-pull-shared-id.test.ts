@@ -19,6 +19,7 @@ import { AUTHORIZATION_KIND, RECEIPT_KIND, authorizationDigest, parseAuthorizati
 import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { QUEUE_ROW_RECORD, STAGED_PULL_STATE, eraseQueue } from "../src/domain/queue-erasure.js";
 import { acceptPulledItem, ackStagedPulls, listStagedPulls, stagePull, stagedPullGroups, type StagedPullPayload } from "../src/domain/queue-pull.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const ID = "qitem-shared";
 const payload: StagedPullPayload = { create: { sourceSession: "orch@rig-a@target", destinationSession: "dev@rig-b", body: "staged work", nudge: false, qitemId: ID }, carriedProvenance: "transport:v1" };
@@ -27,9 +28,8 @@ let source: Database.Database;
 let db: Database.Database;
 let repo: QueueRepository;
 beforeEach(() => {
-  source = new Database(":memory:");
-  db = new Database(":memory:");
-  for (const store of [source, db]) migrate(store, ALL_MIGRATIONS);
+  source = cloneAllMigrationsTestDb();
+  db = cloneAllMigrationsTestDb();
   source.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
   db.exec("INSERT INTO self_host_identity VALUES (1, 'target', 'minted', 'reconciled')");
   repo = new QueueRepository(db, new EventBus(db));
@@ -75,9 +75,8 @@ describe.each([
     // The staged create's own retry still finds its stage.
     expect(stagePull(db, { qitemId: ID, receiver: "laptop", payload })).toMatchObject({ created: false, bodyNotSaved: false });
     // A receiver accepts the staged item as its own row, and the sender takes the acknowledgement; each keeps its body.
-    const laptopDb = new Database(":memory:");
+    const laptopDb = cloneAllMigrationsTestDb();
     try {
-      migrate(laptopDb, ALL_MIGRATIONS);
       const laptop = new QueueRepository(laptopDb, new EventBus(laptopDb), { validateRig: () => true });
       const { qitemId: _id, ...create } = staged.item.payload.create as Record<string, unknown>;
       const accepted = await acceptPulledItem(laptop, { senderEntry: "dell", senderHostId: "target", originalSourceSession: String(create.sourceSession),

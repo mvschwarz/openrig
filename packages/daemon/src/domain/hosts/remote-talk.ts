@@ -8,6 +8,7 @@ import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
 import { getSelfHostId } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHostEntry } from "./hosts-registry-reader.js";
 import { remoteJsonRequest, requestNeverConnected } from "./remote-daemon-http.js";
+import { listsSeat, seatNamesOn, seatOn, TYPING_OFF_DETAIL } from "./typing-off.js";
 
 /** A send's deadline, as `rig send --host` bounds its own (plus any wait for the seat to go idle). */
 export const REMOTE_SEND_TIMEOUT_MS = 60_000;
@@ -23,7 +24,7 @@ export interface TalkDeps {
   now?: () => Date;
 }
 
-export interface TalkReply { status: 200 | 202 | 400 | 404 | 409 | 502; body: Record<string, unknown> }
+export interface TalkReply { status: 200 | 202 | 400 | 403 | 404 | 409 | 502; body: Record<string, unknown> }
 
 /** The registered http machine a host id names, or the refusal, before any connection is made. */
 function talkHost(hostId: string, deps: TalkDeps): { ok: true; host: HttpHostEntry } | { ok: false; reply: TalkReply } {
@@ -71,6 +72,15 @@ export interface RemoteSendInput {
 export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = {}): Promise<TalkReply> {
   const target = talkHost(input.host, deps);
   if (!target.ok) return target.reply;
+  // typing_off: a seat on this entry's list gets no direct typing from this relay, whatever the send's form. Nothing is
+  // sent, and the text isn't echoed. Queue work and actions on work items are other routes, and still pass. The choice follows
+  // the seat: when the list names any seat and not this spelling, that machine is asked which other names it knows this seat
+  // by, since its transport delivers to the seat under each.
+  if (target.host.typing_off?.length && (listsSeat(target.host, input.session)
+    || listsSeat(target.host, input.session, await seatNamesOn(target.host, input.session, deps)))) {
+    return { status: 403, body: { ok: false, host: input.host, session: input.session, sent: false, outcome: "refused",
+      error: "protected_target", detail: TYPING_OFF_DETAIL } };
+  }
   const self = (deps.selfHostId ?? getSelfHostId)();
   // Host identity is added at this forwarding boundary, as the CLI adds it (send.ts runHttpHostSend).
   const origin = input.sender && self && input.sender.split("@").length === 2 ? `${input.sender}@${self}` : input.sender ?? undefined;
@@ -139,6 +149,148 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
   if (res.kind === "bearer") return { status: 502, body: { ok: false, ...base, outcome: "auth-failed", error: res.detail } };
   if (requestNeverConnected(res)) {
     return { status: 502, body: { ok: false, ...base, outcome: "unavailable", error: `Host '${input.host}' wasn't reached: ${res.detail}` } };
+  }
+  return unconfirmed(res.kind === "timeout" ? `No answer from host '${input.host}' in time.` : res.detail);
+}
+
+/** A relayed broadcast's deadline: that machine answers after its own one-seat-at-a-time fan-out, as a local broadcast
+ *  does, so it gets the local CLI's broadcast deadline (about 150 seats at 2 s each), plus any wait for idle. */
+export const REMOTE_BROADCAST_TIMEOUT_MS = 300_000;
+
+/** The sign-it notice for a send or broadcast relayed from another host leaves out the declared-sender queue create: run where
+ *  the notice is read, it would make the task on the caller's host, not the recipient's. */
+export const UNKNOWN_SENDER_RELAYED_NOTICE =
+  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically, or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
+
+export interface RemoteBroadcastInput {
+  host: string;
+  /** The broadcast's target as this daemon's route reads it: named seats, or a rig, pod or every seat on that machine. */
+  target: { sessions: string[] } | { pod: string; rig?: string } | { rig: string } | { global: true };
+  text: string;
+  /** This daemon's transport-derived sender (the X-OpenRig-Session header), never a body claim; null when unsigned. */
+  sender: string | null;
+  /** The caller asked for an enveloped fan-out (`rig send --to/--pod/--rig`); without it, the text goes as given. */
+  enveloped: boolean;
+  verify?: boolean;
+  force?: boolean;
+  waitForIdleMs?: number;
+  dangerouslyInteract?: boolean;
+  typeWithoutChecking?: boolean;
+  reason?: string;
+  urgent?: boolean;
+  /** The caller's cancellation, passed only with waitForIdleMs: when the caller goes away, the request to that machine
+   *  stops, so its fan-out, which waits too, doesn't type into a seat it hadn't started on, as a local one doesn't (#1513).
+   *  Without a wait, the fan-out there runs to the end after the caller goes away, as a local one does (#3726). */
+  signal?: AbortSignal;
+}
+
+/** Broadcast on a registered machine: its own /api/transport/broadcast resolves the target on its topology and sends to
+ *  each seat with its own guards, as `rig broadcast --host` has it do. The sender rides as its origin triple, as a relayed
+ *  send's does. This daemon's typing_off list for that machine still holds:
+ *  - named seats on the list, by any name that machine knows them by, are left out, each reported as not sent, and the rest go;
+ *  - a rig, pod or whole-machine broadcast that could reach a listed seat isn't sent at all, because that machine resolves
+ *    the members and can't be told to skip one. The answer says so and names the way that works (name the seats).
+ *  Outcomes: the machine's per-seat results with `host`; `unconfirmed` (202) when the request may have arrived without a
+ *  usable answer, since the fan-out may still be running there; `unavailable`, `auth-failed` or `refused` otherwise. */
+export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: TalkDeps = {}): Promise<TalkReply> {
+  const target = talkHost(input.host, deps);
+  if (!target.ok) return target.reply;
+  const listed = target.host.typing_off ?? [];
+  const spec = input.target;
+  const base = { host: input.host };
+
+  let forward: Record<string, unknown>;
+  const leftOut: Array<Record<string, unknown>> = [];
+  if ("sessions" in spec) {
+    // As for a relayed send, the choice follows the seat: a name that isn't listed is looked up on that machine for the seat's
+    // other names, and not knowing refuses nothing.
+    const off = await Promise.all(spec.sessions.map(async (s) => listed.length > 0
+      && (listsSeat(target.host, s) || listsSeat(target.host, s, await seatNamesOn(target.host, s, deps)))));
+    const sessions = spec.sessions.filter((s, i) => { if (off[i]) leftOut.push(
+      { ok: false, sessionName: s.trim(), sent: false, inputPhase: "not_reached", reason: "protected_target", error: TYPING_OFF_DETAIL }); return !off[i]; });
+    if (sessions.length === 0) {
+      return { status: 200, body: { ...base, total: leftOut.length, sent: 0, failed: leftOut.length, results: leftOut } };
+    }
+    forward = { sessions };
+  } else {
+    // A whole-machine broadcast can reach every listed seat. A rig or pod broadcast reaches a listed seat in that rig or pod as
+    // that machine's own seat status places it: a listed name isn't read as the seat's address just because it has an "@" (an
+    // attached terminal's name can, while its seat is in another rig). When that machine can't place it, the listed name is
+    // read as an ordinary address, pod-member@rig; a name that isn't one isn't counted, since not knowing refuses nothing.
+    // An empty rig is no rig, as that machine's pod broadcast reads it (it then searches every rig).
+    const rig = "rig" in spec && spec.rig ? spec.rig : undefined;
+    const pod = "pod" in spec ? spec.pod : undefined;
+    const inScope = async (seat: string): Promise<boolean> => {
+      const known = await seatOn(target.host, seat, deps);
+      if (known?.rig && (pod === undefined || known.pod)) {
+        return (rig === undefined || known.rig === rig) && (pod === undefined || known.pod === pod);
+      }
+      const at = seat.lastIndexOf("@");
+      if (at <= 0) return false;
+      const member = seat.slice(0, at);
+      return (rig === undefined || seat.slice(at + 1) === rig) && (pod === undefined || member === pod || member.startsWith(`${pod}-`));
+    };
+    const whole = rig === undefined && pod === undefined;
+    const counted = whole ? [] : await Promise.all(listed.map(inScope));
+    const reachable = whole ? listed : listed.filter((_, i) => counted[i]);
+    if (reachable.length > 0) {
+      const what = "pod" in spec ? `pod '${spec.pod}'${rig ? ` in rig '${rig}'` : ""}` : rig ? `rig '${rig}'` : "every seat";
+      return { status: 403, body: { ok: false, ...base, total: 0, sent: 0, failed: 0, results: [], error: "protected_target",
+        detail: `Nothing was sent to ${input.host}. Typing into ${reachable.join(", ")} is off here, and a broadcast to ${what} `
+          + `on that machine can't leave ${reachable.length === 1 ? "it" : "them"} out. Send to the other seats by name instead.` } };
+    }
+    forward = { ...spec };
+  }
+
+  const self = (deps.selfHostId ?? getSelfHostId)();
+  const origin = input.sender && self && input.sender.split("@").length === 2 ? `${input.sender}@${self}` : input.sender ?? undefined;
+  const res = await remoteJsonRequest(target.host, "/api/transport/broadcast", {
+    method: "POST",
+    timeoutMs: REMOTE_BROADCAST_TIMEOUT_MS + (input.waitForIdleMs ?? 0),
+    body: {
+      ...forward, text: input.text, verify: input.verify, force: input.force, waitForIdleMs: input.waitForIdleMs,
+      dangerouslyInteract: input.dangerouslyInteract, typeWithoutChecking: input.typeWithoutChecking, reason: input.reason,
+      ...(input.urgent ? { urgent: true } : {}),
+      // That machine renders the From: line from the header below (or its unknown-sender marker); this value only asks for
+      // the envelope, and any non-null value does, as the CLI's `rig broadcast --host` sends it.
+      ...(input.enveloped ? { envelopeSender: origin ?? "unknown" } : {}),
+    },
+    headers: { "X-OpenRig-Relay": self ?? "unknown", ...(origin && input.sender ? { "X-OpenRig-Session": origin } : {}) },
+    fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile, signal: input.signal,
+  });
+  const notSent = leftOut.length > 0 ? { leftOut } : {};
+  const payload = res.ok || res.kind === "http" ? res.payload : undefined;
+  // That machine's sign-it warning for an unsigned broadcast names a declared-sender queue create, which, run where this answer
+  // is read, would make the task on this machine: it's given in the relayed form, as a relayed send's notice is, keeping that
+  // machine's "Held for delivery" when nothing has arrived there yet.
+  const relayedWarning = (answer: Record<string, unknown>): Record<string, unknown> => input.sender === null && typeof answer.warning === "string"
+    ? { ...answer, warning: answer.warning.startsWith("Held for delivery")
+      ? UNKNOWN_SENDER_RELAYED_NOTICE.replace(/^Delivered/, "Held for delivery") : UNKNOWN_SENDER_RELAYED_NOTICE }
+    : answer;
+  const remote = payload && typeof payload === "object" && !Array.isArray(payload) ? relayedWarning(payload as Record<string, unknown>) : null;
+  const unconfirmed = (error: string, remoteStatus?: number): TalkReply => ({ status: 202, body: { ok: false, ...base, ...notSent,
+    outcome: "unconfirmed", error, ...(remote ? { remote } : {}), ...(remoteStatus !== undefined ? { remoteStatus } : {}),
+    guidance: `The broadcast may still be running on ${input.host}, and some seats may have it. Don't send the whole broadcast `
+      + "again: that can duplicate it. Look at each seat there before sending to any of them again." } });
+  if (!res.ok && (res.status === 401 || res.status === 403)) {
+    return { status: 502, body: { ok: false, ...base, ...notSent, outcome: "auth-failed", remoteStatus: res.status,
+      remote: payload ?? null, error: (res.kind === "http" ? res.detail : "") || `HTTP ${res.status}` } };
+  }
+  if (res.ok) {
+    if (!remote || typeof remote.sent !== "number" || !Array.isArray(remote.results)) return unconfirmed("The remote did not confirm the broadcast.", res.status);
+    return { status: 200, body: { ...remote, ...base, total: Number(remote.total ?? remote.results.length) + leftOut.length,
+      failed: Number(remote.failed ?? 0) + leftOut.length, results: [...remote.results as unknown[], ...leftOut] } };
+  }
+  // A refusal before that machine's fan-out (a 4xx) sent nothing; a server error may have come partway through it.
+  if (res.kind === "http") {
+    if (res.status! >= 500) return unconfirmed(res.detail, res.status);
+    return { status: 502, body: { ok: false, ...base, ...notSent, outcome: "refused", remoteStatus: res.status,
+      remote: res.payload ?? null, error: res.detail || `HTTP ${res.status}` } };
+  }
+  if (res.kind === "bearer") return { status: 502, body: { ok: false, ...base, ...notSent, outcome: "auth-failed", error: res.detail } };
+  if (requestNeverConnected(res)) {
+    return { status: 502, body: { ok: false, ...base, ...notSent, outcome: "unavailable",
+      error: `Host '${input.host}' wasn't reached, so nothing was sent there: ${res.detail}` } };
   }
   return unconfirmed(res.kind === "timeout" ? `No answer from host '${input.host}' in time.` : res.detail);
 }

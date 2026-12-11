@@ -1,8 +1,9 @@
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
-import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlHeaders, openRigUrlRedirectProblem } from "./client.js";
+import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlEntranceProblem, openRigUrlHeaders, openRigUrlRefusalProblem } from "./client.js";
 import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
 import { readHostHeaders, redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { blockedConnectionGuidance, daemonMayAnswer, isBlockedConnectionCode } from "./daemon-reachability.js";
@@ -136,6 +137,8 @@ export interface DaemonStatus {
   headersFileProblem?: string;
   /** OPENRIG_URL's entrance answered the probe with this redirect, not followed: its pass may need renewal. Unverified, not down. */
   entranceRedirect?: number;
+  /** OPENRIG_URL's entrance refused the probe (HTTP 401), in words that say by whom when that's known. Unverified, not down. */
+  entranceRefusal?: string;
   databaseWarnings?: string[];
   /** RULING 1ae863d2 — C3 3-state semantics (canonical: daemon crash-cart-detect.ts, kept in
    *  lockstep): "stopped" requires POSITIVE evidence (connection refused); a probe TIMEOUT or
@@ -353,6 +356,7 @@ export interface StartOptions {
 }
 
 export interface LifecycleDeps {
+  requestStop?: (state: DaemonState) => Promise<void | { requestId: string }>;
   /** Required by startDaemon; read-only lifecycle consumers need no launch capability. */
   acquireStartLock?: () => DaemonStartLock;
   spawn: (cmd: string, args: string[], opts: {
@@ -363,7 +367,7 @@ export interface LifecycleDeps {
   // OPR.0.4.3.21 — optional `json` lets getDaemonStatus read the enriched
   // /healthz body (event-loop evidence). Optional so existing mocks that
   // return `{ ok }` are unchanged; production (realDeps) supplies it.
-  fetch: (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: "manual" | "error" | "follow" }) => Promise<{ ok: boolean; status?: number; json?: () => Promise<unknown> }>;
+  fetch: (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: "manual" | "error" | "follow" }) => Promise<{ ok: boolean; status?: number; frontDoor?: boolean; json?: () => Promise<unknown> }>;
   /** Exclusive bind check of the launch address: after a no-state health probe times out, and before spawning
    *  over a daemon.json whose PID is dead or not an OpenRig daemon. */
   isPortOccupied?: (host: string, port: number) => Promise<boolean>;
@@ -1695,6 +1699,7 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   let notBefore = Date.parse(state.startedAt);
   // Only a signalling stop names a request time: this process's clock just before kill, not delivery.
   let requested = "";
+  let requestId: string | undefined;
   let signal = pidState !== "dead";
   // Set when the check below couldn't read: the stop goes ahead as identified, and its report says so.
   let unread = "";
@@ -1716,8 +1721,9 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   }
   if (signal) {
     notBefore = Date.now();
-    requested = `; SIGTERM requested at ${new Date(notBefore).toISOString()}${unread}`;
-    deps.kill(state.pid, "SIGTERM");
+    requested = `; ${deps.requestStop ? "graceful stop" : "SIGTERM"} requested at ${new Date(notBefore).toISOString()}${unread}`;
+    if (deps.requestStop) requestId = (await deps.requestStop(state))?.requestId;
+    else deps.kill(state.pid, "SIGTERM");
     // One signal. An already-exited target goes straight to the same judgment.
     const deadline = Date.now() + DAEMON_STOP_WAIT_MS;
     while (deps.isProcessAlive(state.pid) && Date.now() < deadline) {
@@ -1734,7 +1740,7 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   if (effect !== "refused") throw new Error(`Daemon stop verification is unverified: ${observation}; ${preserved}.`);
 
   const { receipt, receiptPath } = readShutdownReceipt(deps, stateFile);
-  if (!receiptMatchesState(receipt, state, notBefore)) {
+  if (requestId ? receipt?.pid !== state.pid || receipt.requestId !== requestId : !receiptMatchesState(receipt, state, notBefore)) {
     throw new Error(`Daemon process stopped; ${observation}; drain completion unverified (no matching shutdown receipt); ${preserved}. Inspect ${path.join(path.dirname(stateFile), "daemon.log")}.`);
   }
   if (!isCleanShutdown(receipt)) {
@@ -1856,6 +1862,9 @@ export async function getDaemonStatus(
       if (probeHeaders && res.status !== undefined && res.status >= 300 && res.status < 400) {
         return { state: "unverified", ...endpoint, entranceRedirect: res.status };
       }
+      // A 401 there likewise: the daemon doesn't refuse /healthz itself, so the daemon behind it wasn't checked. Unverified, never down.
+      const refused = probeHeaders && res.status !== undefined ? openRigUrlRefusalProblem(probeHeaders, res.status, { frontDoor: res.frontDoor }) : undefined;
+      if (refused) return { state: "unverified", ...endpoint, entranceRefusal: refused };
       const ev = await readHealthEvidence(res);
       const url = new URL(openrigUrl);
       // Match the port actually probed, not status's fallback when the URL omits a port.
@@ -2013,13 +2022,12 @@ export function tailLogs(deps: LifecycleDeps, opts: { follow: boolean }): void {
   const logFile = resolveLifecycleFile(deps, "daemon.log");
   if (!deps.exists(logFile)) return;
 
-  const args = opts.follow ? ["-f", logFile] : [logFile];
-  const child = deps.spawn("tail", args, {
+  const args = [fileURLToPath(new URL("./log-tail.js", import.meta.url)), logFile, ...(opts.follow ? ["--follow"] : [])];
+  deps.spawn(process.execPath, args, {
     env: process.env as Record<string, string>,
     stdio: "inherit" as unknown,
     detached: false,
   });
-  child.unref();
 }
 
 function readDatabaseWarnings(value: unknown): string[] {
@@ -2118,7 +2126,7 @@ export function terminalsDegradedLine(terminals: DaemonTerminalsEvidence | undef
     + "held, and the daemon does not restart it.").join("\n");
 }
 
-async function fetchDaemonProbe(deps: LifecycleDeps, url: string, timeoutMs: number, headers?: Record<string, string>): Promise<{ ok: boolean; status?: number; json?: () => Promise<unknown> }> {
+async function fetchDaemonProbe(deps: LifecycleDeps, url: string, timeoutMs: number, headers?: Record<string, string>): Promise<{ ok: boolean; status?: number; frontDoor?: boolean; json?: () => Promise<unknown> }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -2199,7 +2207,7 @@ const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => set
  * masked, never an unbounded wait. Used ONLY by getDaemonStatus; start/stop/checkPid keep their own
  * timing (start already has its own poll loop).
  */
-async function probeHealthzWithSettle(deps: LifecycleDeps, url: string, headers?: Record<string, string>): Promise<{ ok: boolean; status?: number; json?: () => Promise<unknown> }> {
+async function probeHealthzWithSettle(deps: LifecycleDeps, url: string, headers?: Record<string, string>): Promise<{ ok: boolean; status?: number; frontDoor?: boolean; json?: () => Promise<unknown> }> {
   const sleep = deps.sleep ?? defaultSleep;
   // ONE ~5s deadline for the whole status probe. Each attempt gets the REMAINING
   // budget (never a fresh 5s), so a slow-but-answering /healthz is observed within
@@ -2264,6 +2272,10 @@ export function skippedKernelMessage(detail: string | null): string {
       : "Kernel auto-boot skipped (--no-kernel or test mode), including the operator that helps you start a team. To start it later, run rig, set up or select kernel, then start its operator seat.";
 }
 
+export function kernelStartupFailed(state: string | null | undefined): boolean {
+  return state === "auth_blocked" || state === "spec_missing" || state === "bootstrap_failed";
+}
+
 export async function waitForKernelReady(
   baseUrl: string,
   timeoutMs: number,
@@ -2289,8 +2301,8 @@ export async function waitForKernelReady(
         signal: AbortSignal.timeout(remainingMs),
         ...(Object.keys(door).length > 0 ? { headers: door } : {}), ...(redirect ? { redirect } : {}),
       });
-      // The entrance redirected (an expired pass, say): no poll will get past it, so say so now rather than at the deadline.
-      const redirected = openRigUrlRedirectProblem(door, res.status);
+      // The entrance redirected or refused (an expired pass, say): no poll will get past it, so say so now rather than at the deadline.
+      const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
       if (redirected) return { ...last, detail: `kernel status ${redirected}`, entrance: `kernel status ${redirected}` };
       if (res.ok) {
         const body = (await res.json()) as {
@@ -2311,13 +2323,7 @@ export async function waitForKernelReady(
         // A restore of an existing kernel that has returned without a ready kernel won't change.
         if (last.existingRestore === "finished") return last;
         // Terminal non-ready states: don't keep polling.
-        if (
-          body.kernel_state === "auth_blocked" ||
-          body.kernel_state === "spec_missing" ||
-          body.kernel_state === "bootstrap_failed" ||
-          body.kernel_state === "degraded" ||
-          body.kernel_state === "skipped"
-        ) {
+        if (kernelStartupFailed(body.kernel_state) || body.kernel_state === "degraded" || body.kernel_state === "skipped") {
           return last;
         }
       }

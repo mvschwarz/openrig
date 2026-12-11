@@ -17,6 +17,7 @@ import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { queueTransitionsArchiveSchema } from "../src/db/migrations/054_queue_transitions_archive.js";
 import { archiveIdentityProvenanceSchema } from "../src/db/migrations/082_archive_identity_provenance.js";
+import { identityPrincipalSchema } from "../src/db/migrations/140_identity_principal.js";
 import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
 import { queueTransferActivationSchema } from "../src/db/migrations/191_queue_transfer_activation.js";
 import { queueTransitionsArchiveActorIndexSchema } from "../src/db/migrations/201_queue_transitions_archive_actor_index.js";
@@ -88,6 +89,7 @@ describe("queue routes", () => {
       queueItemSummarySchema,
       i3IdentityProvenanceSchema, // P21 §4 era-stamp column on the queue-spine stores (last: needs all 4 tables)
       archiveIdentityProvenanceSchema, // the archive carries the same column, which retention requires
+      identityPrincipalSchema, // MCP attribution is preserved in both live and archived transitions
       missionControlActionsSchema,
       queueTransferActivationSchema,
       queueTransitionsArchiveActorIndexSchema,
@@ -194,6 +196,44 @@ describe("queue routes", () => {
       expect(await invalid.json()).toMatchObject({ error: "invalid_commit_transition_scope" });
     }
   });
+
+  it.each(["queue_transitions", "queue_transitions_archive"] as const)(
+    "returns a later MCP verdict from %s with its principal after an older transport PASS", async (table) => {
+      const commit = "c".repeat(40);
+      const principal = JSON.stringify({ source: "file", id: "reviewer-grant" });
+      const note = (verdict: string) => JSON.stringify({ schema: "review/v1", commit, verdict });
+      db.prepare(`INSERT INTO queue_items
+        (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, tags, body, target_repo)
+        VALUES ('mcp-review', '2020-01-01', '2020-01-01', 'writer@team', 'reviewer@team',
+          'done', 'routine', '["review"]', 'An older prose request', 'app')`).run();
+      db.prepare(`INSERT INTO queue_transitions
+        (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance)
+        VALUES (1, 'mcp-review', '2026-12-06', 'done', ?, 'reviewer@team', 'transport:v1')`).run(note("PASS"));
+      const archived = table === "queue_transitions_archive";
+      const insert = db.prepare(`INSERT INTO ${table}
+        (transition_id, qitem_id, ts, state, transition_note, actor_session, identity_provenance, identity_principal
+          ${archived ? ", archived_at" : ""})
+        VALUES (?, 'mcp-review', '2026-12-07', 'done', ?, ?, ?, ? ${archived ? ", '2026-12-08'" : ""})`);
+      insert.run(2, note("FAIL"), "reviewer@team", "principal:v1", principal);
+      insert.run(3, note("FAIL"), "writer@team", "principal:v1", principal);
+      insert.run(4, note("FAIL"), "reviewer@team", null, principal);
+      insert.run(5, note("FAIL"), "reviewer@team", "claimed:v1", principal);
+
+      const response = await app.request(`/api/queue/commit-transitions?rig=team&targetRepo=app&tag=review&commit=${commit}&limit=2`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        truncated: false,
+        matches: [
+          { qitemId: "mcp-review", namesCommit: false, transitionId: 1, transitionNote: note("PASS"),
+            identityProvenance: "transport:v1", identityPrincipal: null },
+          { qitemId: "mcp-review", namesCommit: false, transitionId: 2, transitionNote: note("FAIL"),
+            actorSession: "reviewer@team", identityProvenance: "principal:v1", identityPrincipal: principal },
+        ],
+      });
+      const bounded = await app.request(`/api/queue/commit-transitions?rig=team&targetRepo=app&tag=review&commit=${commit}&limit=1`);
+      expect(await bounded.json()).toMatchObject({ truncated: true, matches: [{ transitionId: 1 }] });
+    },
+  );
 
   it("creates a blocked queue row and timer through one create request without an immediate nudge", async () => {
     const response = await app.request("/api/queue/create", {
@@ -2704,6 +2744,38 @@ describe("queue routes", () => {
     const res = await app.request("/api/queue/list?destinationSession=b@r");
     const data = (await res.json()) as unknown[];
     expect(data).toHaveLength(1);
+  });
+
+  it("skips the compaction read for terminal queue listings without changing their response (#3645)", async () => {
+    const states = ["done", "failed", "denied", "canceled", "handed-off"];
+    const claimedAt = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+    const insert = db.prepare(`INSERT INTO queue_items
+      (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, claimed_at)
+      VALUES (?, ?, ?, 'lead@r', 'worker@r', ?, 'work', ?)`);
+    for (const state of states) {
+      for (let i = 0; i < 10; i++) insert.run(`${state}-${i}`, claimedAt, claimedAt, state, claimedAt);
+    }
+    insert.run("open", claimedAt, claimedAt, "in-progress", claimedAt);
+
+    const readCompaction = vi.fn(() => ({ stage: "restore-pending" as const, since: Date.now() }));
+    const listing = `/api/queue/list?state=${states.join(",")}&limit=100`;
+    const urls = [listing, `${listing}&compact=1`];
+    const read = async (url: string) => {
+      const response = await app.request(url);
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const expected = await Promise.all(urls.map(read));
+    expect(expected[0]).toHaveLength(50);
+    expect(expected[1]).toHaveLength(50);
+
+    queueRepo.attachCompactionReader(readCompaction);
+    expect(await Promise.all(urls.map(read))).toEqual(expected);
+    expect(readCompaction).not.toHaveBeenCalled();
+
+    const active = await read("/api/queue/list?state=in-progress");
+    expect(active).toMatchObject([{ qitemId: "open", pickup: { state: "working", grace: "restore-pending" } }]);
+    expect(readCompaction).toHaveBeenCalledExactlyOnceWith("worker@r");
   });
 
   it("issue2728 applies repeated exact tags before the limit and composes existing filters", async () => {
