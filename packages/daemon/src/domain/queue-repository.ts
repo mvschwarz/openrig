@@ -2667,6 +2667,7 @@ export class QueueRepository {
     if (attempted.has(outboxId)) return "skipped";
     const alreadyHeld = this.outbox.getById(outboxId);
     if (alreadyHeld?.auditPointer && this.transferFence(alreadyHeld.auditPointer)) return "skipped";
+    if (alreadyHeld?.auditPointer && this.informationOnly(alreadyHeld.auditPointer)) return "skipped";
     if (alreadyHeld?.deliveryState === "retained" || alreadyHeld?.deliveryState === "retired") {
       if (this.deliveryDrains.holds(alreadyHeld.destinationSession)) return "retained";
       if (alreadyHeld.auditPointer && !this.wakeOutcomeStale(alreadyHeld)) this.recordNudgeAttempt(alreadyHeld.auditPointer, "retained:typing_guard");
@@ -3133,6 +3134,7 @@ export class QueueRepository {
     // A relinquished row's ownership moved to the destination; its fence stops this legacy
     // dispatch path too, not only the durable wake-intent drain that checks it at claim.
     if (this.transferFence(qitemId)) return;
+    if (this.informationOnly(qitemId)) return;
     if (!opts?.explicit && this.deliveryDrains.holds(destinationSession)) return;
     if (!this.transport) return;
     const outcome = await this.performWakeSend(qitemId, destinationSession, sourceSession, bodyOverride, undefined, undefined, trigger, undefined, opts?.explicit === true);
@@ -3145,6 +3147,15 @@ export class QueueRepository {
     // could be typed. The positive-evidence check itself rides the shared send path
     // (performWakeSend / classifyWakeResult) and covers this caller.
     this.recordNudgeAttempt(qitemId, outcome.nudgeResult, outcome.usageLimit);
+  }
+
+  /** An information-only row (OpenRig's roster-ready notice) is never typed into its seat, by any wake path: it waits for the
+   *  seat's next natural turn, as it was created to. Both wake paths check it here, so no retry, recovery or drain can. */
+  private informationOnly(qitemId: string): boolean {
+    try {
+      const row = this.db.prepare("SELECT qitem_id, source_session FROM queue_items WHERE qitem_id = ?").get(qitemId) as { qitem_id: string; source_session: string } | undefined;
+      return !!row && isRosterReadyNotice(row);
+    } catch { return false; }
   }
 
   /** The following startup intent drain owns durable pending wakes. Legacy packets

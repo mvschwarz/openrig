@@ -5,7 +5,8 @@ import type Database from "better-sqlite3";
 import { NativePermissionStore, noAutoModeFallback, type StoredNativePermissionSelection } from "./native-permission-store.js";
 import { claudePostureFlag, codexPostureArg, planModelAliasNotice, yoloEnabled } from "../adapters/yolo-mode.js";
 import { codexMemberLaunch } from "./codex-member-permissions.js";
-import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../adapters/kernel-authority.js";
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK, teamRosterEditRules } from "../adapters/kernel-authority.js";
+import { SettingsStore } from "./user-settings/settings-store.js";
 import { RigRepository } from "./rig-repository.js";
 import { readReceivingAgentSetting } from "./queue-owner.js";
 import type { NodeBinding } from "./runtime-adapter.js";
@@ -109,7 +110,10 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
       : "This is the saved plan for a fresh launch. A restore re-reads a custom policy file, which can differ from what's saved."];
   if (runtime === "claude-code" && planned.kernelAuthority) openRigAdds.claudeAllow = [...KERNEL_CLAUDE_ALLOW];
   else if (runtime === "claude-code" && planned.teamPermissionDefault && !mode && (!posture || posture === "floor")) {
-    openRigAdds.claudeAllow = [...TEAM_CLAUDE_ALLOW];
+    // The team's roster file under workspace.root, as the launch adds it (teamRosterEditRules).
+    let workspaceRoot: string | null = null;
+    try { const value = new SettingsStore().resolveOne("workspace.root").value; workspaceRoot = typeof value === "string" ? value : null; } catch { /* unread: not listed */ }
+    openRigAdds.claudeAllow = [...TEAM_CLAUDE_ALLOW, ...teamRosterEditRules({ teamPermissionDefault: true }, workspaceRoot)];
     openRigAdds.claudeAsk = [...TEAM_CLAUDE_ASK];
     openRigAdds.notes.push("A hook asks before the listed lifecycle commands.");
     // The hook reads the same setting through the seat's own rig, at each decide-permission command.

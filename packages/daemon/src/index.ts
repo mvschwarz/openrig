@@ -25,6 +25,7 @@ import {
   runStuckSweep,
 } from "./domain/queue-stuck-sweep.js";
 import { seatEvidenceReader } from "./domain/seat-evidence.js";
+import { seatSignedOut } from "./domain/agent-activity-store.js";
 import {
   createWakeLadderStatus,
   makePermissionPromptReader,
@@ -187,6 +188,8 @@ export function startStuckSweepScheduler(deps: {
   stuckSweepStatus?: import("./domain/queue-stuck-sweep.js").StuckSweepStatus;
   /** #331: a finding names the seat's latest context sample from here. */
   contextUsageStore?: import("./domain/context-usage-store.js").ContextUsageStore;
+  /** A seat signed out of its provider gets no finding of its own (seatSignedOut). */
+  agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "latestUnsupersededProviderFailure">;
 }): { stop(): void } | null {
   const queueRepo = deps.queueRepo;
   if (!queueRepo) return null;
@@ -216,7 +219,7 @@ export function startStuckSweepScheduler(deps: {
     status.pass({ runningSince, skippedTicks: 0 });
     // runStuckSweep never throws (failure is recorded loudly on the status surface);
     // the catch is the never-crash-the-daemon belt for the promise chain itself.
-    void runStuckSweep({ db, queueRepo, status, seatEvidence }).catch((err: unknown) => {
+    void runStuckSweep({ db, queueRepo, status, seatEvidence, seatSignedOut: (session) => seatSignedOut(deps.agentActivityStore, session) }).catch((err: unknown) => {
       console.error(`[stuck-sweep] scheduler error: ${err instanceof Error ? err.message : String(err)}`);
     }).finally(() => { runningSince = null; status.pass({ runningSince: null, skippedTicks: skipped }); });
   };
