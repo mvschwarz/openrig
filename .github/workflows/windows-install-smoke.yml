@@ -1,0 +1,70 @@
+name: Windows install smoke
+
+# Native Windows check for the experimental starter (docs/reference/windows-support-experiment.md).
+# Runs the installer's tests natively, then installs the locally built @openrig/cli tarball into a
+# fresh prefix and runs the installed CLI's read-only checks. No provider credentials, login,
+# daemon or team. WSL2 remains the supported Windows route; this is not a release gate.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-install-smoke.yml
+      - scripts/install-windows.mjs
+      - scripts/install-windows.test.mjs
+      - scripts/npm-command.mjs
+      - scripts/npm-command.test.mjs
+      - scripts/build-package.sh
+      - scripts/run-package-build.mjs
+      - packages/cli/package.json
+      - packages/cli/scripts/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-install-smoke-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-install-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run the native installer tests
+        run: node --test scripts/install-windows.test.mjs scripts/npm-command.test.mjs
+      - name: Build the publishable CLI with Git Bash
+        run: npm run build:package
+      - name: Install the packed CLI into a fresh prefix and run its read-only checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'openrig install smoke'
+          $prefix = Join-Path $work 'prefix'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          npm pack ./packages/cli --ignore-scripts --pack-destination $work
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tarball = (Get-ChildItem -LiteralPath $work -Filter 'openrig-cli-*.tgz').FullName
+          npm install --prefix $prefix $tarball
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkg = Join-Path $prefix 'node_modules/@openrig/cli'
+          $rig = Join-Path $pkg 'dist/bin-wrapper.js'
+          $env:OPENRIG_HOME = Join-Path $work 'runtime'
+          $env:OPENRIG_DB = Join-Path $env:OPENRIG_HOME 'openrig.sqlite'
+          $expected = (Get-Content -Raw -LiteralPath packages/cli/package.json | ConvertFrom-Json).version
+          $version = node $rig --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not "$version".StartsWith("$expected ")) { throw "Installed rig reports '$version', expected $expected" }
+          node (Join-Path $pkg 'scripts/check-abi.mjs')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node $rig setup --dry-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -152,6 +152,15 @@ matched text locally (credentials show only their first characters), run
 `node scripts/portability-report.mjs`. By default it compares the
 merge-base with `origin/main` against `HEAD`; pass `--staged` to check staged changes instead.
 
+`.github/workflows/windows-install-smoke.yml` (job `windows-install-smoke`) covers the
+[experimental native Windows starter](../reference/windows-support-experiment.md) on
+`windows-latest`. It runs on manual dispatch and on pull requests that change the Windows
+installer, the package build scripts or `packages/cli`'s manifest and scripts. It runs the
+installer tests natively (their Windows-only cases skip on Linux), builds with
+`npm run build:package`, installs the packed CLI into a fresh prefix, and runs the installed
+`rig --version`, `scripts/check-abi.mjs` and `rig setup --dry-run`. It installs no psmux and
+starts no daemon or team, so it does not cover runtime behaviour.
+
 The UI suite is a CI matrix leg even though it is advisory locally. Check your PR's status to
 see whether a red UI leg is treated as blocking. Branch-protection settings are not in the
 repository.
