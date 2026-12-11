@@ -1285,6 +1285,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-permissions <seat>` | — | `--mode <mode>`<br>`--rules <file>`<br>`--auto-mode <file>`<br>`--clear-auto-mode`<br>`--codex-permissions <file>`<br>`--codex-profile <name>`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-effort <seat>` | — | `--effort <level>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-statusline-throttle <seat>` | — | `--seconds <n>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-env <seat> [assignments...]` | — | `--unset <name>` (repeatable)<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-permissions-to <seat>` | — | `--to <person>`<br>`--clear`<br>`--deny`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat decide-permission <request>` | — | `--option <id>` **required**<br>`--reason <text>`<br>`--person-said <words>`<br>`--relay`<br>`--json` |
 | `rig seat effort <seat>` | — | `--json` |

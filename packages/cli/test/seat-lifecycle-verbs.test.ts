@@ -592,6 +592,47 @@ describe("rig seat set-statusline-throttle (#3416 item 3)", () => {
   });
 });
 
+describe("rig seat set-env (#4273)", () => {
+  const seat = { logicalId: "dev.impl", rigName: "seat-rig" };
+
+  it("posts the assignments and unsets to /api/seat/set-env/<seat> and prints the seat's env and what its next launch gets", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat, changed: true,
+      from: { SHARED: "seat", WINDOW: "100000" }, saved: { WINDOW: "180000", URL: "http://x/?a=b", NOTE: "first\nsecond" }, rig: { SHARED: "rig" },
+      nextLaunch: { SHARED: "rig", WINDOW: "180000", URL: "http://x/?a=b", NOTE: "first\nsecond" }, rigDefaults: ["SHARED"], running: "yes",
+      effect: "Saved for the seat's next managed launch, restore or handover. The running process hasn't received it; nothing was restarted." } }, calls);
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev-impl@seat-rig", "WINDOW=180000", "URL=http://x/?a=b",
+        "--unset", "SHARED", "--reason", "longer window"]);
+    });
+    expect(calls[0]!.path).toBe("/api/seat/set-env/dev-impl%40seat-rig");
+    expect(calls[0]!.body).toEqual({ set: ["WINDOW=180000", "URL=http://x/?a=b"], unset: ["SHARED"], reason: "longer window" });
+    expect(exitCode).toBeUndefined();
+    const out = logs.join("\n");
+    expect(out).toContain("Launch environment for dev.impl@seat-rig saved.");
+    expect(out).toContain("This seat's own env:\n  WINDOW=\"180000\"\n  URL=\"http://x/?a=b\"\n  NOTE=\"first\\nsecond\"");
+    expect(out).toContain("Saved launch settings (including rig defaults and any selected account home; runtimes may override values):\n  SHARED=\"rig\"");
+    expect(out).not.toContain("first\nsecond");
+    expect(out).toContain("From the rig's env: now: SHARED");
+    expect(out).toContain("hasn't received it");
+  });
+
+  it("needs something to change, and a daemon refusal exits non-zero", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const nothing = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data: {} }, calls)).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "--reason", "x"]);
+    });
+    expect(nothing.exitCode).toBe(1);
+    expect(calls).toHaveLength(0);
+    const refused = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 400, data: { ok: false, code: "invalid_env", message: "CODEX_HOME is the seat's runtime home" } }, calls))
+        .parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "CODEX_HOME=/x", "--reason", "x"]);
+    });
+    expect(refused.exitCode).toBe(1);
+    expect(refused.errors.join("\n")).toContain("runtime home");
+  });
+});
+
 describe("rig seat set-effort", () => {
   const seat = { logicalId: "dev.impl", rigName: "seat-rig" };
 
