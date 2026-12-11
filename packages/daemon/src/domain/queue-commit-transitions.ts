@@ -16,6 +16,7 @@ interface TransitionMatch {
   transitionId: number | null;
   actorSession: string | null;
   identityProvenance: string | null;
+  identityPrincipal: string | null;
   transitionNote: string | null;
   originHostId: string | null;
   originMintedAt: string | null;
@@ -34,10 +35,11 @@ export function listCommitTransitions(db: Database.Database, scope: QueueCommitS
   // Join history by item. Check the reviewer in the filter so SQLite cannot use the
   // actor index to rescan a reviewer's entire archive for each scoped item.
   const matchingHistory = (table: "queue_transitions" | "queue_transitions_archive") => `
-    SELECT t.qitem_id, t.transition_id, t.actor_session, t.identity_provenance, t.transition_note
+    SELECT t.qitem_id, t.transition_id, t.actor_session, t.identity_provenance, t.identity_principal, t.transition_note
     FROM scoped q JOIN ${table} t ON t.qitem_id = q.qitem_id
     WHERE CASE
-        WHEN t.actor_session IS NOT q.destination_session OR t.identity_provenance IS NOT 'transport:v1' THEN 0
+        WHEN t.actor_session IS NOT q.destination_session
+          OR (t.identity_provenance IS NOT 'transport:v1' AND t.identity_provenance IS NOT 'principal:v1') THEN 0
         WHEN instr(t.transition_note, @commit) > 0 THEN 1
         WHEN instr(t.transition_note, char(92) || 'u') = 0 THEN 0
         WHEN json_valid(t.transition_note) THEN EXISTS (
@@ -70,7 +72,8 @@ export function listCommitTransitions(db: Database.Database, scope: QueueCommitS
     SELECT q.qitem_id AS qitemId, q.source_session AS sourceSession,
       q.destination_session AS destinationSession, q.names_commit AS namesCommit,
       t.transition_id AS transitionId, t.actor_session AS actorSession,
-      t.identity_provenance AS identityProvenance, t.transition_note AS transitionNote,
+      t.identity_provenance AS identityProvenance, t.identity_principal AS identityPrincipal,
+      t.transition_note AS transitionNote,
       origin.origin_host_id AS originHostId, origin.origin_minted_at AS originMintedAt,
       origin.origin_transition_id AS originTransitionId
     FROM scoped q LEFT JOIN matches t ON t.qitem_id = q.qitem_id
