@@ -74,7 +74,8 @@ guard verdicts, QA results, full-tip reviews, multi-item batches. Survives agent
 restarts. Tracked in the daemon SQLite schema. Surfaces in Project / queue views
 + in the destination seat's inbox. Tag with mission / slice / gate / checkpoint
 so future-you (and any peer) can find it. Give the row a `--summary` (its subject, wherever the row is listed)
-and the `project:`, `mission:` and `slice:` tags when it is project work.
+and the `project:`, `mission:` and `slice:` tags when it is project work. Title finished work by what it produced, in
+the person's words, never by its ids.
 
 Body discipline: substantive bodies go through **`--body-file <path>`** (or `-` for stdin) — the
 purpose-built, corruption-safe surface (it kills the backtick-shell-corruption class for multi-line
