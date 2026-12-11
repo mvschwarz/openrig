@@ -195,6 +195,15 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(result.logs.join("\n")).not.toContain("not verified until a real tool turn");
   });
 
+  it("an older daemon's switch result says the queue counts weren't reported, not zero", async () => {
+    const result = await run(["switch", "--seat", "dev-a@rig", "--to-account", "older-daemon", "--account-home", "/accounts/api",
+      "--reason", "Plan limit"], runningDeps(port));
+    expect(result.exitCode).toBeFalsy();
+    expect(result.logs).toContain("A fresh conversation carries the handover; the account is not verified until a real tool turn.");
+    expect(result.logs).toContain("Queue: the daemon didn't report the seat's open rows or moved claims.");
+    expect(result.logs.join("\n")).not.toMatch(/0 open rows|0 claims moved/);
+  });
+
   it("shows account-home dry-run settings, cleared choices and costs without requesting a switch", async () => {
     const before = seen.length;
     const args = ["switch", "--seat", "dev-a@rig", "--to-account", "api-account", "--account-home", "/accounts/api",
@@ -258,6 +267,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
           message: "The staged successor could not be retired.", guidance: "Run rig seat set-runtime dev-a@rig --recover." });
         if (JSON.parse(body).toAccount === "recovery-pending") return send(200, { ok: true, changed: true,
           recoveryPending: true, warnings: ["Run rig seat set-runtime dev-a@rig --recover before retrying."] });
+        // An older daemon's result: no confirmation and no queue counts.
+        if (JSON.parse(body).toAccount === "older-daemon") return send(200, { ok: true, changed: true, recoveryPending: false });
         if (JSON.parse(body).accountHome || JSON.parse(body).clearAccountHome) return send(200, { ok: true, changed: true, recoveryPending: false,
           confirmation: { note: "picking up the review", at: "2026-12-10T10:43:57.000Z" }, openRows: 2, claimsMoved: 1 });
         return send(200, { outcome: "succeeded" });

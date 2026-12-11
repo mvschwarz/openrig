@@ -729,11 +729,12 @@ export class SeatRuntimeSwitchService {
       }
       const at = this.now().toISOString();
       const spec = materials.resolvedSpec;
-      const keepsEffort = target === node.runtime && ctx.input.effort === undefined;
+      // The plan decides: only an effort it kept as the seat's own stays as the seat's two values.
+      const keepsEffort = materials.settings.effort.source === "kept";
       db.prepare(`UPDATE nodes SET runtime = ?, model = ?, effort = ?, effort_choice = ?, advisor = ?, codex_config_profile = ?,
         ${spec ? "resolved_spec_name = ?, resolved_spec_version = ?, resolved_spec_hash = ?, restore_policy = ?," : ""}
         occupant_lifecycle = 'active', continuity_outcome = 'fresh', handover_result = 'complete', previous_occupant = ?, handover_at = ? WHERE id = ?`)
-        // Within one runtime, with no effort given, the seat keeps its authored effort and its own choice as two values.
+        // A kept effort stays as the seat's authored effort and its own choice; a given or spec effort is saved as planned.
         .run(target, materials.settings.model.value, keepsEffort ? node.effort ?? null : materials.settings.effort.value,
           keepsEffort ? readSeatEffort(db, node.id)?.choice ?? null : null, materials.settings.advisor.value, materials.settings.codexConfigProfile.value,
           ...(spec ? [spec.name, spec.version, spec.hash, spec.restorePolicy] : []), ctx.sessionName, at, node.id);

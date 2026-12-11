@@ -37,6 +37,7 @@ import { activityRoutes } from "../src/routes/activity.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
+import { readSeatEffort } from "../src/domain/seat-effort.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
@@ -1314,6 +1315,27 @@ profiles:
       expect(await svc.setRuntime(move)).toMatchObject({ ok: true });
       expect(nodeRow()).toMatchObject({ model, effort: "medium", effort_choice: "high" });
     });
+
+  it("a Claude account move with no effort of the seat's own saves the effort the plan took from its agent spec", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    const project = path.join(home, "project"), agentDir = path.join(home, "agents", "impl");
+    fs.mkdirSync(project, { recursive: true }); fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "agent.yaml"), `name: impl\nversion: "1.0.0"\ndefaults:\n  effort: high\nprofiles:\n  default:\n    uses:\n      skills: []\n`);
+    db.prepare(`UPDATE nodes SET runtime = 'claude-code', model = 'claude-sonnet-5-5', effort = NULL, effort_choice = NULL, claude_token_ref = NULL,
+      codex_config_profile = NULL, cwd = ?, agent_ref = ?, profile = 'default', resolved_spec_name = 'impl' WHERE id = ?`).run(project, `path:${agentDir}`, nodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')").run(nodeId);
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, settings: { model: { value: "claude-sonnet-5-5", source: "kept" }, effort: { value: "high", source: "agent_spec" } } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0]).toMatchObject({ effort: "high" });
+    expect(nodeRow()).toMatchObject({ effort: "high", effort_choice: null });
+    // What the seat's next handover or restore launches with.
+    expect(readSeatEffort(db, nodeId)?.effective).toBe("high");
+  });
 
   it("refuses unreadable target rules while keeping sends to the current occupant available", async () => {
     db.prepare("UPDATE nodes SET claude_permissions_json = 'broken' WHERE id = ?").run(nodeId);

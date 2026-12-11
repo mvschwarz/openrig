@@ -27,8 +27,12 @@ export function switchPlanSettingLines(plan: Record<string, unknown>): string[] 
 /** A completed switch's outcome: the successor's confirmation, and what happened to the seat's queue. */
 export function switchOutcomeLines(result: Record<string, unknown>): string[] {
   const confirmation = result["confirmation"] as { note: string } | undefined;
+  const openRows = result["openRows"], claimsMoved = result["claimsMoved"];
   return [
     ...(confirmation ? [`The successor confirmed the handover: "${confirmation.note}"`] : []),
-    `Queue: ${String(result["openRows"] ?? 0)} open rows stay addressed to the seat; ${String(result["claimsMoved"] ?? 0)} claims moved to the successor.`,
+    // An older daemon doesn't report the counts; zero would claim it moved nothing.
+    typeof openRows === "number" && typeof claimsMoved === "number"
+      ? `Queue: ${openRows} open rows stay addressed to the seat; ${claimsMoved} claims moved to the successor.`
+      : "Queue: the daemon didn't report the seat's open rows or moved claims.",
   ];
 }
