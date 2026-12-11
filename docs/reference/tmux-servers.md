@@ -285,8 +285,9 @@ The setting `daemon.seat_poll_interval_ms` slows both down, from the 1000 ms def
 2000 ms. Set it with `rig config set daemon.seat_poll_interval_ms 2000` (saved in
 `config.json`; `rig config` shows it with its source) or with `OPENRIG_SEAT_POLL_INTERVAL_MS`,
 which overrides the saved value. A running daemon checks `config.json` about once a second and
-moves both pollers to a changed value, with no restart; `rig ps --resources` shows the saved
-setting beside the cadence the pollers are running at. A value the daemon's environment sets
+moves both pollers to a changed value, with no restart; `rig ps --resources` shows the setting
+as the daemon resolves it (its environment, then `config.json`, then the default) and where it
+came from, beside the cadence the pollers are running at. A value the daemon's environment sets
 stays in force until the daemon restarts without it. If `config.json` can't be read (malformed
 JSON, say), the pollers keep the cadence they're running at, not the default a daemon start would
 use: the daemon logs a warning once, `rig ps --resources` shows why, and the cadence follows the
