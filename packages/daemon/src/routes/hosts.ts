@@ -67,7 +67,7 @@ import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/defau
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
-import { broadcastTargetOf, broadcastTypingOff, relayedInputOf, sendIsTypingOff, typingOffReadBack, typingOffSendRefusal, withLeftOut } from "../domain/hosts/typing-off.js";
+import { broadcastTargetOf, broadcastTypingOff, relayedInputOf, relayedSeatCommandOf, sendIsTypingOff, typingOffReadBack, typingOffSendRefusal, withLeftOut } from "../domain/hosts/typing-off.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "../domain/hosts/host-headers.js";
 
@@ -867,20 +867,30 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     // ordinary wake, actions on work items, and a body that isn't a JSON object (that machine's route answers it as before).
     let forwardBody = body;
     let leftOut: Array<Record<string, unknown>> = [];
-    const input = method === "POST" && body !== undefined && entry.typing_off?.length ? relayedInputOf(path) : null;
+    const posted = method === "POST" && body !== undefined;
+    const command = posted ? relayedSeatCommandOf(path) : null;
+    const input = posted ? relayedInputOf(path) ?? (command ? "send" : null) : null;
     const asked = input ? jsonObjectOf(body!) : null;
     if (input && asked) {
-      // This entry as every other remote path reaches it (its projected address, pairing token and door's pass), so the seat-name
-      // lookup goes over the same channel.
+      // The machine whose seats this input reaches. That machine's transport routes send a body naming another machine (`host`) on
+      // to it, so this relay's choice for the named machine applies there, not this entry's; with no other machine named, it's
+      // this entry. A seat command reaches this entry's seat.
+      const onward = !command && typeof asked.host === "string" ? asked.host.trim() : "";
+      const targetId = onward && onward !== hostId ? onward : hostId;
+      // That machine as every other remote path reaches it (a dial-home machine by its projected address, pairing token and door's
+      // pass), so the seat-name lookup goes the same way. Only a machine with a list here is checked.
       const via = hub.registryVia(() => loaded)();
-      const resolved = via.ok ? resolveHost(via.registry, hostId) : null;
-      const relayed = resolved?.ok && resolved.host.transport === "http" ? resolved.host : null;
+      const resolved = via.ok ? resolveHost(via.registry, targetId) : null;
+      const relayed = resolved?.ok && resolved.host.transport === "http" && resolved.host.typing_off?.length ? resolved.host : null;
       const deps = { fetchImpl: hub.fetchVia(undefined) };
-      if (relayed && input === "send" && typeof asked.session === "string" && await sendIsTypingOff(relayed, asked.session, deps)) {
-        return c.json(typingOffSendRefusal(hostId, asked.session), 403);
+      // A seat command's `wake` carries the caller's text to the seat its path names; a send names it in `session`.
+      const session = command ? (asked.type === "wake" ? command : null) : typeof asked.session === "string" ? asked.session : null;
+      if (relayed && input === "send" && session !== null && await sendIsTypingOff(relayed, session, deps)) {
+        return c.json(typingOffSendRefusal(targetId, session), 403);
       }
-      if (relayed && input === "broadcast" && (asked.sessions === undefined || Array.isArray(asked.sessions))) {
-        const checked = await broadcastTypingOff(relayed, hostId, broadcastTargetOf(asked as { sessions?: string[]; pod?: string; rig?: string }), deps);
+      if (relayed && input === "broadcast") {
+        // The target exactly as that machine's broadcast route reads it, whatever `sessions` holds (null, an object, an empty list).
+        const checked = await broadcastTypingOff(relayed, targetId, broadcastTargetOf(asked as { sessions?: string[]; pod?: string; rig?: string }), deps);
         if (!checked.send) return c.json(checked.body, checked.status);
         if (checked.leftOut.length > 0) { leftOut = checked.leftOut; forwardBody = JSON.stringify({ ...asked, ...checked.target }); }
       }
@@ -899,7 +909,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       // Seats this relay left out of a broadcast are added to its answer, each as not sent, as Talk's relayed broadcast adds them.
       const text = await r.text();
       const remote = jsonObjectOf(text);
-      if (!remote) return new Response(text, { status: r.status, headers: answer });
+      // An answer that can't be read doesn't confirm the rest, but the seats this relay left out weren't sent: both are said, as
+      // Talk's relayed broadcast says them. A refusal before that machine's fan-out sent nothing there.
+      if (!remote) {
+        const refused = r.status >= 400 && r.status < 500;
+        return c.json({ ok: false, outcome: refused ? "refused" : "unconfirmed", leftOut, remoteStatus: r.status,
+          error: `${hostId}'s answer to the broadcast couldn't be read.`,
+          ...(refused ? {} : { guidance: `The broadcast may still be running on ${hostId}, and some seats may have it. Don't send the whole `
+            + "broadcast again: that can duplicate it. Look at each seat there before sending to any of them again." }) }, refused ? 502 : 202);
+      }
       const merged = Array.isArray(remote.results) && typeof remote.sent === "number"
         ? withLeftOut(remote as Record<string, unknown> & { results: unknown[] }, leftOut) : { ...remote, leftOut };
       return new Response(JSON.stringify(merged), { status: r.status, headers: answer });

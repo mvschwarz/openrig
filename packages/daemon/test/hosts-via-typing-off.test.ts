@@ -14,6 +14,8 @@ import { TYPING_OFF_DETAIL } from "../src/domain/hosts/typing-off.js";
 let home = "";
 const prevHome = process.env.OPENRIG_HOME;
 let seen: Array<{ method: string; path: string; body?: string }> = [];
+// How that machine answers a broadcast: its usual JSON, or an answer this relay can't read.
+let broadcastReply: "json" | "text" | "empty" = "json";
 
 // That machine's seats, as its own seat status answers for each name. The lead desk's seat is also known by its attached terminal's name.
 const LEAD = { current_occupant: "desk-term", rig_name: "team", logical_id: "lead.desk" };
@@ -27,8 +29,8 @@ const SEATS: Record<string, typeof LEAD> = {
  *  answers a broadcast for the seats it was asked to reach. */
 function machine(hub: ReverseChannelHub, id: string): HomeChannel {
   let channel!: HomeChannel;
-  const answer = (frameId: string, status: number, body: unknown) => queueMicrotask(() => channel.onFrame(JSON.stringify(
-    { t: "res", id: frameId, status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) })));
+  const answer = (frameId: string, status: number, body: unknown, raw?: string) => queueMicrotask(() => channel.onFrame(JSON.stringify(
+    { t: "res", id: frameId, status, headers: { "content-type": raw === undefined ? "application/json" : "text/plain" }, body: raw ?? JSON.stringify(body) })));
   const wire = {
     readyState: 1,
     send(data: string) {
@@ -42,6 +44,7 @@ function machine(hub: ReverseChannelHub, id: string): HomeChannel {
       seen.push({ method: f.method, path: f.path, ...(f.body !== undefined ? { body: f.body } : {}) });
       if (f.path === "/api/transport/broadcast") {
         const sessions = (JSON.parse(f.body ?? "{}") as { sessions?: string[] }).sessions ?? ["worker-a@team"];
+        if (broadcastReply !== "json") { answer(f.id, 200, null, broadcastReply === "text" ? "Bad Gateway" : ""); return; }
         answer(f.id, 200, { total: sessions.length, sent: sessions.length, failed: 0, results: sessions.map((s) => ({ ok: true, sessionName: s, sent: true })) });
         return;
       }
@@ -53,9 +56,11 @@ function machine(hub: ReverseChannelHub, id: string): HomeChannel {
   return channel;
 }
 
-function registry(typingOff?: string[]) {
+/** This daemon's registry: "mini", and with `office`, a second machine that dials in, with its own list. */
+function registry(typingOff?: string[], office?: string[]) {
   writeFileSync(join(home, "hosts.yaml"), JSON.stringify({ hosts: [
     { id: "mini", transport: "reverse", bearer_file: join(home, "secrets", "host-mini.token"), ...(typingOff ? { typing_off: typingOff } : {}) },
+    ...(office ? [{ id: "office", transport: "reverse", bearer_file: join(home, "secrets", "host-mini.token"), typing_off: office }] : []),
   ] }));
 }
 
@@ -73,9 +78,11 @@ beforeAll(() => {
 afterAll(() => { rmSync(home, { recursive: true, force: true }); if (prevHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = prevHome; });
 beforeEach(() => {
   seen = [];
+  broadcastReply = "json";
   registry(["lead-desk@team"]);
   const hub = new ReverseChannelHub();
   machine(hub, "mini");
+  machine(hub, "office");
   a = new Hono();
   a.route("/api/hosts", hostsRoutes({ bearerToken: null, reverseHub: hub }));
 });
@@ -147,5 +154,66 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
     registry(["lead-desk@team"]);
     expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x" })).status).toBe(403);
     expect(forwarded("/api/transport/send")).toHaveLength(3);
+  });
+
+  // That machine sends a body naming another machine (`host`) on to it, so the seats it reaches are that machine's: this entry's
+  // list doesn't apply to them, and this relay's own list for the named machine does. Naming this entry itself is this entry.
+  it("a send or broadcast that names another machine is checked against that machine's list, not this entry's", async () => {
+    const sendOn = JSON.stringify({ session: "lead-desk@team", text: "x", host: "elsewhere" });
+    expect((await post("/api/transport/send", sendOn)).status).toBe(200);
+    const broadcastOn = { sessions: ["desk-term", "worker-a@team"], text: "hi", host: "elsewhere" };
+    expect((await post("/api/transport/broadcast", broadcastOn)).status).toBe(200);
+    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host: "elsewhere" })).status).toBe(200);
+    expect(forwarded("/api/transport/send")).toEqual([{ method: "POST", path: "/api/transport/send", body: sendOn }]);
+    expect(forwarded("/api/transport/broadcast").map((s) => JSON.parse(s.body!))).toEqual([broadcastOn, { rig: "team", text: "hi", host: "elsewhere" }]);
+
+    // Naming this entry is the local destination: its list holds.
+    seen = [];
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini" })).status).toBe(403);
+    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host: "mini" })).status).toBe(403);
+    expect(seen.filter((s) => s.path.startsWith("/api/transport/"))).toEqual([]);
+
+    // This relay's list for the named machine holds for input it relays toward that machine.
+    registry(["lead-desk@team"], ["lead-desk@team"]);
+    const onward = await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "office" });
+    expect(onward.status).toBe(403);
+    expect(await onward.json()).toMatchObject({ host: "office", error: "protected_target" });
+    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host: "office" })).status).toBe(403);
+    expect(seen.filter((s) => s.path.startsWith("/api/transport/"))).toEqual([]);
+  });
+
+  it("a broadcast target is read as that machine's route reads it: sessions null, an object or empty is no list", async () => {
+    for (const body of [{ sessions: null, rig: "team", text: "hi" }, { sessions: null, text: "hi" }, { sessions: {}, rig: "team", text: "hi" },
+      { sessions: [], rig: "team", text: "hi" }]) {
+      const res = await post("/api/transport/broadcast", body);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ host: "mini", sent: 0, error: "protected_target" });
+    }
+    expect(forwarded("/api/transport/broadcast")).toEqual([]);
+  });
+
+  it("a mixed broadcast whose answer can't be read keeps the seats left out, unconfirmed for the rest", async () => {
+    for (const reply of ["text", "empty"] as const) {
+      broadcastReply = reply;
+      const res = await post("/api/transport/broadcast", { sessions: ["desk-term", "worker-a@team"], text: "hi" });
+      expect(res.status).toBe(202);
+      expect(await res.json()).toMatchObject({ ok: false, outcome: "unconfirmed", remoteStatus: 200,
+        leftOut: [{ sessionName: "desk-term", sent: false, reason: "protected_target" }], guidance: expect.stringContaining("Don't send the whole broadcast again") });
+    }
+  });
+
+  // A seat command's `wake` carries the caller's text to the seat its path names, as a send does; its `cancel` carries none.
+  it("a seat command's wake to a listed seat isn't sent; a cancel, and a wake to another seat, pass", async () => {
+    const wake = await post("/api/seat/command/lead-desk%40team", { type: "wake", requestId: "r1", question: "MARKER-NOT-SENT" });
+    expect(wake.status).toBe(403);
+    const body = await wake.json();
+    expect(body).toMatchObject({ host: "mini", session: "lead-desk@team", error: "protected_target" });
+    expect(JSON.stringify(body)).not.toContain("MARKER-NOT-SENT");
+    expect((await post("/api/seat/command/desk-term", { type: "wake", requestId: "r2", question: "x" })).status).toBe(403);
+    expect(forwarded("/api/seat/command/lead-desk%40team")).toEqual([]);
+    expect((await post("/api/seat/command/lead-desk%40team", { type: "cancel", requestId: "r3", target: { runId: "a", nativeTurnId: "b" } })).status).toBe(200);
+    expect((await post("/api/seat/command/worker-a%40team", { type: "wake", requestId: "r4", question: "x" })).status).toBe(200);
+    expect(forwarded("/api/seat/command/lead-desk%40team")).toHaveLength(1);
+    expect(forwarded("/api/seat/command/worker-a%40team")).toHaveLength(1);
   });
 });

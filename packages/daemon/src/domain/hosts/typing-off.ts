@@ -184,3 +184,15 @@ export function relayedInputOf(path: string): "send" | "broadcast" | null {
   if (decoded === "/api/transport/send" || decoded === "/api/transport/send-expected") return "send";
   return decoded === "/api/transport/broadcast" ? "broadcast" : null;
 }
+
+/** The seat a relayed seat command names (`POST /api/seat/command/<seat>`), read as that machine's router reads the path and then
+ *  its parameter; null for any other path. A command of the `wake` type carries the caller's text to that seat as its input, so it
+ *  meets the send check; a `cancel` carries no text, an action like a restart. */
+export function relayedSeatCommandOf(path: string): string | null {
+  const raw = path.split(/[?#]/, 1)[0] ?? "";
+  let decoded: string;
+  try { decoded = decodeURI(raw); } catch { return null; }
+  const seat = /^\/api\/seat\/command\/([^/]+)$/.exec(decoded)?.[1];
+  if (!seat) return null;
+  try { return decodeURIComponent(seat); } catch { return seat; }
+}
