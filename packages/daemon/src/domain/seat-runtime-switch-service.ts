@@ -127,7 +127,8 @@ export interface SetRuntimeInput {
   /** How long the successor has to confirm the handover. */
   confirmTimeoutMs?: number;
   /** Called once, when the staged successor's own permission ask is waiting on a person. The switch keeps waiting while that
-   *  ask is open, up to an hour from the switch's start, so a caller can answer now instead of blocking that long. */
+   *  ask is open, up to an hour from the switch's start, so a caller can answer now instead of blocking that long. Not called
+   *  for an ask first seen at or after that hour: the switch stops then, and the caller gets its result. */
   onWaitingForPerson?: (waiting: RuntimeSwitchWaiting) => void;
 }
 
@@ -668,8 +669,15 @@ export class SeatRuntimeSwitchService {
     const pollMs = this.deps.confirmPollMs ?? 1000;
     // One deadline rule. With no question from the successor, it has the confirmation window. While its own permission
     // question is open, the switch waits for the person until an hour from the switch's start, whatever window was asked
-    // for. When the question closes inside that hour, the successor gets its usual window to confirm, counted from then.
+    // for. When the question is established as closed inside that hour (its queue row has left the open states), the
+    // successor gets its usual window to confirm, counted from then. A question whose answer window ran out while it was
+    // still open, or whose state can't be read, keeps the hour: nothing shows it was closed.
     const personWaitEnds = switchStartedMs + RUNTIME_SWITCH_PERSON_WAIT_MAX_MS;
+    const askStateOf = (askId: string): string | null => {
+      try { return (db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(askId) as { state: string } | undefined)?.state ?? null; }
+      catch { return null; }
+    };
+    const OPEN_ASK_STATES = new Set(["pending", "in-progress", "blocked"]);
     let deadline = this.now().getTime() + timeoutMs;
     const setDeadline = (next: number) => {
       if (next === deadline) return;
@@ -686,15 +694,20 @@ export class SeatRuntimeSwitchService {
       const ask = target === "claude-code" ? openStagedAsk(db, node.id, successorGeneration, this.now().getTime()) : null;
       if (ask) {
         setDeadline(personWaitEnds);
-        if (!askSeen) {
+        // A question first seen at or after the hour isn't announced: the switch stops at this poll, and the caller gets that.
+        if (!askSeen && this.now().getTime() < personWaitEnds) {
           try { ctx.input.onWaitingForPerson?.({ switchId: id, seat: ctx.seatRef, askId: ask.askId, askedOf: ask.askedOf, answerBy: ask.answerBy, stagingSession: row.staging_session }); }
           catch { /* the caller's own reply; the switch goes on */ }
         }
         askSeen = { askId: ask.askId, askedOf: ask.askedOf };
         askOpen = true;
-      } else if (askOpen) {
-        askOpen = false;
-        setDeadline(this.now().getTime() + timeoutMs);
+      } else if (askOpen && askSeen) {
+        // No question in its answer window now. Only an established close earns the fresh window; otherwise look again next poll.
+        const state = askStateOf(askSeen.askId);
+        if (state !== null && !OPEN_ASK_STATES.has(state)) {
+          askOpen = false;
+          setDeadline(this.now().getTime() + timeoutMs);
+        }
       }
       if (this.now().getTime() >= deadline) {
         const screen = successorPane ? await tmux.capturePaneScreen(successorPane).catch(() => null) : null;
@@ -710,10 +723,11 @@ export class SeatRuntimeSwitchService {
           + "while the switch waits, in that try's own openrig-switch-… session." : "";
         // The question's recorded state says which it was: still open when the switch stopped, or closed, after which the
         // successor still didn't confirm. Neither says whether anyone answered it elsewhere, such as in the staging terminal.
-        const askState = askSeen ? (db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(askSeen.askId) as { state: string } | undefined)?.state : undefined;
-        const stillOpen = askState === "pending" || askState === "in-progress" || askState === "blocked";
+        // A state that can't be read is said as that, with no claim either way.
+        const askState = askSeen ? askStateOf(askSeen.askId) : null;
         const asked = !askSeen ? ""
-          : stillOpen ? ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was still open when the switch stopped, so it's withdrawn.`
+          : askState === null ? ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}: its state couldn't be read when the switch stopped, so whether it was closed isn't known.`
+          : OPEN_ASK_STATES.has(askState) ? ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was still open when the switch stopped, so it's withdrawn.`
           : ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was closed, and the successor didn't confirm within ${Math.round(timeoutMs / 1000)} s after that.`;
         const within = askSeen ? "in time" : `within ${Math.round(timeoutMs / 1000)} s`;
         return abandon(`The ${target} successor didn't confirm the handover ${within}, so it isn't shown able to carry on.${asked}${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);

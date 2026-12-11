@@ -1253,7 +1253,9 @@ profiles:
     expect(openSwitch()).toMatchObject({ phase: "finished" });
   });
 
-  it("a staged successor's question that nobody answers in its window ends the switch, which names it and withdraws it", async () => {
+  // A question whose answer window ends while it's still open wasn't closed: nothing earns the successor a fresh window, so the
+  // switch holds to the hour from its start, then names the question and withdraws it.
+  it("a staged successor's question still open when its answer window ends holds the switch to the hour, which names it and withdraws it", async () => {
     const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
     db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
     new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
@@ -1264,13 +1266,14 @@ profiles:
       askId = await stagedAsk(row.successor_generation, clock + 8_000);
     };
     const started = clock;
-    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") } })
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 60_000 })
       .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     const message = (result as { message: string }).message;
     expect(message).toContain(`Its permission question (${askId}), a task for lead@seat-rig, was still open when the switch stopped, so it's withdrawn.`);
-    // It waited past its own 3 s window, for the question's 8 s, and then the successor's usual 3 s.
-    expect(clock - started).toBeGreaterThan(8_000);
+    // Past its own 3 s window and the question's 8 s, to the hour, give or take one poll.
+    expect(clock - started).toBeGreaterThanOrEqual(3_600_000);
+    expect(clock - started).toBeLessThan(3_600_000 + 120_000);
     const switchRow = openSwitch()!;
     expect(switchRow).toMatchObject({ phase: "abandoned", committed_at: null });
     expect(queueRepo.getById(askId!)?.state).toBe("canceled");
@@ -1374,6 +1377,92 @@ profiles:
     expect(result).toMatchObject({ ok: true, changed: true, confirmation: { note: "Answered late; carrying on" } });
     expect(clock - started).toBeGreaterThan(3_600_000);
     expect(openSwitch()).toMatchObject({ phase: "finished" });
+  });
+
+  // Only a question established as closed earns the successor's fresh window. One whose answer window ends just inside the hour,
+  // while it's still open, keeps the hour, even with the longest confirmation window.
+  it("a question still open when its answer window ends just inside the hour keeps the hour, with the longest confirmation window", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    let askId: string | null = null;
+    const started = clock;
+    onSleep = async () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped() || askId) return;
+      askId = await stagedAsk(row.successor_generation, started + 3_599_000);
+    };
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 10_000 })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3_600_000 });
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    expect((result as { message: string }).message).toContain(`Its permission question (${askId}), a task for lead@seat-rig, was still open when the switch stopped, so it's withdrawn.`);
+    expect(clock - started).toBeGreaterThanOrEqual(3_600_000);
+    expect(clock - started).toBeLessThan(3_600_000 + 30_000);
+    expect(queueRepo.getById(askId!)?.state).toBe("canceled");
+  });
+
+  // A read that fails after the question was seen establishes nothing: the hour holds, and the end says the state wasn't known.
+  it("a failed read after the question was seen keeps the hour, and the end says the question's state couldn't be read", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    let askId: string | null = null, askRead = false;
+    const realPrepare = db.prepare.bind(db);
+    const waiting = () => (realPrepare("SELECT phase FROM seat_runtime_switches ORDER BY created_at DESC LIMIT 1").get() as { phase: string } | undefined)?.phase === "preparing";
+    // The switch's own reads of its question, while it waits: the open-question read and the question's state. Its first look
+    // after the question exists sees it; every read after that fails.
+    const unreadable = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      const openRead = sql.includes("SELECT qitem_id, destination_session, tags FROM queue_items");
+      if (askRead && waiting() && (openRead || sql.includes("SELECT state FROM queue_items WHERE qitem_id"))) {
+        throw new Error("database is locked");
+      }
+      if (openRead && askId) askRead = true;
+      return realPrepare(sql);
+    }) as typeof db.prepare);
+    const started = clock;
+    onSleep = async () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped()) return;
+      if (!askId) askId = await stagedAsk(row.successor_generation, clock + 86_400_000);
+    };
+    try {
+      const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 10_000 })
+        .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3_600_000 });
+      expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+      const message = (result as { message: string }).message;
+      expect(message).toContain(`Its permission question (${askId}), a task for lead@seat-rig: its state couldn't be read when the switch stopped, so whether it was closed isn't known.`);
+      expect(message).not.toContain("was closed,");
+      expect(clock - started).toBeGreaterThanOrEqual(3_600_000);
+      expect(clock - started).toBeLessThan(3_600_000 + 30_000);
+    } finally { unreadable.mockRestore(); }
+    // The stop still withdraws it: that read is the withdrawal's own.
+    expect(queueRepo.getById(askId!)?.state).toBe("canceled");
+  });
+
+  // A question first seen at or after the hour isn't announced: the switch stops at that poll, and the caller gets the failure.
+  it("a question first seen after the hour isn't announced, and the switch stops at that poll", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const waiting = vi.fn();
+    let askId: string | null = null, slowStart = false;
+    const started = clock;
+    onSleep = async () => {
+      const row = openSwitch();
+      // Two minutes of setup, so the hour-long confirmation window runs past the hour from the switch's start.
+      if (row && !slowStart) { slowStart = true; clock += 120_000; }
+      // The question appears after the hour from the switch's recorded start.
+      if (row?.phase !== "preparing" || !handoverTyped() || askId || clock < Date.parse((row as { created_at: string }).created_at) + 3_600_000) return;
+      askId = await stagedAsk(row.successor_generation, clock + 86_400_000);
+    };
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 60_000 })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3_600_000, onWaitingForPerson: waiting });
+    expect(askId).not.toBeNull();
+    expect(waiting).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    expect((result as { message: string }).message).toContain(`Its permission question (${askId}), a task for lead@seat-rig, was still open when the switch stopped, so it's withdrawn.`);
+    expect(clock - started).toBeLessThan(3_600_000 + 180_000);
+    expect(queueRepo.getById(askId!)?.state).toBe("canceled");
   });
 
   it("an explicit permission mode on a Claude account move still replaces the seat's own choice", async () => {
