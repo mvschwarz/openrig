@@ -1202,22 +1202,24 @@ identity remains unverified; a version number alone cannot clear it.
     .command("move-work")
     .argument("<source>", "The seat whose open work moves (canonical session name or logical id)")
     .requiredOption("--to <destination>", "The seat that receives it, on this daemon (another rig is fine)")
-    .option("--dry-run", "Show the plan (each row's state and planned action, and what is left out) and change nothing; with --json, also each row's claim, blocker and wake")
-    .option("--plan <file>", "Move only the rows in this dry run's JSON output; a row that changed since is skipped and reported")
-    .option("--strict", "With --plan: if any row changed since the preview, move nothing")
+    .option("--dry-run", "Show the plan (each row's state and planned action, attached watchdog jobs, and what is left out) and change nothing; with --json, also row facts and job targets, hashes and attachments")
+    .option("--plan <file>", "Move only the rows and watchdog jobs in this dry run's JSON output; changed entries are skipped and reported")
+    .option("--strict", "With --plan: if any row or watchdog job changed or arrived since the preview, move nothing")
     .option("--move-id <id>", "Retry a move whose answer was lost: the same id finishes that move and never moves new work")
     .option("--reason <text>", "Why the work moves; recorded on each moved row")
     .option("--operator <address>", "Operator recorded when no session identity is present")
     .option("--json", "JSON output for agents")
-    .description("Move a seat's open queue rows to another seat on this daemon; the source keeps running and keeps its address")
+    .description("Move a seat's open queue rows and eligible watchdog jobs to another seat on this daemon; the source keeps running and keeps its address")
     .action(async (source: string, opts: { to: string; dryRun?: boolean; plan?: string; strict?: boolean; moveId?: string; reason?: string; operator?: string; json?: boolean }) => {
       let plan: unknown;
       if (opts.plan !== undefined) {
         try {
-          const parsed = JSON.parse(readFileSync(opts.plan, "utf8")) as { source?: { nodeId?: unknown }; destination?: { nodeId?: unknown }; members?: unknown };
-          if (typeof parsed.source?.nodeId !== "string" || typeof parsed.destination?.nodeId !== "string" || !Array.isArray(parsed.members)) throw new Error("not a dry run");
-          plan = { sourceNodeId: parsed.source.nodeId, destinationNodeId: parsed.destination.nodeId, members: parsed.members };
-        } catch { console.error(`Cannot read a dry run's members from ${opts.plan}; save the output of --dry-run --json and pass that file.`); process.exitCode = 1; return; }
+          const parsed = JSON.parse(readFileSync(opts.plan, "utf8")) as { source?: { nodeId?: unknown }; destination?: { nodeId?: unknown }; members?: unknown; jobs?: unknown };
+          if (typeof parsed.source?.nodeId !== "string" || typeof parsed.destination?.nodeId !== "string" || !Array.isArray(parsed.members)
+            || (parsed.jobs !== undefined && !Array.isArray(parsed.jobs))) throw new Error("not a dry run");
+          plan = { sourceNodeId: parsed.source.nodeId, destinationNodeId: parsed.destination.nodeId, members: parsed.members,
+            ...(Array.isArray(parsed.jobs) ? { jobs: parsed.jobs } : {}) };
+        } catch { console.error(`Cannot read a dry run's rows and watchdog jobs from ${opts.plan}; save the output of --dry-run --json and pass that file.`); process.exitCode = 1; return; }
       }
       if (opts.strict && plan === undefined) { console.error("--strict needs --plan <file>."); process.exitCode = 1; return; }
       const moveId = opts.dryRun ? undefined : opts.moveId ?? `move-${randomUUID()}`;
@@ -1247,7 +1249,7 @@ identity remains unverified; a version number alone cannot clear it.
       if (opts.json) { console.log(JSON.stringify(data, null, 2)); if (refused) process.exitCode = 1; return; }
       if (refused) {
         console.error(`${String(data["code"] ?? res.status)}: ${String(data["message"] ?? data["error"] ?? "the daemon refused the move")}`);
-        for (const d of (data["drift"] as Array<{ qitemId: string; change: string }> | undefined) ?? []) console.error(`  ${d.qitemId}: ${d.change}`);
+        for (const d of (data["drift"] as Array<{ qitemId?: string; jobId?: string; change: string }> | undefined) ?? []) console.error(`  ${d.qitemId ?? `watchdog ${d.jobId ?? "unknown"}`}: ${d.change}`);
         process.exitCode = 1;
         return;
       }
@@ -1255,22 +1257,36 @@ identity remains unverified; a version number alone cannot clear it.
       const to = (data["destination"] as { session: string }).session;
       type Member = { qitemId: string; state: string; action: { kind: string; wake?: string; reason?: string } };
       type Outcome = { qitemId: string; outcome: string; state?: string; wake?: string; reason?: string; alreadyRecorded?: boolean; reconcile?: string };
+      type JobPlan = { jobId: string; policy: string; action: { kind: string; reason?: string }; lastOccurrence?: { status: string; targetSession?: string | null; occurrenceId?: string } };
+      type JobOutcome = { jobId: string; outcome: string; targetSession?: string; reason?: string; lastOccurrence?: JobPlan["lastOccurrence"] };
       const omitted = (data["omitted"] as Array<{ qitemId: string; state: string; reason: string }> | undefined) ?? [];
       const nothing = data["nothingToMove"] as { message: string } | undefined;
       if (nothing) { console.log(`${nothing.message.charAt(0).toUpperCase()}${nothing.message.slice(1)}. Nothing changed.`); return; }
       if (data["dryRun"]) {
         const members = data["members"] as Member[];
-        console.log(`Plan: move ${members.filter(m => m.action.kind === "move").length} of ${members.length} open row(s) from ${from} to ${to}. Nothing changed.`);
+        const jobs = (data["jobs"] as JobPlan[] | undefined) ?? [];
+        console.log(`Plan: move ${members.filter(m => m.action.kind === "move").length} of ${members.length} open row(s), retarget ${jobs.filter(j => j.action.kind === "move").length} of ${jobs.length} watchdog job(s) from ${from} to ${to}. Nothing changed.`);
         for (const m of members) console.log(`  ${m.qitemId} (${m.state}): ${m.action.kind === "move" ? `move; ${m.action.wake}` : `skip: ${m.action.reason}`}`);
+        for (const j of jobs) {
+          const last = j.lastOccurrence ? `; last occurrence ${j.lastOccurrence.status}${j.lastOccurrence.targetSession ? ` to ${j.lastOccurrence.targetSession}` : ""}` : "";
+          console.log(`  watchdog ${j.jobId} (${j.policy}): ${j.action.kind === "move" ? `retarget to ${to}` : `skip: ${j.action.reason ?? "not eligible"}`}${last}`);
+        }
         for (const o of omitted) console.log(`  ${o.qitemId} (${o.state}): left out: ${o.reason}`);
         return;
       }
       const outcomes = data["outcomes"] as Outcome[];
-      console.log(`${data["retry"] ? "Retried" : "Moved"} ${outcomes.filter(o => o.outcome === "moved").length} of ${outcomes.length} row(s) from ${from} to ${to} (move ${String(data["moveId"])}).`);
+      const jobOutcomes = (data["jobOutcomes"] as JobOutcome[] | undefined) ?? [];
+      console.log(`${data["retry"] ? "Retried" : "Moved"} ${outcomes.filter(o => o.outcome === "moved").length} of ${outcomes.length} row(s) and retargeted ${jobOutcomes.filter(o => o.outcome === "moved").length} of ${jobOutcomes.length} watchdog job(s) from ${from} to ${to} (move ${String(data["moveId"])}).`);
       for (const o of outcomes) console.log(`  ${o.qitemId}: ${o.outcome}${o.alreadyRecorded ? " (already recorded)" : ""}${o.outcome === "moved" ? `; ${o.wake ?? ""}` : `: ${o.reason ?? ""}`}`);
-      for (const d of (data["drift"] as Array<{ qitemId: string; change: string }> | undefined) ?? []) console.log(`  ${d.qitemId}: changed since the preview: ${d.change}`);
+      for (const j of jobOutcomes) {
+        const last = j.lastOccurrence ? `; last occurrence ${j.lastOccurrence.status}${j.lastOccurrence.targetSession ? ` to ${j.lastOccurrence.targetSession}` : ""}` : "";
+        console.log(`  watchdog ${j.jobId}: ${j.outcome}${j.targetSession ? ` to ${j.targetSession}` : ""}${j.reason ? `: ${j.reason}` : ""}${last}`);
+      }
+      for (const d of (data["drift"] as Array<{ qitemId?: string; jobId?: string; change: string }> | undefined) ?? []) console.log(`  ${d.qitemId ?? `watchdog ${d.jobId ?? "unknown"}`}: changed since the preview: ${d.change}`);
       const notIncluded = (data["notIncluded"] as string[] | undefined) ?? [];
-      if (notIncluded.length) console.log(`  Not in the plan, so not moved: ${notIncluded.join(", ")}`);
+      if (notIncluded.length) console.log(`  Rows not in the plan, so not moved: ${notIncluded.join(", ")}`);
+      const notIncludedJobs = (data["notIncludedJobs"] as string[] | undefined) ?? [];
+      if (notIncludedJobs.length) console.log(`  Watchdog jobs not in the plan, so not retargeted: ${notIncludedJobs.join(", ")}`);
       for (const o of omitted) console.log(`  ${o.qitemId} (${o.state}): left out: ${o.reason}`);
       // An in-progress row gets no wake of its own: the move makes one pending row for the destination that lists them.
       const inProgress = outcomes.filter(o => o.outcome === "moved" && o.reconcile);

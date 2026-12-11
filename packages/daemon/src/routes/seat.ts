@@ -627,8 +627,8 @@ const setPermissionsHandler = async (c: Context) => {
 };
 seatRoutes.post("/set-permissions/:seatRef", setPermissionsHandler);
 
-// #4420 `rig seat move-work`: move a seat's open queue rows to a differently named seat on this daemon. A dry run reads
-// only; an apply needs the move id the CLI minted, and a retry with that id works on the accepted member list only.
+// #4420 `rig seat move-work`: move a seat's open queue rows and eligible recipient watchdog jobs to a differently named seat on this daemon.
+// A dry run reads only; an apply needs the move id the CLI minted, and a retry with that id works on the accepted manifest only.
 seatRoutes.post("/move-work", async (c) => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
   const actor = transportSenderSession(c) ?? (typeof body?.operator === "string" ? body.operator.trim() : undefined);
@@ -644,10 +644,10 @@ seatRoutes.post("/move-work", async (c) => {
   }
   const queueRepo = c.get("queueRepo" as never) as import("../domain/queue-repository.js").QueueRepository | undefined;
   if (!queueRepo) return c.json({ ok: false, code: "queue_unavailable", message: "the queue isn't available on this daemon" }, 503);
-  const plan = body.plan as { sourceNodeId?: unknown; destinationNodeId?: unknown; members?: unknown } | undefined;
+  const plan = body.plan as { sourceNodeId?: unknown; destinationNodeId?: unknown; members?: unknown; jobs?: unknown } | undefined;
   if (plan !== undefined && (typeof plan !== "object" || plan === null || typeof plan.sourceNodeId !== "string"
-    || typeof plan.destinationNodeId !== "string" || !Array.isArray(plan.members))) {
-    return c.json({ ok: false, code: "invalid_plan", message: "plan must be a dry run's sourceNodeId, destinationNodeId and members" }, 400);
+    || typeof plan.destinationNodeId !== "string" || !Array.isArray(plan.members) || (plan.jobs !== undefined && !Array.isArray(plan.jobs)))) {
+    return c.json({ ok: false, code: "invalid_plan", message: "plan must be a dry run's sourceNodeId, destinationNodeId, members, and optional jobs" }, 400);
   }
   const lifecycle = seatLifecycleService(c);
   const { SeatMoveWorkService } = await import("../domain/seat-move-work.js");

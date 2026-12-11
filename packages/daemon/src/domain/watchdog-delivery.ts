@@ -104,17 +104,45 @@ export function makeWatchdogDeliver(deps: {
     }
   };
 
-  const deliver: DeliveryFn = async ({ targetSession, message: originalMessage, continuityAction }, source) => {
+  const deliver: DeliveryFn = async (request, source) => {
+    let targetSession = request.targetSession;
+    const originalMessage = request.message;
+    const continuityAction = request.continuityAction;
+    const refreshTarget = request.refreshTarget ?? source.resolveTarget;
     let continuityActionCompleted = false;
+    // One attempt has one recipient (#4420). A move that changes it before any input ends the attempt with nothing
+    // written; the occurrence stays owed, and the next pass dispatches it to the new recipient through the whole path
+    // below (standby, queue-only, guards). Once input reached the seat, the attempt is that seat's and is never moved.
+    let recipientChanged = false;
+    const recipientMoved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientChanged: true,
+      error: "The reminder recipient changed before input; nothing was written, and the next pass delivers it to the current recipient.",
+      targetSession, continuityActionCompleted });
+    // An unresolved recipient (a draining seat) before any input is not a spent attempt: the receipt gives its claim back.
+    let recipientUnresolved = false;
+    const unresolved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientUnresolved: true,
+      error: "The current recipient could not be resolved.", targetSession });
+    /** true while the current recipient is still this attempt's; false once a move changed it; null when unresolved. */
+    const recipientCurrent = (): boolean | null => {
+      const currentTarget = refreshTarget?.();
+      if (currentTarget === null) { recipientUnresolved = true; return null; }
+      if (currentTarget && currentTarget !== targetSession) recipientChanged = true;
+      return !recipientChanged;
+    };
     try {
+      const initialTarget = refreshTarget?.();
+      if (initialTarget === null) return unresolved();
+      if (initialTarget) targetSession = initialTarget;
       const sharedReminder = source.members ? null : deps.resolveSharedParkReminder?.(source.jobId) ?? null;
+      // The queue-only writer names the row from main's occurrence id where the policy keeps one (#4420).
+      const queueSource = source.queueRowOccurrenceId ? { ...source, occurrenceId: source.queueRowOccurrenceId } : source;
       const message = sharedReminder ?? originalMessage;
       // The seat lease can delay input. Refuse a frozen payload only when the rows it can name left their park
       // for good (closed, or transferred away): a park that merely moved to another timer is live work, not a
-      // refusal, and the delivery still settles with its own transport outcome.
-      const notificationCurrent = () => (source.members ?? [source]).every(({ jobId }) =>
+      // refusal, and the delivery still settles with its own transport outcome. A changed recipient refuses it too.
+      const notificationCurrent = () => recipientCurrent() === true && (source.members ?? [source]).every(({ jobId }) =>
         deps.notificationCurrent?.(jobId) !== false && (deps.resolveSharedParkReminder?.(jobId) ?? null) === sharedReminder);
-      if (!notificationCurrent()) return { status: "failed", sent: false, inputPhase: "not_reached", error: "no longer current: park or transfer state changed" };
+      if (!notificationCurrent()) return recipientChanged ? recipientMoved()
+        : { status: "failed", sent: false, inputPhase: "not_reached", error: "no longer current: park or transfer state changed", targetSession };
       const checkTerminal = () => {
         if (source.policy === PARKED_OWNER_POLICY_NAME && deps.isTerminalSeat?.(targetSession))
           throw new DeliveryGuardError("terminal_seat", "A terminal seat cannot consume an automated parked-owner reminder; route its obligation to an agent seat. No input was written.");
@@ -125,7 +153,10 @@ export function makeWatchdogDeliver(deps: {
         continuityActionCompleted = true;
       }
       if (deps.isQueueOnlySeat?.(targetSession) && deps.createQueueRow) {
-        return { ...await queueOnly(targetSession, message, continuityAction !== undefined, source), continuityActionCompleted };
+        const current = recipientCurrent();
+        if (current === null) return unresolved();
+        if (!current) return recipientMoved();
+        return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource), continuityActionCompleted, targetSession };
       }
       if (source.policy === "periodic-reminder") {
         const owed = () => source.parkedRows
@@ -133,29 +164,57 @@ export function makeWatchdogDeliver(deps: {
           : (deps.resolveParkedRows?.({ jobId: source.jobId, targetSession }).length ?? 0) > 0;
         const starting = deps.wakeStandby?.(targetSession, owed);
         if (starting) {
-          if (!await starting) return { status: "failed", sent: false, inputPhase: "not_reached", error: "Standby resume was not confirmed." };
-          if (!owed()) return { status: "failed", sent: false, inputPhase: "not_reached", error: "The park wake is no longer owed." };
+          const resumed = await starting;
+          // A move during the standby wait leaves the wake owed at its new recipient, not unconfirmed here.
+          const current = recipientCurrent();
+          if (current === null) return unresolved();
+          if (!current) return recipientMoved();
+          if (!resumed) return { status: "failed", sent: false, inputPhase: "not_reached", error: "Standby resume was not confirmed.", targetSession };
+          if (!owed()) return { status: "failed", sent: false, inputPhase: "not_reached", error: "The park wake is no longer owed.", targetSession };
         }
       }
-      const warning = deps.outbox && source.policy === "periodic-reminder" ? "" : "Delivery may repeat after an unconfirmed attempt.\n";
+      const current = recipientCurrent();
+      if (current === null) return unresolved();
+      if (!current) return recipientMoved();
+      if (deps.isQueueOnlySeat?.(targetSession) && deps.createQueueRow) {
+        return { ...await queueOnly(targetSession, message, continuityAction !== undefined, queueSource), continuityActionCompleted, targetSession };
+      }
+      // A receipt-tracked send never replays uncertain input, so only an untracked one can repeat.
+      const tracked = source.policy === "periodic-reminder" || source.policy === "artifact-pool-ready" || source.policy === "edge-artifact-required";
+      const warning = deps.outbox && tracked ? "" : "Delivery may repeat after an unconfirmed attempt.\n";
       const payload = formatWatchdogDeliveryMessage(source, warning + message);
+      checkTerminal();
       // SessionTransport still owns recipient, approval and draft protection. Only an occurrence admitted by the
       // outer receipt check reaches this current input request, including when several reminders share it.
-      const beforeWrite = source.policy === PARKED_OWNER_POLICY_NAME && (deps.hasPendingPostCompactStage || deps.isTerminalSeat) ? () => {
+      // SessionTransport calls beforeWrite before the paste and again before Enter: the recipient is checked only until
+      // the paste, so text already in a seat's composer is submitted there and accounted to it.
+      let inputPasted = false;
+      const parkedOwnerGuard = source.policy === PARKED_OWNER_POLICY_NAME && (deps.hasPendingPostCompactStage || deps.isTerminalSeat);
+      const beforeWrite = refreshTarget || parkedOwnerGuard ? () => {
+        // Its own code: the `draft_` prefix makes the transport report no input, and, unlike `draft_input_changed`, the
+        // seat's draft-aware delivery doesn't keep the refused send as a message held for the old seat.
+        if (!inputPasted && recipientCurrent() !== true) {
+          throw new DeliveryGuardError("draft_recipient_changed", "The reminder recipient changed or could not be resolved before input; no text was written.");
+        }
+        if (!parkedOwnerGuard) return;
         checkTerminal();
         if (deps.hasPendingPostCompactStage?.(targetSession)) throw new DeliveryGuardError("managed_compaction_pending", PARKED_OWNER_COMPACTION_PENDING);
       } : undefined;
       const result = await deps.sessionTransport.send(targetSession, payload,
         // Typed, never queued for a seat's hook bridge: the watchdog's receipts and accounting read only a typed outcome,
         // so a queued reminder would read delivered before anything took it (#3270).
-        { actorSession: "watchdog@system", openrigNotice: true, auditPointer: source.jobId, noHookBridge: true, notificationCurrent, ...(beforeWrite ? { beforeWrite } : {}) });
+        { actorSession: "watchdog@system", openrigNotice: true, auditPointer: source.jobId, noHookBridge: true, notificationCurrent,
+          ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
+      if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
+        return recipientChanged ? recipientMoved() : unresolved();
+      }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.
-      if (result.outcome === "retained") return { status: "retained", outboxIds: result.outboxIds, continuityActionCompleted, fact,
+      if (result.outcome === "retained") return { status: "retained", outboxIds: result.outboxIds, continuityActionCompleted, fact, targetSession,
         ...(result.reason ? { transportReason: result.reason } : {}) };
       return result.ok
-        ? { status: "ok", continuityActionCompleted, fact, ...(sharedReminder === null ? {} : { sentMessage: message }) }
-        : { status: "failed", fact, error: result.error, sent: result.sent, ...(result.reason ? { transportReason: result.reason } : {}),
+        ? { status: "ok", continuityActionCompleted, fact, targetSession, ...(sharedReminder === null ? {} : { sentMessage: message }) }
+        : { status: "failed", fact, targetSession, error: result.error, sent: result.sent, ...(result.reason ? { transportReason: result.reason } : {}),
           ...(result.inputPhase ? { inputPhase: result.inputPhase } : {}),
           ...(result.sent === false && result.inputPhase === "not_reached" && result.noInputCode ? { code: result.noInputCode } : {}), continuityActionCompleted };
     } catch (err) {
@@ -167,6 +226,7 @@ export function makeWatchdogDeliver(deps: {
         ...(code ? { code, inputPhase: "not_reached" as const } : {}),
         error: err instanceof Error ? err.message : String(err),
         continuityActionCompleted,
+        targetSession,
       };
     }
   };

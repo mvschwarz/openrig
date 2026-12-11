@@ -19,6 +19,7 @@ import { QueueRepository, canonicalJson, defaultParkWakeMessage, seatMoveMemberC
 import { parseWatchdogSpec, watchdogJobTarget } from "../src/domain/watchdog-policy-engine.js";
 import { periodicReminderPolicy } from "../src/domain/policies/periodic-reminder.js";
 import { seatMoveRequestReasonSchema } from "../src/db/migrations/213_seat_move_request_reason.js";
+import { retuneQueueWait } from "../src/domain/queue-wait-backoff.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
@@ -167,7 +168,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     const second = await create(); claim(second);
     const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
     if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
-    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
     db.exec(`CREATE TRIGGER fail_strict BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${second}'
       BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
     expect(() => apply("move-strict-retry", { plan, strict: true })).toThrow("injected failure");
@@ -180,21 +181,23 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
 
   it("a strict retry also checks the rows the plan skips: one that changed moves nothing", async () => {
     const job = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: "${SOURCE}"\nmessage: "look"\n`,
-      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: "daemon@kernel" });
     const skipped = await create();
     queue.update({ qitemId: skipped, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
     const peer = await create();
     const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
     if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
     expect(preview.members.find((m) => m.qitemId === skipped)?.action.kind).toBe("skip");
-    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
     db.exec(`CREATE TRIGGER fail_peer BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${peer}'
       BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
     expect(() => apply("move-strict-skip", { plan, strict: true })).toThrow("injected failure");
     db.exec("DROP TRIGGER fail_peer");
     queue.update({ qitemId: skipped, actorSession: SOURCE, state: "done", closureReason: "no-follow-on" } as never);
 
-    expect(apply("move-strict-skip", { plan, strict: true })).toMatchObject({ ok: false, code: "plan_changed", drift: [{ qitemId: skipped }] });
+    const refused = apply("move-strict-skip", { plan, strict: true });
+    expect(refused).toMatchObject({ ok: false, code: "plan_changed" });
+    expect((refused as { drift: Array<{ qitemId?: string; jobId?: string }> }).drift).toEqual(expect.arrayContaining([{ qitemId: skipped, change: "the row is gone or no longer open" }]));
     expect(row(peer).destination_session).toBe(SOURCE);
   });
 
@@ -207,7 +210,8 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
       if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
       expect(preview.members[0]!.action).toMatchObject({ kind: "move", wake: "rearm_one_shot" });
-      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members,
+        jobs: preview.jobs };
       const before = jobs.getById(ref)!;
       db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
         .run(before.specYaml.replace(/message: .*/, 'message: "edited after the preview"'), ref);
@@ -219,6 +223,8 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     it("strict: the apply reports the changed action and moves nothing", async () => {
       const { parked, ref, plan } = await parkedWithPlan();
       const jobsBefore = count("watchdog_jobs");
+      // The timer is also listed as a job that stays with its row (queue-controlled): a job that stays is no drift, so the
+      // edit is reported once, as the row's.
       expect(apply("move-spec-edited-strict", { plan, strict: true }))
         .toMatchObject({ ok: false, code: "plan_changed", drift: [{ qitemId: parked, change: "planned action changed" }] });
       expect(row(parked).destination_session).toBe(SOURCE);
@@ -246,7 +252,8 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
         BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
       const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
       if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
-      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members,
+        jobs: preview.jobs };
       expect(() => apply("move-spec-retry", { plan, strict: true })).toThrow("injected failure");
       db.exec("DROP TRIGGER fail_peer_spec");
       db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
@@ -718,6 +725,30 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       expect(errors).toEqual([]);
     });
 
+    // A row a transfer relinquished is another host's: an operator's reminder job attached to it (and to a local row, or to
+    // nothing else) isn't held at the source by it.
+    it.each([{ withLocalRow: true }, { withLocalRow: false }])("a reminder job attached to a transferred row moves with its local rows (local row: $withLocalRow)", async ({ withLocalRow }) => {
+      const job = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: "${SOURCE}"\nmessage: look\n`,
+        targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+      const gone = await create();
+      const local = withLocalRow ? await create() : null;
+      for (const id of [gone, ...(local ? [local] : [])]) {
+        queue.update({ qitemId: id, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+      }
+      transfer(gone);
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "preview", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      expect(preview.jobs.find((candidate) => candidate.jobId === job.jobId)).toMatchObject({ attachments: local ? [local] : [], action: { kind: "move" } });
+
+      const result = apply("move-fenced-attached");
+
+      if (!result.ok || result.dryRun) throw new Error("move refused");
+      expect(result.jobOutcomes.find((o) => o.jobId === job.jobId)).toMatchObject({ outcome: "moved", targetSession: DEST });
+      if (local) expect(result.outcomes.find((o) => o.qitemId === local)).toMatchObject({ outcome: "moved" });
+      expect(jobs.getById(job.jobId)!.targetSession).toBe(DEST);
+      expect(row(gone).destination_session).toBe(SOURCE);
+    });
+
     it("case 3: when only a transferred row is left on the timer, the source's failed wake is retired with the move", async () => {
       const { owner, ref, attached: [gone] } = await shared(1);
       const deliver = withWatchdogReceipts(async () => ({ status: "failed", sent: false, inputPhase: "not_reached" }) as never,
@@ -971,7 +1002,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     const second = await create();
     const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
     if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
-    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
     db.exec(`CREATE TRIGGER fail_reroute BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${second}' AND NEW.destination_session = '${DEST}'
       BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
     expect(() => apply("move-strict-rerouted", { plan, strict: true })).toThrow("injected failure");
@@ -987,7 +1018,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     const parked = await create(); park(parked, { blockedOn: upstream });
     const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
     if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
-    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
 
     apply("move-blocker", { plan });
 
@@ -1041,7 +1072,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
   it.each([
     { deliveryStatus: "ok", wake: "one_shot_used" },
     { deliveryStatus: null, wake: "one_shot_uncertain" },
-  ])("a fired one-shot with delivery $deliveryStatus moves as $wake, and nothing replaces it", async ({ deliveryStatus, wake }) => {
+  ])("plans a fired one-shot with delivery $deliveryStatus as $wake", async ({ deliveryStatus, wake }) => {
     const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
     const ref = (queue.getParkWakeStatus(parked) as { ref: string }).ref;
     const lastTransition = (db.prepare("SELECT MAX(transition_id) AS id FROM queue_transitions").get() as { id: number }).id;
@@ -1257,18 +1288,478 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(queue.getParkWakeStatus(parked)).toMatchObject({ ref: wait, live: true });
   });
 
-  it("a row whose wake is an attached watchdog job is skipped with the reason (jobs move in a later version)", async () => {
+  it("moves an eligible attached watchdog job once its only live row attachment moves", async () => {
     const job = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: "${SOURCE}"\nmessage: "look"\n`,
       targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const lastEvaluationAt = new Date().toISOString();
+    jobs.recordEvaluation(job.jobId, lastEvaluationAt, true);
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES ('watchdog-occurrence-old', 'watchdog@system', ?, 'last reminder', ?, 'delivered', ?)`).run(SOURCE, job.jobId, lastEvaluationAt);
     const parked = await create();
-    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+    const second = await create();
+    for (const qitemId of [parked, second]) {
+      queue.update({ qitemId, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+    }
 
     const result = apply("move-attached");
 
     if (!result.ok || result.dryRun) throw new Error("move refused");
-    expect(result.outcomes.find((o) => o.qitemId === parked)).toMatchObject({ outcome: "skipped" });
-    expect(row(parked).destination_session).toBe(SOURCE);
-    expect(jobs.getById(job.jobId)!.targetSession).toBe(SOURCE);
+    expect(result.outcomes.filter((o) => [parked, second].includes(o.qitemId)).map((o) => [o.qitemId, o.outcome, o.wake])).toEqual(expect.arrayContaining([
+      [parked, "moved", "watchdog_follows"], [second, "moved", "watchdog_follows"],
+    ]));
+    expect(result.jobOutcomes).toEqual([expect.objectContaining({ jobId: job.jobId, outcome: "moved", targetSession: DEST,
+      lastOccurrence: { status: "delivered", targetSession: SOURCE, occurrenceId: "old" } })]);
+    expect([parked, second].map((id) => row(id).destination_session)).toEqual([DEST, DEST]);
+    expect(jobs.getById(job.jobId)!).toMatchObject({ targetSession: DEST, lastEvaluationAt, lastFireAt: lastEvaluationAt });
+  });
+
+  it("keeps row and watchdog outcomes distinct when their stored member ids collide, including on retry", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: collision\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const collidingRow = `watchdog:${job.jobId}`;
+    await queue.create({ qitemId: collidingRow, sourceSession: SENDER, destinationSession: SOURCE, body: "row", nudge: false } as never);
+    queue.update({ qitemId: collidingRow, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: keep all attached work", wakeWatchdogId: job.jobId } as never);
+
+    const first = apply("move-colliding-outcomes");
+    if (!first.ok || first.dryRun) throw new Error("move refused");
+    const firstRowTarget = row(collidingRow).destination_session;
+    const retry = apply("move-colliding-outcomes");
+    if (!retry.ok || retry.dryRun) throw new Error("retry refused");
+
+    expect({ firstRow: first.outcomes.find(outcome => outcome.qitemId === collidingRow), firstRowTarget,
+      retryRow: retry.outcomes.find(outcome => outcome.qitemId === collidingRow), retryTarget: row(collidingRow).destination_session,
+      job: retry.jobOutcomes.find(outcome => outcome.jobId === job.jobId)?.outcome }).toEqual({
+      firstRow: expect.objectContaining({ qitemId: collidingRow, outcome: "moved" }), firstRowTarget: DEST,
+      retryRow: expect.objectContaining({ qitemId: collidingRow, outcome: "moved", alreadyRecorded: true }), retryTarget: DEST,
+      job: "moved",
+    });
+  });
+
+  it.each([["qitem-a", "row:qitem-a"], ["row:qitem-a", "qitem-a"]] as const)(
+    "a strict move of prefix-related row IDs in the order %s then %s moves both, each with its own outcome", async (firstId, secondId) => {
+      for (const qitemId of [firstId, secondId]) {
+        await queue.create({ qitemId, sourceSession: SENDER, destinationSession: SOURCE, body: qitemId, nudge: false } as never);
+      }
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      const byId = new Map(preview.members.map(member => [member.qitemId, member]));
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId,
+        members: [byId.get(firstId)!, byId.get(secondId)!], jobs: [] };
+      const moveId = `move-prefix-fresh-${firstId.startsWith("row:") ? "prefix-first" : "plain-first"}`;
+
+      const moved = apply(moveId, { plan, strict: true });
+      if (!moved.ok || moved.dryRun) throw new Error("move refused");
+      expect(moved.outcomes.map(outcome => [outcome.qitemId, outcome.outcome])).toEqual([[firstId, "moved"], [secondId, "moved"]]);
+      expect([firstId, secondId].map(id => row(id).destination_session)).toEqual([DEST, DEST]);
+      const retry = apply(moveId, { plan, strict: true });
+      if (!retry.ok || retry.dryRun) throw new Error("retry refused");
+      expect(retry.outcomes.map(outcome => [outcome.qitemId, outcome.outcome, outcome.alreadyRecorded ?? false])).toEqual([
+        [firstId, "moved", true], [secondId, "moved", true],
+      ]);
+    });
+
+  it.each([["qitem-a", "row:qitem-a"], ["row:qitem-a", "qitem-a"]] as const)(
+    "does not share a legacy outcome between prefix-related row IDs when the accepted order is %s then %s", async (firstId, secondId) => {
+      const createId = async (qitemId: string) => (await queue.create({ qitemId, sourceSession: SENDER, destinationSession: SOURCE,
+        body: qitemId, nudge: false } as never)).qitemId;
+      const ids = [await createId("qitem-a"), await createId("row:qitem-a")];
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      const byId = new Map(preview.members.map(member => [member.qitemId, member]));
+      const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId,
+        members: [byId.get(firstId)!, byId.get(secondId)!], jobs: [] };
+      const moveId = `move-row-prefix-${firstId.startsWith("row:") ? "prefix-first" : "plain-first"}`;
+      // The move records its accepted request and manifest; its member transaction is cut off before it commits.
+      db.exec(`CREATE TRIGGER fail_prefix_rows BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id IN ('qitem-a', 'row:qitem-a')
+        BEGIN SELECT RAISE(ABORT, 'interrupted member transaction'); END`);
+      expect(() => apply(moveId, { plan })).toThrow("interrupted member transaction");
+      db.exec("DROP TRIGGER fail_prefix_rows");
+      // A build before jobs could move recorded the first row's outcome under the row's own id.
+      db.prepare("UPDATE queue_items SET destination_session = ? WHERE qitem_id = ?").run(DEST, firstId);
+      db.prepare(`INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at)
+        VALUES (?, ?, 'moved', ?, ?)`).run(moveId, firstId, JSON.stringify({ qitemId: firstId, outcome: "moved", state: "pending" }), new Date().toISOString());
+
+      const retry = apply(moveId, { plan });
+      if (!retry.ok || retry.dryRun) throw new Error("retry refused");
+      expect(retry.outcomes.map(outcome => [outcome.qitemId, outcome.outcome, outcome.alreadyRecorded ?? false])).toEqual([
+        [firstId, "moved", true], [secondId, "moved", false],
+      ]);
+      expect(ids.map(id => row(id).destination_session)).toEqual([DEST, DEST]);
+      const again = apply(moveId, { plan });
+      if (!again.ok || again.dryRun) throw new Error("second retry refused");
+      expect(again.outcomes.map(outcome => [outcome.qitemId, outcome.outcome, outcome.alreadyRecorded ?? false])).toEqual([
+        [firstId, "moved", true], [secondId, "moved", true],
+      ]);
+    });
+
+  it("moved jobs survive source retirement and dispatch to the destination; destination retirement keeps its existing registrant rule", async () => {
+    const overdue = new Date(Date.now() - 120_000).toISOString();
+    const thirdRegistered = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: follow role\n`,
+      targetSession: SOURCE, intervalSeconds: 60, registeredBySession: SOURCE });
+    const destinationRegistered = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: destination registrant\n`,
+      targetSession: SOURCE, intervalSeconds: 60, registeredBySession: DEST });
+    jobs.recordEvaluation(thirdRegistered.jobId, overdue, false);
+    jobs.recordEvaluation(destinationRegistered.jobId, overdue, false);
+
+    const result = apply("move-job-retirement");
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.map((outcome) => [outcome.jobId, outcome.outcome])).toEqual(expect.arrayContaining([
+      [thirdRegistered.jobId, "moved"], [destinationRegistered.jobId, "moved"],
+    ]));
+    swap(SOURCE);
+    expect(jobs.getById(thirdRegistered.jobId)?.state).toBe("active");
+    expect(jobs.getById(destinationRegistered.jobId)?.state).toBe("active");
+    swap(DEST);
+    expect(jobs.getById(thirdRegistered.jobId)?.state).toBe("active");
+    expect(jobs.getById(destinationRegistered.jobId)?.state).toBe("stopped");
+
+    const deliveryTargets: string[] = [];
+    const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus: new EventBus(db),
+      deliver: async (request) => { deliveryTargets.push(request.targetSession); return { status: "ok" }; } });
+    const scheduler = new WatchdogScheduler({ jobsRepo: jobs, policyEngine: engine, now: () => new Date() });
+    await scheduler.runTickNow();
+    expect(deliveryTargets).toContain(DEST);
+    expect(deliveryTargets).not.toContain(SOURCE);
+  });
+
+  it("reports the last artifact-policy occurrence from engine history", async () => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${SOURCE} }\nmessage: artifact\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    new WatchdogHistoryLog(db).record({ jobId: job.jobId, evaluatedAt: new Date().toISOString(), outcome: "sent",
+      deliveryTargetSession: SOURCE, deliveryStatus: "ok", deliveryMessage: "artifact ready" });
+
+    const result = apply("move-artifact-history");
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "moved",
+      lastOccurrence: { status: "delivered", targetSession: SOURCE } });
+    expect(jobs.getById(job.jobId)?.targetSession).toBe(DEST);
+  });
+
+  it("uses insertion order to identify the latest outbox occurrence when dispatch timestamps tie", () => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${SOURCE} }\ncontext: { pools: [{ path: /tmp/artifacts }] }\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const timestamp = "2026-12-05T12:00:00.000Z";
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES ('watchdog-occurrence-zzz-old', 'watchdog@system', ?, 'old', ?, 'delivered', ?)`).run(SOURCE, job.jobId, timestamp);
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES ('watchdog-occurrence-aaa-new', 'watchdog@system', ?, 'new', ?, 'sending', ?)`).run(SOURCE, job.jobId, timestamp);
+
+    const result = apply("move-artifact-tie");
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find(outcome => outcome.jobId === job.jobId)?.lastOccurrence).toMatchObject({
+      status: "indeterminate", occurrenceId: "aaa-new", targetSession: SOURCE,
+    });
+  });
+
+  it("resolves YAML aliases before retargeting so an artifact pool path remains unchanged", async () => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `target: &recipient ${SOURCE}\ncontext:\n  pools:\n    - path: *recipient\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+
+    const result = apply("move-aliased-target");
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    const stored = parseYaml(jobs.getById(job.jobId)!.specYaml) as { target: string; context: { pools: Array<{ path: string }> } };
+    expect(stored.target).toBe(DEST);
+    expect(stored.context.pools[0]?.path).toBe(SOURCE);
+  });
+
+  it.each([false, true])("reports a newer artifact sending receipt as indeterminate even with older history (olderHistory=%s)", (olderHistory) => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${SOURCE} }\ncontext: { pools: [{ path: /tmp/artifacts }] }\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    if (olderHistory) new WatchdogHistoryLog(db).record({ jobId: job.jobId, evaluatedAt: "2026-01-01T00:00:00.000Z", outcome: "sent",
+      deliveryTargetSession: SOURCE, deliveryStatus: "ok", deliveryMessage: "older artifact" });
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES ('watchdog-occurrence-artifact-inflight', 'watchdog@system', ?, 'new artifact', ?, 'sending', ?)`).run(SOURCE, job.jobId, new Date().toISOString());
+
+    const result = apply(`move-artifact-inflight-${olderHistory}`);
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find(outcome => outcome.jobId === job.jobId)?.lastOccurrence).toMatchObject({
+      status: "indeterminate", targetSession: SOURCE, occurrenceId: "artifact-inflight",
+    });
+  });
+
+  it.each([
+    { tracked: false, status: "delivered", occurrenceId: undefined },
+    { tracked: true, status: "retained", occurrenceId: "artifact-older" },
+  ])("an artifact queue row made later at a queue-only seat (tracked by a receipt: $tracked) is the last occurrence when no receipt records it", ({ tracked, status, occurrenceId }) => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${SOURCE} }\ncontext: { pools: [{ path: /tmp/artifacts }] }\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES ('watchdog-occurrence-artifact-older', 'watchdog@system', ?, 'older artifact', ?, 'retained', '2026-01-01T00:00:00.000Z')`).run(SOURCE, job.jobId);
+    new WatchdogHistoryLog(db).record({ jobId: job.jobId, evaluatedAt: "2026-01-02T00:00:00.000Z", outcome: "sent",
+      deliveryTargetSession: SOURCE, deliveryStatus: "queued_as_row", deliveryMessage: "newer artifact",
+      evaluationNotes: tracked ? { outboxIds: ["watchdog-occurrence-artifact-older"] } : { queuedQitemId: "qitem-watchdog-artifact-newer" } });
+
+    const result = apply(`move-artifact-queue-only-${tracked}`);
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    const last = result.jobOutcomes.find(outcome => outcome.jobId === job.jobId)?.lastOccurrence;
+    expect(last).toMatchObject({ status, targetSession: SOURCE });
+    expect(last?.occurrenceId).toBe(occurrenceId);
+  });
+
+  // The maintainer's review of #4707, point 4: a moved job not yet due reports the scheduler's own due time, and a time
+  // that can't be shown as a date leaves it out instead of stopping the move. Registration refuses such an interval
+  // now; a job stored before that check can still hold one, so the case writes it to the row directly.
+  it.each([
+    { name: "a reminder scanned more often than its interval", policy: "periodic-reminder", intervalSeconds: 600, scanIntervalSeconds: 60, evaluated: true, dueAfterMs: 60_000 },
+    { name: "an artifact job never evaluated, due at once", policy: "artifact-pool-ready", intervalSeconds: 600, scanIntervalSeconds: null, evaluated: false, dueAfterMs: null },
+    { name: "a stored reminder whose interval runs past the last date", policy: "periodic-reminder", intervalSeconds: 600, storedIntervalSeconds: 9_000_000_000_000, scanIntervalSeconds: null, evaluated: true, dueAfterMs: null },
+  ] as Array<{ name: string; policy: string; intervalSeconds: number; storedIntervalSeconds?: number; scanIntervalSeconds: number | null; evaluated: boolean; dueAfterMs: number | null }>)("a moved job not yet due reports when the scheduler next evaluates it: $name", ({ policy, intervalSeconds, storedIntervalSeconds, scanIntervalSeconds, evaluated, dueAfterMs }) => {
+    const specYaml = policy === "periodic-reminder" ? `target: { session: ${SOURCE} }\nmessage: due time\n`
+      : `target: { session: ${SOURCE} }\ncontext: { pools: [{ path: /tmp/artifacts }] }\n`;
+    const job = jobs.register({ policy, specYaml, targetSession: SOURCE, intervalSeconds, scanIntervalSeconds, registeredBySession: SOURCE });
+    if (storedIntervalSeconds !== undefined) db.prepare("UPDATE watchdog_jobs SET interval_seconds = ? WHERE job_id = ?").run(storedIntervalSeconds, job.jobId);
+    const evaluatedAt = "2026-12-10T09:00:00.000Z";
+    if (evaluated) jobs.recordEvaluation(job.jobId, evaluatedAt, false);
+    expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(evaluated ? evaluatedAt : null);
+
+    const result = apply(`move-due-${policy}-${storedIntervalSeconds ?? intervalSeconds}-${scanIntervalSeconds}`);
+
+    if (!result.ok || result.dryRun) throw new Error(`move refused: ${JSON.stringify(result)}`);
+    const outcome = result.jobOutcomes.find((o) => o.jobId === job.jobId)!;
+    expect(outcome).toMatchObject({ outcome: "moved", targetSession: DEST });
+    expect(outcome.lastOccurrence).toEqual({ status: "not_yet_due",
+      ...(dueAfterMs === null ? {} : { nextDueAt: new Date(Date.parse(evaluatedAt) + dueAfterMs).toISOString() }) });
+    expect(jobs.getById(job.jobId)!.targetSession).toBe(DEST);
+  });
+
+  it("rechecks fired recurring attachments at apply time and refuses to move their job when one row drifts", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: recurring\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const first = await create(), second = await create();
+    for (const qitemId of [first, second]) queue.update({ qitemId, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+    queue.recordWatchdogWakeAttempt(job.jobId, "ok");
+
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "preview", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const plannedJob = preview.jobs.find(candidate => candidate.jobId === job.jobId);
+    expect(plannedJob).toMatchObject({ action: { kind: "move" }, attachments: [first, second].sort() });
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
+    db.prepare("UPDATE queue_items SET blocked_on = 'external:changed' WHERE qitem_id = ?").run(second);
+
+    const result = apply("move-fired-attachment-drift", { plan });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find(outcome => outcome.jobId === job.jobId)).toMatchObject({ outcome: "skipped" });
+    expect([row(first).destination_session, row(second).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([SOURCE, SOURCE, SOURCE]);
+  });
+
+  it("leaves a source-row attachment on its third-seat recipient instead of retargeting it", async () => {
+    const third = "agent@rig-c";
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: external recipient\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SENDER });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x",
+      wakeWatchdogId: job.jobId } as never);
+    const current = jobs.getByIdOrThrow(job.jobId);
+    jobs.updateInPlace(job.jobId, `target: { session: ${third} }\nmessage: external recipient\n`, current.intervalSeconds, current.lastEvaluationAt);
+
+    const result = apply("move-third-recipient");
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find(outcome => outcome.jobId === job.jobId)).toMatchObject({ outcome: "skipped", reason: expect.stringContaining("does not follow the source seat") });
+    expect([row(parked).destination_session, jobs.getById(job.jobId)!.targetSession,
+      (parseYaml(jobs.getById(job.jobId)!.specYaml) as { target: { session: string } }).target.session]).toEqual([SOURCE, SOURCE, third]);
+  });
+
+  it("treats a same-target job spec edit as plan drift, skipping the job and its attached row", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: before\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "preview", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
+    db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?").run(`target: { session: ${SOURCE} }\nmessage: after\n`, job.jobId);
+
+    expect(apply("move-job-strict", { plan, strict: true })).toMatchObject({ ok: false, code: "plan_changed",
+      drift: expect.arrayContaining([{ jobId: job.jobId, change: "spec changed" }]) });
+    const lenient = apply("move-job-lenient", { plan });
+    if (!lenient.ok || lenient.dryRun) throw new Error("move refused");
+    expect(lenient.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "skipped", reason: expect.stringContaining("spec changed") });
+    expect(lenient.outcomes.find((outcome) => outcome.qitemId === parked)).toMatchObject({ outcome: "skipped", reason: expect.stringContaining("detach it from this row") });
+    expect([row(parked).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([SOURCE, SOURCE]);
+  });
+
+  // A job the plan keeps at the source stays whatever its owner does to it; only a job that would now move is a change.
+  const previewPlan = (): SeatMovePlan => {
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "preview", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    return { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
+  };
+
+  it("a strict apply moves a row whose repeating wait rewrote its own spec after the preview, and reports no drift for the wait", async () => {
+    const parked = await create(); park(parked, { wakeAfterSeconds: 600, wakeMaxSeconds: 3600, blockedOn: await create(SENDER) });
+    const wait = (queue.getParkWakeStatus(parked) as { ref: string }).ref;
+    const plan = previewPlan();
+    expect(plan.jobs?.find((candidate) => candidate.jobId === wait)?.action).toMatchObject({ kind: "skip", reason: expect.stringContaining("queue-controlled repeating wait") });
+    // A delivery: the wait retunes its stored spec itself.
+    db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?").run(retuneQueueWait(jobs.getById(wait)!.specYaml, 1200), wait);
+
+    const result = apply("move-wait-strict", { plan, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error(`move refused: ${JSON.stringify(result)}`);
+    expect(result.outcomes.find((o) => o.qitemId === parked)).toMatchObject({ outcome: "moved", wake: "repeating_wait_follows" });
+    expect(result.jobOutcomes.find((o) => o.jobId === wait)).toMatchObject({ outcome: "skipped" });
+    expect(row(parked).destination_session).toBe(DEST);
+  });
+
+  // `differs` is the job fact the change moves in a dry run: each case changes what its name says, and the job still stays.
+  it.each([
+    { name: "its spec changed", differs: "specHash" as const, change: (jobId: string) => db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
+      .run(`target: { session: ${SOURCE} }\nmessage: other\n`, jobId) },
+    // A row outside the move (an information-only row) attached to the job closes: the job's attachments change.
+    { name: "its attachments changed", differs: "attachments" as const, outsideRow: true,
+      change: (_jobId: string, outside?: string) => db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = ?").run(outside) },
+    { name: "its skip reason changed", differs: "action" as const, change: (jobId: string) => db.prepare("UPDATE watchdog_jobs SET registered_by_session = ? WHERE job_id = ?")
+      .run("daemon@kernel", jobId) },
+    { name: "it is gone", differs: null, change: (jobId: string) => db.prepare("DELETE FROM watchdog_jobs WHERE job_id = ?").run(jobId) },
+  ])("a strict apply reports no drift for a job the plan keeps at the source when $name", async ({ change, differs, outsideRow }) => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: kept\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: "external:ci" });
+    const pending = await create();
+    let outside: string | undefined;
+    if (outsideRow) {
+      outside = (await queue.create({ qitemId: "qitem-roster-ready-2123456789abcdef0123", sourceSession: "daemon@kernel",
+        destinationSession: SOURCE, body: "information only", nudge: false } as never)).qitemId;
+      queue.update({ qitemId: outside, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: z", wakeWatchdogId: job.jobId } as never);
+    }
+    const plan = previewPlan();
+    const planned = plan.jobs?.find((candidate) => candidate.jobId === job.jobId);
+    expect(planned?.action).toMatchObject({ kind: "skip", reason: expect.stringContaining("external job") });
+    if (outside) expect(planned?.attachments).toEqual([outside]);
+    change(job.jobId, outside);
+    // The change is real: the job's facts differ now (or it is gone), and it is still a job that stays.
+    const nowJob = previewPlan().jobs?.find((candidate) => candidate.jobId === job.jobId);
+    if (differs) {
+      expect(nowJob?.[differs]).not.toEqual(planned![differs]);
+      expect(nowJob?.action.kind).toBe("skip");
+    } else expect(nowJob).toBeUndefined();
+
+    const result = apply("move-kept-job-strict", { plan, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error(`move refused: ${JSON.stringify(result)}`);
+    expect(result.outcomes.find((o) => o.qitemId === pending)).toMatchObject({ outcome: "moved" });
+    expect(result.jobOutcomes.find((o) => o.jobId === job.jobId)).toMatchObject({ outcome: "skipped" });
+    expect(row(pending).destination_session).toBe(DEST);
+  });
+
+  it("a strict apply still refuses a job the plan keeps at the source when it would now move", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: kept\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: "external:ci" });
+    const pending = await create();
+    const plan = previewPlan();
+    db.prepare("UPDATE watchdog_jobs SET registered_by_session = ? WHERE job_id = ?").run(SOURCE, job.jobId);
+
+    expect(apply("move-kept-job-moves", { plan, strict: true })).toMatchObject({ ok: false, code: "plan_changed",
+      drift: [{ jobId: job.jobId, change: "eligibility changed" }] });
+    expect(row(pending).destination_session).toBe(SOURCE);
+  });
+
+  it("a strict apply with a plan that has no job list says so for a job it doesn't list", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: kept\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: "external:ci" });
+    await create();
+    const { jobs: _omitted, ...rowsOnly } = previewPlan();
+
+    expect(apply("move-no-job-list", { plan: rowsOnly, strict: true })).toMatchObject({ ok: false, code: "plan_changed",
+      drift: [{ jobId: job.jobId, change: "not in the plan (the preview had no job list)" }] });
+    // A plan that lists its jobs (even none) calls a job it doesn't list new.
+    const withList = previewPlan();
+    const late = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: late\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: "external:ci" });
+    expect(apply("move-job-list", { plan: withList, strict: true })).toMatchObject({ ok: false, code: "plan_changed",
+      drift: [{ jobId: late.jobId, change: "arrived since the preview" }] });
+  });
+
+  it("a shared watchdog job stays and every attached source row is skipped with a way forward", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: "${SOURCE}"\nmessage: shared\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const selected = await create();
+    const outside = (await queue.create({ qitemId: "qitem-roster-ready-0123456789abcdef0123", sourceSession: "daemon@kernel",
+      destinationSession: SOURCE, body: "information only", nudge: false } as never)).qitemId;
+    queue.update({ qitemId: selected, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+    queue.update({ qitemId: outside, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: y", wakeWatchdogId: job.jobId } as never);
+    queue.recordWatchdogWakeAttempt(job.jobId, "ok");
+
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "preview", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    expect(preview.jobs.find((candidate) => candidate.jobId === job.jobId)?.action).toMatchObject({ kind: "skip", reason: expect.stringContaining("shared with rows outside the move") });
+    expect(preview.members.find((member) => member.qitemId === selected)?.action).toMatchObject({ kind: "skip", reason: expect.stringContaining("detach it from this row") });
+
+    const result = apply("move-shared-job");
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes.find((outcome) => outcome.qitemId === selected)?.outcome).toBe("skipped");
+    expect(result.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "skipped", reason: expect.stringContaining("shared with rows outside the move") });
+    expect([row(selected).destination_session, row(outside).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([SOURCE, SOURCE, SOURCE]);
+  });
+
+  it("a shared conditional artifact job stays without creating a one-shot substitute or a wake", async () => {
+    const job = jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${SOURCE} }\ncontext: { pools: [] }\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const selected = await create();
+    const outside = (await queue.create({ qitemId: "qitem-roster-ready-1123456789abcdef0123", sourceSession: "daemon@kernel",
+      destinationSession: SOURCE, body: "information only", nudge: false } as never)).qitemId;
+    queue.update({ qitemId: selected, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+    queue.update({ qitemId: outside, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: y", wakeWatchdogId: job.jobId } as never);
+    queue.recordWatchdogWakeAttempt(job.jobId, "ok");
+    const jobsBefore = count("watchdog_jobs"), outboxBefore = count("outbox_entries");
+
+    const result = apply("move-shared-conditional");
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "skipped", reason: expect.stringContaining("shared with rows outside the move") });
+    expect(result.outcomes.find((outcome) => outcome.qitemId === selected)).toMatchObject({ outcome: "skipped", reason: expect.stringContaining("detach it from this row") });
+    expect([jobs.getById(job.jobId)!.targetSession, row(selected).destination_session]).toEqual([SOURCE, SOURCE]);
+    expect(count("watchdog_jobs")).toBe(jobsBefore);
+    expect(count("outbox_entries")).toBe(outboxBefore);
+  });
+
+  it("lists and leaves every non-recipient job class unchanged", async () => {
+    const excluded: Array<{ policy: string; reason: string; extra?: Record<string, unknown>; registeredBySession?: string; specYaml?: string }> = [
+      { policy: "context-usage-threshold", reason: "watches the seat", extra: { watchedFilePath: "/tmp/context.jsonl", thresholdBytes: 10 } },
+      { policy: "workflow-keepalive", reason: "recipient is computed" },
+      { policy: "periodic-reminder", reason: "daemon-managed", registeredBySession: "daemon@kernel" },
+      { policy: "parked-owner-consumer", reason: "rig-derived" },
+      // A continuity watch the daemon generated: registered by the daemon, with the materializer's marker and continuity mode.
+      { policy: "context-usage-threshold", reason: "rig-derived", registeredBySession: "daemon@kernel", extra: { watchedFilePath: "/tmp/context.jsonl", thresholdBytes: 10 },
+        specYaml: `policy: context-usage-threshold\ngenerated_by: continuity-policy-materializer\ncontinuity_mode: managed-compaction\ntarget:\n  session: ${SOURCE}\n` },
+      { policy: "periodic-reminder", reason: "external target", specYaml: "target: [invalid" },
+      { policy: "periodic-reminder", reason: "external job", registeredBySession: "external:ci" },
+      { policy: "periodic-reminder", reason: "queue-controlled", specYaml: JSON.stringify({ policy: "periodic-reminder", target: { session: SOURCE },
+        context: { queue_wait: { qitemId: "qitem-wait", blocker: null, initialSeconds: 60, maxSeconds: 600 } } }) },
+    ];
+    for (const [index, excludedJob] of excluded.entries()) {
+      const job = jobs.register({ policy: excludedJob.policy, specYaml: excludedJob.specYaml ?? `policy: ${excludedJob.policy}\ntarget:\n  session: "${SOURCE}"\n`,
+        targetSession: SOURCE, intervalSeconds: 600, registeredBySession: excludedJob.registeredBySession ?? SOURCE, ...excludedJob.extra });
+      const preview = service.run({ source: SOURCE, destination: DEST, reason: "preview", actor: "operator@rig-a", dryRun: true });
+      if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+      expect(preview.jobs.find((candidate) => candidate.jobId === job.jobId)?.action).toMatchObject({ kind: "skip", reason: expect.stringContaining(excludedJob.reason) });
+      const result = apply(`excluded-job-${index}`);
+      if (!result.ok || result.dryRun) throw new Error("move refused");
+      expect(result.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "skipped" });
+      expect(jobs.getById(job.jobId)!.targetSession).toBe(SOURCE);
+    }
+  });
+
+  // The maintainer's review of #4707, point 3: the materializer's marker in a reminder's text alone doesn't make it rig-owned.
+  it("a reminder an operator registered whose message quotes the continuity materializer's marker moves like any other", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: "${SOURCE}"\nmessage: "see generated_by: continuity-policy-materializer"\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    expect(job.specYaml).toContain("generated_by: continuity-policy-materializer");
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "preview", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    expect(preview.jobs.find((candidate) => candidate.jobId === job.jobId)?.action).toEqual({ kind: "move" });
+
+    const result = apply("move-quoted-marker");
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.jobOutcomes.find((outcome) => outcome.jobId === job.jobId)).toMatchObject({ outcome: "moved", targetSession: DEST });
+    expect(jobs.getById(job.jobId)!.targetSession).toBe(DEST);
   });
 
   it("a dry run lists each row with its facts and plan and writes nothing", async () => {
@@ -1288,18 +1779,24 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(row(pending).destination_session).toBe(SOURCE);
   });
 
-  it("an apply with a plan skips a row that changed since the preview, never adds new work, and --strict moves nothing", async () => {
+  it("an apply with a plan skips changed rows and never adds rows or watchdog jobs that arrived later", async () => {
     const steady = await create();
     const changing = await create(); park(changing);
     const preview = service.run({ source: SOURCE, destination: DEST, reason: "p", actor: "operator@rig-a", dryRun: true });
     if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
-    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
     queue.update({ qitemId: changing, actorSession: SOURCE, state: "blocked", blockedOn: "external:other", transitionNote: "continuation: y" } as never);
     const added = await create();
+    const lateJob = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: new\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SENDER });
 
     const strict = apply("move-strict", { plan, strict: true });
     expect(strict).toMatchObject({ ok: false, code: "plan_changed" });
-    expect((strict as { drift: Array<{ qitemId: string }> }).drift.map((d) => d.qitemId).sort()).toEqual([changing, added].sort());
+    const strictDrift = (strict as { drift: Array<{ qitemId?: string; jobId?: string; change: string }> }).drift;
+    expect(strictDrift).toEqual(expect.arrayContaining([
+      { qitemId: changing, change: "blocker changed" }, { qitemId: added, change: "arrived since the preview" },
+      { jobId: lateJob.jobId, change: "arrived since the preview" },
+    ]));
     expect(apply("move-swapped", { plan: { ...plan, destinationNodeId: plan.sourceNodeId } })).toMatchObject({ ok: false, code: "plan_seats_mismatch" });
     expect([steady, changing, added].map((id) => row(id).destination_session)).toEqual([SOURCE, SOURCE, SOURCE]);
 
@@ -1309,7 +1806,9 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(lenient.outcomes.find((o) => o.qitemId === changing)).toMatchObject({ outcome: "skipped" });
     expect(lenient.outcomes.find((o) => o.qitemId === changing)!.reason).toBe("changed since the preview: blocker changed");
     expect(lenient.notIncluded).toEqual([added]);
+    expect(lenient.notIncludedJobs).toEqual([lateJob.jobId]);
     expect([changing, added].map((id) => row(id).destination_session)).toEqual([SOURCE, SOURCE]);
+    expect(jobs.getById(lateJob.jobId)?.targetSession).toBe(SOURCE);
   });
 
   it("a failure while moving leaves nothing moved and no wake staged; the retry finishes the accepted rows and never moves new work", async () => {
@@ -1387,6 +1886,23 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       : { ok: true, seat: { nodeId: nodeOf.get(DEST)!, rigName: "rig-b", logicalId: "ops.lead", canonicalSessionName: DEST } } });
     expect(ambiguous.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", moveId: "move-done" }))
       .toMatchObject({ ok: true, retry: true, notice: { qitemId: first.notice!.qitemId, alreadyRecorded: true } });
+  });
+
+  it("a retry of a completed move that moved a job reads its recorded job outcome by the recorded seats after the source stops resolving", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: read back\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const pending = await create();
+    const first = apply("move-done-job");
+    if (!first.ok || first.dryRun) throw new Error("move refused");
+    expect(first.jobOutcomes).toEqual([expect.objectContaining({ jobId: job.jobId, outcome: "moved", targetSession: DEST })]);
+    nodeOf.delete(SOURCE);
+
+    const retry = apply("move-done-job");
+
+    expect(retry).toMatchObject({ ok: true, dryRun: false, retry: true, source: first.source, notIncludedJobs: [],
+      outcomes: [{ qitemId: pending, outcome: "moved", alreadyRecorded: true }],
+      jobOutcomes: [{ jobId: job.jobId, outcome: "moved", targetSession: DEST, alreadyRecorded: true }] });
+    expect(jobs.getById(job.jobId)!.targetSession).toBe(DEST);
   });
 
   it("a retry with a plan made before members had checks reads its move, finished or not; a first apply with it is refused", async () => {
@@ -1470,6 +1986,153 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
       .toMatchObject({ ok: false, code: "plan_seats_mismatch" });
   });
 
+  it("finishes an attached row on retry when its watchdog job was already recorded as moved", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: retry attached row\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const qitemId = await create();
+    queue.update({ qitemId, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x",
+      wakeWatchdogId: job.jobId } as never);
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId,
+      members: preview.members, jobs: preview.jobs };
+    const moveId = "move-job-first-retry-row";
+    // The move records its accepted request and manifest; its member transaction is cut off before it commits.
+    db.exec(`CREATE TRIGGER fail_attached_row BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${qitemId}'
+      BEGIN SELECT RAISE(ABORT, 'interrupted member transaction'); END`);
+    expect(() => apply(moveId, { plan })).toThrow("interrupted member transaction");
+    db.exec("DROP TRIGGER fail_attached_row");
+    // An earlier attempt moved the job alone, then stopped before the row.
+    expect(jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: SOURCE,
+      expectedSpecHash: createHash("sha256").update(job.specYaml).digest("hex"), destinationSession: DEST })).toBe(true);
+    db.prepare(`INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at)
+      VALUES (?, ?, 'moved', ?, ?)`).run(moveId, `watchdog:${job.jobId}`, JSON.stringify({ jobId: job.jobId, outcome: "moved", targetSession: DEST }), new Date().toISOString());
+
+    const retry = apply(moveId, { plan });
+
+    if (!retry.ok || retry.dryRun) throw new Error("move refused");
+    expect(retry.outcomes.find(outcome => outcome.qitemId === qitemId)).toMatchObject({ outcome: "moved" });
+    expect([row(qitemId).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([DEST, DEST]);
+  });
+
+  it("finishes the second attached row on retry when the job and the first row were already recorded as moved", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: retry two attached rows\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const [first, second] = [await create(), await create()];
+    for (const qitemId of [first, second]) {
+      queue.update({ qitemId, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x",
+        wakeWatchdogId: job.jobId } as never);
+    }
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId,
+      members: preview.members, jobs: preview.jobs };
+    expect(plan.jobs?.find(planned => planned.jobId === job.jobId)).toMatchObject({ action: { kind: "move" } });
+    const moveId = "move-job-first-row-retry-second";
+    db.exec(`CREATE TRIGGER fail_attached_rows BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id IN ('${first}', '${second}')
+      BEGIN SELECT RAISE(ABORT, 'interrupted member transaction'); END`);
+    expect(() => apply(moveId, { plan })).toThrow("interrupted member transaction");
+    db.exec("DROP TRIGGER fail_attached_rows");
+    // An earlier attempt moved the job and the first row, then stopped before the second.
+    expect(jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: SOURCE,
+      expectedSpecHash: createHash("sha256").update(job.specYaml).digest("hex"), destinationSession: DEST })).toBe(true);
+    db.prepare(`INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at)
+      VALUES (?, ?, 'moved', ?, ?)`).run(moveId, `watchdog:${job.jobId}`, JSON.stringify({ jobId: job.jobId, outcome: "moved", targetSession: DEST }), new Date().toISOString());
+    db.prepare("UPDATE queue_items SET destination_session = ? WHERE qitem_id = ?").run(DEST, first);
+    db.prepare(`INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at)
+      VALUES (?, ?, 'moved', ?, ?)`).run(moveId, `row:${first}`, JSON.stringify({ qitemId: first, outcome: "moved", state: "blocked" }), new Date().toISOString());
+
+    const retry = apply(moveId, { plan });
+
+    if (!retry.ok || retry.dryRun) throw new Error("move refused");
+    expect(retry.outcomes.find(outcome => outcome.qitemId === second)).toMatchObject({ outcome: "moved" });
+    expect([row(first).destination_session, row(second).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([DEST, DEST, DEST]);
+  });
+
+  it("a retry of a move accepted before jobs could move is the same request, with its plan or one with no jobs; its row outcomes recorded then count", async () => {
+    const [first, second] = [await create(), await create()];
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    // A dry run from before jobs could move gave no job list.
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members };
+    const moveId = "move-before-jobs";
+    db.exec(`CREATE TRIGGER fail_second_row BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${second}'
+      BEGIN SELECT RAISE(ABORT, 'interrupted member transaction'); END`);
+    expect(() => apply(moveId, { plan })).toThrow("interrupted member transaction");
+    db.exec("DROP TRIGGER fail_second_row");
+    // As that build recorded the move: a manifest with no job lists, and the first row's outcome under its own id.
+    db.prepare("UPDATE seat_move_attempts SET manifest_json = json_remove(manifest_json, '$.jobs', '$.notIncludedJobs') WHERE move_id = ?").run(moveId);
+    expect(JSON.parse((db.prepare("SELECT manifest_json FROM seat_move_attempts WHERE move_id = ?").get(moveId) as { manifest_json: string }).manifest_json))
+      .not.toHaveProperty("jobs");
+    queue.routeToFallback(first, DEST, "moved by the earlier attempt");
+    db.prepare(`INSERT INTO seat_move_outcomes (move_id, member_id, outcome, detail_json, recorded_at)
+      VALUES (?, ?, 'moved', ?, ?)`).run(moveId, first, JSON.stringify({ qitemId: first, outcome: "moved", state: "pending" }), new Date().toISOString());
+
+    expect(apply(moveId, { reason: "changed request", plan })).toMatchObject({ ok: false, code: "move_id_reused" });
+    expect(apply(moveId, { plan: { ...plan, jobs: [{ jobId: "job-x", policy: "periodic-reminder", targetSession: SOURCE, recipientSession: SOURCE,
+      specHash: "x", attachments: [], action: { kind: "move" } }] } })).toMatchObject({ ok: false, code: "move_id_reused" });
+    const retry = apply(moveId, { plan: { ...plan, jobs: [] } });
+
+    if (!retry.ok || retry.dryRun) throw new Error("retry refused");
+    expect(retry.retry).toBe(true);
+    expect(retry.outcomes).toHaveLength(2);
+    expect(retry.outcomes.find((o) => o.qitemId === first)).toMatchObject({ outcome: "moved", alreadyRecorded: true });
+    expect(retry.outcomes.find((o) => o.qitemId === second)).toMatchObject({ outcome: "moved" });
+    expect(retry.outcomes.find((o) => o.qitemId === second)).not.toHaveProperty("alreadyRecorded");
+    expect(retry.jobOutcomes).toEqual([]);
+    expect([first, second].map((id) => row(id).destination_session)).toEqual([DEST, DEST]);
+    const again = apply(moveId, { plan });
+    if (!again.ok || again.dryRun) throw new Error("retry refused");
+    expect(again.outcomes.map((o) => [o.qitemId, o.outcome, o.alreadyRecorded]).sort()).toEqual([[first, "moved", true], [second, "moved", true]].sort());
+  });
+
+  // The maintainer's review of #4707, point 2: the earlier version skipped a row an attached watchdog job wakes, in its own
+  // words. A strict move it accepted and that stopped before any row outcome was recorded is retried after the upgrade.
+  it("a strict retry of an unfinished move the earlier version accepted keeps its attached-watchdog skip while the row and wake are unchanged", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: earlier skip\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: "daemon@kernel" });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci", transitionNote: "continuation: x", wakeWatchdogId: job.jobId } as never);
+    const peer = await create();
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const nodes = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId };
+    const moveId = "move-earlier-strict";
+    db.exec(`CREATE TRIGGER fail_peer_earlier BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${peer}'
+      BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+    expect(() => apply(moveId, { plan: { ...nodes, members: preview.members, jobs: preview.jobs }, strict: true })).toThrow("injected failure");
+    db.exec("DROP TRIGGER fail_peer_earlier");
+    expect(count("seat_move_outcomes")).toBe(0);
+    // As the earlier version recorded it: its plan (no job list) with its own words for the skip, in the request's plan
+    // digest and in the manifest's members, and no job lists in the manifest.
+    const earlierReason = `attached watchdog job ${job.jobId} wakes this row; move or detach it first (moving jobs comes in a later version)`;
+    const earlier: SeatMovePlan = { ...nodes, members: preview.members.map((m) => m.qitemId === parked ? { ...m, action: { kind: "skip", reason: earlierReason } } : m) };
+    const recorded = earlier.members.map(({ check: _check, blockedOn: _blockedOn, ...m }) => m);
+    const attempt = db.prepare("SELECT request_json, manifest_json FROM seat_move_attempts WHERE move_id = ?").get(moveId) as { request_json: string; manifest_json: string };
+    const request = JSON.parse(attempt.request_json);
+    request.planDigest = createHash("sha256").update(canonicalJson(recorded)).digest("hex").slice(0, 32);
+    const { jobs: _jobs, notIncludedJobs: _notIncludedJobs, ...manifest } = JSON.parse(attempt.manifest_json);
+    db.prepare("UPDATE seat_move_attempts SET request_json = ?, manifest_json = ? WHERE move_id = ?")
+      .run(canonicalJson(request), JSON.stringify({ ...manifest, members: recorded }), moveId);
+
+    const result = apply(moveId, { plan: earlier, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error(`strict retry refused: ${JSON.stringify(result)}`);
+    expect(result.retry).toBe(true);
+    expect(result.outcomes.find((o) => o.qitemId === peer)).toMatchObject({ outcome: "moved" });
+    expect(result.outcomes.find((o) => o.qitemId === parked)).toMatchObject({ outcome: "skipped" });
+    expect([row(parked).destination_session, row(peer).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([SOURCE, DEST, SOURCE]);
+    // Only that version's words, for the job the row's watchdog wake names, and only while the row would still be skipped.
+    const plannedEarlier = earlier.members.find((m) => m.qitemId === parked)!;
+    const nowSkip = preview.members.find((m) => m.qitemId === parked)!;
+    expect(nowSkip.action).toMatchObject({ kind: "skip", reason: expect.stringContaining(`attached watchdog job ${job.jobId} stays`) });
+    expect(seatMoveMemberChange(plannedEarlier, nowSkip)).toBeNull();
+    expect(seatMoveMemberChange(plannedEarlier, { ...nowSkip, action: { kind: "move", wake: "watchdog_follows" } })).toBe("planned action changed");
+    expect(seatMoveMemberChange({ ...plannedEarlier, action: { kind: "skip", reason: earlierReason.replace(job.jobId, "job-other") } }, nowSkip)).toBe("planned action changed");
+    const timerWake = { ...nowSkip.wake!, kind: "timer" };
+    expect(seatMoveMemberChange({ ...plannedEarlier, wake: timerWake }, { ...nowSkip, wake: timerWake })).toBe("planned action changed");
+  });
+
   it("refuses an unknown seat, an apply without a move id, and a malformed plan before recording it", async () => {
     expect(service.run({ source: SOURCE, destination: "nobody@rig-b", reason: "x", actor: "a", moveId: "m" })).toMatchObject({ ok: false, code: "seat_not_found" });
     expect(service.run({ source: SOURCE, destination: DEST, reason: "x", actor: "a" })).toMatchObject({ ok: false, code: "move_id_required" });
@@ -1487,6 +2150,34 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
   });
 
   // The maintainer's review of #4479, case 7.
+  it("a plan's watchdog job that isn't as the dry run gave it is refused whole before anything is recorded; the clean plan applies", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: check the plan\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const qitemId = await create();
+    const preview = service.run({ source: SOURCE, destination: DEST, reason: "role moved", actor: "operator@rig-a", dryRun: true });
+    if (!preview.ok || !preview.dryRun) throw new Error("not a dry run");
+    const planned = preview.jobs.find((j) => j.jobId === job.jobId)!;
+    expect(planned).toMatchObject({ action: { kind: "move" }, check: expect.any(String) });
+    const plan: SeatMovePlan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId, members: preview.members, jobs: preview.jobs };
+    const { check: _check, ...unchecked } = planned;
+    const bad: unknown[][] = [[{ ...planned, targetSession: DEST }], [unchecked], [{ ...planned, attachments: "none" }], [planned, planned],
+      [{ ...planned, action: { kind: "skip" } }]];
+    bad.forEach((badJobs, i) => {
+      expect(apply(`move-bad-job-${i}`, { plan: { ...plan, jobs: badJobs as never } })).toMatchObject({ ok: false, code: "invalid_plan" });
+    });
+    expect(count("seat_move_attempts")).toBe(0);
+    expect([row(qitemId).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([SOURCE, SOURCE]);
+
+    const applied = apply("move-clean-job-plan", { plan, strict: true });
+
+    if (!applied.ok || applied.dryRun) throw new Error("move refused");
+    expect(applied.jobOutcomes).toEqual([expect.objectContaining({ jobId: job.jobId, outcome: "moved", targetSession: DEST })]);
+    expect([row(qitemId).destination_session, jobs.getById(job.jobId)!.targetSession]).toEqual([DEST, DEST]);
+    const manifest = JSON.parse((db.prepare("SELECT manifest_json FROM seat_move_attempts WHERE move_id = 'move-clean-job-plan'").get() as { manifest_json: string }).manifest_json);
+    expect(manifest.jobs).toEqual([expect.objectContaining({ jobId: job.jobId })]);
+    expect(manifest.jobs[0]).not.toHaveProperty("check");
+  });
+
   it("a plan member that isn't as the dry run gave it is refused whole before anything is recorded; a clean preview, nulls included, applies", async () => {
     const pending = await create();
     const parked = await create(); park(parked, { wakeAfterSeconds: 1800 });
@@ -1710,6 +2401,7 @@ describe("#4420 upgrade from the public draft: a database that ran its migration
 describe("#4420 POST /api/seat/move-work: seats resolve through the seat inventory", () => {
   let db: Database.Database;
   let app: Hono;
+  let queueRepo: QueueRepository;
   beforeEach(() => {
     db = createFullTestDb();
     const rigs = new RigRepository(db);
@@ -1721,7 +2413,7 @@ describe("#4420 POST /api/seat/move-work: seats resolve through the seat invento
     }
     rigs.addNode(rigs.findRigsByName("rig-b")[0]!.id, "ops.unstarted", { runtime: "codex" });
     const bus = new EventBus(db);
-    const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });
+    queueRepo = new QueueRepository(db, bus, { validateRig: () => true });
     app = new Hono();
     app.use("*", async (c, next) => {
       const set = c.set.bind(c) as (key: string, value: unknown) => void;
@@ -1736,10 +2428,42 @@ describe("#4420 POST /api/seat/move-work: seats resolve through the seat invento
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operator: "operator@rig-a", ...body }),
   });
 
-  it("previews a move to a stopped seat in another rig, reports nothing to move for the same seat, and refuses an unknown seat and a missing move id", async () => {
+  it("rolls back an interrupted route apply and completes that same accepted plan on retry", async () => {
+    const makeRow = async () => (await queueRepo.create({ sourceSession: "operator@rig-a", destinationSession: SOURCE,
+      body: "route work", nudge: false } as never)).qitemId;
+    const first = await makeRow(), second = await makeRow();
+    queueRepo.claim({ qitemId: first, destinationSession: SOURCE });
+    queueRepo.claim({ qitemId: second, destinationSession: SOURCE });
+    const previewResponse = await post({ source: SOURCE, destination: DEST, reason: "route move", dryRun: true });
+    const preview = await previewResponse.json() as { source: { nodeId: string }; destination: { nodeId: string }; members: unknown[]; jobs: unknown[] };
+    const plan = { sourceNodeId: preview.source.nodeId, destinationNodeId: preview.destination.nodeId,
+      members: preview.members, jobs: preview.jobs };
+    db.exec(`CREATE TRIGGER fail_route_second BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${second}'
+      BEGIN SELECT RAISE(ABORT, 'route apply interrupted'); END`);
+    const interrupted = await post({ source: SOURCE, destination: DEST, reason: "route move", moveId: "route-move-retry", strict: true, plan });
+    expect(interrupted.status).toBe(500);
+    db.exec("DROP TRIGGER fail_route_second");
+    const unchanged = db.prepare("SELECT destination_session FROM queue_items WHERE qitem_id IN (?, ?) ORDER BY qitem_id").all(first, second) as Array<{ destination_session: string }>;
+    expect(unchanged.every(row => row.destination_session === SOURCE)).toBe(true);
+
+    const retry = await post({ source: SOURCE, destination: DEST, reason: "route move", moveId: "route-move-retry", strict: true, plan });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ ok: true, retry: true, outcomes: expect.arrayContaining([
+      expect.objectContaining({ qitemId: first, outcome: "moved" }), expect.objectContaining({ qitemId: second, outcome: "moved" }),
+    ]) });
+  });
+
+  it("previews a move to a stopped seat in another rig with job candidates, reports nothing to move for the same seat, and refuses an unknown seat, a missing move id and a malformed job plan", async () => {
+    const job = new WatchdogJobsRepository(db).register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: check\n`,
+      targetSession: SOURCE, intervalSeconds: 60, registeredBySession: SENDER });
     const preview = await post({ source: SOURCE, destination: DEST, dryRun: true });
     expect(preview.status).toBe(200);
-    expect(await preview.json()).toMatchObject({ ok: true, dryRun: true, source: { session: SOURCE }, destination: { session: DEST }, members: [] });
+    expect(await preview.json()).toMatchObject({ ok: true, dryRun: true, source: { session: SOURCE }, destination: { session: DEST }, members: [],
+      jobs: [expect.objectContaining({ jobId: job.jobId, policy: "periodic-reminder", action: { kind: "move" } })] });
+    const badPlan = await post({ source: SOURCE, destination: DEST, moveId: "bad-job-plan",
+      plan: { sourceNodeId: "source", destinationNodeId: "destination", members: [], jobs: "invalid" } });
+    expect(badPlan.status).toBe(400);
+    expect(await badPlan.json()).toMatchObject({ ok: false, code: "invalid_plan" });
     const unknown = await post({ source: SOURCE, destination: "nobody@rig-b", dryRun: true });
     expect(unknown.status).toBe(404);
     expect(await unknown.json()).toMatchObject({ ok: false, code: "seat_not_found" });
@@ -1885,6 +2609,20 @@ describe("#4420 POST /api/seat/move-work: each side's queue addresses belong to 
       expect(preview.members).toEqual([]);
       expect(applied.outcomes).toEqual([]);
       expect(queueRepo.getById(oldRow)).toMatchObject({ destinationSession: "p-a-b@team", state: "pending" });
+    });
+
+    // A reminder to the shared address has no claim to show whose it is: it stays, as such a row does.
+    it("N8: a reminder job whose recipient is the shared address stays, listed with the reason, in preview and apply alike", async () => {
+      await later({ logicalId: "p.a-b", physical: "local-pab" });
+      const job = jobs.register({ policy: "periodic-reminder", specYaml: "target: { session: p-a-b@team }\nmessage: check\n",
+        targetSession: "p-a-b@team", intervalSeconds: 600, registeredBySession: "lead@team" });
+      const { preview, applied } = await both("move-shared-job") as unknown as {
+        preview: { jobs: Array<{ jobId: string; action: { kind: string; reason?: string } }> };
+        applied: { jobOutcomes: Array<{ jobId: string; outcome: string; reason?: string }> } };
+      const reason = expect.stringMatching(/also derived by p\.a-b@team \(archived rig\); the job can't be shown to be this seat's/);
+      expect(preview.jobs).toEqual([expect.objectContaining({ jobId: job.jobId, action: { kind: "skip", reason } })]);
+      expect(applied.jobOutcomes).toEqual([expect.objectContaining({ jobId: job.jobId, outcome: "skipped", reason })]);
+      expect(jobs.getById(job.jobId)).toMatchObject({ targetSession: "p-a-b@team" });
     });
 
     // QA1 at e27413fb: a move accepted under the earlier selection (by address alone), unfinished; its retry must not take
