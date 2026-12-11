@@ -16,6 +16,8 @@ on:
       - scripts/npm-command.test.mjs
       - scripts/build-package.sh
       - scripts/run-package-build.mjs
+      - package.json
+      - package-lock.json
       - packages/cli/package.json
       - packages/cli/scripts/**
   workflow_dispatch:
