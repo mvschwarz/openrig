@@ -1496,10 +1496,10 @@ Examples:
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
         const name = `${s?.logicalId}@${s?.rigName}`;
         const listing = (env: Record<string, string>) => Object.keys(env).length === 0 ? "  (none)"
-          : Object.entries(env).map(([key, value]) => `  ${key}=${value}`).join("\n");
+          : Object.entries(env).map(([key, value]) => `  ${key}=${terminalJson(value)}`).join("\n");
         console.log(data["changed"] === false ? `Launch environment for ${name} already says that. No change recorded.` : `Launch environment for ${name} saved.`);
         console.log(`This seat's own env:\n${listing(data["saved"] as Record<string, string>)}`);
-        console.log(`Its next launch gets (with its rig's env:):\n${listing(data["nextLaunch"] as Record<string, string>)}`);
+        console.log(`Saved launch settings (merged with the rig's env; runtimes may override values):\n${listing(data["nextLaunch"] as Record<string, string>)}`);
         const rigDefaults = data["rigDefaults"] as string[] | undefined;
         if (rigDefaults?.length) console.log(`From the rig's env: now: ${rigDefaults.join(", ")}`);
         const running = data["running"] === "yes" ? "running now" : data["running"] === "no" ? "not running now" : `running state unknown (${String(data["runningDetail"] ?? "probe failed")})`;

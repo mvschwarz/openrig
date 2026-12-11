@@ -271,7 +271,8 @@ wait expires, check rig ps before deciding what to do next.
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
         if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
-          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:; to change one seat's for its next launch, restore or handover, run rig seat set-env <seat> KEY=VALUE --reason <text>.");
+          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
+            + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }

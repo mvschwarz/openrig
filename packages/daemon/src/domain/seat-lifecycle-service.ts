@@ -338,7 +338,7 @@ export type SetStatuslineThrottleResult =
   | SeatRefusal;
 
 /** #4273: the result of `rig seat set-env`. `from` and `saved` are the seat's own `env:`; `rig` is its rig's; `nextLaunch`
- *  is what its next managed launch, restore or handover gets from them (a one-off `rig up --env` aside). */
+ *  merges them for the next managed launch, restore or handover, before one-off or runtime-specific overrides. */
 export type SetEnvResult =
   | {
       ok: true; seat: SeatDescriptor; changed: boolean; from: SeatEnv; saved: SeatEnv; rig: SeatEnv; nextLaunch: SeatEnv;
@@ -1271,6 +1271,10 @@ export class SeatLifecycleService {
     const session = this.latestSession(nodeId);
     if (!session) return { state: "no", detail: "no session recorded" };
     if (TERMINAL_SESSION_STATUSES.has(session.status)) return { state: "no", detail: `latest session ${session.status}` };
+    const binding = this.sessionRegistry.getBindingForNode(nodeId);
+    if (seatProcessOwner(resolveSeatKind(binding?.attachmentType)) === "external") {
+      return { state: "unknown", detail: "the attached external process is not managed by OpenRig" };
+    }
     const probe = await this.probeLiveness(session.session_name, "running is reported as unknown");
     if ("code" in probe) return { state: "unknown", detail: probe.message };
     return probe.state === "present" ? { state: "yes" } : { state: "no", detail: "tmux session absent" };

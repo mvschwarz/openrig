@@ -533,6 +533,14 @@ describe("Up CLI", () => {
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
   });
 
+  it("directs a remote restore's --env recovery to the selected host", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "existing-rig", "--host", "runner", "--env", "DEBUG=1"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(logs.join("\n")).toContain('On host "runner", run rig seat set-env');
+  });
+
   it("up --env sends each KEY=VALUE as envOverride, splitting at the first equals sign", async () => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");

@@ -36,6 +36,14 @@ describe("SeatLifecycleService.setEnv", () => {
     return { node, sessionName };
   }
 
+  it("reports an externally attached seat's running state as unknown", async () => {
+    const { node, sessionName } = seat("dev.external");
+    new SessionRegistry(db).updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "external" });
+
+    expect(await service.setEnv({ seatRef: sessionName, assignments: ["MODE=demo"], unset: [], reason: "update" }))
+      .toMatchObject({ ok: true, running: "unknown" });
+  });
+
   it("merges into the seat's own env, keeps its other names, peers and rig, audits names only, and changes nothing twice", async () => {
     const { node, sessionName } = seat("dev.impl", { KEEP: "kept", WINDOW: "100000" });
     const peer = seat("dev.peer", { WINDOW: "100000" });
