@@ -191,8 +191,11 @@ process does not require.
   flag-like tokens inline.
 - Putting backticks or `$(...)` in a double-quoted note, reason or message
   (`--note`, `--reason`, a `rig send` argument) → the shell runs them as
-  commands before `rig` starts. Use `--note-file`, `--reason-file` or
-  `--text-file` with a path (or `-` for stdin).
+  commands before `rig` starts. Use the file form with a path (or `-` for
+  stdin): `--note-file` for a queue note, `--reason-file` for the reason on
+  `rig queue unclaim` or `rig queue fallback`, and `--text-file` for a
+  `rig send` message. `rig send --reason` has no file form, so keep that
+  reason to plain words.
 
 ## Runtime-Gated Coordination Primitives
 

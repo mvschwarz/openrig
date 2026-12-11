@@ -1411,7 +1411,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `role` | string | no | — | The seat's role, letters, digits, `_`, `.` and `-`. Not valid on terminal members. |
 | `restore_policy` | string | no | the AgentSpec's | Restore behavior. One of: `resume_if_possible`, `relaunch_fresh`, `checkpoint_only`. The default comes from the AgentSpec's `defaults.lifecycle` (else `resume_if_possible`) as narrowed by its profile; a member value may only narrow it further, in that order. |
 | `cold_start` | boolean | no | `false` | Opt in to queue-driven cold start for this seat: when queued work targets the seat, its rig is running, and the seat's runner is not live, the daemon launches just this seat through the existing single-seat launch path (resuming its conversation when a resume token exists). Never fires for a seat stopped intentionally (a human `rig seat stop`, `rig down`, a removal), a seat removed from the spec, or a rig with no other live seat. A resource-reclaiming daemon stop (the idle reaper's `daemon:seat-reaper`/`idle_reap`) is revivable. A member's explicit value wins over the pod's `cold_start`. See [Queue-driven cold start](#queue-driven-cold-start). |
-| `keep_alive` | boolean | no | the AgentSpec's, else `false` | When `true`, the daemon relaunches the seat if it falls while the daemon is running, and leaves it down if it was stopped on purpose. Overrides the AgentSpec's `lifecycle.keep_alive` in either direction. See [Keep a seat running](#keep-a-seat-running-keep_alive). |
+| `keep_alive` | boolean | no | the AgentSpec's, else `false` | When `true`, the daemon relaunches the seat if it falls while the daemon is running, including when its agent exits to the shell (`/exit` too), and leaves it down if it was stopped with `rig seat stop` or `rig down`. Overrides the AgentSpec's `lifecycle.keep_alive` in either direction. See [Keep a seat running](#keep-a-seat-running-keep_alive). |
 | `compaction_strategy` | string | no | — | `default-compaction`, `managed-compaction`, `handover` or `apprentice-handover`; `harness_native` and `pod_continuity` are accepted as deprecated aliases, and `custom_prompt` is refused. `managed-compaction` and `apprentice-handover` create their jobs only for `claude-code` seats; see [Codex compaction and sizing](agent-startup-guide.md#codex-compaction-and-sizing). |
 | `mechanic` | string | no | — | A canonical `seat@rig` session address, for `apprentice-handover`. |
 | `session_source` | object | no | — | Start the seat from an existing session: `fork` with `native_id`, `rebuild` with `artifact_set`, or `agent_image` with `image_name`. A Claude Code `fork` needs Claude Code 2.0.73 or later. Not valid on terminal members. Rebuild `artifact_set` paths are read as given, relative to the daemon's working directory, so an absolute path is the reliable form. |
@@ -1779,8 +1779,9 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   `rig export` writes `keep_alive: true` for a seat that has it, `keep_alive: false` for a member that turned off what
   its agent turns on (in the spec last applied to the seat, a re-applied one included), and nothing for a seat that
   declares nothing. A first-start retry keeps the seat's stored value.
-- **A fall versus a stop on purpose.** A fall is a seat whose session is gone without a stop request: its process
-  exited, crashed or was killed from outside, or the host or the daemon went down unplanned. `rig seat stop` and
+- **A fall versus a stop on purpose.** A fall is a seat whose session is gone without a stop request (its process
+  exited, crashed or was killed from outside, or the host or the daemon went down unplanned), or a seat whose agent
+  exited and left its pane at an empty shell, a deliberate `/exit` included. `rig seat stop` and
   `rig down` are stops on purpose and the seat stays down. Each records its stop request before the first step that
   stops anything (see [Checked seat stop](checked-seat-stop.md)), so a seat a `rig down` selected but hadn't reached
   yet, or a stop the daemon died in the middle of, also stays down. A keep_alive seat that has already fallen, or whose
@@ -1789,10 +1790,14 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   the seat is still live, which it refuses as before, pointing at `rig seat clean`). An unplanned daemon or host loss never erases a stop
   recorded before it. A clean `rig daemon stop` isn't a stop of the seats: it changes no seat's desired state, leaves
   running sessions running and starts no recovery. To leave a keep_alive seat down, stop it with `rig seat stop` or
-  `rig down`, not with a daemon stop.
+  `rig down`, not with a daemon stop or by exiting its agent.
 - **How it comes back.** The daemon checks its keep_alive seats every 30 seconds while it runs. It first reconciles the
   seat against tmux and acts only when the session is proven gone (tmux reports it absent, or no tmux server is running):
   an unreachable socket or another unreadable probe, or a process still running, is not a fall, and a session that ended cleanly (`exited` without a stop request) is left as it is.
+  It also acts when tmux still shows the session but the seat's agent has exited into its shell: once the pane is
+  proven to hold an empty shell, the seat is relaunched in that same pane, which keeps its scrollback. The check runs
+  again just before the relaunch takes the pane, so a program someone started there in the meantime is left alone and
+  the attempt isn't counted.
   A retry of a failed relaunch needs the same proof, whatever status that launch left. Anything the check can't settle
   on any of the seat's sessions (a probe that proves nothing, a session tmux still shows, a recorded process still
   running, or one it can't check because the process table can't be read) leaves the seat as it is until a later check

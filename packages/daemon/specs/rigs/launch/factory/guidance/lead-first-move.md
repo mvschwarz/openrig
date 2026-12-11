@@ -63,7 +63,10 @@ A roster tells anyone who uses `rig roster find` who to ask on this team and why
 after you've claimed the person's goal row and while it's still open, and never replace one that exists. The file is
 outside the project folder, so writing it may stop for the person's approval. OpenRig brings that question to them
 through the goal's `returnRoute` only while the goal row is yours and open: once you close it, the question no longer
-reaches their conversation. So write the roster before you close the goal. A goal the person gives you in your own
+reaches their conversation. A goal has a `returnRoute` only when its sender passed `--return-route` to
+`rig queue create`, or when it was handed off from a row that had one. Without one, the question goes to the person
+set to answer this seat's permission requests, if there is one, and otherwise through the seat's usual escalation.
+So write the roster before you close the goal. A goal the person gives you in your own
 pane has no row; write the roster then, while they're there to answer. If no goal has reached you yet, do this after
 it does:
 

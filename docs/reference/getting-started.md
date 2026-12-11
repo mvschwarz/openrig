@@ -988,7 +988,9 @@ What it costs:
   while the switch is open.
 - **The switch's own steps don't ask.** A Claude successor reads its identity,
   confirms the handover and reads its queue without a permission prompt, whatever
-  its permission mode. The read-only ones (`rig whoami`, `rig queue whoami`,
+  its permission mode: OpenRig adds allow rules for those steps. Claude checks a
+  seat's own deny and ask rules before any allow rule, so a deny rule of the seat's
+  that matches a step still blocks it, and a matching ask rule still prompts. The read-only ones (`rig whoami`, `rig queue whoami`,
   `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
   until a fresh launch, including a relaunch that continues it unless the seat
   records Claude rules of its own. Everything else follows the mode. If it stops
