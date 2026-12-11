@@ -54,6 +54,7 @@ import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder
 import { shellQuote } from "./shell-quote.js";
 import { readOwnedCodexRecord, writeOwnedCodexRecord } from "../domain/codex-owned-plugin-trust.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
+import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
@@ -174,6 +175,9 @@ interface PreparedCodexLaunch {
 
 export interface CodexAdapterFsOps {
   readFile(path: string): string;
+  /** Both raw operations are required when projecting verbatim resource payloads. */
+  readBytes?(path: string): Buffer;
+  copyFile?(source: string, destination: string): void;
   writeFile(path: string, content: string): void;
   exists(path: string): boolean;
   mkdirp(path: string): void;
@@ -2144,11 +2148,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const refusal = seatSkillsRoot && entry.category === "skill"
       ? seatSkillsRefused ?? seatSkillWriteRefusal(seatSkillsRoot, nodePath.join(targetDir, "SKILL.md")) : undefined;
     if (refusal) { warnings.push(`${entry.effectiveId}: ${refusal}`); return false; }
+    const readBytes = this.fs.readBytes?.bind(this.fs), copyFile = this.fs.copyFile?.bind(this.fs);
+    if (!readBytes || !copyFile) throw new Error("Resource projection needs byte-preserving filesystem read and copy operations");
     // OPR.0.7.0.13: destinations refused below (a link on the way); an entry with any is reported incomplete, not projected.
     const notProjected: string[] = [];
     // OPR.0.7.0.13: a skill written to the seat's own storage is recorded, so cleanup and restore know it as OpenRig's.
     const record = seatSkillsRoot && entry.category === "skill"
-      ? (dest: string, src: string, content: string) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
+      ? (dest: string, src: string, content: Buffer) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
       : () => {};
 
     if (insideMissingFolder(targetDir, cwd, this.folderPresent)) {
@@ -2172,6 +2178,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (isDir && this.fs.listFiles) {
         let skippedPluginSkills = 0;
         for (const file of this.fs.listFiles(entry.absolutePath)) {
+          if (isGitMetadataPath(file)) continue;
           // OPR.0.7.0.13: a seat with its own storage gets a selected plugin's bundled skills there, through its loadout, so
           // the project's copy of the plugin leaves its skills out; its manifest, hooks and settings are copied as before.
           if (seatSkillsRoot && entry.category === "plugin" && file.split(/[\\/]/)[0] === "skills") { skippedPluginSkills++; continue; }
@@ -2181,17 +2188,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           // helper folder or file found to be a link is not written through (the identical-content, mode-only branch included).
           const refusedDest = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, dest) : undefined;
           if (refusedDest) { warnings.push(`${entry.effectiveId}: ${refusedDest}`); notProjected.push(dest); continue; }
-          const content = this.fs.readFile(src);
+          const content = readBytes(src);
           // Reconcile mode even when the content write is skipped: a byte-identical dest
           // projected earlier may still carry the wrong (default) mode.
-          if (this.fs.exists(dest) && hashContent(content) === hashContent(this.fs.readFile(dest))) {
+          if (this.fs.exists(dest) && hashContent(content) === hashContent(readBytes(dest))) {
             this.preserveMode(src, dest);
             record(dest, src, content);
             continue;
           }
           const existed = this.fs.exists(dest);
           this.fs.mkdirp(nodePath.dirname(dest));
-          this.fs.writeFile(dest, content);
+          copyFile(src, dest);
           if (!existed) createdFiles.push(dest);
           this.preserveMode(src, dest);
           record(dest, src, content);
@@ -2202,14 +2209,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
         const refusedFile = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, destFile) : undefined;
         if (refusedFile) { warnings.push(`${entry.effectiveId}: ${refusedFile}`); return false; }
-        const content = this.fs.readFile(entry.absolutePath);
-        if (this.fs.exists(destFile) && hashContent(content) === hashContent(this.fs.readFile(destFile))) {
+        const content = readBytes(entry.absolutePath);
+        if (this.fs.exists(destFile) && hashContent(content) === hashContent(readBytes(destFile))) {
           this.preserveMode(entry.absolutePath, destFile);
           record(destFile, entry.absolutePath, content);
           return true;
         }
         const existed = this.fs.exists(destFile);
-        this.fs.writeFile(destFile, content);
+        copyFile(entry.absolutePath, destFile);
         if (!existed) createdFiles.push(destFile);
         this.preserveMode(entry.absolutePath, destFile);
         record(destFile, entry.absolutePath, content);
@@ -2923,7 +2930,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 }
 
-function hashContent(content: string): string {
+function hashContent(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
 

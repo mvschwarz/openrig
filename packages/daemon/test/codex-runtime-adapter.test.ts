@@ -60,7 +60,9 @@ function mockFs(files?: Record<string, string>): CodexAdapterFsOps {
   const store: Record<string, string> = { ...files };
   return {
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
+    readBytes: (p: string) => { if (p in store) return Buffer.from(store[p]!); throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
+    copyFile: (from: string, to: string) => { if (!(from in store)) throw new Error(`Not found: ${from}`); store[to] = store[from]!; },
     exists: (p: string) => p in store,
     mkdirp: () => {},
     listFiles: (dir: string) => Object.keys(store).filter((k) => k.startsWith(dir + "/")).map((k) => k.slice(dir.length + 1)),
@@ -2926,6 +2928,8 @@ if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[profiles.fle
       tmux: mockTmux(),
       fsOps: {
         readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+        readBytes: (p: string) => fs.readFileSync(p),
+        copyFile: (from: string, to: string) => fs.copyFileSync(from, to),
         writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
         exists: (p: string) => fs.existsSync(p),
         mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),

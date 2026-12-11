@@ -17,6 +17,7 @@ function walk(dir: string): string[] {
     ? walk(path.join(dir, e.name)).map(p => path.join(e.name, p)) : [e.name]);
 }
 const fsOps = {
+  readBytes: (p: string) => fs.readFileSync(p),
   exists: fs.existsSync, readFile: (p: string) => fs.readFileSync(p, "utf8"),
   writeFile: (p: string, s: string) => fs.writeFileSync(p, s),
   mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); },
