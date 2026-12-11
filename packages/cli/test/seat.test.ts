@@ -608,6 +608,23 @@ describe("rig seat status", () => {
     expect(output).toContain("Previous occupant: none");
   });
 
+  // A switch that ended without moving the seat stays readable in status, with why it ended, so its caller can follow it.
+  it("prints the seat's newest runtime switch with how it ended, even when it didn't move the seat", async () => {
+    const runtimeSwitch = { id: "sw1", phase: "abandoned", from: "claude-code", to: "claude-code", committed: false, startedAt: "2026-12-11T05:00:00.000Z",
+      attention: null, outcome: "The claude-code successor didn't confirm the handover in time, so it isn't shown able to carry on." };
+    const deps = makeDeps({ status: 200, data: { ...STATUS, runtimeSwitch } }, []);
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+
+    const output = logs.join("\n");
+    expect(exitCode).toBeUndefined();
+    expect(output).toContain("Runtime switch: claude-code -> claude-code (switch sw1, since 2026-12-11T05:00:00.000Z): not committed; the claude-code occupant holds the seat, abandoned");
+    expect(output).toContain("  Outcome: The claude-code successor didn't confirm the handover in time, so it isn't shown able to carry on.");
+    expect(output).not.toContain("Needs attention");
+  });
+
   it("prints the planned permission account as planned, with its unknowns and the controls, in place of the old mode line", async () => {
     const account = {
       summary: "Next launch: --permission-mode acceptEdits, from OpenRig's team default (no policy or seat choice is recorded); OpenRig adds 2 allowances and asks before 1 lifecycle commands.",

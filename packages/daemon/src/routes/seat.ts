@@ -10,7 +10,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { observeClaudePaneStartedAt } from "../domain/native-process-lineage.js";
 import { SeatStatusService } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
-import { SeatRuntimeSwitchService, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
+import { SeatRuntimeSwitchService, askedPlace, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
 import { SeatSwitchClientService } from "../domain/seat-switch-client-service.js";
@@ -420,8 +420,9 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
   if (timeout !== undefined && (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 10 || timeout > 3600)) {
     return c.json({ ok: false, code: "invalid_runtime_settings", message: "confirmTimeoutSeconds must be a whole number from 10 to 3600." }, 400);
   }
-  // The staged successor's own permission question can wait on a person for up to an hour from the switch's start: the switch
-  // keeps waiting in the daemon, and this call answers at once, naming the question and who has it.
+  // The staged successor's own permission question can wait on a person for up to an hour from the switch's start, then the
+  // successor gets its usual time to confirm: the switch keeps waiting in the daemon, and this call answers at once, naming the
+  // question and where it went.
   let announce: (waiting: RuntimeSwitchWaiting) => void = () => {};
   const waitingOnPerson = new Promise<RuntimeSwitchWaiting>((resolve) => { announce = resolve; });
   const run = runtimeSwitchService(c).setRuntime({
@@ -443,10 +444,11 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
     run.catch((error: unknown) => console.warn(`[seat] runtime switch ${w.switchId} for ${w.seat} ended with an error: ${(error as Error).message}`));
     return c.json({ ok: true, waiting: true, switchId: w.switchId, seat: { ref: w.seat }, to: fields.runtime,
       ask: { id: w.askId, askedOf: w.askedOf, answerBy: w.answerBy },
-      message: `Waiting on a person: the ${fields.runtime} successor asked a permission question, held in ${w.askedOf}'s Needs you (${w.askId}`
-        + `). The switch keeps waiting for it in the daemon, up to an hour from the switch's start, and until it ends, messages and queue wakes to `
-        + `${w.seat} are held, not typed. Once it's answered, the successor goes on, and the seat moves when it confirms. If it isn't answered `
-        + `within that hour, the switch stops, withdraws the question, and the current occupant keeps the seat. Follow it with rig seat status ${w.seat}.` }, 202);
+      message: `Waiting on a person: the ${fields.runtime} successor asked a permission question (${w.askId}); it's ${askedPlace(w.askedOf)}. `
+        + `The switch waits in the daemon up to an hour from its start for the person, then gives the successor its usual time to confirm, `
+        + `and the seat moves when it confirms. Until the switch ends, messages and queue wakes to ${w.seat} are held, not typed. If the `
+        + `question is still open at the hour, the switch stops, withdraws it, and the current occupant keeps the seat. `
+        + `rig seat status ${w.seat} shows the switch and how it ended.` }, 202);
   }
   const result = first.result;
   if (result.ok) return c.json(result, "recoveryPending" in result && result.recoveryPending ? 202 : 200);

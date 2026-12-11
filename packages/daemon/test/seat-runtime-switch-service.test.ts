@@ -1199,7 +1199,7 @@ profiles:
     expect(vi.mocked(codex.launchHarness).mock.calls[0]![0].runtimeSwitchAllow).toBeUndefined();
   });
 
-  it("a successor that stopped at a prompt nobody answered is named as that, with the session it waited in", async () => {
+  it("a successor whose screen showed a prompt when the switch stopped is named as that, with the session it waited in", async () => {
     const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
     db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
     new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
@@ -1213,7 +1213,7 @@ profiles:
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     const staging = openSwitch()!;
     expect((result as { message: string }).message).toMatch(new RegExp(`didn't confirm the handover within 3 s, so it isn't shown able to carry on\\. `
-      + `It was waiting at a prompt that nobody answered, in tmux session openrig-switch-${staging.id.toLowerCase()}`));
+      + `Its screen showed a prompt when the switch stopped, in tmux session openrig-switch-${staging.id.toLowerCase()}`));
     expect((result as { message: string }).message).toContain("Do you want to proceed?");
     // That session closes with the attempt, so the message says so and doesn't offer to attach to it.
     expect((result as { message: string }).message).toContain(", which belongs to this attempt. On another try, a prompt can be answered while the switch waits");
@@ -1268,7 +1268,7 @@ profiles:
       .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     const message = (result as { message: string }).message;
-    expect(message).toContain(`Its permission question (${askId}) in lead@seat-rig's Needs you wasn't answered while the switch waited (up to an hour from its start), so it's withdrawn.`);
+    expect(message).toContain(`Its permission question (${askId}), a task for lead@seat-rig, was still open when the switch stopped, so it's withdrawn.`);
     // It waited past its own 3 s window, for the question's 8 s, and then the successor's usual 3 s.
     expect(clock - started).toBeGreaterThan(8_000);
     const switchRow = openSwitch()!;
@@ -1293,12 +1293,15 @@ profiles:
     const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 60_000 })
       .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
-    expect((result as { message: string }).message).toContain(`Its permission question (${askId}) in lead@seat-rig's Needs you wasn't answered while the switch waited (up to an hour from its start), so it's withdrawn.`);
+    expect((result as { message: string }).message).toContain(`Its permission question (${askId}), a task for lead@seat-rig, was still open when the switch stopped, so it's withdrawn.`);
     // An hour, give or take one poll: not the question's day.
     expect(clock - started).toBeGreaterThanOrEqual(3_600_000);
     expect(clock - started).toBeLessThan(3_600_000 + 180_000);
     expect(openSwitch()).toMatchObject({ phase: "abandoned", committed_at: null });
     expect(queueRepo.getById(askId!)?.state).toBe("canceled");
+    // Status shows how the switch ended, as the 202 reply tells its caller.
+    expect(runtimeSwitchSummary(db, { nodeId })).toMatchObject({ phase: "abandoned", committed: false,
+      outcome: expect.stringContaining(`Its permission question (${askId}), a task for lead@seat-rig, was still open when the switch stopped`) });
   });
 
   it("a staged successor that doesn't confirm after its question is answered isn't said to have gone unanswered", async () => {
@@ -1317,9 +1320,60 @@ profiles:
       .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3000 });
     expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
     const message = (result as { message: string }).message;
-    expect(message).toContain(`Its permission question (${askId}) in lead@seat-rig's Needs you was closed, and the successor didn't confirm after that.`);
+    expect(message).toContain(`Its permission question (${askId}), a task for lead@seat-rig, was closed, and the successor didn't confirm within 3 s after that.`);
     expect(message).not.toContain("wasn't answered");
     expect(queueRepo.getById(askId!)?.state).toBe("done");
+  });
+
+  // The hour holds whatever confirmation window was asked for: with the longest window and a slow start, the first deadline
+  // already lies past the hour, and an open question still ends the switch at the hour.
+  it("with the longest confirmation window and a slow start, an open question still ends the switch at the hour", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    let askId: string | null = null, slowStart = false;
+    onSleep = async () => {
+      const row = openSwitch();
+      // Two minutes of setup after the switch is recorded, before its confirmation wait starts.
+      if (row && !slowStart) { slowStart = true; clock += 120_000; }
+      if (row?.phase !== "preparing" || !handoverTyped() || askId) return;
+      askId = await stagedAsk(row.successor_generation, clock + 86_400_000);
+    };
+    const started = clock;
+    const result = await service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 10_000 })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 3_600_000 });
+    expect(result).toMatchObject({ ok: false, code: "runtime_switch_failed", committed: false });
+    expect((result as { message: string }).message).toContain(`Its permission question (${askId}), a task for lead@seat-rig, was still open when the switch stopped, so it's withdrawn.`);
+    // The hour from the switch's start, give or take one poll; not the hour-long window counted from after the setup.
+    expect(clock - started).toBeGreaterThanOrEqual(3_600_000);
+    expect(clock - started).toBeLessThan(3_600_000 + 30_000);
+    expect(queueRepo.getById(askId!)?.state).toBe("canceled");
+  });
+
+  // An answer inside the hour, even in its last minute, still gives the successor its usual time to confirm.
+  it("an answer in the hour's last minute still gives the successor its usual time to confirm, and the move goes on", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") }, confirmPollMs: 10_000 });
+    let askId: string | null = null, answeredAt: number | null = null;
+    const started = clock;
+    onSleep = async () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped()) return;
+      if (!askId) { askId = await stagedAsk(row.successor_generation, clock + 86_400_000); return; }
+      // The person answers 10 s before the hour; the successor confirms 20 s later, past the hour but inside its 30 s.
+      if (answeredAt === null && clock >= started + 3_600_000 - 10_000) {
+        db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = ?").run(askId);
+        answeredAt = clock;
+      } else if (answeredAt !== null && clock >= answeredAt + 20_000) {
+        svc.confirm({ seatRef: SEAT, switchId: row.id, note: "Answered late; carrying on", actorSession: SEAT, generation: row.successor_generation });
+      }
+    };
+    const result = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account", confirmTimeoutMs: 30_000 });
+    expect(result).toMatchObject({ ok: true, changed: true, confirmation: { note: "Answered late; carrying on" } });
+    expect(clock - started).toBeGreaterThan(3_600_000);
+    expect(openSwitch()).toMatchObject({ phase: "finished" });
   });
 
   it("an explicit permission mode on a Claude account move still replaces the seat's own choice", async () => {
@@ -1964,7 +2018,8 @@ profiles:
       expect(await service().recoverAll()).toEqual([]);
       expect(fakeTmux.killSession).not.toHaveBeenCalled();
       expect(panes.get(SEAT)).toBe("%9");
-      expect(runtimeSwitchSummary(db, { nodeId })).toBeNull();
+      // Settled: status shows the switch as it ended, with nothing left to act on.
+      expect(runtimeSwitchSummary(db, { nodeId })).toMatchObject({ phase: "abandoned", committed: false, attention: null, outcome: expect.any(String) });
       expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null, outcome: expect.stringMatching(/one pane is at the seat, not identified as the codex occupant; the staged claude-code successor was already gone/) });
       expect(openSwitch()).not.toMatchObject({ outcome: expect.stringMatching(/occupant holds the seat/) });
       expect(await service().recover(nodeId)).toMatchObject({ ok: true, outcome: "No runtime switch needs recovery." });
@@ -1994,7 +2049,8 @@ profiles:
       expect(await service().recover(nodeId)).toMatchObject({ ok: true, outcome: expect.stringMatching(/one pane is at the seat, not identified as the codex occupant; the staged claude-code successor was already gone/) });
       expect(fakeTmux.killSession).not.toHaveBeenCalled();
       expect(panes.get(SEAT)).toBe("%5");
-      expect(runtimeSwitchSummary(db, { nodeId })).toBeNull();
+      // Settled: status shows the switch as it ended, with nothing left to act on.
+      expect(runtimeSwitchSummary(db, { nodeId })).toMatchObject({ phase: "abandoned", committed: false, attention: null, outcome: expect.any(String) });
     });
 
     it("#3103: a successor that survives in a session newer than the switch, on the same tmux server, still holds the switch", async () => {
@@ -2063,7 +2119,8 @@ profiles:
       expect(result).toMatchObject({ ok: true, outcome: expect.stringMatching(/the seat's current occupant is unknown \(it has several panes\); the staged claude-code successor was already gone/) });
       expect(result).not.toMatchObject({ outcome: expect.stringMatching(/occupant holds the seat/) });
       expect(fakeTmux.killSession).not.toHaveBeenCalled();
-      expect(runtimeSwitchSummary(db, { nodeId })).toBeNull();
+      // Settled: status shows the switch as it ended, with nothing left to act on.
+      expect(runtimeSwitchSummary(db, { nodeId })).toMatchObject({ phase: "abandoned", committed: false, attention: null, outcome: expect.any(String) });
     });
 
     it("#3103: with no successor pane recorded and the seat's pane gone, an expired switch settles with no pane found", async () => {
@@ -2076,7 +2133,8 @@ profiles:
       expect(panes.has(SEAT)).toBe(false);
       expect(fakeTmux.killSession).not.toHaveBeenCalled();
       expect(openSwitch()).toMatchObject({ phase: "abandoned", attention: null });
-      expect(runtimeSwitchSummary(db, { nodeId })).toBeNull();
+      // Settled: status shows the switch as it ended, with nothing left to act on.
+      expect(runtimeSwitchSummary(db, { nodeId })).toMatchObject({ phase: "abandoned", committed: false, attention: null, outcome: expect.any(String) });
     });
 
     it("#3103: with several panes at the seat, one of them the successor's, an expired switch isn't settled", async () => {
@@ -2095,7 +2153,8 @@ profiles:
       expect(result).toMatchObject({ ok: true, outcome: expect.stringMatching(/the seat's current occupant is unknown \(its panes couldn't be read\); the staged claude-code successor was already gone/) });
       expect(result).not.toMatchObject({ outcome: expect.stringMatching(/occupant holds the seat/) });
       expect(fakeTmux.killSession).not.toHaveBeenCalled();
-      expect(runtimeSwitchSummary(db, { nodeId })).toBeNull();
+      // Settled: status shows the switch as it ended, with nothing left to act on.
+      expect(runtimeSwitchSummary(db, { nodeId })).toMatchObject({ phase: "abandoned", committed: false, attention: null, outcome: expect.any(String) });
     });
 
     it("#3103: interrupted before its successor's pane was recorded, with the staging session gone, an expired switch settles", async () => {

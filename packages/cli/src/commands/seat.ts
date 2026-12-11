@@ -480,6 +480,7 @@ function printHuman(status: SeatStatusResponse): void {
     const sw = status.runtimeSwitch;
     console.log(`Runtime switch: ${sw.from} -> ${sw.to} (switch ${sw.id}, since ${sw.startedAt}): ${sw.committed
       ? `committed; the ${sw.to} occupant holds the seat` : `not committed; the ${sw.from} occupant holds the seat`}, ${sw.phase}`);
+    if (sw.outcome) console.log(`  Outcome: ${sw.outcome}`);
     if (sw.attention) console.log(`  Needs attention: ${sw.attention} Finish it with rig seat set-runtime ${status.seat_ref} --recover.`);
   }
 }
@@ -1796,10 +1797,12 @@ starts on the target runtime beside the current occupant, reads a handover, and
 confirms it; only then does the seat move to it and the old runtime retire.
 Without a confirmation in time, nothing changes and the current occupant keeps
 the seat. If a Claude Code successor asks a permission question while it starts,
-the question goes to the seat's person in Needs you and the switch waits for it,
-up to an hour from the switch's start; until the switch ends, messages and queue
-wakes to the seat are held, not typed. The command returns at once and names the
-question; follow the switch with rig seat status.
+the question goes where the seat's own questions go (its person's Needs you, or
+its return route), and the switch waits up to an hour from its start for the
+person, then gives the successor its usual time to confirm. Until the switch
+ends, messages and queue wakes to the seat are held, not typed. The command
+returns at once and names the question; rig seat status shows the switch and
+how it ended.
 
 Costs: a new conversation (history isn't converted, only the handover carries
 over); the seat's pane and scrollback change; the team file isn't rewritten (a

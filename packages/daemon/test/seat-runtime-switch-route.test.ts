@@ -126,9 +126,10 @@ describe("the runtime switch routes", () => {
     expect(res.status).toBe(202);
     expect(res.body).toMatchObject({ ok: true, waiting: true, switchId: "sw1", seat: { ref: SEAT },
       ask: { id: "qitem-permission-ask", askedOf: "human-owner@external", answerBy: "2026-12-11T18:00:00.000Z" } });
-    expect(String(res.body.message)).toContain("held in human-owner@external's Needs you (qitem-permission-ask). The switch keeps waiting for it in the daemon, up to an hour");
+    expect(String(res.body.message)).toContain("asked a permission question (qitem-permission-ask); it's in human-owner@external's Needs you.");
+    expect(String(res.body.message)).toContain("The switch waits in the daemon up to an hour from its start for the person, then gives the successor its usual time to confirm");
     expect(String(res.body.message)).toContain(`messages and queue wakes to ${SEAT} are held, not typed`);
-    expect(String(res.body.message)).toContain(`Follow it with rig seat status ${SEAT}.`);
+    expect(String(res.body.message)).toContain(`rig seat status ${SEAT} shows the switch and how it ended.`);
     expect(res.body).not.toHaveProperty("changed");
     // The switch itself is still running in the daemon; it settles later on its own.
     expect(run).toHaveBeenCalledTimes(1);

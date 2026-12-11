@@ -992,13 +992,15 @@ What it costs:
   `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
   until a fresh launch, including a relaunch that continues it unless the seat
   records Claude rules of its own. Everything else follows the mode. Another
-  permission prompt from a Claude successor goes to the seat's person in Needs you,
-  as the seat's own prompts do, and the switch waits for the answer for up to an
-  hour from its start, holding the seat's messages and queue wakes meanwhile;
-  `rig seat set-runtime` returns at once and names the question. If nobody answers
-  within that hour, the switch ends without moving the seat and withdraws the
-  question. If no one can be asked, the switch ends at its usual deadline without
-  moving the seat. Either way it says which prompt it was waiting at.
+  permission prompt from a Claude successor goes where the seat's own prompts go
+  (its person's Needs you, or its return route), and the switch waits up to an
+  hour from its start for the person, then gives the successor its usual time to
+  confirm, holding the seat's messages and queue wakes meanwhile.
+  `rig seat set-runtime` returns at once and names the question, and
+  `rig seat status` shows the switch and how it ended. If the question is still
+  open at the hour, the switch ends without moving the seat and withdraws it. If
+  no one can be asked, the switch ends at its usual deadline without moving the
+  seat. Either way it says which prompt it was waiting at.
 - **Messages are held during the switch.** A `rig send` to the seat while it
   switches isn't typed; it says the seat is switching and until when. Send it
   again afterwards to reach whoever holds the seat.
