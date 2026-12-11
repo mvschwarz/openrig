@@ -1266,6 +1266,55 @@ profiles:
     }), expect.objectContaining({ name: SEAT }));
   });
 
+  it("a Codex account move keeps the seat's model, effort and Codex profile, says they're kept, and clears nothing", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    db.prepare("UPDATE nodes SET effort_choice = 'xhigh' WHERE id = ?").run(nodeId);
+    const target = adapter("codex");
+    const svc = service({ runtimeAdapters: { codex: target } });
+    const move = { seatRef: SEAT, runtime: "codex", accountHome, reason: "Use API budget" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, settings: { model: { value: "gpt-5.5", source: "kept" }, effort: { value: "xhigh", source: "kept" },
+      codexConfigProfile: { value: "fast", source: "kept" } } });
+    expect((preview as { dropped: unknown[] }).dropped).toEqual([]);
+    expect((preview as { costs: string[] }).costs.join(" ")).toMatch(/account move within one runtime keeps the seat's model/);
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect(vi.mocked(target.launchHarness).mock.calls[0]![0]).toMatchObject({ model: "gpt-5.5", effort: "xhigh", codexConfigProfile: "fast" });
+    expect(nodeRow()).toMatchObject({ model: "gpt-5.5", effort: "high", effort_choice: "xhigh", codex_config_profile: "fast" });
+  });
+
+  it("a Claude account move keeps the seat's model, effort choice and advisor", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare(`UPDATE nodes SET runtime = 'claude-code', model = 'claude-sonnet-5-5', effort = 'medium', effort_choice = 'high',
+      advisor = 'claude-opus-5-5', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?`).run(nodeId);
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, settings: { model: { value: "claude-sonnet-5-5", source: "kept" },
+      effort: { value: "high", source: "kept" }, advisor: { value: "claude-opus-5-5", source: "kept" } } });
+    expect((preview as { dropped: unknown[] }).dropped).toEqual([]);
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0]).toMatchObject({ model: "claude-sonnet-5-5", effort: "high", advisor: "claude-opus-5-5" });
+    expect(nodeRow()).toMatchObject({ runtime: "claude-code", model: "claude-sonnet-5-5", effort: "medium", effort_choice: "high", advisor: "claude-opus-5-5" });
+  });
+
+  it.each([["the seat's own model", "claude-sonnet-5-5"], ["another model", "claude-haiku-5-5"]])(
+    "a Claude account move given %s says the model is as given and doesn't also list it as cleared", async (_, model) => {
+      const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+      db.prepare(`UPDATE nodes SET runtime = 'claude-code', model = 'claude-sonnet-5-5', effort = 'medium', effort_choice = 'high',
+        claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?`).run(nodeId);
+      const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } });
+      const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, model, reason: "Select account" } as const;
+      const preview = await svc.setRuntime({ ...move, dryRun: true });
+      expect(preview).toMatchObject({ ok: true, settings: { model: { value: model, source: "explicit" }, effort: { value: "high", source: "kept" } } });
+      expect((preview as { dropped: unknown[] }).dropped).toEqual([]);
+      successorConfirms(svc);
+      expect(await svc.setRuntime(move)).toMatchObject({ ok: true });
+      expect(nodeRow()).toMatchObject({ model, effort: "medium", effort_choice: "high" });
+    });
+
   it("refuses unreadable target rules while keeping sends to the current occupant available", async () => {
     db.prepare("UPDATE nodes SET claude_permissions_json = 'broken' WHERE id = ?").run(nodeId);
     const svc = service();

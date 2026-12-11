@@ -1,4 +1,4 @@
-import { accountHomePlanMatches } from "../lib/account-home-switch.js";
+import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import fs from "node:fs";
 import { Command } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError } from "../client.js";
@@ -763,11 +763,8 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           if (opts.json) console.log(JSON.stringify(preview.data));
           else {
             console.log(`Account-home plan for ${opts.seat}: ${opts.accountHome ?? "configured defaults"}. Nothing changed.`);
-            const settings = (preview.data["settings"] ?? {}) as Record<string, { value: string | null; source: string }>;
             console.log(`Settings on ${String(preview.data["to"])}:`);
-            for (const [name, setting] of Object.entries(settings)) console.log(`  ${name}: ${setting.value ?? "none"} (${setting.source})`);
-            const permission = preview.data["permission"] as { mode: string; source: string } | undefined;
-            if (permission) console.log(`  permissions: ${permission.mode} (${permission.source === "kept" ? "the seat's own choice, kept" : permission.source})`);
+            for (const line of switchPlanSettingLines(preview.data)) console.log(line);
             const dropped = (preview.data["dropped"] as Array<{ setting: string; value: string }> | undefined) ?? [];
             if (dropped.length) console.log(`Cleared from ${String(preview.data["from"])}: ${dropped.map(choice => `${choice.setting} ${choice.value}`).join("; ")}.`);
             console.log("Costs:");
@@ -794,7 +791,12 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           if (typeof result.data["guidance"] === "string") console.error(result.data["guidance"]);
           for (const warning of (result.data["warnings"] as string[] | undefined) ?? []) console.error(`Warning: ${warning}`);
         }
-        else if (result.data["ok"] === true) console.log(`Account-home switch for ${opts.seat}: ${opts.accountHome ?? "configured defaults"}. A fresh conversation carries the handover; the account is not verified until a real tool turn.`);
+        else if (result.data["ok"] === true) {
+          console.log(`Account-home switch for ${opts.seat}: ${opts.accountHome ?? "configured defaults"}.`);
+          // An older daemon's result carries no confirmation: say what is known instead.
+          if (!result.data["confirmation"]) console.log("A fresh conversation carries the handover; the account is not verified until a real tool turn.");
+          for (const line of switchOutcomeLines(result.data)) console.log(line);
+        }
         else console.error(result.data["message"] ?? "The account-home switch did not complete.");
         process.exitCode = result.status >= 400 || result.data["ok"] !== true || result.data["recoveryPending"] === true ? 1 : 0;
         return;

@@ -983,12 +983,14 @@ What it costs:
   runtime; the YAML you imported keeps the old one, so a later converge against
   it reports a deferred `change_runtime`. Export the rig, or edit the member's
   `runtime:`, to keep them in step.
-- **Source settings are cleared, not mapped.** The model, effort, Codex profile
-  and an explicit native permission choice don't carry over, and neither does a
-  model or effort the agent spec declares for the source runtime. Member and rig
-  permission policy are kept. An account move within one runtime (`--account-home`,
-  or back to the configured account) keeps the seat's own permission choice, so a
-  seat set to Manual stays in Manual.
+- **On a change of runtime, source settings are cleared, not mapped.** The model,
+  effort, Codex profile and an explicit native permission choice don't carry over,
+  and neither does a model or effort the agent spec declares for the source
+  runtime. Member and rig permission policy are kept.
+- **An account move within one runtime keeps the seat's own settings.** With
+  `--account-home`, or back to the configured account, the seat keeps its model,
+  effort, advisor, Codex profile and permission choice unless you give one, so a
+  seat set to Manual stays in Manual and one set to another model stays on it.
 - **Two processes until cutover.** The successor runs on the target's account
   while the switch is open.
 - **OpenRig adds allow rules for the switch's own steps.** A Claude successor reads
