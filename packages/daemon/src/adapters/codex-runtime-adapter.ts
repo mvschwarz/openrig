@@ -54,6 +54,7 @@ import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder
 import { shellQuote } from "./shell-quote.js";
 import { readOwnedCodexRecord, writeOwnedCodexRecord } from "../domain/codex-owned-plugin-trust.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
+import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
@@ -2177,7 +2178,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (isDir && this.fs.listFiles) {
         let skippedPluginSkills = 0;
         for (const file of this.fs.listFiles(entry.absolutePath)) {
-          if (file.split(/[\\/]/).includes(".git")) continue;
+          if (isGitMetadataPath(file)) continue;
           // OPR.0.7.0.13: a seat with its own storage gets a selected plugin's bundled skills there, through its loadout, so
           // the project's copy of the plugin leaves its skills out; its manifest, hooks and settings are copied as before.
           if (seatSkillsRoot && entry.category === "plugin" && file.split(/[\\/]/)[0] === "skills") { skippedPluginSkills++; continue; }

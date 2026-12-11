@@ -33,6 +33,7 @@ import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/m
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
 import { shellQuote, shellWord } from "./shell-quote.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
+import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
@@ -1487,7 +1488,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // Directory-shaped: recursive copy
       let skippedPluginSkills = 0;
       for (const file of this.fs.listFiles(entry.absolutePath)) {
-        if (file.split(/[\\/]/).includes(".git")) continue;
+        if (isGitMetadataPath(file)) continue;
         // OPR.0.7.0.13: a seat with its own storage gets a selected plugin's bundled skills there, through its loadout, so
         // the project's copy of the plugin leaves its skills out; its manifest, hooks and settings are copied as before.
         if (seatSkillsRoot && entry.category === "plugin" && file.split(/[\\/]/)[0] === "skills") { skippedPluginSkills++; continue; }
