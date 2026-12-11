@@ -374,17 +374,21 @@ function claudeRestrictionValueEnd(args: string[], index: number): number | null
 // (resumedClaudeArguments, from managedRestoreReadRules). Read the same way by both selectors; none names a conversation.
 // Only OpenRig's exact form is read: `Read(/` and an absolute path in OpenRig's escaping, where every `\ * ? [ ] ( ) ! { }`
 // of the path is backslash-escaped and only OpenRig's own `*` wildcards stay bare, closed by the first unescaped `)`.
+// #4806: the same continuation also adds its roster Edit rule. Only that exact suffix and a literal absolute directory
+// are read; other Edit rules stay unproved. This changes option consumption, never the identity or process checks.
 // `ps` drops argument boundaries, so a path with a space spans tokens; a token inside a grant that opens with `-` leaves
-// it unread, so no text there can pass for an identity option. Any other rule (Bash, relative, another tool, unescaped)
+// it unread, so no text there can pass for an identity option. Any other rule (Bash, relative, other Edit targets, unescaped)
 // and a bare tool name stay no proof. Returns the index of the last value; null when a value is missing or isn't
 // OpenRig's form; undefined when the argument isn't `--allowedTools`.
 const OPENRIG_READ_GRANT = /^Read\(\/\/(?:\\[\\*?[\]()!{}]|[^\\?[\]()!{}])*\)$/;
+const OPENRIG_ROSTER_GRANT = /^Edit\(\/(?:\/|[A-Za-z]:\/)(?:(?:\\[\\*?[\]()!{}]|[^\\*?[\]()!{}])*\/)?rosters\/\*\.json\)$/;
+const openrigOwnGrant = (value: string): boolean => OPENRIG_READ_GRANT.test(value) || OPENRIG_ROSTER_GRANT.test(value);
 const closesGrant = (token: string): boolean => token.endsWith(")") && (token.slice(0, -1).match(/\\*$/)![0].length % 2 === 0);
 
-function claudeOwnReadGrantsEnd(args: string[], index: number): number | null | undefined {
+function claudeOwnGrantsEnd(args: string[], index: number): number | null | undefined {
   const match = args[index]!.match(/^(?:--allowedTools|--allowed-tools)(?:=([\s\S]*))?$/);
   if (!match) return undefined;
-  if (match[1] !== undefined) return OPENRIG_READ_GRANT.test(match[1]) ? index : null;
+  if (match[1] !== undefined) return openrigOwnGrant(match[1]) ? index : null;
   let end = index;
   while (end + 1 < args.length && !args[end + 1]!.startsWith("-")) {
     let last = end + 1;
@@ -392,7 +396,7 @@ function claudeOwnReadGrantsEnd(args: string[], index: number): number | null | 
       last += 1;
       if (last >= args.length || args[last]!.startsWith("-")) return null;
     }
-    if (!OPENRIG_READ_GRANT.test(args.slice(end + 1, last + 1).join(" "))) return null;
+    if (!openrigOwnGrant(args.slice(end + 1, last + 1).join(" "))) return null;
     end = last;
   }
   return end > index ? end : null;
@@ -469,7 +473,7 @@ function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | 
     const restrictionEnd = claudeRestrictionValueEnd(args, index);
     if (restrictionEnd === null) return null;
     if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
-    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    const grantsEnd = claudeOwnGrantsEnd(args, index);
     if (grantsEnd === null) return null;
     if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
@@ -522,7 +526,7 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
     const restrictionEnd = claudeRestrictionValueEnd(args, index);
     if (restrictionEnd === null) return unparsed;
     if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
-    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    const grantsEnd = claudeOwnGrantsEnd(args, index);
     if (grantsEnd === null) return unparsed;
     if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }

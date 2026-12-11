@@ -456,6 +456,9 @@ export interface StuckSweepDeps {
    *  such an executor's finding uses the same live recovery floor when one is available.
    *  Injectable for tests; default reads the seat identity verdicts. */
   sessionConfirmedMissing?: (session: string) => boolean;
+  /** The seat's agent is signed out of its provider (provider_auth_error, nothing newer since): a finding handed to it can
+   *  only fail at once, so it goes where a missing seat's does, saying so. Absent, or unreadable, counts as signed in. */
+  seatSignedOut?: (session: string) => boolean;
   /** The agent a confirmed-missing session's finding goes to first. Injectable for tests;
    *  default reads agents.operator_session. */
   resolveRecoveryAgentSeat?: () => string | null;
@@ -1313,7 +1316,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // Half 1 — claimed-never-closed. The claimant holds the obligation; the finding
     // routes to them.
     const overdueCandidate = (row: QueueItem): Candidate | null => {
-      if (isSweepExempt(row)) return null;
+      if (isSweepExempt(row) || deps.queueRepo.claimedWorkWaitsOnPerson(row)) return null;
       return {
         kind: "overdue-claim",
         row,
@@ -1330,6 +1333,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const row = indexed(() => deps.queueRepo.getById(qitemId, { waiting: false }));
       if (!row || isSweepExempt(row)) return null;
       if ((row.state !== "pending" && row.state !== "in-progress") || !row.claimedAt) return null;
+      if (deps.queueRepo.claimedWorkWaitsOnPerson(row)) return null;
       const stalled = stalledPickupFinding(row);
       if (!stalled) return null;
       // Keep this null arm for the 0.5.7 mechanized-pull turn-end hook that knows the in-flight row;
@@ -1883,6 +1887,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       return nodeId === null ? null : nodeExecutorStoppedReason(deps.db, nodeId);
     };
     const sessionMissing = deps.sessionConfirmedMissing ?? ((session: string) => stoppedReason(session) !== null);
+    const signedOutNow = (session: string): boolean => { try { return deps.seatSignedOut?.(session) === true; } catch { return false; } };
     const routeAroundMissing = (c: Candidate): void => {
       const missing = sessionMissing(c.route);
       // #331: a claim's owner that can't take its finding (confirmed missing, or a seat stopped on purpose, which only
@@ -1892,25 +1897,28 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         return destination.class === "unroutable" && destination.stopped === true;
       })();
       const needsInput = ownerFirstKind(c.kind) && c.route === c.row.destinationSession && c.row.pickup?.state === "needs-input";
+      // A seat signed out of its provider can't act on a finding until someone signs it in: handing it one only fails at once.
+      // It goes where a missing seat's does, and says the seat is waiting for sign-in. Not knowing keeps it here, as before.
+      const signedOut = !missing && !stopped && !needsInput && signedOutNow(c.route);
+      const stoppedDescription = needsInput ? "is waiting for input"
+        : signedOut ? "is signed out of its provider (provider_auth_error) and waiting for sign-in"
+        : stopped ? "is a stopped seat" : stoppedReason(c.route) === "pane_exited"
+          ? "has a confirmed exited pane (pane_exited)" : "is confirmed missing (session_missing)";
       if (ownerFirstKind(c.kind) && c.route === c.row.destinationSession) {
-        const parent = missing || stopped || needsInput ? resolveOrch(c.route, c.row) : null;
-        if (parent && parent !== c.route && !sessionMissing(parent)) {
-          c.why += `; ${c.route} ${needsInput ? "is waiting for input" : stopped ? "is a stopped seat"
-            : stoppedReason(c.route) === "pane_exited" ? "has a confirmed exited pane (pane_exited)" : "is confirmed missing (session_missing)"}` +
-            `, so this finding goes to its parent route ${parent}`;
+        const parent = missing || stopped || needsInput || signedOut ? resolveOrch(c.route, c.row) : null;
+        if (parent && parent !== c.route && !sessionMissing(parent) && !signedOutNow(parent)) {
+          c.why += `; ${c.route} ${stoppedDescription}, so this finding goes to its parent route ${parent}`;
           c.route = parent;
           return;
         }
       }
-      if (!missing && !stopped && !needsInput) return;
-      const stoppedDescription = needsInput ? "is waiting for input" : stopped ? "is a stopped seat" : stoppedReason(c.route) === "pane_exited"
-        ? "has a confirmed exited pane (pane_exited)" : "is confirmed missing (session_missing)";
+      if (!missing && !stopped && !needsInput && !signedOut) return;
       recoverySeats ??= [(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()];
       const choices = [...recoverySeats, c.row.sourceSession];
-      const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !sessionMissing(seat));
+      const chosen = choices.findIndex((seat) => !!seat && seat !== c.route && !sessionMissing(seat) && !signedOutNow(seat));
       const floor = chosen < 0 ? null : choices[chosen]!;
       if (!floor) {
-        c.why += `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset), so this finding stays addressed to it`;
+        c.why += `; ${c.route} ${stoppedDescription} and no live recovery seat is available (operator agent, operator seat and creator are each unset, missing, signed out or this seat; an operator agent setting that's unreadable or isn't an agent's session counts as unset), so this finding stays addressed to it`;
         return;
       }
       // Name the rule that chose it, so whoever receives the finding knows why, and which setting to change.
@@ -3349,6 +3357,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (suppressedTags.has(dedupTag)) continue;
       // #3635: candidates deferred beyond this pass's row cap stay eligible on the next pass; do not close their open findings.
       if (stuckId && deferredCandidates.has(stuckId)) continue;
+      // A permission wait pauses claim recovery; it is not evidence the underlying work moved.
+      // Keep its existing finding actionable after the person answers, without creating another recovery row.
+      if (stuckId && (kind === "stalled-after-claim" || kind === "overdue-claim")) {
+        const work = deps.queueRepo.getById(stuckId, { waiting: false });
+        if (work && deps.queueRepo.claimedWorkWaitsOnPerson(work)) continue;
+      }
       // #2661: a claim working only on a grace (a background shell, a pending managed restore) is not resolved: the
       // grace stops new detection, and an open stall recovery stays open, so the ceiling's expiry stays actionable.
       if (kind === "stalled-after-claim" && stuckId && deps.queueRepo.getById(stuckId, { waiting: false })?.pickup?.grace) continue;

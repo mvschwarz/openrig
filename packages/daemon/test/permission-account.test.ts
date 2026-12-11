@@ -42,10 +42,13 @@ describe("the planned permission account", () => {
     const { db, node } = seat("claude-code");
     const account = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
     expect(account).toMatchObject({ basis: "planned", source: "team_default", nativeArgument: "--permission-mode acceptEdits", overrides: [] });
-    expect(account.openRigAdds.claudeAllow).toEqual(TEAM_CLAUDE_ALLOW);
+    // The team default's lists, then its one write outside the project, the team's roster file under workspace.root.
+    expect(account.openRigAdds.claudeAllow.slice(0, TEAM_CLAUDE_ALLOW.length)).toEqual(TEAM_CLAUDE_ALLOW);
+    const roster = account.openRigAdds.claudeAllow.slice(TEAM_CLAUDE_ALLOW.length);
+    for (const rule of roster) expect(rule).toMatch(/^Edit\(\/\/.+\/rosters\/\*\.json\)$/);
     expect(account.openRigAdds.claudeAsk).toEqual(TEAM_CLAUDE_ASK);
     expect(account.summary).toContain("OpenRig's team default");
-    expect(account.summary).toContain(`OpenRig adds ${TEAM_CLAUDE_ALLOW.length} allowances and asks before ${TEAM_CLAUDE_ASK.length} lifecycle commands`);
+    expect(account.summary).toContain(`OpenRig adds ${account.openRigAdds.claudeAllow.length} allowances and asks before ${TEAM_CLAUDE_ASK.length} lifecycle commands`);
     expect(account.unknown.join(" ")).toContain("aren't read here");
     expect(account.controls[0]).toBe('rig seat set-permissions dev-builder@workshop --mode <mode> --reason "<why>"');
   });

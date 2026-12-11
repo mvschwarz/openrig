@@ -928,6 +928,13 @@ export function latestHookWaitsOnPerson(activity: AgentActivity | null | undefin
   return latestHookState(activity, seatRuntime) === "needs_input";
 }
 
+/** The seat's live occupant ended its latest turn on a sign-in failure (provider_auth_error) that nothing newer superseded:
+ *  it can't act on work until someone signs it in. False when that can't be read: not knowing delivers and reports as
+ *  before. Shared by the stuck sweep and the parked-owner reminder, so neither hands work to a seat that can only fail. */
+export function seatSignedOut(store: Pick<AgentActivityStore, "latestUnsupersededProviderFailure"> | null | undefined, sessionName: string): boolean {
+  try { return store?.latestUnsupersededProviderFailure({ sessionName })?.reason === "provider_auth_error"; } catch { return false; }
+}
+
 export function latestHookPermissionPending(activity: AgentActivity | null | undefined, seatRuntime: string | null): boolean {
   return seatRuntime === "codex" && activity?.evidenceSource === "runtime_hook" && (
     (activity.reason === "permission_request_pending" && activity.stale !== true) ||

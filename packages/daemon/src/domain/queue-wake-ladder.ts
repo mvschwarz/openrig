@@ -1710,6 +1710,7 @@ async function advancePromptRefusals(
       group.keys.push(key);
       group.permissionHook = key;
       group.other = true;
+
     }
   } catch { /* An unreadable hook is unknown; existing obligations keep their own evidence. */ }
 
@@ -1953,7 +1954,7 @@ async function advancePromptRefusals(
       ? resolveEscalationOwner(deps.db, dest, target => deps.queueRepo.acceptsDestination(target)) : null;
     const reason = (group.hookReview
       ? `Seat ${dest} is stopped at Codex's "Hooks need review" (hook_trust_gate). Reach that pane on this host with ${tmuxAttachCommand(dest)}. Review the hooks there through Codex's hook review; approve them there only if you choose to. OpenRig does not approve or bypass this review. No input was sent.`
-      : group.permissionHook ? `Seat ${dest} is waiting at a permission prompt; no input was sent`
+      : group.permissionHook ? `Seat ${dest} is waiting on the person at a permission prompt; no input was sent`
         : "interactive prompt blocks outstanding work; no input was sent")
       + (route && route.outcome !== "none" && route.outcome !== "parent" ? `; ${route.reason}` : "");
     // Every refusal at a choice prompt: the alert follows queue.wake_human_rung and holds for other choice alerts. Any other
@@ -2340,6 +2341,8 @@ function openEscalationOwner(deps: WakeLadderDeps, dedupTag: string): string | n
   return row && (!knownPerson(deps, row.destinationSession) || gatewayOwnsEscalation(deps, row)) ? row.destinationSession : null;
 }
 
+const PERMISSION_PROMPT_GUIDANCE = "Only the person can answer it, at that seat's prompt or where they answer its questions. Tell them what it asks; don't answer it for them.";
+
 async function ensureEscalationRow(
   deps: WakeLadderDeps,
   dest: string,
@@ -2365,9 +2368,27 @@ async function ensureEscalationRow(
   if (existing) {
     const row = deps.queueRepo.getById(existing.qitem_id);
     const permissionHook = extraTags.some(t => t.startsWith(`${PROMPT_EPISODE_TAG}${dest}|permission-hook:`));
-    if (row && permissionHook && evidenceRef && !row.evidenceRef)
-      deps.queueRepo.update({ qitemId: row.qitemId, actorSession: row.sourceSession, state: row.state,
-        evidenceRef, transitionNote: "permission-hook evidence recorded" });
+    const publishPermissionGuidance = permissionHook && row && !row.body.includes(PERMISSION_PROMPT_GUIDANCE)
+      && !deps.queueRepo.transitionLog.listForQitem(row.qitemId).some(t => t.transitionNote?.includes(PERMISSION_PROMPT_GUIDANCE));
+    const addEvidence = permissionHook && evidenceRef && !row?.evidenceRef;
+    if (row && (publishPermissionGuidance || addEvidence)) {
+      // The owner keeps the park's timer and the claim's retained gate. This is metadata, not another state write.
+      const events = deps.db.transaction(() => {
+        const result = deps.queueRepo.updateWithinTransaction({ qitemId: row.qitemId, actorSession: LADDER_ACTOR,
+          ...(publishPermissionGuidance ? { summary: `Waiting on the person: ${reason}` } : {}),
+          transitionNote: publishPermissionGuidance
+            ? `Permission prompt observed: ${reason}\n${PERMISSION_PROMPT_GUIDANCE}`
+            : "permission-hook evidence recorded" });
+        if (addEvidence) {
+          deps.db.prepare("UPDATE queue_items SET evidence_ref = ? WHERE qitem_id = ?").run(evidenceRef, row.qitemId);
+          // This daemon-generated reference carries no writer's shared-root authority. Older fixtures predate that column.
+          if (deps.db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'evidence_ref_roots'").get())
+            deps.db.prepare("UPDATE queue_items SET evidence_ref_roots = NULL WHERE qitem_id = ?").run(row.qitemId);
+        }
+        return result.persistedEvents;
+      })();
+      deps.queueRepo.notifyCommitted(events);
+    }
     const localFeed = permissionHook && orch === "human@kernel" && row?.destinationSession === orch;
     if (row && !gatewayOwnsEscalation(deps, row) && (permissionHook && row.destinationSession === dest
         || knownPerson(deps, row.destinationSession) && !localFeed)) {
@@ -2391,8 +2412,19 @@ async function ensureEscalationRow(
     ...(stuck ? [`${stuck} stuck at ${dest}`] : []),
     ...(waiting.length ? [`${waiting.length} routed goal(s) waiting on ${stuck ? "it" : dest}`] : []),
   ].join(" and ");
-  const body =
-    `WAKE ESCALATION (aggregated per destination)\n` +
+  // A permission prompt is a question for the person, not stuck work: its alert says so, and asks for it to be passed on,
+  // never answered for them. Its tags stay the same, so every reader of prompt alerts still finds it.
+  const forPerson = extraTags.some(t => t.startsWith(`${PROMPT_EPISODE_TAG}${dest}|permission-hook:`));
+  const body = forPerson
+    ? `WAITING ON THE PERSON (a permission prompt)\n` +
+      `seat: ${dest}\n` +
+      `reason: ${reason}\n` +
+      `${PERMISSION_PROMPT_GUIDANCE}` +
+      (members.length ? `\nwork waiting on the answer (${members.length}):\n${members.map((m) => `- ${m.row.qitemId}: ${m.row.summary ?? "outstanding work"}`).join("\n")}` : "") +
+      (jobs.size ? `\nwatchdog reminders held at its prompt (${jobs.size}):\n${[...jobs.keys()].map(id => `- ${id}`).join("\n")}` : "") +
+      (waiting.length ? `\nwork handed over with a return route, waiting on the answer (${waiting.length}):\n${waiting.map(w => `- ${w.qitemId}: ${w.summary ?? "routed work"}`).join("\n")}` : "") +
+      `\nThe rows above keep their own obligations. Nothing is stuck: the seat goes on once the person answers.`
+    : `WAKE ESCALATION (aggregated per destination)\n` +
     `destination: ${dest}\n` +
     `reason: ${reason}` +
     (members.length ? `\nstuck batons (${members.length}):\n${members.map((m) => `- ${m.row.qitemId}: ${m.row.summary ?? "outstanding work"} (${m.reason})`).join("\n")}` : "") +
@@ -2407,7 +2439,7 @@ async function ensureEscalationRow(
     destinationSession: orch,
     body,
     ...(evidenceRef ? { evidenceRef } : {}),
-    summary: `Wake escalation: ${counted || dest} — ${reason}`,
+    summary: forPerson ? `Waiting on the person: ${reason}` : `Wake escalation: ${counted || dest} — ${reason}`,
     tags: [WAKE_ESCALATION_TAG, dedupTag,
       ...(oneHop ? [ESCALATION_HOP_TAG] : []), ...extraTags, ...members.map(m => recoveryTag(m.row.qitemId))],
     nudge: false, // delivery is the ladder's own rung attempt, recorded with its outcome
