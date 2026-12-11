@@ -1,5 +1,6 @@
 import { DaemonClient, ForeignLocalDaemonError } from "../client.js";
 import { Command } from "commander";
+import { powershellQuote, windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
@@ -27,14 +28,20 @@ async function launchDetached(cmd: string, args: string[]): Promise<void> {
   });
 }
 
-/** Opens the address with the platform's usual opener: macOS `open`; Linux `xdg-open` when a desktop display is set (the
- *  display check `rig terminal open` makes). Returns why no browser opened, or null. The address is printed first either way,
+/** Opens the address with the platform's usual opener: macOS `open`; Windows `Start-Process`, which hands the address to
+ *  the default browser, run by the System32 PowerShell with the address as a quoted literal; Linux `xdg-open` when a desktop
+ *  display is set (the display check `rig terminal open` makes). Returns why no browser opened, or null. The address is printed first either way,
  *  so a missing opener is said, never a failed exit. */
 async function openInBrowser(url: string, deps: UiDeps): Promise<string | null> {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
   try {
     if (platform === "darwin") { await deps.exec("open", [url]); return null; }
+    if (platform === "win32") {
+      const script = `$ErrorActionPreference = 'Stop'; Start-Process -FilePath ${powershellQuote(url)}`;
+      await deps.exec(windowsPowerShell(env), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")]);
+      return null;
+    }
     if (platform !== "linux") return `no browser opener is known on ${platform}`;
     if (!env["DISPLAY"] && !env["WAYLAND_DISPLAY"]) return "no desktop display is available";
     await (deps.launch ?? launchDetached)("xdg-open", [url]);
