@@ -25,7 +25,7 @@ nothing is launched for it.
   who is acting. Without it, claiming and recording answers are refused.
 - `rig` must be on the PATH (`rig --version`). If it fails, `rig` isn't on this shell's PATH: OpenRig may not be
   installed, or may be installed where this shell doesn't look. Ask the person. If it isn't installed, point them to
-  https://openrig.dev, and stop until `rig --version` works.
+  OpenRig's documentation, linked from this plugin's README, and stop until `rig --version` works.
 
 ## Find who takes the work
 
@@ -41,25 +41,26 @@ the reply route, because your address has no terminal and `rig send` can't reach
 > To ask me anything, create a queue item to `<address>` (`rig queue create --destination <address> ...`), then block
 > this item on that new item's id (`rig queue block <this id> --on <question id>`), so my answer wakes you. I check it
 > whenever the person talks to me. Don't ask in your own terminal: the person isn't there. A seat's permission prompt
-> in this work is their question too: send me its own text and choices, the seat, what it was doing and any
-> escalation's id, unless a question about that prompt is already open at my address. Whoever sent the question
-> passes on the answer, and no one else does. Capture that seat again first (a changed prompt needs a new answer),
-> then `rig send <seat> "<key>" --dangerously-interact --reason 'task <question id>: <their answer>'` with the key the
-> prompt shows for their choice (for Escape, `$'\e'` in place of `"<key>"`, never the word). Keep the reason in single
-> quotes so the shell runs nothing in their words, and write each `'` in them as `'\''`. A no stays a no. If they gave
-> no answer, or their words don't clearly pick one choice
-> (a condition the action doesn't plainly meet, say), ask me again before sending anything, and never pick a "don't
-> ask again" choice they didn't pick. Check the effect, and never send again while it's unknown. If you hand this item
-> on or give this work to another seat, copy this paragraph into the new item. When you finish, put the outcome in
-> this item's resolution, with what the latest review found, and any file in its evidence ref.
+> in this work is their question too. A Claude seat's own prompt comes to me by itself, as its own ask, and I answer
+> that ask: nobody types into the seat for it. For any other prompt (a choice menu, a Codex seat, a seat on another
+> machine), ask me as above, with its own text and choices, the seat, what it was doing and any escalation's id, unless
+> a question about that prompt is already open at my address. Whoever sent that question passes on the answer, and no one else
+> does. Check the prompt still asks the same thing first: a changed prompt needs a new answer. Pass on only the choice
+> they picked, and never a "don't ask again" choice they didn't pick. A no stays a no. If they gave no answer, or their
+> words don't clearly pick one choice (a condition the action doesn't plainly meet, say), ask me again before passing
+> anything on. Check that it took effect, and never pass it on again while that's unknown. If you hand this item on or
+> give this work to another seat, copy this paragraph into the new item. When you finish, put the outcome in this
+> item's resolution, with what the latest review found, and any file in its evidence ref.
 
 Write the body to a file first, so quotes and newlines survive the shell.
 
 ```sh
-OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> \
+OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --return-route <address> \
   --summary "<one line>" --body-file <file>
 ```
 
+- `--return-route <address>` makes the work carry your address through every handoff, so the team's questions about it,
+  and its seats' own permission prompts, come to you as items.
 - Tell the person the `qitemId` it prints. It's how both of you find this work again.
 - If the command times out, check `rig queue show <qitemId>` before trying again. To retry, pass the same id with
   `--id <qitemId>`. Never retry without it: that creates the work twice.
@@ -104,6 +105,22 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> \
 - A question can be a seat's permission prompt that the operator or a team seat sent you: show it with the seat, the
   exact action and the choices it offers, and record the person's words the same way. The agent that sent it passes
   their answer to the seat, so don't send that prompt's answer yourself as well.
+- A Claude seat's own permission prompt in your work comes to your address by itself, as its own ask
+  (`qitem-runner-permission-…`). Answer that ask, not the seat. Show the person its exact action and its options
+  (`rig queue show <qitemId> --full`), then record their answer with one of the options it offers:
+
+  ```sh
+  OPENRIG_SESSION_NAME=<address> rig seat decide-permission <qitemId> --option <option id> \
+    --relay --person-said "<the person's words>"
+  ```
+
+  A plain yes or no is the person's own answer: pass it on exactly, with `--relay` and their words. Pick the option
+  that matches it, and never one that also approves later actions (such as "don't ask again") unless they chose that.
+  For words or a condition, decide whether this exact action meets them, and give `--reason "<why>"` with
+  `--person-said` in place of `--relay`: the allow option when it plainly does, the deny option when it plainly doesn't
+  (their words go back to the seat). If you can't tell what they meant, or whether the action meets them, ask them
+  again. An answer after the prompt was answered in the seat's
+  terminal, or after its window, is too late, and the reply says so. Don't type into the seat for it.
 - Some questions go to a registered person directly, not to your address. Those wait where they already answer the
   team, such as the OpenRig TUI or Slack. You can mention them; answering them isn't yours.
 
