@@ -27,26 +27,33 @@ export function typingOffFor(hostId: string, session: string, loadRegistry: () =
 /** A seat-name lookup's deadline. A slower answer is unknown, and unknown refuses nothing. */
 export const SEAT_NAMES_TIMEOUT_MS = 5_000;
 
-/** The other names that machine knows the requested seat by: its current tmux session and its address (pod-member@rig),
- *  from that machine's own seat status (GET /api/seat/status/:ref, which takes either). Its transport delivers to one seat
- *  under either name, so the choice follows the seat, not the spelling a request uses. When that machine can't say (no
- *  answer, an error, a name it doesn't know or that matches two seats), there are none: not knowing refuses nothing. */
-export async function seatNamesOn(host: HttpHostEntry, session: string, deps: RemoteJsonDeps = {}): Promise<string[]> {
+/** The requested seat as that machine's own seat status has it (GET /api/seat/status/:ref, which takes its tmux session or
+ *  its address): the other names it knows the seat by, and the seat's rig and pod. Its transport delivers to one seat under
+ *  either name, so the choice follows the seat, not the spelling a request uses. Null when that machine can't say (no
+ *  answer, an error, a name it doesn't know or that matches two seats): not knowing refuses nothing. */
+export async function seatOn(host: HttpHostEntry, session: string, deps: RemoteJsonDeps = {}):
+  Promise<{ names: string[]; rig: string | null; pod: string | null } | null> {
   const asked = session.trim();
   let res: Awaited<ReturnType<typeof remoteJsonRequest>>;
   try {
     res = await remoteJsonRequest(host, `/api/seat/status/${encodeURIComponent(asked)}`, { method: "GET", timeoutMs: SEAT_NAMES_TIMEOUT_MS,
       fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile });
-  } catch { return []; }
+  } catch { return null; }
   const seat = res.ok && res.payload && typeof res.payload === "object" ? res.payload as Record<string, unknown> : null;
-  if (!seat) return [];
+  if (!seat) return null;
   const names: string[] = [];
   if (typeof seat.current_occupant === "string" && seat.current_occupant) names.push(seat.current_occupant);
+  const rig = typeof seat.rig_name === "string" && seat.rig_name ? seat.rig_name : null;
+  const logicalId = typeof seat.logical_id === "string" && seat.logical_id ? seat.logical_id : null;
   // The address as that machine's transport derives it (session-registry.ts senderAddress): every dot of the logical id a dash.
-  if (typeof seat.logical_id === "string" && seat.logical_id && typeof seat.rig_name === "string" && seat.rig_name) {
-    names.push(`${seat.logical_id.replaceAll(".", "-")}@${seat.rig_name}`);
-  }
-  return names.filter((name) => name !== asked);
+  if (logicalId && rig) names.push(`${logicalId.replaceAll(".", "-")}@${rig}`);
+  // The pod as that machine's pod broadcast matches it (session-transport.ts resolveByPod): the logical id before its first dot.
+  return { names: names.filter((name) => name !== asked), rig, pod: logicalId ? logicalId.split(".")[0]! : null };
+}
+
+/** The other names that machine knows the requested seat by (see seatOn); none when it can't say. */
+export async function seatNamesOn(host: HttpHostEntry, session: string, deps: RemoteJsonDeps = {}): Promise<string[]> {
+  return (await seatOn(host, session, deps))?.names ?? [];
 }
 
 /** The same lookup by host id, through this daemon's registry: none when the registry can't be read or the id names no
