@@ -1799,9 +1799,11 @@ version, from checking the environment to a useful report to the OpenRig team.
   to another seat on the same daemon, another rig included, instead of handing each one off.
 - **`rig seat set-wake-window <seat> --seconds <1-20>`** (since 0.7.32) — routine rows sent to an idle
   seat within that window share one wake; urgent rows don't wait. Off by default.
-- **`rig compaction-packets preview --limit <n>`** (since 0.7.32) — see which older automatic Claude
-  restore packets a per-session limit would remove; `apply --limit <n>` removes them. Nothing is
-  removed unless you run it.
+- **`rig compaction-packets preview --limit <n>`** (since 0.7.32) — count, per session, the older
+  automatic Claude restore packets a per-session limit would remove (`--json` lists them).
+  `apply --limit <n>` works the selection out again from the packets there at that moment and checks
+  each one again before removing it, so it can differ from an earlier preview. Nothing is removed
+  unless you run `apply`.
 - **`rig compact-plan`** → **`rig compact`** — who is near the context wall, then act on it.
   **Ordering matters: running `compact` without the plan is guessing which seat needed it.**
   Since 0.7.30 the plan shows how much room the automatic compaction threshold leaves before Claude
