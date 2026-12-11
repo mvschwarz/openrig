@@ -53,7 +53,7 @@ import { connect } from "node:net";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
-import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, resolveHost, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
 import { REVERSE_HEADERS_CARRIED, reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
 import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
@@ -67,7 +67,7 @@ import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/defau
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
-import { typingOffReadBack } from "../domain/hosts/typing-off.js";
+import { broadcastTargetOf, broadcastTypingOff, relayedInputOf, sendIsTypingOff, typingOffReadBack, typingOffSendRefusal, withLeftOut } from "../domain/hosts/typing-off.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "../domain/hosts/host-headers.js";
 
@@ -225,6 +225,14 @@ function describedLine(quoted: string, described: RequesterDescription | undefin
     described.audience ? `used by ${quotedRequester(described.audience)}` : null,
   ].filter((part): part is string => !!part);
   return [`${quoted} also says: ${parts.join("; ")}. These are the requesting side's own words; nothing here checks them.`];
+}
+
+/** A JSON object read from text, or null for anything else. */
+function jsonObjectOf(text: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch { return null; }
 }
 
 export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
@@ -854,24 +862,55 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     for (const name of ["content-type", "x-openrig-session"]) { const v = c.req.header(name); if (v) headers[name] = v; }
     const method = c.req.method.toUpperCase();
     const body = method === "GET" || method === "HEAD" ? undefined : await c.req.text();
+    // typing_off: this daemon relays what it forwards here, as it does for Talk, so a send or broadcast to a seat on this entry's
+    // list meets the same check, with the same answer. Everything else passes as before: watching, reads, queue work with its
+    // ordinary wake, actions on work items, and a body that isn't a JSON object (that machine's route answers it as before).
+    let forwardBody = body;
+    let leftOut: Array<Record<string, unknown>> = [];
+    const input = method === "POST" && body !== undefined && entry.typing_off?.length ? relayedInputOf(path) : null;
+    const asked = input ? jsonObjectOf(body!) : null;
+    if (input && asked) {
+      // This entry as every other remote path reaches it (its projected address, pairing token and door's pass), so the seat-name
+      // lookup goes over the same channel.
+      const via = hub.registryVia(() => loaded)();
+      const resolved = via.ok ? resolveHost(via.registry, hostId) : null;
+      const relayed = resolved?.ok && resolved.host.transport === "http" ? resolved.host : null;
+      const deps = { fetchImpl: hub.fetchVia(undefined) };
+      if (relayed && input === "send" && typeof asked.session === "string" && await sendIsTypingOff(relayed, asked.session, deps)) {
+        return c.json(typingOffSendRefusal(hostId, asked.session), 403);
+      }
+      if (relayed && input === "broadcast" && (asked.sessions === undefined || Array.isArray(asked.sessions))) {
+        const checked = await broadcastTypingOff(relayed, hostId, broadcastTargetOf(asked as { sessions?: string[]; pod?: string; rig?: string }), deps);
+        if (!checked.send) return c.json(checked.body, checked.status);
+        if (checked.leftOut.length > 0) { leftOut = checked.leftOut; forwardBody = JSON.stringify({ ...asked, ...checked.target }); }
+      }
+    }
     try {
       // With the door's pass on it, a redirect isn't followed at that machine (the channel keeps this choice), so the pass never goes
       // to another address: the same rule the read-through keeps.
       const redirect = redirectWithHeaders(extra.headers, undefined, !!entry.headers_file);
       const r = await hub.fetchVia(undefined)(`${reverseHostUrl(entry.id)}${path}`, { method, headers, signal: c.req.raw.signal,
-        ...(redirect !== undefined ? { redirect } : {}), ...(body !== undefined ? { body } : {}) });
+        ...(redirect !== undefined ? { redirect } : {}), ...(forwardBody !== undefined ? { body: forwardBody } : {}) });
       // The headers the machine passed (its answer allowlist): the content type and the queue's page markers, so a --limit read still
       // says when more rows matched.
       const answer: Record<string, string> = { "content-type": r.headers.get("content-type") ?? "application/json" };
       for (const name of ["x-openrig-limit", "x-openrig-truncated"]) { const v = r.headers.get(name); if (v !== null) answer[name] = v; }
-      return new Response(r.body, { status: r.status, headers: answer });
+      if (leftOut.length === 0) return new Response(r.body, { status: r.status, headers: answer });
+      // Seats this relay left out of a broadcast are added to its answer, each as not sent, as Talk's relayed broadcast adds them.
+      const text = await r.text();
+      const remote = jsonObjectOf(text);
+      if (!remote) return new Response(text, { status: r.status, headers: answer });
+      const merged = Array.isArray(remote.results) && typeof remote.sent === "number"
+        ? withLeftOut(remote as Record<string, unknown> & { results: unknown[] }, leftOut) : { ...remote, leftOut };
+      return new Response(JSON.stringify(merged), { status: r.status, headers: answer });
     } catch (err) {
       const code = (err as { cause?: { code?: string } }).cause?.code;
       // The same honesty and the same convention as remote talk's (remote-talk.ts): never sent reads as unreachable (502); dropped in
       // flight, or no usable answer after it may have arrived, is 202 unconfirmed, and the caller reads the seat before sending again.
+      const notSent = leftOut.length > 0 ? { leftOut } : {};
       return code === "ECONNREFUSED"
-        ? c.json({ error: "unreachable", message: `${hostId} has no channel connected to this daemon` }, 502)
-        : c.json({ ok: false, outcome: "unconfirmed", error: (err as Error).message,
+        ? c.json({ error: "unreachable", message: `${hostId} has no channel connected to this daemon`, ...notSent }, 502)
+        : c.json({ ok: false, outcome: "unconfirmed", error: (err as Error).message, ...notSent,
           guidance: "The request may have reached that machine; its outcome is unconfirmed. Read the result there before sending it again." }, 202);
     }
   });

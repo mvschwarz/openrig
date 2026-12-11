@@ -1,0 +1,151 @@
+// A machine that dials in (transport: reverse) is reached by this daemon's own clients, every CLI --host verb included, through
+// /api/hosts/<id>/via/<path>. That forwarder relays input as Talk does, so the machine's typing_off list holds there too: a send or
+// broadcast to a listed seat isn't sent, by any name that machine knows the seat by, while watching, reads, queue work and every
+// other request pass unchanged. The registry is read for each request, so an edit applies to the next one.
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { hostsRoutes } from "../src/routes/hosts.js";
+import { ReverseChannelHub, type HomeChannel } from "../src/domain/hosts/reverse-channel.js";
+import { TYPING_OFF_DETAIL } from "../src/domain/hosts/typing-off.js";
+
+let home = "";
+const prevHome = process.env.OPENRIG_HOME;
+let seen: Array<{ method: string; path: string; body?: string }> = [];
+
+// That machine's seats, as its own seat status answers for each name. The lead desk's seat is also known by its attached terminal's name.
+const LEAD = { current_occupant: "desk-term", rig_name: "team", logical_id: "lead.desk" };
+const SEATS: Record<string, typeof LEAD> = {
+  "lead-desk@team": LEAD,
+  "desk-term": LEAD,
+  "worker-a@team": { current_occupant: "worker-a@team", rig_name: "team", logical_id: "worker.a" },
+};
+
+/** That machine, on the far end of its channel: answers seat status for the names above, records everything else it's sent, and
+ *  answers a broadcast for the seats it was asked to reach. */
+function machine(hub: ReverseChannelHub, id: string): HomeChannel {
+  let channel!: HomeChannel;
+  const answer = (frameId: string, status: number, body: unknown) => queueMicrotask(() => channel.onFrame(JSON.stringify(
+    { t: "res", id: frameId, status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) })));
+  const wire = {
+    readyState: 1,
+    send(data: string) {
+      const f = JSON.parse(data) as { t: string; id: string; method: string; path: string; body?: string };
+      if (f.t !== "req") return;
+      if (f.path.startsWith("/api/seat/status/")) {
+        const seat = SEATS[decodeURIComponent(f.path.slice("/api/seat/status/".length))];
+        answer(f.id, seat ? 200 : 404, seat ?? { error: "seat_not_found" });
+        return;
+      }
+      seen.push({ method: f.method, path: f.path, ...(f.body !== undefined ? { body: f.body } : {}) });
+      if (f.path === "/api/transport/broadcast") {
+        const sessions = (JSON.parse(f.body ?? "{}") as { sessions?: string[] }).sessions ?? ["worker-a@team"];
+        answer(f.id, 200, { total: sessions.length, sent: sessions.length, failed: 0, results: sessions.map((s) => ({ ok: true, sessionName: s, sent: true })) });
+        return;
+      }
+      answer(f.id, 200, { ok: true, sent: true, echoed: f.path });
+    },
+    close() { wire.readyState = 3; },
+  };
+  channel = hub.attach(id, wire);
+  return channel;
+}
+
+function registry(typingOff?: string[]) {
+  writeFileSync(join(home, "hosts.yaml"), JSON.stringify({ hosts: [
+    { id: "mini", transport: "reverse", bearer_file: join(home, "secrets", "host-mini.token"), ...(typingOff ? { typing_off: typingOff } : {}) },
+  ] }));
+}
+
+let a: Hono;
+const post = (path: string, body: unknown) => a.request(`/api/hosts/mini/via${path}`,
+  { method: "POST", headers: { "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body) });
+const forwarded = (path: string) => seen.filter((s) => s.path === path);
+
+beforeAll(() => {
+  home = mkdtempSync(join(tmpdir(), "hosts-via-typing-off-"));
+  process.env.OPENRIG_HOME = home;
+  mkdirSync(join(home, "secrets"), { recursive: true });
+  writeFileSync(join(home, "secrets", "host-mini.token"), "pairing-token-not-a-secret\n", { mode: 0o600 });
+});
+afterAll(() => { rmSync(home, { recursive: true, force: true }); if (prevHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = prevHome; });
+beforeEach(() => {
+  seen = [];
+  registry(["lead-desk@team"]);
+  const hub = new ReverseChannelHub();
+  machine(hub, "mini");
+  a = new Hono();
+  a.route("/api/hosts", hostsRoutes({ bearerToken: null, reverseHub: hub }));
+});
+
+describe("typing_off through the forwarder a dial-home machine is reached by", () => {
+  it("a send to a listed seat isn't sent, by any name that machine knows it by, and its text isn't echoed", async () => {
+    const refusal = { ok: false, host: "mini", sent: false, outcome: "refused", error: "protected_target", detail: TYPING_OFF_DETAIL };
+    const res = await post("/api/transport/send", { session: "lead-desk@team", text: "MARKER-NOT-SENT" });
+    expect(res.status).toBe(403);
+    const body = await res.json();
+    expect(body).toEqual({ ...refusal, session: "lead-desk@team" });
+    expect(JSON.stringify(body)).not.toContain("MARKER-NOT-SENT");
+    // The attached terminal's name is the same seat; send-expected is the same handler there; the path as that machine's router
+    // reads it (decoded, without its query) is the same route.
+    expect(await (await post("/api/transport/send", { session: "desk-term", text: "x" })).json()).toEqual({ ...refusal, session: "desk-term" });
+    expect((await post("/api/transport/send-expected", { session: "lead-desk@team", text: "x", expected: "y" })).status).toBe(403);
+    expect((await post("/api/transport/%73end", { session: "lead-desk@team", text: "x" })).status).toBe(403);
+    expect((await post("/api/transport/send?verify=1", { session: "lead-desk@team", text: "x" })).status).toBe(403);
+    expect(seen.filter((s) => s.path.startsWith("/api/transport/"))).toEqual([]);
+
+    // A seat that isn't listed gets the request exactly as it was sent.
+    const sentBody = JSON.stringify({ session: "worker-a@team", text: "hello" });
+    expect((await post("/api/transport/send", sentBody)).status).toBe(200);
+    expect(forwarded("/api/transport/send")).toEqual([{ method: "POST", path: "/api/transport/send", body: sentBody }]);
+  });
+
+  it("a broadcast leaves listed seats out and sends the rest; one to a rig, pod or every seat that could reach a listed seat isn't sent", async () => {
+    const leftOut = { ok: false, sessionName: "desk-term", sent: false, inputPhase: "not_reached", reason: "protected_target", error: TYPING_OFF_DETAIL };
+    const mixed = await post("/api/transport/broadcast", { sessions: ["desk-term", "worker-a@team"], text: "hi", envelopeSender: "someone" });
+    expect(mixed.status).toBe(200);
+    expect(await mixed.json()).toEqual({ total: 2, sent: 1, failed: 1,
+      results: [{ ok: true, sessionName: "worker-a@team", sent: true }, leftOut] });
+    expect(forwarded("/api/transport/broadcast").map((s) => JSON.parse(s.body!)))
+      .toEqual([{ sessions: ["worker-a@team"], text: "hi", envelopeSender: "someone" }]);
+
+    // Every named seat listed: nothing goes to that machine.
+    seen = [];
+    const none = await post("/api/transport/broadcast", { sessions: ["lead-desk@team"], text: "hi" });
+    expect(none.status).toBe(200);
+    expect(await none.json()).toEqual({ host: "mini", total: 1, sent: 0, failed: 1, results: [{ ...leftOut, sessionName: "lead-desk@team" }] });
+    for (const target of [{ rig: "team" }, { pod: "lead", rig: "team" }, {}]) {
+      const res = await post("/api/transport/broadcast", { ...target, text: "hi" });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ ok: false, host: "mini", sent: 0, error: "protected_target",
+        detail: expect.stringContaining("Typing into lead-desk@team is off here") });
+    }
+    expect(forwarded("/api/transport/broadcast")).toEqual([]);
+
+    // A pod that holds no listed seat goes as sent.
+    expect((await post("/api/transport/broadcast", { pod: "worker", rig: "team", text: "hi" })).status).toBe(200);
+    expect(forwarded("/api/transport/broadcast")).toHaveLength(1);
+  });
+
+  it("watching, reads, queue work and other requests pass; not knowing refuses nothing; an edit to the list applies to the next request", async () => {
+    for (const [path, body] of [["/api/transport/capture", { session: "lead-desk@team" }],
+      ["/api/queue/create", { destinationSession: "lead-desk@team", body: "work for the seat" }]] as const) {
+      expect((await post(path, body)).status).toBe(200);
+      expect(forwarded(path)).toHaveLength(1);
+    }
+    expect((await a.request("/api/hosts/mini/via/api/ps")).status).toBe(200);
+    // A body that isn't a JSON object, and a name that machine can't place, go on as before: that machine answers them.
+    expect((await post("/api/transport/send", "not json")).status).toBe(200);
+    expect((await post("/api/transport/send", { session: "someone-else", text: "x" })).status).toBe(200);
+    expect(forwarded("/api/transport/send")).toHaveLength(2);
+
+    // Off, then on again, on the same daemon and channel, with no restart.
+    registry();
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x" })).status).toBe(200);
+    registry(["lead-desk@team"]);
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x" })).status).toBe(403);
+    expect(forwarded("/api/transport/send")).toHaveLength(3);
+  });
+});
