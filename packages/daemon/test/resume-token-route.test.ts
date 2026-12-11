@@ -3,12 +3,15 @@
 // credential redaction across response/error/event, and terminalAuthGuard.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import nodePath from "node:path";
 import type Database from "better-sqlite3";
 import { Hono } from "hono";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { sessionAdminRoutes } from "../src/routes/sessions.js";
+import { communityHarnessesDir } from "../src/domain/community-harness-presets.js";
 
 function seedRigNodes(db: Database.Database) {
   db.prepare("INSERT INTO rigs (id, name) VALUES (?, ?)").run("rig-1", "test-rig");
@@ -186,5 +189,85 @@ describe("POST /api/sessions/:sessionName/resume-token", () => {
 
     const withAuth = await post(authApp, "dev1-impl@test-rig", { token: "claude-tok", reason: "x" }, { Authorization: "Bearer secret-terminal-token" });
     expect(withAuth.status).toBe(200);
+  });
+
+  describe("#4551: community harness set-resume-token", () => {
+    const writtenPresets: string[] = [];
+    function writePreset(name: string, yaml: string) {
+      const dir = communityHarnessesDir();
+      // Only ever write into the throwaway OpenRig home the test setup made, never a real one.
+      expect(nodePath.basename(nodePath.dirname(dir)), `preset dir ${dir}`).toMatch(/^\.openrig-test-fixture-home-/);
+      fs.mkdirSync(dir, { recursive: true });
+      const file = nodePath.join(dir, `${name}.yaml`);
+      fs.writeFileSync(file, yaml, "utf-8");
+      writtenPresets.push(file);
+    }
+    afterEach(() => {
+      for (const file of writtenPresets.splice(0)) {
+        try { fs.unlinkSync(file); } catch { /* already gone */ }
+      }
+    });
+
+    it("sets a community:<runtime> token when the installed preset declares resume: true, and redacts it", async () => {
+      writePreset("agy-plain", [
+        "format: 1",
+        "name: agy-plain",
+        "command: echo stub",
+        "maintainer: test",
+        "launch_result: true",
+        "resume: true",
+        "limits:",
+        '  - "test preset"',
+      ].join("\n") + "\n");
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, role, runtime) VALUES (?, ?, ?, ?, ?)")
+        .run("node-comm", "rig-1", "dev1.agy", "worker", "agy-plain");
+
+      const { app, sessionRegistry } = createTestApp(db);
+      const s = sessionRegistry.registerSession("node-comm", "dev1-agy@test-rig");
+
+      const lateConvId = "conv-late-id-98765";
+      const res = await post(app, "dev1-agy@test-rig", { token: lateConvId, reason: "captured after first prompt" });
+      expect(res.status).toBe(200);
+      const json = await res.json() as Record<string, unknown>;
+      expect(json).toMatchObject({ ok: true, resumeType: "community:agy-plain", provenance: "operator", redacted: true });
+      expect(JSON.stringify(json)).not.toContain(lateConvId);
+
+      const row = db.prepare("SELECT resume_token, resume_type, resume_provenance FROM sessions WHERE id = ?")
+        .get(s.id) as { resume_token: string; resume_type: string; resume_provenance: string };
+      expect(row).toEqual({ resume_token: lateConvId, resume_type: "community:agy-plain", resume_provenance: "operator" });
+
+      const events = resumeTokenEvents(db);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resumeType: "community:agy-plain", source: "operator_set", redacted: true });
+      expect(JSON.stringify(events)).not.toContain(lateConvId);
+    });
+
+    it("rejects (422) when a community preset does not declare resume: true or is not installed, without echoing token", async () => {
+      writePreset("no-resume-cli", [
+        "format: 1",
+        "name: no-resume-cli",
+        "command: echo stub",
+        "maintainer: test",
+        "limits:",
+        '  - "no resume"',
+      ].join("\n") + "\n");
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, role, runtime) VALUES (?, ?, ?, ?, ?)")
+        .run("node-nores", "rig-1", "dev1.nores", "worker", "no-resume-cli");
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, role, runtime) VALUES (?, ?, ?, ?, ?)")
+        .run("node-uninst", "rig-1", "dev1.uninst", "worker", "missing-harness");
+
+      const { app, sessionRegistry } = createTestApp(db);
+      sessionRegistry.registerSession("node-nores", "dev1-nores@test-rig");
+      sessionRegistry.registerSession("node-uninst", "dev1-uninst@test-rig");
+
+      const rejectedValue = "do-not-echo-value-4551";
+      const r1 = await post(app, "dev1-nores@test-rig", { token: rejectedValue, reason: "manual" });
+      expect(r1.status).toBe(422);
+      expect(await r1.text()).not.toContain(rejectedValue);
+
+      const r2 = await post(app, "dev1-uninst@test-rig", { token: rejectedValue, reason: "manual" });
+      expect(r2.status).toBe(422);
+      expect(await r2.text()).not.toContain(rejectedValue);
+    });
   });
 });
