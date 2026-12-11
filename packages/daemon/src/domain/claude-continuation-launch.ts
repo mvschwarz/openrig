@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { basename } from "node:path";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import type { ClaudeAutoMode } from "./claude-auto-mode.js";
-import { ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
+import { lastClaudeSettingsEntry, ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
 import { shellWords } from "../adapters/shell-quote.js";
 
 /** Transient argv/config selector only; no general environment values or positional startup input. */
@@ -227,11 +227,13 @@ export function sentClaudeAutoMode(args: string[], seat?: ClaudeSettingsSeat): C
 
 /** Remove only named automatic allow rules from readable captured settings and native allow flags. Opaque authored
  *  settings files keep their ordinary handling. A current explicit seat policy is composed after this reconciliation. */
-function withoutAllowRules(args: string[], rules: readonly string[], seat?: ClaudeSettingsSeat): string[] {
+function withoutAllowRules(args: string[], rules: readonly string[], seat?: ClaudeSettingsSeat, effectiveSettingsOnly = false): string[] {
   if (!rules.length) return [...args];
   const removed = new Set(rules);
   const updated = [...args];
+  const effectiveSettingsAt = effectiveSettingsOnly ? lastClaudeSettingsEntry(args)?.at : undefined;
   for (const entry of settingsValues(args, seat)) {
+    if (effectiveSettingsOnly && entry.at !== effectiveSettingsAt) continue;
     const permissions = entry.value?.["permissions"];
     if (!isObject(permissions) || !Array.isArray(permissions["allow"])) continue;
     const allow = permissions["allow"].filter(rule => typeof rule !== "string" || !removed.has(rule));
@@ -307,11 +309,11 @@ export function continuationChoiceNotes(launch: ClaudeContinuationLaunch | undef
   const at = launch.args.lastIndexOf("--model"), inline = [...launch.args].reverse().find(a => a.startsWith("--model="));
   const runningModel = inline?.slice("--model=".length) ?? (at >= 0 ? launch.args[at + 1] : undefined);
   if (model && model !== runningModel) notes.push(`The running model ${runningModel ?? "(no --model flag)"} is kept instead of the saved model ${model}.`);
-  // Use the same reconciliation as the launch, before settings transport. A current team or authored rule can keep
-  // the allowance; an unreadable captured file alone is not evidence that one was removed.
+  // Inspect the effective last settings plus native allow flags, using the launch's rule reconciliation. Ignored
+  // earlier settings cannot prove a prior or retained allowance; an unreadable file alone cannot prove one either.
   if (roster?.rules.length
-    && JSON.stringify(withoutAllowRules(launch.args, roster.rules, roster.seat)) !== JSON.stringify(launch.args)
-    && JSON.stringify(withoutAllowRules(roster.sentArgs, roster.rules, roster.seat)) === JSON.stringify(roster.sentArgs)) {
+    && JSON.stringify(withoutAllowRules(launch.args, roster.rules, roster.seat, true)) !== JSON.stringify(launch.args)
+    && JSON.stringify(withoutAllowRules(roster.sentArgs, roster.rules, roster.seat, true)) === JSON.stringify(roster.sentArgs)) {
     notes.push("This seat's permission choices no longer include the team's automatic roster edit allowance, so Claude may ask before editing the roster.");
   }
   return notes;

@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { composeClaudeLaunchSettings, transportClaudeSettings, ownClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
-import { resumedClaudeArguments, sentClaudeAutoMode } from "../src/domain/claude-continuation-launch.js";
+import { resumedClaudeArguments, sentClaudeAutoMode, continuationChoiceNotes } from "../src/domain/claude-continuation-launch.js";
 
 const roots: string[] = [];
 const seat = () => {
@@ -248,3 +248,30 @@ it.each([false, true])("reconciles an automatic roster allowance in the seat's s
   expect(fs.readFileSync(oldFile, "utf8")).toBe(original);
   expect(warnings).toEqual([]);
 });
+
+it.each([false, true])("composes only the last settings argument (last inline %s)", inline => {
+  const context = seat(), warnings: string[] = [];
+  const first = '{"marker":"ignored"}', last = '{"marker":"effective"}';
+  const firstArgs = inline ? ["--settings", first] : [`--settings=${first}`];
+  const lastArgs = inline ? [`--settings=${last}`] : ["--settings", last];
+  const composed = composeClaudeLaunchSettings([...firstArgs, ...lastArgs], context, context.openrigHome,
+    warnings, settings => ({ ...settings, idleCompaction: false }));
+  const expected = '{"marker":"effective","idleCompaction":false}';
+  expect(composed).toEqual([...firstArgs, ...(inline ? [`--settings=${expected}`] : ["--settings", expected])]);
+  expect(warnings).toEqual([]);
+});
+
+it.each([[false, false], [false, true], [true, false], [true, true]])(
+  "the roster note reads the effective staged settings (last has roster %s, inline %s)", (lastHasRoster, inline) => {
+    const context = seat(), warnings: string[] = [];
+    const rule = "Edit(//fixture/workspace/rosters/*.json)";
+    const value = (allow: string[]) => JSON.stringify({ custom: "x".repeat(70000), permissions: { allow } });
+    const values = [value(lastHasRoster ? [] : [rule]), value(lastHasRoster ? [rule] : [])];
+    const captured = transportClaudeSettings(values.flatMap(value => inline ? [`--settings=${value}`] : ["--settings", value]), context, warnings);
+    expect(captured.join(" ")).not.toContain("permissions");
+    const launch = { args: captured, warnings };
+    const sentArgs = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, context, undefined, [], [rule]);
+    expect(continuationChoiceNotes(launch, "", undefined, { rules: [rule], sentArgs, seat: context })).toEqual(lastHasRoster
+      ? ["This seat's permission choices no longer include the team's automatic roster edit allowance, so Claude may ask before editing the roster."] : []);
+    expect(warnings).toEqual([]);
+  });
