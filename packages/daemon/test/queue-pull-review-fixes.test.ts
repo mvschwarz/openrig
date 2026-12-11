@@ -968,6 +968,53 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(await reply.json()).toMatchObject({ replyTo: B, chainOfRecord: [B] });
     });
 
+    // A pull from an entry that reports this host's own id, under a seat's moved item's id, records a receipt with no kind:
+    // it may be the seat's create. A seat's create under that id keeps the earlier answer there, the row under the id,
+    // and says the match couldn't be checked; nothing new is refused, and the pull's item is unchanged.
+    it("a seat's create under a seat's moved item's id, beside a pull receipt from this host's own id for it, keeps the earlier answer", async () => {
+      const id = "qitem-self-moved-seat-pull-receipt";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const B = ((await (await local(id)).json()) as Created).qitemId;
+      const pulled = await outcome(await acceptFrom("dell", B, { ...BASE, body: "pulled work" }, "host-laptop"));
+      expect(pulled.outcome).toBe("accepted");
+      expect(pulled.localQitemId).not.toBe(B);
+      const count = rows();
+      const res = await local(B, "new work under B");
+      expect(res.status).toBe(201);
+      const out = (await res.json()) as Created;
+      expect(out).toMatchObject({ qitemId: B, body: "local work" });
+      expect(codes(out)).toContain("push_origin_unchecked");
+      expect(rows()).toBe(count);
+      expect(laptop.repo.getById(pulled.localQitemId!)?.body).toBe("pulled work");
+      // Beside a relay's moved item the pull's receipt still answers the seat's create, as on main: only a seat's own moved
+      // item, which main answered with the row under its id, keeps that answer.
+      const other = "qitem-self-moved-relay-pull-receipt";
+      expect((await push(other, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const R = ((await (await relayed(other)).json()) as Created).qitemId;
+      expect((await outcome(await acceptFrom("dell", R, { ...BASE, body: "pulled work" }, "host-laptop"))).outcome).toBe("accepted");
+      const asOnMain = await local(R, "new work under R");
+      expect(asOnMain.status).toBe(409);
+      expect(await asOnMain.json()).toMatchObject({ error: "pull_receipt_conflict" });
+    });
+
+    // A relay's receipt for the id has a kind, so it is never the seat's create: beside a seat's moved item it leaves the
+    // seat's create to arrive as its own item, with no unchecked advisory.
+    it("a seat's create under a seat's moved item's id, beside a relay's receipt for it, arrives as its own item", async () => {
+      const id = "qitem-self-moved-seat-relay-receipt";
+      expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);
+      const B = ((await (await local(id)).json()) as Created).qitemId;
+      expect(B).not.toBe(id);
+      const D = ((await (await relayed(B)).json()) as Created).qitemId;
+      expect(D).not.toBe(B);
+      const res = await local(B, "new work under B");
+      expect(res.status).toBe(201);
+      const out = (await res.json()) as Created;
+      expect(out.qitemId).not.toBe(B);
+      expect(out.qitemId).not.toBe(D);
+      expect(codes(out)).toContain("qitem_id_reassigned");
+      expect(codes(out)).not.toContain("push_origin_unchecked");
+    });
+
     it("a relay's moved item answers a read-back of its new id from either side as a moved item, not as the other side's or an older record", async () => {
       const id = "qitem-self-moved-relay-new-id";
       expect((await push(id, { body: "other host's work" }, "host-sender")).status).toBe(201);

@@ -765,10 +765,13 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
       // Beside an older push receipt without a kind and no seat receipt, which create made that receipt isn't known: the
       // create keeps today's answer, the row under its id, and says the match couldn't be checked; nothing new is refused.
       // So does a pull receipt that adopted this same row under its id (no kind, pointing at the id itself): today the
-      // seat's create is answered by that row, not compared with the pull's payload.
+      // seat's create is answered by that row, not compared with the pull's payload. Beside a seat's own moved item, a
+      // receipt with no kind for its id (a pull from an entry that reports this host's id) may be the seat's create too,
+      // so the create keeps main's answer there as well, against the row under the id, and nothing new is refused.
       if (receiptIfTable(db, S, qitemId, true) === null) {
         const older = receiptIfTable(db, S, qitemId);
-        if (older && (unkindedPush(older) || (older.createKind === null && older.localQitemId === qitemId))) {
+        if (older && (unkindedPush(older)
+          || (older.createKind === null && (older.localQitemId === qitemId || (rowKind === "seat" && movedHere))))) {
           return { kind: "as-is", possibleDuplicateOf: [], originUnchecked: true };
         }
       }
