@@ -23,7 +23,7 @@ function clearEnv(): () => void {
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_DOGFOOD_EVIDENCE_ROOT",
     "OPENRIG_WORKSPACE_PROJECTS_ROOT", "OPENRIG_WORKSPACE_CATALOG_PATH",
     "OPENRIG_CONTEXT_ROOT", "OPENRIG_CONTEXT_PACKS_ROOT",
-    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER",
+    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER", "OPENRIG_RETENTION_RECAPS_KEEP",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_BUNDLE_SERVICES_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
@@ -143,6 +143,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 acp.to (the ACP agent's receiver; default empty).
     // + 1 daemon.seat_poll_interval_ms (#2687 the seat pollers' cadence; applied live, default 1000).
     // + 1 retention.events_days (the history-only event types of events; default 0 = keep).
+    // + 1 retention.recaps_keep (count retention of superseded seat recaps; default 0 = keep all).
     // + 2 retention.closed_content_days, retention.closed_metadata_days (closed-work erasure; default 0 = keep).
     // + 1 retention.erasure_ledger (queue erasure's replay ledger; default empty = none).
     // + 1 ui.topology_remote_seats (read a remote rig's seats in the TUI topology; default off).
@@ -152,7 +153,8 @@ describe("config routes (User Settings v0)", () => {
     // + 2 daemon.allowed_hosts, daemon.allowed_origins (the browser boundary's saved allowlists; default empty).
     // + 1 queue.stuck_sweep_max_rows_per_pass (#3635 max candidates per stuck-sweep pass; default 200, 0 = unlimited).
     // + 1 daemon.queue_wait_max_seconds (#4456 queue reads; default 50).
-    expect(Object.keys(body.settings).length).toBe(122);
+    expect(Object.keys(body.settings).length).toBe(123);
+    expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });
     expect(body.settings["daemon.identity_poll_interval_ms"]).toMatchObject({ value: 5000, source: "default", defaultValue: 5000 });

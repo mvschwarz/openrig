@@ -22,7 +22,7 @@ import { declaredCapabilities } from "./connection-contract.js";
 import { SeatHandoverPlanner, parseHandoverSource, SEAT_HANDOVER_SOURCE_CAPABILITIES, type SeatHandoverPlan, type SeatHandoverSource } from "./seat-handover-planner.js";
 import { discoverClaudeConversationRecords, discoverResumeToken } from "./agent-images/resume-token-discovery.js";
 import { resolveRebuildArtifacts } from "./session-source-rebuild-resolver.js";
-import { PACKET_PREDATES_RECAP_HINT } from "./rebuild-priming-chain.js";
+import { PACKET_PREDATES_RECAP_HINT, type RebuildPrimingChain } from "./rebuild-priming-chain.js";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, sep } from "node:path";
 import { keptGuidanceSeatLine, lstatLinkInfo, putBackSeatGuidance, readNodeStartupSnapshot, seatStartupTextFiles, type SeatStartupTextFile } from "./restore-guidance.js";
@@ -391,7 +391,9 @@ interface SeatHandoverServiceDeps {
    * chain. Wired in production to seat-recap-store (listRecapChain) + the
    * topology.root seat layout.
    */
-  rebuildPrimingResolver?: (seatRef: string) => { artifacts: Array<{ address: string; label: string; optional?: true }> } | { emptyReason: string };
+  rebuildPrimingResolver?: (seatRef: string, generation: string | null) => RebuildPrimingChain | Promise<RebuildPrimingChain>;
+  /** Physical cutover only: the predecessor process has been proved gone. */
+  retireRebuildHistory?: (seatRef: string, generation: string) => string[];
   /** OPR.0.5.5.5 — filesystem existence check for declared rebuild artifacts
    *  (the session-source-rebuild-resolver seam). Default: node:fs existsSync;
    *  tests inject. */
@@ -416,6 +418,7 @@ export class SeatHandoverService {
   private authoredRecapResolver: SeatHandoverServiceDeps["authoredRecapResolver"] | null;
   private activityOracle: SeatHandoverServiceDeps["activityOracle"] | null;
   private rebuildPrimingResolver: SeatHandoverServiceDeps["rebuildPrimingResolver"] | null;
+  private retireRebuildHistory: SeatHandoverServiceDeps["retireRebuildHistory"];
   private rebuildArtifactExists: (path: string) => boolean;
   /** Injectable sleep (tests): also carries the shared paste-then-submit settle in deliverRestorePacket. */
   private sleep: (ms: number) => Promise<void>;
@@ -444,6 +447,7 @@ export class SeatHandoverService {
     this.predecessorRecapResolver = deps.predecessorRecapResolver ?? null;
     this.authoredRecapResolver = deps.authoredRecapResolver ?? null;
     this.rebuildPrimingResolver = deps.rebuildPrimingResolver ?? null;
+    this.retireRebuildHistory = deps.retireRebuildHistory;
     this.rebuildArtifactExists = deps.rebuildArtifactExists ?? existsSync;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.appliedLaunchObservations = new AppliedLaunchObservationStore(deps.db);
@@ -843,6 +847,10 @@ export class SeatHandoverService {
       ...(forkSource ? { forkSource } : {}),
       onReplacementStarted: () => {
         if (predecessorGeneration) this.appliedLaunchObservations.invalidateGeneration(predecessorGeneration);
+        if (predecessorGeneration && this.retireRebuildHistory) {
+          try { coreCopyNotes.push(...this.retireRebuildHistory(input.seatRef, predecessorGeneration)); }
+          catch (error) { coreCopyNotes.push(`Rebuild recap history retained: ${error instanceof Error ? error.message : String(error)}`); }
+        }
         if (corePluginDir) coreCopyNotes.push(...retireSeatCoreSkillCopiesForNode(this.db, node.id, corePluginDir));
       },
     };
@@ -984,7 +992,7 @@ export class SeatHandoverService {
       // durable chain — the live incumbent's context is deliberately not
       // trusted. The executed set, its gaps, and an empty chain are all named.
       const chain = this.rebuildPrimingResolver
-        ? this.rebuildPrimingResolver(input.seatRef)
+        ? await this.rebuildPrimingResolver(input.seatRef, occupantGeneration)
         : { emptyReason: "no rebuild priming resolver wired on this daemon" };
       let primedArtifacts: Array<{ address: string; label: string; optional?: true }> = [];
       let gaps: string[] = [];
@@ -994,7 +1002,7 @@ export class SeatHandoverService {
           { mode: "rebuild", ref: { kind: "artifact_set", value: chain.artifacts.map((artifact) => artifact.address) } },
           { exists: this.rebuildArtifactExists },
         );
-        gaps = resolved.gaps;
+        gaps = [...resolved.gaps, ...(chain.historyGap ? [chain.historyGap] : [])];
         if (resolved.ok) {
           const present = new Set(resolved.files.map((file) => file.absolutePath));
           primedArtifacts = chain.artifacts.filter((artifact) => present.has(artifact.address));

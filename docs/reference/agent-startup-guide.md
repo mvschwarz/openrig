@@ -425,8 +425,27 @@ the newest `output.rebuild_recaps` paths (default 3) and their shared
 `recap-superseded/` folder when that pointer covers the complete history. Other
 layouts retain the full list. Set `rig config set output.rebuild_recaps 0` to
 always list every path; `OPENRIG_OUTPUT_REBUILD_RECAPS` overrides the setting.
-This changes only the briefing: the handover result still records every resolved
-artifact, and no recap file is removed.
+This changes only the briefing. The handover result still records every resolved artifact.
+
+To bound the files kept on disk, set `rig config set retention.recaps_keep 20`
+for this OpenRig installation. The same limit applies separately to each seat
+after a successful `rig context recap-write`. The default `0` keeps all history.
+The current `RECAP.md` stays outside the limit. Removed history cannot be recovered.
+With retention enabled, a rebuild takes a separate snapshot of its selected
+history in `.recap-rebuilds/<generation>/`. Recap writes can then prune the live
+history while the successor reads its copy. With retention off, rebuilds use
+the stable live history without copying it. During a handover, physical replacement removes only
+the departed generation's copy, after its process has been proved gone.
+Prompt submission alone does not retire a copy. Copies whose readers cannot
+be shown finished remain outside the live history limit; cleanup failures are
+reported and keep the copy.
+If the recap reservation remains busy after 30 seconds, the new recap is still
+published atomically, preserving the previous current recap in the archive and
+warning that history cleanup was deferred. That save does not prune any history
+or remove or take over the holder's reservation. A holder that finishes later
+can replace the current recap with its own write; publication order determines
+the current version. A later normal save resumes retention cleanup. Cleanup failures after publication also
+leave the save successful and report the extra retained history.
 
 For Codex rebuilds, OpenRig also carries a complete supported native permission policy read from the live
 predecessor's own conversation and process, without adding fresh-launch grants. A later recorded seat permission

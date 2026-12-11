@@ -1,4 +1,5 @@
 import { RunnerChannel } from "../domain/runner-channel.js";
+import { parseSessionName } from "../domain/session-name.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
 import { OutboxHandler, heldMessagesNotice } from "../domain/outbox-handler.js";
 import { Hono, type Context } from "hono";
@@ -21,7 +22,7 @@ import { makePredecessorRecapResolver } from "../domain/predecessor-recap-resolv
 import type { ContextUsageStore } from "../domain/context-usage-store.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { resolveAuthoredRecapPointer } from "../domain/context-packs/seat-recap-store.js";
+import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRecapHistory } from "../domain/context-packs/seat-recap-store.js";
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -349,11 +350,19 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     // OPR.0.5.5.5 (fix B3) — the ONE production rebuild priming chain builder
     // (rebuild-priming-chain.ts): RECAP.md, LEARNED.md, latest restore packet
     // when the seat's restore-pending marker names one, superseded recaps
-    // newest-first. Declares only; the service existence-filters (named gaps).
-    rebuildPrimingResolver: (seatRef: string) => buildRebuildPrimingChain(seatRef, {
+    // newest-first from the rebuild's snapshot. The service existence-filters (named gaps).
+    rebuildPrimingResolver: (seatRef, generation) => buildRebuildPrimingChain(seatRef, {
       topologyRoot: String(new SettingsStore().resolveOne("topology.root").value),
       openrigHome: OPENRIG_HOME,
-    }),
+    }, generation),
+    retireRebuildHistory: (seatRef, generation) => {
+      const parsed = parseSessionName(seatRef);
+      if (parsed.kind !== "canonical") return [`Rebuild recap history retained: invalid seat ref ${seatRef}`];
+      const seatDir = resolveSeatRecapDirectory({
+        topologyRoot: String(new SettingsStore().resolveOne("topology.root").value), rig: parsed.rig, seat: parsed.member,
+      });
+      return retireRebuildRecapHistory(seatDir, generation);
+    },
     // OPR.0.4.6.PI1 FR-6 — the Pi adapter in the runtime-adapter map exposes
     // the pi-runner sidecar reader; reuse it structurally (no new context var).
     piRunnerStateStore: (() => {
