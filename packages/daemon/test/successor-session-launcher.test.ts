@@ -973,4 +973,39 @@ describe("SuccessorSessionLauncher", () => {
       });
     });
   });
+
+  // A move back to the default login (a staged clear) starts the successor in a new session built from the seat's configured
+  // environment. A credential only the predecessor's session holds is never read into it; the daemon's configured default is.
+  describe("a staged clear's new session", () => {
+    const stage = (l: SuccessorSessionLauncher) => l.stageSuccessor({
+      node: { id: "node-1", runtime: "claude-code", cwd: "/w" },
+      canonicalSession: "dev-impl@rig",
+      stagingSession: "openrig-switch-1",
+      occupantGeneration: "gen-1",
+      onPaneCreated: () => {},
+      staged: { prepare: async () => [], binding: { accountHome: null, accountToken: null } },
+    });
+    const withDefault = (sessionEnv: Record<string, string>) => new SuccessorSessionLauncher({ createSession, listPanes, killSession,
+      respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv,
+      setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter, discoveryRepo, {
+      sessionEnv, newId: () => "01ABCDEFG", runtimeAdapters: { "claude-code": fakeAdapter("claude-code") },
+      readinessTimeoutMs: 50, sleep: async () => {}, exitPollMs: 1, exitTimeoutMs: 5 });
+
+    it("never carries a credential only the predecessor's session holds", async () => {
+      getSessionEnv.mockImplementation(async (_session: string, key: string) =>
+        key === "CLAUDE_CODE_OAUTH_TOKEN" ? "synthetic-predecessor-only" : undefined);
+      expect((await stage(launcher())).ok).toBe(true);
+      const env = createSession.mock.calls[0]![2] as Record<string, string>;
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      expect(Object.values(env)).not.toContain("synthetic-predecessor-only");
+    });
+
+    it("carries the configured default's credential when the daemon forwards one", async () => {
+      getSessionEnv.mockImplementation(async (_session: string, key: string) =>
+        key === "CLAUDE_CODE_OAUTH_TOKEN" ? "synthetic-predecessor-only" : undefined);
+      expect((await stage(withDefault({ OPENRIG_HOME: "/home", HOME: "/daemon-home", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-configured-default" }))).ok).toBe(true);
+      const env = createSession.mock.calls[0]![2] as Record<string, string>;
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("synthetic-configured-default");
+    });
+  });
 });
