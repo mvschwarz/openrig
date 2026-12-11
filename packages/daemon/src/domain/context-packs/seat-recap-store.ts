@@ -204,16 +204,17 @@ export async function writeSeatRecap(opts: { seatDir: string; content: string; n
     });
   } catch (error) {
     if (!(error instanceof RecapReservationBusy)) throw error;
-    // Preserve the live holder's reservation and history. Publication still uses a
-    // complete staged file and atomic rename; only archiving/pruning is deferred.
-    publishSeatRecap(opts, false);
-    warnings.push(`Recap written; history archiving and cleanup deferred: ${errorMessage(error)}`);
+    // Archive publication uses unique staging bytes and exclusive names, so it
+    // can preserve current continuity without taking over the live reservation.
+    // Defer only pruning; another reader may still be copying the live history.
+    publishSeatRecap(opts);
+    warnings.push(`Recap written; history cleanup deferred: ${errorMessage(error)}`);
     superseded = listRecapChain(opts.seatDir).length;
   }
   return { superseded, warnings };
 }
 
-function publishSeatRecap(opts: { seatDir: string; content: string; now?: () => number }, archiveHistory = true): void {
+function publishSeatRecap(opts: { seatDir: string; content: string; now?: () => number }): void {
   // No link is followed inside the seat folder: a seat may write its own folder (a Codex writable root), and the daemon
   // writes here for it through the recap route, so a link at RECAP.md or recap-superseded/ could carry that write out of
   // the folder. Checked before anything is touched (dangling links included); a change between this check and the write
@@ -246,7 +247,7 @@ function publishSeatRecap(opts: { seatDir: string; content: string; now?: () => 
     stagedOwned = true;
     closeSync(stagedFd);
     writeFileSync(staged, opts.content);
-    if (archiveHistory && existsSync(current)) {
+    if (existsSync(current)) {
       const chainDir = join(opts.seatDir, CHAIN_DIRNAME);
       mkdirSync(chainDir, { recursive: true });
       const candidate = join(chainDir, `.RECAP-${randomUUID()}.tmp`);

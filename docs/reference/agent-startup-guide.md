@@ -440,10 +440,11 @@ Prompt submission alone does not retire a copy. Copies whose readers cannot
 be shown finished remain outside the live history limit; cleanup failures are
 reported and keep the copy.
 If the recap reservation remains busy after 30 seconds, the new recap is still
-published atomically, with a warning that history archiving and cleanup were
-deferred. That save does not archive the previous current recap or prune any
-history, and never removes or takes over the holder's reservation. A later
-normal save resumes history handling. Cleanup failures after publication also
+published atomically, preserving the previous current recap in the archive and
+warning that history cleanup was deferred. That save does not prune any history
+or remove or take over the holder's reservation. A holder that finishes later
+can replace the current recap with its own write; publication order determines
+the current version. A later normal save resumes retention cleanup. Cleanup failures after publication also
 leave the save successful and report the extra retained history.
 
 For Codex rebuilds, OpenRig also carries a complete supported native permission policy read from the live

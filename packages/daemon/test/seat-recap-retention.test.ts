@@ -237,7 +237,7 @@ describe("superseded recap count retention", () => {
 
   it.each([0, 1])("publishes after an expired reservation wait and defers history (keep=%s)", async (keepSuperseded) => {
     const seatDir = fixture();
-    await writeSeatRecap({ seatDir, content: content(0) });
+    for (let n = 0; n < 3; n++) await writeSeatRecap({ seatDir, content: content(n) });
     const holder = new Database(join(seatDir, ".recap-write.sqlite"), { fileMustExist: true });
     holder.pragma("journal_mode = MEMORY");
     holder.exec("BEGIN IMMEDIATE");
@@ -245,11 +245,12 @@ describe("superseded recap count retention", () => {
     const clock = vi.spyOn(performance, "now").mockReturnValueOnce(started).mockReturnValue(started + 31_000);
     const release = setTimeout(() => holder.close(), 150);
     try {
-      await expect(writeSeatRecap({ seatDir, content: content(1), keepSuperseded })).resolves.toMatchObject({
-        superseded: 0, warnings: [expect.stringMatching(/history.*deferred/i)],
+      await expect(writeSeatRecap({ seatDir, content: content(3), keepSuperseded })).resolves.toMatchObject({
+        superseded: 3, warnings: [expect.stringMatching(/history cleanup deferred/i)],
       });
-      expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(1));
-      expect(history(seatDir)).toEqual([]);
+      expect(readFileSync(join(seatDir, "RECAP.md"), "utf8")).toBe(content(3));
+      // Preserve the previous current bytes, and skip pruning even at keep=1.
+      expect(history(seatDir)).toEqual([0, 1, 2].map(content));
       // The original holder still owns the very same reservation.
       const contender = new Database(join(seatDir, ".recap-write.sqlite"), { timeout: 0 });
       try { expect(() => contender.exec("BEGIN IMMEDIATE")).toThrow(/locked/); }
