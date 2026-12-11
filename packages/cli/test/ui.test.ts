@@ -332,13 +332,57 @@ describe("rig ui open", () => {
       expect(exitCode).toBeUndefined();
     });
 
+    // Windows hands the address to the default browser through Start-Process, run by the System32 PowerShell with the
+    // address as one quoted literal in an encoded script, so no shell re-reads it.
+    const windowsScript = (args: string[]) => {
+      expect(args.slice(0, -1)).toEqual(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+      return Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    };
+
+    it("Windows opens the address in the default browser", async () => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "win32", env: { SystemRoot: "D:\\Windows" }, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).not.toHaveBeenCalled();
+      expect(deps.exec).toHaveBeenCalledTimes(1);
+      const [command, args] = vi.mocked(deps.exec).mock.calls[0]!;
+      expect(command).toBe("D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+      expect(windowsScript(args)).toBe("$ErrorActionPreference = 'Stop'; Start-Process -FilePath 'http://127.0.0.1:8888'");
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs.join("\n")).not.toMatch(/couldn't open/i);
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("Windows keeps an override address with quotes and spaces as one literal", async () => {
+      vi.stubEnv("OPENRIG_UI_URL", "http://localhost:5173/?q=it's here&x=$(y)");
+      try {
+        const deps: UiDeps = { ...runningDeps(8888), platform: "win32", env: {} };
+        const { logs } = await run(deps);
+        const [command, args] = vi.mocked(deps.exec).mock.calls[0]!;
+        expect(command).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        expect(windowsScript(args)).toBe("$ErrorActionPreference = 'Stop'; Start-Process -FilePath 'http://localhost:5173/?q=it''s here&x=$(y)'");
+        expect(logs).toContain("http://localhost:5173/?q=it's here&x=$(y)");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("Windows says why when the browser can't be started, printing the address", async () => {
+      const exec = vi.fn(async () => { throw new Error("Start-Process failed"); });
+      const deps: UiDeps = { ...runningDeps(8888, exec), platform: "win32", env: {} };
+      const { logs, exitCode } = await run(deps);
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs).toContain("Couldn't open a browser here (Start-Process failed). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
+
     it("another platform prints the address and why, launching nothing", async () => {
       const launch = vi.fn(async () => {});
-      const deps: UiDeps = { ...runningDeps(8888), platform: "win32", env: {}, launch };
+      const deps: UiDeps = { ...runningDeps(8888), platform: "freebsd", env: {}, launch };
       const { logs, exitCode } = await run(deps);
       expect(launch).not.toHaveBeenCalled();
       expect(deps.exec).not.toHaveBeenCalled();
-      expect(logs).toContain("Couldn't open a browser here (no browser opener is known on win32). Open the address above in your browser.");
+      expect(logs).toContain("Couldn't open a browser here (no browser opener is known on freebsd). Open the address above in your browser.");
       expect(exitCode).toBeUndefined();
     });
   });
