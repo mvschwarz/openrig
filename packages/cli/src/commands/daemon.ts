@@ -357,7 +357,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // know whether the kernel itself reached ready. Operators who
         // need a kernel-ready signal opt in here.
         if (opts.waitForKernel) {
-          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage } = await import("../daemon-lifecycle.js");
+          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage, kernelStartupFailed } = await import("../daemon-lifecycle.js");
           const { attentionLines, checkKernelAttention } = await import("../seat-attention.js");
           const { DaemonClient } = await import("../client.js");
           const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
@@ -383,7 +383,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           } else {
             // Honest 3-part error per banked discipline.
             console.error(
-              `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n` +
+              (kernelStartupFailed(result.kernelState) ? "Error: kernel failed to start.\n" : `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n`) +
                 `Reason: kernel_state=${result.kernelState ?? "unknown"}` +
                 (result.detail ? `; ${result.detail}` : "") +
                 "\n" +

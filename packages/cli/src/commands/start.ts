@@ -11,6 +11,7 @@ import {
   startDaemon,
   waitForKernelReady,
   skippedKernelMessage,
+  kernelStartupFailed,
   kernelEntranceMessage,
   type LifecycleDeps, daemonStatusGuard } from "../daemon-lifecycle.js";
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
@@ -348,7 +349,7 @@ ever run). Left-out rigs don't change the exit code.
           // This command does not restore a kernel the daemon skipped; say why, and the way back.
           if (!opts.json) console.log(skippedKernelMessage(kernelResult.detail));
         } else {
-          const terminalFailure = ["auth_blocked", "spec_missing", "bootstrap_failed", "degraded"].includes(kernelResult.kernelState ?? "");
+          const terminalFailure = kernelStartupFailed(kernelResult.kernelState);
           console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
           console.error("Cannot proceed to rig restore without a working kernel.");
           console.error("Fix: resolve the kernel issue, then rerun: rig start");
