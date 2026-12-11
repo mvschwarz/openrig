@@ -16,6 +16,35 @@ describe.skipIf(process.platform !== "win32")("native Windows local transfer", (
     return runFileCopy(plan.plan);
   };
 
+  it.each(["/", "\\"])("treats a destination ending in %s as a directory", separator => fixture(async root => {
+    const src = path.join(root, "note.txt");
+    const dst = path.join(root, "out");
+    await writeFile(src, "new");
+
+    const preview = await copy(src, dst + separator, true);
+    expect(preview).toMatchObject({ ok: true, filesTransferred: 1 });
+    expect(preview.stdout).toContain(path.join(dst, "note.txt"));
+    await expect(lstat(dst)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await copy(src, dst + separator)).toMatchObject({ ok: true, filesTransferred: 1 });
+    expect(await readFile(path.join(dst, "note.txt"), "utf8")).toBe("new");
+
+    const existingFile = path.join(root, "existing-file");
+    await writeFile(existingFile, "keep");
+    expect(await copy(src, existingFile + separator, true)).toMatchObject({ ok: false, failedStep: "local-copy-failed" });
+    expect(await copy(src, existingFile + separator)).toMatchObject({ ok: false, failedStep: "local-copy-failed" });
+    expect(await readFile(existingFile, "utf8")).toBe("keep");
+
+    const folder = path.join(root, "folder");
+    await mkdir(folder);
+    await writeFile(path.join(folder, "child"), "child");
+    const nested = path.join(root, "nested");
+    expect(await copy(folder, nested + separator)).toMatchObject({ ok: true });
+    expect(await readFile(path.join(nested, "folder", "child"), "utf8")).toBe("child");
+    const flat = path.join(root, "flat");
+    expect(await copy(folder + separator, flat + separator)).toMatchObject({ ok: true });
+    expect(await readdir(flat)).toEqual(["child"]);
+  }));
+
   it("copies Unicode file data, overwrites a destination, and skips unchanged data", () => fixture(async root => {
     const src = path.join(root, "source 日本語.txt"), dst = path.join(root, "destination.txt");
     const data = Buffer.from("native 🙂\n");

@@ -207,9 +207,18 @@ export async function runNativeLocalCopy(plan: CopyPlan, moveEntry = moveLocalEn
     const dst = path.resolve(plan.dst.path);
     const source = await entryStat(src);
     const destination = await stat(dst);
+    const directoryRequired = plan.dst.path.endsWith(path.sep) || plan.dst.path.endsWith("/");
+    if (directoryRequired && destination && !destination.isDirectory()) {
+      throw new Error(`Destination with a trailing separator must be a directory: ${dst}`);
+    }
     const contentsOnly = plan.src.path.endsWith(path.sep) || plan.src.path.endsWith("/");
-    const target = destination?.isDirectory() && !(source.isDirectory() && contentsOnly) ? path.join(dst, path.basename(src)) : dst;
+    const nestSource = (directoryRequired || destination?.isDirectory()) && !(source.isDirectory() && contentsOnly);
+    const target = nestSource ? path.join(dst, path.basename(src)) : dst;
     await rejectOverlap(src, target, source.isDirectory());
+    if (directoryRequired && nestSource && !destination) {
+      changes.push(`cd ${dst}`);
+      if (!plan.dryRun) await mkdir(dst);
+    }
     await copy(src, target);
     return { ok: true, failedStep: "none", exitCode: 0, stdout: changes.join("\n"), stderr: "", filesTransferred, bytesTransferred, transport: "native-local" };
   } catch (error) {
