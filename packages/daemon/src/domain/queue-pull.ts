@@ -354,6 +354,11 @@ function unkindedPush(receipt: PullReceipt): boolean {
   return receipt.senderEntry === PUSH_RECEIPT_ENTRY && receipt.createKind === null;
 }
 
+/** Whether the row under this id is an item moved here from another id: a receipt names it under another remote id. */
+function isMovedItem(db: Database.Database, qitemId: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId);
+}
+
 /** Whose a row held under this host's own id is (#4345 item 10): a seat's create (the local-create marker), or a relay's
  *  (its payload digest), or `unknown` when that wasn't recorded (no digest). A row that is itself a moved item is read
  *  by the receipt that moved it: a seat's, else a relay's or a pull's, `unknown` for a push receipt without a kind. */
@@ -456,7 +461,7 @@ export function resolvePulledReference(db: Database.Database, id: string, sender
   const origin = itemOrigin(db, id);
   if (origin?.senderHostId !== senderHostId || !exists(id)) return null;
   if (!self) return id;
-  const moved = !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(id, id);
+  const moved = isMovedItem(db, id);
   return selfRowKind(db, id, origin.digest) === "relay" && !moved ? id : null;
 }
 
@@ -601,7 +606,7 @@ function priorUse(repo: QueueRepository, input: AcceptInput): PriorUse {
     // relay's push is. So is an unclassified row (no recorded digest, from an older build): it keeps the earlier rule, so
     // a different payload is a conflict and erased work under the id isn't stored again.
     const neighbour = origin !== null && sender !== null && sender === selfHostIdOf(repo.db) && (selfRowKind(repo.db, id, origin.digest) === "seat"
-      || !!repo.db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(id, id));
+      || isMovedItem(repo.db, id));
     if (sender !== null && origin?.senderHostId === sender && !neighbour) {
       // Only a row kept under its sender's id is adopted: one a receipt already names (a push moved to this id) keeps it.
       if (origin.digest === input.digest) {
@@ -750,19 +755,23 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
   if (S !== null && rowHere && holderHere === S) {
     if (holderHere !== sender.selfHostId) return { kind: "as-is", possibleDuplicateOf: [] };
     const digest = origin!.digest;
-    const movedHere = !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId);
+    const movedHere = isMovedItem(db, qitemId);
     const rowKind = selfRowKind(db, qitemId, digest);
     if (seat) {
-      if (rowKind === "seat") return { kind: "as-is", possibleDuplicateOf: [] };
+      // A seat's row the seat's create keeps, unless it is itself a moved item: under its new id it is neither side's.
+      if (rowKind === "seat" && !movedHere) return { kind: "as-is", possibleDuplicateOf: [] };
       if (rowKind === "unknown") return { kind: "as-is", possibleDuplicateOf: [], originUnchecked: true };
       // A relay's row (or a relay's moved item): the seat's create is other work, found by its own receipt or moved below.
       // Beside an older push receipt without a kind and no seat receipt, which create made that receipt isn't known: the
       // create keeps today's answer, the row under its id, and says the match couldn't be checked; nothing new is refused.
       // So does a pull receipt that adopted this same row under its id (no kind, pointing at the id itself): today the
-      // seat's create is answered by that row, not compared with the pull's payload.
+      // seat's create is answered by that row, not compared with the pull's payload. Beside a seat's own moved item, a
+      // receipt with no kind for its id (a pull from an entry that reports this host's id) may be the seat's create too,
+      // so the create keeps main's answer there as well, against the row under the id, and nothing new is refused.
       if (receiptIfTable(db, S, qitemId, true) === null) {
         const older = receiptIfTable(db, S, qitemId);
-        if (older && (unkindedPush(older) || (older.createKind === null && older.localQitemId === qitemId))) {
+        if (older && (unkindedPush(older)
+          || (older.createKind === null && (older.localQitemId === qitemId || (rowKind === "seat" && movedHere))))) {
           return { kind: "as-is", possibleDuplicateOf: [], originUnchecked: true };
         }
       }
@@ -862,11 +871,14 @@ export function senderLocalItem(db: Database.Database, qitemId: string, senderHo
   // relay (or a pull) takes its receipt, else its own unmoved relay row, never an unclassified one (its create moves),
   // and nothing for an id that an unclassified record names.
   const rowKind = ownRow ? selfRowKind(db, qitemId, origin!.digest) : null;
-  const movedHere = ownRow && !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId);
+  const movedHere = ownRow && isMovedItem(db, qitemId);
   const seatReceipt = receiptIfTable(db, senderHostId, qitemId, true);
   // Beside a relay's row, a push receipt without a kind (and no seat receipt) leaves the seat's create on that row, as
-  // today, so the seat side reads it there too.
-  const seatItem = rowKind === "seat" || rowKind === "unknown" ? qitemId
+  // today, so the seat side reads it there too. Under a known moved item's id, a seat's create arrives with its own
+  // seat receipt (#4658 follow-up), which the seat side takes, as that create's retry does; before such a create, it
+  // reads the row.
+  const seatItem = seatReceipt && knownMovedItem(db, qitemId) ? seatReceipt.localQitemId
+    : rowKind === "seat" || rowKind === "unknown" ? qitemId
     : seatReceipt?.localQitemId ?? (receipt && unkindedPush(receipt) ? rowKind === "relay" ? qitemId : receipt.localQitemId : undefined);
   const relayItem = receipt?.localQitemId ?? (rowKind === "relay" && !movedHere ? qitemId : undefined);
   // A relay's reference to an id something unclassified names links nothing: an unknown kind may be the seat's.
@@ -877,14 +889,25 @@ export function senderLocalItem(db: Database.Database, qitemId: string, senderHo
 }
 
 /**
+ * #4658 follow-up: whether the row under this id is itself a moved item whose receipt says whose create it was (a seat's
+ * or a relay's, or a pull). Such an item is that create's work, never a create sent under its new id. One moved by a push
+ * receipt without a kind is from before this host told the two creates apart, and its read-back answers as before.
+ */
+export function knownMovedItem(db: Database.Database, qitemId: string): boolean {
+  return isMovedItem(db, qitemId) && selfRowKind(db, qitemId, null) !== "unknown";
+}
+
+/**
  * #4345 item 10: whether the item the seat side reads under this host's own id (`senderLocalItem` with `provenLocal`)
  * is the seat's by a record that says so: the seat's row under the id, or a seat receipt. An item reached through a
  * record from before this host told the two creates apart (a row without a digest, a push receipt without a kind, or
- * a relay's row beside one) can't be shown to be the seat's, so a lost create's read-back doesn't confirm from it.
+ * a relay's row beside one) can't be shown to be the seat's, so a lost create's read-back doesn't confirm from it. Nor
+ * does a moved item under its new id: it is the work of the create that moved, not of a create sent under that id.
  */
 export function seatItemProven(db: Database.Database, qitemId: string, senderHostId: string, localQitemId: string): boolean {
   const origin = itemOrigin(db, qitemId);
-  if (localQitemId === qitemId && origin?.senderHostId === senderHostId && selfRowKind(db, qitemId, origin.digest) === "seat") return true;
+  if (localQitemId === qitemId && origin?.senderHostId === senderHostId && selfRowKind(db, qitemId, origin.digest) === "seat"
+    && !isMovedItem(db, qitemId)) return true;
   return receiptIfTable(db, senderHostId, qitemId, true)?.localQitemId === localQitemId;
 }
 
