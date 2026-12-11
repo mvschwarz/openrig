@@ -4,6 +4,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { formatIntakeNote, streamIntakeQitemId, streamIntakeRecord, StreamIntakeCoordinator, STREAM_INTAKE_TAG } from "../src/domain/stream-intake.js";
+import { readInboxWork } from "../src/domain/queue-inbox-wait.js";
+import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import type { StreamItem } from "../src/domain/stream-store.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
@@ -191,10 +193,15 @@ describe("StreamIntakeCoordinator", () => {
       expect(rowBefore.priority).toBe("routine");
       expect(sends).toHaveLength(1);
 
+      const { cursor } = readInboxWork(queueRepo, "queue.worker", null);
+      const progress = lastMeaningfulTransition(db, rowBefore.qitemId);
       streamStore.emit({ sourceSession: "dev@s", body: "Urgent problem!", hintUrgency: "critical", hintDestination: "reviewer@kernel" });
       await new Promise((r) => setTimeout(r, 50));
       const rowAfter = queueRepo.getById(rowBefore.qitemId)!;
       expect(rowAfter.priority).toBe("urgent");
+      expect(readInboxWork(queueRepo, "queue.worker", cursor).items)
+        .toMatchObject([{ qitemId: rowBefore.qitemId, priority: "urgent" }]);
+      expect(lastMeaningfulTransition(db, rowBefore.qitemId)).toEqual(progress);
 
       // Verify re-wake was triggered with urgent admission
       expect(sends).toHaveLength(2);
@@ -245,6 +252,30 @@ describe("StreamIntakeCoordinator", () => {
       expect(sends).toHaveLength(2);
       expect(sends[1]!.target).toBe("queue.worker");
       expect(sends[1]!.opts.urgent).toEqual({ by: "OpenRig" });
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("returns an intake update after the cursor when the tagged task has an ordinary ID", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+    const destination = "queue.worker";
+    const row = await queueRepo.create({
+      sourceSession: "intake@team", destinationSession: destination, body: "Existing intake batch",
+      tags: [STREAM_INTAKE_TAG], nudge: false,
+    });
+    expect(row.qitemId).not.toMatch(/^qitem-stream-intake-/);
+    const { cursor } = readInboxWork(queueRepo, destination, null);
+    const progress = lastMeaningfulTransition(db, row.qitemId);
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination });
+    coordinator.start();
+    try {
+      streamStore.emit({ sourceSession: "dev@s", body: "Another routine observation" });
+      await vi.waitFor(() => expect(queueRepo.listTransitions(row.qitemId).at(-1)?.transitionNote)
+        .toContain("Stream observation added:"));
+      expect(readInboxWork(queueRepo, destination, cursor).items)
+        .toMatchObject([{ qitemId: row.qitemId, priority: "routine" }]);
+      expect(lastMeaningfulTransition(db, row.qitemId)).toEqual(progress);
     } finally {
       coordinator.stop();
     }
