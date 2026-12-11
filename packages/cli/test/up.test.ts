@@ -677,7 +677,9 @@ describe("Up CLI", () => {
       });
       expect(upCalls()).toBe(0);
       expect(exitCode).toBe(1);
-      expect(logs.join("\n")).toContain("A restore keeps the rig's own env: block");
+      const guidance = logs.join("\n");
+      expect(guidance).toContain("A restore keeps each seat's saved env:");
+      expect(guidance).toContain("rig seat set-env <seat> KEY=VALUE --reason <text>");
     });
   });
 
