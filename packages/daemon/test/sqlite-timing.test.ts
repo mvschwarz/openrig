@@ -5,21 +5,27 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createDb } from "../src/db/connection.js";
 import Database from "better-sqlite3";
-import { firstKeyword, pragmaName, withSqliteTiming } from "../src/db/sqlite-timing.js";
+import { firstKeyword, pragmaName, statementTag, withSqliteTiming } from "../src/db/sqlite-timing.js";
 import { configureSyncSiteRecorder } from "../src/domain/sync-site-wrap.js";
 
 // SQLite timing spans in the slow-operations log (#3895, third ask). A fake recorder takes every record it is offered;
 // the spans apply the 250 ms threshold themselves, so only slow calls reach it. A slow call is made with a SQL function
 // that holds the thread, so nothing here depends on the disk being slow.
 describe("SQLite timing spans", () => {
+  // `spans` holds sites with the statement tag removed, so the naming tests read as before; `tagged` keeps them whole.
   const spans: Array<{ site: string; durationMs: number; outcome: string }> = [];
+  const tagged: string[] = [];
   const dirs: string[] = [];
   const record = () => configureSyncSiteRecorder({
-    recordSlowSync(site: string, durationMs: number, outcome: "ok" | "failed"): void { spans.push({ site, durationMs, outcome }); },
+    recordSlowSync(site: string, durationMs: number, outcome: "ok" | "failed"): void {
+      tagged.push(site);
+      spans.push({ site: site.replace(/\.s[0-9a-f]{8}(?=\.|$)/, ""), durationMs, outcome });
+    },
   });
   afterEach(() => {
     configureSyncSiteRecorder(undefined);
     spans.length = 0;
+    tagged.length = 0;
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -52,6 +58,27 @@ describe("SQLite timing spans", () => {
     expect(spans.map((s) => [s.site, s.outcome])).toEqual([["sqlite.get.select", "ok"], ["sqlite.run.insert", "ok"]]);
     expect(spans.every((s) => s.durationMs >= 250)).toBe(true);
     expect(JSON.stringify(spans)).not.toContain("secret");
+    d.close();
+  });
+
+  it("tags a slow statement with a hash of its SQL, the same for whitespace variants and any bound values", () => {
+    const d = db();
+    record();
+    const sql = "SELECT hold_ms(?) AS held";
+    d.prepare(sql).get(260);
+    d.prepare("SELECT   hold_ms(?)\n  AS held").get(270);
+    d.prepare("SELECT hold_ms(?) AS other").get(260);
+    d.exec("SELECT hold_ms(260)");
+    const tag = statementTag(sql);
+    expect(tag).toMatch(/^s[0-9a-f]{8}$/);
+    expect(tagged).toEqual([
+      `sqlite.get.select.${tag}`,
+      `sqlite.get.select.${tag}`,
+      `sqlite.get.select.${statementTag("SELECT hold_ms(?) AS other")}`,
+      `sqlite.exec.select.${statementTag("SELECT hold_ms(260)")}`,
+    ]);
+    expect(tagged[2]).not.toBe(tagged[0]);
+    expect(tagged.join(" ")).not.toContain("hold_ms");
     d.close();
   });
 
