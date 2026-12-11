@@ -1462,7 +1462,7 @@ Examples:
     .command("set-env")
     .argument("<seat>", "Canonical session name or logical seat ref")
     .argument("[assignments...]", "KEY=VALUE to save; the value is everything after the first =")
-    .option("--unset <name>", "Remove a name from this seat's own env (repeatable); a value its rig declares applies again", (value: string, all: string[]) => [...all, value], [] as string[])
+    .option("--unset <name>", "Remove a name from this seat's own env (repeatable)", (value: string, all: string[]) => [...all, value], [] as string[])
     .requiredOption("--reason <text>", "Audit reason recorded on the node.env_changed event")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--json", "JSON output for agents")
@@ -1472,9 +1472,12 @@ Edits the seat's own env:, the member env: its rig spec declared, without a new
 launch: other names keep their values, its peers and its rig's env: are
 unchanged, and a seat value still wins over the rig's. Names and values follow
 the spec's env: rules. The values are written on the seat's launch command line,
-where local processes can read them, so never save a secret here. The seat's
-runtime home (CLAUDE_CONFIG_DIR, CODEX_HOME, PI_CODING_AGENT_DIR) isn't changed
-here; use rig seat record-runtime-home.
+where local processes can read them, so never save a secret here.
+For CLAUDE_CONFIG_DIR on Claude Code or CODEX_HOME on Codex, use
+rig seat record-runtime-home with a replacement absolute path. This command
+cannot unset those matching homes. Pi's PI_CODING_AGENT_DIR is editable.
+Removing a member value exposes any rig default. A selected account home
+still takes precedence.
 
 The running process keeps the environment it started with. The seat gets the
 saved values at its next managed launch, restore or handover: rig seat launch
@@ -1499,7 +1502,7 @@ Examples:
           : Object.entries(env).map(([key, value]) => `  ${key}=${terminalJson(value)}`).join("\n");
         console.log(data["changed"] === false ? `Launch environment for ${name} already says that. No change recorded.` : `Launch environment for ${name} saved.`);
         console.log(`This seat's own env:\n${listing(data["saved"] as Record<string, string>)}`);
-        console.log(`Saved launch settings (merged with the rig's env; runtimes may override values):\n${listing(data["nextLaunch"] as Record<string, string>)}`);
+        console.log(`Saved launch settings (including rig defaults and any selected account home; runtimes may override values):\n${listing(data["nextLaunch"] as Record<string, string>)}`);
         const rigDefaults = data["rigDefaults"] as string[] | undefined;
         if (rigDefaults?.length) console.log(`From the rig's env: now: ${rigDefaults.join(", ")}`);
         const running = data["running"] === "yes" ? "running now" : data["running"] === "no" ? "not running now" : `running state unknown (${String(data["runningDetail"] ?? "probe failed")})`;

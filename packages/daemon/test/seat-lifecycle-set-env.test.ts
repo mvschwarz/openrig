@@ -1,6 +1,7 @@
 // #4273: rig seat set-env saves KEY=VALUE assignments in (and removes names from) one seat's own launch environment,
 // with an audited event, and never restarts the seat or touches its peers or its rig's env.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { resolve } from "node:path";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -28,9 +29,9 @@ describe("SeatLifecycleService.setEnv", () => {
   });
   afterEach(() => db.close());
 
-  function seat(logicalId: string, env?: Record<string, string>) {
+  function seat(logicalId: string, env?: Record<string, string>, runtime = "claude-code") {
     const rig = rigRepo.findRigsByName("env-rig")[0] ?? rigRepo.createRig("env-rig");
-    const node = rigRepo.addNode(rig.id, logicalId, { runtime: "claude-code", cwd: "/project", ...(env ? { env } : {}) });
+    const node = rigRepo.addNode(rig.id, logicalId, { runtime, cwd: "/project", ...(env ? { env } : {}) });
     const sessionName = `${logicalId.replace(".", "-")}@env-rig`;
     new SessionRegistry(db).registerSession(node.id, sessionName);
     return { node, sessionName };
@@ -81,7 +82,57 @@ describe("SeatLifecycleService.setEnv", () => {
     expect(eventsOfType(db, "node.env_changed")).toEqual([expect.objectContaining({ set: [], unset: ["SHARED"] })]);
   });
 
-  it("refuses bad input, a runtime home and a missing reason, saving nothing", async () => {
+  it.each([["claude-code", "CLAUDE_CONFIG_DIR"], ["codex", "CODEX_HOME"]])(
+    "gives distinct set and unset guidance for the %s runtime home", async (runtime, name) => {
+      const home = resolve("existing-home");
+      const { node, sessionName } = seat("dev.impl", { [name]: home }, runtime);
+      const input = { seatRef: sessionName, reason: "update home" };
+      expect(await service.setEnv({ ...input, assignments: [`${name}=${resolve("replacement")}`], unset: [] }))
+        .toMatchObject({ ok: false, code: "invalid_env", message: expect.stringContaining("rig seat record-runtime-home") });
+      const unset = await service.setEnv({ ...input, assignments: [], unset: [name] });
+      expect(unset).toMatchObject({ ok: false, code: "invalid_env", message: expect.stringContaining("cannot unset") });
+      expect(unset).not.toMatchObject({ message: expect.stringContaining("record-runtime-home") });
+      expect(rigRepo.readNodeEnv(node.id)).toEqual({ [name]: home });
+      expect(eventsOfType(db, "node.env_changed")).toEqual([]);
+    },
+  );
+
+  it("lets Pi change its declared home and reports the rig or selected account home after unset", async () => {
+    const { node, sessionName } = seat("dev.impl", undefined, "pi");
+    const memberHome = resolve("pi-member");
+    const rigHome = resolve("pi-rig");
+    const selectedHome = resolve("pi-selected");
+    const input = { seatRef: sessionName, reason: "update Pi home" };
+    const set = { ...input, assignments: [`PI_CODING_AGENT_DIR=${memberHome}`], unset: [] };
+    const unset = { ...input, assignments: [], unset: ["PI_CODING_AGENT_DIR"] };
+    rigRepo.setRigEnv(node.rigId, { PI_CODING_AGENT_DIR: rigHome });
+
+    expect(await service.setEnv(set)).toMatchObject({ ok: true, saved: { PI_CODING_AGENT_DIR: memberHome }, nextLaunch: { PI_CODING_AGENT_DIR: memberHome } });
+    expect(await service.setEnv(unset)).toMatchObject({ ok: true, saved: {}, nextLaunch: { PI_CODING_AGENT_DIR: rigHome }, rigDefaults: ["PI_CODING_AGENT_DIR"] });
+
+    db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(selectedHome, node.id);
+    expect(await service.setEnv(set)).toMatchObject({ ok: true, saved: { PI_CODING_AGENT_DIR: memberHome }, nextLaunch: { PI_CODING_AGENT_DIR: selectedHome } });
+    const result = await service.setEnv(unset);
+    expect(result).toMatchObject({ ok: true, saved: {}, nextLaunch: { PI_CODING_AGENT_DIR: selectedHome } });
+    expect(result).not.toHaveProperty("rigDefaults");
+    expect(rigRepo.getRigEnv(node.rigId)).toEqual({ PI_CODING_AGENT_DIR: rigHome });
+  });
+
+  it("allows an unrelated runtime to set the home names and unset them back to rig defaults or absence", async () => {
+    const { node, sessionName } = seat("dev.impl", undefined, "terminal");
+    const rigHome = resolve("rig-claude");
+    const claudeHome = resolve("member-claude");
+    const codexHome = resolve("member-codex");
+    rigRepo.setRigEnv(node.rigId, { CLAUDE_CONFIG_DIR: rigHome });
+    const input = { seatRef: sessionName, reason: "update launch settings" };
+    expect(await service.setEnv({ ...input, assignments: [`CLAUDE_CONFIG_DIR=${claudeHome}`, `CODEX_HOME=${codexHome}`], unset: [] }))
+      .toMatchObject({ ok: true, saved: { CLAUDE_CONFIG_DIR: claudeHome, CODEX_HOME: codexHome } });
+    const result = await service.setEnv({ ...input, assignments: [], unset: ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] });
+    expect(result).toMatchObject({ ok: true, saved: {}, nextLaunch: { CLAUDE_CONFIG_DIR: rigHome }, rigDefaults: ["CLAUDE_CONFIG_DIR"] });
+    expect(result).not.toHaveProperty("nextLaunch.CODEX_HOME");
+  });
+
+  it("refuses bad input and a missing reason, saving nothing", async () => {
     const { node, sessionName } = seat("dev.impl", { KEEP: "kept" });
     const refusals: Array<[string[], string[], string, string]> = [
       [[], [], "r", "missing_env"],
@@ -92,8 +143,6 @@ describe("SeatLifecycleService.setEnv", () => {
       [["A=1", "A=2"], [], "r", "invalid_env"],
       [["A=1"], ["A"], "r", "invalid_env"],
       [[], ["bad-name"], "r", "invalid_env"],
-      [["CLAUDE_CONFIG_DIR=/abs"], [], "r", "invalid_env"],
-      [[], ["CODEX_HOME"], "r", "invalid_env"],
       [["A=1"], [], " ", "missing_reason"],
     ];
     for (const [assignments, unset, reason, code] of refusals) {

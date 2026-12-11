@@ -17,7 +17,7 @@ import type Database from "better-sqlite3";
 import { clearStartupTextOverride, editSavedStartupText, inspectSavedStartupText, type StartupTextLayer } from "./seat-startup-text.js";
 import type { RigRepository } from "./rig-repository.js";
 import { parseSeatEnvAssignment, validateSeatEnvName, type SeatEnv } from "./seat-env.js";
-import { RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
+import { RUNTIME_HOME_VAR, seatAccountHome } from "./seat-runtime-home.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
@@ -338,7 +338,7 @@ export type SetStatuslineThrottleResult =
   | SeatRefusal;
 
 /** #4273: the result of `rig seat set-env`. `from` and `saved` are the seat's own `env:`; `rig` is its rig's; `nextLaunch`
- *  merges them for the next managed launch, restore or handover, before one-off or runtime-specific overrides. */
+  *  merges them and any persisted account-home selection for the next managed launch, restore or handover. */
 export type SetEnvResult =
   | {
       ok: true; seat: SeatDescriptor; changed: boolean; from: SeatEnv; saved: SeatEnv; rig: SeatEnv; nextLaunch: SeatEnv;
@@ -1057,14 +1057,21 @@ export class SeatLifecycleService {
       if (nameError) return { ok: false, code: "invalid_env", message: `--unset ${nameError}; nothing was saved.` };
       if (name in set) return { ok: false, code: "invalid_env", message: `${name} is both set and unset; nothing was saved.` };
     }
-    // The seat's runtime home has its own checked record, which restore, handover and rig seat status read.
-    const homeName = [...Object.keys(set), ...unset].find(name => (Object.values(RUNTIME_HOME_VAR) as string[]).includes(name));
-    if (homeName) {
-      return { ok: false, code: "invalid_env", message: `${homeName} is the seat's runtime home, which this command doesn't change; nothing was saved. Use rig seat record-runtime-home for an existing seat's home.` };
-    }
     const resolved = this.resolveSettingTarget(input);
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
+    const runtime = resolved.entry.runtime;
+    // Matching Claude Code and Codex homes have a checked record for the existing conversation.
+    const recordableRuntime = RECORDABLE_HOME_RUNTIMES.find(candidate => candidate === runtime);
+    if (recordableRuntime) {
+      const homeName = RUNTIME_HOME_VAR[recordableRuntime];
+      if (homeName in set) {
+        return { ok: false, code: "invalid_env", message: `${homeName} is the seat's runtime home; nothing was saved. Use rig seat record-runtime-home with a replacement absolute path.` };
+      }
+      if (unset.includes(homeName)) {
+        return { ok: false, code: "invalid_env", message: `rig seat set-env cannot unset ${homeName} for this runtime; nothing was saved.` };
+      }
+    }
 
     const write = this.db.transaction((): SeatRefusal | { from: SeatEnv; saved: SeatEnv; persisted: PersistedEvent | null } => {
       const stored = this.rigRepo.readNodeEnv(seat.nodeId);
@@ -1093,7 +1100,9 @@ export class SeatLifecycleService {
     const changed = persisted !== null;
     const rigEnv = this.rigRepo.getRigEnv(seat.rigId) ?? {};
     const nextLaunch = this.rigRepo.getEffectiveSeatEnv(seat.nodeId);
-    const fromRig = unset.filter(name => name in rigEnv);
+    const piHomeSelected = runtime === "pi" && unset.includes(RUNTIME_HOME_VAR.pi) && seatAccountHome(this.db, seat.nodeId, runtime);
+    const fromRig = unset.filter(name => name in rigEnv && nextLaunch[name] === rigEnv[name]
+      && !(name === RUNTIME_HOME_VAR.pi && piHomeSelected));
     const running = await this.runningState(seat.nodeId);
     const effect = `${changed ? "Saved" : "Already saved"} for the seat's next managed launch, restore or handover. `
       + "The running process hasn't received it; nothing was restarted. "

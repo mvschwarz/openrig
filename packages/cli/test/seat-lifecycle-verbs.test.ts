@@ -611,7 +611,7 @@ describe("rig seat set-env (#4273)", () => {
     const out = logs.join("\n");
     expect(out).toContain("Launch environment for dev.impl@seat-rig saved.");
     expect(out).toContain("This seat's own env:\n  WINDOW=\"180000\"\n  URL=\"http://x/?a=b\"\n  NOTE=\"first\\nsecond\"");
-    expect(out).toContain("Saved launch settings (merged with the rig's env; runtimes may override values):\n  SHARED=\"rig\"");
+    expect(out).toContain("Saved launch settings (including rig defaults and any selected account home; runtimes may override values):\n  SHARED=\"rig\"");
     expect(out).not.toContain("first\nsecond");
     expect(out).toContain("From the rig's env: now: SHARED");
     expect(out).toContain("hasn't received it");
