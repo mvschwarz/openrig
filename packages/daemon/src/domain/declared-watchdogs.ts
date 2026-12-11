@@ -16,13 +16,15 @@ import type { WatchdogJob, WatchdogJobsRepository } from "./watchdog-jobs-reposi
 // - `rig down` stops the rig's active declared jobs with RIG_DOWN_STOP_REASON; only those resume.
 // - Archive and delete retire the rig's active and rig-down jobs (terminal, history kept); a later generation of the
 //   same rig name, or the unarchived rig, puts the same job back when its target starts. A person's stop is left as is.
+// - `rig remove` of a member retires the rig's active and rig-down jobs that target it, as archive does; if the member
+//   is added back, its next start puts the same job back.
 // - An apply retires the jobs of declarations the new spec no longer has; a rolled-back apply puts them back as they were.
 
 /** Who registers a declared job. `rig watchdog update` refuses the daemon's jobs, so they are edited through the spec. */
 export const DECLARED_WATCHDOG_REGISTRAR = "daemon@kernel";
 /** The stop reason `rig down` records; only a job stopped for this reason resumes when its target starts again. */
 export const RIG_DOWN_STOP_REASON = "rig down";
-export const DECLARED_RETIRED_REASONS = ["rig archived", "rig deleted"] as const;
+export const DECLARED_RETIRED_REASONS = ["rig archived", "rig deleted", "member removed"] as const;
 export type DeclaredRetiredReason = (typeof DECLARED_RETIRED_REASONS)[number];
 
 export interface DeclaredWatchdogDeps {
@@ -179,11 +181,19 @@ export class DeclaredWatchdogs {
     return stopped;
   }
 
-  /** Archive and delete: retire the rig's active and rig-down jobs. A job a person stopped stays stopped. */
-  retireForRig(rigId: string, reason: DeclaredRetiredReason): void {
+  /** Archive, delete and `rig remove`: retire the rig's active and rig-down jobs (only those for `targetSession` when
+   *  given). A job a person stopped stays stopped. */
+  retireForRig(rigId: string, reason: DeclaredRetiredReason, targetSession?: string): void {
     for (const row of this.deps.jobsRepo.listDeclaredOwnedBy(rigId)) {
+      if (targetSession !== undefined && row.targetSession !== targetSession) continue;
       if (row.state === "active" || row.terminalReason === RIG_DOWN_STOP_REASON) this.deps.jobsRepo.markTerminal(row.jobId, reason);
     }
+  }
+
+  /** `rig remove`: retire the rig's jobs that target the removed member. Only a `pod.member` can be a target. */
+  retireForMember(rigId: string, rigName: string, logicalId: string): void {
+    if (!logicalId.includes(".")) return;
+    this.retireForRig(rigId, "member removed", declaredTargetSession(logicalId, rigName));
   }
 
   /** The launch warning for each declaration whose target did not start: its job stays unregistered until it does. */

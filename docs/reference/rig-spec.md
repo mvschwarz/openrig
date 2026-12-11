@@ -1387,7 +1387,8 @@ watchdogs:
   stopped through `rig down`, `rig up` and spec edits.
 - Removing a declaration retires its job when the spec is next applied. Archiving or deleting the rig retires the rig's
   jobs too. Retired jobs keep their history in `rig watchdog list`. A rig of the same name, or the unarchived rig, puts
-  an archived or deleted rig's job back when its target starts.
+  an archived or deleted rig's job back when its target starts. `rig remove` of a member retires the jobs that target
+  it, and the member's next start puts them back if you add it again.
 - `rig export` writes the list as you declared it, without job ids, timestamps or history. A rig created from the
   exported spec gets its own job for its own member.
 - Jobs registered with `rig watchdog register` are never changed by any of this, even for the same seat.

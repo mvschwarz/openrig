@@ -4,9 +4,10 @@
 // The lifecycle cases run the real createDaemon over a file database (closing it and starting it again is a daemon
 // restart). Apply is the real instantiator over the daemon's database and rig repository (so archive and delete reach the
 // daemon's hooks), with the daemon's own declared-watchdog wiring; `rig down` is the real teardown orchestrator with the
-// daemon's stop hook; `rig up <name>` calls the daemon's own seat-start arm, the function restore calls once a seat runs
-// again. The terminal, harness, process list and agent files are fakes, so no process starts. The recurring wake runs
-// the real scheduler and periodic-reminder policy on a moved clock, with a recording transport.
+// daemon's stop hook; `rig remove` is the real lifecycle service over the daemon's rig repository; `rig up <name>` calls
+// the daemon's own seat-start arm, the function restore calls once a seat runs again. The terminal, harness, process
+// list and agent files are fakes, so no process starts. The recurring wake runs the real scheduler and periodic-reminder
+// policy on a moved clock, with a recording transport.
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -22,6 +23,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { PodRigInstantiator } from "../src/domain/rigspec-instantiator.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
+import { RigLifecycleService } from "../src/domain/rig-lifecycle-service.js";
 import { WatchdogJobsRepository, type WatchdogJob } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine, type DeliveryRequest } from "../src/domain/watchdog-policy-engine.js";
@@ -161,6 +163,8 @@ function rigOver(db: Database.Database, deps: AppDeps) {
   } as unknown as ConstructorParameters<typeof PodRigInstantiator>[0]);
   const teardown = new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotCapture: deps.snapshotCapture,
     tmuxAdapter: tmux, stopDeclaredWatchdogs });
+  const lifecycle = new RigLifecycleService({ db, rigRepo, sessionRegistry, discoveryRepo: deps.discoveryRepo, eventBus,
+    queueRepo: deps.queueRepo!, tmuxAdapter: tmux });
 
   const up = async (yaml: string) => {
     const outcome = await inst.instantiate(yaml, RIG_ROOT);
@@ -180,7 +184,7 @@ function rigOver(db: Database.Database, deps: AppDeps) {
     sessionRegistry.updateStatus(session.id, "running");
     return deps.armSeatContinuity!(rigId, nodeId);
   };
-  return { inst, up, down, restoreSeat, failing, rigRepo };
+  return { inst, up, down, restoreSeat, failing, rigRepo, lifecycle };
 }
 
 const declaredJobs = (db: Database.Database, rigName = "ops-rig"): WatchdogJob[] => new WatchdogJobsRepository(db).listDeclared(rigName);
@@ -464,6 +468,55 @@ describe("declared watchdog jobs (#4398)", () => {
     expect(jobs.getByIdOrThrow(archivedId)).toMatchObject({ state: "terminal", terminalReason: "rig deleted" });
     expect(live(declaredJobs(db))).toEqual([]);
     expect(declaredJobs(db).map((j) => j.jobId)).toEqual([removedId, archivedId]);
+    expect(jobs.getByIdOrThrow(byHand.jobId)).toEqual(byHand);
+  });
+
+  it("removing a member retires its rig's jobs for it and adding it back revives them; a refusal, a person's stop and other jobs are untouched", async () => {
+    const { db, deps } = await startDaemon(path.join(scratch, "member-remove.sqlite"));
+    const rig = rigOver(db, deps);
+    const lifecycle = rig.lifecycle;
+    const jobs = new WatchdogJobsRepository(db);
+    const byHand = registerByHand(db);
+    const HELD: Decl = { ...REVIEW, id: "held-review" };
+    const WORK: Decl = { ...REVIEW, id: "work-review", target: "ops.worker" };
+    await rig.up(spec([REVIEW], "other-rig"));
+    const otherJob = declaredJobs(db, "other-rig")[0]!;
+    const a = await rig.up(spec([REVIEW, HELD, WORK]));
+    const byId = (id: string) => declaredJobs(db).find((job) => job.declarationId === id)!;
+    const review = byId("rig-review");
+    const held = jobs.stop(byId("held-review").jobId);
+    const work = byId("work-review");
+
+    // queue work for the seat refuses the removal, and the refusal retires nothing
+    const before = declaredJobs(db);
+    const queued = await deps.queueRepo!.create({ sourceSession: "orch@ops-rig", destinationSession: "ops-optimiser@ops-rig", body: "work" });
+    expect(await lifecycle.removeNode(a.rigId, "ops.optimiser")).toMatchObject({ ok: false, code: "active_qitems" });
+    expect(declaredJobs(db)).toEqual(before);
+    db.prepare("UPDATE queue_items SET state = 'done' WHERE qitem_id = ?").run(queued.qitemId);
+
+    // after rig down: the rig-down stop is retired, the person's stop stays, the other member's job stays stopped
+    await rig.down(a.rigId);
+    expect(await lifecycle.removeNode(a.rigId, "ops.optimiser")).toMatchObject({ ok: true });
+    expect(jobs.getByIdOrThrow(review.jobId)).toMatchObject({ state: "terminal", terminalReason: "member removed" });
+    expect(jobs.getByIdOrThrow(held.jobId)).toMatchObject({ state: "stopped", terminalReason: "operator_stopped" });
+    expect(jobs.getByIdOrThrow(work.jobId)).toMatchObject({ state: "stopped", terminalReason: "rig down" });
+
+    // adding the member back puts the same jobs back, as an unarchive does
+    const added = await rig.inst.addMemberToPod(a.rigId, "ops",
+      { id: "optimiser", agent_ref: "local:agents/optimiser", profile: "default", runtime: "codex", cwd: "." }, RIG_ROOT);
+    expect(added).toMatchObject({ ok: true });
+    expect(jobs.getByIdOrThrow(review.jobId)).toMatchObject({ state: "active", terminalReason: null });
+    expect(jobs.getByIdOrThrow(held.jobId)).toMatchObject({ state: "stopped", terminalReason: "operator_stopped" });
+    expect(live(declaredJobs(db)).map((job) => job.jobId).sort()).toEqual([review.jobId, held.jobId, work.jobId].sort());
+
+    // an active job is retired too
+    const worker = rig.rigRepo.getRig(a.rigId)!.nodes.find((n) => n.logicalId === "ops.worker")!.id;
+    expect(await rig.restoreSeat(a.rigId, worker, "ops-worker@ops-rig")).toBeNull();
+    expect(jobs.getByIdOrThrow(work.jobId)).toMatchObject({ state: "active" });
+    expect(await lifecycle.removeNode(a.rigId, "ops.worker")).toMatchObject({ ok: true });
+    expect(jobs.getByIdOrThrow(work.jobId)).toMatchObject({ state: "terminal", terminalReason: "member removed" });
+
+    expect(jobs.getByIdOrThrow(otherJob.jobId)).toEqual(otherJob);
     expect(jobs.getByIdOrThrow(byHand.jobId)).toEqual(byHand);
   });
 

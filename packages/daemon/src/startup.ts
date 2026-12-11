@@ -3281,6 +3281,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         retireWhenUnwatched(rig.name, "rig deleted");
         declaredWatchdogs.retireForRig(rig.id, "rig deleted");
       };
+      rigRepo.onNodeDeleted = (node) => {
+        declaredWatchdogs.retireForMember(node.rigId, node.rigName, node.logicalId);
+      };
       rigRepo.onRigUnarchived = (rig) => {
         arm(rig.name, (job) => watchdogJobsRepoInstance.ensureAutoRegistrationAtStartup(job, warn));
       };
