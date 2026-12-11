@@ -22,7 +22,7 @@ describe("roster rule path spelling", () => {
       const link = join(base, "link[one]");
       mkdirSync(target);
       symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
-      const escaped = (value: string) => value.replaceAll(sep, "/").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+      const escaped = (value: string) => value.replaceAll(sep, "/").replace(/[\\[\]]/g, "\\$&");
       expect(teamRosterEditRules({ teamPermissionDefault: true }, link)).toEqual([
         `Edit(/${escaped(link)}/rosters/*.json)`,
         `Edit(/${escaped(realpathSync(link))}/rosters/*.json)`,
