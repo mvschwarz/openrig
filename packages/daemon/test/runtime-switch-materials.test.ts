@@ -324,7 +324,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       writeFileSync(guidance, `# Project notes\n\n${managedBlockText("culture.md", "Team culture.\n")}\n`);
       managedBlockRecords(db).set(guidance, "culture.md", "Team culture.\n");
       if (edit) writeFileSync(guidance, readFileSync(guidance, "utf8").replace("Team culture.", "Team culture. My own note."));
-      const fsOps = { readFile: (p: string) => readFileSync(p, "utf8"), writeFile: (p: string, c: string) => writeFileSync(p, c),
+      const fsOps = { readBytes: (p: string) => readFileSync(p), readFile: (p: string) => readFileSync(p, "utf8"), writeFile: (p: string, c: string) => writeFileSync(p, c),
         exists: (p: string) => existsSync(p), mkdirp: (p: string) => mkdirSync(p, { recursive: true }), copyFile: (a: string, b: string) => copyFileSync(a, b),
         listFiles: (dir: string) => (existsSync(dir) ? readdirSync(dir) : []), homedir: tmp };
       const adapter = new ClaudeCodeAdapter({ tmux, fsOps, sleep: async () => {}, managedBlockRecords: managedBlockRecords(db) } as never);

@@ -238,6 +238,7 @@ describe("a Claude seat with storage gets every skill there, and the audit sees 
   afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 
   const realFs = {
+    readBytes: (p: string) => readFileSync(p),
     readFile: (p: string) => readFileSync(p, "utf8"), writeFile: (p: string, c: string) => writeFileSync(p, c),
     exists: (p: string) => existsSync(p), mkdirp: (p: string) => { mkdirSync(p, { recursive: true }); },
     copyFile: (a: string, b: string) => copyFileSync(a, b), listFiles: (p: string) => readdirSync(p),

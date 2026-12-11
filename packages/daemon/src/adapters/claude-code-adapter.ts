@@ -50,6 +50,8 @@ import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeat
 
 export interface ClaudeAdapterFsOps {
   readFile(path: string): string;
+  /** Verbatim resource bytes. Text-only test/launch filesystems cannot project resource payloads. */
+  readBytes?(path: string): Buffer;
   writeFile(path: string, content: string): void;
   /** Compare the observed target before replacing its bytes on the managed refresh path. */
   replaceFragment?(path: string, content: string, previous: string | null, cwd: string): void;
@@ -1460,6 +1462,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ? seatSkillsRefused ?? seatSkillWriteRefusal(seatSkillsRoot, nodePath.join(targetDir, "SKILL.md")) : undefined;
     if (refusal) { warnings.push(`${entry.effectiveId}: ${refusal}`); return false; }
 
+    const readBytes = this.fs.readBytes?.bind(this.fs);
+    if (!readBytes) throw new Error("Resource projection needs a byte-preserving filesystem reader");
     this.fs.mkdirp(targetDir);
     let isDir = false;
     if (this.fs.listFiles) {
@@ -1477,12 +1481,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // OPR.0.7.0.13: a skill written to the seat's own storage is recorded (hash and source), identical copies too,
     // so `rig down` removes only what OpenRig wrote and a restore can put it back.
     const record = seatSkillsRoot && entry.category === "skill"
-      ? (dest: string, src: string, content: string) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
+      ? (dest: string, src: string, content: Buffer) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
       : () => {};
     if (isDir && this.fs.listFiles) {
       // Directory-shaped: recursive copy
       let skippedPluginSkills = 0;
       for (const file of this.fs.listFiles(entry.absolutePath)) {
+        if (file.split(/[\\/]/).includes(".git")) continue;
         // OPR.0.7.0.13: a seat with its own storage gets a selected plugin's bundled skills there, through its loadout, so
         // the project's copy of the plugin leaves its skills out; its manifest, hooks and settings are copied as before.
         if (seatSkillsRoot && entry.category === "plugin" && file.split(/[\\/]/)[0] === "skills") { skippedPluginSkills++; continue; }
@@ -1492,16 +1497,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // helper folder or file found to be a link is not written through (the identical-content, mode-only branch included).
         const refusedDest = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, dest) : undefined;
         if (refusedDest) { warnings.push(`${entry.effectiveId}: ${refusedDest}`); notProjected.push(dest); continue; }
-        const content = this.fs.readFile(src);
+        const content = readBytes(src);
         // Reconcile mode even when the content write is skipped: a byte-identical dest
         // projected earlier may still carry the wrong (default) mode.
-        if (this.fs.exists(dest) && hashContent(content) === hashContent(this.fs.readFile(dest))) {
+        if (this.fs.exists(dest) && hashContent(content) === hashContent(readBytes(dest))) {
           this.preserveMode(src, dest);
           record(dest, src, content);
           continue;
         }
         this.fs.mkdirp(nodePath.dirname(dest));
-        this.fs.writeFile(dest, content);
+        this.fs.copyFile(src, dest);
         this.preserveMode(src, dest);
         record(dest, src, content);
       }
@@ -1512,13 +1517,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
       const refusedFile = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, destFile) : undefined;
       if (refusedFile) { warnings.push(`${entry.effectiveId}: ${refusedFile}`); return false; }
-      const content = subagentContent ?? this.fs.readFile(entry.absolutePath);
-      if (this.fs.exists(destFile) && hashContent(content) === hashContent(this.fs.readFile(destFile))) {
+      const content = subagentContent === undefined ? readBytes(entry.absolutePath) : Buffer.from(subagentContent);
+      if (this.fs.exists(destFile) && hashContent(content) === hashContent(readBytes(destFile))) {
         this.preserveMode(entry.absolutePath, destFile);
         record(destFile, entry.absolutePath, content);
         return true;
       }
-      this.fs.writeFile(destFile, content);
+      if (subagentContent === undefined) this.fs.copyFile(entry.absolutePath, destFile);
+      else this.fs.writeFile(destFile, subagentContent);
       this.preserveMode(entry.absolutePath, destFile);
       record(destFile, entry.absolutePath, content);
     }
@@ -1966,7 +1972,7 @@ interface ActivityHookOutcome {
   folderMissing?: boolean;
 }
 
-function hashContent(content: string): string {
+function hashContent(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
 

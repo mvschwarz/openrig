@@ -359,6 +359,7 @@ describe("a launch records which of a seat's skills follow their source", () => 
 
   const realFs = {
     readFile: (p: string) => readFileSync(p, "utf8"), writeFile: (p: string, c: string) => writeFileSync(p, c),
+    readBytes: (p: string) => readFileSync(p),
     exists: (p: string) => existsSync(p), mkdirp: (p: string) => { mkdirSync(p, { recursive: true }); },
     copyFile: (a: string, b: string) => writeFileSync(b, readFileSync(a)),
     statMode: (p: string) => statSync(p).mode, chmod: chmodSync,
