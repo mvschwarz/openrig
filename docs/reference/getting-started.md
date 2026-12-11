@@ -990,10 +990,11 @@ What it costs:
   its identity, confirms the handover and reads its queue under those rules, so in
   any permission mode those steps don't normally ask. Two exceptions: Claude checks
   a seat's own deny and ask rules before any allow rule, so a deny rule of the seat's
-  that matches a step still blocks it and a matching ask rule still prompts; and the
-  confirmation gets no rule when the seat's name can't be written literally in one
-  (it has characters other than letters, digits, `_`, `.`, `:`, `@` and `-`), so it
-  follows the seat's permission mode and can ask. The read-only ones (`rig whoami`, `rig queue whoami`,
+  that matches a step still blocks it and a matching ask rule still prompts (in
+  Claude's `dontAsk` mode it denies the step instead, with no prompt to answer); and
+  the confirmation gets no rule when the seat's name can't be written literally in
+  one (it has characters other than letters, digits, `_`, `.`, `:`, `@` and `-`), so
+  it follows the seat's permission mode: it can ask, or under `dontAsk` be denied. The read-only ones (`rig whoami`, `rig queue whoami`,
   `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
   until a fresh launch, including a relaunch that continues it unless the seat
   records Claude rules of its own. Everything else follows the mode. If it stops

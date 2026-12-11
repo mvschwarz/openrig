@@ -209,7 +209,8 @@ Every ask to a person posts to Slack by default: that's their Slack subscription
 Slack for urgent asks only sets `rig gateway human set <id> slack-subscription urgent-only`: then only an ask marked
 `--alert` posts, and the rest wait on Steering and the TUI. `urgent-only` applies to asks. When a seat is stuck at a
 permission prompt, OpenRig's own escalation to the person isn't an ask: it posts as an alert without the `--alert`
-mark, even under `urgent-only`, because the seat can't continue until that prompt is answered. An ask marked `--alert` stands out either way (an interrupt with a mention). By default every post goes to the one channel from `rig slack setup --channel`.
+mark, even under `urgent-only`, because the seat can't continue until that prompt is answered. An ask marked `--alert` stands out either way: while the person is available it's an interrupt with a mention, but in
+focus or away it posts without a mention unless their delivery class is A, and off never mentions. By default every post goes to the one channel from `rig slack setup --channel`.
 To follow each rig separately, post a rig's items, or a single seat's, to its own channel:
 
 ```bash

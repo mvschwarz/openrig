@@ -2199,10 +2199,13 @@ More: "Restarting a Claude Code seat in place" in the RigSpec reference.
 
 Claude Code and Codex seats alike: a restart is refused with restart_in_progress
 while a restart of the seat is running in this daemon, or when another restart ran
-while this request waited, even if that one has finished (read its result first:
---plan shows it as lastRestart). A restart that started and never recorded a
-result, and isn't running in this daemon, is shown as staleRestart; it does not
-block a new restart.
+while this request waited, even if that one has finished (read what --plan shows
+first). A restart that started and never recorded a result, and isn't running in
+this daemon, is shown as staleRestart; it does not block a new restart.
+lastRestart is the last restart that recorded a result, so it can be older than a
+staleRestart. --plan can also refuse before it shows either, for example with
+resume_binding_unverified after a restart that left no replacement process: then
+look at the pane with rig capture <seat>.
 
 Codex seats: restarts so the seat reads its Codex home's current account.
 The seat's own conversation resumes in its own pane with the settings the running

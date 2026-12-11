@@ -842,6 +842,8 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
     expect(both).toContain("Claude Code and Codex seats alike: a restart is refused with restart_in_progress");
     expect(both).toContain("or when another restart ran while this request waited");
     expect(both).toContain("is shown as staleRestart; it does not block a new restart.");
+    expect(both).toContain("lastRestart is the last restart that recorded a result, so it can be older than a staleRestart.");
+    expect(both).toContain("--plan can also refuse before it shows either, for example with resume_binding_unverified");
     expect(both.indexOf("staleRestart")).toBeLessThan(both.indexOf("Codex seats: restarts so the seat"));
   });
 

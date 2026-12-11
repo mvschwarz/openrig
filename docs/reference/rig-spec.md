@@ -1795,9 +1795,10 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   seat against tmux and acts only when the session is proven gone (tmux reports it absent, or no tmux server is running):
   an unreachable socket or another unreadable probe, or a process still running, is not a fall, and a session that ended cleanly (`exited` without a stop request) is left as it is.
   It also acts when tmux still shows the session but the seat's agent has exited into its shell: once the pane is
-  proven to hold an empty shell, the seat is relaunched in that same pane, which keeps its scrollback. The check runs
-  again just before the relaunch takes the pane, so a program someone started there in the meantime is left alone and
-  the attempt isn't counted.
+  proven to hold an empty shell, the seat is relaunched in that same pane, which keeps its scrollback. The pane is
+  checked again before the relaunch starts and once more just before it takes the pane, so a program someone started
+  there in the meantime is left alone. Found at the first of those checks, the attempt isn't counted; found at the
+  last one, it is.
   A retry of a failed relaunch needs the same proof, whatever status that launch left. Anything the check can't settle
   on any of the seat's sessions (a probe that proves nothing, a session tmux still shows, a recorded process still
   running, or one it can't check because the process table can't be read) leaves the seat as it is until a later check

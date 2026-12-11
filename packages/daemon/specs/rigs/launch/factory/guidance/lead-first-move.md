@@ -61,14 +61,14 @@ name replaces it with a new team. Don't run them unless the person asked; check 
 
 A roster tells anyone who uses `rig roster find` who to ask on this team and why. Write one the first time you start,
 after you've claimed the person's goal row and while it's still open, and never replace one that exists. The file is
-outside the project folder, so writing it may stop for the person's approval. OpenRig brings that question to them
-through the goal's `returnRoute` only while the goal row is yours and open: once you close it, the question no longer
-reaches their conversation. The route is whatever the goal row records, and `rig queue show <id> --json` shows it as
-`returnRoute` when there is one. A route can come from the sender (`rig queue create --return-route`, for example),
-from the openrig plugin, which gives a person's own conversation one by default, and from a handoff, which keeps the
-one the work had. Without one, the question goes to
-the person set to answer this seat's permission requests, if there is one, and otherwise through the seat's usual
-escalation.
+outside the project folder, so writing it may stop for the person's approval. If someone is set to answer this seat's
+permission requests (`rig seat set-permissions-to`), the question goes to them first. Otherwise OpenRig brings it to
+the person through the goal's `returnRoute`, but only while the goal row is yours and open: once you close it, the
+question no longer reaches their conversation. The route is whatever the goal row records, and
+`rig queue show <id> --json` shows it as `returnRoute` when there is one. A route can come from the sender
+(`rig queue create --return-route`, for example), from the openrig plugin, which gives a person's own conversation
+one by default, and from a handoff, which keeps the one the work had. With no route, or a route on another host,
+the question goes through the seat's usual escalation instead.
 So write the roster before you close the goal. A goal the person gives you in your own
 pane has no row; write the roster then, while they're there to answer. If no goal has reached you yet, do this after
 it does:
