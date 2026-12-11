@@ -130,21 +130,38 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' "$CLAUDE_CONFIG_DIR" "\${CLAUDE_CODE_O
     expect(f.events).toEqual([]);
   });
 
-  it.each([undefined, "/accounts/member", "/accounts/daemon"])("a staged managed clear uses configured home %s and removes only the old account token", async baseline => {
-    const f = fixture({ label: "old", tokenFile: "/absent/old-token" }, baseline === "/accounts/daemon" ? { CLAUDE_CONFIG_DIR: baseline } : {});
+  // A staged clear takes the seat back to its configured default login, so each credential here is named by where it comes from.
+  // - The old account's own token is the seat's saved reference: a readable file holding its own value. The clear passes no
+  //   reference, so it is never applied, read or recovered as the default, readable or not.
+  // - The old account's home, which the shell may still name, isn't the successor's: it gets the configured one.
+  // - A CLAUDE_CODE_OAUTH_TOKEN the new staging shell exports comes from the configured default environment (its startup
+  //   files, here), so the successor keeps it, as any launch on the default login does. With none there, it gets none.
+  // That the staging session is built only from configured environment, never the predecessor's, is pinned in
+  // successor-session-launcher.test.ts.
+  it.each([undefined, "/accounts/member", "/accounts/daemon"])("a staged managed clear uses configured home %s, never the old account's token, and keeps only a default environment's token", async baseline => {
+    const oldRoot = mkdtempSync(path.join(tmpdir(), "staged-clear-old-account-")); cleanup.push(() => rmSync(oldRoot, { recursive: true, force: true }));
+    const oldTokenFile = path.join(oldRoot, "old-account.token");
+    writeFileSync(oldTokenFile, "synthetic-old-account-token", { mode: 0o600 });
+    const f = fixture({ label: "old", tokenFile: oldTokenFile }, baseline === "/accounts/daemon" ? { CLAUDE_CONFIG_DIR: baseline } : {});
     f.db.exec("ALTER TABLE nodes ADD COLUMN account_home TEXT");
     f.db.prepare("UPDATE nodes SET account_home = ?, env_json = ? WHERE id = 'node'")
       .run(path.join(f.root, "old-account"), baseline === "/accounts/member" ? JSON.stringify({ CLAUDE_CONFIG_DIR: baseline }) : null);
     writeFileSync(path.join(f.root, "bin", "claude"), `#!/bin/sh
 if [ "$1" = --help ]; then printf '%s\\n' '--permission-mode <mode> (choices: "auto", "default")'; exit 0; fi
-printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
+printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
 `);
     const managed = await f.managed.prepare({ nodeId: "node", session: "staging", pane: "%2", generation: "next-gen", accountHome: null, accountToken: null,
       runtimeSwitch: { fromRuntime: "claude-code", session: "seat@rig", pane: "%1", generation: "gen" } }, "auto");
     expect(managed.configDir).toBe(baseline ?? path.join(f.root, "home", ".claude"));
     expect(f.managed.configPaths(path.join(f.root, "work"), "node", null).statePath).toBe(baseline ? path.join(baseline, ".claude.json") : path.join(f.root, "home", ".claude.json"));
-    const result = await f.run(managed.command([]), { CLAUDE_CONFIG_DIR: "/accounts/old", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-old" });
-    expect(result.stdout).toBe(`${baseline ?? ""}|`);
+    expect(managed.seatToken).toBeUndefined();
+    const command = managed.command([]);
+    expect(command).not.toContain(oldTokenFile);
+    // The new staging shell exports the default environment's token: kept.
+    expect((await f.run(command, { CLAUDE_CONFIG_DIR: "/accounts/old", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-default-login" })).stdout)
+      .toBe(`${baseline ?? ""}|synthetic-default-login`);
+    // It exports none: the successor gets none, and never the old account's.
+    expect((await f.run(command, { CLAUDE_CONFIG_DIR: "/accounts/old" })).stdout).toBe(`${baseline ?? ""}|absent`);
   });
 
   it("an account-home plan uses its explicit setup-token file and fails closed if that file disappears", async () => {
@@ -703,11 +720,32 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     expect(without.stdout).toBe("absent|fixture-key|fixture-auth|1");
   });
 
-  it("a seat without one launches exactly as before", async () => {
+  // Each token here is named by where it comes from. A seat on its default login has no token of its own, and the daemon
+  // forwards none here, so the only token is one its pane shell exports (its startup files, for example after
+  // `claude setup-token`). That is its login, as on a launch without an explicit permission mode.
+  it("a seat without one applies no token of its own: Claude gets the token its pane shell exports, or none", async () => {
     const f = fixture();
+    expect((await f.prepare()).seatToken).toBeUndefined();
     const command = await f.command();
-    expect(command).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+    expect(JSON.parse((await f.run(command, { CLAUDE_CODE_OAUTH_TOKEN: "synthetic-pane-login" })).stdout)).toEqual({ TOKEN: "synthetic-pane-login" });
     expect(JSON.parse((await f.run(command)).stdout)).toEqual({ TOKEN: "absent" });
+    expect(f.events).toEqual([]);
+  });
+
+  // What decides the login is unchanged: an account home, the seat's own token or its API key. None of them keeps a token
+  // the pane shell exports.
+  it("a seat with an account home, its own token or its API key launches as before: the pane shell's token never reaches Claude", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-decides-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const pane = { CLAUDE_CODE_OAUTH_TOKEN: "synthetic-pane-login" };
+    const accountHome = path.join(root, "account-home"); mkdirSync(accountHome);
+    const homed = fixture();
+    expect(JSON.parse((await homed.run(await homed.command(accountHome), pane)).stdout)).toEqual({ TOKEN: "absent" });
+    const tokenFile = path.join(root, "claude-work.token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const own = fixture({ label: "work", tokenFile });
+    expect(JSON.parse((await own.run(await own.command(), pane)).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    const keyFile = path.join(root, "api-key"); writeFileSync(keyFile, SYNTHETIC, { mode: 0o600 });
+    const keyed = fixture({ label: "api", tokenFile: keyFile, kind: "api-key" });
+    expect(JSON.parse((await keyed.run(await keyed.command(), pane)).stdout)).toEqual({ API: SYNTHETIC, TOKEN: "absent" });
   });
 
   it("is kept on the seat as a reference only, and can be cleared", () => {
