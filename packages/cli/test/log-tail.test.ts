@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -24,6 +24,21 @@ describe("native daemon logs", () => {
     const file = log(text);
     expect(lastLogLines(file)).toEqual({ text: lines.slice(-10).join("\n") + (trailing ? "\n" : ""), position: Buffer.byteLength(text) });
   });
+  it("does not allocate another read buffer on every idle poll", () => {
+    const file = log("ready\n");
+    vi.useFakeTimers();
+    try {
+      let output = "";
+      closers.push(followLog(file, text => { output += text; }, 250));
+      const alloc = vi.spyOn(Buffer, "alloc");
+      vi.advanceTimersByTime(1000);
+      expect(alloc.mock.calls.filter(([size]) => size === 65536)).toHaveLength(0);
+      fs.appendFileSync(file, "next\n");
+      vi.advanceTimersByTime(250);
+      expect(output).toBe("ready\nnext\n");
+    } finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+  });
+
   it("handles empty and short logs", () => {
     expect(lastLogLines(log("")).text).toBe("");
     expect(lastLogLines(log("one\r\ntwo\r\n")).text).toBe("one\r\ntwo\r\n");
