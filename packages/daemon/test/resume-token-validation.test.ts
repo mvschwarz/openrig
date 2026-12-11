@@ -179,3 +179,32 @@ describe("validateResumeToken — pi_session_file (path-shaped, per-type)", () =
     expect(validateResumeToken("codex", validPath).ok).toBe(false);
   });
 });
+
+describe("validateResumeToken — session files on a Windows host", () => {
+  const file = "C:\\Users\\Ada Lovelace\\.openrig\\omp\\seat@rig\\sessions\\2026_abc.jsonl";
+
+  it.each(["omp", "pi", "omp-tui"])("accepts a drive-rooted or UNC %s session file, including spaces and non-ASCII letters", runtime => {
+    expect(validateResumeToken(runtime, file, "win32")).toMatchObject({ ok: true, token: file });
+    expect(validateResumeToken(runtime, "\\\\server\\share\\用户\\sessions\\x.jsonl", "win32").ok).toBe(true);
+    expect(validateResumeToken(runtime, "/seat/sessions/2026_abc.jsonl", "win32").ok).toBe(true);
+  });
+
+  it("keeps a POSIX host's floor: a Windows path is not absolute there", () => {
+    const r = validateResumeToken("omp", file, "linux");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/starting with '\/'/);
+  });
+
+  it.each([
+    ["a relative path", "sessions\\x.jsonl", /absolute/],
+    ["a drive-relative path", "C:sessions\\x.jsonl", /absolute/],
+    ["a '..' segment", "C:\\seat\\..\\creds.jsonl", /'\.\.' path segment/],
+    ["device syntax", "\\\\?\\C:\\seat\\x.jsonl", /device\/stream/],
+    ["a stream", "C:\\seat\\x.jsonl:hidden.jsonl", /device\/stream/],
+    ["shell metacharacters", "C:\\seat\\x;y.jsonl", /disallowed/],
+  ])("rejects %s without echoing it", (_case, token, error) => {
+    const r = validateResumeToken("omp", token, "win32");
+    expect(r.ok).toBe(false);
+    if (!r.ok) { expect(r.error).toMatch(error); expect(r.error).not.toContain(token); }
+  });
+});

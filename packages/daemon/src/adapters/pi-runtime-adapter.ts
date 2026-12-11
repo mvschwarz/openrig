@@ -32,7 +32,7 @@ import { guidanceFileSharedByLink } from "../domain/restore-guidance.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 import { insideMissingFolder } from "../domain/cwd-resolution.js";
 import {
-  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState, type PiRunnerLaunchOpts,
+  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type PiRunnerLaunchOpts,
   PI_RUNNER_READY_MARKER, PI_RUNNER_ERROR_MARKER, PI_RUNNER_EXIT_MARKER,
   type PiRunnerState, type RunnerRuntime,
 } from "./pi-runner-protocol.js";
@@ -411,10 +411,14 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         openRouterCharge: this.runtime === "pi" && this.openRouterChargeEnabled(),
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
       };
-      const cmd = buildPiRunnerCommand({ ...runnerOpts, launchPath: this.launchPath });
+      // A native Windows pane runs PowerShell, which starts the daemon's own Node directly. OMP takes no seat launch
+      // environment, so its command is complete here; Pi's goes through that environment and stays POSIX.
+      const native = this.runtime === "omp" && this.tmux.isNativeWindows;
+      const cmd = native ? buildWindowsPiRunnerLaunch({ ...runnerOpts, launchPath: this.launchPath }, process.execPath)
+        : buildPiRunnerCommand({ ...runnerOpts, launchPath: this.launchPath });
       // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
-      // keeps the pane's own lookup, as before.
-      const fallback = buildPiRunnerCommand(runnerOpts);
+      // keeps the pane's own lookup, as before. A native launch is staged by its file path, not its length.
+      const fallback = native ? cmd : buildPiRunnerCommand(runnerOpts);
       // Every Pi-protocol runtime (Pi and its pi-rpc forks) takes the seat launch environment; OMP unchanged.
       let command = this.runtime !== "omp" && this.seatLaunchEnvironment
         ? await this.seatLaunchEnvironment.command(sessionName, cmd, { nodeId: binding.nodeId, generation: authority?.generation ?? binding.launchGeneration, runtime: this.runtime, accountHome })

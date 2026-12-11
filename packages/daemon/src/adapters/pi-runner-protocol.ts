@@ -18,6 +18,7 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+import { renderWindowsLaunchArgv } from "./windows-launch.js";
 import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS, parseSeatEnvKeys } from "../domain/seat-env.js";
 /** Run-local managed channel input, shared wire only; native execution remains in each runner. */
 export interface PiManagedRequest {
@@ -215,6 +216,8 @@ export const PI_ENV_BASELINE_VARS = [
   ...SEAT_PROXY_CA_ENV_VARS,
 ] as const;
 
+const WINDOWS_PROCESS_ENV_VARS = ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"] as const;
+
 const PI_FIXED_ENV_KEYS: ReadonlySet<string> = new Set([
   "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
 ]);
@@ -243,10 +246,12 @@ export function providerFromModel(model: string | undefined): string | null {
  *  listed in OPENRIG_SEAT_ENV_KEYS cross the boundary. */
 export function buildPiChildEnv(
   source: Record<string, string | undefined>,
-  opts: { agentDir: string; sessionsDir: string; model?: string; runtime?: RunnerRuntime | string; sessionName?: string; nodeId?: string; openrigHome?: string; openrigUrl?: string },
+  opts: { agentDir: string; sessionsDir: string; model?: string; runtime?: RunnerRuntime | string; sessionName?: string; nodeId?: string; openrigHome?: string; openrigUrl?: string; platform?: NodeJS.Platform },
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS]) {
+  const windowsOmp = opts.runtime === "omp" && (opts.platform ?? process.platform) === "win32";
+  // A native Windows child needs the system's process locations (not credentials) to start and reach the network.
+  for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS, ...(windowsOmp ? WINDOWS_PROCESS_ENV_VARS : [])]) {
     const value = source[name];
     if (value !== undefined) env[name] = value;
   }
@@ -274,6 +279,8 @@ export function buildPiChildEnv(
     // and ~/.env. Project cwd/.env remains an OMP discovery surface. The
     // runner resolves the OMP binary before this HOME applies.
     env.HOME = nodePath.dirname(opts.agentDir);
+    // Windows programs find the home folder through USERPROFILE, not HOME.
+    if (windowsOmp) env.USERPROFILE = env.HOME;
     // OMP seats also pin their managed identity and daemon locator from the
     // runner's own arguments (never the hook token, which belongs to the
     // runner's POST client).
@@ -343,48 +350,62 @@ export function piThinkingValue(thinking: string | null | undefined): string | u
 /** The command typed into the seat's tmux pane. The runner owns everything
  *  past this boundary (pi spawn, env allowlist, RPC, mirror, sidecar). */
 export function buildPiRunnerCommand(opts: PiRunnerLaunchOpts): string {
-  const parts = [
+  return [
     // env execs node, so the runner's process line still starts with "node <entry>" (the identity checks read it).
     ...(opts.launchPath ? ["env", shellQuote(`${PI_RUNNER_LAUNCH_PATH_ENV}=${opts.launchPath}`)] : []),
     "node",
-    shellQuote(opts.runnerEntryPath),
-    "--session-name", shellQuote(opts.sessionName),
-    "--state-root", shellQuote(opts.stateRoot),
-    "--cwd", shellQuote(opts.cwd),
-    "--launch-id", shellQuote(opts.launchId),
+    ...piRunnerWords(opts, shellQuote),
+  ].join(" ");
+}
+
+/** The same runner invocation as argv, for a native Windows launch that starts `nodeExecutable` directly
+ *  (windows-launch.ts). The launch PATH is a child environment assignment, as `env` gives it on POSIX. */
+export function buildWindowsPiRunnerLaunch(opts: PiRunnerLaunchOpts, nodeExecutable: string): string {
+  return renderWindowsLaunchArgv([nodeExecutable, ...piRunnerWords(opts, (word) => word)],
+    opts.launchPath ? { [PI_RUNNER_LAUNCH_PATH_ENV]: opts.launchPath } : {});
+}
+
+/** The runner entry and its arguments. `quote` applies to values; flags are literal words. */
+function piRunnerWords(opts: PiRunnerLaunchOpts, quote: (value: string) => string): string[] {
+  const parts = [
+    quote(opts.runnerEntryPath),
+    "--session-name", quote(opts.sessionName),
+    "--state-root", quote(opts.stateRoot),
+    "--cwd", quote(opts.cwd),
+    "--launch-id", quote(opts.launchId),
     ...(opts.runtime === "omp"
       ? ["--runtime", "omp", "--approval-mode", opts.trust === "approve" ? "yolo" : "always-ask"]
       : (opts.runtime && opts.runtime !== "pi"
-        ? ["--runtime", shellQuote(opts.runtime), `--${opts.trust}`]
+        ? ["--runtime", quote(opts.runtime), `--${opts.trust}`]
         : [`--${opts.trust}`])),
   ];
   if (opts.command) {
-    parts.push("--command", shellQuote(opts.command));
+    parts.push("--command", quote(opts.command));
   }
   if (opts.model?.trim()) {
-    parts.push("--model", shellQuote(opts.model.trim()));
+    parts.push("--model", quote(opts.model.trim()));
   }
   const thinking = piThinkingValue(opts.thinking);
   if (thinking) {
-    parts.push("--thinking", shellQuote(thinking));
+    parts.push("--thinking", quote(thinking));
   }
   if (opts.sessionFile) {
-    parts.push("--session", shellQuote(opts.sessionFile));
+    parts.push("--session", quote(opts.sessionFile));
   }
   if (opts.forkRef) {
-    parts.push("--fork", shellQuote(opts.forkRef));
+    parts.push("--fork", quote(opts.forkRef));
   }
   if (opts.usageFacts && opts.runtime !== "omp") {
     parts.push("--usage-facts");
     if (opts.openRouterCharge) parts.push("--openrouter-charge");
   }
-  if (opts.accountHome && opts.runtime !== "omp") parts.push("--account-home", shellQuote(opts.accountHome));
+  if (opts.accountHome && opts.runtime !== "omp") parts.push("--account-home", quote(opts.accountHome));
   if (opts.launchWrapper?.length && opts.runtime !== "omp") {
     for (const arg of opts.launchWrapper) {
-      parts.push("--launch-wrapper-arg", shellQuote(arg));
+      parts.push("--launch-wrapper-arg", quote(arg));
     }
   }
-  return parts.join(" ");
+  return parts;
 }
 
 /** Argv for the `pi` child the RUNNER spawns (argv-style, no shell). The
