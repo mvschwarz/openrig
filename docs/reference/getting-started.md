@@ -1002,9 +1002,16 @@ What it costs:
   it follows the seat's permission mode: it can ask, or under `dontAsk` be denied. The read-only ones (`rig whoami`, `rig queue whoami`,
   `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
   until a fresh launch, including a relaunch that continues it unless the seat
-  records Claude rules of its own. Everything else follows the mode. If it stops
-  at any other prompt nobody answers, the switch ends without moving the seat and
-  says which prompt it was waiting at.
+  records Claude rules of its own. Everything else follows the mode. Another
+  permission prompt from a Claude successor goes where the seat's own prompts go
+  (its person's Needs you, or its return route), and the switch waits up to an
+  hour from its start for the person, then gives the successor its usual time to
+  confirm, holding the seat's messages and queue wakes meanwhile.
+  `rig seat set-runtime` returns at once and names the question, and
+  `rig seat status` shows the switch and how it ended. If the question is still
+  open at the hour, the switch ends without moving the seat and withdraws it. If
+  no one can be asked, the switch ends at its usual deadline without moving the
+  seat. Either way it says which prompt it was waiting at.
 - **Messages are held during the switch.** A `rig send` to the seat while it
   switches isn't typed; it says the seat is switching and until when. Send it
   again afterwards to reach whoever holds the seat.

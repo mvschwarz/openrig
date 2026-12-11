@@ -1,4 +1,6 @@
 import { ActivityGrantStore } from "./activity-grants.js";
+import { openStagedAsk, withdrawStagedSuccessorAsks } from "./runner-permissions.js";
+import { isHumanSeatSessionRef } from "./session-name.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { piAccountStateRoot, piAccountSwitchStateRoot } from "./pi-account-state.js";
 import { piSeatPaths } from "../adapters/pi-runner-protocol.js";
@@ -76,6 +78,10 @@ export function runtimeSwitchOwnStepRules(seatRef: string, switchId: string): st
  */
 
 export const RUNTIME_SWITCH_CONFIRM_TIMEOUT_MS_DEFAULT = 180_000;
+/** How long, from its start, a switch waits on its staged successor's permission question: the set-runtime route's own
+ *  ceiling for a confirmation window. The seat's messages and queue wakes are held while a switch runs, so a question nobody
+ *  answers mustn't hold them for its whole answer window. */
+export const RUNTIME_SWITCH_PERSON_WAIT_MAX_MS = 3_600_000;
 
 export interface SeatRuntimeSwitchDeps {
   db: Database.Database;
@@ -84,7 +90,7 @@ export interface SeatRuntimeSwitchDeps {
   discoveryRepo: DiscoveryRepository;
   eventBus: EventBus;
   tmuxAdapter: TmuxAdapter;
-  queueRepo?: Pick<QueueRepository, "transferClaimsByGeneration">;
+  queueRepo?: Pick<QueueRepository, "transferClaimsByGeneration" | "update">;
   runtimeAdapters?: Record<string, RuntimeAdapter>;
   sessionEnv?: Record<string, string | undefined>;
   runtimeSessionEnv?: Record<string, Record<string, string | undefined>>;
@@ -120,6 +126,20 @@ export interface SetRuntimeInput {
   permissionMode?: string;
   /** How long the successor has to confirm the handover. */
   confirmTimeoutMs?: number;
+  /** Called once, when the staged successor's own permission ask is waiting on a person. The switch keeps waiting while that
+   *  ask is open, up to an hour from the switch's start, so a caller can answer now instead of blocking that long. Not called
+   *  for an ask first seen at or after that hour: the switch stops then, and the caller gets its result. */
+  onWaitingForPerson?: (waiting: RuntimeSwitchWaiting) => void;
+}
+
+/** A switch waiting on a person: its staged successor asked a permission question, sent where the seat's own questions go. */
+export interface RuntimeSwitchWaiting {
+  switchId: string;
+  seat: string;
+  askId: string;
+  askedOf: string;
+  answerBy: string | null;
+  stagingSession: string;
 }
 
 export interface RuntimeSwitchRefusal {
@@ -528,6 +548,7 @@ export class SeatRuntimeSwitchService {
     const row: Pick<SwitchRow, "id" | "staging_session"> = { id, staging_session: `openrig-switch-${id.toLowerCase()}` };
     const stamp = () => this.now().toISOString();
     const confirmTimeoutMs = ctx.input.confirmTimeoutMs ?? RUNTIME_SWITCH_CONFIRM_TIMEOUT_MS_DEFAULT;
+    const switchStartedMs = this.now().getTime();
     // An upper estimate a waiting send can quote: the successor's start and readiness, then its confirmation window.
     const deadlineAt = new Date(this.now().getTime() + (this.deps.readinessTimeoutMs ?? 60_000) + confirmTimeoutMs + 30_000).toISOString();
     db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane, predecessor_generation,
@@ -542,6 +563,8 @@ export class SeatRuntimeSwitchService {
       const retired = await this.retireStaging(row.staging_session, node.id, "Uncommitted successor", target);
       db.prepare(`UPDATE seat_runtime_switches SET phase = 'abandoned', outcome = ?, attention = ?, updated_at = ? WHERE id = ? AND committed_at IS NULL`)
         .run(why, retired.ok ? null : `The staged successor couldn't be retired: ${retired.message}`, stamp(), id);
+      // After the switch reads abandoned, as recovery does: an ask the successor made while it was being retired is withdrawn too.
+      if (this.deps.queueRepo) withdrawStagedSuccessorAsks(db, this.deps.queueRepo, node.id, successorGeneration, `Moving ${ctx.seatRef} to ${target} (switch ${id}) stopped: ${why}`);
       tmux.finishLaunchBinding(row.staging_session);
       return { ...failed(`${why}${retired.ok ? "" : ` The staged successor couldn't be retired (${retired.message}); recover with rig seat set-runtime ${ctx.seatRef} --recover.`}`, retired.ok ? undefined : `Recovery is pending for ${ctx.seatRef}. Run rig seat set-runtime ${ctx.seatRef} --recover.`), switchId: id, ...(!retired.ok ? { recoveryPending: true } : {}),
         ...(stagedLimits ? { processLimits: stagedLimits } : {}) };
@@ -644,11 +667,48 @@ export class SeatRuntimeSwitchService {
     // 3. Wait for the confirmation (P2's evidence), bounded.
     const timeoutMs = confirmTimeoutMs;
     const pollMs = this.deps.confirmPollMs ?? 1000;
-    const deadline = this.now().getTime() + timeoutMs;
+    // One deadline rule. With no question from the successor, it has the confirmation window. While its own permission
+    // question is open, the switch waits for the person until an hour from the switch's start, whatever window was asked
+    // for. When the question is established as closed inside that hour (its queue row has left the open states), the
+    // successor gets its usual window to confirm, counted from then. A question whose answer window ran out while it was
+    // still open, or whose state can't be read, keeps the hour: nothing shows it was closed.
+    const personWaitEnds = switchStartedMs + RUNTIME_SWITCH_PERSON_WAIT_MAX_MS;
+    const askStateOf = (askId: string): string | null => {
+      try { return (db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(askId) as { state: string } | undefined)?.state ?? null; }
+      catch { return null; }
+    };
+    const OPEN_ASK_STATES = new Set(["pending", "in-progress", "blocked"]);
+    let deadline = this.now().getTime() + timeoutMs;
+    const setDeadline = (next: number) => {
+      if (next === deadline) return;
+      deadline = next;
+      db.prepare("UPDATE seat_runtime_switches SET deadline_at = ?, updated_at = ? WHERE id = ?").run(new Date(deadline + 30_000).toISOString(), stamp(), id);
+    };
     let confirmation: { note: string; at: string } | null = null;
+    let askSeen: { askId: string; askedOf: string } | null = null;
+    let askOpen = false;
     while (!confirmation) {
       const current = db.prepare("SELECT phase, confirmation_note, confirmed_at FROM seat_runtime_switches WHERE id = ?").get(id) as Pick<SwitchRow, "phase" | "confirmation_note" | "confirmed_at">;
       if (current.phase === "confirmed" && current.confirmation_note && current.confirmed_at) { confirmation = { note: current.confirmation_note, at: current.confirmed_at }; break; }
+      // The caller hears once which ask the switch waits on.
+      const ask = target === "claude-code" ? openStagedAsk(db, node.id, successorGeneration, this.now().getTime()) : null;
+      if (ask) {
+        setDeadline(personWaitEnds);
+        // A question first seen at or after the hour isn't announced: the switch stops at this poll, and the caller gets that.
+        if (!askSeen && this.now().getTime() < personWaitEnds) {
+          try { ctx.input.onWaitingForPerson?.({ switchId: id, seat: ctx.seatRef, askId: ask.askId, askedOf: ask.askedOf, answerBy: ask.answerBy, stagingSession: row.staging_session }); }
+          catch { /* the caller's own reply; the switch goes on */ }
+        }
+        askSeen = { askId: ask.askId, askedOf: ask.askedOf };
+        askOpen = true;
+      } else if (askOpen && askSeen) {
+        // No question in its answer window now. Only an established close earns the fresh window; otherwise look again next poll.
+        const state = askStateOf(askSeen.askId);
+        if (state !== null && !OPEN_ASK_STATES.has(state)) {
+          askOpen = false;
+          setDeadline(this.now().getTime() + timeoutMs);
+        }
+      }
       if (this.now().getTime() >= deadline) {
         const screen = successorPane ? await tmux.capturePaneScreen(successorPane).catch(() => null) : null;
         const tail = screen?.trim().split("\n").slice(-6).join("\n");
@@ -658,10 +718,19 @@ export class SeatRuntimeSwitchService {
         const read = screen && (target === "claude-code" || target === "codex") ? classifyPaneActivity(screen, { runtime: target }) : null;
         // That session belongs to this attempt: the switch retires it as it stops (and says so if it can't), so a retry's prompt
         // is answered in the retry's own session.
-        const atPrompt = read?.reason === "permission_prompt" || read?.reason === "selection_prompt" ? ` It was waiting at a prompt that nobody answered, in tmux session `
+        const atPrompt = read?.reason === "permission_prompt" || read?.reason === "selection_prompt" ? ` Its screen showed a prompt when the switch stopped, in tmux session `
           + `${row.staging_session}${read.evidence ? ` (${read.evidence})` : ""}, which belongs to this attempt. On another try, a prompt can be answered `
           + "while the switch waits, in that try's own openrig-switch-… session." : "";
-        return abandon(`The ${target} successor didn't confirm the handover within ${Math.round(timeoutMs / 1000)} s, so it isn't shown able to carry on.${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
+        // The question's recorded state says which it was: still open when the switch stopped, or closed, after which the
+        // successor still didn't confirm. Neither says whether anyone answered it elsewhere, such as in the staging terminal.
+        // A state that can't be read is said as that, with no claim either way.
+        const askState = askSeen ? askStateOf(askSeen.askId) : null;
+        const asked = !askSeen ? ""
+          : askState === null ? ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}: its state couldn't be read when the switch stopped, so whether it was closed isn't known.`
+          : OPEN_ASK_STATES.has(askState) ? ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was still open when the switch stopped, so it's withdrawn.`
+          : ` Its permission question (${askSeen.askId}), ${askedPlace(askSeen.askedOf)}, was closed, and the successor didn't confirm within ${Math.round(timeoutMs / 1000)} s after that.`;
+        const within = askSeen ? "in time" : `within ${Math.round(timeoutMs / 1000)} s`;
+        return abandon(`The ${target} successor didn't confirm the handover ${within}, so it isn't shown able to carry on.${asked}${atPrompt}${staged ? " The handover was still in its input, unsent." : ""}${tail ? ` Its screen ended with:\n${tail}` : ""}`);
       }
       const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
       if (probe.state === "absent") return abandon(`The ${target} successor's session ended before it confirmed the handover.`);
@@ -1034,6 +1103,7 @@ export class SeatRuntimeSwitchService {
       const outcome = row.phase === "abandoned" ? `${row.outcome ?? "abandoned before commit"} The staged ${row.to_runtime} successor was retired at recovery.`
         : `interrupted before commit: ${occupant}; the staged ${row.to_runtime} successor ${successorGone ? "was already gone" : "was retired"}`;
       db.prepare("UPDATE seat_runtime_switches SET phase = 'abandoned', outcome = ?, attention = NULL, updated_at = ? WHERE id = ?").run(outcome, at(), row.id);
+      if (this.deps.queueRepo) withdrawStagedSuccessorAsks(db, this.deps.queueRepo, nodeId, row.successor_generation, `Moving ${row.canonical_session} to ${row.to_runtime} (switch ${row.id}) was ${outcome}`);
       return { ok: true, outcome, switchId: row.id };
     }
     // After commit: the successor holds the seat; finish forward.
@@ -1088,7 +1158,14 @@ export function runtimeSwitchCommittedSince(db: Database.Database, session: stri
   } catch { return null; }
 }
 
-/** What `rig seat status` and a send to a switching seat show about a seat's open (or attention-holding) runtime switch. */
+/** Where a staged successor's question went, as the seat's own questions go: a person's Needs you for a person's address,
+ *  otherwise a task for the seat's return route. */
+export function askedPlace(askedOf: string): string {
+  return isHumanSeatSessionRef(askedOf) ? `in ${askedOf}'s Needs you` : `a task for ${askedOf}`;
+}
+
+/** What `rig seat status` shows about a seat's newest runtime switch, whatever its phase, with how it ended; a send to the
+ *  seat is held only while it's preparing or confirmed. */
 export interface RuntimeSwitchSummary {
   id: string; phase: string; from: string; to: string; committed: boolean; startedAt: string; deadlineAt: string;
   attention: string | null; outcome: string | null;
@@ -1098,7 +1175,6 @@ export function runtimeSwitchSummary(db: Database.Database, where: { nodeId: str
   try {
     const row = db.prepare(`SELECT id, phase, from_runtime, to_runtime, committed_at, created_at, deadline_at, attention, outcome FROM seat_runtime_switches
       WHERE ${"nodeId" in where ? "node_id" : "canonical_session"} = ?
-        AND (phase IN ('preparing', 'confirmed', 'committed') OR attention IS NOT NULL)
       ORDER BY created_at DESC LIMIT 1`).get("nodeId" in where ? where.nodeId : where.session) as
       { id: string; phase: string; from_runtime: string; to_runtime: string; committed_at: string | null; created_at: string; deadline_at: string; attention: string | null; outcome: string | null } | undefined;
     return row ? { id: row.id, phase: row.phase, from: row.from_runtime, to: row.to_runtime, committed: !!row.committed_at, startedAt: row.created_at,

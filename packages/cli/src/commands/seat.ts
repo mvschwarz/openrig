@@ -478,8 +478,11 @@ function printHuman(status: SeatStatusResponse): void {
   console.log(`Handover at: ${display(status.handover_at)}`);
   if (status.runtimeSwitch) {
     const sw = status.runtimeSwitch;
-    console.log(`Runtime switch: ${sw.from} -> ${sw.to} (switch ${sw.id}, since ${sw.startedAt}): ${sw.committed
-      ? `committed; the ${sw.to} occupant holds the seat` : `not committed; the ${sw.from} occupant holds the seat`}, ${sw.phase}`);
+    // A finished or abandoned switch is history: who holds the seat now is the occupant fields above, not this record.
+    const settled = sw.phase === "finished" || sw.phase === "abandoned";
+    console.log(`Runtime switch: ${sw.from} -> ${sw.to} (switch ${sw.id}, started ${sw.startedAt}): ${settled ? sw.phase : sw.committed
+      ? `committed; the ${sw.to} occupant holds the seat, ${sw.phase}` : `not committed; the ${sw.from} occupant holds the seat, ${sw.phase}`}`);
+    if (sw.outcome) console.log(`  Outcome: ${sw.outcome}`);
     if (sw.attention) console.log(`  Needs attention: ${sw.attention} Finish it with rig seat set-runtime ${status.seat_ref} --recover.`);
   }
 }
@@ -1864,7 +1867,13 @@ The seat keeps its address, connections, queue rows and claims. Its successor
 starts on the target runtime beside the current occupant, reads a handover, and
 confirms it; only then does the seat move to it and the old runtime retire.
 Without a confirmation in time, nothing changes and the current occupant keeps
-the seat.
+the seat. If a Claude Code successor asks a permission question while it starts,
+the question goes where the seat's own questions go (its person's Needs you, or
+its return route), and the switch waits up to an hour from its start for the
+person, then gives the successor its usual time to confirm. Until the switch
+ends, messages and queue wakes to the seat are held, not typed. The command
+returns at once and names the question; rig seat status shows the switch and
+how it ended.
 
 Costs: a new conversation (history isn't converted, only the handover carries
 over); the seat's pane and scrollback change; the team file isn't rewritten (a
@@ -1984,6 +1993,11 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       const seatInfo = data["seat"] as { ref?: string } | undefined;
       const name = seatInfo?.ref ?? seat;
+      // The successor's own permission question is waiting on a person; the switch goes on in the daemon.
+      if (data["waiting"] === true) {
+        console.log(String(data["message"]));
+        return;
+      }
       if (data["changed"] === false) {
         console.log(`${name} already runs ${String(data["to"])}. Nothing changed.`);
         return;
