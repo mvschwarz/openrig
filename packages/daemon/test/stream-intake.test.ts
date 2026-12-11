@@ -257,6 +257,30 @@ describe("StreamIntakeCoordinator", () => {
     }
   });
 
+  it("returns an intake update after the cursor when the tagged task has an ordinary ID", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+    const destination = "queue.worker";
+    const row = await queueRepo.create({
+      sourceSession: "intake@team", destinationSession: destination, body: "Existing intake batch",
+      tags: [STREAM_INTAKE_TAG], nudge: false,
+    });
+    expect(row.qitemId).not.toMatch(/^qitem-stream-intake-/);
+    const { cursor } = readInboxWork(queueRepo, destination, null);
+    const progress = lastMeaningfulTransition(db, row.qitemId);
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination });
+    coordinator.start();
+    try {
+      streamStore.emit({ sourceSession: "dev@s", body: "Another routine observation" });
+      await vi.waitFor(() => expect(queueRepo.listTransitions(row.qitemId).at(-1)?.transitionNote)
+        .toContain("Stream observation added:"));
+      expect(readInboxWork(queueRepo, destination, cursor).items)
+        .toMatchObject([{ qitemId: row.qitemId, priority: "routine" }]);
+      expect(lastMeaningfulTransition(db, row.qitemId)).toEqual(progress);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
   it("opens a new intake item after the previous one was claimed", async () => {
     const { db, bus, streamStore, queueRepo } = setup();
     const coordinator = new StreamIntakeCoordinator({

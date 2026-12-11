@@ -2,6 +2,7 @@ import type { EventBus } from "./event-bus.js";
 import type { QueueRepository } from "./queue-repository.js";
 import { queueWaitsEnded, trackQueueWait } from "./queue-read-wait.js";
 import { lastMeaningfulTransitionMany } from "./queue-waiting.js";
+import { STREAM_INTAKE_TAG } from "./stream-intake.js";
 
 /** One row of new work, as the waiter needs it to decide and claim: never its body (read it with rig queue show). */
 export interface InboxWork {
@@ -43,7 +44,7 @@ export function readInboxWork(repo: QueueRepository, seat: string, since: number
     let ids = pending;
     if (since !== null) {
       // Folded stream observations change inbox work without counting as a seat's progress.
-      const changed = lastMeaningfulTransitionMany(db, pending.map(({ id }) => id), "inbox");
+      const changed = lastMeaningfulTransitionMany(db, pending.map(({ id }) => id), { inboxIntakeTag: STREAM_INTAKE_TAG });
       ids = pending.filter(({ id }) => (changed.get(id)?.id ?? 0) > since);
     }
     // A row a transfer relinquished to another host stays pending here behind its fence, and a claim of it is refused
