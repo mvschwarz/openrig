@@ -35,6 +35,7 @@ import { formatDaemonHostForUrl } from "./daemon-url.js";
 import { credentialTaint, judgeChargeProvenance, piCredentialEvidence, piCredentialNotice, type PiCredentialEvidence } from "./pi-readiness.js";
 import { extractPiUsageFacts, parsePiSessionHeader, tiesPiForkHeader, type PiSessionBoundary, type PiUsageFact } from "../domain/pi-usage-facts.js";
 import { validateLaunchWrapper } from "../domain/launch-wrapper.js";
+import { readPlatformEnv } from "../domain/platform-env.js";
 import { alignPiSessionCwd, piSessionCwdNotice } from "./pi-session-cwd.js";
 import { OpenRouterChargeLookup, openRouterGenerationFetcher, type ChargeProvenance } from "./pi-openrouter-charge.js";
 import { OMP_MAX_FRAME_BYTES, OmpFrameDecoder, ompProtocolV2Limit } from "./omp-rpc-frame.js";
@@ -3024,8 +3025,15 @@ export function resolveRuntimeExecutable(
   name: string,
   env: NodeJS.ProcessEnv,
   ops: ExecutableResolverOps = nodeResolverOps,
+  platform: NodeJS.Platform = process.platform,
 ): { ok: true; path: string } | { ok: false; error: string } {
-  if (nodePath.isAbsolute(name)) {
+  const paths = platform === "win32" ? nodePath.win32 : nodePath.posix;
+  // A Windows name without an extension names a PATHEXT file. Only an .exe or .com is one spawn starts without a shell.
+  const names = platform === "win32" && !paths.extname(name)
+    ? (readPlatformEnv(env, "PATHEXT", platform) ?? ".COM;.EXE").split(";").map((ext) => ext.toLowerCase())
+      .filter((ext) => ext === ".exe" || ext === ".com").map((ext) => name + ext)
+    : [name];
+  if (paths.isAbsolute(name)) {
     if (ops.isExecutable(name)) {
       try {
         return { ok: true, path: ops.realpath(name) };
@@ -3035,11 +3043,12 @@ export function resolveRuntimeExecutable(
     }
     return { ok: false, error: `'${name}' is not executable` };
   }
-  const onPath = (env.PATH ?? "").split(nodePath.delimiter)
-    .filter((dir) => nodePath.isAbsolute(dir))
-    .map((dir) => nodePath.join(dir, name))
+  const searchPath = readPlatformEnv(env, "PATH", platform) ?? "";
+  const onPath = searchPath.split(paths.delimiter)
+    .filter((dir) => paths.isAbsolute(dir))
+    .flatMap((dir) => names.map((file) => paths.join(dir, file)))
     .find((candidate) => ops.isExecutable(candidate));
-  if (!onPath) return { ok: false, error: `'${name}' was not found on PATH (${env.PATH ?? ""})` };
+  if (!onPath) return { ok: false, error: `'${name}' was not found on PATH (${searchPath})` };
   let real: string;
   try {
     real = ops.realpath(onPath);
