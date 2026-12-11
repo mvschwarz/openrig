@@ -991,9 +991,9 @@ What it costs:
   any permission mode those steps don't normally ask. Two exceptions: Claude checks
   a seat's own deny and ask rules before any allow rule, so a deny rule of the seat's
   that matches a step still blocks it and a matching ask rule still prompts; and the
-  confirmation gets no rule, and asks, when the seat's name can't be written
-  literally in one (it has characters other than letters, digits, `_`, `.`, `:`,
-  `@` and `-`). The read-only ones (`rig whoami`, `rig queue whoami`,
+  confirmation gets no rule when the seat's name can't be written literally in one
+  (it has characters other than letters, digits, `_`, `.`, `:`, `@` and `-`), so it
+  follows the seat's permission mode and can ask. The read-only ones (`rig whoami`, `rig queue whoami`,
   `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
   until a fresh launch, including a relaunch that continues it unless the seat
   records Claude rules of its own. Everything else follows the mode. If it stops
