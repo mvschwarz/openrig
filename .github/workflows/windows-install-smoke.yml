@@ -39,9 +39,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
-      - run: npm ci
+      # Locked workspace installation can infer a node-gyp hook even though better-sqlite3 ships its binary.
+      # The packed CLI below still runs a regular npm install, including its ABI postinstall.
+      - run: npm ci --ignore-scripts
       - name: Run the native installer tests
         run: node --test scripts/install-windows.test.mjs scripts/npm-command.test.mjs
       - name: Build the publishable CLI with Git Bash
