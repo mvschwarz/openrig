@@ -788,7 +788,7 @@ describe("MCP Server", () => {
   it("rig_queue_show names where a handed-on item went, and says when it can't tell", async () => {
     const lists: string[] = [];
     const getFn = vi.fn(async (path: string) => {
-      if (path === "/api/queue/qitem-remote") return { status: 200, data: { qitemId: "qitem-remote", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qitem-remote-successor@mm2-host" } };
+      if (path === "/api/queue/qitem-remote") return { status: 200, data: { qitemId: "qitem-remote", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qitem-remote-successor@mock-host" } };
       if (path === "/api/queue/qitem-done") return { status: 200, data: { qitemId: "qitem-done", state: "done", closureReason: "handed_off_to", closureTarget: "qa@team" } };
       if (path === "/api/queue/qitem-old") return { status: 200, data: { qitemId: "qitem-old", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qa@team" } };
       if (path.endsWith("/transitions")) return { status: 200, data: [] };
@@ -807,7 +807,7 @@ describe("MCP Server", () => {
     const successor = async (qitemId: string) => ((await mcpClient.callTool({ name: "rig_queue_show", arguments: { qitemId } })).structuredContent as { successor: unknown }).successor;
 
     // A cross-host handoff is named from its closure target, not fetched.
-    expect(await successor("qitem-remote")).toEqual({ qitemId: "qitem-remote-successor", host: "mm2-host" });
+    expect(await successor("qitem-remote")).toEqual({ qitemId: "qitem-remote-successor", host: "mock-host" });
     expect(lists).toEqual([]);
     // A handoff-and-complete closes the source done, and it still has a successor: the newest, with the others named.
     expect(await successor("qitem-done")).toEqual({ qitemId: "qitem-next", destinationSession: "qa@team", state: "pending", otherSuccessors: ["qitem-earlier"] });
@@ -1791,8 +1791,8 @@ describe("MCP Server", () => {
     it("rig_queue_create sends humanAlert only when alert is set, so an MCP-only agent can still raise a sign-in", async () => {
       const postFn = vi.fn(async () => ({ status: 201, data: { qitemId: "qitem-1" } }));
       await setup({ post: postFn });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Sign in again?", alert: true } });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Which name?" } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Sign in again?", alert: true } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Which name?" } });
       const bodies = postFn.mock.calls.map((call) => (call as unknown as [string, Record<string, unknown>])[1]);
       expect(bodies[0]).toMatchObject({ humanAlert: true });
       expect(bodies[1]).not.toHaveProperty("humanAlert");

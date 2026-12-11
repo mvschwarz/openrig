@@ -355,9 +355,9 @@ describe("a registered remote host in the topology tree (#2049)", () => {
   });
 
   it("keeps a host the attention aggregate answered for, and lets the aggregate's answer set its reachability", async () => {
-    const fake: Fake = { calls: [], hosts: [VPS], aggregateHosts: [{ hostId: "mm2", status: "ok" }, { hostId: "vps", status: "unreachable" }] };
+    const fake: Fake = { calls: [], hosts: [VPS], aggregateHosts: [{ hostId: "mock-host", status: "ok" }, { hostId: "vps", status: "unreachable" }] };
     const { snap } = await page(fake, "tab pulse");
-    expect(snap.hosts.map((host) => [host.name, host.reachable])).toEqual([["mac", true], ["mm2", true], ["vps", false]]);
+    expect(snap.hosts.map((host) => [host.name, host.reachable])).toEqual([["mac", true], ["mock-host", true], ["vps", false]]);
   });
 
   it.each(["unsupported-transport", "auth-failed"] as const)(

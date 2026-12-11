@@ -1,4 +1,4 @@
-// SUPERSEDED CONTRACT FLIPPED (founder root invariant 2026-08-27, was 51-09 incr 4
+// SUPERSEDED CONTRACT FLIPPED (contract change 2026-08-27, was 51-09 incr 4
 // stamp-at-write): a LOCAL queue create stores the BARE transport identity; host identity is
 // added only at the cross-host forwarding boundary (routes/queue.ts stamp-at-FORWARD), and an
 // arriving origin triple is stored verbatim. Deep pins live in local-bare-identity.test.ts;
@@ -23,12 +23,12 @@ describe("queue sender identity — bare at local write, triple only from the fo
   afterEach(() => { setSelfHostId(prior); db.close(); });
 
   it("stores source_session BARE even with a reconciled self-id", async () => {
-    const row = await repo.create({ sourceSession: "dev50-driver@v-openrig-build", destinationSession: "b@r", body: "x" });
-    expect(row.sourceSession).toBe("dev50-driver@v-openrig-build");
+    const row = await repo.create({ sourceSession: "driver@my-rig", destinationSession: "b@r", body: "x" });
+    expect(row.sourceSession).toBe("driver@my-rig");
   });
 
   it("stores a forwarded ORIGIN triple verbatim (the not-bare guard: never re-stamped)", async () => {
-    const row = await repo.create({ sourceSession: "pm@other-rig@mm2-openrig1", destinationSession: "b@r", body: "x" });
-    expect(row.sourceSession).toBe("pm@other-rig@mm2-openrig1");
+    const row = await repo.create({ sourceSession: "pm@other-rig@mock-vm-self", destinationSession: "b@r", body: "x" });
+    expect(row.sourceSession).toBe("pm@other-rig@mock-vm-self");
   });
 });

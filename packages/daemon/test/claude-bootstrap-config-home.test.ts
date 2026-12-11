@@ -308,7 +308,7 @@ function classicLaunch(f: ReturnType<typeof fixture>, childEnv: Record<string, s
 }
 
 describe.skipIf(process.platform === "win32")("classic bootstrap when the daemon selects CLAUDE_CONFIG_DIR", () => {
-  it("child inheriting the daemon's default-looking selection gets onboarding and trust (the mvs-dev-01 shape)", async () => {
+  it("child inheriting the daemon's default-looking selection gets onboarding and trust (a reported shape)", async () => {
     const f = fixture("default-looking", false, false);
     const binding = classicLaunch(f, { HOME: f.env.HOME, CLAUDE_CONFIG_DIR: f.env.CLAUDE_CONFIG_DIR });
     await f.adapter.deliverStartup([], binding);
