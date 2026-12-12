@@ -1573,7 +1573,7 @@ Examples:
     .command("decide-permission")
     .argument("<request>", "The permission request's id (qitem-runner-permission-…), as the row handed to you names it")
     .requiredOption("--option <id>", "One of the options the agent offered, by its id")
-    .option("--reason <text>", "Why, recorded with the decision (say what the person meant)")
+    .option("--reason <text>", "Your reasoning under a condition or standing rule; use --relay when the person chose the option themselves")
     .option("--person-said <words>", "The person's own words, exactly as they gave them to you, recorded with the decision as your report of what they said")
     .option("--relay", "A seat's own prompt only: the person chose this option themselves, and you pass it on exactly; recorded as relayed by you, not your decision, and unconfirmed, since OpenRig didn't get it from them")
     .option("--json", "JSON output for agents")
@@ -1589,18 +1589,23 @@ section 7.
 
 A seat's own Claude Code prompt can come to you the same way, when your conversation
 handed the seat the work it's running. Show your person the exact action, then:
-- a plain yes or no is their own answer: pass it on with --relay and --person-said. It's
-  recorded as relayed by you, with their words as you report them, and reads unconfirmed:
-  OpenRig didn't get it from them;
-- for words or a condition, decide whether this exact action meets them, with --reason
-  and --person-said. A deny takes their words back to the seat's agent; it's recorded as
-  your judgment, not their no. If you can't tell what they meant, ask them again.
+- when they choose an option for this prompt, pass it on with --relay and --person-said,
+  including a deny with an explanation ("Deny it; have it reviewed first"). Keep all their
+  words. It is recorded as relayed by you, unconfirmed: OpenRig didn't get it from them.
+  Their explanation doesn't turn their choice into your judgment;
+- when you must judge whether this exact action meets a condition or standing rule,
+  use --reason and --person-said without --relay. A deny takes their words back to the
+  seat's agent; this is your judgment. If you can't tell what they meant, ask them again.
+Use this command for standing-rule decisions too, not a pane send. An ended or stale ask
+isn't a reason to send keys instead. A task asking you to bring a particular question to
+the person still needs their answer.
 An answer after the prompt was answered in the seat's terminal, or after its window,
 is too late and isn't sent. If the seat's permission hook isn't reading the ask (it was
 stopped), the answer is recorded and the reply says it hasn't reached the prompt.
 Examples:
-  rig seat decide-permission qitem-runner-permission-0123abcd --option allow --reason "they said go ahead"
+  rig seat decide-permission qitem-runner-permission-0123abcd --option allow --reason "read-only git action under their standing rule" --person-said "decide read-only git prompts"
   rig seat decide-permission qitem-runner-permission-4567cdef --option allow --relay --person-said "yes"
+  rig seat decide-permission qitem-runner-permission-4567cdef --option deny --relay --person-said "Deny it; have it reviewed first"
   rig seat decide-permission qitem-runner-permission-4567cdef --option deny --reason "it writes to main" --person-said "only on a branch"`)
     .action(async (request: string, opts: { option: string; reason?: string; personSaid?: string; relay?: boolean; json?: boolean }) => {
       type Decided = { ok?: boolean; state?: string; optionId?: string; code?: string; error?: string;

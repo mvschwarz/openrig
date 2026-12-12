@@ -63,8 +63,10 @@ No such line isn't evidence that nothing changed: the record is held in the runn
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.
 
-**When you are Codex, name the optional openrig plugin in that same message.** It's a separate choice, not one of the
-team's writes. Say:
+**When you are Codex, ask about the optional openrig plugin in that same message.** It's a separate choice, not one of the
+team's writes. A project-only request or caution about settings doesn't answer this question. Ask even if you think
+they'll decline: "I'll leave it uninstalled unless requested" isn't an offer they can answer. If they already said
+no to the plugin, even unprompted, keep that answer; "don't ask again" also rules out a later reminder. Say:
 - what it adds: the team's questions and its result come into this conversation. With a Codex whose `codex queue` has
   `--resume` (0.171.0 does), they come in by themselves; an older Codex, such as 0.162.1, still holds them until
   their next message here, so offer the upgrade with it. Without the plugin, nothing wakes you between turns, so a

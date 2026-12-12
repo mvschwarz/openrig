@@ -88,7 +88,7 @@ describe("the person's conversation hears what OpenRig changed in a Codex config
     expect(said!.startsWith(CHANGED)).toBe(true);
     expect(said).toContain("Then, if you are Codex and this conversation uses that Codex home: /home/sam/.codex/config.toml has no entry for "
       + "the optional openrig plugin for this conversation (openrig@openrig-app, not the team's openrig-core@openrig)");
-    expect(said).toContain("Unless you've already asked them in this conversation, ask after the changes, as its own question");
+    expect(said).toContain("Unless you've already asked them in this conversation or they've already told you no, ask after the changes, as its own question");
     expect(said).toContain("A yes to the team's writes isn't a yes to it: their answer decides, and don't add it without one.");
   });
 

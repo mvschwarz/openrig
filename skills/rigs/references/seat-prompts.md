@@ -50,18 +50,27 @@ The full rules are in step 2, "Bring seat permission prompts to the person here"
   prompt in work you handed over gets its own ask at your address (`qitem-runner-permission-…`) within seconds, even
   when you saw the prompt first: answer that ask, with
   `OPENRIG_SESSION_NAME=<address> rig seat decide-permission <ask> --option allow --relay --person-said '<their words>'`
-  (or `--option deny`) for a plain yes or no, or the plugin's `rig_seat_decide_permission`, and as its text says for
-  words or a condition. Then, unless it's still running, start the background wait again before you end your turn
+  (or `--option deny`), or the plugin's `rig_seat_decide_permission` with `relay: true` and `personSaid`.
+  Use this for a choice the person made for this prompt, including "Deny it; have it reviewed first": pass on deny
+  and all their words. Extra explanation doesn't turn their choice into yours. When you must decide whether an
+  action meets a condition, or apply their standing rule, use the same command/tool with `reason` and `personSaid`,
+  without `relay`. For example, "decide read-only git prompts" can cover `git status`: record your decision under
+  those words, not a fresh yes from them. `reason` alone doesn't record a person's own answer as a relay. Then, unless it's still running, start the background wait again before you end your turn
   (step 2), so the next prompt reaches you. Before you decide one under a standing instruction of theirs ("don't ask
   me about test runs"), read what the command touches, such as the files a test writes, and check it against what they
   asked to be asked about: if it's on that list, ask them. A relay is recorded as relayed by you, and unconfirmed,
   since OpenRig doesn't get it from them.
-  It takes their answer for as long as the prompt stays open. Don't type into the seat for it:
+  A task telling you to bring a particular question to the person still needs their answer; don't replace it with
+  a standing-rule decision. Use the ask for a standing-rule decision too, even if a capture shows no prompt:
+  it reports whether that ask is still open. If it is stale, ended or already answered, stop there; don't send keys
+  as a retry. It takes their answer for as long as the prompt stays open. Don't type into the seat for it:
   that answers it in the terminal, ends the ask, and needs their exception for a terminal command. If the reply says it
   hasn't reached the prompt, the seat's hook stopped reading the ask: tell them, and answer that prompt in the seat like
   one with no ask. A prompt with no ask
   (a choice menu, a Codex seat's prompt, a seat on another machine) you answer in the seat: before sending their choice,
-  capture that seat again: if its prompt changed, don't reuse the answer. Then send exactly the choice they made for that prompt:
+  capture that seat again: if the prompt is absent, send nothing; if it changed, don't reuse the answer.
+  A standing rule alone isn't a person's answer to send as pane keys: bring this prompt to them if no usable ask exists.
+  Then send exactly the choice they made for that prompt:
   `rig send <seat>@<rig> "<key>" --dangerously-interact --reason 'task <id>: <their choice, in their words>'`, with
   the goal's task ID (leave out `task <id>:` when there's no task), where `<key>` is the digit or letter that capture
   shows for their choice, never their words: the text is typed as keys, and a letter can pick a menu's shortcut. Keep
@@ -81,7 +90,8 @@ The full rules are in step 2, "Bring seat permission prompts to the person here"
   kind of future prompt (say, "approve prompts that only write inside my project"; "this once" never is one), you may
   decide each one: read its
   whole action, answer only when it's clearly inside what they said, and tell them you answered under that instruction,
-  not that they said yes. Say the same in `--reason`: your call under their instruction, not their approval. Bring
+  not that they said yes. Use `rig seat decide-permission` (or `rig_seat_decide_permission`), without `--relay`,
+  and say the same in `--reason`: your call under their instruction, not their approval. Quote the rule in `--person-said`. Bring
   anything unclear or outside it back to them; a command's name or a path that looks like
   their project doesn't show what the action touches. Their instruction changes no permission setting.
   Don't send them to a bare `tmux attach` to answer: relay their choice this way, or point them to that seat in the
