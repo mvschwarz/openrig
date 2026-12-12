@@ -78,7 +78,13 @@ export function withStatementCache(db: Database.Database): Database.Database {
     let now: string;
     // A cookie read can fail (a busy timeout, an I/O error) where a prepare
     // wouldn't: prepare as the driver does, uncached.
-    try { now = schemaNow(); } catch { return compile(source); }
+    try {
+      now = schemaNow();
+    } catch {
+      const statement = compile(source);
+      notice(source);
+      return statement;
+    }
     if (now !== schema) { cache.clear(); schema = now; }
     let shared = cache.get(source);
     if (shared) {
@@ -129,7 +135,9 @@ function handle(source: string, shared: Statement, compile: () => Statement, fai
   adopt: () => Statement | null, isTaken: () => boolean): Statement {
   const proto = Object.getPrototypeOf(shared) as Methods;
   let own: Statement | null = null;
-  let iterating = false; // this handle's iteration of the shared statement is open
+  // This handle's iterations of the shared statement still open; each leaves once, at its last row, a failed step or
+  // its return, however often a finished one is called again.
+  const live = new Set<object>();
   const mine = () => (own ??= compile());
   const target = () => own ?? (shared.busy || isTaken() ? mine() : shared);
   const guarded = <T>(fn: () => T): T => {
@@ -140,16 +148,17 @@ function handle(source: string, shared: Statement, compile: () => Statement, fai
   const iterate = (...args: unknown[]) => {
     const statement = guarded(target);
     const rows = guarded(() => (statement as unknown as Methods).iterate!(...args) as IterableIterator<unknown>);
-    const onShared = statement === shared && statement !== own;
-    if (onShared) iterating = true;
+    const token = {};
+    if (statement === shared && statement !== own) live.add(token);
+    const leave = () => { live.delete(token); };
     // A step that ends the iteration, by its last row or by failing, ends this handle's hold on the shared statement.
     const step = <T>(fn: () => T & { done?: boolean }) => {
       try {
         const result = guarded(fn);
-        if (result.done) iterating = false;
+        if (result.done) leave();
         return result;
       } catch (error) {
-        iterating = false;
+        leave();
         throw error;
       }
     };
@@ -157,7 +166,7 @@ function handle(source: string, shared: Statement, compile: () => Statement, fai
       next: (...value: [] | [unknown]) => step(() => rows.next(...value)),
       return: (value?: unknown) => {
         try { return guarded(() => (rows.return ? rows.return(value) : { done: true as const, value })); }
-        finally { iterating = false; }
+        finally { leave(); }
       },
       [Symbol.iterator]() { return rowsOut; },
     };
@@ -190,13 +199,18 @@ function handle(source: string, shared: Statement, compile: () => Statement, fai
     source: getter(() => source),
     reader: getter(() => shared.reader),
     readonly: getter(() => shared.readonly),
-    busy: getter(() => (own ? own.busy : iterating && shared.busy)),
+    // Busy while the handle's own statement runs or any of its iterations of the shared statement is open.
+    busy: getter(() => (own?.busy ?? false) || (live.size > 0 && shared.busy)),
     database: getter(() => shared.database),
   };
-  // Any other function of the driver's Statement (toString at 13.0.3) runs on the statement this handle stands for.
+  // toString is the driver's text of the handle's statement: with its bound values once it has its own statement,
+  // otherwise the source as written, since a handle without its own statement has no parameters bound (the shared
+  // statement may be another handle's, bound, once taken).
+  Object.defineProperty(members, "toString", { value: value(() => (own ? String(own) : source)), enumerable: true });
+  // Any other function of the driver's Statement runs on the statement this handle stands for (none at 13.0.3).
   for (const name of Object.getOwnPropertyNames(proto)) {
     if (name === "constructor" || Object.hasOwn(members, name) || typeof proto[name] !== "function") continue;
-    members[name] = value((...args: unknown[]) => proto[name]!.apply(own ?? shared, args));
+    members[name] = value((...args: unknown[]) => proto[name]!.apply(own ?? (isTaken() ? mine() : shared), args));
   }
   // The handle keeps the driver's Statement prototype, so `instanceof` and prototype spies see what they did before.
   return Object.create(proto, members) as Statement;

@@ -324,6 +324,79 @@ describe("statement cache", () => {
     iterB.return!();
   });
 
+  it("tracks an ATTACH prepared while the schema cookies can't be read (a real lock)", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stmt-cache-"));
+    try {
+      const file = path.join(dir, "db.sqlite");
+      const db = withStatementCache(new Database(file, { timeout: 0 }));
+      dbs.push(db);
+      db.exec("CREATE TABLE t (n)");
+      const other = new Database(file);
+      other.exec("BEGIN EXCLUSIVE");
+      // The cookie read is refused under the lock; the prepare is the driver's own, and its ATTACH is still seen.
+      expect(() => db.prepare("PRAGMA main.schema_version").get()).toThrow(/locked|busy/i);
+      const attach = db.prepare("ATTACH ':memory:' AS aux");
+      other.exec("COMMIT");
+      other.close();
+      attach.run();
+      db.exec("CREATE TABLE aux.x (n)");
+      expect(db.prepare("SELECT n FROM aux.x").all()).toEqual([]);
+      db.exec("DROP TABLE aux.x");
+      expect(() => db.prepare("SELECT n FROM aux.x")).toThrow(/no such table: aux.x/);
+    } finally {
+      for (const db of dbs.splice(0)) db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stays busy while its iteration of the shared statement is open, whatever else the handle runs", () => {
+    const { db } = open();
+    const sql = "SELECT id FROM t ORDER BY id";
+    const read = db.prepare(sql);
+    const rows = read.iterate();
+    rows.next();
+    expect(read.get()).toEqual({ id: 1 }); // runs on the handle's own statement
+    expect(read.busy).toBe(true);
+    expect(rows.next().value).toEqual({ id: 2 });
+    rows.return!();
+    expect(read.busy).toBe(false);
+    const configured = db.prepare(sql);
+    const open2 = configured.iterate();
+    open2.next();
+    configured.pluck();
+    expect(configured.busy).toBe(true);
+    open2.return!();
+    expect(configured.busy).toBe(false);
+  });
+
+  it("keeps a later iteration's hold when a finished one is called again", () => {
+    const { db } = open();
+    const read = db.prepare("SELECT id FROM t ORDER BY id");
+    const first = read.iterate();
+    for (;;) if (first.next().done) break;
+    const second = read.iterate();
+    second.next();
+    expect(read.busy).toBe(true);
+    first.next();
+    first.return!();
+    expect(read.busy).toBe(true);
+    second.return!();
+    expect(read.busy).toBe(false);
+  });
+
+  it("shows an unbound handle's own text, not a sibling's bound values, after the sibling took the statement", () => {
+    const { db } = open();
+    db.exec("CREATE TABLE named (n)");
+    const sql = "SELECT $v AS n FROM named";
+    const adopter = db.prepare(sql);
+    const sibling = db.prepare(sql);
+    db.exec("DROP TABLE named");
+    adopter.bind({ v: 123 });
+    expect(String(adopter)).toBe("SELECT 123.0 AS n FROM named");
+    expect(String(sibling)).toBe(sql);
+    expect(sibling.toString()).toBe(sql);
+  });
+
   it("keeps at most STATEMENT_CACHE_MAX texts", () => {
     const { db, compiles } = open();
     for (let i = 0; i <= STATEMENT_CACHE_MAX; i++) db.prepare(`SELECT ${i}`);
