@@ -31,7 +31,7 @@ import { SeatStatusService } from "./seat-status-service.js";
 import { SeatLifecycleService } from "./seat-lifecycle-service.js";
 import { SuccessorSessionLauncher } from "./successor-session-launcher.js";
 import { buildRestorePacket, type PredecessorRecapResolver } from "./seat-handover-service.js";
-import { keptGuidanceSeatLine } from "./restore-guidance.js";
+import { claudeContextGuidanceFile, keptGuidanceSeatLine } from "./restore-guidance.js";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
@@ -552,6 +552,9 @@ export class SeatRuntimeSwitchService {
       .run(id, node.id, sessionName, row.staging_session, ctx.predecessorPane, ctx.predecessorGeneration, successorGeneration, node.runtime, target,
         ctx.input.reason, ctx.input.requestedBy ?? null, JSON.stringify(ctx.plan), deadlineAt, stamp(), stamp());
     let successorPane: string | null = null;
+    // Where the successor's projection merged its managed guidance, read off its binding once it's prepared: the file the
+    // commit records, as a start records its own (an omp-tui agent folder, or the rig's Claude file the projection used).
+    let successorGuidance: { claudeManagedBlockFile?: string; guidanceFile?: string | null } | undefined;
     let activityGrantId: string | undefined;
     let stagedLimits: import("../adapters/tmux.js").SeatProcessLimitsNotice | undefined;
     const abandon = async (why: string): Promise<RuntimeSwitchRefusal> => {
@@ -631,7 +634,10 @@ export class SeatRuntimeSwitchService {
         // what becomes of them, as it did before, and names a plugin copy it keeps.
         const coreCopyNotes = corePluginDir && node.runtime !== target
           ? retireSeatCoreSkillCopies(materials.seatSkills, corePluginDir, { namesKept: false }) : [];
-        return materials.prepare(binding, adapter).then((notes) => [...coreCopyNotes, ...notes]);
+        return materials.prepare(binding, adapter).then((notes) => {
+          successorGuidance = { claudeManagedBlockFile: binding.claudeManagedBlockFile, guidanceFile: binding.guidanceFile };
+          return [...coreCopyNotes, ...notes];
+        });
       },
         binding: { ...materials.bindingAdditions(), ...ctx.accountBinding,
           runtimeSwitchFrom: { runtime: node.runtime!, session: sessionName, pane: ctx.predecessorPane, generation: ctx.predecessorGeneration },
@@ -739,7 +745,7 @@ export class SeatRuntimeSwitchService {
     if (!swapped.ok) return abandon(`The panes couldn't be exchanged: ${swapped.message}.`);
     let committed: { event: PersistedEvent; notifications: PersistedEvent[]; claimsMoved: number; afterCommit: Array<() => void> };
     try {
-      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, appliedLaunch: launch.appliedLaunch,
+      committed = this.commit({ ...ctx, id, successorGeneration, successorPane: successorPane!, successorGuidance, appliedLaunch: launch.appliedLaunch,
         launchResume: launch.resumeToken ? { type: launch.resumeType, token: launch.resumeToken } : null,
         ...(launch.launchResultFile ? { launchResultFile: launch.launchResultFile } : {}), packetHasRecap: !!recap && "recap" in recap });
     } catch (error) {
@@ -777,6 +783,8 @@ export class SeatRuntimeSwitchService {
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
     selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
+    /** The successor binding's guidance destination, once its materials were prepared. */
+    successorGuidance?: { claudeManagedBlockFile?: string; guidanceFile?: string | null };
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
     /** #4551: the community launch's result file when its launcher hadn't reported within the launch wait. */
     launchResultFile?: string;
@@ -819,6 +827,13 @@ export class SeatRuntimeSwitchService {
       db.prepare(`INSERT OR REPLACE INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)`)
         .run(node.id, JSON.stringify(materials.plan.entries.map(savedProjectionEntry)),
           JSON.stringify(materials.files), JSON.stringify(materials.actions), target);
+      // The successor's own guidance destination rides with its context, as a start records it, so a restore looks for its
+      // blocks where it put them: never the predecessor's pin, which named where the old occupant's blocks went. A Claude
+      // destination the rig's setting still names is recorded as null (follow the setting).
+      const guidanceFile = !ctx.successorGuidance ? null : target === "claude-code"
+        ? claudeContextGuidanceFile(node.cwd ?? ".", ctx.successorGuidance?.claudeManagedBlockFile, rigRepo.getRigClaudeManagedBlockFile(node.rigId))
+        : ctx.successorGuidance?.guidanceFile ?? null;
+      if (guidanceFile) db.prepare("UPDATE node_startup_context SET guidance_file = ? WHERE node_id = ?").run(guidanceFile, node.id);
       db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status NOT IN ('superseded', 'detached', 'exited')").run(node.id);
       db.prepare("UPDATE bindings SET tmux_pane = ?, tmux_window = NULL, updated_at = datetime('now') WHERE node_id = ?").run(ctx.successorPane, node.id);
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);

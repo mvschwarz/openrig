@@ -297,6 +297,42 @@ describe.skipIf(process.platform === "win32")("seat launch environment after she
       }
     });
   });
+  // #4488: what the pane shell's `claude` lookup found, written before Claude starts, so the launch's record names
+  // the start path the shell used: a shim first on the shell's PATH, or the kind of shell-only command, never its text.
+  describe.each(["bash", "zsh"])("classic Claude's lookup record in %s", shell => {
+    it.skipIf(shell === "zsh" && !hasZsh).each(["shim", "alias", "function", "wrapped shim"] as const)("%s", async kind => {
+      const f = fixture(); const w = loggingWrapper(f);
+      vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue(shell);
+      const shimBin = path.join(f.root, "shim-bin"); mkdirSync(shimBin);
+      const ran = path.join(f.root, "ran");
+      writeFileSync(path.join(shimBin, "claude"), `#!/bin/sh\nprintf shim > ${shellQuote(ran)}\n`, { mode: 0o700 });
+      writeFileSync(path.join(f.bin, "claude"), `#!/bin/sh\nprintf bin > ${shellQuote(ran)}\n`, { mode: 0o700 });
+      const lookup = path.join(f.root, "run", "claude-lookup");
+      mkdirSync(path.dirname(lookup));
+      const rc = kind === "alias" ? "alias claude='claude --alias-flag-text'" : kind === "function" ? `claude() { printf function > ${shellQuote(ran)}; }`
+        : `export PATH=${shellQuote(shimBin)}:"$PATH"`;
+      const command = await f.launch.command("seat@rig", "claude --resume 'same-id'", { nodeId: "node-current", runtime: "claude-code",
+        claudeLookupFile: lookup, ...(kind === "wrapped shim" ? { launchWrapper: ["test-wrapper", "--"] } : {}) });
+      const result = await runStaged(f, command, rc, shell);
+      expect(result.code, result.stderr).toBe(0);
+      const written = require("node:fs").readFileSync(lookup, "utf8");
+      expect(written).toBe(kind === "alias" ? "alias\n" : kind === "function" ? "function\n" : `${path.join(shimBin, "claude")}\n`);
+      expect(written).not.toContain("alias-flag-text");
+      // The lookup it wrote is the `claude` that ran.
+      expect(require("node:fs").readFileSync(ran, "utf8")).toBe(kind === "function" ? "function" : kind === "alias" ? "bin" : "shim");
+      if (kind === "wrapped shim") expect(w.argv()).toEqual([path.join(shimBin, "claude"), "--resume", "same-id"]);
+    });
+    it.skipIf(shell === "zsh" && !hasZsh)("an unwritable lookup file doesn't stop the launch", async () => {
+      const f = fixture(); vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue(shell);
+      const ran = path.join(f.root, "ran");
+      writeFileSync(path.join(f.bin, "claude"), `#!/bin/sh\nprintf bin > ${shellQuote(ran)}\n`, { mode: 0o700 });
+      const command = await f.launch.command("seat@rig", "claude --resume 'same-id'", { nodeId: "node-current", runtime: "claude-code",
+        claudeLookupFile: path.join(f.root, "no-such-folder", "claude-lookup") });
+      const result = await runStaged(f, command, "", shell);
+      expect(result.code, result.stderr).toBe(0);
+      expect(require("node:fs").readFileSync(ran, "utf8")).toBe("bin");
+    });
+  });
   it("unwrapped classic Claude keeps alias flags and environment assignments", async () => {
     const f = fixture(); vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("bash");
     writeFileSync(path.join(f.bin, "claude"), '#!/bin/sh\nprintf "%s\\n" "$FOO" "$@"\n', { mode: 0o700 });

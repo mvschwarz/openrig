@@ -1130,8 +1130,11 @@ to set or clear) and what is `unknown`.
   record, so this reads unknown and the restart goes ahead.
 - **Target:** the version the seat's installation selects now, read from the file its launcher resolves to. "The
   installation's launcher" is the native installer's `~/.local/bin/claude`, the npm or Homebrew `bin/claude` link, or
-  a custom wrapper: the one this Claude's launch recorded, else reconstructed from its command line and its own `PATH`
-  (never the daemon's), and labelled as a reconstruction. With no record of its launch, `claude` is looked up on that
+  a custom wrapper: the one this Claude's launch recorded, else the seat's most recent recorded start path (a move's
+  successor, or a launch OpenRig didn't record), else reconstructed from its command line and its own `PATH` (never the
+  daemon's), and labelled as a reconstruction. A launch without a permission mode records the `claude` its pane's shell
+  found, a wrapper or shim first on that shell's `PATH` included. When that was a shell alias or function, the restart
+  can't run it: it relaunches the file the running Claude runs, and the plan lists that under `unknown`. With no record of its launch, `claude` is looked up on that
   `PATH` first: a classic launch typed it, and a managed launch looked it up on the `PATH` it gave Claude, so a managed
   seat running since before OpenRig recorded launches still finds its installation's launcher after an update; a kept
   pane's relaunch carries the same lookup forward. A record that names no launcher (a launch that ran a file it was

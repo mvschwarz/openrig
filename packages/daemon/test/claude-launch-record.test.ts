@@ -6,6 +6,10 @@ import nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { isCustomLauncherScript, isRunningFileItself, isVersionFile, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher, runsUnchangedFile } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
+import { readClassicLookup } from "../src/domain/startup-orchestrator.js";
+import { createFullTestDb } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -159,5 +163,50 @@ describe("parseClaudeLaunchRecord", () => {
     expect(parseClaudeLaunchRecord(JSON.stringify({ launcher: "/l" }))).toBeNull();
     expect(parseClaudeLaunchRecord("not json")).toBeNull();
     expect(parseClaudeLaunchRecord(null)).toBeNull();
+  });
+});
+
+// #4488: what a classic launch's pane shell wrote about its `claude` lookup, read back for the launch's record.
+describe("readClassicLookup", () => {
+  it.each([
+    ["/home/u/.local/bin/claude\n", { kind: "path", path: "/home/u/.local/bin/claude" }],
+    ["alias\n", { kind: "alias" }],
+    ["function\n", { kind: "function" }],
+    ["none\n", null],
+    ["", null],
+    ["claude\n", null],
+  ] as const)("%j", (text, expected) => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-lookup-")); roots.push(root);
+    const file = nodePath.join(root, "lookup");
+    fs.writeFileSync(file, text);
+    expect(readClassicLookup(file)).toEqual(expected);
+  });
+  it("a file the shell never wrote reads as no lookup", () => {
+    expect(readClassicLookup(nodePath.join(os.tmpdir(), `no-such-lookup-${process.pid}`))).toBeNull();
+  });
+  it("a record keeps the pane shell's kind of lookup, and drops an unknown one", () => {
+    const base = { pid: 1, startedAt: "s", launcher: null, launcherHow: "h", executable: null, version: null, by: "startup" };
+    expect(parseClaudeLaunchRecord(JSON.stringify({ ...base, paneShell: "alias" }))).toMatchObject({ paneShell: "alias" });
+    expect(parseClaudeLaunchRecord(JSON.stringify({ ...base, paneShell: "other" }))).not.toHaveProperty("paneShell");
+  });
+});
+
+// #4488: the start path a seat's next launch reuses is its newest record on any of its rows, a predecessor's included.
+describe("SessionRegistry.latestClaudeLaunch", () => {
+  it("returns the node's newest record across its rows, and nothing for another node", () => {
+    const db = createFullTestDb();
+    try {
+      const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+      const rig = rigs.createRig("r");
+      const node = rigs.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: "/work" });
+      const other = rigs.addNode(rig.id, "dev.other", { runtime: "claude-code", cwd: "/work" });
+      const at = (recordedAt: string, launcher: string) => ({ pid: 1, startedAt: "s", launcher, launcherHow: "h", executable: launcher, version: null, by: "startup" as const, recordedAt });
+      const older = sessions.registerSession(node.id, "dev-claude@r");
+      sessions.recordClaudeLaunch(older.id, at("2026-12-01T00:00:00.000Z", "/newer/claude"));
+      const newer = sessions.registerSession(node.id, "dev-claude@r");
+      sessions.recordClaudeLaunch(newer.id, at("2026-11-01T00:00:00.000Z", "/older/claude"));
+      expect(sessions.latestClaudeLaunch(node.id)?.launcher, "by the record's own time, not the row's").toBe("/newer/claude");
+      expect(sessions.latestClaudeLaunch(other.id)).toBeNull();
+    } finally { db.close(); }
   });
 });

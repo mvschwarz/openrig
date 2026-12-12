@@ -16,6 +16,7 @@ import { claudeCommandSessionToken } from "../src/domain/native-process-lineage.
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
+import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 
 const probeEvidence = expect.objectContaining({
   status: expect.any(String), code: expect.any(String),
@@ -269,6 +270,105 @@ it.each([
   const block = choice && !("unreadable" in choice) ? choice : undefined;
   expect(JSON.parse(sent[sent.indexOf("--settings") + 1]!)).toEqual({ permissions: running.permissions, ...(block ? { autoMode: block } : {}) });
   expect(result).toMatchObject({ ok: true, appliedLaunch: { claudeAutoMode: block ?? null } });
+});
+
+// #4488: a launch that names no executable (a move back, a mode change, a fresh relaunch) starts through the seat's
+// most recent recorded start path, on either route; with no usable record, each route keeps its own lookup.
+describe("a launch that names no executable reuses the seat's recorded start path", () => {
+  const record = (launcher: string | null, extra: Partial<ClaudeLaunchRecord> = {}): ClaudeLaunchRecord =>
+    ({ pid: 1, startedAt: "Sat Jan  1 12:00:00 2000", launcher, launcherHow: "the pane shell's `claude`", executable: launcher, version: "2.1.1", by: "startup", ...extra });
+  function launcherFile(name = "claude"): { launcher: string; done: () => void } {
+    const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-start-path-"));
+    const launcher = nodePath.join(dir, name);
+    fs.mkdirSync(nodePath.dirname(launcher), { recursive: true });
+    fs.writeFileSync(launcher, "#!/bin/sh\nexec true\n", { mode: 0o755 });
+    return { launcher, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  it("classic: runs the recorded launcher and records it as the start path again", async () => {
+    const { launcher, done } = launcherFile();
+    try {
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, seatStartPath: () => record(launcher) });
+      const result = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      // The launcher is resolved at this launch (an update repoints it), and the record names both.
+      const selected = fs.realpathSync(launcher);
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true,
+        launchedExecutable: { path: selected, isScript: true, launcher, launcherHow: "the seat's recorded start path, reused" } });
+      expect(vi.mocked(tmux.sendText).mock.calls[0]![1]).toContain(`exec '${selected}'`);
+    } finally { done(); }
+  });
+
+  it("a native installer's launcher repointed by an update: the next launch runs the new version through the same launcher", async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-start-path-")));
+    try {
+      const versions = nodePath.join(dir, "share", "claude", "versions"), launcher = nodePath.join(dir, "bin", "claude");
+      fs.mkdirSync(versions, { recursive: true }); fs.mkdirSync(nodePath.dirname(launcher));
+      for (const v of ["2.1.300", "2.1.301"]) fs.writeFileSync(nodePath.join(versions, v), "\x7fELF", { mode: 0o755 });
+      fs.symlinkSync(nodePath.join(versions, "2.1.300"), launcher);
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, seatStartPath: () => record(launcher) });
+      const first = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      fs.rmSync(launcher); fs.symlinkSync(nodePath.join(versions, "2.1.301"), launcher);
+      const second = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      expect(first).toMatchObject({ launchedExecutable: { path: nodePath.join(versions, "2.1.300"), launcher } });
+      expect(second).toMatchObject({ launchedExecutable: { path: nodePath.join(versions, "2.1.301"), launcher } });
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("managed: hands the recorded launcher to the managed launch instead of OpenRig's PATH", async () => {
+    const { launcher, done } = launcherFile();
+    try {
+      const tmux = mockTmux();
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = vi.fn(async () => ({ command: vi.fn(() => "private-launch"), assertCurrent: () => {}, warnings: [] }));
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never,
+        seatStartPath: () => record(launcher) });
+      await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto" }, { name: "seat", resumeToken: "same" });
+      expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ executable: fs.realpathSync(launcher) }), "auto");
+    } finally { done(); }
+  });
+
+  it.each([
+    ["a version file", "versions/2.1.300"],
+    ["a launcher that's gone", null],
+  ] as const)("%s isn't reused: the classic launch looks `claude` up in its shell", async (_label, name) => {
+    const made = name ? launcherFile(name) : null;
+    try {
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+        seatStartPath: () => record(made?.launcher ?? "/no/such/install/claude") });
+      const result = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+      expect(result).toMatchObject({ ok: true });
+      expect(result.ok && result.launchedExecutable).toBeFalsy();
+      expect(vi.mocked(tmux.sendText).mock.calls[0]![1]).not.toContain("exec '");
+    } finally { made?.done(); }
+  });
+
+  it("an executable the launch names wins over the record", async () => {
+    const { launcher, done } = launcherFile();
+    try {
+      const tmux = mockTmux();
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, seatStartPath: () => record(launcher) });
+      await adapter.launchHarness({ ...makeBinding(), claudeExecutable: "/native/claude" }, { name: "seat", resumeToken: "same" });
+      const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+      expect(command).toContain("'/native/claude'");
+      expect(command).not.toContain(launcher);
+    } finally { done(); }
+  });
+
+  it.each(["alias", "function"] as const)("a recorded shell %s: a managed launch says it ran OpenRig's `claude`; a classic one says nothing", async (kind) => {
+    const tmux = mockTmux();
+    tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const prepare = vi.fn(async () => ({ command: vi.fn(() => "private-launch"), assertCurrent: () => {}, warnings: [] }));
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, claudeManagedLaunch: { prepare } as never,
+      seatStartPath: () => record(null, { paneShell: kind }) });
+    const managed = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto" }, { name: "seat", resumeToken: "same" });
+    expect(prepare).toHaveBeenCalledWith(expect.not.objectContaining({ executable: expect.anything() }), "auto");
+    expect(managed.ok && managed.warnings?.join(" ")).toContain(`a shell ${kind} in its pane`);
+    const classic = await adapter.launchHarness(makeBinding(), { name: "seat", resumeToken: "same" });
+    expect(classic.ok && (classic.warnings ?? []).join(" ")).not.toContain("in its pane");
+  });
 });
 
 // 51-07 A1 — a per-agent model declared in the spec must reach the claude launch command.

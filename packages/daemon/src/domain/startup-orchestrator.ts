@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import { codexGuidanceWarning, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
@@ -45,7 +46,7 @@ import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSk
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
-import { keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
+import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
 import { seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
@@ -432,7 +433,7 @@ export class StartupOrchestrator {
    *  recorded, and the version stays unknown. */
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
     launched: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
-    pinned: ClaudeLaunchedProcess | undefined, freshToken?: string): Promise<void> {
+    pinned: ClaudeLaunchedProcess | undefined, freshToken?: string, lookupFile?: string): Promise<void> {
     try {
       if (!target) return;
       const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
@@ -451,7 +452,20 @@ export class StartupOrchestrator {
       let how: string;
       let reconstructed = false;
       let executable: string | null;
-      if (launched) {
+      let paneShell: "path" | "alias" | "function" | undefined;
+      // What a classic launch's pane shell found when it looked `claude` up (written before Claude started).
+      const lookedUp = !launched && lookupFile ? readClassicLookup(lookupFile) : null;
+      if (lookedUp?.kind === "path") {
+        launcher = lookedUp.path;
+        how = "the pane shell's `claude`, as it resolved it at this launch";
+        executable = launcherTarget(lookedUp.path);
+        paneShell = "path";
+      } else if (lookedUp) {
+        launcher = null;
+        how = `the pane shell's \`claude\` is an ${lookedUp.kind}; only that shell can run it again`;
+        executable = process.executablePath;
+        paneShell = lookedUp.kind;
+      } else if (launched) {
         // A launch that names only its executable (a kept pane's resolved file) names no launcher: never take the file for one.
         launcher = launched.launcher && !isVersionFile(launched.launcher) ? launched.launcher : null;
         how = launcher ? launched.launcherHow ?? "the launch's `claude`, found on its PATH"
@@ -472,7 +486,7 @@ export class StartupOrchestrator {
       const { version, note } = read ? await versionOfRunningFile(read, process, (file) => this.claudeLaunchIo.readVersion(file))
         : { version: null, note: "the launch's file couldn't be established" };
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
-        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString() });
+        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), ...(paneShell ? { paneShell } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString() });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 
@@ -591,6 +605,7 @@ export class StartupOrchestrator {
     let activityGrantId: string | undefined;
     let resumedProcess: { pid: number; startedAt: string } | undefined;
     let launchedExecutable: Extract<HarnessLaunchResult, { ok: true }>["launchedExecutable"];
+    let classicLookupFile: string | undefined;
     // A fresh Claude launch's own --session-id, kept from the launch itself (never a later hook's token), so its record can
     // be taken again once readiness shows the process.
     let freshClaudeToken: string | undefined;
@@ -938,6 +953,7 @@ export class StartupOrchestrator {
             appliedLaunch = launchResult.appliedLaunch;
             resumedProcess = launchResult.resumedProcess;
             launchedExecutable = launchResult.launchedExecutable;
+            classicLookupFile = launchResult.classicLookupFile;
             if (input.adapter.runtime === "claude-code" && launchResumeToken?.trim()) {
               await this.recordClaudeResumeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, launchResumeToken.trim(), launchResult.launchedProcess);
             } else if (input.adapter.runtime === "claude-code") {
@@ -946,7 +962,8 @@ export class StartupOrchestrator {
             if (input.adapter.runtime === "claude-code") {
               freshClaudeToken = launchResumeToken?.trim() ? undefined : launchResult.resumeToken?.trim() || undefined;
               await this.recordClaudeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, input.binding.cwd ?? undefined,
-                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined, freshClaudeToken);
+                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined, freshClaudeToken,
+                launchResult.classicLookupFile);
             }
             const notice = nonInterruptiveNotice(input.adapter.runtime, input.binding);
             if (notice) warnings.push(`${input.sessionName ?? input.nodeId}: ${notice}`);
@@ -1140,7 +1157,7 @@ export class StartupOrchestrator {
         let pending = false;
         try { pending = this.sessionRegistry.launchFence(input.nodeId)?.state === "pending"; } catch { /* unreadable: publish nothing */ }
         if (pending) await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, target);
-        await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken);
+        await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken, classicLookupFile);
       }
     }
 
@@ -2065,9 +2082,11 @@ function isSessionIdentityAction(action: StartupAction): boolean {
   return action.type === "send_text" && action.value.startsWith("OpenRig session identity:");
 }
 
-/** #4547: the guidance file a Claude startup context records: the destination the startup selected, or null (follow the rig
- *  setting) when the rig setting names that same file at the write. */
-function claudeContextGuidanceFile(cwd: string, selected: string | undefined, rigSetting: string | null): string | null {
-  const file = seatGuidanceFile("claude-code", cwd, selected)!;
-  return file === seatGuidanceFile("claude-code", cwd, rigSetting) ? null : file;
+/** A classic launch's recorded `claude` lookup (seat-launch-environment's `claudeLookupFile`): a file's path, or the kind of
+ *  shell-only command it found. Unreadable, empty or `none`: null, and the launch's record falls back to its own lookup. */
+export function readClassicLookup(file: string): { kind: "path"; path: string } | { kind: "alias" | "function" } | null {
+  let text: string;
+  try { text = fs.readFileSync(file, "utf8").trim(); } catch { return null; }
+  if (text === "alias" || text === "function") return { kind: text };
+  return text.startsWith("/") ? { kind: "path", path: text } : null;
 }

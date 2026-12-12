@@ -2610,7 +2610,7 @@ export class RestoreOrchestrator {
         if (kept) {
           if (kept !== otherwise) {
             warnings?.push(`Restore: ${node.logicalId}: selected ${kept} for this launch (--keep-model) in place of ${otherwise
-              ? `${otherwise}, the model it would otherwise use` : "the runtime's default model"}; the seat's saved model is unchanged.`);
+              ? `${otherwise}, the model it would otherwise use` : "the model it would otherwise resolve (none is recorded on the seat)"}; the seat's saved model is unchanged.`);
           }
           opts?.onKeptModel?.({ model: kept, insteadOf: otherwise });
         } else if (node.model && restoreModel !== node.model) {

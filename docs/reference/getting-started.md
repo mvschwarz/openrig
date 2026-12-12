@@ -1635,6 +1635,20 @@ absolute working directory, then uses that exact path for discovery and launch.
 It does not use interactive shell aliases or a shell's modified PATH. Relative
 PATH entries and a relative `CLAUDE_CONFIG_DIR` resolve from the seat directory.
 
+That lookup decides a Claude seat's first launch: with a mode selected, OpenRig's
+managed launch PATH; otherwise the `claude` the pane's shell finds, a wrapper or
+shim first on that shell's PATH included. Each launch records the `claude` it
+started through, as found (`~/.local/bin/claude`, for example, never the versioned
+file it points to), and every later launch that names no executable reuses it: a
+move back, a mode change, `rig seat launch --fresh`, `rig up --existing` and a
+restart in place. So a seat keeps its Claude installation and wrapper, and picks up
+that installation's updates. To change which Claude a seat runs, change what that
+launcher runs; when the recorded launcher is gone, the next launch looks `claude`
+up again and records what it finds. A `claude` that is a shell alias or function
+runs only in that shell: a later launch without a mode looks it up there again,
+while a launch with a mode, or a restart in place, runs the file instead and says
+so.
+
 In `plan` mode Claude Code answers with Sonnet when the seat's model is the alias
 `haiku` (a full Haiku model id, set with `rig seat set-model`, keeps Haiku), and the
 launch result and `rig seat status` say so for that pairing.

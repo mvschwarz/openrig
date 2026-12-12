@@ -44,6 +44,7 @@ import { observeClaudePermission } from "../domain/permission-drift.js";
 import { claudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
 import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
 import { fileStartsWithShebang, type ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
+import { isVersionFile, launcherTarget, type ClaudeLaunchRecord } from "../domain/claude-launch-record.js";
 import type { OwnedSettingSelection } from "../domain/claude-restart-compose.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
@@ -168,6 +169,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private sessionIdFactory: () => string;
   private sleep: (ms: number) => Promise<void>;
   private stateDir: string | null;
+  private seatStartPath: ((nodeId: string) => ClaudeLaunchRecord | null) | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
   private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
   private remoteControlLaunch: ((nodeId: string) => boolean | null) | null;
@@ -197,6 +199,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     sessionIdFactory?: () => string;
     sleep?: (ms: number) => Promise<void>;
     stateDir?: string;
+    /** The seat's most recent Claude launch record, so a launch that names no executable starts through the same path. */
+    seatStartPath?: (nodeId: string) => ClaudeLaunchRecord | null;
     /** The compaction settings the restore reads from, so the launch grants those files too. */
     restoreReadPolicy?: () => RestoreReadPolicy | null;
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
@@ -234,6 +238,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.sessionIdFactory = deps.sessionIdFactory ?? randomUUID;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.stateDir = deps.stateDir ?? null;
+    this.seatStartPath = deps.seatStartPath ?? null;
     this.restoreReadPolicy = deps.restoreReadPolicy ?? null;
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
     this.remoteControlLaunch = deps.remoteControlLaunch ?? null;
@@ -481,6 +486,24 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean; observeClaudeReopen?: boolean },
   ): Promise<HarnessLaunchResult> {
     binding = { ...binding };
+    // #4488: a launch that names no executable starts through the seat's own recorded start path, so a move back, a
+    // permission-mode change or a fresh relaunch runs the same Claude, through the same wrapper, as the seat's last launch.
+    // With no usable record a seat keeps its route's lookup: a managed launch on OpenRig's PATH, a classic one in the pane's
+    // shell. A recorded shell alias or function only that shell can run: a classic launch looks it up there again.
+    let startPathWarning: string | undefined;
+    if (!binding.claudeExecutable) {
+      let recorded: ClaudeLaunchRecord | null = null;
+      try { recorded = this.seatStartPath?.(binding.nodeId) ?? null; } catch { recorded = null; }
+      // The launcher is resolved now, at this launch, as the kept pane's and the managed launch's are: an update the
+      // installation made since (its launcher repointed) is the Claude that starts, and the record names both.
+      const selected = recorded?.launcher && !isVersionFile(recorded.launcher) ? launcherTarget(recorded.launcher) : null;
+      if (recorded?.launcher && selected) {
+        binding.claudeExecutable = selected;
+        binding.claudeLauncher = { path: recorded.launcher, how: "the seat's recorded start path, reused", reconstructed: false };
+      } else if ((recorded?.paneShell === "alias" || recorded?.paneShell === "function") && binding.permissionMode !== undefined) {
+        startPathWarning = `This seat's \`claude\` is a shell ${recorded.paneShell} in its pane, which a launch with a permission mode can't run; it started the \`claude\` on OpenRig's PATH instead.`;
+      }
+    }
     if (binding.accountHome !== undefined && (!this.claudeManagedLaunch || !this.seatLaunchEnvironment)) {
       return { ok: false, error: "Isolated account-home launch support is unavailable; no agent started." };
     }
@@ -539,6 +562,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       try { wrapperPrefix = this.seatLaunchEnvironment.resolveLaunchWrapper(binding.launchWrapper).map(shellQuote).join(" ") + " "; }
       catch { return { ok: false, error: "launch_wrapper unavailable; no agent started." }; }
     }
+    // #4488: a classic launch that types `claude` has its pane shell write what that lookup found, so the launch's
+    // record names the start path the shell used (a wrapper or shim it found first included), not `claude` on Claude's PATH.
+    let classicLookupFile: string | undefined;
+    if (!managed && !binding.claudeExecutable && this.stateDir) {
+      classicLookupFile = nodePath.join(this.stateDir, "run", "claude-lookup", `${binding.nodeId}-${binding.launchGeneration ?? randomUUID()}`);
+      try { fs.mkdirSync(nodePath.dirname(classicLookupFile), { recursive: true }); fs.rmSync(classicLookupFile, { force: true }); }
+      catch { classicLookupFile = undefined; }
+    }
+    const lookupResult = classicLookupFile ? { classicLookupFile } : {};
     const claudeCommand = binding.claudeExecutable ? `exec ${wrapperPrefix}${shellQuote(binding.claudeExecutable)}${binding.claudeScript ? ` ${shellQuote(binding.claudeScript)}` : ""}` : "claude";
     // A seat's own subscription token: the managed launch carries it; the classic launch gets its step in the staged
     // subshell. Subscription-token fallback is reported; an unusable API key refuses the launch.
@@ -549,7 +581,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           binding.accountHome !== undefined ? { accountHome: binding.accountHome, ref: binding.accountHome === null ? binding.accountToken : binding.accountToken ?? null, required: !!binding.accountHome } : {}) ?? null;
       } catch (error) { return { ok: false, error: (error as Error).message }; }
     }
-    const tokenWarnings: string[] = [...(managed?.warnings ?? seatToken?.warnings ?? [])];
+    const tokenWarnings: string[] = [...(managed?.warnings ?? seatToken?.warnings ?? []), ...(startPathWarning ? [startPathWarning] : [])];
     if (seatToken) tokenWarnings.push(...(await this.claudeManagedLaunch?.tokenPrecedenceWarnings?.(binding.nodeId, seatToken.ref) ?? []));
     const session = binding.tmuxSession;
     const assertSelected = opts.beforeNativeDispatch ? () => {
@@ -568,6 +600,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const staged = await this.seatLaunchEnvironment.command(session, cmd, { nodeId: binding.nodeId, generation: binding.launchGeneration,
         runtime: this.runtime, ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome } : {}),
         ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), ...(binding.claudeExecutable && binding.launchWrapper?.length ? { claudeShellLookup: false as const } : {}),
+        ...(classicLookupFile ? { claudeLookupFile: classicLookupFile } : {}),
         ...(seatToken ? { claudeTokenStep: seatToken.step, onClaudeTokenOmitted: (reason: string) => { omitted.reason = reason; } } : {}) });
       if (seatToken && !staged.includes(seatToken.step)) {
         if (seatToken.ref.kind === "api-key") return { ok: false as const, code: "api_key_unavailable", message: "This pane cannot apply the selected API key; no Claude process started." };
@@ -744,12 +777,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (verification.warnings) tokenWarnings.push(...verification.warnings);
       return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied,
         ...(verification.claudeReopenReady ? { claudeReopenReady: true } : {}),
-        ...launchedProcess, ...launchedExecutable, ...launchNotes() };
+        ...launchedProcess, ...launchedExecutable, ...lookupResult, ...launchNotes() };
     }
 
     // Fresh launches already have an explicit --session-id. A same-name file
     // can belong to another seat sharing the Claude config directory.
-    return { ok: true, resumeToken: generatedSessionId!, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedExecutable, ...launchNotes() };
+    return { ok: true, resumeToken: generatedSessionId!, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedExecutable, ...lookupResult, ...launchNotes() };
   }
 
   /** #3766: whether a launch of this seat by `executable` adds the hook bridge now (the seat's opt-in and that Claude's
