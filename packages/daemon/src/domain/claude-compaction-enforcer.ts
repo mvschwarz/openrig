@@ -1343,15 +1343,21 @@ export class ClaudeCompactionEnforcer {
     const pendingStage = this.pendingPostCompactRestore.get(input.sessionName);
     const attempt = this.pendingPreCompactPrep.get(input.sessionName);
     const stageGen = this.pendingStageGeneration.get(input.sessionName);
+    const attemptId = this.records.get(input.sessionName)?.record.attemptId;
     const isCurrent = () => {
       const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
       const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled
         || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true;
-      return enabled && (!input.isObservationCurrent || input.isObservationCurrent())
+      return enabled
         && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
         && this.pendingPreCompactPrep.get(input.sessionName) === attempt
+        && this.records.get(input.sessionName)?.record.attemptId === attemptId
+        && this.pendingStageGeneration.get(input.sessionName) === stageGen
         && (stageGen == null || liveGen == null || stageGen === liveGen);
     };
+    // Observation freshness authorizes a new write. After Enter, a same-occupant metadata update cannot undo
+    // delivery: commit it under the existing policy, attempt, stage and occupant checks instead.
+    const isWriteCurrent = () => isCurrent() && (!input.isObservationCurrent || input.isObservationCurrent());
     const sendOpts = {
       openrigNotice: true as const,
       allowDraftWhileIdle: true as const,
@@ -1359,7 +1365,7 @@ export class ClaudeCompactionEnforcer {
         ? { allowUnknownWhileIdle: true as const } : {}),
       ...(pendingStage === "turn_boundary" && this.afterUncertainCompact.has(input.sessionName) ? { preserveInput: true as const } : {}),
       beforeWrite: () => {
-        if (!isCurrent()) throw new DeliveryGuardError("compaction_cancelled", "Managed compaction was cancelled or replaced; no further input is authorized.");
+        if (!isWriteCurrent()) throw new DeliveryGuardError("compaction_cancelled", "Managed compaction was cancelled or replaced; no further input is authorized.");
       },
       waitForIdleMs: this.postCompactSendWaitMs,
       ...(input.usedPercentage == null || input.usedPercentage >= policy.thresholdPercent ? { readinessFromPaneOnly: true } : {}),
@@ -1407,7 +1413,7 @@ export class ClaudeCompactionEnforcer {
     if (pendingStage === "turn_boundary" && this.afterUncertainCompact.has(input.sessionName)) {
       // Only this attempt's possible /compact write is outstanding. A later Enter must not submit it.
       const box = await this.inputBoxStatus(input.sessionName);
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isWriteCurrent()) return { triggered: false, reason: "preparation_stopped" };
       this.lastInputBox.set(input.sessionName, box);
       if (box !== "empty" && box !== "likely-suggestion") {
         this.recordRestoreFailure(input.sessionName, pendingStage, this.records.get(input.sessionName),
@@ -1437,7 +1443,7 @@ export class ClaudeCompactionEnforcer {
       // OPR.0.4.1.09: resolve the extra FOR THIS SEAT (per-seat preferred; the legacy
       // global is refused if it declares a different seat) - never inject wrong-seat state.
       const userHome = /^~[\\/]/.test(policy.messageFilePath?.trim() ?? "") ? await this.sessionTransport.restoreUserHome?.(input.sessionName) : undefined;
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+      if (!isWriteCurrent()) return { triggered: false, reason: "preparation_stopped" };
       const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome);
       // The packet is claimed before the request names it. A retry of this stage (a busy seat, a lost send) is the same
       // attempt and occupant, so it gets its claim back instead of taking another.

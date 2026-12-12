@@ -641,6 +641,8 @@ describe("notices whose compaction debt ended without a delivery", () => {
     const f = await fixture();
     try {
       const older = await f.restore("gone-seat-attempt");
+      // A fast runner can create several notices in one millisecond; make this fixture strictly older.
+      f.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run("2000-01-01T00:00:00.000Z", older);
       for (let i = 0; i < 1000; i++) await f.restore(`kept-${i}`, "kept@demo");
       for (let pass = 0; pass < 2; pass++) closeNoticesOfRemovedSeats(f.queue, (name) => name === "kept@demo");
       expect(f.queue.getById(older)?.state).toBe("pending");

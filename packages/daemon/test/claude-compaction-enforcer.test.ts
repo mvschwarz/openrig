@@ -121,7 +121,7 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).toHaveBeenCalledTimes(sessionId === "conversation-A" ? 2 : 1);
   });
 
-  it("rechecks the owed-stage observation immediately before writing, retaining the stage when it changed", async () => {
+  it.each([0, 1, 2])("rechecks owed-stage %s immediately before writing, retaining the stage when it changed", async priorStages => {
     const writes = vi.fn();
     let current = true, changeBeforeWrite = false;
     const send = vi.fn(async (_session: string, text: string, options?: Parameters<SessionTransport["send"]>[2]) => {
@@ -136,15 +136,46 @@ describe("ClaudeCompactionEnforcer", () => {
     await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
     await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
     expect(writes).toHaveBeenCalledTimes(2);
+    for (let i = 0; i < priorStages; i++) await enforcer.drainPendingPostCompactStage(seat);
     changeBeforeWrite = true;
     expect((await enforcer.drainPendingPostCompactStage(seat)).triggered).toBe(false);
-    expect(writes).toHaveBeenCalledTimes(2);
+    expect(writes).toHaveBeenCalledTimes(2 + priorStages);
     expect(enforcer.hasPendingPostCompactStage(seat.sessionName)).toBe(true);
     current = true;
     changeBeforeWrite = false;
     expect((await enforcer.drainPendingPostCompactStage(seat)).triggered).toBe(true);
-    expect(writes).toHaveBeenCalledTimes(3);
-    expect(writes.mock.calls[2]?.[0]).toContain("OpenRig post-compaction turn boundary.");
+    expect(writes).toHaveBeenCalledTimes(3 + priorStages);
+    expect(writes.mock.calls[2 + priorStages]?.[0]).toContain([
+      "OpenRig post-compaction turn boundary.", "restoring this Claude session after compaction", "Now audit your compaction restore",
+    ][priorStages]!);
+  });
+
+  it.each([0, 1, 2])("does not commit delivered stage %s into a replacement attempt", async priorStages => {
+    let replaceAfterWrite = false;
+    const seat = { sessionName: "claude-seat@rig", runtime: "claude-code", sessionId: "conversation-A" };
+    const send = vi.fn(async (_session: string, _text: string, options?: Parameters<SessionTransport["send"]>[2]) => {
+      options?.beforeWrite?.();
+      if (replaceAfterWrite) {
+        replaceAfterWrite = false;
+        enforcer.invalidateOccupant(seat.sessionName);
+        await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
+        await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
+      }
+      return { ok: true };
+    });
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), { send } as unknown as SessionTransport);
+    await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
+    await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
+    for (let i = 0; i < priorStages; i++) await enforcer.drainPendingPostCompactStage(seat);
+    const oldAttempt = enforcer.getPreparationState(seat.sessionName)!.attemptId;
+    replaceAfterWrite = true;
+    expect(await enforcer.drainPendingPostCompactStage(seat)).toEqual({ triggered: false, reason: "preparation_stopped" });
+    const replacement = enforcer.getPreparationState(seat.sessionName)!.attemptId;
+    expect(replacement).not.toBe(oldAttempt);
+    expect(enforcer.hasPendingPostCompactStage(seat.sessionName)).toBe(true);
+    expect(await enforcer.drainPendingPostCompactStage(seat)).toEqual({ triggered: true });
+    expect(send.mock.calls.at(-1)?.[1]).toContain("OpenRig post-compaction turn boundary.");
+    expect(enforcer.getPreparationState(seat.sessionName)!.attemptId).toBe(replacement);
   });
 
   it("HG-5: opt-in default-off — disabled policy must NOT trigger send", async () => {

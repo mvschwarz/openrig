@@ -157,7 +157,8 @@ describe("ContextMonitor", () => {
     const settings = new SettingsStore(join(tmpDir, "settings.json"));
     settings.set("policies.claude_compaction.enabled", "true");
     settings.set("policies.claude_compaction.threshold_percent", String(threshold));
-    const send = vi.fn(async (_session: string, text: string) => {
+    const send = vi.fn(async (_session: string, text: string, options?: Parameters<SessionTransport["send"]>[2]) => {
+      await options?.beforeWrite?.();
       const marker = text.match(/<!-- openrig-compaction-complete .*? -->/)?.[0];
       const target = text.match(/Write this attempt's complete restore map to ("(?:[^"\\]|\\.)*")/);
       if (marker && target) {
@@ -318,6 +319,55 @@ describe("ContextMonitor", () => {
     expect(send.mock.calls[3]?.[1]).toContain("restoring this Claude session after compaction");
     expect(send.mock.calls[4]?.[1]).toContain("Now audit your compaction restore");
     expect(send.mock.calls.filter(call => call[1].startsWith("/compact"))).toHaveLength(1);
+  });
+
+  it.each([
+    ["boundary", 0], ["restore", 1], ["audit", 2], ["audit completion", 2],
+  ] as const)("does not replay delivered %s after same-token hook provenance changes", async (stage, priorStages) => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node } = seedClaimedNode();
+    const sessionName = "adopted-session";
+    const session = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(node.id) as { id: string };
+    expect(sessionRegistry.launchFence(node.id)).toBeNull();
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "sess-123", "adoption");
+    const promoteHook = () => sessionRegistry.recordHookSessionIdentity(session.id, "claude_id", "sess-123",
+      { source: "compact", currentGeneration: false });
+    const completion = vi.fn(async () => { if (stage === "audit completion") promoteHook(); });
+    const send = installRealCompactionEnforcer(80, {
+      resolveOccupantGeneration: () => sessionRegistry.currentOccupantTenure(node.id)?.generationUuid ?? null,
+      onPostRestoreComplete: completion,
+    });
+    const writeUsage = (used_percentage: number) => writeSidecar(sessionName, { ...VALID_SIDECAR,
+      session_name: sessionName, sampled_at: new Date(now).toISOString(),
+      context_window: { ...VALID_SIDECAR.context_window, used_percentage } });
+    writeUsage(90);
+    await monitor.pollOnce();
+    await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+    writeUsage(20);
+    for (let i = 0; i < priorStages; i++) await monitor.pollOnce();
+    if (stage !== "audit completion") {
+      const deliver = send.getMockImplementation()!;
+      send.mockImplementationOnce(async (...args) => {
+        const result = await deliver(...args); // beforeWrite passed; Enter has been issued.
+        promoteHook(); // Same occupant and token, while transport awaits confirmation.
+        return result;
+      });
+    }
+    await monitor.pollOnce();
+    expect(db.prepare("SELECT resume_token, resume_provenance FROM sessions WHERE id = ?").get(session.id))
+      .toEqual({ resume_token: "sess-123", resume_provenance: "hook" });
+    for (let i = 0; i < 4; i++) await monitor.pollOnce();
+    expect(send.mock.calls.map(call => call[1])).toEqual([
+      expect.stringContaining("OpenRig automatic compaction preparation is now required"),
+      expect.stringContaining("/compact"),
+      expect.stringContaining("OpenRig post-compaction turn boundary."),
+      expect.stringContaining("restoring this Claude session after compaction"),
+      expect.stringContaining("Now audit your compaction restore"),
+    ]);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
+    expect(completion).toHaveBeenCalledTimes(1);
   });
 
   it.each([
