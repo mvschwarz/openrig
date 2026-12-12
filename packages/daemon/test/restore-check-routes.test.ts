@@ -246,6 +246,23 @@ profiles:
     }
   });
 
+  it("reports snapshot availability without decoding older snapshots", async () => {
+    const rig = rigRepo.createRig("snapshot-existence");
+    const older = seedCurrentSnapshot(rig.id);
+    db.prepare("UPDATE snapshots SET data = ?, created_at = ? WHERE id = ?")
+      .run("invalid JSON", "2000-01-01 00:00:00", older.id);
+    seedCurrentSnapshot(rig.id);
+
+    const response = await app.request("/api/restore-check?rig=snapshot-existence&noQueue=true&noHooks=true");
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.checks).toContainEqual(expect.objectContaining({
+      check: "rig.snapshot-existence.snapshot",
+      status: "green",
+      evidence: "Snapshot available",
+    }));
+  });
+
   it("does not add snapshot selection to a running-ready composed status poll", async () => {
     const rig = rigRepo.createRig("ready-poll");
     const node = rigRepo.addNode(rig.id, "seat", { runtime: "terminal" });
