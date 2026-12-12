@@ -301,6 +301,8 @@ itself through `CLAUDE_CODE_PLUGIN_DIRS`, including its skills and hooks, withou
 
 ---
 
+Run `rig agent validate /path/to/agent.yaml` to check a wrapper's reference chain with the same resolver used at launch. A missing reference, version mismatch, absent stock profile or cycle is reported as “not resolvable”, with the resolver's reason (exit 1). The check reads referenced files on the daemon's host, relative to the submitted spec's folder. If the source location is unavailable or a referenced path cannot be read, it reports “resolution unknown” (`valid: null` in JSON, exit 0), rather than declaring the spec valid or invalid. Pasted YAML without a source path has that same limit. This advisory command does not change launch behavior or check a particular rig member's runtime and resource selections.
+
 ## Profiles
 
 ```yaml

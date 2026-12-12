@@ -116,4 +116,19 @@ describe("AgentSpecValidateFlow", () => {
 
     expect(screen.queryByText("← Specs")).toBeNull();
   });
+  it.each([
+    ["not_resolvable", false, "AgentSpec not resolvable."],
+    ["unknown", null, "AgentSpec resolution unknown."],
+  ])("shows %s without labeling it valid or invalid", async (resolution, valid, title) => {
+    mockFetch.mockResolvedValue({ ok: true, json: async () => ({ valid, resolution, errors: ["The wrapper reason"] }) });
+    renderFlow();
+    const input = await screen.findByTestId("agent-spec-yaml-input");
+    fireEvent.change(input, { target: { value: "name: wrapper\nwraps: { ref: local:stock }\n" } });
+    fireEvent.click(screen.getByTestId("agent-spec-validate-btn"));
+    await waitFor(() => expect(screen.getByText(title)).toBeDefined());
+    expect(screen.getByText("The wrapper reason")).toBeDefined();
+    expect(screen.queryByTestId("agent-spec-valid")).toBeNull();
+    expect(screen.queryByTestId("agent-spec-invalid")).toBeNull();
+  });
+
 });

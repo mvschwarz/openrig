@@ -15,7 +15,7 @@ export function AgentSpecValidateFlow() {
     clearSelectedAgentDraft,
   } = useSpecsWorkspace();
   const [yaml, setYaml] = useState(() => selectedAgentDraft?.yaml ?? currentAgentDraft?.yaml ?? "");
-  const [status, setStatus] = useState<"idle" | "pending" | "valid" | "invalid" | "error">("idle");
+  const [status, setStatus] = useState<"idle" | "pending" | "valid" | "invalid" | "error" | "not_resolvable" | "unknown">("idle");
   const [errors, setErrors] = useState<string[]>([]);
 
   useEffect(() => {
@@ -38,7 +38,12 @@ export function AgentSpecValidateFlow() {
         headers: { "Content-Type": "text/yaml" },
         body: yaml,
       });
-      const data = await res.json().catch(() => ({})) as { valid?: boolean; errors?: string[] };
+      const data = await res.json().catch(() => ({})) as { valid?: boolean | null; errors?: string[]; resolution?: "not_resolvable" | "unknown" };
+      if (res.ok && data.resolution) {
+        setErrors(data.errors ?? []);
+        setStatus(data.resolution);
+        return;
+      }
       if (res.ok && data.valid) {
         setStatus("valid");
         return;
@@ -84,6 +89,15 @@ export function AgentSpecValidateFlow() {
           {status === "valid" && (
             <Alert className="mt-spacing-1" data-testid="agent-spec-valid">
               <AlertDescription className="text-primary">AgentSpec valid.</AlertDescription>
+            </Alert>
+          )}
+
+          {(status === "not_resolvable" || status === "unknown") && (
+            <Alert className="mt-spacing-1" data-testid="agent-spec-resolution">
+              <AlertDescription>
+                <p>{status === "unknown" ? "AgentSpec resolution unknown." : "AgentSpec not resolvable."}</p>
+                <ul className="list-disc pl-5">{errors.map((error) => <li key={error}>{error}</li>)}</ul>
+              </AlertDescription>
             </Alert>
           )}
 
