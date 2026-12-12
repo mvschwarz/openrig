@@ -25,7 +25,7 @@ nothing is launched for it.
   who is acting. Without it, claiming and recording answers are refused.
 - `rig` must be on the PATH (`rig --version`). If it fails, `rig` isn't on this shell's PATH: OpenRig may not be
   installed, or may be installed where this shell doesn't look. Ask the person. If it isn't installed, point them to
-  OpenRig's documentation, linked from this plugin's README, and stop until `rig --version` works.
+  OpenRig's documentation, and stop until `rig --version` works.
 
 ## Find who takes the work
 
