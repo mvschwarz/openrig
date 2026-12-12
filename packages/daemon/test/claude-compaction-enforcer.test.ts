@@ -121,6 +121,32 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).toHaveBeenCalledTimes(sessionId === "conversation-A" ? 2 : 1);
   });
 
+  it("rechecks the owed-stage observation immediately before writing, retaining the stage when it changed", async () => {
+    const writes = vi.fn();
+    let current = true, changeBeforeWrite = false;
+    const send = vi.fn(async (_session: string, text: string, options?: Parameters<SessionTransport["send"]>[2]) => {
+      if (changeBeforeWrite) current = false;
+      options?.beforeWrite?.();
+      writes(text);
+      return { ok: true };
+    });
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), { send } as unknown as SessionTransport);
+    const seat = { sessionName: "claude-seat@rig", runtime: "claude-code", sessionId: "conversation-A",
+      isObservationCurrent: () => current };
+    await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
+    await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
+    expect(writes).toHaveBeenCalledTimes(2);
+    changeBeforeWrite = true;
+    expect((await enforcer.drainPendingPostCompactStage(seat)).triggered).toBe(false);
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(enforcer.hasPendingPostCompactStage(seat.sessionName)).toBe(true);
+    current = true;
+    changeBeforeWrite = false;
+    expect((await enforcer.drainPendingPostCompactStage(seat)).triggered).toBe(true);
+    expect(writes).toHaveBeenCalledTimes(3);
+    expect(writes.mock.calls[2]?.[0]).toContain("OpenRig post-compaction turn boundary.");
+  });
+
   it("HG-5: opt-in default-off — disabled policy must NOT trigger send", async () => {
     const settings = makeSettingsStore(POLICY_DISABLED);
     const { transport, send } = makeSessionTransport();

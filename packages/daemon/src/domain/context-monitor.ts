@@ -12,6 +12,7 @@ import type { ContextUsage } from "./types.js";
 import { getLatestStartupFailedEvent, hasClaudeResumeIdentityWork, readPendingStartupContext } from "./startup-orchestrator.js";
 import { claudeResumeRotation, SessionRegistry } from "./session-registry.js";
 import { ObservationPass } from "./process-observation-pass.js";
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 
 /** Default polling interval: 30 seconds. */
 export const DEFAULT_POLL_INTERVAL_MS = 30_000;
@@ -218,14 +219,21 @@ export class ContextMonitor {
         ...(rejectedConversationChange ? { conversationChangeOnly: true } : {}),
         isObservationCurrent: () => this.isCurrentSession(session),
       });
-      if (rejectedConversationChange || (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage"))) return;
+      if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;
       if (!this.compactionEnforcer.hasPendingPostCompactStage?.(session.session_name, { cwd: session.cwd, runtime: session.runtime })) return;
+      // A rejected write cannot start /compact, but it must not strand this occupant's owed restore.
+      // When usage is absent, the existing hook/resume record can still identify its conversation.
+      const hookIdentity = { sessionName: session.session_name, sessionId: session.resume_token };
+      const hookSessionId = contextSampleOwnership(this.db, session.node_id, hookIdentity, session.generation_uuid) === "current"
+        ? session.resume_token : null;
+      // On a rejected poll, the retained sample can predate a proven hook change.
+      const restoreSessionId = (rejectedConversationChange ? hookSessionId : null) ?? usage?.sessionId ?? hookSessionId;
       await this.compactionEnforcer.drainPendingPostCompactStage({
         sessionName: session.session_name,
         cwd: session.cwd,
         runtime: session.runtime,
         transcriptPath: usage?.transcriptPath ?? null,
-        sessionId: usage?.sessionId ?? null,
+        sessionId: restoreSessionId,
         isObservationCurrent: () => this.isCurrentSession(session),
       });
     } catch {

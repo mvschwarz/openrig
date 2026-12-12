@@ -153,7 +153,7 @@ describe("ContextMonitor", () => {
     sampled_at: new Date().toISOString(),
   };
 
-  function installRealCompactionEnforcer(threshold = 80) {
+  function installRealCompactionEnforcer(threshold = 80, opts: ConstructorParameters<typeof ClaudeCompactionEnforcer>[2] = {}) {
     const settings = new SettingsStore(join(tmpDir, "settings.json"));
     settings.set("policies.claude_compaction.enabled", "true");
     settings.set("policies.claude_compaction.threshold_percent", String(threshold));
@@ -167,9 +167,9 @@ describe("ContextMonitor", () => {
       return { ok: true };
     });
     const transport = { send } as unknown as SessionTransport;
-    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: tmpDir, resolveOccupantGeneration: () => "fixture-generation" });
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: tmpDir, resolveOccupantGeneration: () => "fixture-generation", ...opts });
     monitor = new ContextMonitor(db, store, undefined, enforcer);
-    return send;
+    return Object.assign(send, { enforcer });
   }
 
   it.each([-600_001, 1])("does not compact a high-usage sample with timestamp offset %s", async (offset) => {
@@ -299,6 +299,81 @@ describe("ContextMonitor", () => {
     expect(send.mock.calls[1]?.[1]).toContain("/compact");
   });
 
+  it("drains A's owed restore exactly once while an unproven B remains the newest sample", async () => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node, sessionName } = seedClaudeNode();
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("sess-123", node.id);
+    const { send } = await compactFreshSeat(sessionName, now);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
+      session_id: "conversation-B", occupant_generation: null });
+    for (let i = 0; i < 4; i++) await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName).sessionId).toBe("sess-123");
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(send.mock.calls[2]?.[1]).toContain("OpenRig post-compaction turn boundary.");
+    expect(send.mock.calls[3]?.[1]).toContain("restoring this Claude session after compaction");
+    expect(send.mock.calls[4]?.[1]).toContain("Now audit your compaction restore");
+    expect(send.mock.calls.filter(call => call[1].startsWith("/compact"))).toHaveLength(1);
+  });
+
+  it.each([
+    ["fresh", "generation"], ["stale", "generation"], ["fresh", "hook"], ["stale", "hook"],
+  ])("ends A's owed restore on a proven B change with %s usage and %s identity", async (freshness, proof) => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node, sessionName } = seedClaudeNode();
+    const { send } = await compactFreshSeat(sessionName, now);
+    if (proof === "hook") db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("conversation-B", node.id);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, session_id: "conversation-B",
+      ...(proof === "hook" ? { occupant_generation: null } : {}),
+      sampled_at: new Date(freshness === "fresh" ? now : now - 600_001).toISOString() });
+    await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName).sessionId).toBe("conversation-B");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
+    expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+  });
+
+  it("uses the proven hook change when a third conversation leaves A's old sample retained", async () => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node, sessionName } = seedClaudeNode();
+    const { send } = await compactFreshSeat(sessionName, now);
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("conversation-B", node.id);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
+      session_id: "unproven-C", occupant_generation: null });
+    await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName).sessionId).toBe("sess-123");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
+    expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+  });
+
+  it("reports an owed restore with unknown identity, then resumes it from the owned hook record", async () => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node, sessionName } = seedClaudeNode();
+    const notice = vi.fn();
+    const send = installRealCompactionEnforcer(80, { onRestoreDeliveryFailure: notice });
+    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
+      context_window: { ...VALID_SIDECAR.context_window, used_percentage: 90 } });
+    await monitor.pollOnce();
+    await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+    db.prepare("DELETE FROM context_usage WHERE node_id = ?").run(node.id);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
+      session_id: "conversation-B", occupant_generation: null });
+    await monitor.pollOnce();
+    await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(notice).toHaveBeenCalledWith(expect.objectContaining({ sessionName,
+      lastDelivery: expect.objectContaining({ ok: false, reason: "conversation_identity_unknown", failures: 2 }) }));
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("sess-123", node.id);
+    for (let i = 0; i < 4; i++) await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(send.mock.calls[3]?.[1]).toContain("restoring this Claude session after compaction");
+  });
+
   it("gives a held preparation Claude's compaction figure from a stale sample", async () => {
     const { sessionName } = seedClaudeNode();
     const drainPendingPreparedCompact = vi.fn(async () => ({ triggered: false as const, reason: "no_pending_stage" as const }));
@@ -334,6 +409,8 @@ describe("ContextMonitor", () => {
     const now = Date.parse("2026-10-02T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);
     const { node, sessionName } = seedClaudeNode();
+    // Usage may be absent; the hook/resume record still identifies the conversation owed its restore.
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("sess-123", node.id);
     const { send } = await compactFreshSeat(sessionName, now);
     rmSync(join(tmpDir, "state", "context-usage", `${sessionName}.json`));
     await monitor.pollOnce();

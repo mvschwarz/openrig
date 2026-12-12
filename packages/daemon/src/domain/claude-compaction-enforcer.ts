@@ -182,6 +182,7 @@ export type EnforcerSkipReason =
   | "invalid_policy"
   | "stale_generation"
   | "stale_observation"
+  | "conversation_identity_unknown"
   | "preparation_pending"
   | "preparation_incomplete"
   | "map_complete_seat_never_idle"
@@ -1346,7 +1347,8 @@ export class ClaudeCompactionEnforcer {
       const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
       const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled
         || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true;
-      return enabled && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
+      return enabled && (!input.isObservationCurrent || input.isObservationCurrent())
+        && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
         && this.pendingPreCompactPrep.get(input.sessionName) === attempt
         && (stageGen == null || liveGen == null || stageGen === liveGen);
     };
@@ -1386,6 +1388,16 @@ export class ClaudeCompactionEnforcer {
       if (liveGen != null && liveGen !== stageGen) {
         this.invalidateOccupant(input.sessionName, stageGen); // drop the retired-generation ghost stage
         return { triggered: false, reason: "stale_generation" };
+      }
+    }
+    if (pendingStage) {
+      const conversation = attempt?.sessionId ?? this.records.get(input.sessionName)?.record.sessionId;
+      // A known attempt must be restored in that conversation. Unknown ownership remains owed and is surfaced by
+      // withDeliveryGuard's existing held-stage notice; a proven change ends management without replaying /compact.
+      if (conversation && !input.sessionId) return { triggered: false, reason: "conversation_identity_unknown" };
+      if (conversation && input.sessionId !== conversation) {
+        this.cancelPreparation(input.sessionName);
+        return { triggered: false, reason: "preparation_stopped" };
       }
     }
     // #3389: an accepted /compact is not a compaction. The first step waits for the seat's own report of it, up to a bound.
