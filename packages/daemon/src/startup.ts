@@ -28,7 +28,7 @@ import { SeatDeliveryGuard, resolveExternalCliOccupant, resolveGuardTarget } fro
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, queueRecoveryOwnedAmong, queueRecoveryOwnsWake, retireRemovedSeatPromptAlerts } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -3284,14 +3284,23 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           if (job.state === "active") watchdogJobsRepoInstance.markTerminal(job.jobId, reason);
         }
       };
+      // A prompt alert for a seat whose rig is gone can never read clear; it's retired with that removal as its reason, never as
+      // an answer, once the name has no unarchived row and no running seat (queue-wake-ladder.ts retireRemovedSeatPromptAlerts).
+      const retirePromptAlerts = (gone: (rigName: string) => (typeof RETIRED_REASONS)[number] | null) => {
+        void retireRemovedSeatPromptAlerts({ db, queueRepo: queueRepoInstance, log: warn }, gone)
+          .catch((error) => warn(`[wake-ladder] could not retire prompt alerts for a removed rig: ${String(error)}`));
+      };
+      retirePromptAlerts((name) => watchedNames.has(name) ? null : rigRepo.findRigsByName(name).length ? "rig archived" : "rig deleted");
       // #4398: declared watchdogs follow their own rig on the same hooks (declared-watchdogs.ts).
       rigRepo.onRigArchived = (rig) => {
         retireWhenUnwatched(rig.name, "rig archived");
         declaredWatchdogs.retireForRig(rig.id, "rig archived");
+        retirePromptAlerts((name) => name === rig.name && !isWatched(name) ? "rig archived" : null);
       };
       rigRepo.onRigDeleted = (rig) => {
         retireWhenUnwatched(rig.name, "rig deleted");
         declaredWatchdogs.retireForRig(rig.id, "rig deleted");
+        retirePromptAlerts((name) => name === rig.name && !isWatched(name) ? "rig deleted" : null);
       };
       rigRepo.onNodeDeleted = (node) => {
         declaredWatchdogs.retireForMember(node.rigId, node.logicalId);

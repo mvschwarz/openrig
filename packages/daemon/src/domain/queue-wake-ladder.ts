@@ -1371,6 +1371,43 @@ function promptAlertDestination(tags: unknown): string | undefined {
     && (t.startsWith("prompt-destination:") || t.startsWith("consumed-prompt-destination:")));
   return tag?.slice(tag.startsWith("consumed-") ? "consumed-prompt-destination:".length : "prompt-destination:".length);
 }
+
+/** A prompt alert whose seat's rig is gone can never read clear: the ladder reads only live seats, so it would keep the
+ *  alert pending for good ("original episode ended; prompt unknown"). `gone` names why a rig is gone (deleted, or archived
+ *  with no live rig of that name left), or null while it isn't. Such an alert is retired with that removal as its own
+ *  reason, never as an answer to its prompt, and the relays for its prompt are superseded. An owner's explicit hold (a
+ *  blocked alert) is kept with the removal noted, as on a clear. Returns how many alerts were retired. */
+export async function retireRemovedSeatPromptAlerts(deps: Pick<WakeLadderDeps, "db" | "queueRepo" | "log">,
+  gone: (rigName: string) => "rig deleted" | "rig archived" | null): Promise<number> {
+  const rows = deps.db.prepare(`SELECT qitem_id, tags FROM queue_items WHERE state IN ('pending','in-progress','blocked')
+    AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(PROMPT_ALERT_TAG) as Array<{ qitem_id: string; tags: string }>;
+  let retired = 0;
+  for (const { qitem_id, tags } of rows) {
+    try {
+      const dest = promptAlertDestination(JSON.parse(tags));
+      const rigName = dest?.slice(dest.lastIndexOf("@") + 1);
+      const reason = dest?.includes("@") && rigName ? gone(rigName) : null;
+      if (!dest || !reason) continue;
+      const alert = deps.queueRepo.getById(qitem_id);
+      if (!alert || !["pending", "in-progress", "blocked"].includes(alert.state)) continue;
+      const why = `${dest}'s rig was ${reason === "rig deleted" ? "deleted" : "archived"}`;
+      await supersedeRelays(deps as WakeLadderDeps, qitem_id, why);
+      if (alert.state === "blocked") {
+        const note = `prompt escalation retained: ${why}; owner hold and wake retained`;
+        if (!deps.queueRepo.listTransitions(qitem_id).some(t => t.actorSession === LADDER_ACTOR && t.transitionNote === note)) {
+          appendMarker(deps.queueRepo, alert, note);
+        }
+        continue;
+      }
+      await deps.queueRepo.update({ qitemId: qitem_id, actorSession: alert.sourceSession, state: "done", closureReason: "no-follow-on",
+        transitionNote: `prompt escalation retired: ${why}; not an answer to its prompt` });
+      retired++;
+    } catch (err) {
+      (deps.log ?? console.error)(`[wake-ladder] prompt alert ${qitem_id} not retired after its rig went away: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return retired;
+}
 const LEGACY_PROMPT_RETIRED_NOTE = "prompt escalation retired: prompt cleared or original episode ended; not a delivery receipt";
 const PROMPT_RETIRED_NOTE = "prompt escalation retired: the seat's prompt read clear; not a delivery receipt";
 /** The ladder's positive-clear boundary, independent of whether the alert's owner still holds its custody.
