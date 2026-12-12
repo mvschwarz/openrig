@@ -507,6 +507,18 @@ describe("notices whose compaction debt ended without a delivery", () => {
     } finally { f.db.close(); }
   });
 
+  it("r12 a conversation retirement closes only its notices without claiming a manual cancel", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one"), uptake = await f.uptake("one"), other = await f.restore("two");
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "conversation_changed", attemptId: "one" });
+      f.closedWith(restore, "canceled", "conversation changed");
+      f.closedWith(uptake, "canceled", "conversation changed");
+      expect(f.queue.getById(restore)?.resolution).not.toContain("rig compact --cancel");
+      expect(f.queue.getById(other)?.state).toBe("pending");
+    } finally { f.db.close(); }
+  });
+
   it("a new attempt supersedes the earlier attempts' notices and keeps its own", async () => {
     const f = await fixture();
     try {

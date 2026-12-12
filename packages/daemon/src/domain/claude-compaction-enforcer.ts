@@ -121,8 +121,8 @@ export interface EnforcerInput {
   sampledAt?: string | null;
   transcriptPath?: string | null;
   sessionId?: string | null;
-  /** Revalidate a poll's source snapshot after acquiring the delivery lease. */
-  isObservationCurrent?: () => boolean;
+  /** Revalidate the poll before input; after a paste, allow a same-token provenance refresh only. */
+  isObservationCurrent?: (phase?: "after_paste") => boolean;
 }
 
 export type EnforcerOutcome =
@@ -520,6 +520,9 @@ export interface RestoreDeliveryAttempt {
   ok: boolean;
   reason: string;
   outcome?: SendResult["outcome"];
+  /** Retain a partial input effect until this stage advances, including across retries and restart. */
+  sent?: boolean;
+  inputPhase?: SendResult["inputPhase"];
   activity?: Pick<NonNullable<SendResult["activity"]>, "state" | "reason" | "evidenceSource">;
   errorClass?: string;
   failures: number;
@@ -553,7 +556,7 @@ export interface RestoreUptakeUnknown {
  *  tell whether the seat still needs the steps. */
 export interface CompactionDebtEnded {
   sessionName: string;
-  reason: "compaction_cancelled" | "attempt_superseded" | "occupant_replaced" | "owed_unknown";
+  reason: "compaction_cancelled" | "conversation_changed" | "attempt_superseded" | "occupant_replaced" | "owed_unknown";
   /** compaction_cancelled: the attempt the cancel ended. attempt_superseded: the new attempt, whose notices stay.
    *  owed_unknown: the attempt OpenRig stopped retrying. */
   attemptId?: string;
@@ -1118,7 +1121,8 @@ export class ClaudeCompactionEnforcer {
       ? ` The ${steps[lastDelivery.stage]} went in at ${lastDelivery.at} over an input box OpenRig couldn't read (it read ${lastDelivery.inputBox ?? "unknown"}); a draft there, if any, may hold its text.`
       : lastDelivery.reason === "delivered_over_unreadable_pane"
         ? ` The ${steps[lastDelivery.stage]} went in at ${lastDelivery.at} over a pane OpenRig couldn't read; its activity remained unknown.`
-      : ` ${failed ? "Last delivery" : "waiting: seat busy"} at ${lastDelivery.at}: ${[lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass, lastDelivery.noticeErrorClass && `owner notice failed (${lastDelivery.noticeErrorClass})`].filter(Boolean).join("; ")}. OpenRig will retry on its existing polls.${lastDelivery.unreadable
+      : ` ${failed ? "Last delivery" : "waiting: seat busy"} at ${lastDelivery.at}: ${[lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass, lastDelivery.noticeErrorClass && `owner notice failed (${lastDelivery.noticeErrorClass})`].filter(Boolean).join("; ")}. OpenRig will retry on its existing polls.${lastDelivery.inputPhase === "written" || lastDelivery.inputPhase === "attempted" || lastDelivery.sent === true
+        ? " Input may already be in the composer; OpenRig checks it before another paste. Inspect the pane before submitting or clearing it." : ""}${lastDelivery.unreadable
         ? " The operator’s draft-protection settings still apply." : ""}`;
     const step = steps[stage];
     const waiting = stage === "turn_boundary" ? this.awaitingCompactSignal.get(sessionName) : undefined;
@@ -1320,8 +1324,11 @@ export class ClaudeCompactionEnforcer {
       }
       return outcome;
     } catch (error) {
+      const effect = error && typeof error === "object" ? error as { inputWritten?: boolean; inputAttempted?: boolean } : undefined;
       this.recordRestoreFailure(input.sessionName, stage, record, {
         ok: false, reason: error instanceof DeliveryGuardError ? error.code : "send_failed",
+        ...(effect?.inputWritten ? { sent: true, inputPhase: "written" as const }
+          : effect?.inputAttempted ? { inputPhase: "attempted" as const } : {}),
         ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
       }, error instanceof Error ? error.name : typeof error);
       if (error instanceof DeliveryGuardError) return { triggered: false, reason: error.code === "typing_guard_enabled" ? "typing_guard_enabled" : "guard_target_unknown" };
@@ -1366,11 +1373,16 @@ export class ClaudeCompactionEnforcer {
   private recordRestoreFailure(
     session: string, stage: PendingPostCompactStage | undefined,
     record: { file: string; record: CompactionRecord } | undefined,
-    result: Pick<SendResult, "ok" | "reason" | "outcome" | "activity" | "heldInputBox" | "inputReadFailure">, errorClass?: string,
+    result: Pick<SendResult, "ok" | "reason" | "outcome" | "activity" | "heldInputBox" | "inputReadFailure" | "sent" | "inputPhase">, errorClass?: string,
     sent?: { unknownAllowed: boolean },
   ): void {
     if (!stage || !record || this.records.get(session) !== record || this.pendingPostCompactRestore.get(session) !== stage) return;
     const prior = record.record.lastDelivery;
+    // A later pre-input refusal cannot erase this stage's earlier partial write.
+    const previousEffect = prior?.stage === stage ? prior : undefined;
+    const inputPhase = result.inputPhase === "written" || previousEffect?.inputPhase === "written" ? "written"
+      : result.inputPhase === "attempted" || previousEffect?.inputPhase === "attempted" ? "attempted" : result.inputPhase;
+    const inputSent = result.sent === true || previousEffect?.sent === true ? true : result.sent;
     // Active work is the expected wait between restore steps, not an undeliverable stage.
     const waiting = result.reason === "wait_for_idle_timeout" && result.activity?.state === "running";
     const unknownReadinessPolls = !result.ok && result.reason === "target_activity_unknown"
@@ -1382,6 +1394,7 @@ export class ClaudeCompactionEnforcer {
     const lastDelivery: RestoreDeliveryAttempt = {
       stage, at: new Date(this.now()).toISOString(), ok: result.ok, reason: result.reason ?? "send_failed",
       ...(result.outcome ? { outcome: result.outcome } : {}),
+      ...(inputPhase ? { inputPhase } : {}), ...(inputSent !== undefined ? { sent: inputSent } : {}),
       ...(result.inputReadFailure ? { inputReadFailure: result.inputReadFailure } : {}),
       ...(result.activity ? { activity: { state: result.activity.state, reason: result.activity.reason, evidenceSource: result.activity.evidenceSource } } : {}),
       ...(errorClass ? { errorClass } : {}), failures: waiting ? 0 : (prior?.failures ?? 0) + 1,
@@ -1427,15 +1440,20 @@ export class ClaudeCompactionEnforcer {
         && this.pendingStageGeneration.get(input.sessionName) === stageGen
         && (stageGen == null || liveGen == null || stageGen === liveGen);
     };
-    // Observation freshness authorizes a new write. After Enter, a same-occupant metadata update cannot undo
-    // delivery: commit it under the existing policy, attempt, stage and occupant checks instead.
-    const isWriteCurrent = () => isCurrent() && (!input.isObservationCurrent || input.isObservationCurrent());
+    // Check the complete observation before paste. Once pasted, a same-token provenance refresh does not
+    // change who owns Enter; conversation, binding, attempt and occupant checks still apply.
+    let pasted = false;
+    const isWriteCurrent = () => isCurrent() && (!input.isObservationCurrent || input.isObservationCurrent(pasted ? "after_paste" : undefined));
+    const priorDelivery = this.records.get(input.sessionName)?.record.lastDelivery;
+    const partialWrite = priorDelivery !== undefined && priorDelivery.stage === pendingStage
+      && (priorDelivery.sent === true || priorDelivery.inputPhase === "written" || priorDelivery.inputPhase === "attempted");
     const sendOpts = {
       openrigNotice: true as const,
       allowDraftWhileIdle: true as const,
       ...((this.records.get(input.sessionName)?.record.lastDelivery?.unknownReadinessPolls ?? 0) >= UNKNOWN_READINESS_POLLS_BEFORE_DELIVERY
         ? { allowUnknownWhileIdle: true as const } : {}),
-      ...(pendingStage === "turn_boundary" && this.afterUncertainCompact.has(input.sessionName) ? { preserveInput: true as const } : {}),
+      ...(partialWrite || (pendingStage === "turn_boundary" && this.afterUncertainCompact.has(input.sessionName)) ? { preserveInput: true as const } : {}),
+      ...(input.isObservationCurrent ? { onInputEffect: (phase: "pasted" | "submitted") => { if (phase === "pasted") pasted = true; } } : {}),
       beforeWrite: () => {
         if (!isWriteCurrent()) throw new DeliveryGuardError("compaction_cancelled", "Managed compaction was cancelled or replaced; no further input is authorized.");
       },
@@ -1615,7 +1633,7 @@ export class ClaudeCompactionEnforcer {
       ?? this.records.get(input.sessionName)?.record.sessionId;
     if (!contrary && conversation && input.sessionId && input.sessionId !== conversation) {
       // Leave the old conflict recorded until the old attempt is ended; never publish a resolved-but-owed A for B.
-      this.cancelPreparation(input.sessionName);
+      this.cancelPreparation(input.sessionName, "conversation_changed");
       // The ended A record remains inspectable, but must not be the current attempt for B.
       // Explicit operator cancellation still keeps its normal stopped-attempt behavior.
       this.pendingPreCompactPrep.delete(input.sessionName);
@@ -2406,6 +2424,11 @@ export class ClaudeCompactionEnforcer {
 
   /** Existing monitor polls and manual waits call this even when context usage is stale. */
   reconcilePreparations(): void {
+    // Retirement can remove all pending work while its ended journal write is still dirty.
+    // Existing polls retry that write, then stop once persistence succeeds; no input is sent.
+    for (const [session, current] of this.records) {
+      if (current.dirty) this.persist(session, current.record.attemptId, {});
+    }
     if (this.pendingPreCompactPrep.size === 0) return;
     const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled;
     for (const [session, attempt] of this.pendingPreCompactPrep) {
@@ -2763,7 +2786,7 @@ export class ClaudeCompactionEnforcer {
     if (attempt.mode === "manual") this.setManualStage(session, "skipped-or-failed", reason);
   }
 
-  cancelPreparation(session: string): PreparationState | null {
+  cancelPreparation(session: string, noticeReason: "compaction_cancelled" | "conversation_changed" = "compaction_cancelled"): PreparationState | null {
     const uptakeEnded = this.cancelRestoreUptake(session);
     const attempt = this.pendingPreCompactPrep.get(session);
     // #3688: the attempt whose remaining steps or uptake check this cancel ends; a cancel that ends none settles nothing.
@@ -2797,7 +2820,7 @@ export class ClaudeCompactionEnforcer {
       // A cancel also ends an uncertain /compact's owed restore, so a restart doesn't resume it.
       if (attempt?.compact === "uncertain") this.persistStage(session, "ended");
     }
-    if (ended) this.noticeDebtEnded({ sessionName: session, reason: "compaction_cancelled", attemptId: ended });
+    if (ended) this.noticeDebtEnded({ sessionName: session, reason: noticeReason, attemptId: ended });
     return this.getPreparationState(session);
   }
 

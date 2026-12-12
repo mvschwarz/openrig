@@ -203,7 +203,7 @@ export class ContextMonitor {
           sampledAt: usage.sampledAt,
           transcriptPath: usage.transcriptPath,
           sessionId: usage.sessionId,
-          isObservationCurrent: () => this.isCurrentSession(session),
+          isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
         });
         return;
       }
@@ -219,7 +219,7 @@ export class ContextMonitor {
         lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
         ...(rejectedObservation ? { conversationChangeOnly: true } : {}),
         ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
-        isObservationCurrent: () => this.isCurrentSession(session),
+        isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
       });
       if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;
       if (!this.compactionEnforcer.hasPendingPostCompactStage?.(session.session_name, { cwd: session.cwd, runtime: session.runtime })) return;
@@ -240,7 +240,7 @@ export class ContextMonitor {
         ...(rejectedObservation
           ? { identityConflict: !restoreSessionId, fallbackSessionId: restoreSessionId }
           : !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
-        isObservationCurrent: () => this.isCurrentSession(session),
+        isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
       });
     } catch {
       // Defensive: enforcer should not throw, but absorb here so the
@@ -250,11 +250,13 @@ export class ContextMonitor {
 
   /** Every field must match the observation, including this poll's own readiness writes.
    * Usage telemetry passes `ignoreReadiness`: readiness does not change how usage is
-   * read, so an independent readiness change must not drop that tick's sample. */
-  private isCurrentSession(session: EligibleSession, ignoreReadiness = false): boolean {
+   * read, so an independent readiness change must not drop that tick's sample. After paste, a same-token
+   * provenance promotion is metadata only; every identity, binding and lifecycle field must still match. */
+  private isCurrentSession(session: EligibleSession, ignoreReadiness = false, afterPaste = false): boolean {
     const current = this.getEligibleSessions(session.node_id)[0];
     return current !== undefined && Object.entries(session).every(([key, value]) =>
       (ignoreReadiness && (key === "startup_status" || key === "startup_completed_at"))
+      || (afterPaste && key === "resume_provenance")
       || current[key as keyof EligibleSession] === value);
   }
 

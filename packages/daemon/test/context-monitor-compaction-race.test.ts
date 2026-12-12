@@ -575,6 +575,49 @@ describe("context observations retain their compaction target", () => {
       expect(record.reason).not.toBe("below_threshold_while_prepared");
     });
 
+    it("r12 retries a dirty retirement without pending work, then restart keeps it ended", async () => {
+      const ended = vi.fn();
+      enforcer = new ClaudeCompactionEnforcer(new SettingsStore(join(home, "settings.json")), transport, {
+        openrigHome: home, onCompactionDebtEnded: ended,
+        resolveOccupantGeneration: seat => registry.currentOccupantGenerationForSession(seat),
+      });
+      const { name, poller, prep } = await held();
+      await poller.pollOnce();
+      expect(enforcer.hasPendingPostCompactStage(name)).toBe(true);
+      const file = join(dirname(prep.mapPath), "COMPACTION-STATE.json");
+      const rename = fs.renameSync;
+      let failing = true, journalWrites = 0;
+      vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        if (String(to) === file) {
+          journalWrites++;
+          if (failing) throw new Error("fixture retirement write unavailable");
+        }
+        rename(from, to);
+      });
+      syncBuiltinESMExports();
+      usage(name, 20, minutesAgo(0), "conversation-B");
+      await poller.pollOnce();
+      expect(enforcer.getPreparationState(name)).toBeNull();
+      expect(enforcer.hasPendingPostCompactStage(name)).toBe(false);
+      expect(ended).toHaveBeenCalledWith(expect.objectContaining({ attemptId: prep.attemptId, reason: "conversation_changed" }));
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).phase).toBe("turn_boundary");
+      failing = false;
+      const before = send.mock.calls.length;
+      rmSync(join(home, "state", "context-usage", `${name}.json`));
+      await poller.pollOnce();
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).phase).toBe("ended");
+      const written = journalWrites;
+      await poller.pollOnce();
+      expect(journalWrites).toBe(written);
+      enforcer = new ClaudeCompactionEnforcer(new SettingsStore(join(home, "settings.json")), transport, {
+        openrigHome: home, daemonInstance: "restart-after-retirement-write",
+        resolveOccupantGeneration: seat => registry.currentOccupantGenerationForSession(seat),
+      });
+      await monitor(async () => ({ ready: true })).pollOnce();
+      expect(enforcer.hasPendingPostCompactStage(name)).toBe(false);
+      expect(send).toHaveBeenCalledTimes(before);
+    });
+
     it("r9 retries a failed hold journal write once and recovers that hold after restart", async () => {
       const { name, poller, prep } = await held();
       const file = join(dirname(prep.mapPath), "COMPACTION-STATE.json");

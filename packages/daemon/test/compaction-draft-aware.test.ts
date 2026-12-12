@@ -15,6 +15,8 @@ import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { ClaudeCompactionEnforcer, COMPACTION_RECORD_FILE } from "../src/domain/claude-compaction-enforcer.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { ContextMonitor } from "../src/domain/context-monitor.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -41,6 +43,7 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
   // counted label, "[Pasted text #N +M lines]" with M the paste's newlines (composer-prompts.ts).
   let body = "", shown = "", staged = "", pastes = 0;
   let onStage: (() => void) | undefined;
+  let onPaste: (() => void) | undefined;
   const snapshot = () => {
     const s = frame(shown);
     if (!shown && opts.suggestion) s.screen = frame(opts.suggestion === "faint" ? '\x1b[2mTry "fix typecheck errors"\x1b[22m' : 'Try "fix typecheck errors"').screen;
@@ -53,6 +56,7 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
       writes.push(`paste:${staged}`); body += staged;
       const breaks = staged.split("\n").length - 1;
       shown += breaks > 0 ? `[Pasted text #${++pastes} +${breaks} lines]` : staged;
+      onPaste?.();
     }
     if (command.includes("send-keys") && command.includes("Enter")) { writes.push("enter"); body = ""; shown = ""; }
     return "";
@@ -89,9 +93,9 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
   const effects = () => ({ compactPastes: writes.filter((w) => w.startsWith("paste:/compact")).length, prepPastes: writes.filter((w) => w.startsWith("paste:") && !w.startsWith("paste:/compact")).length, enters: writes.filter((w) => w === "enter").length });
   const compactRows = (state?: string) => (db.prepare("SELECT outbox_id AS id, delivery_state AS state FROM outbox_entries WHERE body LIKE '/compact%'").all() as Array<{ id: string; state: string }>)
     .filter((r) => !state || r.state === state);
-  return { db, e, transport, tmux, writes, compactRows, rows, effects, stageMap, recover: () => {
+  return { db, e, transport, tmux, home, writes, compactRows, rows, effects, stageMap, onPaste: (fn: () => void) => { onPaste = fn; }, recover: () => {
     const next = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => policy } as any, transport,
-      { openrigHome: home, now: () => clock, resolveOccupantGeneration: () => "g1" });
+      { openrigHome: home, now: () => clock, daemonInstance: "fixture-restart", resolveOccupantGeneration: () => "g1" });
     next.recoverSeat(input); return next;
   }, body: () => body, shown: () => shown,
     onStage: (fn: () => void) => { onStage = fn; }, activity: (s: string) => { activity = s; }, draft: (text: string) => { body = text; shown = text; } };
@@ -598,4 +602,88 @@ it.each([
   const safe = inputReadDiagnostic("draft-aware", { ...reading, rows: ["PRIVATE_INPUT"], suggestionRows: ["PRIVATE_SUGGESTION"], frame: "https://private.invalid/gateway" } as any);
   expect(safe).toMatchObject({ reason, cursor: { valid } });
   expect(JSON.stringify(safe)).not.toMatch(/PRIVATE_INPUT|PRIVATE_SUGGESTION|private\.invalid|rows|frame/);
+});
+
+
+it.each(["turn_boundary", "restore_prompt", "compliance_prompt"] as const)(
+  "r12 same-token hook after paste completes %s once at the real transport boundary", async stage => {
+    const f = await fixture({ pane: "%1", mode: "off" });
+    const registry = new SessionRegistry(f.db);
+    registry.updateResumeToken("sa", "claude-code", "conversation-A", "adoption");
+    const sampled = { ...input, sessionId: "conversation-A" };
+    await f.e.maybeAutoCompact(sampled); f.stageMap(); await f.e.maybeAutoCompact(sampled);
+    const index = ["turn_boundary", "restore_prompt", "compliance_prompt"].indexOf(stage);
+    for (let i = 0; i < index; i++) await f.e.maybeAutoCompact({ ...sampled, usedPercentage: 20 });
+    expect(f.e.getOwedRestore(seat)?.stage).toBe(stage);
+    const dir = join(f.home, "state", "context-usage"); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${seat}.json`), JSON.stringify({ session_name: seat, session_id: "conversation-A",
+      sampled_at: new Date().toISOString(), occupant_generation: "g1", context_window: { used_percentage: 20 } }));
+    const poller = new ContextMonitor(f.db, new ContextUsageStore(f.db, { stateDir: f.home }),
+      { ensureContextCollector: vi.fn(), checkReady: async () => ({ ready: true }) }, f.e);
+    const before = f.writes.length;
+    f.onPaste(() => { registry.recordHookSessionIdentity("sa", "claude-code", "conversation-A", { source: "resume", currentGeneration: false }); });
+    await poller.pollOnce();
+    expect(f.writes.slice(before).filter(w => w.startsWith("paste:"))).toHaveLength(1);
+    expect(f.writes.slice(before).filter(w => w === "enter")).toHaveLength(1);
+    expect(f.body()).toBe("");
+    expect(f.e.getOwedRestore(seat)?.stage).not.toBe(stage);
+    const sent = f.writes[before];
+    await poller.pollOnce();
+    expect(f.writes.filter(w => w === sent)).toHaveLength(1);
+  });
+
+it.each([
+  { guarded: true, change: "conversation" }, { guarded: false, change: "conversation" },
+  { guarded: true, change: "lifecycle" }, { guarded: false, change: "lifecycle" },
+])("r12 $change change withholds Enter and preserves written evidence (guard=$guarded)", async ({ guarded, change }) => {
+  const f = await fixture({ pane: "%1", mode: "off" });
+  const registry = new SessionRegistry(f.db);
+  registry.updateResumeToken("sa", "claude-code", "conversation-A", "adoption");
+  const sampled = { ...input, sessionId: "conversation-A" };
+  await f.e.maybeAutoCompact(sampled); f.stageMap(); await f.e.maybeAutoCompact(sampled);
+  const dir = join(f.home, "state", "context-usage"); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${seat}.json`), JSON.stringify({ session_name: seat, session_id: "conversation-A",
+    sampled_at: new Date().toISOString(), occupant_generation: "g1", context_window: { used_percentage: 20 } }));
+  const poller = new ContextMonitor(f.db, new ContextUsageStore(f.db, { stateDir: f.home }),
+    { ensureContextCollector: vi.fn(), checkReady: async () => ({ ready: true }) }, f.e);
+  if (!guarded) f.tmux.deliveryGuard = undefined;
+  const before = f.writes.length;
+  f.onPaste(() => {
+    if (change === "conversation") registry.recordHookSessionIdentity("sa", "claude-code", "conversation-B", { source: "resume", currentGeneration: false });
+    else f.db.prepare("UPDATE sessions SET startup_completed_at = 'fixture-later-start' WHERE id = 'sa'").run();
+  });
+  await poller.pollOnce();
+  expect(f.writes.slice(before).filter(w => w.startsWith("paste:"))).toHaveLength(1);
+  expect(f.writes.slice(before).filter(w => w === "enter")).toHaveLength(0);
+  const delivery = f.e.getOwedRestore(seat)?.lastDelivery;
+  expect(delivery).toMatchObject({ sent: true });
+  // The transport's recipient-change result reports sent:true without an inputPhase; retain its actual evidence.
+  // The beforeWrite exception does carry the written tag, in both guarded and unguarded delivery.
+  if (change === "lifecycle") expect(delivery).toMatchObject({ inputPhase: "written" });
+  else expect(delivery?.reason).toBe("target_runtime_conflict");
+  expect(f.body()).not.toBe("");
+});
+
+it("r12 a written restore is not pasted again while its input remains, including after restart", async () => {
+  const f = await fixture({ pane: "%1", mode: "off" });
+  await f.e.maybeAutoCompact(input); f.stageMap(); await f.e.maybeAutoCompact(input);
+  const keys = vi.spyOn(f.tmux, "sendKeys");
+  keys.mockResolvedValueOnce({ ok: false, code: "draft_input_changed", message: "fixture Enter withheld" });
+  const before = f.writes.length;
+  await f.e.maybeAutoCompact({ ...input, usedPercentage: 20 });
+  expect(f.e.getOwedRestore(seat)?.lastDelivery, JSON.stringify(f.e.getOwedRestore(seat))).toMatchObject({ sent: true, inputPhase: "written" });
+  expect(f.body()).not.toBe("");
+  keys.mockRestore();
+  const after = f.writes.length;
+  for (let i = 0; i < 3; i++) await f.e.maybeAutoCompact({ ...input, usedPercentage: 20 });
+  expect(f.writes).toHaveLength(after);
+  const recovered = f.recover();
+  await recovered.maybeAutoCompact({ ...input, usedPercentage: 20 });
+  expect(f.writes).toHaveLength(after);
+  expect(recovered.getOwedRestore(seat)?.lastDelivery).toMatchObject({ sent: true, inputPhase: "written" });
+  f.draft("");
+  await recovered.maybeAutoCompact({ ...input, usedPercentage: 20 });
+  expect(f.writes.slice(before).filter(w => w.startsWith("paste:"))).toHaveLength(2);
+  expect(f.writes.slice(before).filter(w => w === "enter")).toHaveLength(1);
+  expect(recovered.getOwedRestore(seat)?.stage).toBe("restore_prompt");
 });

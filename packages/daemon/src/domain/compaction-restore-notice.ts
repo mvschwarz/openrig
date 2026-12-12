@@ -372,6 +372,9 @@ export function settleCompactionNotices(queue: QueueRepository, ended: Compactio
         // attempts and is left as it is.
         if (attemptId !== null && attemptId === ended.attemptId) closeNotice(queue, item, "canceled", "the compaction was cancelled (rig compact --cancel), so OpenRig stopped owing its remaining steps and its uptake check. This records the cancel, not that the seat restored.");
         break;
+      case "conversation_changed":
+        if (attemptId !== null && attemptId === ended.attemptId) closeNotice(queue, item, "canceled", "the conversation changed, so OpenRig retired this conversation's remaining compaction steps and uptake check. No manual cancel or completed restore is implied.");
+        break;
       case "attempt_superseded":
         if (attemptId !== null && ended.attemptId && attemptId !== ended.attemptId) {
           closeNotice(queue, item, "superseded", `attempt ${ended.attemptId} replaced attempt ${attemptId} on this seat, so OpenRig no longer owes the earlier attempt's steps or its uptake check.`);
