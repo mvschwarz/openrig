@@ -208,6 +208,12 @@ const PERMISSION_PROMPT_PATTERNS = [
   /\bAllow Codex to run\b/i,
 ];
 
+// Claude Code's tool permission dialog (Bash, Write, Edit, Read) ends with this footer whatever its question ("Do you want to
+// proceed?", "Allow this read outside the working directories?"): "Esc to cancel · Tab to amend" on 2.1.300 and 2.1.330,
+// "Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel" on 2.1.339. AskUserQuestion, the plan approval and the
+// program's own menus don't offer to amend.
+const CLAUDE_PERMISSION_FOOTER = /^(?=.*\bTab to amend\b)(?=.*\bEsc to cancel\b).*$/;
+
 // OPR.0.4.1.10 — how many trailing non-blank lines to scan for an interactive-prompt SIGNATURE (the
 // numbered selector / permission question). Wider than the generic activity window (8) because a real
 // prompt's selector can be pushed UP past the bottom few lines by a tall persistent footer — Claude
@@ -1001,7 +1007,17 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   // The program's own /model picker: its highlighted row can sit above the scan window, and Enter there confirms it.
   const modelPicker = options.runtime === "codex" ? currentCodexModelPicker(paneContent)
     : options.runtime === undefined || options.runtime === "claude-code" ? currentClaudeModelMenu(paneContent) : null;
-  const selectionPromptEvidence = modelPicker ?? themeMenu ?? claudePicker ?? currentClaudeMcpMenu(paneContent) ?? findCurrentClaudeQuestion(paneContent) ??
+  const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? currentClaudeMcpMenu(paneContent) ?? findCurrentClaudeQuestion(paneContent);
+  // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
+  // choice, and the wake ladder then routes as one. Its footer names it, so it's read as the permission prompt it is. The
+  // program's own menus and AskUserQuestion above stay choices; either way nothing is typed into it. Only the dialog's own
+  // footer counts (the last rows of the current prompt), not one a reply quotes higher up.
+  const claudePermissionDialog = options.runtime === undefined || options.runtime === "claude-code"
+    ? findPatternEvidence(promptScanLines.slice(-3), [CLAUDE_PERMISSION_FOOTER]) : null;
+  if (!programSelection && claudePermissionDialog) {
+    return { state: "attention", reason: "permission_prompt", evidence: permissionPromptEvidence ?? claudePermissionDialog };
+  }
+  const selectionPromptEvidence = programSelection ??
     currentComposerSelection ?? (options.currentClaudeDialogueOnly ? null
       : findPatternEvidence(selectionLines, [COMPOSER_SELECTION_SCAN_PATTERN]));
   if (selectionPromptEvidence) {
