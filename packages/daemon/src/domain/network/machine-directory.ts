@@ -1,7 +1,7 @@
 // The network's machine directory: the machines each network this daemon is enrolled in lists, read from the account
-// (`GET /api/connector/machines`, one read per enrollment, inside the fleet inventory exporter's existing round) or, on a
-// Hosted box, from the file the box agent writes. It's display and discovery only: a listed machine isn't a route or an
-// authority to act. `/api/hosts` reconciles it onto the machines this daemon already knows (routes/hosts.ts), and lists the
+// (`GET /api/connector/machines`, one read per enrollment, inside the fleet inventory exporter's existing round) or from a
+// directory file this machine's environment provides (`hosted/machine-directory.json`). It's display and discovery only: a
+// listed machine isn't a route or an authority to act. `/api/hosts` reconciles it onto the machines this daemon already knows (routes/hosts.ts), and lists the
 // others as unrouted, so Studio can show a network's machines through its own Core.
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -18,8 +18,8 @@ export const DIRECTORY_REFRESH_MS = 300_000;
 const FRESH_FOR_MS = 3 * DIRECTORY_REFRESH_MS;
 /** An account without the route is asked again this often. */
 export const DIRECTORY_UNSUPPORTED_RETRY_MS = 3_600_000;
-/** The box agent's file counts as fresh this long after it read the directory (dev4, 12-12). */
-const HOSTED_FRESH_FOR_MS = 15 * 60_000;
+/** A provided directory file counts as fresh this long after its `fetchedAt`. */
+const FILE_FRESH_FOR_MS = 15 * 60_000;
 
 const MAX_MACHINES = 500;
 const MAX_ROUTES = 10;
@@ -27,17 +27,17 @@ const MAX_CAPABILITIES = 20;
 
 export type DirectoryState = "fresh" | "stale" | "unavailable" | "unsupported" | "not_enrolled" | "ended";
 
-export interface DirectoryRoute { kind: string; available: boolean; asOf: string | null; host: string | null }
+export interface DirectoryRoute { kind: string; available: boolean; asOf: string | null }
 export interface DirectoryMachine {
   id: string; displayName: string; kind: string; self: boolean; coreVersion: string | null; capabilities: string[];
   /** null: that Core never reported its capabilities, which isn't the same as reporting none. */
   reportedAt: string | null;
-  /** An empty list is no route offered, not unreachable. `host` is for this daemon to dial; Studio never gets it. */
+  /** An empty list is no route offered, not unreachable. A route's address isn't kept: nothing here dials it. */
   routes: DirectoryRoute[];
 }
 export interface NetworkDirectory {
-  source: "enrollment" | "hosted";
-  /** This daemon's id for the enrollment (`neti-…`); null for the Hosted file. */
+  source: "enrollment" | "file";
+  /** This daemon's id for the enrollment (`neti-…`); null for a provided file. */
   installation: string | null;
   networkId: string | null;
   networkName: string | null;
@@ -69,7 +69,7 @@ function machineOf(raw: unknown): DirectoryMachine | null {
     if (!r || typeof r !== "object") return [];
     const route = r as Record<string, unknown>;
     const kind = line(route.kind, 40);
-    return kind ? [{ kind, available: route.available === true, asOf: iso(route.asOf), host: line(route.host, 255) }] : [];
+    return kind ? [{ kind, available: route.available === true, asOf: iso(route.asOf) }] : [];
   }) : [];
   const capabilities = Array.isArray(m.capabilities)
     ? [...new Set(m.capabilities.filter((c): c is string => typeof c === "string" && CAPABILITY.test(c)))].slice(0, MAX_CAPABILITIES) : [];
@@ -101,12 +101,12 @@ export function parseDirectory(body: unknown): { networkId: string; networkName:
  *  enrollment is over not until it's renewed (Infinity), anything else the next cycle. */
 export type DirectoryAnswer = { status: number; body: unknown } | { error: string };
 
-/** The directories this daemon holds: one per enrollment, kept in memory (read again after a restart), plus the Hosted
- *  box's file, read when asked. */
+/** The directories this daemon holds: one per enrollment, kept in memory (read again after a restart), plus a provided
+ *  directory file, read when asked. */
 export class MachineDirectory {
   private readonly held = new Map<string, NetworkDirectory & { account: string }>();
 
-  constructor(private readonly opts: { hostedFile?: string; readFile?: (path: string) => string; now?: () => Date } = {}) {}
+  constructor(private readonly opts: { directoryFile?: string; readFile?: (path: string) => string; now?: () => Date } = {}) {}
 
   /** One enrollment's read, recorded. Returns how long until it's read again. */
   record(installation: NetworkInstallation, answer: DirectoryAnswer): number {
@@ -148,7 +148,7 @@ export class MachineDirectory {
     for (const id of [...this.held.keys()]) if (!installations.some((i) => i.id === id)) this.held.delete(id);
   }
 
-  /** Every network's directory, in enrollment order, then the Hosted box's. A good read that hasn't been renewed in three
+  /** Every network's directory, in enrollment order, then a provided file's. A good read that hasn't been renewed in three
    *  cycles reads as stale. */
   networks(installations: readonly NetworkInstallation[]): NetworkDirectory[] {
     const now = this.now().getTime();
@@ -160,26 +160,27 @@ export class MachineDirectory {
       const old = directory.state === "fresh" && (!directory.readAt || now - Date.parse(directory.readAt) > FRESH_FOR_MS);
       out.push(old ? { ...directory, state: "stale", reason: "not_read_lately" } : directory);
     }
-    const hosted = this.hosted(now);
-    if (hosted) out.push(hosted);
+    const provided = this.provided(now);
+    if (provided) out.push(provided);
     return out;
   }
 
-  /** The Hosted box's core report (writeHostedCoreReport), written when the agent's folder is there and the report isn't: a new
-   *  box's agent makes the folder after this daemon has started, so a start alone would miss it. Returns whether it wrote. */
-  ensureHostedCoreReport(coreVersion: string | null): boolean {
-    const dir = dirname(this.hostedFile());
+  /** The core report (writeCoreReport), written when the provided directory's folder is there and the report isn't: that
+   *  folder can appear after this daemon has started, so a start alone would miss it. Returns whether it wrote. */
+  ensureCoreReport(coreVersion: string | null): boolean {
+    const dir = dirname(this.directoryFile());
     if (!existsSync(dir) || existsSync(join(dir, "core-report.json"))) return false;
-    return writeHostedCoreReport({ coreVersion, dir });
+    return writeCoreReport({ coreVersion, dir });
   }
 
-  private hostedFile(): string {
-    return this.opts.hostedFile ?? getDefaultOpenRigPath("hosted/machine-directory.json");
+  private directoryFile(): string {
+    return this.opts.directoryFile ?? getDefaultOpenRigPath("hosted/machine-directory.json");
   }
 
-  /** The Hosted box's directory: the account's answer as the box agent read it, plus `fetchedAt`. No file is no directory. */
-  private hosted(now: number): NetworkDirectory | null {
-    const file = this.hostedFile();
+  /** A provided directory file: the account's answer as it was read for this machine, plus `fetchedAt`. No file is no
+   *  directory. */
+  private provided(now: number): NetworkDirectory | null {
+    const file = this.directoryFile();
     let body: unknown;
     try {
       body = JSON.parse((this.opts.readFile ?? ((p: string) => readFileSync(p, "utf8")))(file));
@@ -189,8 +190,8 @@ export class MachineDirectory {
     const parsed = parseDirectory(body);
     if (!parsed) return null;
     const fetchedAt = iso((body as Record<string, unknown>).fetchedAt);
-    const fresh = fetchedAt !== null && now - Date.parse(fetchedAt) <= HOSTED_FRESH_FOR_MS;
-    return { source: "hosted", installation: null, networkId: parsed.networkId, networkName: parsed.networkName,
+    const fresh = fetchedAt !== null && now - Date.parse(fetchedAt) <= FILE_FRESH_FOR_MS;
+    return { source: "file", installation: null, networkId: parsed.networkId, networkName: parsed.networkName,
       state: fresh ? "fresh" : "stale", reason: fresh ? null : "not_read_lately", asOf: parsed.asOf, readAt: fetchedAt, machines: parsed.machines };
   }
 
@@ -199,10 +200,11 @@ export class MachineDirectory {
   }
 }
 
-/** On a Hosted box (its agent made `<OPENRIG_HOME>/hosted`), this build's report for the agent to carry to the account with its
- *  directory read: the version and capabilities a self-hosted Core sends in its own read's headers. Written at each start, so an
- *  upgrade rewrites it, atomically (temp file, then rename). Elsewhere nothing is written. Returns whether it wrote. */
-export function writeHostedCoreReport(opts: { coreVersion: string | null; dir?: string }): boolean {
+/** Where this machine's environment provides the directory file (its folder, `<OPENRIG_HOME>/hosted`, exists), this build's
+ *  report beside it, `core-report.json`, for the environment to carry to the account with its directory read: the version and
+ *  capabilities an enrolled Core sends in its own read's headers. Written at each start, so an upgrade rewrites it, atomically
+ *  (temp file, then rename). Without that folder nothing is written. Returns whether it wrote. */
+export function writeCoreReport(opts: { coreVersion: string | null; dir?: string }): boolean {
   const dir = opts.dir ?? getDefaultOpenRigPath("hosted");
   if (!existsSync(dir)) return false;
   const file = join(dir, "core-report.json");
@@ -226,13 +228,13 @@ export interface HostDirectoryRecord {
 /** The directories, folded by machine id for `/api/hosts`: each machine's records, at most one per network, in network
  *  order, and the networks' own lines. */
 export function directoryByMachine(networks: readonly NetworkDirectory[]): {
-  networks: Array<{ id: string | null; name: string | null; asOf: string | null; state: DirectoryState; reason: string | null; source: "enrollment" | "hosted" }>;
+  networks: Array<{ id: string | null; name: string | null; asOf: string | null; state: DirectoryState; reason: string | null; source: "enrollment" | "file" }>;
   machines: Map<string, HostDirectoryRecord[]>;
 } {
   const machines = new Map<string, HostDirectoryRecord[]>();
   const seen = new Set<string>();
   for (const n of networks) {
-    // The same network twice (an enrollment and the Hosted file, say) is listed once, the first time.
+    // The same network twice (an enrollment and a provided file, say) is listed once, the first time.
     const key = n.networkId ?? `installation:${n.installation}`;
     if (seen.has(key)) continue;
     seen.add(key);

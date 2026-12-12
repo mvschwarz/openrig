@@ -458,9 +458,10 @@ export class FleetInventoryExporter {
     if (this.inFlight) return this.inFlight;
     this.inFlight = (async () => {
       const at = this.now();
-      // On a Hosted box whose agent has just made its folder: this build's report for the agent, without waiting for a restart.
+      // Where this machine's environment has just made the directory file's folder: this build's report beside it, without
+      // waiting for a restart.
       try {
-        this.deps.directory?.ensureHostedCoreReport((this.deps.coreVersion ?? (() => BUILD_INFO.semver))());
+        this.deps.directory?.ensureCoreReport((this.deps.coreVersion ?? (() => BUILD_INFO.semver))());
       } catch (error) {
         this.deps.log?.(`machine directory: couldn't write hosted/core-report.json (${(error as Error).message})`);
       }
@@ -536,7 +537,7 @@ export class FleetInventoryExporter {
     try { await this.inFlight; } finally { this.inFlight = null; }
   }
 
-  /** Every network's machine directory this daemon holds (machine-directory.ts), in enrollment order, then a Hosted box's;
+  /** Every network's machine directory this daemon holds (machine-directory.ts), in enrollment order, then a provided file's;
    *  none without a directory store. */
   directoryNetworks(): NetworkDirectory[] {
     return this.deps.directory?.networks(this.deps.installations.list()) ?? [];

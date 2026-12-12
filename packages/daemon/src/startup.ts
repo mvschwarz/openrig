@@ -3657,11 +3657,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // same records a registered daemon serves over http. Started with the connector once the listener is up.
   {
     const { FleetInventoryExporter, loadInventoryRegistry } = await import("./domain/network/fleet-inventory.js");
-    const { MachineDirectory, writeHostedCoreReport } = await import("./domain/network/machine-directory.js");
-    // On a Hosted box, this build's version and capabilities for the box agent to carry to the account (it reads the directory there).
+    const { MachineDirectory, writeCoreReport } = await import("./domain/network/machine-directory.js");
+    // Where this machine's environment provides the directory file, this build's version and capabilities beside it.
     try {
       const { BUILD_INFO } = await import("./build-info.js");
-      if (writeHostedCoreReport({ coreVersion: BUILD_INFO.semver })) console.log("[network] wrote hosted/core-report.json for the box agent");
+      if (writeCoreReport({ coreVersion: BUILD_INFO.semver })) console.log("[network] wrote hosted/core-report.json");
     } catch (error) {
       console.log(`[network] couldn't write hosted/core-report.json: ${(error as Error).message}`);
     }
@@ -3671,7 +3671,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
     deps.fleetInventory = new FleetInventoryExporter({
       installations: new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId }),
-      // Each enrollment's machine directory, read in the same rounds, shared or not; a Hosted box's comes from its agent's file.
+      // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),
       activeBindings: () => bindings.active(),
       loadRegistry: () => loadInventoryRegistry(),
