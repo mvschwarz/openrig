@@ -262,6 +262,62 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(await findingsFor(row.qitemId)).toHaveLength(1);
   });
 
+  it.each(["unreadable", "empty"])("preserves a finding with %s title history and continues the sweep", async historyState => {
+    const row = await mkRow();
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    ageClaim(row.qitemId, 60);
+    await runSweep();
+    const prior = (await findingsFor(row.qitemId))[0]!;
+    makeOverdue(row.qitemId);
+    await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "resumed work" });
+    const other = await mkRow("another-worker@r");
+    repo.claim({ qitemId: other.qitemId, destinationSession: "another-worker@r" });
+    ageClaim(other.qitemId, 60);
+    const read = repo.transitionLog.listForQitem.bind(repo.transitionLog);
+    const history = vi.spyOn(repo.transitionLog, "listForQitem").mockImplementation(id => {
+      if (id !== prior.qitemId) return read(id);
+      if (historyState === "unreadable") throw new Error("title history unavailable");
+      return [];
+    });
+    const log = vi.fn();
+    let result: Awaited<ReturnType<typeof runSweep>>;
+    try { result = await runSweep({ log }); } finally { history.mockRestore(); }
+    expect(result!.result.outcome).not.toBe("failed");
+    expect(repo.getById(prior.qitemId)).toMatchObject({ summary: prior.summary, body: prior.body });
+    expect(await findingsFor(other.qitemId)).toHaveLength(1);
+    if (historyState === "unreadable") expect(log).toHaveBeenCalledWith(expect.stringContaining("title history unavailable"));
+    await runSweep(); // A healthy later pass can refresh the same untouched finding.
+    expect(repo.getById(prior.qitemId)!.body).toMatch(/^STUCK SWEEP FINDING \(overdue-claim\)/);
+    expect(await findingsFor(row.qitemId)).toHaveLength(1);
+  });
+
+  it.each(["usage receipt", "other daemon note", "owner claim", "owner note", "owner tag"])(
+    "refreshes only unhandled findings after actual usage bookkeeping: %s", async handling => {
+      const row = await mkRow();
+      repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+      ageClaim(row.qitemId, 60);
+      await runSweep();
+      const prior = (await findingsFor(row.qitemId))[0]!;
+      repo.recordNudgeAttempt(prior.qitemId, "verified", { asOf: new Date().toISOString(),
+        resetsAt: new Date(Date.now() + 60_000).toISOString(), sessionName: prior.destinationSession });
+      if (handling === "other daemon note") repo.transitionLog.append({ qitemId: prior.qitemId, state: prior.state,
+        actorSession: "daemon@system", transitionNote: "wake reached owner; preserve this finding" });
+      if (handling === "owner claim") repo.claim({ qitemId: prior.qitemId, destinationSession: prior.destinationSession });
+      if (handling === "owner note") await repo.update({ qitemId: prior.qitemId, actorSession: prior.sourceSession,
+        transitionNote: "I am handling this finding" });
+      if (handling === "owner tag") repo.addTags({ qitemId: prior.qitemId, actorSession: prior.sourceSession,
+        tags: ["owner-handled"] });
+      makeOverdue(row.qitemId);
+      await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "resumed work" });
+      await runSweep();
+      const current = repo.getById(prior.qitemId)!;
+      if (handling === "usage receipt") {
+        expect(current.summary).toContain("past its close-by time");
+        expect(current.body).toMatch(/^STUCK SWEEP FINDING \(overdue-claim\)/);
+        expect(current.body).toContain(`--- Original finding (historical) ---\n${prior.body}`);
+      } else expect(current).toMatchObject({ summary: prior.summary, body: prior.body });
+    });
+
   it("recognizes a finding an earlier version titled \"Stuck sweep: <kind> on <id>\", and rewrites it in place, not again", async () => {
     for (const keepKindLine of [true, false]) {
       const row = await mkRow();
@@ -300,16 +356,19 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(repo.getById(prior.qitemId)).toMatchObject({ summary: otherSummary, body: otherBody });
   });
 
-  it("leaves a finding retitled with --summary alone when its kind changes", async () => {
+  it.each(["custom", "current prefix", "legacy prefix"])("leaves a finding retitled with --summary alone when its kind changes: %s", async titleKind => {
     const row = await mkRow();
     repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
     ageClaim(row.qitemId, 60);
     await runSweep();
     const prior = (await findingsFor(row.qitemId))[0]!;
     // `rig queue update <finding> --summary "…"`: the title is its author's now, not the sweep's.
-    await repo.update({ qitemId: prior.qitemId, actorSession: "worker@r", summary: "Waiting on the build host; worker@r has it" });
+    const summary = titleKind === "custom" ? "Waiting on the build host; worker@r has it"
+      : titleKind === "current prefix" ? `Checked on ${row.qitemId}: worker will resume after lunch`
+        : `Stuck sweep: stalled-after-claim on ${row.qitemId} worker will resume after lunch`;
+    await repo.update({ qitemId: prior.qitemId, actorSession: row.sourceSession, summary });
     const retitled = repo.getById(prior.qitemId)!;
-    expect(retitled.summary).toBe("Waiting on the build host; worker@r has it");
+    expect(retitled.summary).toBe(summary);
     makeOverdue(row.qitemId);
     await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "resumed work" });
     const result = await runSweep();

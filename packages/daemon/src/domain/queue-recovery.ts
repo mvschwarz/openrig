@@ -1,6 +1,31 @@
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { lastMeaningfulTransition } from "./queue-waiting.js";
+import { isOpenRigSender } from "../lib/pane-envelope.js";
+import type { QueueItem } from "./queue-repository.js";
+import type { QueueTransition } from "./queue-transition-log.js";
+
+/** Generated titles belong to their owner after any handling. A sweep can create a finding
+ * under the work's source identity; only that initial creation is exempt, never later edits. */
+export function isUntouchedGeneratedTitle(
+  row: Pick<QueueItem, "summary" | "sourceSession">,
+  transitions: readonly QueueTransition[],
+  generator: string,
+  matchesTitle: (summary: string) => boolean,
+): boolean {
+  return transitions.length > 0 && row.summary != null && matchesTitle(row.summary)
+    && transitions.every((t, i) => t.actorSession === generator || isOpenRigSender(t.actorSession) || isUsageLimitReceipt(t)
+      || (i === 0 && t.transitionNote === "created" && t.actorSession === row.sourceSession));
+}
+
+/** QueueRepository.recordNudgeAttempt's receipt is delivery bookkeeping, not an owner's handling.
+ * Other daemon/system notes remain handling; the actor alone is not an exemption. */
+function isUsageLimitReceipt(transition: QueueTransition): boolean {
+  return transition.actorSession === "daemon@system"
+    && /^wake reached .+, or may have, at its usage limit \(recorded .+; resets .+\); delivery=.+\. Its agent isn't expected to read it before the reset\.$/
+      .test(transition.transitionNote ?? "");
+}
+
 
 /** Common provenance on existing diagnostic queue rows, never a second ledger.
  * Both deadline and delivery detectors consult the same recovery disposition. */

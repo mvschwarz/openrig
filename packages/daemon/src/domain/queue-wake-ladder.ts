@@ -11,7 +11,7 @@ import { PERMISSION_REQUEST_GRACE_MS } from "./seat-activity-service.js";
 import type { AgentActivity } from "./types.js";
 import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.js";
 import { openPromptRefusals, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX } from "./policies/parked-owner-consumer.js";
-import { findQueueRecovery, recoveryTag, withRecoveryIndex } from "./queue-recovery.js";
+import { findQueueRecovery, isUntouchedGeneratedTitle, recoveryTag, withRecoveryIndex } from "./queue-recovery.js";
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
@@ -2015,13 +2015,23 @@ async function advancePromptRefusals(
     const pruneDeparted = departedWaiters.length > 0 && !readLadder(deps.db, row.qitemId, 0).opEngineDispatched
       && !(deps.deliveryEngine?.hasAcceptedEscalation?.(row) ?? false);
     if (addedKeys.length || kindChanged || pruneDeparted) {
+      const publishHookGuidance = group.hookReview && addedKeys.includes(group.hookReview);
+      let replaceGeneratedTitle = false;
+      if (publishHookGuidance && isOpenRigSender(row.sourceSession)) {
+        try {
+          replaceGeneratedTitle = isUntouchedGeneratedTitle(row, deps.queueRepo.transitionLog.listForQitem(row.qitemId),
+            LADDER_ACTOR, summary => summary.startsWith("Wake escalation: ") || summary.startsWith("Waiting on the person: "));
+        } catch (error) {
+          (deps.log ?? console.error)(`[wake-ladder] title history unreadable for ${JSON.stringify(row.qitemId)}; preserving title: ${String(error)}`);
+        }
+      }
       const events = deps.db.transaction(() => {
         // The original body and its delivery receipt stay immutable. Publish newly
         // observed hook guidance on this same readable record before any exhausted
         // or accepted-delivery short-circuit, once per joined hook episode.
-        const events = group.hookReview && addedKeys.includes(group.hookReview)
+        const events = publishHookGuidance
           ? deps.queueRepo.updateWithinTransaction({ qitemId: row.qitemId, actorSession: LADDER_ACTOR,
-              summary: reason, transitionNote: `hook-review observed: ${reason}` }).persistedEvents
+              ...(replaceGeneratedTitle ? { summary: reason } : {}), transitionNote: `hook-review observed: ${reason}` }).persistedEvents
           : [];
         const nextTags = [...(row.tags ?? []).filter(t => t !== PROMPT_CHOICE_TAG && !(pruneDeparted && departedWaiters.includes(t))),
           ...kindTags, ...addedKeys];
@@ -2375,8 +2385,7 @@ async function ensureEscalationRow(
     // Guidance is independent of the title. Once someone has handled an alert, keep their title: a state write can
     // change it without a separate summary-change receipt. Only an untouched generated title is ours to replace.
     const replaceGeneratedTitle = publishPermissionGuidance && isOpenRigSender(row.sourceSession)
-      && row.summary?.startsWith("Wake escalation: ")
-      && transitions.every(t => t.actorSession === LADDER_ACTOR || isOpenRigSender(t.actorSession));
+      && isUntouchedGeneratedTitle(row, transitions, LADDER_ACTOR, summary => summary.startsWith("Wake escalation: "));
     const addEvidence = permissionHook && evidenceRef && !row?.evidenceRef;
     if (row && (publishPermissionGuidance || addEvidence)) {
       // The owner keeps the park's timer and the claim's retained gate. This is metadata, not another state write.
