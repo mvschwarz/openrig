@@ -41,10 +41,11 @@ the reply route, because your address has no terminal and `rig send` can't reach
 > To ask me anything, create a queue item to `<address>` (`rig queue create --destination <address> ...`), then block
 > this item on that new item's id (`rig queue block <this id> --on <question id>`), so my answer wakes you. I check it
 > whenever the person talks to me. Don't ask in your own terminal: the person isn't there. A seat's permission prompt
-> in this work is their question too. A Claude seat's own prompt comes to me by itself, as its own ask, and I answer
-> that ask: nobody types into the seat for it. For any other prompt (a choice menu, a Codex seat, a seat on another
-> machine), ask me as above, with its own text and choices, the seat, what it was doing and any escalation's id, unless
-> a question about that prompt is already open at my address. Whoever sent that question passes on the answer, and no one else
+> in this work is their question too. A Claude seat's own prompt usually comes to me by itself, as its own ask, and I
+> answer that ask: nobody types into the seat for it. For any other prompt (a choice menu, a Codex seat, a seat on another
+> machine, or a Claude seat's prompt that no ask came for), ask me as above, with its own text and choices, the seat, what
+> it was doing and any escalation's id, unless a question about that prompt is already open at my address. Whoever sent
+> that question passes on the answer, and no one else
 > does. Check the prompt still asks the same thing first: a changed prompt needs a new answer. Pass on only the choice
 > they picked, and never a "don't ask again" choice they didn't pick. A no stays a no. If they gave no answer, or their
 > words don't clearly pick one choice (a condition the action doesn't plainly meet, say), ask me again before passing
@@ -60,7 +61,9 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --r
 ```
 
 - `--return-route <address>` makes the work carry your address through every handoff, so the team's questions about it,
-  and its seats' own permission prompts, come to you as items.
+  and its seats' own permission prompts, come to you as items. It needs OpenRig 0.7.18 or later (`rig --version`). On an
+  older version, leave it out: the reply paragraph still asks the team to send you its questions, its seats' prompts
+  included, but nothing brings them to you by itself.
 - Tell the person the `qitemId` it prints. It's how both of you find this work again.
 - If the command times out, check `rig queue show <qitemId>` before trying again. To retry, pass the same id with
   `--id <qitemId>`. Never retry without it: that creates the work twice.
@@ -120,7 +123,9 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --r
   `--person-said` in place of `--relay`: the allow option when it plainly does, the deny option when it plainly doesn't
   (their words go back to the seat). If you can't tell what they meant, or whether the action meets them, ask them
   again. An answer after the prompt was answered in the seat's
-  terminal, or after its window, is too late, and the reply says so. Don't type into the seat for it.
+  terminal, or after its window, is too late, and the reply says so. If the reply says the answer hasn't reached the
+  prompt (the seat isn't reading its ask), tell the person their answer didn't reach the seat, and that they can answer
+  the prompt in that seat's own terminal. Don't decide it again. Don't type into the seat for it.
 - Some questions go to a registered person directly, not to your address. Those wait where they already answer the
   team, such as the OpenRig TUI or Slack. You can mention them; answering them isn't yours.
 
