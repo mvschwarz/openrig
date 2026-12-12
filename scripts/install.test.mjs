@@ -34,7 +34,9 @@ process.exitCode = Number(process.env.ABI_EXIT || 0);
 `);
   const write = (file, body) => fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
   write(path.join(bin, "node"), `
-if [ "$1" = -e ]; then
+if [ "$1" = -e ] && [ "$3" = npm ]; then
+  exec "$TEST_NODE" "$@"
+elif [ "$1" = -e ]; then
   printf 'node:canonical-paths\\n' >>"$TEST_LOG"
   if [ -n "$REALPATH_EXIT" ]; then exit "$REALPATH_EXIT"; fi
 else
@@ -47,7 +49,9 @@ case "$*" in
   --version) printf '%s\n' "$TEST_NPM_VERSION" ;;
   'install -g @openrig/cli')
     if [ "$SKIP_POSTINSTALL" = 1 ]; then printf 'npm warn install-scripts postinstall skipped\n' >&2; fi
-    printf 'npm native output\n'; printf 'npm native error\n' >&2; exit "\${INSTALL_EXIT:-0}" ;;
+    printf 'npm native output\n'; printf 'npm native error\n' >&2
+    if [ -n "$NPM_ERROR" ]; then printf '%s\n' "$NPM_ERROR" >&2; fi
+    exit "\${INSTALL_EXIT:-0}" ;;
   'prefix -g') printf '%s\n' "$TEST_PREFIX"; exit "\${PREFIX_EXIT:-0}" ;;
   'root -g') printf '%s\n' "$TEST_MODULES"; exit "\${ROOT_EXIT:-0}" ;;
   *) exit 90 ;;
@@ -58,8 +62,8 @@ printf 'installed:%s\n' "$*" >>"$TEST_LOG"
 # Any available stdin would be an implicit answer or unconsumed script bytes.
 if read -r answer; then printf 'unexpected stdin\n' >&2; exit 92; fi
 case "$*" in
-  'setup --dry-run') printf 'setup preview\n'; exit "\${PREVIEW_EXIT:-0}" ;;
-  setup) printf 'setup native output\n'; printf 'setup native error\n' >&2
+  'setup --dry-run'|'setup --dry-run --providers '* ) printf 'setup preview\n'; exit "\${PREVIEW_EXIT:-0}" ;;
+  setup|'setup --providers '*) printf 'setup native output\n'; printf 'setup native error\n' >&2
     printf 'Next steps: choose providers, then rig up\n'; exit "\${SETUP_EXIT:-0}" ;;
   *) exit 93 ;;
 esac`);
@@ -290,4 +294,130 @@ for (const samePath of [true, false]) test(`failed canonical lookup keeps the st
   assert.equal(r.stdout.includes("PATH check: installed rig is available"), samePath);
   assert.equal(f.calls().includes("node:canonical-paths"), !samePath);
   assert.ok(!r.stderr.includes("canonical"));
+});
+
+for (const provider of ["claude", "codex", "both", "claude,codex"]) test(`provider choice ${provider} reaches preview and setup unchanged`, t => {
+  const f = fixture(t);
+  const r = f.run("--providers", provider);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(f.calls().filter(c => c.startsWith("installed:")), [
+    `installed:setup --dry-run --providers ${provider}`, `installed:setup --providers ${provider}`,
+  ]);
+  assert.ok(r.stdout.includes(`Selected providers: ${provider}`), r.stdout);
+});
+
+for (const args of [["--dry-run", "--providers", "claude"], ["--providers", "codex", "--dry-run"]]) test(`provider preview without tools: ${args.join(" ")}`, t => {
+  const f = fixture(t);
+  f.env.PATH = path.join(f.dir, "absent");
+  const r = f.run(...args);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--providers '(claude|codex)'/);
+  assert.ok(!r.stdout.includes("Checks both Claude Code and Codex"));
+  assert.deepEqual(f.calls(), []);
+});
+
+for (const args of [["--providers"], ["--providers", ""], ["--providers", "--dry-run"], ["--unknown"]]) test(`invalid installer arguments stop before commands: ${JSON.stringify(args)}`, t => {
+  const f = fixture(t);
+  const r = f.run(...args);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /Usage:/);
+  assert.deepEqual(f.calls(), []);
+});
+
+test("chosen-provider setup failure keeps its status, output and retry choice", t => {
+  const f = fixture(t, { SETUP_EXIT: "43" });
+  const r = f.run("--providers", "claude");
+  assert.equal(r.status, 43, r.stderr);
+  assert.match(r.stderr, /setup native error/);
+  assert.match(r.stderr, /SETUP NOT COMPLETE \(exit 43\)/);
+  assert.match(r.stderr, /rig setup --providers 'claude'/);
+});
+
+for (const code of ["npm error code EACCES", "npm ERR! code EACCES"]) test(`global-path npm permission error conditions the existing Node remedy: ${code}`, t => {
+  const f = fixture(t, { INSTALL_EXIT: "243" });
+  const failedPath = path.join(f.prefix, "lib/node_modules/@openrig");
+  f.env.NPM_ERROR = `${code}\nnpm error path ${failedPath}`;
+  const r = f.run();
+  assert.equal(r.status, 243, r.stderr);
+  assert.match(r.stdout, /npm native output/);
+  assert.ok(r.stderr.includes(code), r.stderr);
+  assert.ok(r.stderr.includes(failedPath), r.stderr);
+  assert.match(r.stderr, /npm reported a permission error \(EACCES\)/);
+  assert.match(r.stderr, /Only if the failed path is inside npm.s global prefix/);
+  assert.ok(!r.stderr.includes("npm could not write to its global install location"));
+  assert.match(r.stderr, /user-owned Node\/npm.*nvm/);
+  assert.match(r.stderr, /getting-started\.md#before-you-start/);
+  assert.ok(!/sudo|chown|another user owns/.test(r.stderr));
+  assert.ok(!f.calls().some(c => c.startsWith("installed:")));
+});
+
+test("cache-path EACCES preserves npm error and status without diagnosing the global prefix", t => {
+  const f = fixture(t, { INSTALL_EXIT: "243" });
+  const failedPath = path.join(f.dir, ".npm/_cacache/tmp/entry");
+  f.env.NPM_ERROR = `npm error code EACCES\nnpm error syscall open\nnpm error path ${failedPath}`;
+  const r = f.run();
+  assert.equal(r.status, 243, r.stderr);
+  assert.ok(r.stderr.includes(f.env.NPM_ERROR), r.stderr);
+  assert.match(r.stdout, /npm native output/);
+  assert.match(r.stderr, /npm reported a permission error \(EACCES\)/);
+  assert.ok(!r.stderr.includes("npm could not write to its global install location"), r.stderr);
+  assert.match(r.stderr, /Only if the failed path is inside npm.s global prefix/);
+  assert.match(r.stderr, /For a cache path or another location, follow npm.s error for that path/);
+  assert.ok(!/sudo|chown|another user owns/.test(r.stderr));
+  assert.ok(!f.calls().some(c => c.startsWith("installed:")));
+});
+
+for (const [exit, error] of [["0", "npm error code EACCES"], ["1", "npm error code ENETUNREACH"], ["1", "EACCES mentioned in a package message"]]) test(`no permission diagnosis without a failed npm EACCES: ${exit}/${error}`, t => {
+  const f = fixture(t, { INSTALL_EXIT: exit, NPM_ERROR: error });
+  const r = f.run();
+  assert.equal(r.status, Number(exit), r.stderr);
+  assert.ok(!r.stderr.includes("user-owned Node/npm"), r.stderr);
+});
+
+test("npm EACCES split across writes without a final newline keeps native output and advice", t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.bin, "npm"), `#!${process.execPath}
+
+if (process.argv.includes("--version")) console.log("10.9.9");
+else {
+  process.stdout.write("live npm output\\n");
+  process.stderr.write("npm error code EAC");
+  setTimeout(() => process.stderr.write("CES", () => { process.exitCode = 243; }), 15);
+}
+`, { mode: 0o755 });
+  const r = f.run();
+  assert.equal(r.status, 243, r.stderr);
+  assert.match(r.stdout, /live npm output/);
+  assert.match(r.stderr, /npm error code EACCES/);
+  assert.match(r.stderr, /user-owned Node\/npm/);
+});
+
+for (const provider of ["claude, codex", "claude,'codex"]) {
+  test("provider preview is a copyable command with one provider argument: " + provider, t => {
+    const f = fixture(t); f.env.PATH = path.join(f.dir, "absent");
+    const r = f.run("--dry-run", "--providers", provider);
+    assert.equal(r.status, 0, r.stderr);
+    for (const step of ["3/4", "4/4"]) {
+      const line = r.stdout.split("\n").find(line => line.includes("[" + step + "]"));
+      const command = line.slice(line.indexOf("rig setup"));
+      const replay = spawnSync("/bin/sh", ["-c", 'rig() { printf "%s\\0" "$@"; }\n' + command], { encoding: "utf8" });
+      assert.equal(replay.status, 0, replay.stderr);
+      assert.deepEqual(replay.stdout.split("\0").slice(0, -1),
+        ["setup", ...(step === "3/4" ? ["--dry-run"] : []), "--providers", provider]);
+    }
+    assert.deepEqual(f.calls(), []);
+  });
+}
+test("setup failure prints a copyable space-containing provider choice", t => {
+  const provider = "claude, codex";
+  const f = fixture(t, { SETUP_EXIT: "43" });
+  const r = f.run("--providers", provider);
+  assert.equal(r.status, 43, r.stderr);
+  const command = r.stderr.match(/Fix those, then run (rig setup[^\n]+) again;/)[1];
+  const replay = spawnSync("/bin/sh", ["-c", 'rig() { printf "%s\\0" "$@"; }\n' + command], { encoding: "utf8" });
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.deepEqual(replay.stdout.split("\0").slice(0, -1), ["setup", "--providers", provider]);
+  assert.deepEqual(f.calls().filter(c => c.startsWith("installed:")), [
+    "installed:setup --dry-run --providers " + provider, "installed:setup --providers " + provider,
+  ]);
 });
