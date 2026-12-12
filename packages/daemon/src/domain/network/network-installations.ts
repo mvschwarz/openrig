@@ -10,6 +10,7 @@ import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
@@ -711,7 +712,10 @@ export class NetworkInstallationStore {
       if (answer.status === 409 && error === "drop_failed") {
         throw new NetworkBindingError("account_busy", "The account was changing this installation's participants at the same time. Try again.", 503);
       }
-      if (answer.status === 409) throw new NetworkBindingError(error ?? "name_taken", "Another connection to the account already uses that name. Choose another.", 409);
+      if (answer.status === 409) {
+        const message = error === "name_taken" ? refusalMessage(answer.body) : null;
+        throw new NetworkBindingError(error ?? "name_taken", message ?? "Another connection to the account already uses that name. Choose another.", 409);
+      }
       if (answer.status === 401) throw new NetworkBindingError(error ?? "not_enrolled", `The account doesn't recognize this installation any more. ${repair}`, 401);
       if (answer.status === 400) throw new NetworkBindingError(error ?? "bad_names", "The account refused the participant names.", 400);
       throw new NetworkBindingError("account_unavailable", `The account couldn't answer (${answer.status}). Try again.`, 503);
@@ -779,6 +783,16 @@ export class NetworkInstallationStore {
 function errorCode(body: unknown): string | null {
   const error = (body as { error?: unknown } | null)?.error;
   return typeof error === "string" && /^[a-z][a-z0-9_]*$/.test(error) ? error : null;
+}
+
+/** Account advice is plain display text, not a serialized error body or terminal formatting. */
+function refusalMessage(body: unknown): string | null {
+  const message = (body as { message?: unknown } | null)?.message;
+  // Bound work before stripping terminal sequences from account-supplied text.
+  if (typeof message !== "string" || message.length > 4096) return null;
+  const text = stripVTControlCharacters(message).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  try { JSON.parse(text); return null; } catch { return text.slice(0, 400); }
 }
 
 /** The account's site: https, or plain http on the person's choice, with no credential in it. */
