@@ -1,6 +1,7 @@
 # OpenRig Start
 
-Run `rig whoami --json` first and again after compaction, restart, or restore.
+Make `rig whoami --json` your first command and repeat it after compaction, restart, or restore.
+If your role calls for a short introduction before tools, say it first.
 Use its live identity and session addresses. If it omits peers, rerun with `--all-peers`.
 A short or empty transcript can miss activity.
 
