@@ -133,7 +133,8 @@ So a daily duty at a time of day is built like this:
 Tell the person plainly what they're getting, including the day of the first real run: "It runs at 9:00 <zone> on
 weekdays, starting <day>. On Saturday and Sunday the reminder still comes and the service skips it." And its limits:
 - **Daylight-saving time:** the clock counts 24 hours, so after a change it lands an hour early or late. Re-start it at
-  9:00 with step 1, after stopping the old one (`rig watchdog stop <id>`).
+  9:00 with step 1, after stopping the old one (`rig watchdog stop <id>`) and closing a start row still waiting to fire
+  (`rig queue update <row-id> --state done --closure-reason canceled`), or that row registers a reminder at its old time.
 - **A machine that's off or asleep at 9:00:** the reminder comes when OpenRig runs again, and later ones keep that new time.
   When the owner finds the time has drifted, it tells the operator, who stops the drifted reminder
   (`rig watchdog stop <id>`) and re-starts the clock with step 1, aimed at the owner. The owner doesn't re-register its
@@ -146,6 +147,10 @@ package's `daemon/docs/reference/` folder.
 Work lists the service under its project, with its open items, what's stuck and what needs the person. It doesn't show a
 schedule. Say where the schedule lives instead: "It runs at 9:00 <zone> on weekdays; that schedule is in the service's
 runbook and its reminder, not in Work." Don't promise a Work version that shows it.
+
+OpenRig's built-in web UI (not Studio) fills a mission's Queue tab from its slices, so a service with no areas shows
+"NO QITEMS" there even when rows tagged to it are open. Don't read that as no open work:
+`rig queue list --mission <service>` lists them.
 
 ## Run it
 - **Intake:** claim a row that's the service's; hand one that isn't to its owner with one line. The receiver tags (see set-up step 7).
@@ -161,9 +166,10 @@ runbook and its reminder, not in Work." Don't promise a Work version that shows 
   `NOTES.md` ("took over <what> because <why>"), and one when it hands back.
 - **A new owner:** the old owner writes the handover in `NOTES.md` (duties, open rows, what it does unasked); the new owner
   takes over in one step (the `owner:` field changes, the old owner stops). The operator moves the clock, keeping its
-  time of day: stop the old reminder, then re-start it with set-up step 1, so step 2 registers it at 9:00 aimed at the
-  new owner (change `target.session` in `<service>-<duty>-reminder.yaml` first). If today's 9:00 has passed and today's
-  run didn't happen, the new owner does it now: the re-started clock covers the days after.
+  time of day: stop the old reminder and close a start row still waiting to fire (`rig queue update <row-id> --state done
+  --closure-reason canceled`), then re-start it with steps 1 and 2 of "A duty at a time of day", so it registers at 9:00
+  aimed at the new owner (change `target.session` in `<service>-<duty>-reminder.yaml` first). If today's 9:00 has passed
+  and today's run didn't happen, the new owner does it now: the re-started clock covers the days after.
 - **Retire:** stop its reminders, close a clock row still waiting to start one
   (`rig queue update <row-id> --state done --closure-reason canceled`, which stops its wake too), set `status: retired`,
   keep the folder.
