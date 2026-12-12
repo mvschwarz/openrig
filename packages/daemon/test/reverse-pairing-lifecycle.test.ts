@@ -3,13 +3,17 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { HomeDialer } from "../src/domain/hosts/home-dialer.js";
+import { HomeDialer, LINK_ATTEMPT_UNSPENT, NO_OPERATOR_TOKEN_TO_LINK } from "../src/domain/hosts/home-dialer.js";
 import { ReverseAttempts, type AttemptDialResult } from "../src/domain/hosts/reverse-attempt.js";
 import { runReverseChannelDialer, type ReverseChannelHub } from "../src/domain/hosts/reverse-channel.js";
 import { addHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 import { loadHostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { resolveBearer } from "../src/domain/hosts/remote-daemon-http.js";
 import { hostsRoutes } from "../src/routes/hosts.js";
+import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
+
+const person = { entityId: "ada", address: "ada@external", class: "human" } as HumanFragment;
+const onePerson = (): LoadResult => ({ ok: true, entities: [person] });
 
 const homes: string[] = [];
 const home = () => { const d = mkdtempSync(join(tmpdir(), "reverse-lifecycle-")); homes.push(d); return d; };
@@ -79,7 +83,7 @@ describe("reverse pairing lifecycle boundaries", () => {
   });
   it("invalid link input is reported by the HTTP route rather than accepted silently", async () => {
     const dir = home(); const d = new HomeDialer({ home: () => dir, token: "local-test-operator", localUrl: () => "http://127.0.0.1:1" });
-    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: "owner", homeDialer: d }));
+    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: "owner", homeDialer: d, humanRegistry: onePerson }));
     const r = await app.request("/api/hosts/dial-home", { method: "POST", headers: { authorization: "Bearer owner", "content-type": "application/json" }, body: JSON.stringify({ homeUrl: "invalid", attempt: "bad" }) });
     expect(r.status).toBe(400); expect((await r.json()).error).toBe("bad_link");
   });
@@ -91,9 +95,70 @@ describe("reverse pairing lifecycle boundaries", () => {
   it("a daemon without an operator token is told so before anything dials", async () => {
     const dir = home(); let dialed = false;
     const d = new HomeDialer({ home: () => dir, token: null, localUrl: () => "http://127.0.0.1:1", attemptDial: async () => { dialed = true; return { outcome: "approved" }; } });
-    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: "owner", homeDialer: d }));
+    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: "owner", homeDialer: d, humanRegistry: onePerson }));
     const r = await app.request("/api/hosts/dial-home", { method: "POST", headers: { authorization: "Bearer owner", "content-type": "application/json" }, body: JSON.stringify({ homeUrl: "https://home.example", attempt: "A".repeat(22) }) });
     expect(r.status).toBe(400); expect(JSON.stringify(await r.json())).toContain("without an operator token"); expect(dialed).toBe(false);
+  });
+});
+
+// A link's setup is checked before it dials: a pair request this machine refuses at the dial uses up the home's one-use attempt, so
+// a missing operator token or person is said first, all of it at once, and the attempt stays usable for the same command.
+describe("a link's setup is checked before anything dials", () => {
+  const ATTEMPT = "A".repeat(22);
+  function machine(bearerToken: string | null, registry: () => LoadResult) {
+    const dir = home(); const dials: string[] = [];
+    const d = new HomeDialer({ home: () => dir, token: bearerToken, localUrl: () => "http://127.0.0.1:1",
+      attemptDial: async (o) => { dials.push(o.attempt); return { outcome: "approved", hostId: "office" }; }, dial: vi.fn(async () => {}) });
+    const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken, homeDialer: d, humanRegistry: registry }));
+    const link = () => app.request("/api/hosts/dial-home", { method: "POST", headers: { "content-type": "application/json", ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}) },
+      body: JSON.stringify({ homeUrl: "https://home.example", attempt: ATTEMPT }) });
+    const setup = async () => ((await (await app.request("/api/hosts/dial-home")).json()) as { setup: Record<string, unknown> }).setup;
+    return { link, setup, dials };
+  }
+  const nobody = (): LoadResult => ({ ok: false, error: "no person", noHumans: true } as LoadResult);
+
+  it("a default start with nobody registered: the token's whole fix and the person's, in one refusal, and nothing dials", async () => {
+    const m = machine(null, nobody);
+    expect(await m.setup()).toMatchObject({ operatorToken: "absent", tokenRemedy: NO_OPERATOR_TOKEN_TO_LINK, approver: { error: "pair_human_required" }, unspent: LINK_ATTEMPT_UNSPENT });
+    const r = await m.link();
+    expect(r.status).toBe(409);
+    const j = await r.json() as { error: string; steps: string[]; message: string };
+    expect(j.error).toBe("link_setup_needed");
+    expect(j.steps).toHaveLength(2);
+    expect(j.steps[0]).toBe(NO_OPERATOR_TOKEN_TO_LINK);
+    expect(j.steps[1]).toContain("No person is registered on this machine");
+    expect(j.steps[1]).toContain("Register one here: rig gateway human add");
+    expect(j.steps[1]).not.toContain("target");
+    expect(j.steps[1]).not.toContain("No approval row was created");
+    expect(j.message).toContain(LINK_ATTEMPT_UNSPENT);
+    expect(m.dials).toEqual([]);
+  });
+
+  it("the token's fix names both OpenRig's start and the terminal that links", () => {
+    expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("export OPENRIG_AUTH_BEARER_TOKEN=");
+    expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("rig daemon stop, then rig start");
+    expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("the terminal that links and approves needs the same one");
+    expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("systemd or launchd");
+  });
+
+  it("with a token and several people but no default: that fix alone, and nothing dials", async () => {
+    const two = (): LoadResult => ({ ok: true, entities: [person, { ...person, entityId: "bo", address: "bo@external" }] });
+    const m = machine("local-operator", two);
+    expect(await m.setup()).toMatchObject({ operatorToken: "configured", approver: { error: "pair_human_required" } });
+    expect(await m.setup()).not.toHaveProperty("tokenRemedy");
+    const r = await m.link();
+    expect(r.status).toBe(409);
+    const j = await r.json() as { steps: string[] };
+    expect(j.steps).toEqual([expect.stringContaining("rig gateway default")]);
+    expect(m.dials).toEqual([]);
+  });
+
+  it("with a token and a person, the link dials as before", async () => {
+    const m = machine("local-operator", onePerson);
+    expect(await m.setup()).toMatchObject({ operatorToken: "configured", approver: null });
+    const r = await m.link();
+    expect(r.status).toBe(202);
+    await vi.waitFor(() => expect(m.dials).toEqual([ATTEMPT]));
   });
 });
 

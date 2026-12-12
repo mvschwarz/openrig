@@ -96,6 +96,11 @@ export interface DoctorDeps {
  *  instance's). Null when the daemon can't be read: the caller says so and goes on. The listing is read unfiltered: once
  *  an edit ends pull delivery, a listing `--for` that entry answers pull_receiver_unknown. */
 const PAGE_LIMIT = 1000;
+
+/** dial-home's word when OpenRig here checks an operator token and the terminal didn't present the one it started with. */
+const DIAL_HOME_TERMINAL_TOKEN = "OpenRig on this machine checks an operator token (OPENRIG_AUTH_BEARER_TOKEN), and this terminal didn't present "
+  + "the one OpenRig started with. Run the link command from a terminal that has it (export OPENRIG_AUTH_BEARER_TOKEN=<that token>), or add "
+  + "--bearer <that token>. Approving the link's code here (rig host approve) needs it too.";
 export async function stagedRowsFromDaemon(receiver: string, client?: Pick<DaemonClient, "isLocalInstance" | "get">): Promise<number | null> {
   try {
     // Built here, so a config the client can't read leaves the count unknown, not the applied edit unreported.
@@ -1206,7 +1211,7 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
     .option("--json", "JSON output")
     .action(async (homeUrl: string | undefined, opts: { attempt?: string; status?: boolean; remove?: boolean; bearer?: string; json?: boolean; headersFile?: string }) => {
       type State = { state: string; homeUrl?: string; hostId?: string; code?: string | null; since?: string; nextDialAt?: string; at?: string;
-        lastLink?: { outcome: string; at: string; attempt?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
+        lastLink?: { outcome: string; at: string; attempt?: string; why?: string }; config?: { homeUrl: string; hostId: string } | null; error?: string; message?: string; removed?: boolean; bufferedBytes?: number; reason?: string; attempt?: string };
       const client = new DaemonClient();
       const say = (st: State): string => {
         switch (st.state) {
@@ -1241,9 +1246,28 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
         const headersFile = opts.headersFile !== undefined ? opts.headersFile.trim() : undefined;
         if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) { console.error(`--headers-file needs an absolute path (got '${opts.headersFile}')`); process.exitCode = 1; return; }
         if (headersFile && headersFileOpenToOthers(headersFile)) console.error(`warning: ${headersFile} can be read by other users of this machine (chmod 600 ${headersFile})`);
+        // Everything linking needs on this machine, said together before anything is sent: the home's attempt is used up by a dial
+        // whose pairing is refused here, and it stays usable until then. A daemon too old to say (no setup) is linked as before.
+        const auth = operatorAuthHeaders(opts.bearer);
+        type Setup = { operatorToken?: string; tokenRemedy?: string; approver?: { message?: string } | null; unspent?: string };
+        const before = await client.get<State & { setup?: Setup }>("/api/hosts/dial-home");
+        const setup = before.status === 200 ? before.data?.setup : undefined;
+        const unspent = setup?.unspent ?? "Nothing was sent to the home; the link command stays usable until it expires (10 minutes after the home made it).";
+        if (setup) {
+          const steps = [
+            ...(setup.operatorToken === "absent" ? [setup.tokenRemedy ?? "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN); start it with one."]
+              : Object.keys(auth).length === 0 ? [DIAL_HOME_TERMINAL_TOKEN] : []),
+            ...(setup.approver?.message ? [setup.approver.message.replace(/ No approval row was created\.$/, "")] : []),
+          ];
+          if (steps.length) {
+            console.error(steps.length === 1 ? steps[0] : `Before this machine can link, ${steps.length} things on it:\n${steps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`);
+            console.error(unspent);
+            process.exitCode = 1; return;
+          }
+        }
         // The attempt identifies this link; client and daemon clocks need not agree.
-        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim(), ...(headersFile ? { headersFile } : {}) }, { headers: operatorAuthHeaders(opts.bearer) });
-        if (started.status === 401) { console.error("Operator authentication failed (HTTP 401). Use this daemon's operator bearer token via OPENRIG_AUTH_BEARER_TOKEN or --bearer <token>."); process.exitCode = 1; return; }
+        const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim(), ...(headersFile ? { headersFile } : {}) }, { headers: auth });
+        if (started.status === 401) { console.error(DIAL_HOME_TERMINAL_TOKEN); console.error(unspent); process.exitCode = 1; return; }
         if (started.status !== 202) { console.error(started.data?.message ?? started.data?.error ?? `HTTP ${started.status}`); process.exitCode = 1; return; }
         // Follow it to its end: the person approves the code on this machine; the attempt expires after 10 minutes.
         let shownCode: string | null = null;
@@ -1264,7 +1288,9 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
-              : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);
+              : st.lastLink?.attempt === opts.attempt.trim() && st.lastLink.why
+                ? `The link didn't complete (${outcome}): this machine refused the pairing. ${st.lastLink.why} Then make a new link command on the home machine: this one was used.`
+                : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);
             if (outcome !== "approved") process.exitCode = 1;
             return;
           }
