@@ -1,7 +1,22 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { queueRecoveryCommand, quoteQueueRecoveryValue } from "../src/queue-recovery-command.js";
 
 describe("queue recovery command on Windows PowerShell", () => {
+  it.runIf(process.platform === "win32")("passes the original id and endpoint to rig in PowerShell", () => {
+    const id = "team’s ‘task‚‛ 1";
+    const url = "http://localhost:7433/team’s";
+    const script = [
+      "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+      "function rig { ConvertTo-Json -Compress -InputObject (@($env:OPENRIG_URL) + $args) }",
+      queueRecoveryCommand(id, url),
+    ].join("\n");
+    const output = execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+    ], { encoding: "utf8", timeout: 15000 });
+    expect(JSON.parse(output)).toEqual([url, "queue", "show", id, "--full", "--json"]);
+  });
+
   it("doubles ASCII and curly single quotes so the value stays one single-quoted PowerShell string", () => {
     expect(quoteQueueRecoveryValue("it's", "win32")).toBe("'it''s'");
     expect(quoteQueueRecoveryValue("qitem’001", "win32")).toBe("'qitem’’001'");

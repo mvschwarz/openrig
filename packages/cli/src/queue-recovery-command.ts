@@ -1,8 +1,8 @@
+import { powershellQuote } from "@openrig/daemon/windows-launch";
 import { shellQuote } from "./cross-host-executor.js";
 
 export function quoteQueueRecoveryValue(value: string, platform: NodeJS.Platform = process.platform): string {
-  // PowerShell ends a single-quoted string at its curly single quotes too, so double those as well (#4710 uses the same set).
-  return platform === "win32" ? "'" + value.replace(/['‘’‚‛]/g, "$&$&") + "'" : shellQuote(value);
+  return platform === "win32" ? powershellQuote(value) : shellQuote(value);
 }
 
 /** A read-only reconciliation command for the operator's local shell. */
