@@ -65,14 +65,13 @@ describe("context samples belong to the continuing occupant", () => {
     const monitor = new ContextMonitor(db, store, undefined, { maybeAutoCompact, drainPendingPreparedCompact } as never,
       undefined, { appendContextSample } as never);
     await monitor.pollOnce();
-    if (hasPrevious) {
-      expect(maybeAutoCompact).toHaveBeenCalledWith(expect.objectContaining({ usedPercentage: 30, sessionId: "current-conversation" }));
-      expect(appendContextSample).not.toHaveBeenCalled(); // the fallback is not a new observation
-    } else {
-      expect(maybeAutoCompact).not.toHaveBeenCalled();
-      expect(appendContextSample).not.toHaveBeenCalled();
-      expect(drainPendingPreparedCompact).toHaveBeenCalledWith(expect.objectContaining({ sessionId: null }));
-    }
+    // A fallback is owned history, but a rejected poll cannot authorize fresh compaction.
+    expect(maybeAutoCompact).not.toHaveBeenCalled();
+    expect(appendContextSample).not.toHaveBeenCalled();
+    expect(drainPendingPreparedCompact).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: hasPrevious ? "current-conversation" : null,
+      lastUsedPercentage: null, conversationChangeOnly: true,
+    }));
     vi.restoreAllMocks();
   });
   it("does not trust a generation after the current registration failed to establish tenure", () => {

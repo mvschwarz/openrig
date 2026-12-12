@@ -278,7 +278,10 @@ describe("ContextMonitor", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["managed", "adopted"])("keeps the current %s conversation's prepared map after an unproven legacy writer", async (origin) => {
+  it.each([
+    ["managed", "unstamped"], ["adopted", "unstamped"],
+    ["managed", "foreign-generation"], ["adopted", "foreign-generation"],
+  ])("keeps the current %s conversation's prepared map after a rejected %s writer", async (origin, rejection) => {
     const { node, sessionName } = origin === "managed" ? seedClaudeNode() : { ...seedClaimedNode(), sessionName: "adopted-session" };
     if (origin === "managed") sessionRegistry.mintOccupantTenure(node.id, "handover", null, "managed-G2");
     db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("conversation-A", node.id);
@@ -289,7 +292,8 @@ describe("ContextMonitor", () => {
     await monitor.pollOnce();
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]?.[1]).toContain("OpenRig automatic compaction preparation is now required");
-    writeSidecar(sessionName, { ...usage, session_id: "conversation-B", occupant_generation: null });
+    writeSidecar(sessionName, { ...usage, session_id: "conversation-B",
+      occupant_generation: rejection === "unstamped" ? null : "retired-generation" });
     await monitor.pollOnce();
     expect(send).toHaveBeenCalledTimes(1);
     expect(store.getForNode(node.id, sessionName).sessionId).toBe("conversation-A");
@@ -334,19 +338,37 @@ describe("ContextMonitor", () => {
     expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
   });
 
-  it("uses the proven hook change when a third conversation leaves A's old sample retained", async () => {
+  it.each([
+    ["fresh", "unstamped"], ["stale", "unstamped"],
+    ["fresh", "foreign-generation"], ["stale", "foreign-generation"],
+  ])("uses the proven hook change with %s retained A after a rejected %s third conversation", async (freshness, rejection) => {
     const now = Date.parse("2026-10-02T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);
     const { node, sessionName } = seedClaudeNode();
     const { send } = await compactFreshSeat(sessionName, now);
     db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("conversation-B", node.id);
-    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
-      session_id: "unproven-C", occupant_generation: null });
+    if (freshness === "stale") vi.mocked(Date.now).mockReturnValue(now + 600_001);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(Date.now()).toISOString(),
+      session_id: "unproven-C", occupant_generation: rejection === "unstamped" ? null : "retired-generation" });
     await monitor.pollOnce();
-    expect(store.getForNode(node.id, sessionName).sessionId).toBe("sess-123");
+    expect(store.getForNode(node.id, sessionName)).toMatchObject({ sessionId: "sess-123", fresh: freshness === "fresh" });
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
     expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+  });
+
+  it.each(["fresh", "stale"])("keeps accepted %s sample precedence over an older hook for an owed restore", async (freshness) => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node, sessionName } = seedClaudeNode();
+    const { send } = await compactFreshSeat(sessionName, now);
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("older-hook", node.id);
+    if (freshness === "stale") vi.mocked(Date.now).mockReturnValue(now + 600_001);
+    await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName)).toMatchObject({ sessionId: "sess-123", fresh: freshness === "fresh" });
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2]?.[1]).toContain("OpenRig post-compaction turn boundary.");
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(true);
   });
 
   it("reports an owed restore with unknown identity, then resumes it from the owned hook record", async () => {

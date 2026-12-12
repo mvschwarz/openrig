@@ -113,25 +113,18 @@ export class ContextMonitor {
     for (const session of sessions) {
       if (!this.isCurrentSession(session, true)) continue;
       let observed: ContextUsage | null = null;
-      let rejectedConversationChange = false;
+      let sampleAccepted = false;
       const canReadContextUsage = session.runtime !== "codex" || !!session.resume_token;
       if (canReadContextUsage) {
         try {
           const sample = this.readContextUsage(session);
           observed = this.store.persist(session.node_id, sample);
-          const accepted = observed === sample;
-          // An unstamped different id does not prove that the live writer changed conversations. Hold this poll
-          // using the owned identity, without ending its map. A generation-owned or resume-recorded change reaches
-          // the normal conversation-change stop when its sample is accepted.
-          if (!accepted && session.runtime === "claude-code" && !sample.occupantGeneration?.trim()
-            && sample.sessionName === session.session_name && sample.sessionId && sample.sessionId !== observed.sessionId) {
-            rejectedConversationChange = true;
-          }
+          sampleAccepted = observed === sample;
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
           // (PM decision 1: piggyback, no parallel sampler). Known samples only:
           // unknown is a query-side judgment, never a stored zero (Option-A bar
           // + BR-2 absent-never-zero).
-          if (accepted && this.usageSamples && observed.availability === "known") {
+          if (sampleAccepted && this.usageSamples && observed.availability === "known") {
             try {
               this.usageSamples.appendContextSample(
                 {
@@ -160,7 +153,7 @@ export class ContextMonitor {
 
       // Usage observation cannot establish that native OMP resumed the requested conversation.
       if (session.runtime !== "pi" && session.runtime !== "omp-tui") await this.normalizeStartupStatus(session, pass);
-      await this.maybeAutoCompact(session, observed, rejectedConversationChange);
+      await this.maybeAutoCompact(session, observed, sampleAccepted);
     }
     this.drainProviderWindowSamples();
   }
@@ -191,12 +184,15 @@ export class ContextMonitor {
   private async maybeAutoCompact(
     session: EligibleSession,
     usage: ContextUsage | null,
-    rejectedConversationChange: boolean,
+    sampleAccepted: boolean,
   ): Promise<void> {
     if (!this.compactionEnforcer) return;
     try {
+      // A retained fallback is owned history, not this poll's observation. Any rejected writer leaves a prepared
+      // map cancellation-only and lets the validated current hook take precedence for an owed restore.
+      const rejectedObservation = usage !== null && !sampleAccepted;
       // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
-      const percentage = !rejectedConversationChange && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
+      const percentage = !rejectedObservation && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
       if (usage && usage.fresh && percentage != null) {
         await this.compactionEnforcer.maybeAutoCompact({
           nodeId: session.node_id,
@@ -216,7 +212,7 @@ export class ContextMonitor {
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
         lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
-        ...(rejectedConversationChange ? { conversationChangeOnly: true } : {}),
+        ...(rejectedObservation ? { conversationChangeOnly: true } : {}),
         isObservationCurrent: () => this.isCurrentSession(session),
       });
       if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;
@@ -227,7 +223,7 @@ export class ContextMonitor {
       const hookSessionId = contextSampleOwnership(this.db, session.node_id, hookIdentity, session.generation_uuid) === "current"
         ? session.resume_token : null;
       // On a rejected poll, the retained sample can predate a proven hook change.
-      const restoreSessionId = (rejectedConversationChange ? hookSessionId : null) ?? usage?.sessionId ?? hookSessionId;
+      const restoreSessionId = (rejectedObservation ? hookSessionId : null) ?? usage?.sessionId ?? hookSessionId;
       await this.compactionEnforcer.drainPendingPostCompactStage({
         sessionName: session.session_name,
         cwd: session.cwd,
