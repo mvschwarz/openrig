@@ -682,9 +682,12 @@ export class AgentActivityStore {
   private windowRows<T>(read: string, nodeId: string, sessionName: string | null, load: () => T[]): T[] {
     // Inside an open transaction a read can see rows a rollback takes back, and a later insert can reuse their seqs.
     if (this.db.inTransaction) return load();
-    const k = this.db.prepare(WINDOW_KEY_SQL).get(nodeId) as { n: number; lo: number | null; hi: number | null };
+    let k: { n: number; lo: number | null; hi: number | null };
+    // A key that can't be read proves nothing about a remembered window: read the window itself, and keep nothing.
+    try { k = this.db.prepare(WINDOW_KEY_SQL).get(nodeId) as typeof k; } catch { return load(); }
     const key = `${k.n}:${k.lo}:${k.hi}:${eventsRewriteCount()}`;
-    const slot = `${read}\u0000${nodeId}\u0000${sessionName ?? ""}`;
+    // No session filter and an empty one read differently, so they keep different slots.
+    const slot = `${read}\u0000${nodeId}\u0000${sessionName === null ? "*" : `=${sessionName}`}`;
     const memo = this.windowMemo.get(slot);
     if (memo && memo.key === key) return memo.rows as T[];
     const rows = load();

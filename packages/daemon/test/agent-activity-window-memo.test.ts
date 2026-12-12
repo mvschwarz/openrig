@@ -19,14 +19,17 @@ describe("AgentActivityStore window memo", () => {
   let db: Database.Database;
   let windowReads: number;
   let live: string | null;
+  let failKey: boolean;
 
   beforeEach(() => {
     db = createFullTestDb();
     windowReads = 0;
     live = "gen-1";
+    failKey = false;
     const prepare = db.prepare.bind(db);
     (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
       if (sql.includes("json_extract(payload, '$.activity.eventAt')")) windowReads++;
+      if (failKey && sql === WINDOW_KEY_SQL) throw new Error("key read failed");
       return prepare(sql);
     }) as typeof db.prepare;
   });
@@ -108,6 +111,34 @@ describe("AgentActivityStore window memo", () => {
     // The next record takes the rolled-back record's seq, so the window's count and ends match what was read inside.
     post("PermissionRequest", 2, "2026-04-24T11:59:30.000Z");
     expect(latest()).toMatchObject({ rawEvent: "PermissionRequest" });
+  });
+
+  it("reads the window fresh, and keeps nothing, when its key can't be read", () => {
+    const { node, sessionName, store, post, latest } = seed();
+    post("at_limit", 1, "2026-04-24T11:59:00.000Z");
+    const held = () => store.latestHeldUsageLimit({ nodeId: node.id, sessionName, runtime: "codex" });
+    expect(latest()).toMatchObject({ rawEvent: "at_limit" });
+    expect(held()).toMatchObject({ rawEvent: "at_limit" });
+    expect(windowReads).toBe(2);
+    // An unnoted change the key can't show: with the key unreadable, neither remembered window is reused.
+    db.prepare("UPDATE events SET payload = json_set(payload, '$.activity.rawEvent', 'Stop', '$.activity.state', 'idle') WHERE node_id = ?").run(node.id);
+    failKey = true;
+    expect(latest()).toMatchObject({ rawEvent: "Stop" });
+    expect(held()).toBeNull();
+    expect(windowReads).toBe(4);
+    expect(latest()).toMatchObject({ rawEvent: "Stop" });
+    expect(windowReads).toBe(5);
+  });
+
+  it("keeps a read without a session filter apart from one with an empty filter", () => {
+    const { node, store, post } = seed();
+    post("Stop", 1, "2026-04-24T11:59:00.000Z");
+    // No caller passes an empty filter today; the SQL reads null as "any session" and "" as a session named "".
+    const rows = (store as unknown as { windowRows: (read: string, nodeId: string, session: string | null, load: () => string[]) => string[] })
+      .windowRows.bind(store);
+    expect(rows("latest", node.id, null, () => ["any session"])).toEqual(["any session"]);
+    expect(rows("latest", node.id, "", () => ["empty session"])).toEqual(["empty session"]);
+    expect(rows("latest", node.id, null, () => ["read again"])).toEqual(["any session"]);
   });
 
   it("keys the window from the node's seq index alone", () => {
