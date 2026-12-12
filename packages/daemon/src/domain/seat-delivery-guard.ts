@@ -30,6 +30,7 @@ interface Lease {
   ownLeftover?: "recognized" | "submitted";
   /** A lifecycle lease at queue-only: each write is checked as draft-aware, without draft-aware's lifecycle refusal. */
   queueOnlyLifecycle?: boolean;
+  deliverNowOrNotAtAll?: boolean;
 }
 
 export class DeliveryGuardError extends Error {
@@ -154,6 +155,8 @@ export class SeatDeliveryGuard {
   private readonly humanEpochs = new Map<string, number>();
   /** A paste this guard kept from being submitted because it couldn't read the input, per node (#2429). */
   private readonly leftovers = new Map<string, { target: GuardTarget; humanEpoch: number; text: string; collapsedPaste: string | null }>();
+
+  forgetLeftover(nodeId: string): void { this.leftovers.delete(nodeId); }
   private inspectInput?: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>;
   /** When a writable tmux client of the seat last had activity (epoch ms, whole seconds); null when no writable client
    *  is attached; a rejection when that can't be known. */
@@ -340,19 +343,22 @@ export class SeatDeliveryGuard {
 
   /** fn must include lifecycle preflight, effects and last write. Retention callbacks
    * execute under this same lease, before any pane capture/paste/submit branch. */
-  operation<T>(name: string, fn: () => Promise<T>, held?: (target: GuardTarget) => Promise<T>, input?: AdmissionInput): Promise<T> {
-    return this.leased(name, fn, held, input, false);
+  operation<T>(name: string, fn: () => Promise<T>, held?: (target: GuardTarget) => Promise<T>, input?: AdmissionInput,
+    opts?: { deliverNowOrNotAtAll?: boolean }): Promise<T> {
+    return this.leased(name, fn, held, input, false, opts?.deliverNowOrNotAtAll);
   }
 
   /** `lifecycle`: the lease is lifecycle()'s own, for a writing lifecycle operation. */
   private async leased<T>(name: string, fn: () => Promise<T>, held: ((target: GuardTarget) => Promise<T>) | undefined,
-    input: AdmissionInput | undefined, lifecycle: boolean): Promise<T> {
+    input: AdmissionInput | undefined, lifecycle: boolean, deliverNowOrNotAtAll = false): Promise<T> {
     const bound = this.target(name);
     const inherited = this.scope.getStore()?.get(bound.nodeId);
     if (inherited?.active && inherited.target.nodeId === bound.nodeId) {
       this.checkInput(name);
       return fn();
     }
+    if (deliverNowOrNotAtAll && this.tails.has(bound.nodeId))
+      throw new DeliveryGuardError("delivery_in_progress", "Another operation holds this seat's input lease. This send would have to wait; no input was written or retained.");
     return this.serial(bound.nodeId, async () => {
       const current = this.target(name);
       if (!this.same(bound, current)) throw new DeliveryGuardError("guard_target_changed", "Input target changed while waiting; no input written.");
@@ -370,6 +376,7 @@ export class SeatDeliveryGuard {
       const queueOnlyLifecycle = lifecycle && !input && (config.desired.level === "queue-only" || config.effective.level === "queue-only")
         && config.desired.mode !== "draft-aware" && config.effective.mode !== "draft-aware";
       const lease: Lease = { target: bound, active: true, origin: "automatic", humanEpoch: this.humanEpochs.get(bound.nodeId) ?? 0,
+        deliverNowOrNotAtAll,
         // Explicit interaction keeps serialization/binding checks; its own last-paste reader replaces automatic draft retention.
         config: input?.override ? DEFAULT_GUARD : admittedByLevel || queueOnlyLifecycle ? { mode: "draft-aware", revision: config.desired.revision }
           : config.desired.mode === "draft-aware" ? config.desired : config.effective,
@@ -573,7 +580,7 @@ export class SeatDeliveryGuard {
     // Claude may still be redrawing this lease's own paste, or showing its paste hint: bounded re-reads before refusing
     // its Enter. Each read checks this lease again, so input from a person through OpenRig still ends the wait.
     let rereads = 0;
-    for (let waited = 0; submit && lease.staged && (!input || input.state === "unknown") && waited < OWN_PASTE_REREAD_LIMIT_MS; waited += OWN_INPUT_REREAD_MS) {
+    for (let waited = 0; !lease.deliverNowOrNotAtAll && submit && lease.staged && (!input || input.state === "unknown") && waited < OWN_PASTE_REREAD_LIMIT_MS; waited += OWN_INPUT_REREAD_MS) {
       await this.sleep(OWN_INPUT_REREAD_MS); input = await read(); rereads++;
     }
     if (!input || input.state === "unknown") {

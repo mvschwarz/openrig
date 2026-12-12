@@ -794,6 +794,12 @@ Success adds `identityContract:1` and `checkedIdentity`. Retained is not sent;
 If replacement is observed after paste, the result reports `inputPhase:"written"`
 and `sent:true`, with Enter refused. Inspect that input before deciding what to do.
 
+The optional boolean `deliverNowOrNotAtAll` defaults to false. Set it to true to deliver immediately or report
+not sent when delivery would have to wait, without saving the message or its expected-identity constraint
+for later delivery. Held seats, protected drafts, busy input leases, idle waits and queued native input still
+obey their input checks; this option never bypasses them. If input may already have happened before a later
+check refuses it, the result reports `inputPhase:"attempted"` or `"written"` and never retries that input.
+
 Malformed expectations return 400 (`invalid_expected_identity`). A different
 observed identity returns 409 (`expected_identity_mismatch`); a missing or
 unverified identity returns 409 (`expected_identity_unavailable`). Conflicting

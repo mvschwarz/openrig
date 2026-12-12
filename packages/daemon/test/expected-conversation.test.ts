@@ -11,7 +11,7 @@ import { SessionTransport } from "../src/domain/session-transport.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
@@ -39,7 +39,7 @@ function lstart(d: Date): string {
 }
 const cleanup: Array<() => unknown> = [];
 afterEach(() => { restoreProc(); vi.restoreAllMocks(); syncBuiltinESMExports(); for (const close of cleanup.splice(0).reverse()) close(); });
-function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = false, recipe = false) {
+function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = false, recipe = false, deliverOverDraft?: () => boolean) {
   const root = mkdtempSync(join(tmpdir(), "expected-conversation-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const repo = new RigRepository(db), rig = repo.createRig("expected"), node = repo.addNode(rig.id, "team.worker", { runtime });
@@ -69,6 +69,7 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
   vi.spyOn(tmux, "isPaneInMode").mockResolvedValue(false);
   vi.spyOn(tmux, "capturePaneContent").mockImplementation(async () => guarded ? frame().screen : "❯ ");
   vi.spyOn(tmux, "captureComposerSnapshot").mockImplementation(async () => frame());
+  if (deliverOverDraft) vi.spyOn(tmux, "getPaneCursorPosition").mockImplementation(async () => frame().cursor);
   const guard = guarded ? new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name)) : undefined;
   if (guard) tmux.deliveryGuard = guard;
   const rows = () => [{ pid: 10, ppid: 1, command: "zsh", startedAt: before }, { pid: 20, ppid: 10,
@@ -89,7 +90,7 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
     resolveOccupantGeneration: id => registry.currentOccupantTenure(id)?.generationUuid ?? null });
   let activities = activityStore();
   const createTransport = () => new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: tmux,
-    contextUsageStore: store, agentActivityStore: activities, ...(recipe ? { eventBus } : {}), listProcesses: async () => rows(), sleep: async () => {} } as never);
+    contextUsageStore: store, agentActivityStore: activities, ...(recipe ? { eventBus } : {}), deliverOverDraft, listProcesses: async () => rows(), sleep: async () => {} } as never);
   let transport = createTransport();
   const recoveryOwner = "team-owner@expected";
   const queue = recipe ? new QueueRepository(db, eventBus) : undefined;
@@ -107,7 +108,7 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
   if (recipe) { app.route("/api/queue", queueRoutes()); app.route("/api/events", eventsRoute); app.route("/api/rigs/:rigId/nodes", nodesRoutes); }
   const expected = { nodeId: node.id, sessionName, runtime, nativeId: A };
   const readUrl = () => `/api/sessions/${sessionName}/generation-record-expected?` + new URLSearchParams({ expectedNodeId: node.id, expectedRuntime: runtime, expectedNativeId: A, sinceBytes: "0" });
-  return { root, db, registry, node, tmux, guard, transport, app, expected, commands, store, records, readUrl, processes: rows, before, observedAt,
+  return { root, db, registry, node, tmux, guard, get transport() { return transport; }, app, expected, commands, store, records, readUrl, processes: rows, before, observedAt,
     rigId: rig.id, recoveryOwner, outbox, queue,
     motion: () => { motion = { paneId: "%1", isActiveWithinWindow: true, silenceWindowSeconds: 10, lastObservedAt: observedAt, lastActivityAt: observedAt }; },
     restartTransport: () => { activities = activityStore(); transport = createTransport(); },
@@ -119,7 +120,7 @@ function fixture(runtime: "claude-code" | "codex" = "claude-code", guarded = fal
       return { eventSeq: recorded.event.seq, occupantGeneration };
     },
     replace: () => { current = B; }, onLoad: (fn: () => void) => { afterLoad = fn; }, beforeKeys: (fn: () => void) => { beforeKeys = fn; },
-    onEnter: (fn: () => void) => { afterEnter = fn; } };
+    onEnter: (fn: () => void) => { afterEnter = fn; }, setComposer: (text: string) => { composer = text; } };
 }
 
 // Observe only the record fd, without counting unrelated module-loader reads.
@@ -628,15 +629,744 @@ it("legacy sends retain their ordinary behavior", async () => {
   expect(result.ok, JSON.stringify(result)).toBe(true); expect(f.commands.some(command => command.includes("paste-buffer"))).toBe(true);
 });
 
+describe("deliver now or not at all", () => {
+  function post(f: ReturnType<typeof fixture>, options: Record<string, unknown> = {}) {
+    return f.app.request("/api/transport/send-expected", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": f.expected.sessionName },
+      body: JSON.stringify({ session: f.expected.sessionName, text: "for original A", expectedIdentity: f.expected,
+        deliveryId: "deliver-now", deliverNowOrNotAtAll: true, ...options }) });
+  }
+  const pastes = (f: ReturnType<typeof fixture>) => f.commands.filter(command => command.includes("paste-buffer"));
+  const enters = (f: ReturnType<typeof fixture>) => f.commands.filter(command => command.includes("send-keys") && command.includes("Enter"));
+  function reoffer(f: ReturnType<typeof fixture>) {
+    const queue = new QueueRepository(f.db, new EventBus(f.db));
+    queue.attachOutbox(new OutboxHandler(f.db)); queue.attachTransport(f.transport);
+    return queue.deliverDraftHeldMessagesOnIdle(f.expected.sessionName, "idle");
+  }
+  const ownLeftover = (f: ReturnType<typeof fixture>) => (f.transport as unknown as {
+    ownLeftovers: Map<string, { text: string }>;
+  }).ownLeftovers.get(f.node.id);
+  async function leaveOrdinaryPaste(f: ReturnType<typeof fixture>) {
+    f.onEnter(() => { f.setComposer("for original A"); });
+    const response = await post(f, { deliveryId: "ordinary-first", deliverNowOrNotAtAll: false });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, submission: "unconfirmed" });
+    expect(ownLeftover(f)?.text).toBe("for original A");
+    f.onEnter(() => {});
+  }
+  async function submitOrdinaryPaste(f: ReturnType<typeof fixture>) {
+    expect(await f.transport.send(f.expected.sessionName, "", { submitOnly: true, expectedStagedText: "for original A" }))
+      .toMatchObject({ ok: true, submitOnly: true });
+    expect(ownLeftover(f)?.text).toBe("for original A");
+  }
 
-it("rejects a conditional runtime-switch send without retaining input and requires expectation on retry", async () => {
+  it.each([false, true])("delivers immediately with the option and leaves no held message (draft-aware: %s)", async draftAware => {
+    const f = fixture("claude-code", true);
+    if (draftAware) await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect draft");
+    const response = await post(f);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, checkedIdentity: f.expected });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(outbox.heldForNode(f.node.id).items).toEqual([]); expect(outbox.draftHeldSeats()).toEqual([]);
+    await reoffer(f);
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+  });
+
+  it.each([["hold", false], ["hold", true], ["draft-aware", false], ["draft-aware", true]] as const)("refuses a must-wait %s send without input, custody or a later re-offer (activity: %s)", async (mode, activity) => {
+    const f = fixture("claude-code", true);
+    await f.guard!.set(f.node.id, { mode }, "test", "protect input");
+    if (mode === "draft-aware") f.setComposer("person's draft");
+    const response = await post(f, activity ? { expectedActivity: f.report("StopFailure", 1, "server_error") } : {});
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached",
+      reason: mode === "hold" ? "typing_guard_enabled" : "draft_input_busy" });
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    expect(f.commands.some(command => command.includes("send-keys"))).toBe(false);
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")).toBeNull(); expect(outbox.expectedInput("deliver-now")).toBeUndefined();
+    expect(outbox.heldForNode(f.node.id).items).toEqual([]); expect(outbox.draftHeldSeats()).toEqual([]);
+    f.setComposer(""); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "release input");
+    f.restartTransport();
+    expect(await reoffer(f)).toBe("done");
+    expect(outbox.reopenHeld("deliver-now")).toBe(false);
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it.each([undefined, false])("keeps ordinary held sends when the option is %s", async deliverNowOrNotAtAll => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, true, "test", "hold input");
+    const response = await post(f, { deliverNowOrNotAtAll });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, sent: false, outcome: "retained", reason: "typing_guard_enabled" });
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("retained");
+    expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("waits behind an earlier held message without saving or coalescing this request", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliveryId: "earlier", deliverNowOrNotAtAll: false })).json()).toMatchObject({ outcome: "retained" });
+    f.setComposer("");
+    const response = await post(f);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, reason: "draft_held_behind_earlier" });
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")).toBeNull(); expect(outbox.getById("earlier")?.deliveryState).toBe("retained");
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    expect(await reoffer(f)).toBe("done");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    expect(outbox.getById("deliver-now")).toBeNull(); expect(outbox.getById("earlier")?.deliveryState).toBe("delivered");
+  });
+
+  it("refuses behind an earlier held message even at full quota, while ordinary sends still type", async () => {
+    const f = fixture("claude-code", true, true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliveryId: "earlier", deliverNowOrNotAtAll: false })).json()).toMatchObject({ outcome: "retained" });
+    const insert = f.db.prepare(`INSERT INTO outbox_entries (outbox_id,sender_session,destination_session,body,ts_dispatched,delivery_state,guard_binding)
+      VALUES (?,'filler@expected',?,'filler',?,'retained',?)`);
+    for (let i = 0; i < 99; i++) insert.run(`filler-${i}`, f.expected.sessionName, new Date().toISOString(), JSON.stringify({ nodeId: f.node.id }));
+    expect(f.outbox!.retentionUsage(f.node.id).count).toBe(100);
+    f.setComposer("");
+    const response = await post(f);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "draft_held_behind_earlier" });
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    expect(f.outbox!.getById("earlier")?.deliveryState).toBe("retained");
+    const ordinary = await f.transport.send(f.expected.sessionName, "ordinary at full quota", { actorSession: f.expected.sessionName });
+    expect(ordinary.ok).toBe(true); expect(ordinary.reason).not.toBe("draft_held_behind_earlier");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    expect(f.outbox!.getById("earlier")?.deliveryState).toBe("retained");
+  });
+
+  it("does not wait for a busy seat when waitForIdleMs is supplied", async () => {
+    const f = fixture("claude-code", true); f.report("UserPromptSubmit", 1);
+    const sleep = vi.spyOn(f.transport as never, "sleep" as never);
+    const response = await post(f, { waitForIdleMs: 60_000 });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, reason: "mid_work", attempts: 1, waitedMs: expect.any(Number) });
+    expect(sleep).not.toHaveBeenCalled();
+    expect(new OutboxHandler(f.db).getById("deliver-now")).toBeNull();
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("refuses an occupied input lease without queuing a later send", async () => {
+    const f = fixture("claude-code", true);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    const held = f.guard!.operation(f.expected.sessionName, async () => { entered(); await gate; });
+    await ready;
+    try {
+      const response = await post(f);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, sent: false, reason: "delivery_in_progress" });
+      expect(new OutboxHandler(f.db).getById("deliver-now")).toBeNull();
+    } finally { release(); await held; }
+    await reoffer(f);
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("an equivalent refused request leaves the active request's shared receipt pending", async () => {
+    const f = fixture("claude-code", true, true);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    const adapter = f.tmux as unknown as { run(argv: string[], legacy?: string, scope?: string): Promise<string> };
+    const run = adapter.run.bind(adapter);
+    vi.spyOn(adapter, "run").mockImplementation(async (argv, legacy, scope) => {
+      // paste-buffer runs inside guardedInput's lease, before the adapter releases it.
+      if (argv[1] === "paste-buffer") { entered(); await gate; }
+      return run(argv, legacy, scope);
+    });
+    const first = post(f);
+    await ready;
+    let second;
+    try {
+      const response = await post(f);
+      second = await response.json();
+      expect(response.status).toBe(409);
+      expect(second).toMatchObject({ ok: false, sent: false, reason: "delivery_in_progress" });
+      expect(f.outbox!.getById("deliver-now")).toMatchObject({ deliveryState: "pending" });
+      expect(second.inputPhase).toBe("not_reached");
+    } finally { release(); await first; }
+    const firstResponse = await first;
+    expect(firstResponse.status).toBe(200);
+    expect(await firstResponse.json()).toMatchObject({ ok: true, checkedIdentity: f.expected });
+    expect(f.outbox!.getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(second).toMatchObject({ reason: "delivery_in_progress" });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+  });
+
+  it.each([["new", "creator first"], ["new", "non-creator first"], ["pre-existing", "creator first"], ["pre-existing", "non-creator first"]] as const)("keeps only pre-existing shared receipts when both requests refuse before input (%s, %s)", async (record, order) => {
+    const f = fixture("claude-code", true, true);
+    if (record === "pre-existing") f.outbox!.bindExpectedIdentity({ outboxId: "deliver-now", senderSession: f.expected.sessionName,
+      destinationSession: f.expected.sessionName, body: "for original A" }, f.expected);
+    await f.guard!.set(f.node.id, { mode: "hold" }, "test", "protect input");
+    const gates = Array.from({ length: 2 }, () => {
+      let release!: () => void, entered!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+      return { release, entered, gate, ready };
+    });
+    // Each request has bound its receipt before starting native identity resolution. Pause its first pane read so
+    // both attempts share that record, then let the real transport and hold policy refuse them in either order.
+    for (const gate of gates) vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => {
+      gate.entered(); await gate.gate; return 10;
+    });
+    const first = post(f); await gates[0].ready;
+    const second = post(f); await gates[1].ready;
+    const requests = [first, second], finishesFirst = order === "creator first" ? 0 : 1;
+    try {
+      expect(f.outbox!.getById("deliver-now")).toMatchObject({ body: "for original A", deliveryState: "pending" });
+      expect(f.outbox!.expectedIdentity("deliver-now")).toEqual(f.expected);
+      gates[finishesFirst].release();
+      const response = await requests[finishesFirst];
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "typing_guard_enabled" });
+      expect(f.outbox!.getById("deliver-now")?.deliveryState).toBe("pending");
+      gates[1 - finishesFirst].release();
+      const last = await requests[1 - finishesFirst];
+      expect(last.status).toBe(409);
+      expect(await last.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "typing_guard_enabled" });
+      if (record === "new") {
+        expect(f.outbox!.getById("deliver-now")).toBeNull();
+        expect(f.outbox!.expectedInput("deliver-now")).toBeUndefined();
+        expect(f.outbox!.listForSender(f.expected.sessionName)).toEqual([]);
+      } else {
+        expect(f.outbox!.getById("deliver-now")).toMatchObject({ body: "for original A", deliveryState: "failed" });
+        expect(f.outbox!.expectedIdentity("deliver-now")).toEqual(f.expected);
+      }
+      expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    } finally { for (const gate of gates) gate.release(); await Promise.all(requests); }
+  });
+
+  it("does not queue native input or fall back to typing", async () => {
+    const f = fixture("claude-code", true); new RigRepository(f.db).setNodeInputRoute(f.node.id, "native");
+    const response = await post(f);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "native_input_pending" });
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")).toBeNull(); expect(outbox.runnerReceipt("deliver-now")).toBeNull();
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it.each([undefined, 10_000])("keeps an unknown paste outcome uncertain (idle wait: %s)", async waitForIdleMs => {
+    const f = fixture("claude-code", true); f.report("Stop", 1);
+    vi.spyOn(f.tmux, "sendText").mockResolvedValueOnce({ ok: false, code: "unknown", message: "paste reply lost" });
+    const response = await post(f, { waitForIdleMs });
+    expect(response.status).toBe(502);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, inputPhase: "attempted", error: expect.stringContaining("paste outcome") });
+    expect(body.sent).not.toBe(false);
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("indeterminate");
+    expect(outbox.heldForNode(f.node.id).items).toEqual([]);
+    expect(enters(f)).toHaveLength(0);
+  });
+
+  it("never retries Enter or remembers the paste for a later automatic submission", async () => {
+    const f = fixture("claude-code", true, true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.onEnter(() => { f.setComposer("for original A"); });
+    const response = await post(f);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, submission: "unconfirmed", warning: expect.stringContaining("single Enter") });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    await reoffer(f);
+    await f.transport.send(f.expected.sessionName, "later request", { expectedIdentity: f.expected });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+  });
+
+  it("invalidates an older ordinary leftover when an identical opted-in paste loses its Enter", async () => {
+    const f = fixture("claude-code", true, true, () => true);
+    await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.beforeKeys(() => { vi.mocked(f.tmux.captureComposerSnapshot).mockRejectedValue(new Error("unreadable")); });
+    await post(f, { deliveryId: "ordinary-first", deliverNowOrNotAtAll: false });
+    f.beforeKeys(() => {});
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async () => ({ screen: ["Ready", "────────────────────", "❯ for original A", "────────────────────", "? for shortcuts", ""].join("\n"), cursor: { x: 16, y: 2, width: 240, height: 60 }, inMode: false }));
+    const guardLeftovers = (f.guard as unknown as { leftovers: Map<string, unknown> }).leftovers;
+    expect(guardLeftovers.has(f.node.id)).toBe(true);
+    await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
+    await f.transport.send(f.expected.sessionName, "", { submitOnly: true, expectedStagedText: "for original A" });
+    f.setComposer("");
+    f.onEnter(() => { f.setComposer("for original A"); });
+    const response = await post(f);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, submission: "unconfirmed" });
+    expect(pastes(f)).toHaveLength(2);
+    expect(guardLeftovers.has(f.node.id)).toBe(false);
+    await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input again");
+    const before = enters(f).length;
+    f.onEnter(() => {});
+    const later = await f.transport.send(f.expected.sessionName, "later request", { expectedIdentity: f.expected });
+    expect(later.ownPasteSubmitted).toBeUndefined();
+    expect(enters(f)).toHaveLength(before);
+    expect(pastes(f)).toHaveLength(2);
+    expect(ownLeftover(f)).toBeUndefined();
+  });
+
+  it.each(["throw", "failed result"] as const)("invalidates an older ordinary leftover after an opted-in partial paste (%s)", async failure => {
+    const f = fixture("claude-code", true, true, () => true);
+    await leaveOrdinaryPaste(f); await submitOrdinaryPaste(f);
+    vi.spyOn(f.tmux, "sendText").mockImplementationOnce(async (_target, text) => {
+      f.setComposer(text);
+      if (failure === "throw") throw new Error("paste reply lost after writing");
+      return { ok: false, code: "unknown", message: "paste reply lost after writing" };
+    });
+    const before = enters(f).length;
+    const response = await post(f);
+    expect(response.status).toBe(failure === "throw" ? 409 : 502);
+    expect(await response.json()).toMatchObject({ ok: false, inputPhase: "attempted" });
+    expect(enters(f)).toHaveLength(before);
+    const leftover = ownLeftover(f);
+    const later = await f.transport.send(f.expected.sessionName, "later request", { expectedIdentity: f.expected });
+    expect(later.ok).toBe(true); expect(later.ownPasteSubmitted).toBeUndefined();
+    expect(enters(f)).toHaveLength(before + 1);
+    expect(leftover).toBeUndefined();
+  });
+
+  it.each(["throw", "unknown result"] as const)("does not recover an opted-in partial paste matching an older ordinary prefix (%s)", async failure => {
+    const f = fixture("claude-code", true, true, () => true);
+    await leaveOrdinaryPaste(f); await submitOrdinaryPaste(f);
+    const requested = "for original A plus suffix";
+    vi.spyOn(f.tmux, "sendText").mockImplementationOnce(async (_target, text) => {
+      expect(text).toBe(requested);
+      f.setComposer("for original A");
+      if (failure === "throw") throw new Error("paste reply lost after writing a prefix");
+      return { ok: false, code: "unknown", message: "paste reply lost after writing a prefix" };
+    });
+    const before = enters(f).length;
+    const response = await post(f, { text: requested });
+    expect(response.status).toBe(failure === "throw" ? 409 : 502);
+    expect(await response.json()).toMatchObject({ ok: false, inputPhase: "attempted" });
+    expect(enters(f)).toHaveLength(before);
+    const later = await f.transport.send(f.expected.sessionName, "later request", { expectedIdentity: f.expected });
+    expect(later.ok).toBe(true); expect(later.ownPasteSubmitted).toBeUndefined();
+    expect(enters(f)).toHaveLength(before + 1);
+    expect(ownLeftover(f)).toBeUndefined();
+  });
+
+  it("does not recover an opted-in paste differing from an older ordinary leftover only in whitespace", async () => {
+    const f = fixture("claude-code", true, true, () => true);
+    await leaveOrdinaryPaste(f); await submitOrdinaryPaste(f);
+    const requested = "for  original A";
+    f.onEnter(() => { f.setComposer(requested); });
+    const response = await post(f, { text: requested });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, submission: "unconfirmed" });
+    expect(pastes(f)).toHaveLength(2);
+    const before = enters(f).length;
+    f.onEnter(() => {});
+    const later = await f.transport.send(f.expected.sessionName, "later request", { expectedIdentity: f.expected });
+    expect(later.ok).toBe(true); expect(later.ownPasteSubmitted).toBeUndefined();
+    expect(enters(f)).toHaveLength(before + 1); expect(pastes(f)).toHaveLength(3);
+    expect(ownLeftover(f)).toBeUndefined();
+  });
+
+  it("preserves an earlier ordinary leftover when a different opted-in send is refused before input", async () => {
+    const f = fixture("claude-code", true, true, () => true);
+    await leaveOrdinaryPaste(f);
+    await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    const before = enters(f).length, pasteCount = pastes(f).length;
+    const response = await post(f, { text: "different opted-in request" });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "draft_input_busy" });
+    expect(pastes(f)).toHaveLength(pasteCount); expect(enters(f)).toHaveLength(before);
+    expect(ownLeftover(f)?.text).toBe("for original A");
+    await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
+    const later = await f.transport.send(f.expected.sessionName, "later request", { expectedIdentity: f.expected });
+    expect(later).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    expect(enters(f)).toHaveLength(before + 2); expect(pastes(f)).toHaveLength(pasteCount + 1);
+  });
+
+  it("reports a post-paste hold as written and never submits that paste on a later request", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.beforeKeys(() => { f.setComposer("unrelated input"); });
+    const response = await post(f);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "draft_input_changed" });
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("indeterminate");
+    expect(outbox.heldForNode(f.node.id).items).toEqual([]); expect(outbox.draftHeldSeats()).toEqual([]);
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(0);
+    f.beforeKeys(() => {}); f.setComposer("for original A");
+    await reoffer(f);
+    await f.transport.send(f.expected.sessionName, "later request", { expectedIdentity: f.expected });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("claims a held record on an opted-in retry so the idle pass never retypes it", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    const held = await post(f, { deliverNowOrNotAtAll: false });
+    expect(held.status).toBe(200);
+    expect(await held.json()).toMatchObject({ ok: true, sent: false, outcome: "retained" });
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("retained");
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    f.setComposer("");
+    const response = await post(f);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(await reoffer(f)).toBe("done");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+  });
+
+  it("refuses an opted-in retry while the idle pass holds its claim, without settling that claim", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliverNowOrNotAtAll: false })).json()).toMatchObject({ outcome: "retained" });
+    f.setComposer("");
+    const outbox = new OutboxHandler(f.db);
+    let release!: () => void, entered!: () => void, retry!: () => void, responded!: (response: Response) => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    const retryGate = new Promise<void>(resolve => { retry = resolve; }), responseReady = new Promise<Response>(resolve => { responded = resolve; });
+    const held = f.guard!.operation(f.expected.sessionName, async () => {
+      entered(); await retryGate;
+      // The retry inherits this lease, so claim ownership must refuse it even though the lease itself admits it.
+      responded(await post(f)); await gate;
+    });
+    await ready;
+    const idle = reoffer(f);
+    try {
+      await vi.waitFor(() => expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending"));
+      retry();
+      const response = await responseReady;
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
+      expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    } finally { retry(); release(); await held; await idle; }
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+
+    // A failed later claim must also roll back its reopen and return this attempt's earlier claim to held custody.
+    const ids = ["claim-first", "claim-second"];
+    for (const id of ids) outbox.retain({ outboxId: id, senderSession: f.expected.sessionName,
+      destinationSession: f.expected.sessionName, body: "combined", tags: ["test:original"] }, f.guard!.target(f.expected.sessionName), false, { coalesce: false, sameSend: ids });
+    const claim = OutboxHandler.prototype.claimForDelivery;
+    for (const failure of ["throws", "moved"] as const) {
+      const spy = vi.spyOn(OutboxHandler.prototype, "claimForDelivery").mockImplementation(function (id) {
+        if (id !== "claim-second") return claim.call(this, id);
+        if (failure === "throws") throw new Error("claim transaction failed");
+        return false;
+      });
+      try {
+        const result = await f.transport.send(f.expected.sessionName, "combined", { committedOutboxIds: ids,
+          expectedIdentity: f.expected, actorSession: f.expected.sessionName, deliverNowOrNotAtAll: true });
+        expect(result).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+        for (const id of ids) expect(outbox.getById(id)).toMatchObject({ deliveryState: "retained", tags: ["test:original"],
+          guardBinding: f.guard!.target(f.expected.sessionName) });
+        expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    }
+  });
+
+  it("preserves an activity-bound held record and its binding and tags after an opted-in draft refusal", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    const expectedActivity = f.report("StopFailure", 1, "server_error");
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliverNowOrNotAtAll: false, expectedActivity })).json()).toMatchObject({ outcome: "retained" });
+    // Keep an already eligible record's original tags; activity-bound ordinary sends don't add eligibility themselves.
+    const tags = [DRAFT_HELD_ELIGIBLE_TAG, "test:original"];
+    f.db.prepare("UPDATE outbox_entries SET tags=? WHERE outbox_id='deliver-now'").run(JSON.stringify(tags));
+    const outbox = new OutboxHandler(f.db), original = outbox.getById("deliver-now")!;
+    const response = await post(f, { expectedActivity });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "draft_input_busy" });
+    expect(outbox.getById("deliver-now")).toMatchObject({ deliveryState: "retained", guardBinding: original.guardBinding, tags });
+    expect(outbox.expectedInput("deliver-now")).toMatchObject({ expectedIdentity: f.expected, expectedActivity });
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    f.setComposer("");
+    expect(await reoffer(f)).toBe("done");
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+
+    // A retry owns its outer activity claim, so clearing the draft admits exactly one input attempt for that ID.
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliveryId: "activity-success", deliverNowOrNotAtAll: false, expectedActivity })).json())
+      .toMatchObject({ outcome: "retained" });
+    f.setComposer("");
+    expect(await (await post(f, { deliveryId: "activity-success", expectedActivity })).json()).toMatchObject({ ok: true });
+    expect(outbox.getById("activity-success")?.deliveryState).toBe("delivered");
+    expect(pastes(f)).toHaveLength(2); expect(enters(f)).toHaveLength(2);
+
+    // Identity resolution can throw after the outer claim and before local delivery: the catch must preserve it too.
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliveryId: "activity-catch", deliverNowOrNotAtAll: false, expectedActivity })).json())
+      .toMatchObject({ outcome: "retained" });
+    const beforeCatch = outbox.getById("activity-catch")!;
+    f.replace();
+    const refused = await post(f, { deliveryId: "activity-catch", expectedActivity });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "expected_identity_mismatch" });
+    expect(outbox.getById("activity-catch")).toMatchObject({ deliveryState: "retained", guardBinding: beforeCatch.guardBinding, tags: beforeCatch.tags });
+    expect(outbox.expectedInput("activity-catch")).toMatchObject({ expectedIdentity: f.expected, expectedActivity });
+    expect(pastes(f)).toHaveLength(2); expect(enters(f)).toHaveLength(2);
+  });
+
+  it("preserves a held record's binding and tags when the opted-in target changes before paste", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliverNowOrNotAtAll: false })).json()).toMatchObject({ outcome: "retained" });
+    const outbox = new OutboxHandler(f.db), original = outbox.getById("deliver-now")!;
+    f.setComposer("");
+    const snapshot = vi.mocked(f.tmux.captureComposerSnapshot).getMockImplementation()!;
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementationOnce(async (...args) => {
+      const frame = await snapshot(...args);
+      f.registry.updateBinding(f.node.id, { tmuxSession: f.expected.sessionName, tmuxPane: "%2" });
+      return frame;
+    });
+    const response = await post(f);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "guard_target_changed" });
+    expect(outbox.getById("deliver-now")).toMatchObject({ deliveryState: "retained", guardBinding: original.guardBinding, tags: original.tags });
+    expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
+    expect(await reoffer(f)).toBe("done");
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("preserves a held record's binding and tags when the opted-in caller cancels before paste", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliverNowOrNotAtAll: false })).json()).toMatchObject({ outcome: "retained" });
+    const outbox = new OutboxHandler(f.db), original = outbox.getById("deliver-now")!;
+    f.setComposer("");
+    const controller = new AbortController(); f.onLoad(() => controller.abort());
+    const result = await f.transport.send(f.expected.sessionName, "for original A", { expectedIdentity: f.expected,
+      actorSession: f.expected.sessionName, deliveryId: "deliver-now", deliverNowOrNotAtAll: true, signal: controller.signal });
+    expect(result).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "caller_cancelled" });
+    expect(outbox.getById("deliver-now")).toMatchObject({ deliveryState: "retained", guardBinding: original.guardBinding, tags: original.tags });
+    expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    f.onLoad(() => {});
+    expect(await reoffer(f)).toBe("done");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+  });
+
+  it.each([false, true])("refuses a held retry after the idle pass finishes before its claim (guard off: %s)", async guardOff => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("draft");
+    await post(f, { deliverNowOrNotAtAll: false });
+    f.setComposer("");
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { entered(); await gate; return 10; });
+    const retry = post(f); await ready;
+    try {
+      expect(await reoffer(f)).toBe("done");
+      if (guardOff) await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
+    } finally { release(); }
+    const response = await retry;
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+    expect(new OutboxHandler(f.db).getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+  });
+
+  it.each([false, true])("refuses a retry after pending-to-retained-to-sending-to-delivered while identity resolves (guard off: %s)", async guardOff => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("draft");
+    const outbox = new OutboxHandler(f.db);
+    const gates = Array.from({ length: 3 }, () => {
+      let release!: () => void, entered!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+      return { release, entered, gate, ready };
+    });
+    for (const gate of gates.slice(0, 2)) vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => {
+      gate.entered(); await gate.gate; return 10;
+    });
+    const adapter = f.tmux as unknown as { run(argv: string[], legacy?: string, scope?: string): Promise<string> };
+    const run = adapter.run.bind(adapter);
+    vi.spyOn(adapter, "run").mockImplementation(async (argv, legacy, scope) => {
+      if (argv[1] === "paste-buffer") { gates[2].entered(); await gates[2].gate; }
+      return run(argv, legacy, scope);
+    });
+    const ordinary = post(f, { deliverNowOrNotAtAll: false }); await gates[0].ready;
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
+    const retry = post(f); await gates[1].ready;
+    let idle: ReturnType<typeof reoffer> | undefined;
+    try {
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
+      gates[0].release();
+      const held = await ordinary;
+      expect(held.status).toBe(200);
+      expect(await held.json()).toMatchObject({ ok: true, sent: false, outcome: "retained", reason: "draft_input_busy" });
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("retained");
+      expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+      f.setComposer(""); idle = reoffer(f); await gates[2].ready;
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
+      gates[2].release(); expect(await idle).toBe("done");
+      expect(outbox.getById("deliver-now")).toMatchObject({ deliveryState: "delivered", body: "for original A" });
+      expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
+      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+      const delivered = f.db.prepare("SELECT * FROM outbox_entries WHERE outbox_id='deliver-now'").get();
+      if (guardOff) await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
+      const finalize = vi.spyOn(OutboxHandler.prototype, "finalizeDelivery"), fail = vi.spyOn(OutboxHandler.prototype, "markFailed");
+      gates[1].release();
+      const response = await retry;
+      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+      expect(finalize).not.toHaveBeenCalled(); expect(fail).not.toHaveBeenCalled();
+      expect(f.db.prepare("SELECT * FROM outbox_entries WHERE outbox_id='deliver-now'").get()).toEqual(delivered);
+    } finally { for (const gate of gates) gate.release(); await Promise.all([ordinary, retry, idle]); }
+  });
+
+  it.each([false, true])("refuses a retry admitted while the idle pass is sending (guard off: %s)", async guardOff => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("draft"); await post(f, { deliverNowOrNotAtAll: false }); f.setComposer("");
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.reopenHeld("deliver-now")).toBe(true); expect(outbox.claimForDelivery("deliver-now")).toBe(true);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { entered(); await gate; return 10; });
+    const retry = post(f); await ready;
+    try {
+      f.db.prepare("UPDATE outbox_entries SET delivery_state='delivered' WHERE outbox_id='deliver-now' AND delivery_state='sending'").run();
+      if (guardOff) await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
+    } finally { release(); }
+    const response = await retry;
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("preserves an already-held message on mid_work and delivers it on idle", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("draft"); await post(f, { deliverNowOrNotAtAll: false }); f.setComposer("");
+    const original = new OutboxHandler(f.db).getById("deliver-now")!;
+    f.report("UserPromptSubmit", 1);
+    const response = await post(f, { waitForIdleMs: 60000 });
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "mid_work" });
+    expect(new OutboxHandler(f.db).getById("deliver-now")).toMatchObject({ deliveryState: "retained", guardBinding: original.guardBinding, tags: original.tags });
+    f.report("Stop", 2); expect(await reoffer(f)).toBe("done");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+  });
+
+  it.each([false, true])("refuses a saved-binding change before a held retry (activity: %s)", async activity => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    const expectedActivity = activity ? f.report("StopFailure", 1, "server_error") : undefined;
+    f.setComposer("draft"); await post(f, { deliverNowOrNotAtAll: false, ...(activity ? { expectedActivity } : {}) }); f.setComposer("");
+    const original = new OutboxHandler(f.db).getById("deliver-now")!;
+    f.db.prepare("UPDATE outbox_entries SET guard_binding=? WHERE outbox_id='deliver-now'").run(JSON.stringify({ ...original.guardBinding, pane: "%2" }));
+    original.guardBinding!.pane = "%2";
+    const response = await post(f, activity ? { expectedActivity } : {});
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "guard_target_changed" });
+    expect(new OutboxHandler(f.db).getById("deliver-now")).toMatchObject({ deliveryState: "retained", guardBinding: original.guardBinding, tags: original.tags });
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it.each(["failure", "zero rows"] as const)("keeps the receipt ID when unwritten cleanup has %s", async mode => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "hold" }, "test", "hold input");
+    f.db.exec(`CREATE TRIGGER prevent_cleanup BEFORE DELETE ON outbox_entries BEGIN SELECT RAISE(${mode === "failure" ? "ABORT, 'cleanup failed'" : "IGNORE"}); END`);
+    const response = await post(f);
+    const result = await response.json();
+    expect(result).toMatchObject({ ok: false, sent: false, reason: "typing_guard_enabled", outboxIds: ["deliver-now"] });
+    if (mode === "failure") expect(result.warning).toContain("could not be removed");
+    expect(new OutboxHandler(f.db).getById("deliver-now")).not.toBeNull();
+  });
+
+  it("labels a post-paste binding change as written", async () => {
+    const f = fixture("claude-code", true);
+    const sendText = f.tmux.sendText.bind(f.tmux);
+    vi.spyOn(f.tmux, "sendText").mockImplementation(async (...args) => {
+      const result = await sendText(...args);
+      f.registry.updateBinding(f.node.id, { tmuxSession: f.expected.sessionName, tmuxPane: "%2" });
+      return result;
+    });
+    const response = await f.transport.send(f.expected.sessionName, "for original A", { deliverNowOrNotAtAll: true });
+    expect(response).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "target_runtime_conflict" });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("reports a load-buffer setup failure as not reached", async () => {
+    const f = fixture("claude-code", true);
+    const adapter = f.tmux as unknown as { run(argv: string[], legacy?: string, scope?: string): Promise<string> };
+    const run = adapter.run.bind(adapter);
+    vi.spyOn(adapter, "run").mockImplementation(async (argv, legacy, scope) => {
+      if (argv[1] === "load-buffer") throw new Error("load failed");
+      return run(argv, legacy, scope);
+    });
+    const response = await post(f);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "send_failed" });
+    expect(new OutboxHandler(f.db).getById("deliver-now")).toBeNull();
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("keeps a held native-write failure uncertain after dispatch and clears leftovers", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("draft"); await post(f, { deliverNowOrNotAtAll: false }); f.setComposer("");
+    const outbox = new OutboxHandler(f.db), original = outbox.getById("deliver-now")!;
+    const own = (f.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers;
+    const guard = (f.guard as unknown as { leftovers: Map<string, unknown> }).leftovers;
+    own.set(f.node.id, { text: "old" }); guard.set(f.node.id, { text: "old" });
+    const adapter = f.tmux as unknown as { deliverNativeText: (...args: any[]) => Promise<unknown> };
+    vi.spyOn(adapter, "deliverNativeText").mockImplementationOnce(async (_target, _path, _bracketed, _beforeWrite, onDispatch) => {
+      if (typeof onDispatch === "function") onDispatch();
+      throw new Error("native write failed after dispatch");
+    });
+    const response = await post(f);
+    expect(await response.json()).toMatchObject({ ok: false, inputPhase: "attempted", error: expect.stringContaining("paste outcome") });
+    expect(outbox.getById("deliver-now")).toMatchObject({ deliveryState: "indeterminate", guardBinding: original.guardBinding, tags: original.tags });
+    expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
+    expect(own.has(f.node.id)).toBe(false); expect(guard.has(f.node.id)).toBe(false);
+    await reoffer(f);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("indeterminate");
+    expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+  });
+
+  it("settles an opted-in held retry with the guard off so turning it on never retypes the message", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    expect(await (await post(f, { deliverNowOrNotAtAll: false })).json()).toMatchObject({ outcome: "retained" });
+    f.setComposer(""); await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
+    const beforeInput = vi.spyOn(f.guard!, "beforeInput");
+    expect(f.guard!.needsInputCheck(f.expected.sessionName)).toBe(false);
+    const response = await post(f);
+    expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ ok: true });
+    expect(beforeInput).not.toHaveBeenCalled();
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input again");
+    expect(await reoffer(f)).toBe("done");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+  });
+
+  it("keeps an unknown opted-in retry uncertain and never retypes it on idle", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    f.setComposer("person's draft");
+    const held = await post(f, { deliverNowOrNotAtAll: false });
+    expect(held.status).toBe(200);
+    expect(await held.json()).toMatchObject({ ok: true, sent: false, outcome: "retained" });
+    const outbox = new OutboxHandler(f.db);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("retained");
+    f.setComposer("");
+    vi.spyOn(f.tmux, "sendText").mockResolvedValueOnce({ ok: false, code: "unknown", message: "paste reply lost" });
+    const response = await post(f);
+    expect(response.status).toBe(502);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, inputPhase: "attempted" });
+    expect(body.sent).not.toBe(false);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("indeterminate");
+    const pasteCount = pastes(f).length, enterCount = enters(f).length;
+    expect(enterCount).toBe(0);
+    await reoffer(f);
+    expect(pastes(f)).toHaveLength(pasteCount); expect(enters(f)).toHaveLength(enterCount);
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("indeterminate");
+  });
+});
+
+
+it.each([undefined, true])("rejects a conditional runtime-switch send without retaining input and requires expectation on retry (deliver now: %s)", async deliverNowOrNotAtAll => {
   const f = fixture();
   f.db.prepare(`INSERT INTO seat_runtime_switches (id,node_id,canonical_session,staging_session,predecessor_pane,successor_pane,
     predecessor_generation,successor_generation,from_runtime,to_runtime,phase,reason,plan_json,deadline_at)
     VALUES ('switch-original',?,?,'staging-original','%1','%2',?,'next-generation','claude-code','codex','preparing','test','{}','2099-01-01T00:00:00Z')`)
     .run(f.node.id, f.expected.sessionName, f.registry.currentOccupantTenure(f.node.id)!.generationUuid);
   const post = (path: string, expectedIdentity?: unknown) => f.app.request(path, { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session: f.expected.sessionName, text: "for original A", deliveryId: "switch-held", expectedIdentity }) });
+    body: JSON.stringify({ session: f.expected.sessionName, text: "for original A", deliveryId: "switch-held", expectedIdentity, deliverNowOrNotAtAll }) });
   const held = await post("/api/transport/send-expected", f.expected), body = await held.json();
   expect(held.status).toBe(409); expect(body).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "expected_identity_unavailable" });
   expect(body.outcome).not.toBe("retained");
