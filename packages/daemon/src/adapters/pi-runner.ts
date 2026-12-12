@@ -3320,8 +3320,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const launchPath = process.env[PI_RUNNER_LAUNCH_PATH_ENV];
   const lookupEnv = launchPath
     ? { ...process.env, PATH: [launchPath, process.env.PATH].filter(Boolean).join(nodePath.delimiter) } : process.env;
-  // Native Windows Pi has no bare name spawn can start, so it is always resolved.
-  const windowsPi = process.platform === "win32" && runtime === "pi" && !args.command;
+  // Native Windows Pi and a pi-rpc harness name no bare program spawn can start (npm installs a .cmd), so they are always resolved.
+  const windowsPi = process.platform === "win32" && runtime !== "omp";
   const mustResolve = Boolean(args.command || runtime === "omp" || args.launchWrapper?.length || windowsPi);
   let command: string = args.command ?? runtime;
   let commandPrefix: string[] = [];
