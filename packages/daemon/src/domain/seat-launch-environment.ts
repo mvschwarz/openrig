@@ -13,6 +13,7 @@ import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js
 import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
+import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
 
@@ -316,6 +317,8 @@ export class SeatLaunchEnvironment {
     failClosed?: true;
     /** A pinned Claude command already names its executable. */
     claudeShellLookup?: false;
+    /** A native Windows OMP terminal UI launch, rendered from its options: its POSIX command isn't a word list. */
+    nativeOmp?: OmpLaunchOpts;
     /** In-place restart only: the shell that will run this command. The pane foreground is the running agent, so it is not probed. Set => a refusal throws. */
     launchShell?: string;
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
@@ -392,6 +395,10 @@ export class SeatLaunchEnvironment {
       if (target.runtime === "pi" && selectedPiHome) env.PI_CODING_AGENT_DIR = selectedPiHome;
       if (this.launchPlatform === "win32") {
         if (!searchPath) throw new Error("Launch PATH unavailable");
+        if (target.nativeOmp) {
+          return buildWindowsOmpLaunch(target.nativeOmp, { searchPath, pathExt: readPlatformEnv(this.sessionEnv, "PATHEXT", platform),
+            resolveCwd: this.daemonCwd, seatEnv: env, wrapper: wrapperArgv, prependPath: binDir });
+        }
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
         // Classic Claude prefixes command-scoped assignments (renderer, resume
         // marker, compaction packet root). Decode every leading assignment word

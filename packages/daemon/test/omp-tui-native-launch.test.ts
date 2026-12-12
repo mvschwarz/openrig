@@ -1,0 +1,112 @@
+import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
+import { OmpTuiResumeAdapter } from "../src/adapters/omp-tui-resume.js";
+import { ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
+import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { windowsPowerShell } from "../assets/plugins/openrig/hooks/scripts/windows-runtime.cjs";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+
+interface Observed { node: string; args: string[]; cwd: string; env: Record<string, string> }
+
+// psmux's pane is PowerShell: the launch is staged as a script it runs, so the fixture runs it the same way, with the
+// pane's own environment. `omp` is a global npm entry, which the launch must start through its Node entry.
+describe.runIf(process.platform === "win32")("native Windows omp-tui launch", () => {
+  function fixture(exitBeforeReady = false) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tui-native-")); roots.push(root);
+    const npm = path.join(root, "npm prefix"), pkg = path.join(npm, "node_modules", "omp-fixture");
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(path.join(npm, "omp.cmd"), `@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\omp-fixture\\cli.js" %*\r\n`);
+    fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "omp-fixture", bin: { omp: "cli.js" } }));
+    const observed = path.join(root, "observed.json");
+    // Stands in for OMP with the seat extension loaded: records how it was started, then writes the sidecar as the extension does.
+    fs.writeFileSync(path.join(pkg, "cli.js"), `const fs=require('fs'),a=process.argv.slice(2);`
+      + `fs.writeFileSync(${JSON.stringify(observed)},JSON.stringify({node:process.execPath,args:a,cwd:process.cwd(),env:process.env}));`
+      + (exitBeforeReady ? "process.exit(3);" : `const s=a.includes('--session')?a[a.indexOf('--session')+1]:require('path').join(process.env.PI_CODING_AGENT_SESSION_DIR,'fresh.jsonl');`
+        + `fs.writeFileSync(process.env.OPENRIG_OMP_SEAT_STATE,JSON.stringify({ready:true,updatedAt:new Date().toISOString(),launchId:process.env.OPENRIG_OMP_LAUNCH_ID,sessionFile:s,pid:process.pid}));`));
+    const cwd = path.join(root, "work '用户 & space"), stateRoot = path.join(root, "O’Neil (x86)+, state"), session = "omp@native rig";
+    fs.mkdirSync(cwd);
+    const cli = path.join(root, "rig.js"); fs.writeFileSync(cli, "");
+    const system = process.env.SystemRoot ?? "C:\\Windows";
+    const searchPath = [npm, path.dirname(process.execPath), path.join(system, "System32")].join(";");
+    const identity: Record<string, string> = { OPENRIG_NODE_ID: "node-1", OPENRIG_SESSION_NAME: session, OPENRIG_RUNTIME: "omp-tui", OPENRIG_OCCUPANT_GENERATION: "gen-1" };
+    // The pane's environment holds things no OMP seat may see.
+    const paneEnv: Record<string, string> = {
+      SystemRoot: system, PATHEXT: ".COM;.EXE;.BAT;.CMD", PATH: searchPath, TEMP: os.tmpdir(), TMP: os.tmpdir(),
+      HOME: "C:\\unrelated", USERPROFILE: "C:\\unrelated", ANTHROPIC_API_KEY: "fixture-key", OPENAI_API_KEY: "other-key",
+      OPENRIG_ACTIVITY_HOOK_TOKEN: "private-hook", UNRELATED_SECRET: "private", OPENRIG_NODE_ID: "stale-node",
+    };
+    let paneCommand = "pwsh.exe";
+    const commands: string[] = [];
+    const tmux = {
+      isNativeWindows: true,
+      getSessionEnv: async (_session: string, key: string) => identity[key],
+      getPaneCommand: async () => paneCommand,
+      capturePaneContent: async () => "",
+      sendShellCommand: async (_target: string, command: string) => {
+        commands.push(command);
+        try {
+          execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")],
+            { encoding: "utf8", windowsHide: true, timeout: 30_000, env: paneEnv, stdio: "pipe" });
+        } catch { /* The pane shows a failed start; the launcher reads the outcome from the sidecar and the pane. */ }
+        paneCommand = "pwsh.exe";
+        return { ok: true };
+      },
+    } as unknown as TmuxAdapter;
+    const launchEnvironment = new SeatLaunchEnvironment(tmux, { PATH: searchPath, PATHEXT: ".COM;.EXE;.BAT;.CMD", OPENRIG_HOME: path.join(root, "home") }, root, cli, undefined, "win32");
+    const launcher = new OmpSeatLauncher({
+      tmux, stateRoot, seatExtensionPath: path.join(root, "openrig seat.js"), seatLaunchEnvironment: launchEnvironment,
+      fsOps: { exists: fs.existsSync, readFile: (file) => fs.readFileSync(file, "utf8"), writeFile: (file, text) => fs.writeFileSync(file, text),
+        mkdirp: (dir) => { fs.mkdirSync(dir, { recursive: true }); } },
+      sleep: async () => {},
+    });
+    const read = () => JSON.parse(fs.readFileSync(observed, "utf8")) as Observed;
+    return { root, cwd, session, stateRoot, launcher, read, commands };
+  }
+
+  it("starts and resumes OMP with literal argv, the seat home and only the permitted environment", async () => {
+    const { cwd, session, stateRoot, launcher, read, commands } = fixture();
+    const paths = ompSeatPaths(stateRoot, session);
+    const model = "anthropic/fixture";
+
+    const fresh = await launcher.launch({ sessionName: session, cwd, model, effort: "high", launchPosture: "floor", nodeId: "node-1", generation: "gen-1" });
+    expect(fresh, JSON.stringify(fresh)).toMatchObject({ ok: true, state: { sessionFile: path.join(paths.sessionsDir, "fresh.jsonl") } });
+    expect(commands[0]).not.toContain("/bin/sh");
+    let run = read();
+    expect(run.node.toLowerCase()).toBe(fs.realpathSync.native(process.execPath).toLowerCase());
+    expect(run.cwd).toBe(cwd);
+    expect(run.args).toEqual(["--cwd", cwd, "--session-dir", paths.sessionsDir, "--approval-mode", "always-ask", "--config", paths.launchConfigPath,
+      "-e", path.join(path.dirname(cwd), "openrig seat.js"), "--model", model, "--thinking", "high"]);
+    expect(run.env).toMatchObject({
+      HOME: paths.seatRoot, USERPROFILE: paths.seatRoot, PI_CODING_AGENT_DIR: paths.agentDir, PI_CODING_AGENT_SESSION_DIR: paths.sessionsDir,
+      OMP_SKIP_SETUP: "1", OPENRIG_RUNTIME: "omp-tui", OPENRIG_NODE_ID: "node-1", OPENRIG_SESSION_NAME: session, OPENRIG_OCCUPANT_GENERATION: "gen-1",
+      OPENRIG_OMP_SESSION_SOURCE: "startup", ANTHROPIC_API_KEY: "fixture-key", SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
+    });
+    for (const key of ["OPENAI_API_KEY", "OPENRIG_ACTIVITY_HOOK_TOKEN", "UNRELATED_SECRET"]) expect(run.env).not.toHaveProperty(key);
+    // The paired rig comes first; OMP's tools keep the pane's own PATH after it.
+    const childPath = Object.entries(run.env).find(([key]) => key.toUpperCase() === "PATH")![1].split(";");
+    expect(fs.existsSync(path.join(childPath[0]!, "rig.ps1"))).toBe(true);
+    expect(childPath.slice(1)[0]).toContain("npm prefix");
+
+    const resume = new OmpTuiResumeAdapter(launcher, fs.existsSync);
+    const sessionFile = path.join(paths.sessionsDir, "fresh.jsonl");
+    fs.writeFileSync(sessionFile, "{}\n");
+    expect(await resume.resume(session, "omp_tui_session_file", sessionFile, cwd, model, "full_bypass")).toMatchObject({ ok: true });
+    run = read();
+    expect(run.args.slice(-2)).toEqual(["--session", sessionFile]);
+    expect(run.args[run.args.indexOf("--approval-mode") + 1]).toBe("yolo");
+    expect(run.env.OPENRIG_OMP_SESSION_SOURCE).toBe("resume");
+  });
+
+  it("reports an OMP that exits before ready once psmux shows the PowerShell pane again", async () => {
+    const { cwd, session, launcher } = fixture(true);
+    const outcome = await launcher.launch({ sessionName: session, cwd, launchPosture: "floor", nodeId: "node-1" });
+    expect(outcome).toMatchObject({ ok: false, reason: "exited" });
+  });
+});

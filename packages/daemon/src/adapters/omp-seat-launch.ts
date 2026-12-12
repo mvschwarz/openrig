@@ -7,16 +7,18 @@ import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js
 import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
 import type { OmpSeatLocation } from "../domain/omp-seat-location.js";
 import { observeOmpApprovalMode, type AppliedLaunchObservation } from "../domain/permission-drift.js";
+import { readPlatformEnv } from "../domain/platform-env.js";
 import {
-  OMP_LAUNCH_CONFIG, buildOmpLaunchCommand, buildPendingOmpSeatState, ompSeatPaths,
-  parseOmpSeatState, type OmpSeatPaths, type OmpSeatState,
+  OMP_LAUNCH_CONFIG, buildOmpLaunchCommand, buildPendingOmpSeatState, buildWindowsOmpLaunch, ompSeatPaths,
+  parseOmpSeatState, type OmpLaunchOpts, type OmpSeatPaths, type OmpSeatState,
 } from "./omp-seat-protocol.js";
 
-/** The pane's foreground command while no agent runs in it. */
-export const OMP_SHELL_COMMANDS: ReadonlySet<string> = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh", "dash", "ksh"]);
+/** The pane's foreground command while no agent runs in it. psmux reports its PowerShell (or cmd) pane again once a
+ *  native OMP child exits. */
+export const OMP_SHELL_COMMANDS: ReadonlySet<string> = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"]);
 
 export function paneAtShell(command: string | null | undefined): boolean {
-  return OMP_SHELL_COMMANDS.has((command ?? "").replace(/^-/, ""));
+  return OMP_SHELL_COMMANDS.has((command ?? "").replace(/^-/, "").replace(/\.exe$/i, "").toLowerCase());
 }
 
 function wellFormedPluginName(id: string): boolean {
@@ -183,7 +185,7 @@ export class OmpSeatLauncher {
         }
       } catch { /* Unreadable session env leaves one-off names omitted. */ }
     }
-    const bare = buildOmpLaunchCommand({
+    const launch: OmpLaunchOpts = {
       ompCommand,
       paths,
       seatSkillsRoot: request.seatSkillsRoot,
@@ -199,19 +201,25 @@ export class OmpSeatLauncher {
       contextSidecarPath: this.deps.contextSidecarPath?.(this.location(sessionName).canonicalSession),
       nodeExecutable: this.deps.nodeExecutable,
       seatEnvKeys: [...declaredSeatEnvKeys],
-    });
+    };
     // The seat launch environment puts the seat's identity and the paired `rig` in front; without it the pane's own
-    // environment, which the node launcher already set, is what the command forwards.
+    // environment, which the node launcher already set, is what the command forwards. A native Windows pane runs
+    // PowerShell, which starts OMP directly from the same options.
+    const native = this.tmux.isNativeWindows;
     let command: string;
     try {
+      const bare = native ? "" : buildOmpLaunchCommand(launch);
       command = this.deps.seatLaunchEnvironment
         ? await this.deps.seatLaunchEnvironment.command(sessionName, bare, {
           nodeId: request.nodeId, generation: request.generation, runtime: "omp-tui", launchWrapper: request.launchWrapper,
-        }) : bare;
+          ...(native ? { nativeOmp: launch } : {}),
+        }) : native ? buildWindowsOmpLaunch(launch, { searchPath: readPlatformEnv(process.env, "PATH", "win32") ?? "",
+          pathExt: readPlatformEnv(process.env, "PATHEXT", "win32"), resolveCwd: process.cwd() }) : bare;
     } catch {
       return { ok: false, reason: "send_failed", message: "OMP launch environment unavailable; no agent started." };
     }
-    // Always staged: /bin/sh runs it from a private script, whatever shell the pane has, and exec replaces that sh.
+    // Always staged: on POSIX /bin/sh runs it from a private script, whatever shell the pane has, and exec replaces that
+    // sh; psmux stages it as a PowerShell script.
     const wanted = request.sessionFile ?? request.forkRef;
     const priorPane = wanted ? await this.tmux.capturePaneContent(sessionName, 40).catch(() => null) : null;
     if (request.beforeNativeDispatch && !request.beforeNativeDispatch()) {
