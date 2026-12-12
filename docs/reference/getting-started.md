@@ -142,10 +142,14 @@ or saved seat choice, OpenRig records Auto for each new Claude seat, including
 starter and factory, and passes `--permission-mode auto`. Auto lets Claude decide
 which actions can proceed; it is not bypass and can still prompt. You do not
 have to choose a mode before starting. To choose Manual, ask the operator or use
-`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual"` for its
-next managed launch. See [team launch defaults](rig-spec.md#team-launch-defaults)
+`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual" --operator <your-name>`
+for its next managed launch. `--operator` records who made the choice when you
+run the command outside a managed seat. See [team launch defaults](rig-spec.md#team-launch-defaults)
 to select Manual before a team's first launch. Existing teams and explicit
-Manual/custom choices keep their settings.
+Manual/custom choices keep their settings. Auto uses the [managed launch
+environment](rig-spec.md#launch-environment), so declare any extra shell variables
+in the rig's `env:`. If Auto support or its launch context is unavailable, OpenRig
+reports why and launches with the earlier defaults; it keeps the saved choice.
 
 Codex keeps `-s workspace-write` with its native approval configuration. A
 Codex seat without a policy, per-seat choice or named profile also gets the
@@ -1675,10 +1679,14 @@ and `off` for ordinary automatic sends (`--enabled false`).
 
 ### Claude Code: a different launch flag
 
-In the shipped `starter`, `dev-build` runs Claude Code. For a **Claude Code** seat,
-OpenRig normally passes `--permission-mode acceptEdits`: edits can proceed, while
-other actions follow native rules and prompts. For a seat with no permission
-policy (or with `standard` or `open`) and no per-seat choice it also passes the per-launch team default (`--settings` allowing ordinary
+In a newly created `starter`, `dev-build` runs Claude Code in native Auto
+(`--permission-mode auto`) unless you select a policy, native rules or another
+seat mode. Auto can still prompt; user, project and managed settings apply.
+
+Existing Claude seats with no permission policy (or with `standard` or `open`)
+and no per-seat choice keep `--permission-mode acceptEdits`: edits can proceed,
+while other actions follow native rules and prompts. They also keep the
+per-launch team default (`--settings` allowing ordinary
 `rig` commands, project reads and common tests, with a session hook asking for
 lifecycle commands while allowing literal help forms such as `rig down --help`);
 personal and project rules still apply. Nothing is written to your settings files. To explicitly select the bypass launch flag for that rig:

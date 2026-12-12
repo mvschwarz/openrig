@@ -35,9 +35,12 @@ the kernel and other runtimes keep their current settings.
 Explain how to choose Manual: `rig seat set-permissions <seat> --mode manual
 --reason "Prefer Manual"` records it for the next managed launch without
 changing a running process. If Manual was chosen before a new team's first
-launch, use `rig import <rig.yaml> --materialize-only`, set Manual on each Claude
-seat, then `rig seat launch <seat> --fresh --reason "Start the selected team"`
-within the existing launch authorization. Do not start in Auto first or answer
+launch of a pod-aware spec, use `rig import <rig.yaml> --materialize-only`, set
+Manual on each Claude seat, then `rig launch <rig> <node>` for each seat within
+the existing launch authorization. Here `<node>` is its logical ID, such as
+`dev.worker`. `rig seat launch --fresh` is for a seat that has already launched;
+it does not perform this first start. Outside a managed seat, add
+`--operator <your-name>` to `set-permissions` to record who made the choice. Do not start in Auto first or answer
 a native prompt to get there. Inspect `rig seat status <seat>` and distinguish
 its launch plan from observed native behavior.
 

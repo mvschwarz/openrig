@@ -1,3 +1,4 @@
+import { NativePermissionSupportUnavailable } from "../src/domain/native-permission-selection.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -90,6 +91,61 @@ it.each(["fresh", "resume", "fork"] as const)("delivers oversized composed Claud
     expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
     expect(command).not.toContain(deny[0]);
   } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+});
+
+describe("automatic new-team Auto availability", () => {
+  const fallback = { kernelAuthority: false, teamPermissionDefault: true };
+  it.each(["missing", "context", "capability"] as const)("reports %s support and sends the prior launch arguments", async kind => {
+    const tmux = mockTmux();
+    const prepare = vi.fn(async () => { throw new NativePermissionSupportUnavailable(kind + " unavailable"); });
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      ...(kind === "missing" ? {} : { claudeManagedLaunch: { prepare } as never }) });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(result.warnings?.join(" ")).toMatch(/Native Auto default unavailable/);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain("--permission-mode acceptEdits");
+    expect(command).not.toContain("--permission-mode auto");
+  });
+  it.each(["manual", "auto"])("keeps an explicit %s choice when support is unavailable", async mode => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs() });
+    expect(await adapter.launchHarness({ ...makeBinding(), permissionMode: mode }, { name: "seat" })).toMatchObject({ ok: false });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+  it("does not treat a conflicting target as unavailable support", async () => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), claudeManagedLaunch: {
+      prepare: async () => { throw new Error("Claude managed launch target disagrees with the current binding"); },
+    } as never });
+    expect(await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("disagrees") });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+  it("still sends native Auto when the managed launch is available", async () => {
+    const tmux = mockTmux(); tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const command = vi.fn((_args: string[]) => "managed-launch");
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), claudeManagedLaunch: {
+      prepare: async () => ({ command, warnings: [], assertCurrent: () => {} }),
+    } as never });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(command.mock.calls[0]![0]).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
+    expect(result.warnings?.join(" ") ?? "").not.toContain("Auto default unavailable");
+  });
+  it("rebuilds a restart with the prior mode and reports the unavailable default", async () => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs() });
+    const result = await adapter.buildRestartCommand({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, {
+      resumeToken: "same", executable: "/native/claude", configDir: null,
+      args: ["--permission-mode", "auto", "--model", "sonnet"],
+    });
+    expect(result.ok).toBe(true); if (!result.ok) return;
+    expect(result.command).toContain("'--permission-mode' 'acceptEdits'");
+    expect(result.command).not.toContain("'auto'");
+    expect(result.command).toContain("'--model' 'sonnet'");
+    expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
+  });
 });
 
 it("checks the captured settings actually sent on a provider continuation", async () => {

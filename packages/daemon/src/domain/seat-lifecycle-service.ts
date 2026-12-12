@@ -39,7 +39,7 @@ import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
-import { NativePermissionStore } from "./native-permission-store.js";
+import { isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
 import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
@@ -1554,7 +1554,10 @@ export class SeatLifecycleService {
     }
     let selection = false;
     // An unreadable selection refuses the launch by itself (NativePermissionStore.read); nothing to add here.
-    try { selection = new NativePermissionStore(this.db).read(seat.nodeId) !== null; } catch { /* see above */ }
+    try {
+      const saved = new NativePermissionStore(this.db).read(seat.nodeId);
+      selection = saved !== null && !isNewTeamAutoDefault(saved);
+    } catch { /* see above */ }
     const effect = "Restore, resume and launches that read this seat's stored state use this policy, unless an explicit native selection (rig seat set-permissions) takes precedence. "
       + "`rig up <rig name>` uses it; a launch from a spec that declares a policy replaces it with the spec's policy, which later restores then use. "
       + "The running process and the rig spec file are unchanged; nothing was restarted."

@@ -332,7 +332,7 @@ function registerPermissionCommands(cmd: Command, getDeps: () => StatusDeps): vo
         // it must surface as ITS OWN defect, never silently disappear behind the rig ref).
         const effective = site === "rig" ? ref : (ref !== undefined ? ref : rigRef);
         if (effective === undefined) {
-          return { site, ref: null, effective: null, applies: "absent — nothing recorded: eligible Claude Code and Codex seats get the team launch default (the kernel's own seats the kernel default) unless an explicit seat choice or a named Codex profile takes precedence; other seats the floor" };
+          return { site, ref: null, effective: null, applies: "absent — nothing recorded: new eligible Claude teams select native Auto; existing Claude and Codex seats keep the team launch default (the kernel's own seats the kernel default), unless an explicit seat choice or a named Codex profile takes precedence; other seats the floor" };
         }
         const invalid = validatePermissionPolicyRef(effective, `${site}.permission_policy`);
         if (invalid) {

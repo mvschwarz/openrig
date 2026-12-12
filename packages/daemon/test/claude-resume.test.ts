@@ -49,6 +49,19 @@ function mockTmux(overrides?: {
 }
 
 describe("ClaudeResumeAdapter", () => {
+  it("resumes an automatic Auto seat with prior defaults when managed support is unavailable", async () => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+    const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat@rig", "claude_id", "same", "/repo", "floor", undefined, "auto", "node"];
+    args[24] = { kernelAuthority: false, teamPermissionDefault: true };
+    const result = await adapter.resume(...args);
+    expect(result.ok).toBe(true);
+    expect((result as { warnings?: string[] }).warnings?.join(" ")).toContain("Native Auto default unavailable");
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain("--permission-mode acceptEdits");
+    expect(command).not.toContain("--permission-mode auto");
+  });
+
 
   it("verifies a headerless team continuation with its emitted roster grant", async () => {
     let emitted: string[] = [];

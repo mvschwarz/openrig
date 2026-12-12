@@ -565,22 +565,29 @@ the Codex version and configuration being used.
 ### Team launch defaults
 
 Newly created Claude teams, including starter and factory, record native Auto
-explicitly and launch with `--permission-mode auto`. This applies when neither
+as their default and launch with `--permission-mode auto`. This applies when neither
 the rig nor the member declares a permission policy, the member has no native
 permission rules of its own, and the seat has no saved permission choice.
 Auto lets Claude decide which actions can proceed; it is not bypass mode and
 does not promise that no prompt will appear. User, project and managed settings
 still apply. OpenRig records this choice on each Claude seat, so managed resumes
-and restores keep it. Existing teams, added seats in an existing team, explicit
-Manual/custom choices, the kernel and other runtimes are unchanged.
+and restores keep it. If its capability or launch context cannot be read, or the installed
+harness does not advertise Auto, OpenRig reports that Auto is unavailable and uses the prior launch defaults for that launch.
+It does not replace an unreadable saved choice. Existing teams, added seats in an existing team, explicit
+Manual/custom choices, the kernel and other runtimes are unchanged. `rig up <rig name>`
+restores an existing team; re-importing a stopped team’s YAML creates a new team generation.
+A policy or native rules you select later take precedence over OpenRig's automatic
+Auto default. A mode you explicitly select with `set-permissions` still takes
+precedence over a policy.
 
 To choose Manual for a Claude seat's next managed launch, use
-`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual"`.
-This saves the choice without changing a running process. Before a new team's
-first launch, use `rig import <rig.yaml> --materialize-only` to create its seats
-without starting them, select Manual for each Claude seat, then use
-`rig seat launch <seat> --fresh --reason "Start the selected team"` after launch
-is authorized. The operator can do this for you. Check `rig seat status <seat>`:
+`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual" --operator <your-name>`.
+The `--operator` flag records who made the choice when you run it outside a managed seat.
+This saves the choice without changing a running process. Before a new pod-aware
+team's first launch, use `rig import <rig.yaml> --materialize-only` to create its
+seats without starting them, select Manual for each Claude seat, then use
+`rig launch <rig> <node>` for each seat after launch is authorized. Here `<node>`
+is its logical ID, such as `dev.worker`. The operator can do this for you. Check `rig seat status <seat>`:
 planned permissions are separate from the native mode actually observed.
 
 The earlier allowance-based default still applies to existing non-kernel

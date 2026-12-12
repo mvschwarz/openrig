@@ -330,7 +330,8 @@ configurations, as below; do not take the pin from a cached page summary.
      and don't ask again, when it covers the commands this goal will repeat
      in this project. Keeping prompts on covers them all. A choice for other
      commands or another scope, such as a user-wide rule for `rig` commands,
-     doesn't authorize broader changes. For a new default-Auto team, explain\n     Manual without requiring another choice.
+     doesn't authorize broader changes. For a new default-Auto team, explain
+     Manual without requiring another choice.
    - **For existing or custom permission setups, only when wanted:** name the command families
      this goal will repeat in their folder that the team default leaves
      asking: running what the team builds (for example `python3 <its tool>.py`

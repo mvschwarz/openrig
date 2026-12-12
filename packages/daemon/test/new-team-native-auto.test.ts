@@ -17,7 +17,7 @@ import type { RigSpec, LegacyRigSpec } from "../src/domain/types.js";
 
 const ROOT = "/project/new-team";
 const dbs: ReturnType<typeof createFullTestDb>[] = [];
-afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
+afterEach(() => { vi.restoreAllMocks(); for (const db of dbs.splice(0)) db.close(); });
 function fixture() {
   const db = createFullTestDb(); dbs.push(db);
   const rigRepo = new RigRepository(db), podRepo = new PodRepository(db), registry = new SessionRegistry(db), eventBus = new EventBus(db);
@@ -48,6 +48,50 @@ function spec(name = "new-team"): RigSpec {
 }
 
 describe("native Auto for new Claude teams", () => {
+  for (const door of ["instantiate", "materialize"] as const) {
+    it(`${door}: an unavailable new-default read reports and preserves an unread Manual choice and siblings`, async () => {
+      const f = fixture(); const original = NativePermissionStore.prototype.read;
+      let failed = false;
+      vi.spyOn(NativePermissionStore.prototype, "read").mockImplementation(function (nodeId) {
+        if (!failed && (f.db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(nodeId) as { logical_id: string }).logical_id === "dev.worker") { failed = true; throw new Error("selection storage unavailable"); }
+        return original.call(this, nodeId);
+      });
+      const s = spec(); s.pods[0]!.members.push({ ...s.pods[0]!.members[0]!, id: "sibling" });
+      const result = await f.inst[door](RigSpecCodec.serialize(s), ROOT, { recordCreated: (rigId, nodeId) => {
+        if (nodeId && f.rigRepo.getRig(rigId)!.nodes.find(n => n.id === nodeId)?.logicalId === "dev.worker")
+          f.store.write(nodeId, { runtime: "claude-code", mode: "manual" }, "person", "Prefer Manual");
+      } });
+      expect(result.ok, JSON.stringify(result)).toBe(true); if (!result.ok) return;
+      expect(result.result.warnings?.join(" ")).toMatch(/Auto default.*unavailable/i);
+      const nodes = f.rigRepo.getRig(result.result.rigId)!.nodes;
+      expect(nodes).toHaveLength(3);
+      expect(f.store.read(nodes.find(n => n.logicalId === "dev.worker")!.id)).toMatchObject({ mode: "manual", actor: "person" });
+      expect(f.store.read(nodes.find(n => n.logicalId === "dev.sibling")!.id)).toMatchObject({ mode: "auto" });
+      expect(result.result.nodes.every(n => n.status !== "failed")).toBe(true);
+    });
+    it(`${door}: a failed automatic write reports without rolling back topology`, async () => {
+      const f = fixture(); const original = NativePermissionStore.prototype.write;
+      vi.spyOn(NativePermissionStore.prototype, "write").mockImplementation(function (nodeId, selection, actor, reason) {
+        if (selection?.mode === "auto") throw new Error("default write unavailable");
+        return original.call(this, nodeId, selection, actor, reason);
+      });
+      const result = await f.inst[door](RigSpecCodec.serialize(spec()), ROOT);
+      expect(result.ok, JSON.stringify(result)).toBe(true); if (!result.ok) return;
+      expect(result.result.warnings?.join(" ")).toMatch(/Auto default.*unavailable/i);
+      expect(f.rigRepo.getRig(result.result.rigId)!.nodes).toHaveLength(2);
+    });
+  }
+  it("legacy creation keeps topology and reports an unavailable new-default read", async () => {
+    const f = fixture(); vi.mocked(f.tmux.hasSession).mockResolvedValue(false);
+    vi.spyOn(NativePermissionStore.prototype, "read").mockImplementationOnce(() => { throw new Error("selection storage unavailable"); });
+    const s: LegacyRigSpec = { schemaVersion: 1, name: "legacy", version: "1.0.0", nodes: [
+      { id: "worker", runtime: "claude-code", role: "worker", cwd: "/" }, { id: "review", runtime: "codex", role: "reviewer", cwd: "/" },
+    ], edges: [] };
+    const result = await f.legacy.instantiate(s);
+    expect(result.ok, JSON.stringify(result)).toBe(true); if (!result.ok) return;
+    expect(result.result.warnings?.join(" ")).toMatch(/Auto default.*unavailable/i);
+    expect(f.rigRepo.getRig(result.result.rigId)!.nodes).toHaveLength(2);
+  });
   for (const door of ["instantiate", "materialize"] as const) {
     it(`${door}: records Auto once and keeps the Codex team workspace default`, async () => {
       const f = fixture(); const result = await f.inst[door](RigSpecCodec.serialize(spec()), ROOT);
