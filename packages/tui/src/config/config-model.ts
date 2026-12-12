@@ -193,6 +193,11 @@ export function configLines(state: ViewState, snap: FleetSnapshot, width: number
   });
 }
 
+function slackStatusHint(target: string | undefined): string {
+  if (!target || target === "unreported") return "rig slack status";
+  return `OPENRIG_URL='${target.replace(/'/g, `'"'"'`)}' rig slack status`;
+}
+
 function configContentLines(state: ViewState, snap: FleetSnapshot, width: number): ContentLine[] {
   const read = snap.config ?? null;
   const category = state.configCategory;
@@ -235,7 +240,7 @@ function configContentLines(state: ViewState, snap: FleetSnapshot, width: number
     { text: `Slack: ${snap.connections?.state ?? "unavailable"} · external reach unverified` },
     { text: `Source: ${read.sources.find((s) => s.id === "slack")?.state ?? "unavailable"}` },
     { text: `Gateway: ${snap.connections?.running.state ?? "unreported"}; configuration ${snap.connections?.running.applied ?? "unreported"}` },
-    { text: `Next: ${snap.connections?.nextAction ?? "rig gateway status"}` },
+    { text: `Next: ${snap.connections?.nextAction ?? slackStatusHint(snap.daemonTarget)}` },
     { text: "Guidance only; verification contacts Slack explicitly." },
   ], width));
   // A pairing request is decided directly here (the Feed's pairing item opens this page on it).
