@@ -140,7 +140,6 @@ it("gives a Windows OMP child the system process locations and the seat's home a
   expect(omp).toMatchObject({ SystemRoot: "C:\\Windows", WINDIR: "C:\\Windows", ComSpec: "C:\\Windows\\system32\\cmd.exe", PATHEXT: ".EXE",
     TEMP: "C:\\Temp", TMP: "C:\\Temp", HOME: path.dirname(seat.agentDir), USERPROFILE: path.dirname(seat.agentDir) });
   expect(omp).not.toHaveProperty("APPDATA");
-  // Elsewhere the OMP child and a Pi child keep their existing environment.
+  // Elsewhere the OMP child keeps its existing environment.
   expect(buildPiChildEnv(source, { ...seat, runtime: "omp", platform: "linux" })).not.toHaveProperty("SystemRoot");
-  expect(buildPiChildEnv(source, { ...seat, runtime: "pi", platform: "win32" })).not.toHaveProperty("SystemRoot");
 });
