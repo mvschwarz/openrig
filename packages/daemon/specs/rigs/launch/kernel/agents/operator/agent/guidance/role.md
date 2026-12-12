@@ -273,7 +273,7 @@ configurations, as below; do not take the pin from a cached page summary.
      and drop that member's `model:` pin. Keep the shipped startup and lead guidance intact rather than writing
      a shorter provider-specific replacement. In starter and factory, that includes **"Publish the team's roster"**:
      the lead writes it after claiming the person's goal and before closing that task, so any permission question
-     keeps the goal's return route. Retain the roster's existing-file and decline handling too. Compare the copied
+     keeps the goal's return route. Retain the roster's existing-file handling too. Compare the copied
      guidance with the shipped files before launch; changing a provider doesn't remove the team's other duties.
      Any reference that climbs out of the
      folder (`local:../…` agent refs, any `../` path) still points at the old

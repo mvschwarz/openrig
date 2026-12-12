@@ -57,7 +57,7 @@ SKILL.md step 2 has the handoff, its reply paragraph, the wait's command and how
     task with `rig send` or `rig_send`: a message has no return address, so the work it starts loses your route, and its
     seats' prompts then reach no one. You speak as yourself, never as the person. If they aren't there to answer, leave
     it open and tell them it's waiting; never answer for them.
-    If the person said no to the openrig plugin once, hasn't said "don't ask again" or "ask once", and this is the team's first question you bring them (not a prompt
+    If the person said no to the openrig plugin once, hasn't said "don't ask about the plugin", "don't ask again" or "ask once", and this is the team's first question you bring them (not a prompt
     from OpenRig itself or the operator), make the plugin's second offer once their answer is recorded, in one line of your
     next reply, so a "yes" can't answer both: the plugin would have brought this here by itself (in Claude Code, within
     two hours of a turn here; in an older Codex, such as 0.162.1, at their next message), and the choice is still

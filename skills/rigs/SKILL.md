@@ -94,8 +94,9 @@ has the cases.
    wait, started again each time it ends.
 4. **Bring the team's prompts here; don't send the person to attach** to a seat's terminal to answer, and don't type
    raw tmux keys into a seat. Use `rig seat decide-permission` for a seat's own ask, including your decision under
-   their explicit standing rule. Use `rig send` only for their answer to a prompt with no usable ask, after a fresh
-   capture shows that same prompt. A missing prompt takes no keys. If your app refuses that
+   their explicit standing rule. For a current prompt with no ask, use `rig send` for their answer or your own
+   decision under their explicit standing rule, after a fresh capture. Record which it is. A missing prompt takes
+   no keys; a changed prompt can't use an old answer. Tell them when their answer wasn't sent and why. If your app refuses that
    send, tell them what it refused and why, and let them choose; don't retry it another way.
    *Example:* not "run `tmux attach -t dev-build@starter` and press 1", but "The builder wants to run `git status`.
    Allow it?", then relay their answer.
@@ -234,8 +235,10 @@ commands; if the two ever differ, this step is right.
     > permission prompt in this work is their question too: send me its own text and choices, the seat, what it was
     > doing and any escalation's id, unless a question about that prompt is already open at my address. Whoever sent
     > the question passes on the answer, and no one else does. Use `rig seat decide-permission` for a seat's own
-    > permission ask, with `--relay --person-said` for the person's choice. Only if no usable ask exists, capture the
-    > seat again: an absent prompt takes no keys, and a changed prompt needs a new answer. Then use
+    > native permission ask, with `--relay --person-said` for the person's choice. A stale, ended or already answered
+    > ask takes no new answer or key retry; tell me why. Only if this prompt has no ask, capture the
+    > seat again: an absent prompt takes no keys, and a changed prompt can't use the old answer. Tell me when the
+    > answer wasn't sent and why. Then, only for the same current prompt, use
     > `rig send <seat> "<key>" --dangerously-interact --reason 'task <question id>: <their answer>'`
     > with the key the prompt shows for their choice (for Escape, `$'\e'` in place of `"<key>"`, never the word). Keep
     > the reason in single quotes so the shell runs nothing in their words, and write each `'` in them as `'\''`. A no
@@ -303,7 +306,8 @@ commands; if the two ever differ, this step is right.
     ([references/writes-and-scope.md](references/writes-and-scope.md)); make it here only if that moment passed without
     it. Ask even when you expect a no: "I'll leave it out unless requested" names the plugin but gives them no
     question to answer. If they already declined it without being asked, that is their answer: install nothing.
-    An explicit "don't ask again" or "ask once" also rules out the later reminder below.
+    If they said "don't ask me about the plugin", even before this first offer, skip this offer and all reminders.
+    That is not permission to install it. An explicit "don't ask again" or "ask once" also rules out the later reminder below.
     Either way, make it as the fact it answers: nothing wakes you between turns, so a question the team
     sends while they're away waits until they next write. With a Codex whose `codex queue` has `--resume` (0.171.0
     does), the plugin brings it here by itself; an older Codex, such as 0.162.1, still holds it until their next
@@ -349,7 +353,7 @@ commands; if the two ever differ, this step is right.
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
     with their words in single quotes and each `'` in them written as `'\''`. If they said no to the openrig plugin
-    once, haven't said "don't ask again" or "ask once", and this is the team's first question you bring them (not a prompt from OpenRig itself or the operator), make
+    once, haven't said "don't ask about the plugin", "don't ask again" or "ask once", and this is the team's first question you bring them (not a prompt from OpenRig itself or the operator), make
     the plugin's second offer once their answer is recorded, in one line of your next reply, so a "yes" can't answer both:
     the plugin would have brought this here by itself (in Claude Code, within two hours of a turn here; in an older
     Codex, such as 0.162.1, at their next message), and the choice is still theirs. Never answer a question task with
