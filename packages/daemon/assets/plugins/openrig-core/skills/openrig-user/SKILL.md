@@ -312,6 +312,11 @@ every existing one; only a complete six-entry scaffold is a no-op. Run
 `rig workspace validate /path/to/new/workspace --json` after to confirm the
 contract holds.
 
+### Standing or recurring work (a service)
+
+A daily digest or a weekly report is a service, not a mission that ends: a mission folder with `workshape: service`, an
+owner seat, a runbook and a `periodic-reminder` clock. The `running-a-service` skill sets one up, with the exact commands.
+
 ### Create a workflow inside an existing workspace
 
 Authoring is operator-or-agent; validation + instantiation are

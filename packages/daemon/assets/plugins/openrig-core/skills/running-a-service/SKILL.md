@@ -1,0 +1,141 @@
+---
+name: running-a-service
+description: Use when a person asks for standing or recurring work rather than a project that ends (a daily digest, a weekly report, keeping something tidy, answering a kind of request as it comes), when setting one up so it shows under its project in Work, or when a queue row belongs to one. The ongoing counterpart of mission-slice-sop.
+---
+
+# Running a standing service
+
+OpenRig work comes in two shapes:
+- **A mission:** bounded work that ends, split into slices (`mission-slice-sop`).
+- **A service:** a standing responsibility someone relies on. Its items finish; the responsibility doesn't.
+
+A mission is to a slice what a service is to an area. A service is what someone asks "is it working?" about: it has its
+own intent, people who rely on it, an owner seat and a standby, and its own clocks.
+
+This "service" is unrelated to a rig spec's `services:` (Docker Compose) and to the OpenRig daemon running as a service.
+
+## Where it lives
+- **A service is a mission folder** whose `SPEC.md` front matter says `workshape: service`. Its areas, where it needs any, are
+  its slices. A mission without the field is ordinary bounded work.
+- **It belongs to a project:** a folder with a `project.yaml`, at `$(rig config get workspace.root)/projects/<project-id>`.
+  That `projects/` folder inside the workspace is Core's default projects root, and it's where Work looks. A projects
+  root moved elsewhere with `workspace.projects_root` isn't one Work finds.
+  The service is `<project>/missions/<service>/`.
+- **Its work is queue rows** tagged `project:<project-id>` and `mission:<service>`. Those tags are what Work counts for the
+  service and what refocus traces. A row without them isn't counted.
+
+## Set one up
+Ask the person first: what the service produces and for whom, which seat should own it, and, for a timed duty, the time
+and the time zone they mean ("9 AM where you are: is that Europe/London?"). Then:
+
+1. **The project.** Use the person's existing project when there is one: a folder under
+   `$(rig config get workspace.root)/projects` that holds a `project.yaml`. Otherwise create it:
+   ```bash
+   P="$(rig config get workspace.root)/projects/<project-id>"
+   mkdir -p "$P"
+   ```
+   with `$P/project.yaml`, in exactly this shape:
+   ```yaml
+   schema: openrig.project/v0alpha1
+   kind: project
+   metadata:
+     id: <project-id>
+     name: <the name people see>
+   ```
+   Write it in this block form, with `id` and `name` each on their own line under `metadata:`. With the one-line form
+   (`metadata: { id: …, name: … }`), some versions of Work show no project. `name` is the name Studio and Core show.
+   Then `$P/SPEC.md`, the project's own intent (Core reads the folder only when this file has valid front matter):
+   ```markdown
+   ---
+   intent: "<what this project is for, in one sentence>"
+   ---
+   # <Project name>
+   ```
+   The project id is up to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit. A project
+   whose folder sits inside another project's can add a `scope:` block with `idPrefix: <two or three uppercase
+   letters>` on its own line, so its mission ids don't repeat the other project's (`OPR` by default).
+2. **The service folder,** with the existing tool so it gets proper ids:
+   ```bash
+   rig scope --workspace "$P" mission create <service> --title "<Service title>" --intent "<what stays true while it runs>"
+   ```
+3. **Mark it a service:** add the fields in `templates/SERVICE-FRONTMATTER.md` (beside this file) to its `SPEC.md` and write
+   its body: what it keeps true, who relies on it, its standing duties, its areas. Keep what `mission create` wrote.
+4. **Its runbook:** copy `templates/RUNBOOK.md` beside the `SPEC.md` and write the steps the owner follows on each run,
+   with exact commands. Add `POLICY.md` and `REGISTER.md` from `templates/` when the service takes requests or has
+   emergency changes; a small timed service doesn't need them.
+5. **The owner:** a named seat that's running (`rig ps --nodes`). If the person has no seat for this work, propose one and
+   start it once they agree. Write it as `owner:` in the front matter.
+6. **Its clock,** for each standing duty on a schedule: see the next section. A duty that depends on a clock needs the
+   clock installed, not just written down.
+7. **Tag its work.** When you create a row for the service, give it `--tags project:<project-id>,mission:<service>`. When a
+   row for it arrives without them, add them: `rig queue tag <id> --add project:<project-id> --add mission:<service>`.
+   Tags are added in any state and never removed.
+
+Check it before telling the person it's done: `rig scope --workspace "$P" mission show <service>` reads the folder, and
+`rig watchdog list` shows the clock.
+
+## A duty at a time of day (a weekday 9 AM digest)
+OpenRig's repeating clock is a `periodic-reminder` watchdog: it repeats every `--interval-seconds`, and its first reminder
+comes one interval after you register it. It has no calendar, weekday or time-zone setting, and no start-time option.
+So a daily duty at a time of day is built like this:
+
+1. **Start the clock at the time itself.** Work out the minutes from now until the next 9:00 in the person's time zone
+   (`TZ=<zone> date`). Arm a one-shot wake for yourself at that moment, on a row you hold:
+   ```bash
+   rig queue create --destination <your-session> --tags project:<project-id>,mission:<service> \
+     --summary "Start <service>'s daily clock at 09:00 <zone>" --body "Register its daily reminder, then close this row."
+   rig queue claim <row-id>
+   rig queue block <row-id> --on external:<service>-start-time --wake-after <minutes>m \
+     --continuation "Register <service>'s daily reminder now (runbook: <path>/RUNBOOK.md), check rig watchdog list, close this row."
+   ```
+2. **At that wake, register the daily reminder** on the owner seat, once. First check `rig watchdog list` for one already
+   aimed at this service and owner, so there's never a second. Save `<service>-reminder.yaml` in the service folder:
+   ```yaml
+   policy: periodic-reminder
+   target:
+     session: <owner-session>
+   message: "<Service title>: today's run. Follow <path>/RUNBOOK.md. On Saturday or Sunday in <zone>, skip it."
+   ```
+   ```bash
+   rig watchdog register --spec <path>/<service>-reminder.yaml --policy periodic-reminder \
+     --target-session <owner-session> --interval-seconds 86400 --registered-by <your-session>
+   ```
+   Register it yourself, aimed at the owner: a reminder can stop when the agent that registered it is replaced, if it
+   wakes that same agent. Write the watchdog id in the service's `SPEC.md` standing duties. Its first reminder comes 24
+   hours after you register it, so the first run is the next day's 9:00, not today's.
+3. **The runbook skips weekends.** Its first step is `TZ=<zone> date +%u`: 6 or 7 is Saturday or Sunday, so the owner does
+   nothing and stops. The reminder still arrives on those days.
+
+Tell the person plainly what they're getting, including the day of the first real run: "It runs at 9:00 <zone> on
+weekdays, starting <day>. On Saturday and Sunday the reminder still comes and the service skips it." And its limits:
+- **Daylight-saving time:** the clock counts 24 hours, so after a change it lands an hour early or late. Re-start it at
+  9:00 with step 1, after stopping the old one (`rig watchdog stop <id>`).
+- **A machine that's off or asleep at 9:00:** the reminder comes when OpenRig runs again, and later ones keep that new time.
+  The runbook's first step can check the time and re-start the clock the same way.
+
+More on reminders: the reference page `keeping-a-watch.md`, "Recurring reminders for agents", in the installed OpenRig
+package's `daemon/docs/reference/` folder.
+
+## What Work shows today
+Work lists the service under its project, with its open items, what's stuck and what needs the person. It doesn't show a
+schedule. Say where the schedule lives instead: "It runs at 9:00 <zone> on weekdays; that schedule is in the service's
+runbook and its reminder, not in Work." Don't promise a Work version that shows it.
+
+## Run it
+- **Intake:** claim a row that's the service's; hand one that isn't to its owner with one line. The receiver tags (see set-up step 7).
+- **Own it to the end:** do it, or block it on a real dependency with a wake. A decision that belongs to the person (their
+  money, data or accounts) is a real dependency: ask once, block on it with a wake, carry on with the rest.
+- **Resolve:** close with a reason and one line the requester can read. Across hosts, return a row.
+- **Learn:** a repeat becomes a runbook step or a script; a real improvement becomes a mission in the same project; a
+  hurried change gets a `REGISTER.md` entry with how to undo it.
+- **Messages carry a decision or a needed action,** not status. Status lives on the row.
+
+## Hand over or retire
+- **A standby** is silent while the owner works. It takes over only when the owner is out, with one line in the service's
+  `NOTES.md` ("took over <what> because <why>"), and one when it hands back.
+- **A new owner:** the old owner writes the handover in `NOTES.md` (duties, open rows, what it does unasked); the new owner
+  takes over in one step (the `owner:` field changes, the old owner stops), and moves the clock: stop the old reminder,
+  register one aimed at the new owner.
+- **Retire:** stop its reminders, set `status: retired`, keep the folder.
+
+Not a ticket desk and not a ceremony: match rigor to stakes, and where a template doesn't fit, use judgment and write down why in `NOTES.md`.
