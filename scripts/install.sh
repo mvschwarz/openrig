@@ -41,9 +41,10 @@ install_npm() {
       inspect("\n");
       const status = code !== null && code >= 0 ? code : signal ? 128 + (constants.signals[signal] ?? 0) : 127;
       if (status !== 0 && denied) {
-        console.error("\nnpm could not write to its global install location (EACCES).");
-        console.error("Use the documented user-owned Node/npm route (including nvm), then retry this installer:");
+        console.error("\nnpm reported a permission error (EACCES). Check the failed path in its output above.");
+        console.error("Only if the failed path is inside npm\u0027s global prefix (shown by npm prefix -g), use the documented user-owned Node/npm route (including nvm), then retry:");
         console.error("https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start");
+        console.error("For a cache path or another location, follow npm\u0027s error for that path; changing Node/npm may not fix it.");
       }
       process.exitCode = status;
     });

@@ -333,15 +333,36 @@ test("chosen-provider setup failure keeps its status, output and retry choice", 
   assert.match(r.stderr, /rig setup --providers claude/);
 });
 
-for (const code of ["npm error code EACCES", "npm ERR! code EACCES"]) test(`npm permission error offers the existing user-owned Node route: ${code}`, t => {
-  const f = fixture(t, { INSTALL_EXIT: "243", NPM_ERROR: code });
+for (const code of ["npm error code EACCES", "npm ERR! code EACCES"]) test(`global-path npm permission error conditions the existing Node remedy: ${code}`, t => {
+  const f = fixture(t, { INSTALL_EXIT: "243" });
+  const failedPath = path.join(f.prefix, "lib/node_modules/@openrig");
+  f.env.NPM_ERROR = `${code}\nnpm error path ${failedPath}`;
   const r = f.run();
   assert.equal(r.status, 243, r.stderr);
   assert.match(r.stdout, /npm native output/);
   assert.ok(r.stderr.includes(code), r.stderr);
-  assert.match(r.stderr, /npm could not write to its global install location/);
+  assert.ok(r.stderr.includes(failedPath), r.stderr);
+  assert.match(r.stderr, /npm reported a permission error \(EACCES\)/);
+  assert.match(r.stderr, /Only if the failed path is inside npm.s global prefix/);
+  assert.ok(!r.stderr.includes("npm could not write to its global install location"));
   assert.match(r.stderr, /user-owned Node\/npm.*nvm/);
   assert.match(r.stderr, /getting-started\.md#before-you-start/);
+  assert.ok(!/sudo|chown|another user owns/.test(r.stderr));
+  assert.ok(!f.calls().some(c => c.startsWith("installed:")));
+});
+
+test("cache-path EACCES preserves npm error and status without diagnosing the global prefix", t => {
+  const f = fixture(t, { INSTALL_EXIT: "243" });
+  const failedPath = path.join(f.dir, ".npm/_cacache/tmp/entry");
+  f.env.NPM_ERROR = `npm error code EACCES\nnpm error syscall open\nnpm error path ${failedPath}`;
+  const r = f.run();
+  assert.equal(r.status, 243, r.stderr);
+  assert.ok(r.stderr.includes(f.env.NPM_ERROR), r.stderr);
+  assert.match(r.stdout, /npm native output/);
+  assert.match(r.stderr, /npm reported a permission error \(EACCES\)/);
+  assert.ok(!r.stderr.includes("npm could not write to its global install location"), r.stderr);
+  assert.match(r.stderr, /Only if the failed path is inside npm.s global prefix/);
+  assert.match(r.stderr, /For a cache path or another location, follow npm.s error for that path/);
   assert.ok(!/sudo|chown|another user owns/.test(r.stderr));
   assert.ok(!f.calls().some(c => c.startsWith("installed:")));
 });

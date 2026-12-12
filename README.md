@@ -61,7 +61,7 @@ The first line shows the plan and changes nothing. The second installs the lates
 
 If setup reports that it isn't complete, follow the fixes for the provider you intend to use. For Claude Code only, run `rig setup --providers claude`; for Codex only, use `rig setup --providers codex`. The other provider is skipped, so you don't need its sign-in. You don't need to reinstall the CLI. Keep following any PATH, port or selected-provider fixes; the question about adding a line that helps your agent find OpenRig instructions is optional, not a failed check.
 
-If `npm install -g` reports `EACCES`, follow [Before you start](docs/reference/getting-started.md#before-you-start) to install Node/npm for your own account, using nvm where described. Then retry the OpenRig CLI installation command. The original npm error explains why installation failed.
+If `npm install -g` reports `EACCES`, check the failed path in npm's error. Only if it is inside npm's global prefix (shown by `npm prefix -g`), follow [Before you start](docs/reference/getting-started.md#before-you-start) to install Node/npm for your own account, using nvm where described, then retry. For a cache path or another location, follow npm's error for that path; changing Node/npm may not fix it.
 
 **Before starting:** OpenRig also starts its operator and other kernel agents. Their default permissions allow work without asking at every step and can reach beyond your project. Review [the defaults and settings that change them](#what-openrig-changes-on-your-machine).
 
