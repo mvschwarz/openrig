@@ -63,8 +63,9 @@ The full rules are in step 2, "Bring seat permission prompts to the person here"
   A task telling you to bring a particular question to the person still needs their answer; don't replace it with
   a standing-rule decision. Use the ask for a standing-rule decision too, even if a capture shows no prompt:
   it reports whether that ask is still open. If it is stale, ended or already answered, stop there; don't send keys
-  as a retry. Tell the person that this attempt sent no new answer and why. It takes their answer for as long as
-  the prompt stays open. Don't type into the seat for it: that answers it in the terminal and ends the ask.
+  as a retry, except that an already-answered reply with `native.notReached` follows the recovery below: after a fresh
+  capture of the same prompt, only the first recorded choice may go to the terminal. Tell the person that this attempt sent no new answer and why. It takes their answer for as long as
+  the prompt stays open. Outside that recovery, don't type into the seat for it: that answers it in the terminal and ends the ask.
   If the reply says the recorded answer hasn't reached the prompt (native.notReached), the hook hasn't read it
   recently. That does not cancel the answer: a resumed hook can still consume it. Tell the person which answer
   remains recorded and that delivery is unconfirmed; don't ask for a replacement as if it were canceled.
@@ -78,7 +79,7 @@ The full rules are in step 2, "Bring seat permission prompts to the person here"
   action and check that it fits the rule and their other limits. Record it as your decision under their quoted
   rule, not a fresh answer from them. Otherwise bring the prompt to them.
   Then send the key for their choice, or for your decision under that explicit rule:
-  `rig send <seat>@<rig> "<key>" --dangerously-interact --reason 'task <id>: <their choice, in their words>'`, with
+  `rig send <seat>@<rig> "<key>" --dangerously-interact --reason 'task <id>: <their choice, in their words; or your decision and their quoted standing rule>'`, with
   the goal's task ID (leave out `task <id>:` when there's no task), where `<key>` is the digit or letter that capture
   shows for their choice, never their words: the text is typed as keys, and a letter can pick a menu's shortcut. Keep
   the reason in single quotes, so the shell runs nothing in their words and the record keeps them as they wrote them;

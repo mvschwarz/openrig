@@ -44,7 +44,7 @@ in plain words, without pasting the config. They go in the selected Codex config
   (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them;
 - **when you are Codex, last in this same message: the optional openrig plugin question** ("When you are Codex", below). A
   writes message from Codex without it isn't finished. Leave it out only when their config already has
-  `[plugins."openrig@openrig-app"]` or they've already answered it.
+  `[plugins."openrig@openrig-app"]` or they've already answered it or said not to ask about the plugin.
 
 *Example, from Codex:* "Before the team's Codex seats start, OpenRig writes these to `~/.codex/config.toml`: [the writes
 above, in plain words]. OK to go ahead? Separately: do you also want the optional openrig plugin for this conversation
@@ -91,7 +91,8 @@ Ask it as its own question after what the launch asks, for example "Separately: 
 this conversation?" A yes to the launch, to the team's writes or to `openrig-core` isn't a yes to it. A reply that
 clearly answers it ("yes to both", "and the plugin too") counts, with no second confirmation. A bare "yes", or one that
 answers only the launch, doesn't: go on with the launch they approved, and ask about the plugin once more, alone, in
-your next message. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
+your next message, unless they said "don't ask about the plugin", "don't ask again" or "ask once". In that case,
+skip the follow-up: the unanswered plugin question is neither permission to install nor a denial. Keep a no or a condition as they said it. If the config already has `[plugins."openrig@openrig-app"]`
 with `enabled = false`, it's off by their own choice: say so, and don't run the install unless they now ask for it.
 Before you run it then, say that `codex plugin add` turns that entry back on. Never add it without their answer, on a team or headless launch included. This placement is for Codex only:
 in Claude Code, the offer stays at its point in SKILL.md step 2.

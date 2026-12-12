@@ -46,7 +46,7 @@ handoff first; new rules apply only from the next Codex session. Keep the permis
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
-5. Then offer the openrig plugin, unless this app already has it (step 2). In Codex, ask earlier: with the shared Codex
+5. Then offer the openrig plugin, unless this app already has it, they've declined it, or they've said not to ask about it (step 2). In Codex, ask earlier: with the shared Codex
    config writes you name before Codex seats first start, as its own question in that message
    ([references/writes-and-scope.md](references/writes-and-scope.md)). Otherwise (in Codex, only if that moment has
    passed), it's due once their answers to the
@@ -111,7 +111,7 @@ has the cases.
    one of those applies, and before Codex seats first start: say what they write in the shared Codex config, and, when
    you're Codex, end that same message with the optional openrig plugin question, as its own question (the reference has
    an example). A writes message from Codex without it isn't finished, unless their config already has the plugin or
-   they've already answered it.
+   they've already answered it or said not to ask about the plugin.
 6. **Read OpenRig's state with `rig` commands** (`rig queue`, `rig ps`, `rig whoami`), never by opening its database
    file: that file is OpenRig's own, and its layout changes between versions.
    *Example:* `rig queue show <id> --full`, not a query on `~/.openrig/openrig.sqlite`.
@@ -236,8 +236,9 @@ commands; if the two ever differ, this step is right.
     > doing and any escalation's id, unless a question about that prompt is already open at my address. Whoever sent
     > the question passes on the answer, and no one else does. Use `rig seat decide-permission` for a seat's own
     > native permission ask, with `--relay --person-said` for the person's choice. A stale, ended or already answered
-    > ask takes no new answer or key retry; tell me why. Only if this prompt has no ask, capture the
-    > seat again: an absent prompt takes no keys, and a changed prompt can't use the old answer. Tell me when the
+    > ask takes no new answer or key retry; tell me why. An already-answered reply with `native.notReached` follows
+    > the recovery in [references/seat-prompts.md](references/seat-prompts.md): only the first recorded choice may go
+    > to the same prompt after a fresh capture. For a prompt with no ask, capture the seat again: an absent prompt takes no keys, and a changed prompt can't use the old answer. Tell me when the
     > answer wasn't sent and why. Then, only for the same current prompt, use
     > `rig send <seat> "<key>" --dangerously-interact --reason 'task <question id>: <their answer>'`
     > with the key the prompt shows for their choice (for Escape, `$'\e'` in place of `"<key>"`, never the word). Keep
@@ -316,7 +317,8 @@ commands; if the two ever differ, this step is right.
     the approval of an install command. Because that ends your turn, relay any seat prompts that arrived meanwhile
     first, in the same reply, and put the offer last, as its own question: in Codex, that's the one exception to a
     message of its own with no other choice in it, so they don't wait for the person's next message. A bare yes to that reply isn't a yes to the
-    plugin: ask it once more, alone. Their answer doesn't hold up the work: the goal is already with the team, and
+    plugin: ask it once more, alone, unless they said "don't ask about the plugin", "don't ask again" or "ask once".
+    If so, skip the follow-up; the unanswered plugin question is neither permission to install nor a denial. Their answer doesn't hold up the work: the goal is already with the team, and
     the wait keeps running either way. If they chose the operator's pane or to talk later, nothing was handed over
     here: make this offer when they first hand work over through you, not with a task made up to reach it. Tell the
     person in plain words:
@@ -346,7 +348,7 @@ commands; if the two ever differ, this step is right.
     exits, resumes this conversation (`codex resume <its id>`), trusts them when Codex asks and sends any message. When
     the hooks can't find this install's `rig` or its home by themselves (OpenRig inside the project with its own home
     folder, say), give them the full command, not the short one Codex prints on exit. Tell the person whether it's
-    active. On no, install nothing. Unless they asked you not to ask again, offer it once more only after the team's first question you bring them
+    active. On no, install nothing. Unless they said "don't ask about the plugin", "don't ask again" or "ask once", offer it once more only after the team's first question you bring them
     (below). [references/install-and-plugin.md](references/install-and-plugin.md) has each app's commands, what
     Claude Code's screens ask and how to check it's active: open it before the offer.
   - **When a question arrives at your address,** read it in full (`rig queue show <id> --full`), show the person the
