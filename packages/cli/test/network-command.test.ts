@@ -229,6 +229,10 @@ const nameTakenFallback = "Another connection to the account already uses that n
 it.each([
   ["the account's advice", "Reconnect the existing agent, Replace it, or use a new agent.", "Reconnect the existing agent, Replace it, or use a new agent."],
   ["advice with terminal controls", "\u001b[31mReconnect\u001b[0m\nusing\tReplace\u0000or\u202euse a new agent.\u2028", "Reconnect using Replace or use a new agent."],
+  ["ordinary advice over the display cap", "a".repeat(401), "a".repeat(400)],
+  ["advice at the raw limit", "a".repeat(4096), "a".repeat(400)],
+  ["advice over the raw limit", "a".repeat(4097), nameTakenFallback],
+  ["oversized advice before whitespace cleaning", " ".repeat(4096) + "Reconnect.", nameTakenFallback],
   ["no message", undefined, nameTakenFallback],
   ["a null message", null, nameTakenFallback],
   ["a JSON object", { action: "Reconnect" }, nameTakenFallback],

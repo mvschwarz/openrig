@@ -788,10 +788,11 @@ function errorCode(body: unknown): string | null {
 /** Account advice is plain display text, not a serialized error body or terminal formatting. */
 function refusalMessage(body: unknown): string | null {
   const message = (body as { message?: unknown } | null)?.message;
-  if (typeof message !== "string") return null;
+  // Bound work before stripping terminal sequences from account-supplied text.
+  if (typeof message !== "string" || message.length > 4096) return null;
   const text = stripVTControlCharacters(message).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
   if (!text) return null;
-  try { JSON.parse(text); return null; } catch { return text; }
+  try { JSON.parse(text); return null; } catch { return text.slice(0, 400); }
 }
 
 /** The account's site: https, or plain http on the person's choice, with no credential in it. */
