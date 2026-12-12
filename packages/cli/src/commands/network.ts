@@ -20,6 +20,11 @@ interface Binding {
   lastContactAt: string | null; lastError: string | null; unencrypted?: boolean;
   /** Hub items someone else closed before this binding's result reached them. */
   closedElsewhere?: Array<{ hubItem: string; localItem: string }>;
+  nodeId?: string;
+  createdAt?: string;
+  installationId?: string | null;
+  accountInstallationId?: string | null;
+  provider?: { id: string; installation: string; participant: string; remoteInstallation?: string } | null;
   participantName?: string | null;
   credentialCleanup?: "pending" | "complete";
   providerRemoval?: "pending" | "confirmed" | "unconfirmed" | "superseded" | null;
@@ -147,6 +152,41 @@ function line(b: Binding): string {
   const conflicts = (b.closedElsewhere ?? []).map((c) => `\n  hub item ${c.hubItem} was closed elsewhere before its result arrived; the result stays on ${c.localItem}`).join("");
   const through = b.network?.network ? `  in ${networkName(b.network.network)}` : "";
   return `${b.id}  ${b.localSession} -> ${b.hubSeat} at ${shownHubUrl(b.hubUrl)}${through}${plain}  ${state}${b.lastError && b.state === "active" ? `  last error: ${b.lastError}` : ""}${conflicts}${accountNote(b)}${cleanup}`;
+}
+
+/** An exact local connection identity, never a display name or a claim about the hub's thread. Older daemons can
+ *  omit these fields; keep those rows separate. A replaced enrollment can keep its local id but change its account id. */
+function connectionIdentity(b: Binding): string | null {
+  if (!b.nodeId || b.installationId === undefined || b.accountInstallationId === undefined || b.provider === undefined
+    || (b.installationId && !b.accountInstallationId)) return null;
+  return JSON.stringify([b.nodeId, b.hubUrl, b.hubSeat, b.installationId, b.accountInstallationId,
+    b.provider ? [b.provider.id, b.provider.installation, b.provider.participant, b.provider.remoteInstallation ?? null] : null]);
+}
+
+/** Human status leads each connection with its current binding. Only strictly older ended rows with one exact match become
+ *  history; every row and its cleanup/conflict notes remain visible. JSON and storage use the original list. */
+function statusLines(bindings: Binding[]): string[] {
+  const active = bindings.filter(b => b.state === "active");
+  const currentByIdentity = new Map<string, Binding | null>();
+  for (const b of active) {
+    const key = connectionIdentity(b);
+    if (key !== null) currentByIdentity.set(key, currentByIdentity.has(key) ? null : b);
+  }
+  const history = new Map<Binding, Binding[]>(), separate: Binding[] = [];
+  for (const b of bindings) {
+    if (b.state === "active") continue;
+    const key = connectionIdentity(b), current = key === null ? null : currentByIdentity.get(key);
+    if ((b.state === "revoked" || b.state === "disconnected") && current
+      && Date.parse(b.createdAt ?? "") < Date.parse(current.createdAt ?? "")) {
+      const previous = history.get(current) ?? [];
+      previous.push(b);
+      history.set(current, previous);
+    } else separate.push(b);
+  }
+  return [...active.map(b => {
+    const previous = history.get(b);
+    return line(b) + (previous?.length ? `\n  Previous local connections:\n${previous.map(old => line(old).split("\n").map(part => `    ${part}`).join("\n")).join("\n")}` : "");
+  }), ...separate.map(line)];
 }
 
 /** `rig network`: connect a selected local seat to a participant of a remote hub (an account's network rig, or
@@ -305,7 +345,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const inventory = ((d.inventory as { installations?: InventoryStatus[] } | null | undefined)?.installations ?? []);
         // The choice as it is now, then what the account last did, which can predate a change.
         const withInventory = (i: Installation) => `${enrolled(i)}\n  ${sharingLine(i)}${inventoryLine(inventory.find((s) => s.installation === i.id))}`;
-        return [...installations.map(withInventory), ...(bindings.length ? bindings.map(line) : ["No seats are connected to a hub."])].join("\n");
+        return [...installations.map(withInventory), ...(bindings.length ? statusLines(bindings) : ["No seats are connected to a hub."])].join("\n");
       });
     });
 
