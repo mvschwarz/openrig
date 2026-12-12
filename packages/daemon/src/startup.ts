@@ -3657,12 +3657,22 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // same records a registered daemon serves over http. Started with the connector once the listener is up.
   {
     const { FleetInventoryExporter, loadInventoryRegistry } = await import("./domain/network/fleet-inventory.js");
+    const { MachineDirectory, writeCoreReport } = await import("./domain/network/machine-directory.js");
+    // Where this machine's environment provides the directory file, this build's version and capabilities beside it.
+    try {
+      const { BUILD_INFO } = await import("./build-info.js");
+      if (writeCoreReport({ coreVersion: BUILD_INFO.semver })) console.log("[network] wrote hosted/core-report.json");
+    } catch (error) {
+      console.log(`[network] couldn't write hosted/core-report.json: ${(error as Error).message}`);
+    }
     const { NetworkInstallationStore } = await import("./domain/network/network-installations.js");
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
     deps.fleetInventory = new FleetInventoryExporter({
       installations: new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId }),
+      // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
+      directory: new MachineDirectory(),
       activeBindings: () => bindings.active(),
       loadRegistry: () => loadInventoryRegistry(),
       readLocal: async (path) => {

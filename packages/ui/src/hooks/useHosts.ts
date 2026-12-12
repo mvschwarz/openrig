@@ -37,7 +37,10 @@ async function fetchHosts(): Promise<HostsResponse> {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(body.error ?? `HTTP ${res.status}`);
   }
-  return (await res.json()) as HostsResponse;
+  const body = (await res.json()) as HostsResponse;
+  // A machine the network's directory lists, with no route from this daemon (status "unrouted"), isn't a host this dashboard can
+  // select or read: every host-keyed read would be refused. Its rows stay out, so the host level and fleet read look as before.
+  return { ...body, hosts: (body.hosts ?? []).filter((h) => (h as { status?: string }).status !== "unrouted") };
 }
 
 export function useHosts() {

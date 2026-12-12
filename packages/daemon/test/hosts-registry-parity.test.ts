@@ -18,7 +18,7 @@ import {
   resolvePlacementHost,
   resolvePullReceiver as daemonResolvePullReceiver,
 } from "../src/domain/hosts/hosts-registry-reader.js";
-import { loadHostRegistry as cliLoadHostRegistry, validateHostRegistry as cliValidate, resolvePullReceiver as cliResolvePullReceiver, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry } from "../../cli/src/host-registry.js";
+import { loadHostRegistry as cliLoadHostRegistry, validateHostRegistry as cliValidate, resolvePullReceiver as cliResolvePullReceiver, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry, resolveHost as cliResolveHost } from "../../cli/src/host-registry.js";
 import { addHostEntry as daemonAddHostEntry, updateHostEntry as daemonUpdateHostEntry, removeHostEntry as daemonRemoveHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 
 const SRC = "/fixture/hosts.yaml";
@@ -357,6 +357,17 @@ describe("hosts-registry reader — daemon behaviors", () => {
       expect(res.error).toContain("unknown host id 'nope'");
       expect(res.error).toContain("Known host ids: a");
     }
+  });
+
+  it("both twins refuse a directory-only id (directory:<machine id>) the same way, saying it has no route here, never that it's gone", () => {
+    // An alias equal to the machine id still resolves to its own entry; only the prefixed id is refused.
+    const reg = { hosts: [{ id: "host-b", transport: "ssh" as const, target: "b.local" }] };
+    const daemon = resolveHost(reg, "directory:host-b");
+    const cli = cliResolveHost(reg, "directory:host-b");
+    expect(daemon).toEqual(cli);
+    expect(daemon).toEqual({ ok: false, error: "'directory:host-b' is listed in the network's directory, but this machine has no route to it yet. Pair or link it here to act on it." });
+    expect(resolveHost(reg, "host-b")).toMatchObject({ ok: true, host: { id: "host-b" } });
+    expect(cliResolveHost(reg, "host-b")).toMatchObject({ ok: true, host: { id: "host-b" } });
   });
 
   it("placement resolution rejects ssh-transport hosts with the remote-up fix message (mirrors runRemoteHttpOp's shipped rejection, surfaced at validation time)", () => {
