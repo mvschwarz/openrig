@@ -2501,6 +2501,21 @@ describe("SeatHandoverService", () => {
     expect(await noReason.json()).toMatchObject({ ok: false, code: "missing_reason" });
   });
 
+  it("carries the automatic Auto fallback through a fresh Claude handover", async () => {
+    const { node } = seedSeat({ runtime: "claude-code" });
+    new NativePermissionStore(db).recordNewTeamDefault(node.id);
+    capturePaneScreen.mockResolvedValue("Claude Code v2.1.303\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id" });
+    const claudeService = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: tmux(), runtimeAdapters: { "claude-code": { runtime: "claude-code", launchHarness, checkReady } as unknown as RuntimeAdapter },
+      predecessorRecapResolver: resolvePredecessorRecap as never, readinessTimeoutMs: 50, sleep: async () => {} });
+    const result = await claudeService.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh", operator: "orch-lead@seat-rig" });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    expect(launchHarness.mock.calls[0]![0]).toMatchObject({ permissionMode: "auto",
+      automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } });
+    expect(new NativePermissionStore(db).read(node.id)).toMatchObject({ actor: "openrig" });
+  });
+
   it.each([undefined, "none"] as const)("carries current rules, model, Advisor and MCP selection (%s) to the successor", async claudeMcp => {
     const { node } = seedSeat({ runtime: "claude-code", model: "claude-sonnet-5-5", advisor: "opus" });
     rigRepo.setNodeClaudeMcp(node.id, claudeMcp ?? null);

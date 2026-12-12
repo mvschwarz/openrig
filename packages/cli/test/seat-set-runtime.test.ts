@@ -159,6 +159,18 @@ describe("rig seat set-runtime", () => {
     expect(json.exitCode).toBe(0);
   });
 
+  it("describes kept automatic Auto and its unavailable-support fallback without calling it the person's choice", async () => {
+    const fallback = "Native Auto default unavailable for the successor; its launch will keep the prior team defaults if support is still unavailable.";
+    const answer = { status: 200, data: { ...plan, from: "claude-code", to: "claude-code", accountHome: "/accounts/next", permission: { mode: "auto", source: "kept", automaticDefault: true },
+      permissionCheck: { mode: "auto", status: "unverified", fallback } } };
+    const human = await run(answer, ["dev.impl@my-rig", "--runtime", "claude-code", "--account-home", "/accounts/next", "--reason", "Move account", "--dry-run"]);
+    expect(human.logs).toContain("  permissions: OpenRig's automatic Auto default, kept; member and rig policies still take precedence");
+    expect(human.logs).toContain(fallback);
+    expect(human.logs.join("\n")).not.toContain("Blocker");
+    expect(human.logs.join("\n")).not.toContain("auto (the seat's own choice");
+    expect(human.exitCode).toBeFalsy();
+  });
+
   it("a completed switch says the successor confirmed, and what happened to the seat's queue", async () => {
     const done = { ...plan, dryRun: false, switchId: "01SW", confirmation: { note: "picking up the review", at: "x" }, openRows: 3, claimsMoved: 1, recoveryPending: false };
     const { calls, logs, exitCode } = await run({ status: 200, data: done }, ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Codex limit", "--confirm-timeout", "120"]);

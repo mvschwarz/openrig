@@ -133,18 +133,34 @@ describe("automatic new-team Auto availability", () => {
     expect(command.mock.calls[0]![0]).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
     expect(result.warnings?.join(" ") ?? "").not.toContain("Auto default unavailable");
   });
-  it("rebuilds a restart with the prior mode and reports the unavailable default", async () => {
+  it("rebuilds a restart with the prior mode, restore reads and cwd, and reports the unavailable default", async () => {
     const tmux = mockTmux();
-    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs() });
-    const result = await adapter.buildRestartCommand({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, {
-      resumeToken: "same", executable: "/native/claude", configDir: null,
-      args: ["--permission-mode", "auto", "--model", "sonnet"],
-    });
-    expect(result.ok).toBe(true); if (!result.ok) return;
-    expect(result.command).toContain("'--permission-mode' 'acceptEdits'");
-    expect(result.command).not.toContain("'auto'");
-    expect(result.command).toContain("'--model' 'sonnet'");
-    expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
+    const stateDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "restart-fallback-"));
+    try {
+      const cwd = nodePath.join(stateDir, "project"); fs.mkdirSync(cwd);
+      const executable = nodePath.join(stateDir, "claude");
+      fs.writeFileSync(executable, `#!${process.execPath}\nconsole.log(JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2),packetRoot:process.env.OPENRIG_COMPACTION_PACKET_ROOT}));\n`, { mode: 0o700 });
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), stateDir, restoreReadPolicy: () => ({ workspaceRoot: "/team" }) });
+      const token = "11111111-1111-4111-8111-111111111111";
+      const result = await adapter.buildRestartCommand({ ...makeBinding(cwd), permissionMode: "auto", automaticPermissionFallback: fallback }, {
+        resumeToken: token, executable, configDir: null,
+        args: ["--permission-mode", "auto", "--model", "sonnet", "--settings", JSON.stringify({ custom: "kept", permissions: { allow: ["Read(/old-restore)"] } })],
+      });
+      expect(result.ok).toBe(true); if (!result.ok) return;
+      // Execute the exact built command from a different directory; the stand-in only reports its own argv/env/cwd.
+      const sent = JSON.parse(execFileSync("/bin/sh", ["-c", result.command], { cwd: stateDir, encoding: "utf8" }));
+      expect(sent.cwd).toBe(cwd);
+      expect(sent.args[sent.args.indexOf("--permission-mode") + 1]).toBe("acceptEdits");
+      expect(sent.args[sent.args.indexOf("--model") + 1]).toBe("sonnet");
+      expect(sent.args.slice(-2)).toEqual(["--resume", token]);
+      const settings = JSON.parse(sent.args[sent.args.indexOf("--settings") + 1]);
+      expect(settings.custom).toBe("kept");
+      expect(sent.packetRoot).toEqual(expect.any(String));
+      expect(settings.permissions.allow).toContain(`Read(/${sent.packetRoot}/${token}-*/restore-instructions.md)`);
+      expect(settings.permissions.allow).toContain(`Read(/${stateDir}/compaction/restore-pending/r01-impl.json)`);
+      expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
+      expect(result).toMatchObject({ appliedLaunch: { value: "acceptEdits", state: "observed", claudeAutoMode: null } });
+    } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
   });
 });
 

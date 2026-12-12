@@ -1635,7 +1635,10 @@ it without changing that inherited policy. `floor` selects the existing normal
 launch path (including a Codex named profile when configured); it does not
 rewrite a native profile or force its approval settings. An explicit `floor`
 also replaces any team or kernel launch default with the plain floor flags;
-`inherit` brings the default back.
+`inherit` clears the saved choice and returns to the current member/rig policy,
+or the earlier allowance-based team default when no policy is set. It does not
+re-create the native Auto choice recorded when a new Claude team was created;
+use `--mode auto` to choose Auto explicitly.
 
 Codex and Claude accept `floor` and `full_bypass`. Additional Claude native modes,
 including `auto`, require support advertised by the managed executable's help.

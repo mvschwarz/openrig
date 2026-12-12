@@ -774,13 +774,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  launch of this seat. No saved choice is laid over the arguments. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null } | { ok: false; error: string }> {
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const session = binding.tmuxSession;
     const warnings: string[] = [];
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null | undefined = this.launchTelemetry && binding.cwd ? null : undefined;
     const decisionResult = () => statusLineDecision === undefined ? {} : { statusLineDecision };
     const settingsSeat = { openrigHome: this.stateDir, session: session };
+    let fellBack = false;
+    let appliedLaunch: import("../domain/permission-drift.js").AppliedLaunchObservation | undefined;
+    const launchResult = () => ({ ...decisionResult(), ...(appliedLaunch ? { appliedLaunch } : {}) });
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (binding.permissionMode !== undefined) {
       try {
@@ -794,10 +797,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         if (!warning) return { ok: false, error: (error as Error).message };
         binding = { ...binding, ...binding.automaticPermissionFallback, permissionMode: undefined };
         warnings.push(warning);
-        const policy = composedSeatPermissionPolicy(operationalLaunchArgs(this.runtime, binding));
+        fellBack = true;
+        const restorePolicy = this.restoreReadPolicy?.() ?? {};
+        const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
+        const restoreContext = { openrigHome: this.stateDir, session, cwd: binding.cwd, nativeSessionId: opts.resumeToken, ...restorePolicy, userHome };
+        const policy = composedSeatPermissionPolicy(withManagedRestoreReads(operationalLaunchArgs(this.runtime, binding), restoreContext));
         const args = resumedClaudeArguments({ args: [...opts.args], warnings: [] }, [], opts.resumeToken, undefined,
           claudePostureFlag(process.env, binding.launchPosture), undefined, settingsSeat, policy,
-          teamRosterEditRules(binding, this.restoreReadPolicy?.()?.workspaceRoot));
+          [...managedRestoreReadRules(restoreContext), ...teamRosterEditRules(binding, restorePolicy.workspaceRoot)]);
         opts = { ...opts, args: args.slice(0, -2) };
       }
     }
@@ -812,11 +819,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
     }
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
+    if (fellBack) {
+      const autoMode = sentClaudeAutoMode(nativeArgs, settingsSeat);
+      appliedLaunch = { ...observeClaudePermission(claudePostureFlag(process.env, binding.launchPosture)),
+        claudeAutoMode: autoMode === undefined ? { unknown: "settings_file" } : autoMode };
+    }
     if (managed) {
       warnings.push(...managed.warnings);
       try {
         const command = managed.command(nativeArgs, { ...claudeResumeLaunchEnv(opts.resumeToken), ...packetEnv });
-        return { ok: true, command, core: command, posix: false, warnings, ...decisionResult() };
+        return { ok: true, command, core: command, posix: false, warnings, ...launchResult() };
       } catch (error) { return { ok: false, error: (error as Error).message }; }
     }
     let wrapperPrefix = "";
@@ -827,8 +839,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
     const configPrefix = opts.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(opts.configDir)} ` : "";
     if (opts.configDir != null && !configPrefix) warnings.push("This launch cannot privately apply the running Claude's config selector; ordinary pane selection is used.");
-    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
-    if (!this.seatLaunchEnvironment) return { ok: true, command: core, core, posix: false, warnings, ...decisionResult() };
+    // Managed preparation normally pins cwd. Its fallback must do so too: the pane's shell can be elsewhere.
+    const cwdPrefix = fellBack && binding.cwd ? `cd ${shellQuote(binding.cwd)} && ` : "";
+    const core = `${cwdPrefix}${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
+    if (!this.seatLaunchEnvironment) return { ok: true, command: core, core, posix: false, warnings, ...launchResult() };
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     try { seatToken = this.claudeManagedLaunch?.seatTokenLaunch?.(binding.nodeId) ?? null; }
     catch (error) { return { ok: false, error: (error as Error).message }; }
@@ -844,7 +858,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const why = omitted.reason ?? "the seat's pane shell can't run the token step";
         warnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, why) ?? claudeSeatTokenFallbackNotice(seatToken.ref, why));
       }
-      return { ok: true, command, core, posix: !!seatToken && command.includes(seatToken.step), warnings, ...decisionResult() };
+      return { ok: true, command, core, posix: !!seatToken && command.includes(seatToken.step), warnings, ...launchResult() };
     } catch (error) { return { ok: false, error: `The seat's launch environment couldn't be built: ${(error as Error).message}` }; }
   }
 

@@ -59,6 +59,7 @@ export interface SuccessorNode {
   nonInterruptive?: boolean;
   kernelAuthority?: boolean;
   teamPermissionDefault?: boolean;
+  automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
@@ -810,6 +811,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       nonInterruptive: node.nonInterruptive,
       kernelAuthority: node.kernelAuthority,
       teamPermissionDefault: node.teamPermissionDefault,
+      automaticPermissionFallback: node.automaticPermissionFallback,
       claudePermissions: node.claudePermissions,
       claudeAutoMode: node.claudeAutoMode,
       claudeMcp: node.runtime === "claude-code" ? node.claudeMcp : undefined,

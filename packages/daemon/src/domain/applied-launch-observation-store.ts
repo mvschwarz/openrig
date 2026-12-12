@@ -90,6 +90,17 @@ export class AppliedLaunchObservationStore {
     }
   }
 
+  /** A fallback restart changed its permission arguments. Update only the retained current observation. */
+  updateCurrentPermissionObservation(nodeId: string, generationUuid: string, observation: AppliedLaunchObservation): boolean {
+    try {
+      return this.db.transaction(() => {
+        const prior = this.readCurrent(nodeId);
+        if (!prior || prior.generationUuid !== generationUuid) return false;
+        return this.recordGeneration(generationUuid, { ...prior, ...observation });
+      })();
+    } catch { return false; }
+  }
+
   recordGeneration(generationUuid: string, observation: AppliedLaunchObservation): boolean {
     try {
       const autoModeColumn = this.hasAutoModeColumn();

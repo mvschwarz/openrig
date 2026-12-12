@@ -38,6 +38,20 @@ function attach(rigRepo: RigRepository, db: ReturnType<typeof createFullTestDb>,
 }
 
 describe("the planned permission account", () => {
+  it.each([false, true])("describes automatic Auto without claiming a person's override (later policy=%s)", policy => {
+    const { db, rigRepo, node } = seat("claude-code");
+    new NativePermissionStore(db).recordNewTeamDefault(node.id);
+    if (policy) attach(rigRepo, db, node.id, "builtin:locked", "floor");
+    const account = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
+    expect(account).toMatchObject({ source: policy ? "member_policy" : "team_default",
+      nativeArgument: policy ? "--permission-mode acceptEdits" : "--permission-mode auto", overrides: [] });
+    expect(account).not.toHaveProperty("explicit");
+    expect(account.summary).not.toContain("this seat's own choice");
+    expect(account.summary).toContain(policy ? "member's policy" : "automatic native Auto default");
+    const status = new SeatStatusService({ rigRepo }).getStatus("dev.builder");
+    expect(status).toMatchObject({ ok: true, status: { permissions: { selectionState: "automatic" } } });
+  });
+
   it("names OpenRig's team default and its lists for a Claude seat with no policy or seat choice, not 'OpenRig default'", () => {
     const { db, node } = seat("claude-code");
     const account = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);

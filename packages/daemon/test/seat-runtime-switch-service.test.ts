@@ -1149,6 +1149,25 @@ profiles:
     expect(handover).toContain(`  rig seat set-runtime ${SEAT} --confirm ${id} --note "`);
   });
 
+  it.each([false, true])("a Claude account move preserves automatic provenance (later policy=%s)", async policy => {
+    const targetHome = path.join(home, "claude-auto-next"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const store = new NativePermissionStore(db); store.recordNewTeamDefault(nodeId);
+    if (policy) db.prepare("UPDATE nodes SET permission_policy = 'builtin:locked', policy_launch_posture = 'floor' WHERE id = ?").run(nodeId);
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const request = { seatRef: SEAT, runtime: "claude-code", reason: "Select account", accountHome: targetHome };
+    const preview = await svc.setRuntime({ ...request, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, permission: { mode: "auto", source: "kept", automaticDefault: true } });
+    expect(preview).not.toHaveProperty("permissionCheck.blocker");
+    successorConfirms(svc);
+    expect(await svc.setRuntime(request)).toMatchObject({ ok: true, changed: true });
+    const binding = vi.mocked(claude.launchHarness).mock.calls[0]![0];
+    expect(binding.permissionMode).toBe(policy ? undefined : "auto");
+    expect(binding.automaticPermissionFallback).toEqual(policy ? undefined : { kernelAuthority: false, teamPermissionDefault: true });
+    expect(store.read(nodeId)).toMatchObject({ mode: "auto", actor: "openrig", reason: "Native Auto default for a new Claude team." });
+  });
+
   it("a switch to Claude Code with an explicit Manual mode allows the successor's own steps too", async () => {
     const claude = adapter("claude-code");
     const svc = service({ runtimeAdapters: { codex: adapter("codex"), "claude-code": claude } });

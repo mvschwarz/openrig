@@ -32,11 +32,11 @@ import { SeatLifecycleService } from "./seat-lifecycle-service.js";
 import { SuccessorSessionLauncher } from "./successor-session-launcher.js";
 import { buildRestorePacket, type PredecessorRecapResolver } from "./seat-handover-service.js";
 import { keptGuidanceSeatLine } from "./restore-guidance.js";
-import { NativePermissionStore } from "./native-permission-store.js";
+import { isNewTeamAutoDefault, NativePermissionStore, type ProvenancedPermissionSelection, type StoredNativePermissionSelection } from "./native-permission-store.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { clearCodexMemberPermissions } from "./codex-member-permissions.js";
-import { validateNativePermissionSelection, type NativePermissionSelection } from "./native-permission-selection.js";
+import { validateNativePermissionSelection } from "./native-permission-selection.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
 import { validateResumeToken } from "./resume-token-validation.js";
 import { launchAttemptAt, readLaunchResult, usableCommunityNativeRef } from "./community-harness-launch-result.js";
@@ -164,7 +164,7 @@ export interface RuntimeSwitchPlan {
   accountToken?: ClaudeSeatTokenRef;
   settings: RuntimeSwitchMaterials["settings"];
   /** `kept`: an account move within one runtime keeps the seat's own permission choice. */
-  permission: { mode: string; source: "explicit" | "kept" | "member_or_rig_policy" };
+  permission: { mode: string; source: "explicit" | "kept" | "member_or_rig_policy"; automaticDefault?: boolean };
   dropped: RuntimeSwitchMaterials["dropped"];
   costs: string[];
   notRun: string[];
@@ -173,6 +173,7 @@ export interface RuntimeSwitchPlan {
 
 type RuntimeSwitchPermissionCheck =
   | { mode: string; status: "offered" }
+  | { mode: string; status: "unverified" | "not_offered"; fallback: string }
   | { mode: string; status: "not_offered"; blocker: { code: "claude_permission_mode_not_offered"; message: string } }
   | { mode?: string; status: "unverified"; blocker: { code: "claude_permission_mode_unverified"; message: string } };
 
@@ -391,14 +392,14 @@ export class SeatRuntimeSwitchService {
     // kept, else member and rig policy. A change of runtime never carries the source's selection: its mode means nothing on
     // another runtime.
     const permissions = new NativePermissionStore(db);
-    let selection: NativePermissionSelection | null = null;
-    let sourceSelection: { runtime: string; mode: string } | null = null;
+    let selection: ProvenancedPermissionSelection | null = null;
+    let sourceSelection: StoredNativePermissionSelection | null = null;
     let kept = false;
     try {
       sourceSelection = permissions.read(node.id);
       const mode = explicit.permissionMode;
       if (mode === undefined && node.runtime === target && sourceSelection?.runtime === target) {
-        selection = { runtime: target, mode: sourceSelection.mode } as NativePermissionSelection;
+        selection = sourceSelection;
         kept = true;
       } else if (mode !== undefined && mode !== "inherit") {
         selection = target === "claude-code" && mode !== "floor" && mode !== "full_bypass"
@@ -427,7 +428,7 @@ export class SeatRuntimeSwitchService {
       ...(input.accountHome !== undefined ? { accountHome: input.accountHome } : {}),
       ...(input.accountToken ? { accountToken: input.accountToken } : {}),
       settings: materials.settings,
-      permission: selection ? { mode: selection.mode, source: kept ? "kept" : "explicit" } : { mode: "inherit", source: "member_or_rig_policy" },
+      permission: selection ? { mode: selection.mode, source: kept ? "kept" : "explicit", ...(isNewTeamAutoDefault(selection) ? { automaticDefault: true } : {}) } : { mode: "inherit", source: "member_or_rig_policy" },
       dropped,
       costs: target === "pi" && node.runtime === "pi" ? PI_ACCOUNT_COSTS : COSTS,
       notRun: materials.notRun.map((command) => `startup slash command not run by a switch: ${command}`),
@@ -461,11 +462,14 @@ export class SeatRuntimeSwitchService {
   }
 
   private async previewClaudePermission(node: Pick<Node, "id" | "rigId">, sourceRuntime: string,
-    selection: NativePermissionSelection | null, codexProfile: string | null, accountHome?: string | null): Promise<RuntimeSwitchPermissionCheck | undefined> {
+    selection: ProvenancedPermissionSelection | null, codexProfile: string | null, accountHome?: string | null): Promise<RuntimeSwitchPermissionCheck | undefined> {
     let mode: string | undefined;
     let modes: string[] | null | undefined;
+    let automatic = false;
+    const fallback = "Native Auto default unavailable for the successor; its launch will keep the prior team defaults if support is still unavailable.";
     try {
       const override = new NativePermissionStore(this.deps.db).launchOverride(node.id, "claude-code", { selection, codexProfile });
+      automatic = override.automaticPermissionFallback !== undefined;
       mode = this.launchPermission(node, "claude-code", override).permissionMode;
       if (mode === undefined) return undefined;
       const launch = this.deps.runtimeAdapters?.["claude-code"]?.claudeManagedLaunch;
@@ -473,6 +477,7 @@ export class SeatRuntimeSwitchService {
     } catch { /* A preview remains available when capability discovery fails. */ }
 
     if (mode === undefined || !modes) {
+      if (automatic && mode !== undefined) return { mode, status: "unverified", fallback };
       return { ...(mode === undefined ? {} : { mode }), status: "unverified", blocker: {
         code: "claude_permission_mode_unverified",
         message: mode === undefined ? "Could not verify the Claude permission mode for the successor."
@@ -483,6 +488,7 @@ export class SeatRuntimeSwitchService {
       validateNativePermissionSelection("claude-code", mode, modes);
       return { mode, status: "offered" };
     } catch (error) {
+      if (automatic) return { mode, status: "not_offered", fallback };
       return { mode, status: "not_offered", blocker: { code: "claude_permission_mode_not_offered", message: (error as Error).message } };
     }
   }
@@ -508,7 +514,7 @@ export class SeatRuntimeSwitchService {
   private async execute(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; seatRef: string; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
+    selection: ProvenancedPermissionSelection | null; plan: RuntimeSwitchPlan;
     accountBinding: { accountHome?: string | null; accountToken?: ClaudeSeatTokenRef | null }; changesPiRuntime: boolean;
   }): Promise<SetRuntimeResult> {
     const { db, rigRepo, sessionRegistry, tmuxAdapter: tmux } = this.deps;
@@ -601,6 +607,7 @@ export class SeatRuntimeSwitchService {
         claudeMcp,
         ...(launchWrapper?.length ? { launchWrapper } : {}),
         claudePermissions: override.claudePermissions, claudeAutoMode: override.claudeAutoMode, kernelAuthority: override.kernelAuthority, teamPermissionDefault: override.teamPermissionDefault,
+        automaticPermissionFallback: override.automaticPermissionFallback,
         ...(override.codexPermissions ? { codexPermissions: override.codexPermissions } : {}),
         nonInterruptive: rigRepo.getRigNonInterruptive(node.rigId), launchPosture, ...(permissionMode ? { permissionMode } : {}),
         seatEnv: withPluginDirs({ ...rigRepo.getEffectiveSeatEnv(node.id, changesPiRuntime || ctx.input.accountHome === undefined),
@@ -775,7 +782,7 @@ export class SeatRuntimeSwitchService {
   private commit(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
+    selection: ProvenancedPermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
     /** #4551: the community launch's result file when its launcher hadn't reported within the launch wait. */

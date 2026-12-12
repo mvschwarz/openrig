@@ -12,10 +12,14 @@ export interface StoredNativePermissionSelection extends NativePermissionSelecti
   updatedAt: string;
 }
 
+export type ProvenancedPermissionSelection = NativePermissionSelection & Partial<Pick<StoredNativePermissionSelection, "actor" | "reason">>;
+
+const NEW_TEAM_AUTO_REASON = "Native Auto default for a new Claude team.";
+
 /** Only the default written by creation; an operator's Auto remains an explicit choice. */
 export function isNewTeamAutoDefault(selection: { runtime: string; mode: string; actor?: string; reason?: string } | null | undefined): boolean {
   return selection?.runtime === "claude-code" && selection.mode === "auto" && selection.actor === "openrig"
-    && selection.reason === "Native Auto default for a new Claude team.";
+    && selection.reason === NEW_TEAM_AUTO_REASON;
 }
 
 export type PermissionModeSource = "explicit" | "member_spec" | "rig_spec" | "kernel_default" | "system_default";
@@ -50,7 +54,7 @@ export interface LaunchOverrideFacts {
   claudePermissions?: ClaudePermissionRules;
   claudeAutoMode?: ClaudeAutoModeChoice;
   launchDefaultMetadata?: LaunchDefaultMetadata | null;
-  target?: { selection: NativePermissionSelection | null; codexProfile: string | null };
+  target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null };
 }
 
 export function validatePersistedPermissionSelection(row: { runtime: string; mode: string }): NativePermissionSelection {
@@ -118,7 +122,7 @@ export function resolveLaunchOverrideFromFacts(
     if (selection) throw new Error(`Seat ${facts.nodeId} records both a Codex permission envelope and the ${selection.mode} mode; launch refused. Choose one with rig seat set-permissions <seat> --codex-permissions <file> or --mode <mode> --reason <reason>.`);
     return { codexPermissions, kernelAuthority: false, teamPermissionDefault: false };
   }
-  const recorded = !facts.target && facts.selection.state === "available" ? facts.selection.value : undefined;
+  const recorded = facts.target ? facts.target.selection : facts.selection.state === "available" ? facts.selection.value : undefined;
   const automatic = isNewTeamAutoDefault(recorded);
   const policyOverridesDefault = automatic && (facts.launchDefaultMetadata?.memberPolicy != null
     || facts.launchDefaultMetadata?.rigPolicy != null || facts.claudePermissions !== undefined);
@@ -179,7 +183,7 @@ export class NativePermissionStore {
    *  `target`: the target runtime's explicit selection (or none, to inherit policy) and its Codex profile, since the
    *  stored ones belong to the runtime being left. A Codex envelope, like Claude rules, stays with the seat and applies
    *  whenever it runs Codex, until an explicit mode replaces it. */
-  launchOverride(nodeId: string, runtime: string, target?: { selection: NativePermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "automaticPermissionFallback"> {
+  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "automaticPermissionFallback"> {
     const claudePermissions = runtime === "claude-code" ? readClaudePermissionRules(this.db, nodeId) : undefined;
     const claudeAutoMode = runtime === "claude-code" ? readClaudeAutoModeForLaunch(this.db, nodeId) : undefined;
     let selection: LaunchOverrideSelectionFact;
@@ -239,7 +243,7 @@ export class NativePermissionStore {
         || row.member_policy !== null || row.rig_policy !== null || row.native_rules !== null
         || this.read(nodeId)) return;
       this.write(nodeId, { runtime: "claude-code", mode: "auto" }, "openrig",
-        "Native Auto default for a new Claude team.");
+        NEW_TEAM_AUTO_REASON);
     } catch (error) {
       // This optional default must not roll back creation or overwrite an unreadable choice.
       return `Seat ${nodeId}: native Auto default unavailable (${(error as Error).message}); keeping the existing permission path.`;

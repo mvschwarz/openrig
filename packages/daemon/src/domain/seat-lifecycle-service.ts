@@ -1357,7 +1357,8 @@ export class SeatLifecycleService {
         const from = store.read(seat.nodeId);
         // One explicit Codex choice: a mode replaces the seat's envelope, in this same write, and says so.
         const replaced = runtime === "codex" ? clearCodexMemberPermissions(this.db, seat.nodeId) : undefined;
-        const changed = from?.runtime !== to?.runtime || from?.mode !== to?.mode || replaced !== undefined;
+        const changed = from?.runtime !== to?.runtime || from?.mode !== to?.mode || replaced !== undefined
+          || (to !== null && isNewTeamAutoDefault(from));
         // A Codex re-selection is intent for its next rebuild, even when the saved value is
         // unchanged. Audit inherit too: a cleared selection has no row to carry its timestamp.
         if (changed || runtime === "codex") {
