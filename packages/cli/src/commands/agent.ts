@@ -27,7 +27,7 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
 
   cmd
     .command("validate <path>")
-    .description("Validate an agent spec (agent.yaml)")
+    .description("Validate an agent spec (agent.yaml). Wrapper references are read on the daemon's host; without a confirmed local daemon, resolution is unknown. Exit 0 for valid or unknown; 1 for a known failure.")
     .option("--json", "JSON output")
     .action(async (filePath: string, opts: { json?: boolean }) => {
       const deps = getDeps();
@@ -46,7 +46,15 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
 
       const client = deps.clientFactory(getDaemonUrl(status));
 
-      const res = await client.postText<{ valid?: boolean | null; errors?: string[]; advisories?: string[]; resolution?: "not_resolvable" | "unknown" }>("/api/agents/validate?sourcePath=" + encodeURIComponent(path.resolve(filePath)), yaml);
+      // Status supplies a PID for the recorded local daemon, not for an explicit URL or a discovered endpoint.
+      // Even a loopback override could be a tunnel, so it does not establish a shared filesystem.
+      const sourcePath = status.state === "running" && status.pid !== undefined && !status.explicitRemote
+        ? path.resolve(filePath) : undefined;
+      const route = "/api/agents/validate" + (sourcePath ? "?sourcePath=" + encodeURIComponent(sourcePath) : "");
+      const res = await client.postText<{ valid?: boolean | null; errors?: string[]; advisories?: string[]; resolution?: "not_resolvable" | "unknown" }>(route, yaml);
+      if (!sourcePath && res.status < 400 && res.data.resolution === "unknown") {
+        res.data.errors = ["The selected daemon is not known to share this CLI's filesystem; wraps references were not checked. Run validation using the local daemon on the spec's host."];
+      }
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));

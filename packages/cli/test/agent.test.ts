@@ -4,6 +4,7 @@ import path from "node:path";
 import { Command } from "commander";
 import { agentCommand, type AgentDeps } from "../src/commands/agent.js";
 import { DaemonClient } from "../src/client.js";
+import { agentsRoutes } from "../../daemon/src/routes/agents.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
@@ -123,6 +124,55 @@ describe("rig agent", () => {
       readFile: vi.fn(() => fileContent),
     };
   }
+
+
+  it.each([
+    ["remote HTTP", "http://remote.example:7433"],
+    ["remote HTTPS", "https://remote.example"],
+    ["loopback override, possibly a tunnel", "http://127.0.0.1:8743"],
+    ["discovered endpoint without a local record", ""],
+  ])("does not resolve this CLI's path on a %s", async (_case, url) => {
+    vi.stubEnv("OPENRIG_URL", url);
+    const requested: string[] = [];
+    const deps: AgentDeps = {
+      lifecycleDeps: mockLifecycleDeps(),
+      clientFactory: () => ({
+        postText: async (route: string, body: string) => {
+          requested.push(route);
+          const response = await agentsRoutes.request(route.replace("/api/agents", ""), { method: "POST", body });
+          return { status: response.status, data: await response.json() };
+        },
+      }) as DaemonClient,
+      readFile: () => 'name: custom\nversion: "1.0"\nwraps: { ref: "local:../stock" }\nprofiles: { default: {} }\n',
+    };
+    try {
+      for (const json of [false, true]) {
+        const program = new Command().addCommand(agentCommand(deps));
+        const { logs, exitCode } = await captureLogs(() => program.parseAsync(["agent", "validate", "caller-only/agent.yaml", ...(json ? ["--json"] : [])], { from: "user" }));
+        expect(exitCode).toBeUndefined();
+        const output = logs.join("\n");
+        if (json) expect(JSON.parse(output)).toMatchObject({ valid: null, resolution: "unknown" });
+        else expect(output).toContain("Agent spec resolution unknown:");
+        expect(output).toContain("not known to share this CLI's filesystem");
+        expect(requested.at(-1)).toBe("/api/agents/validate");
+      }
+      // A remote daemon can still validate structure, including a known structural failure.
+      deps.readFile = () => 'name: plain\nversion: "1.0"\nprofiles: {}\n';
+      const valid = await captureLogs(() => new Command().addCommand(agentCommand(deps)).parseAsync(["agent", "validate", "agent.yaml", "--json"], { from: "user" }));
+      expect(JSON.parse(valid.logs.join("\n"))).toMatchObject({ valid: true });
+      expect(valid.exitCode).toBeUndefined();
+      deps.readFile = () => 'name: custom\nversion: "1.0"\nwraps: { ref: 123 }\nprofiles: {}\n';
+      const invalid = await captureLogs(() => new Command().addCommand(agentCommand(deps)).parseAsync(["agent", "validate", "agent.yaml", "--json"], { from: "user" }));
+      expect(JSON.parse(invalid.logs.join("\n"))).toMatchObject({ valid: false });
+      expect(invalid.exitCode).toBe(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("names the daemon-host limit and all exit outcomes in validate help", () => {
+    const help = agentCommand().commands.find(c => c.name() === "validate")!.helpInformation().replace(/\s+/g, " ");
+    expect(help).toContain("daemon's host");
+    expect(help).toContain("Exit 0 for valid or unknown; 1 for a known failure");
+  });
 
   // T1: rig agent validate valid spec -> exit 0, output contains "valid"
   it("agent validate valid spec: prints valid + name + version", async () => {

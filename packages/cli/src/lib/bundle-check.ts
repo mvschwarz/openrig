@@ -111,7 +111,8 @@ export async function checkBundleFolder(folder: string) {
       if (!manifestPath) { agentFindings++; return; }
       const yaml = fs.readFileSync(manifestPath, "utf8");
       const valid = validateAgentSpecFromYaml(yaml);
-      if (!valid.valid) { agentFindings++; add("portable_agents", "finding", valid.errors.join("; "), path.relative(root, dir)); return; }
+      // No source context leaves wraps resolution unknown; only a structural failure stops the existing file checks.
+      if (valid.valid === false) { agentFindings++; add("portable_agents", "finding", valid.errors.join("; "), path.relative(root, dir)); return; }
       const a = parseYaml(yaml) as { imports?: Array<{ ref?: string }>; resources?: Record<string, unknown> };
       startupFiles(a, dir);
       for (const imp of a.imports ?? []) agent(imp.ref, dir);
