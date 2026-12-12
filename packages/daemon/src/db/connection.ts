@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import { withSqliteTiming } from "./sqlite-timing.js";
+import { withStatementCache } from "./statement-cache.js";
 
 /**
  * SQLite page cache for the daemon's connection, in KiB (negative pragma form).
@@ -45,6 +46,7 @@ export function createDb(filePath?: string): Database.Database {
   db.pragma(`cache_size = -${DAEMON_SQLITE_CACHE_KIB}`);
   if (filePath) db.pragma(`mmap_size = ${DAEMON_SQLITE_MMAP_BYTES}`);
 
-  // Slow statements, pragmas and transactions are named in the slow-operations log (#3895).
-  return withSqliteTiming(db);
+  // Slow statements, pragmas and transactions are named in the slow-operations log (#3895). Each SQL text is compiled
+  // and wrapped for timing once per connection.
+  return withStatementCache(withSqliteTiming(db));
 }
