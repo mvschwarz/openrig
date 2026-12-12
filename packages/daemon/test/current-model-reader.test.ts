@@ -12,7 +12,7 @@ import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.j
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { CurrentModelReader } from "../src/domain/model-divergence/current-model-reader.js";
-import { readRecordedCodexThread } from "../src/domain/codex-thread-record.js";
+import { readCurrentCodexThreadId } from "../src/domain/codex-thread-record.js";
 import { parseSqliteUtcMs } from "../src/domain/sqlite-time.js";
 import * as recordReaders from "../src/domain/model-divergence/effective-model-readers.js";
 import { readClaudeModelObservation, readCodexModelObservation } from "../src/domain/model-divergence/effective-model-readers.js";
@@ -545,7 +545,7 @@ it.each(["child-replaced", "child-moved", "pane-replaced", "binding-changed", "o
   },
 );
 
-describe("#4474: OpenRig's record of a Codex seat's thread is the answer; Codex's log only fills a missing one", () => {
+describe("#4474: Codex's current log join comes first; OpenRig's record of the process answers a pruned-log miss", () => {
   type Report = (miss: { reason: "no_log_row" | "no_cli_thread" | "ambiguous_threads" | "sqlite_unreadable" }) => void;
   const missing = (reason: Parameters<Report>[0]["reason"]) => async (_pid: number, _identity?: string, report?: Report) => { report?.({ reason }); return undefined; };
   function codexSeat() {
@@ -560,16 +560,19 @@ describe("#4474: OpenRig's record of a Codex seat's thread is the answer; Codex'
     f.thread.mockImplementation(missing("no_log_row")); // Codex pruned every row naming the idle process's thread
     f.thread.mockClear();
     expect(await f.reader.observe(f.input)).toMatchObject({ status: "observed", model: "recorded-model", source: "codex-turn-context" });
-    expect(f.thread).not.toHaveBeenCalled();
+    expect(f.thread).toHaveBeenCalled();   // the logs are read first, every time
     expect(f.sessions.codexThreadOfProcess(f.node.id, f.process)).toMatchObject({ threadId: f.id, by: "logs" });
   });
 
-  it("answers from the record without reading the logs, whatever they would say", async () => {
+  it("never answers from the record when the logs are ambiguous or unreadable", async () => {
     const f = codexSeat();
     f.sessions.recordCodexThread(f.sessions.findResumeContextByName("editor@studio")!.sessionId, { ...f.process, threadId: f.id, by: "launch" });
     f.thread.mockImplementation(missing("ambiguous_threads"));
+    expect(await f.reader.observe(f.input)).toMatchObject({ status: "unknown", reason: "record-identity-missing-or-ambiguous" });
+    f.thread.mockImplementation(missing("sqlite_unreadable"));
+    expect(await f.reader.observe(f.input)).toMatchObject({ status: "unknown" });
+    f.thread.mockImplementation(missing("no_log_row"));
     expect(await f.reader.observe(f.input)).toMatchObject({ status: "observed", model: "recorded-model" });
-    expect(f.thread).not.toHaveBeenCalled();
   });
 
   it("r2 on 48b75fcc: a log fill lands on the observed session row and never replaces a record another capture made during the read", async () => {
@@ -577,11 +580,17 @@ describe("#4474: OpenRig's record of a Codex seat's thread is the answer; Codex'
     let current: { threadId: string } | null = null;
     const store = { codexThreadOfProcess: () => current as never, recordCodexThread: (id: string, r: { threadId: string }) => { stored.push([id, r]); } };
     const proc = { pid: 7, startedAt: "Fri Dec  4 17:00:00 2026" };
-    expect(await readRecordedCodexThread("node-1", "sess-observed", proc, async () => "019a-logs", store)).toBe("019a-logs");
+    expect(await readCurrentCodexThreadId("node-1", "sess-observed", proc, async () => "019a-logs", store)).toBe("019a-logs");
     expect(stored).toEqual([["sess-observed", { ...proc, threadId: "019a-logs", by: "logs" }]]);
     stored.length = 0;
     // The refresher records 019b (a /new) while this read awaits the logs: its record stands and is the answer.
-    expect(await readRecordedCodexThread("node-1", "sess-observed", proc, async () => { current = { threadId: "019b-new" }; return "019a-logs"; }, store)).toBe("019b-new");
+    expect(await readCurrentCodexThreadId("node-1", "sess-observed", proc, async () => { current = { threadId: "019b-new" }; return "019a-logs"; }, store)).toBe("019b-new");
+    expect(stored).toEqual([]);
+    // A current read naming another thread than an older record wins, and replaces it; one naming the same writes nothing.
+    expect(await readCurrentCodexThreadId("node-1", "sess-observed", proc, async () => "019c-current", store)).toBe("019c-current");
+    expect(stored).toEqual([["sess-observed", { ...proc, threadId: "019c-current", by: "logs" }]]);
+    stored.length = 0;
+    expect(await readCurrentCodexThreadId("node-1", "sess-observed", proc, async () => "019b-new", store)).toBe("019b-new");
     expect(stored).toEqual([]);
   });
 

@@ -334,7 +334,7 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     running(`-c model_reasoning_effort="low" -C /w`);
     logsThread = "019b-other";
     expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "not_verified" } });
-    // #4474: the record is the answer from then on; only the refresher's capture moves it when Codex switches conversation.
+    // #4474: once Codex prunes the process's log rows, the seat's record of the process answers.
     logsThread = undefined;
     const sessionId = sessionRegistry.findResumeContextByName("dev-codex@eff")!.sessionId;
     sessionRegistry.recordCodexThread(sessionId, { pid: 200, startedAt: LSTART, threadId: "019a-thread", by: "logs" });
@@ -345,6 +345,10 @@ describe("SeatLifecycleService.effortReport: four values, each from its own sour
     expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "observed", value: "low" } });
     sessionRegistry.recordCodexThread(sessionId, { pid: 200, startedAt: LSTART, threadId: "019b-other", by: "logs" });
     expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "not_verified" } });
+    // Current logs come first: naming the recorded conversation again, they win over that record and replace it.
+    logsThread = "019a-thread";
+    expect(await service.effortReport("dev-codex@eff")).toMatchObject({ observed: { state: "observed", value: "low" } });
+    expect(sessionRegistry.codexThreadOfProcess(node.id, { pid: 200, startedAt: LSTART })).toMatchObject({ threadId: "019a-thread" });
   });
 
   it("joins the exact Codex argv after a spaced profile without attributing an option value as the conversation", async () => {

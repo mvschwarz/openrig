@@ -16,7 +16,7 @@ import {
   type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
 import { CodexThreadIdResolver, resolveCodexDbPaths, type CodexThreadEvidence } from "./codex-thread-id.js";
-import { readRecordedCodexThread, type CodexThreadRecordStore } from "./codex-thread-record.js";
+import { readCurrentCodexThread, type CodexThreadRecordStore } from "./codex-thread-record.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
@@ -466,9 +466,11 @@ export class CodexInPlaceRestart {
       return { ok: false, code: "resume_binding_unverified", message: "The seat's session has no stored Codex conversation id, so there is nothing to resume in place.",
         guidance: "Record the conversation with: rig seat set-resume-token" };
     }
-    const codex = await this.observeCodex(pane, token);
+    // Select the pane's Codex without its argv's conversation: a Codex resumed on A that moved to B in the same process
+    // still names A there. Which conversation it is on is proved below.
+    const codex = await this.observeCodex(pane, null);
     if (!codex) {
-      return { ok: false, code: "resume_binding_unverified", message: "No single Codex process in the seat's pane could be tied to the stored conversation (a running Codex that names another conversation is refused too). Nothing was stopped." };
+      return { ok: false, code: "resume_binding_unverified", message: "No single Codex process in the seat's pane could be observed with readable arguments. Nothing was stopped." };
     }
     const { process, panePid, rows } = codex;
     const runningArgv = codexProcessArgv(process);
@@ -479,43 +481,42 @@ export class CodexInPlaceRestart {
     const codexHome = facts.env.CODEX_HOME ?? (facts.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : null);
     if (!codexHome) return { ok: false, code: "settings_unverified", message: "The running Codex's home could not be determined (no CODEX_HOME or HOME). Nothing was stopped." };
 
-    // The conversation the PROCESS is on: argv for a resumed Codex, its own native logs for a fresh one.
-    // OpenRig's record of this exact process comes first: a resumed Codex that switched conversation keeps its argv.
-    const recorded = startedAt ? this.deps.sessionRegistry.codexThreadOfProcess(seat.nodeId, { pid: process.pid, startedAt }) : null;
-    if (recorded && recorded.threadId !== token) {
-      return { ok: false, code: "resume_binding_unverified", detail: { reason: "recorded thread differs", recordedConversation: recorded.threadId },
-        message: `OpenRig's record of the running Codex names conversation ${recorded.threadId}, not the seat's stored conversation ${token}. Nothing was stopped and nothing was typed.`,
-        guidance: "Check the seat's conversation (rig seat set-resume-token records one) before restarting it in place." };
-    }
+    // The conversation the PROCESS is on. Its own start-time-gated logs come first; the seat's record of this exact
+    // process answers only when they hold no row for it; argv (what it was launched to resume) counts only when neither
+    // establishes a conversation. A current thread proved that way wins over stale argv. The read is not an atomic
+    // snapshot: a switch not yet logged, or rows inside the process's start second (excluded by the reuse gate), stay invisible.
     const argvToken = codexProcessResumeToken(process);
+    const current: Awaited<ReturnType<typeof readSeatCodexThread>> = startedAt
+      ? await readSeatCodexThread(this.io, this.deps.sessionRegistry, seat.nodeId, target.sessionId, { pid: process.pid, startedAt }, codexHome)
+      : { evidence: { reason: "no_log_row", fullyReadable: false } };
+    const { evidence } = current;
+    const unproven: InPlaceRestartRefusal = { ok: false, code: "resume_binding_unverified", message: "The running Codex could not be proven to be on the seat's stored conversation (checked: its native logs, OpenRig's record of the process, then its argv). Nothing was stopped." };
     let conversationProof: "argv" | "native_logs";
-    if (argvToken === token) conversationProof = "argv";
-    else if (argvToken === undefined && startedAt
-      && (await readSeatCodexThread(this.io, this.deps.sessionRegistry, seat.nodeId, target.sessionId, { pid: process.pid, startedAt }, codexHome)) === token) conversationProof = "native_logs";
-    else return { ok: false, code: "resume_binding_unverified", message: "The running Codex could not be proven to be on the seat's stored conversation (checked: its argv, then its native logs). Nothing was stopped." };
+    if (current.thread === token) {
+      // Logs read with detected incompleteness don't override argv that names another conversation.
+      if (argvToken === token) conversationProof = "argv";
+      else if (argvToken === undefined || current.by === "record" || evidence.fullyReadable) conversationProof = "native_logs";
+      else return unproven;
+    } else if (current.by === "record") {
+      return { ok: false, code: "resume_binding_unverified", detail: { reason: "recorded thread differs", recordedConversation: current.thread },
+        message: `OpenRig's record of the running Codex names conversation ${current.thread}, not the seat's stored conversation ${token}, and its logs hold no row that says otherwise. Nothing was stopped and nothing was typed.`,
+        guidance: "Check the seat's conversation (rig seat set-resume-token records one) before restarting it in place." };
+    } else if (current.thread && evidence.fullyReadable) {
+      // Refuse when a read with no detected incompleteness (every database found, opened and queried) names only another conversation.
+      return { ok: false, code: "resume_binding_unverified", detail: { reason: "conflicting retained native-thread evidence", loggedConversation: current.thread },
+        message: argvToken === token
+          ? `Conflicting retained native-thread evidence: the running Codex's command line resumes the seat's stored conversation ${token}, but its own logs, read with no detected incompleteness, name only ${current.thread}. Nothing was stopped and nothing was typed.`
+          : `Conflicting retained native-thread evidence: the seat's stored conversation is ${token}, but the running Codex's own logs, read with no detected incompleteness, name only ${current.thread}. Nothing was stopped and nothing was typed.`,
+        guidance: "This doesn't show which conversation is current or that the stored one is gone. Check the seat's conversation (rig seat set-resume-token records one) before restarting it in place." };
+    } else if (argvToken === token) conversationProof = "argv";
+    else return unproven;
 
-    // Its argv resumes the stored conversation, but its own logs may say it has moved on. Refuse only when a read with no
-    // detected incompleteness (every database found, opened and queried) names only another conversation; anything less
-    // keeps the restart, with a note. Not an atomic snapshot: a switch not yet logged, or rows inside the process's start
-    // second (excluded by the reuse gate), stay invisible.
-    let currentConversation: string | undefined;
-    if (conversationProof === "argv") {
-      let evidence: CodexThreadEvidence;
-      if (!startedAt) evidence = { reason: "no_log_row", fullyReadable: false };
-      else {
-        try { evidence = await this.io.readThreadEvidence(process.pid, startedAt, codexHome); }
-        catch { evidence = { reason: "sqlite_unreadable", fullyReadable: false, incomplete: "unreadable" }; }
-      }
-      if (evidence.fullyReadable && evidence.thread && evidence.thread !== token) {
-        return { ok: false, code: "resume_binding_unverified", detail: { reason: "conflicting retained native-thread evidence", loggedConversation: evidence.thread },
-          message: `Conflicting retained native-thread evidence: the running Codex's command line resumes the seat's stored conversation ${token}, but its own logs, read with no detected incompleteness, name only ${evidence.thread}. Nothing was stopped and nothing was typed.`,
-          guidance: "This doesn't show which conversation is current or that the stored one is gone. Check the seat's conversation (rig seat set-resume-token records one) before restarting it in place." };
-      }
-      currentConversation = evidence.thread === token && evidence.fullyReadable ? "no other conversation logged"
-        : evidence.thread ? (evidence.incomplete === "unreadable" ? "not established: a native database was unreadable"
-          : "not established: the native databases couldn't all be found")
-        : `not established: ${evidence.reason ?? "no_log_row"}`;
-    }
+    // When argv proves it, what the logs show is a note; anything short of a complete read keeps the restart.
+    const currentConversation = conversationProof !== "argv" ? undefined
+      : evidence.thread === token && evidence.fullyReadable ? "no other conversation logged"
+      : evidence.thread ? (evidence.incomplete === "unreadable" ? "not established: a native database was unreadable"
+        : "not established: the native databases couldn't all be found")
+      : `not established: ${evidence.reason ?? "no_log_row"}`;
 
     // Resolve ambiguous launcher names before classifying the observed process chain.
     const byPid = new Map(rows.map(row => [row.pid, row]));
@@ -1273,12 +1274,16 @@ export async function darwinProcessFacts(pid: number, reads: DarwinProcessReads 
   return { cwd, exe, env, argv: launch.argv };
 }
 
-/** #4474: the thread a fresh-launched Codex process is on: the seat's record of that process (pid and start time); its own
- *  logs only when it has none yet, recorded then. */
-export function readSeatCodexThread(io: Pick<InPlaceRestartIo, "readThreadEvidence">, records: CodexThreadRecordStore, nodeId: string,
-  sessionId: string, process: { pid: number; startedAt: string }, codexHome: string): Promise<string | undefined> {
-  return readRecordedCodexThread(nodeId, sessionId, process,
-    async () => (await io.readThreadEvidence(process.pid, process.startedAt, codexHome)).thread, records);
+/** #4474: the thread a Codex process is on, current logs first: what its own start-time-gated logs resolve (recorded when
+ *  the read was complete), else the seat's record of that process on a plain `no_log_row` miss. `evidence` is the read. */
+export async function readSeatCodexThread(io: Pick<InPlaceRestartIo, "readThreadEvidence">, records: CodexThreadRecordStore, nodeId: string,
+  sessionId: string, process: { pid: number; startedAt: string }, codexHome: string): Promise<{ thread?: string; by?: "logs" | "record"; evidence: CodexThreadEvidence }> {
+  let evidence: CodexThreadEvidence;
+  try { evidence = await io.readThreadEvidence(process.pid, process.startedAt, codexHome); }
+  catch { evidence = { reason: "sqlite_unreadable", fullyReadable: false, incomplete: "unreadable" }; }
+  const current = await readCurrentCodexThread(nodeId, sessionId, process, () => ({ ...(evidence.thread ? { thread: evidence.thread } : {}),
+    reason: evidence.incomplete === "unreadable" ? "sqlite_unreadable" : evidence.reason, complete: evidence.fullyReadable }), records);
+  return { ...current, evidence };
 }
 
 export function defaultInPlaceRestartIo(): InPlaceRestartIo {

@@ -842,15 +842,15 @@ export class SessionRegistry {
     return null;
   }
 
-  /** #4474: the Codex thread recorded for this process (pid and start time), on any of the node's rows; null otherwise. */
+  /** #4474: the Codex thread recorded for this process (pid and start time), on any of the node's rows, the latest
+   *  recorded when several rows name it; null otherwise. SQLite matches the process, so old launches aren't parsed. */
   codexThreadOfProcess(nodeId: string, process: { pid: number; startedAt: string }): CodexThreadRecord | null {
     if (!this.hasCodexThreadColumn()) return null;
-    const rows = this.db.prepare("SELECT codex_thread FROM sessions WHERE node_id = ? AND codex_thread IS NOT NULL").all(nodeId) as Array<{ codex_thread: string }>;
-    for (const row of rows) {
-      const record = parseCodexThreadRecord(row.codex_thread);
-      if (record && record.pid === process.pid && record.startedAt === process.startedAt) return record;
-    }
-    return null;
+    const row = this.db.prepare(`SELECT codex_thread FROM sessions WHERE node_id = ? AND json_valid(codex_thread)
+      AND json_extract(codex_thread, '$.pid') = ? AND json_extract(codex_thread, '$.startedAt') = ?
+      ORDER BY json_extract(codex_thread, '$.recordedAt') DESC LIMIT 1`).get(nodeId, process.pid, process.startedAt) as { codex_thread: string } | undefined;
+    const record = parseCodexThreadRecord(row?.codex_thread);
+    return record && record.pid === process.pid && record.startedAt === process.startedAt ? record : null;
   }
 
   /** #4474: record which Codex thread a process of this row runs. Replaces any earlier record: it names its own process. */

@@ -8,7 +8,7 @@ import type { ContextUsageStore } from "../context-usage-store.js";
 import { ompProcessInPane, type OmpSeatState } from "../../adapters/omp-seat-protocol.js";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { ProcessCensus } from "../process-census.js";
-import { readRecordedCodexThread, type CodexThreadRecordStore } from "../codex-thread-record.js";
+import { readCurrentCodexThreadId, type CodexThreadRecordStore } from "../codex-thread-record.js";
 import {
   resolveIdentityVerifiedClaudeRecord, resolveIdentityVerifiedPiRecord,
   resolveLiveCodexThreadId, readCurrentPiOccupantModel,
@@ -82,7 +82,7 @@ export class CurrentModelReader {
       const sessionId = records ? this.deps.sessions.findResumeContextByName(seat.sessionName)?.sessionId : undefined;
       const live = await resolveLiveCodexThreadId(target, records && sessionId ? { ...native,
         readThreadIdByPid: (pid, identity, report) => identity
-          ? readRecordedCodexThread(seat.nodeId, sessionId, { pid, startedAt: identity }, miss => native.readThreadIdByPid(pid, identity, miss), records, report)
+          ? readCurrentCodexThreadId(seat.nodeId, sessionId, { pid, startedAt: identity }, miss => native.readThreadIdByPid(pid, identity, miss), records, report)
           : native.readThreadIdByPid(pid, identity, report),
       } : native);
       if (!live.ok) return live;

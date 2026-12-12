@@ -61,6 +61,8 @@ interface WorldOptions {
   respawnWarnings?: string[];
   runningArgs?: string;
   runningArgv?: string[];
+  /** The replacement Codex's arguments (default runningArgs): what the typed resume command started. */
+  relaunchArgs?: string;
   savedModel?: string | null;
   /** nodes.effort (authored) and nodes.effort_choice (rig seat set-effort). */
   savedEffort?: { authored?: string; choice?: string };
@@ -184,8 +186,8 @@ function world(options: WorldOptions = {}) {
 
   const relaunch = (startedAt = LATER) => {
     const replacement = shape === "shell_backed"
-      ? codexRow(300, 100, runningArgs, startedAt, 300, options.runningArgv)
-      : codexRow(300, 1, runningArgs, startedAt, 300, options.runningArgv);
+      ? codexRow(300, 100, options.relaunchArgs ?? runningArgs, startedAt, 300, options.runningArgv)
+      : codexRow(300, 1, options.relaunchArgs ?? runningArgs, startedAt, 300, options.runningArgv);
     rows = shape === "shell_backed" ? [shellRow(100, 300, rootShell), replacement] : [replacement];
     relaunched = true;
     paneCommand = "codex";
@@ -721,10 +723,61 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "resume_binding_unverified" });
     w.sessionRegistry.recordCodexThread(w.session.id, { pid: 200, startedAt: LSTART, threadId: TOKEN, by: "logs" });
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
-    // The record is the answer: logs naming another thread for the process aren't read once it exists.
-    const other = world({ runningArgs: fresh, evidence: { thread: "019fd98d-16a1-7981-8000-000000000002", fullyReadable: true } });
+  });
+
+  it("current logs come before the record: a fully readable read naming another conversation refuses and moves the record", async () => {
+    const Y = "019fd98d-16a1-7981-8000-000000000002";
+    const other = world({ runningArgs: "-m gpt-5.5 -s workspace-write -C /work", evidence: { thread: Y, fullyReadable: true } });
     other.sessionRegistry.recordCodexThread(other.session.id, { pid: 200, startedAt: LSTART, threadId: TOKEN, by: "launch" });
-    expect(await other.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
+    expect(await other.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "resume_binding_unverified",
+      detail: { reason: "conflicting retained native-thread evidence", loggedConversation: Y } });
+    expect(other.sessionRegistry.codexThreadOfProcess(other.node.id, { pid: 200, startedAt: LSTART })).toMatchObject({ threadId: Y, by: "logs" });
+    expect(other.calls).toEqual([]);
+    // Logs naming the stored conversation win over a record that names another, and correct it.
+    const back = world({ runningArgs: "-m gpt-5.5 -s workspace-write -C /work", evidence: { thread: TOKEN, fullyReadable: true } });
+    back.sessionRegistry.recordCodexThread(back.session.id, { pid: 200, startedAt: LSTART, threadId: Y, by: "logs" });
+    expect(await back.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
+    expect(back.sessionRegistry.codexThreadOfProcess(back.node.id, { pid: 200, startedAt: LSTART })).toMatchObject({ threadId: TOKEN });
+  });
+
+  it("the record answers only a plain no_log_row miss: two logged threads or an unreadable database never become proof through it", async () => {
+    const fresh = "-m gpt-5.5 -s workspace-write -C /work";
+    const misses: CodexThreadEvidence[] = [
+      { reason: "ambiguous_threads", fullyReadable: true },
+      { reason: "no_cli_thread", fullyReadable: true },
+      { reason: "sqlite_unreadable", fullyReadable: false, incomplete: "unreadable" },
+      { reason: "no_log_row", fullyReadable: false, incomplete: "unreadable" },
+    ];
+    for (const evidence of misses) {
+      const w = world({ runningArgs: fresh, evidence });
+      w.sessionRegistry.recordCodexThread(w.session.id, { pid: 200, startedAt: LSTART, threadId: TOKEN, by: "launch" });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "resume_binding_unverified" });
+      // Argv naming the stored conversation keeps today's argv proof, with its note: no new refusal.
+      const resumed = world({ evidence });
+      resumed.sessionRegistry.recordCodexThread(resumed.session.id, { pid: 200, startedAt: LSTART, threadId: "019fd98d-16a1-7981-8000-000000000002", by: "logs" });
+      expect(await resumed.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "argv",
+        currentConversation: expect.stringMatching(/^not established: /) });
+    }
+  });
+
+  it("a verified current thread wins over stale argv: Codex resumed on A that moved to the stored conversation in the same process", async () => {
+    const stale = "-m gpt-5.5 -s workspace-write resume 019a-old-conversation";
+    // The record names the stored conversation and Codex has pruned the process's log rows.
+    const recorded = world({ runningArgs: stale, relaunchArgs: `-m gpt-5.5 -s workspace-write resume ${TOKEN}`, evidence: { reason: "no_log_row", fullyReadable: true } });
+    recorded.sessionRegistry.recordCodexThread(recorded.session.id, { pid: 200, startedAt: LSTART, threadId: TOKEN, by: "logs" });
+    expect(await recorded.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
+    const result = await recorded.service.restartInPlace({ seatRef: SEAT, reason: "take the home's account" });
+    expect(result).toMatchObject({ ok: true, outcome: "restarted_account_unverified", newProcess: { pid: 300 } });
+    expect(recorded.launches.map((launch) => launch.resumeToken)).toEqual([TOKEN]);
+    // Its own logs, read with no detected incompleteness, name the stored conversation.
+    const logged = world({ runningArgs: stale, evidence: { thread: TOKEN, fullyReadable: true } });
+    expect(await logged.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "native_logs" });
+    // Logs read with detected incompleteness don't override argv naming another conversation; nor does nothing at all.
+    for (const evidence of [{ thread: TOKEN, fullyReadable: false, incomplete: "discovery" }, { reason: "no_log_row", fullyReadable: true }] as CodexThreadEvidence[]) {
+      const w = world({ runningArgs: stale, evidence });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "resume_binding_unverified" });
+      expect(w.calls).toEqual([]);
+    }
   });
 
   it("r2 on 48b75fcc: refuses a resumed Codex whose record names another conversation, with no log evidence left", async () => {

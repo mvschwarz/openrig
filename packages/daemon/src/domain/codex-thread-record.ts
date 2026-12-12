@@ -2,11 +2,11 @@
 //
 // Codex's rolling `logs_N.sqlite` is the only place that joins a pid to its thread, and Codex prunes it by size and age:
 // an idle process writes no thread rows, so after a few hours of fleet activity its join answers nothing. OpenRig
-// launched the seat, so it keeps the binding itself (`sessions.codex_thread`) and reads it as the answer: written when a
-// resume launch names the thread, otherwise the first time a start-time-gated log join resolves it. Only the resume
-// refresher's periodic capture moves it, when Codex switches conversation inside the process (/new, /resume). The record
-// applies only to the process it names (pid and start time), so a relaunch or a reused pid never reads it.
-import type { CodexCaptureReporter } from "./codex-thread-id.js";
+// launched the seat, so it keeps the binding itself (`sessions.codex_thread`): written when a resume launch names the
+// thread, and whenever a start-time-gated log join resolves one it doesn't name (a /new or /resume inside the process).
+// The current logs come first; the record answers only when they hold no row for the process at all. It applies only to
+// the process it names (pid and start time), so a relaunch or a reused pid never reads it.
+import type { CodexCaptureDiagnostic, CodexCaptureReporter } from "./codex-thread-id.js";
 
 export interface CodexThreadRecord {
   pid: number;
@@ -35,24 +35,56 @@ export function parseCodexThreadRecord(json: string | null | undefined): CodexTh
   } catch { return null; }
 }
 
+/** What one start-time-gated log read of a process found. */
+export interface CodexLogRead {
+  thread?: string;
+  /** Why it named no thread. Only a plain `no_log_row` miss (Codex pruned the rows, or never wrote any) lets the record answer. */
+  reason?: CodexCaptureDiagnostic["reason"];
+  /** False when the read detected incompleteness: a thread it names is used but not recorded. */
+  complete?: boolean;
+}
+
 /**
- * A seat's Codex thread for one process: this seat's record of that exact process when there is one, with no log read.
- * Only a process with no record yet reads the gated log join, once, and records what it names on the observed session row;
- * a record another capture made during that read stands and is the answer.
+ * A seat's Codex thread for one process, current logs first. The gated log join is read every time; a thread it resolves
+ * is the answer and replaces a record that names another. The seat's record of that exact process answers only a plain
+ * `no_log_row` miss: ambiguous or unreadable logs are never turned into an answer by the record. A record another capture
+ * made while this read awaited came from a later read: it stands, unreplaced, and is the answer.
  */
-export async function readRecordedCodexThread(
+export async function readCurrentCodexThread(
   nodeId: string,
   sessionId: string,
   process: { pid: number; startedAt: string },
-  readLogs: (report?: CodexCaptureReporter) => Promise<string | undefined> | string | undefined,
+  readLogs: () => Promise<CodexLogRead> | CodexLogRead,
+  store: CodexThreadRecordStore,
+): Promise<{ thread?: string; by?: "logs" | "record" }> {
+  const before = store.codexThreadOfProcess(nodeId, process);
+  const read = await readLogs();
+  const after = store.codexThreadOfProcess(nodeId, process);   // same tick as the write below: nothing interleaves
+  const meanwhile = after && (after.threadId !== before?.threadId || after.recordedAt !== before?.recordedAt) ? after : null;
+  if (read.thread) {
+    if (meanwhile && meanwhile.threadId !== read.thread) return { thread: meanwhile.threadId, by: "record" };
+    if (after?.threadId !== read.thread && read.complete !== false) {
+      try { store.recordCodexThread(sessionId, { ...process, threadId: read.thread, by: "logs" }); } catch { /* best-effort */ }
+    }
+    return { thread: read.thread, by: "logs" };
+  }
+  return read.reason === "no_log_row" && after ? { thread: after.threadId, by: "record" } : {};
+}
+
+/** `readCurrentCodexThread` over a reader that reports its miss: the miss reaches `report` only when no thread is the answer. */
+export async function readCurrentCodexThreadId(
+  nodeId: string,
+  sessionId: string,
+  process: { pid: number; startedAt: string },
+  readLogs: (report: CodexCaptureReporter) => Promise<string | undefined> | string | undefined,
   store: CodexThreadRecordStore,
   report?: CodexCaptureReporter,
 ): Promise<string | undefined> {
-  const recorded = store.codexThreadOfProcess(nodeId, process);
-  if (recorded) return recorded.threadId;
-  const logged = await readLogs(report);
-  const meanwhile = store.codexThreadOfProcess(nodeId, process);   // same tick as the write: nothing interleaves
-  if (meanwhile) return meanwhile.threadId;
-  if (logged) try { store.recordCodexThread(sessionId, { ...process, threadId: logged, by: "logs" }); } catch { /* best-effort */ }
-  return logged;
+  const misses: CodexCaptureDiagnostic[] = [];
+  const current = await readCurrentCodexThread(nodeId, sessionId, process, async () => {
+    const thread = await readLogs((miss) => misses.push(miss));
+    return thread ? { thread } : { reason: misses.at(-1)?.reason };
+  }, store);
+  if (!current.thread) for (const miss of misses) report?.(miss);
+  return current.thread;
 }
