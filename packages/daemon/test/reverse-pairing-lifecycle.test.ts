@@ -139,6 +139,11 @@ describe("a link's setup is checked before anything dials", () => {
     expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("rig daemon stop, then rig start");
     expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("the terminal that links and approves needs the same one");
     expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("systemd or launchd");
+    // A service-started OpenRig takes its token from the service and restarts through it, never from a shell; that path comes first.
+    expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("systemctl --user restart openrig-daemon");
+    expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist");
+    expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("restart it through the service, not from a shell");
+    expect(NO_OPERATOR_TOKEN_TO_LINK.indexOf("systemctl")).toBeLessThan(NO_OPERATOR_TOKEN_TO_LINK.indexOf("rig daemon stop"));
   });
 
   const two = (): LoadResult => ({ ok: true, entities: [person, { ...person, entityId: "bo", address: "bo@external" }] });

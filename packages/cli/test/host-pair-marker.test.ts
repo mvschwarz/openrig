@@ -235,8 +235,10 @@ describe("rig host dial-home: the status's HTTP answer, and only this attempt's 
       } finally { await done(); }
     });
 
-    it("a pairing this machine refused at the dial says why, and that the command was used", async () => {
-      const why = "No person is registered on the target host, so nobody there can be asked to approve pairing.";
+    it.each([
+      "No person is registered on the target host, so nobody there can be asked to approve pairing.",
+      "Its pairing request answered HTTP 500 with no reason given.",
+    ])("a pairing this machine refused at the dial says why (%s), and that the command was used", async (why) => {
       let reads = 0;
       const done = await home((app) => {
         app.post("/api/hosts/dial-home", (c) => c.json({ state: "linking" }, 202));

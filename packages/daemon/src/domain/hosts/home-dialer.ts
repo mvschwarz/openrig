@@ -29,10 +29,14 @@ export type DialHomeState =
 /** What a machine started without an operator token needs before it can link: the token for OpenRig and for the terminal that runs
  *  the link command, in one remedy. Said before any dial, so the home's link attempt is still unused. */
 export const NO_OPERATOR_TOKEN_TO_LINK = "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN). Linking hands that "
-  + "token to the home, so OpenRig needs one, and the terminal that links and approves needs the same one. In this terminal: "
-  + "export OPENRIG_AUTH_BEARER_TOKEN=\"$(openssl rand -hex 32)\", then rig daemon stop, then rig start, then run the same rig host "
-  + "dial-home command again here. Keep that export where OpenRig starts (your shell profile, or the service's environment when systemd "
-  + "or launchd starts OpenRig), or a later start won't dial the home.";
+  + "token to the home, so OpenRig needs one, and the terminal that links and approves needs the same one. Make one with "
+  + "openssl rand -hex 32 and use that value below. If a systemd or launchd service starts OpenRig, set OPENRIG_AUTH_BEARER_TOKEN in that "
+  + "service's environment (the unit's EnvironmentFile=, or the launchd job's EnvironmentVariables) and restart it through the service, not "
+  + "from a shell: systemd, systemctl --user daemon-reload if you changed the unit, then systemctl --user restart openrig-daemon; launchd, "
+  + "launchctl bootout gui/$(id -u)/local.openrig.daemon, then launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist. "
+  + "Otherwise, in this terminal: export OPENRIG_AUTH_BEARER_TOKEN=<that value>, then rig daemon stop, then rig start, and keep the export "
+  + "in your shell profile so later starts have it. Either way, export the same value in the terminal that runs this link command, "
+  + "then run it again here.";
 /** Said with any refusal before a dial. It speaks for this run only: whether the command was used earlier, here or elsewhere, isn't
  *  known on this machine. */
 export const LINK_ATTEMPT_UNSPENT = "This run sent nothing to the home, so it didn't use the link command. Once that's done, run the same command again "

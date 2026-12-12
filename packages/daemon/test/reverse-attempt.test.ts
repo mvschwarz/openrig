@@ -35,14 +35,14 @@ const decisions = new Map<string, "approved" | "denied">();
 const handedOver: string[] = [];
 let decidedAt = 0, tokenReadAt = 0;
 // The machine's own pairing refusal (as /api/hosts/pair-request answers with nobody to approve), when a case sets it.
-let refusePair: { error: string; message: string } | null = null;
+let refusePair: { error: string; message: string } | { status: number; raw: string } | null = null;
 
 async function machineDaemon(): Promise<number> {
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
   let n = 0;
   app.post("/api/hosts/pair-request", async (c) => {
-    if (refusePair) return c.json(refusePair, 409);
+    if (refusePair) return "raw" in refusePair ? new Response(refusePair.raw, { status: refusePair.status }) : c.json(refusePair, 409);
     const id = `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
     return c.json({ pairId: id, code: String(100000 + n), requester: (await c.req.json() as { requester: string }).requester });
   });
@@ -187,6 +187,22 @@ describe("pairing over an attempt connection", () => {
       expect(result).toMatchObject({ outcome: "failed", why: NOBODY });
       expect(d.status()).toMatchObject({ lastLink: { outcome: "failed", attempt: a, why: NOBODY } });
       expect(attempts.get(a)).toMatchObject({ status: "failed", why: NOBODY, used: true });   // a dial that met the refusal used the attempt
+      d.stop();
+    } finally { refusePair = null; }
+  });
+
+  it.each([
+    { body: "Internal Server Error", status: 500, kind: "a plain-text body" },
+    { body: "{}", status: 409, kind: "JSON with no message" },
+  ])("a pairing refused with $kind still says it used the attempt: its HTTP status is the reason", async ({ body, status }) => {
+    refusePair = { status, raw: body };
+    try {
+      const a = await newAttempt("mini");
+      const d = dialer();
+      const result = await d.link(`http://127.0.0.1:${homePort}`, a);
+      expect(result).toMatchObject({ outcome: "failed", why: `Its pairing request answered HTTP ${status} with no reason given.` });
+      expect(d.status()).toMatchObject({ lastLink: { outcome: "failed", attempt: a, why: `Its pairing request answered HTTP ${status} with no reason given.` } });
+      expect(attempts.get(a)).toMatchObject({ status: "failed", used: true });
       d.stop();
     } finally { refusePair = null; }
   });

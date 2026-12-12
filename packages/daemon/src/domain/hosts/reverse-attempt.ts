@@ -280,8 +280,13 @@ export function runAttemptDial(opts: { homeUrl: string; attempt: string; localUr
       try {
         const r = await fetch(`${opts.localUrl.replace(/\/$/, "")}${path}`, { method, headers: { "content-type": "application/json" }, ...(typeof f.body === "string" ? { body: f.body } : {}) });
         const body = await r.text();
-        if (method === "POST") { try { const j = JSON.parse(body) as { code?: unknown; pairId?: unknown; message?: unknown; error?: unknown }; if (typeof j.pairId === "string") { pairId = j.pairId; approvedHere = false; } if (typeof j.code === "string") { result.code = j.code; opts.onCode?.(j.code); }
-          if (r.status !== 200) { const why = typeof j.message === "string" ? j.message : typeof j.error === "string" ? j.error : ""; if (why) result.why = why.slice(0, 1000); } } catch { /* not JSON */ } }
+        if (method === "POST") {
+          let why = "";
+          try { const j = JSON.parse(body) as { code?: unknown; pairId?: unknown; message?: unknown; error?: unknown }; if (typeof j.pairId === "string") { pairId = j.pairId; approvedHere = false; } if (typeof j.code === "string") { result.code = j.code; opts.onCode?.(j.code); }
+            if (r.status !== 200) why = typeof j.message === "string" ? j.message : typeof j.error === "string" ? j.error : ""; } catch { /* not JSON */ }
+          // A refusal with no reason this machine can read (not JSON, or no message) still used up the attempt: its status says so.
+          if (r.status !== 200) result.why = (why || `Its pairing request answered HTTP ${r.status} with no reason given.`).slice(0, 1000);
+        }
         if (method === "GET" && pairId && r.status === 200 && new URL(path, "http://machine.invalid").pathname === `/api/hosts/pair-request/${pairId}`) {
           try { if ((JSON.parse(body) as { status?: unknown }).status === "approved") approvedHere = true; } catch { /* not JSON: not an approval */ }
         }
