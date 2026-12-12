@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname } from "node:path";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -55,6 +58,7 @@ describe("context observations retain their compaction target", () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
+    syncBuiltinESMExports();
     db.close();
     rmSync(home, { recursive: true, force: true });
   });
@@ -373,6 +377,130 @@ describe("context observations retain their compaction target", () => {
       expect(compacts()).toHaveLength(1);
       return { name, poller, prep };
     }
+
+    it("r9 records a confirmed conversation change while typing is paused", async () => {
+      const { name, poller, prep } = await held();
+      const nodeId = guard.target(name).nodeId;
+      await guard.set(nodeId, true, "owner@fixture", "pause");
+      usage(name, null, minutesAgo(0), "native-after-clear");
+      await poller.pollOnce();
+      expect(enforcer.getPreparationState(name)).toMatchObject({ attemptId: prep.attemptId, status: "stopped" });
+      rmSync(join(home, "state", "context-usage", `${name}.json`));
+      await guard.set(nodeId, false, "owner@fixture", "resume");
+      await poller.pollOnce();
+      expect(compacts()).toHaveLength(1); // The earlier refused call only.
+    });
+
+    it.each(["prepared", "post-compact"])("r9 records a rejected writer conflict while typing is paused (%s)", async stage => {
+      const { name, poller } = await held();
+      if (stage === "post-compact") await poller.pollOnce();
+      const before = send.mock.calls.length;
+      const nodeId = guard.target(name).nodeId;
+      await guard.set(nodeId, true, "owner@fixture", "pause");
+      const sidecar = join(home, "state", "context-usage", `${name}.json`);
+      usage(name, 90, minutesAgo(0), "unproven-B");
+      writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(fs.readFileSync(sidecar, "utf8")), occupant_generation: null }));
+      await poller.pollOnce();
+      expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBe(true);
+      rmSync(sidecar);
+      await guard.set(nodeId, false, "owner@fixture", "resume");
+      await poller.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before);
+    });
+
+    it.each(["prepared", "post-compact"])("r9 absence alone does not add an identity hold while typing is paused (%s)", async stage => {
+      const { name, poller } = await held();
+      if (stage === "post-compact") await poller.pollOnce();
+      const before = send.mock.calls.length;
+      const nodeId = guard.target(name).nodeId;
+      await guard.set(nodeId, true, "owner@fixture", "pause");
+      rmSync(join(home, "state", "context-usage", `${name}.json`));
+      await poller.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before);
+      expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBeUndefined();
+      await guard.set(nodeId, false, "owner@fixture", "resume");
+      await poller.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before + 1);
+    });
+
+    it.each(["prepared", "post-compact"])("r9 revalidates a queued identity observation before custody effects (%s)", async stage => {
+      const { name, poller, prep } = await held();
+      if (stage === "post-compact") await poller.pollOnce();
+      const before = send.mock.calls.length;
+      const nodeId = guard.target(name).nodeId;
+      const entered = deferred<void>(), release = deferred<void>(), queued = deferred<void>();
+      const custody = guard.custody.bind(guard);
+      vi.spyOn(guard, "custody").mockImplementation((...args) => { queued.resolve(); return custody(...args); });
+      const lifecycle = guard.lifecycle([nodeId], async () => {
+        entered.resolve(); await release.promise;
+        registry.mintOccupantTenure(nodeId, "handover");
+        guard.rebindLifecycle(nodeId);
+      });
+      await entered.promise;
+      usage(name, null, minutesAgo(0), "native-after-clear");
+      const poll = poller.pollOnce();
+      await queued.promise;
+      release.resolve(); await lifecycle; await poll;
+      expect(send).toHaveBeenCalledTimes(before);
+      // The obsolete sample must neither stop the old map nor mark the replacement's identity as conflicted.
+      expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBeUndefined();
+      const record = JSON.parse(fs.readFileSync(join(dirname(prep.mapPath), "COMPACTION-STATE.json"), "utf8"));
+      expect(record.reason).not.toBe("below_threshold_while_prepared");
+    });
+
+    it("r9 retries a failed hold journal write once and recovers that hold after restart", async () => {
+      const { name, poller, prep } = await held();
+      const file = join(dirname(prep.mapPath), "COMPACTION-STATE.json");
+      const rename = fs.renameSync;
+      let failing = true, journalWrites = 0;
+      vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        if (String(to) === file) {
+          journalWrites++;
+          if (failing) throw new Error("fixture rename unavailable");
+        }
+        rename(from, to);
+      });
+      syncBuiltinESMExports();
+      const sidecar = join(home, "state", "context-usage", `${name}.json`);
+      usage(name, 90, minutesAgo(0), "unproven-B");
+      writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(fs.readFileSync(sidecar, "utf8")), occupant_generation: null }));
+      await poller.pollOnce();
+      expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBe(true);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).conversationIdentityUnresolved).toBeUndefined();
+      failing = false;
+      rmSync(sidecar);
+      await poller.pollOnce();
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).conversationIdentityUnresolved).toBe(true);
+      const written = journalWrites;
+      await poller.pollOnce();
+      expect(journalWrites).toBe(written); // Successful persistence is not repeated each poll.
+      enforcer = new ClaudeCompactionEnforcer(new SettingsStore(join(home, "settings.json")), transport, {
+        openrigHome: home, daemonInstance: "restart-after-hold-write",
+        resolveOccupantGeneration: seat => registry.currentOccupantGenerationForSession(seat),
+      });
+      await monitor(async () => ({ ready: true })).pollOnce();
+      expect(enforcer.getPreparationState(name)).toMatchObject({ attemptId: prep.attemptId, conversationIdentityUnresolved: true });
+      expect(compacts()).toHaveLength(1);
+    });
+
+    it.each(["fresh", "stale", "rejected"])("r9 applies only accepted usage dips before an identity hold (%s)", async kind => {
+      const { name, poller, prep } = await held();
+      const sidecar = join(home, "state", "context-usage", `${name}.json`);
+      usage(name, 90, minutesAgo(0), "unproven-B");
+      writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(fs.readFileSync(sidecar, "utf8")), occupant_generation: null }));
+      await poller.pollOnce();
+      expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBe(true);
+      usage(name, 20, minutesAgo(kind === "stale" ? 20 : 0), "");
+      if (kind === "rejected") writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(fs.readFileSync(sidecar, "utf8")), occupant_generation: "retired" }));
+      await poller.pollOnce();
+      expect(enforcer.getPreparationState(name)).toMatchObject({ attemptId: prep.attemptId,
+        status: kind === "rejected" ? "waiting" : "stopped" });
+      if (kind !== "rejected") {
+        usage(name, 90);
+        await poller.pollOnce();
+        expect(compacts()).toHaveLength(1);
+      }
+    });
 
     it.each([
       { label: "an old known sample at 20%", percentage: 20, sessionId: "native-fixture", lastUsedPercentage: 20 },
