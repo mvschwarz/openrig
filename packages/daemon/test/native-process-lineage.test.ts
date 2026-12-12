@@ -972,6 +972,12 @@ describe("Claude continuation options with exact argv", () => {
       command: argv.join(" "), argv };
     return { target: "%1", tmux: { getPanePid: async () => 100 }, listProcesses: async () => [row], expectedToken: token };
   }
+  it.each(["--bg", "--background"])("keeps background dispatch unverified because it can copy the resumed session: %s", async flag => {
+    const actual = input([flag, "--resume", token]);
+    expect(findExactNativeResumeProcess(await actual.listProcesses(), 100, "claude-code", token)).toBeNull();
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
   const launches = [
     ["--plugin-dir", "/fixture/team plugins", "--plugin-dir=/fixture/second", "--mcp-config", "/fixture/mcp one.json", '{"mcpServers":{"local":{"command":"node"}}}', "--append-system-prompt", "Use the team notes. --resume is an example, not the launch.", "--resume", token],
     ["--append-system-prompt", "--resume", "--system-prompt=", "--json-schema", '{"title":"--session-id"}', "--resume", token],

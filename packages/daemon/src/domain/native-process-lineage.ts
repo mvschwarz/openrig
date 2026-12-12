@@ -439,8 +439,9 @@ const CLAUDE_EXACT_VALUE_FLAGS = new Map<string, "one" | "optional" | "many">([
   ...["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools",
     "--file", "--mcp-config", "--tools"].map(flag => [flag, "many"] as const),
 ]);
+// Background dispatch (--bg/--background) can copy a running resume into a new ID; it is not identity-neutral.
 const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
-  "--ax-screen-reader", "--bg", "--background", "--bare", "--brief", "--desktop", "--disable-slash-commands",
+  "--ax-screen-reader", "--bare", "--brief", "--desktop", "--disable-slash-commands",
   "--exclude-dynamic-system-prompt-sections", "--forward-subagent-text", "--ide", "--include-hook-events",
   "--include-partial-messages", "--no-session-persistence", "-p", "--print", "--replay-user-messages",
   "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
