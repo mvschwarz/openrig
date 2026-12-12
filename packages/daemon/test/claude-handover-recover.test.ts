@@ -649,6 +649,39 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       expect(resumeTarget()).toBe(T2);
     });
 
+    it.each([
+      ["read recovers", false, false, true, false],
+      ["read becomes unavailable", true, true, false, false],
+      ["middle read unavailable", true, false, true, false],
+      ["readable boundaries change", true, true, true, true],
+      ["boundaries change around a missing read", true, false, true, true],
+    ] as const)("recovery keeps argument evidence when %s", async (_name, firstRead, secondRead, thirdRead, changed) => {
+      await failedHandover();
+      pidFile({ sessionId: T2 });
+      const argv = ["claude", "--session-id", successorToken, "--name", SEAT, "--model", "sonnet"];
+      const different = ["claude", "--session-id", successorToken, "--name", `${SEAT} --model sonnet`];
+      const available = [firstRead, secondRead, thirdRead];
+      let listed = 0;
+      const before = state();
+      paneProcesses = () => {
+        const index = listed++;
+        return [
+          { pid: 100, ppid: 1, pgid: 100, tpgid: 102, command: "-zsh", executableName: "zsh", startedAt },
+          { ...claudeIn(successorToken), command: argv.join(" "),
+            argv: available[index] ? (index === 2 && changed ? different : argv) : null },
+        ];
+      };
+      const result = await service().recover({ seatRef: SEAT, reason: "adopt" });
+      expect(listed).toBe(3);
+      if (changed) {
+        expect(result).toMatchObject({ ok: false, code: "successor_identity_unproven" });
+        expect(state()).toEqual(before);
+      } else {
+        expect(result).toMatchObject({ ok: true });
+        expect(resumeTarget()).toBe(T2);
+      }
+    });
+
     it("refuses, adopting nothing, when the process changes while its current conversation is read", async () => {
       await failedHandover();
       pidFile({ name: SEAT, sessionId: T2 });
@@ -1081,6 +1114,23 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
           expect(result.result.sourceOutcome).toMatchObject({ mode: "fork", forkedFrom: PARENT, forkId: "none" });
           expect((result.result.sourceOutcome as { limit: string }).limit).not.toContain("its process could not be read");
           expect((result.result.sourceOutcome as { limit: string }).limit).toContain("its telemetry names another conversation than its process");
+        });
+
+        it.each([true, false])("reads the fork parent across a missing argument sample (missing first=%s)", async missingFirst => {
+          await failedFork();
+          parentRecords(parentToken, Q);
+          parentRuns(Q);
+          const parentRows = paneProcesses;
+          paneProcesses = () => {
+            const reads = vi.mocked(tmuxRef.getPanePid).mock.calls.filter(([target]) => target === "%5").length;
+            return parentRows().map(row => row.pid === 202 ? { ...row,
+              argv: (reads > 1) === missingFirst ? ["claude", "--resume", parentToken, "--name", PARENT] : null } : row);
+          };
+          pidFile({ sessionId: Q });
+          const result = await service().recover({ seatRef: SEAT, reason: "adopt" });
+          if (!result.ok || !("result" in result)) throw new Error("expected a committed recovery");
+          expect(result.result.sourceOutcome).toMatchObject({ mode: "fork", forkId: "none" });
+          expect((result.result.sourceOutcome as { limit: string }).limit).not.toContain("its process could not be read");
         });
 
         it.each(["stale renamed file", "malformed file"])("does not read a fork parent's %s", async (kind) => {

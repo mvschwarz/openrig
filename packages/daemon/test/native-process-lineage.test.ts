@@ -951,6 +951,74 @@ describe("claudeCommandForkParent", () => {
 });
 
 
+describe("Claude verbose launches", () => {
+  it.each([false, true])("keeps both identity readers working (exact argv=%s)", async exact => {
+    const argv = ["claude", "--verbose", "--permission-mode", "default", "--model", "opus", "--settings", "{}", "--resume", token];
+    const process: NativeProcessRow = { pid: 100, ppid: 1, pgid: 100, tpgid: 100, executableName: "claude", startedAt,
+      command: argv.join(" "), ...(exact ? { argv } : {}) };
+    const input = { target: "%1", tmux: { getPanePid: async () => 100 }, listProcesses: async () => [process], expectedToken: token };
+    expect(findExactNativeResumeProcess([process], 100, "claude-code", token)?.pid).toBe(100);
+    expect((await verifyClaudePaneProcess(input))?.process.pid).toBe(100);
+    expect((await observeClaudeDelivery(input)).state).toBe("verified");
+    expect(findExactNativeResumeProcess([process], 100, "claude-code", parent)).toBeNull();
+    expect(await verifyClaudePaneProcess({ ...input, expectedToken: parent })).toBeNull();
+  });
+});
+
+describe("Claude continuation options with exact argv", () => {
+  function input(args: string[]) {
+    const argv = ["claude", ...args];
+    const row: NativeProcessRow = { pid: 100, ppid: 1, pgid: 100, tpgid: 100, executableName: "claude", startedAt,
+      command: argv.join(" "), argv };
+    return { target: "%1", tmux: { getPanePid: async () => 100 }, listProcesses: async () => [row], expectedToken: token };
+  }
+  it.each(["--bg", "--background"])("keeps background dispatch unverified because it can copy the resumed session: %s", async flag => {
+    const actual = input([flag, "--resume", token]);
+    expect(findExactNativeResumeProcess(await actual.listProcesses(), 100, "claude-code", token)).toBeNull();
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
+  const launches = [
+    ["--plugin-dir", "/fixture/team plugins", "--plugin-dir=/fixture/second", "--mcp-config", "/fixture/mcp one.json", '{"mcpServers":{"local":{"command":"node"}}}', "--append-system-prompt", "Use the team notes. --resume is an example, not the launch.", "--resume", token],
+    ["--append-system-prompt", "--resume", "--system-prompt=", "--json-schema", '{"title":"--session-id"}', "--resume", token],
+    ["--add-dir", "/fixture/one", "/fixture/two", "--allowed-tools", "Read", "Edit(/fixture/**)", "--disallowed-tools=WebSearch", "--tools", "Read", "Edit", "--settings", "/fixture/team settings.json", "--resume", token],
+    ["--debug", "api", "--prompt-suggestions", "--worktree", "team-one", "-n", "Reviewer", "--input-format=stream-json", "--output-format", "stream-json", "--fallback-model", "sonnet", "--resume", token],
+    ["--debug-file", "/fixture/log", "--agents", '{"reviewer":{"prompt":"Review"}}', "--plugin-url", "https://example.test/plugin", "--permission-prompts", "stdio", "--max-budget-usd", "5", "--betas", "example-beta", "--file", "file_1:notes.txt", "--resume", token],
+  ];
+  it.each(launches.map((args, n) => ({ args, n })))("reads the resumed identity through installed-help option shapes ($n)", async ({ args }) => {
+    const actual = input(args);
+    const rows = await actual.listProcesses();
+    expect(findExactNativeResumeProcess(rows, 100, "claude-code", token)?.pid).toBe(100);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(100);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+    expect(findExactNativeResumeProcess(rows, 100, "claude-code", parent)).toBeNull();
+    expect(await verifyClaudePaneProcess({ ...actual, expectedToken: parent })).toBeNull();
+    expect((await observeClaudeDelivery({ ...actual, expectedToken: parent })).state).not.toBe("verified");
+  });
+  it("keeps the fork's parent separate after opaque option values", async () => {
+    const actual = input(["--append-system-prompt", `Resume ${parent}`, "--mcp-config=/fixture/mcp.json", "--resume", parent, "--fork-session", "--session-id", token]);
+    const rows = await actual.listProcesses();
+    expect(claudeCommandForkParent(rows[0]!)).toBe(parent);
+    expect(findExactNativeResumeProcess(rows, 100, "claude-code", token)?.pid).toBe(100);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(100);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+    // The exact launch selector intentionally accepts either fork token; the native identity is the fork's own.
+    expect(await verifyClaudePaneProcess({ ...actual, expectedToken: parent })).toBeNull();
+    expect((await observeClaudeDelivery({ ...actual, expectedToken: parent })).state).not.toBe("verified");
+  });
+  it.each([
+    ["--resume", token, "--plugin-dir"],
+    ["--resume", token, "--mcp-config"],
+    ["--resume", token, "--future-option", "value"],
+    ["--append-system-prompt", `--resume ${token}`],
+  ])("does not infer an identity from missing, unknown, or opaque arguments: %j", async (...args) => {
+    const actual = input(args);
+    expect(findExactNativeResumeProcess(await actual.listProcesses(), 100, "claude-code", token)).toBeNull();
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).not.toBe("verified");
+  });
+});
+
 describe("managed roster grants beside Claude resume identity", () => {
   const workspace = process.platform === "win32" ? String.raw`C:\fixture\team one[qa]*(notes)!{x}?` : "/fixture/team one[qa]*(notes)!{x}?";
   const [roster] = teamRosterEditRules({ teamPermissionDefault: true }, workspace);
@@ -988,5 +1056,80 @@ describe("managed roster grants beside Claude resume identity", () => {
     const actual = input(`--allowedTools ${rule} --resume ${token}`);
     expect(await verifyClaudePaneProcess(actual)).toBeNull();
     expect((await observeClaudeDelivery(actual)).state).not.toBe("verified");
+  });
+});
+
+describe("Claude's trailing positional prompt", () => {
+  function input(args: string[], exact = true) {
+    const argv = ["claude", ...args];
+    const process: NativeProcessRow = { pid: 21, ppid: 20, pgid: 21, tpgid: 21, executableName: "claude",
+      command: argv.join(" "), ...(exact ? { argv } : {}), startedAt };
+    const list = [{ pid: 20, ppid: 1, pgid: 20, tpgid: 21, executableName: "zsh", command: "-zsh", startedAt }, process];
+    return { target: "%1", tmux: { getPanePid: async () => 20 }, listProcesses: async () => list, expectedToken: token };
+  }
+  it.each(["Read the startup notes.", "Read --resume other and --session-id other as words, not options.", "claude --fork-session is text here.", ""])(
+    "keeps the exact resume with one opaque prompt: %s", async prompt => {
+      const actual = input(["--permission-mode", "auto", "--settings", "/settings.json", "--resume", token, "--name", "seat@rig", prompt]);
+      expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+      expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+      expect(await verifyClaudePaneProcess({ ...actual, expectedToken: parent })).toBeNull();
+    });
+  it("keeps option-looking text after the option terminator opaque", async () => {
+    const actual = input(["--resume", token, "--", "--session-id other --fork-session"]);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+  });
+  it.each([
+    ["--resume", token, "--session-id", parent, "Read notes."],
+    ["--resume", token, "--resume", parent, "Read notes."],
+    ["--resume", token, "--fork-session", "Read notes."],
+    ["--resume", token, "Read notes.", "--session-id", parent],
+    ["--resume", token, "--unknown-option"],
+  ])("keeps conflicting identities and unrecognised options unproved: %j", async args => {
+    const actual = input(args);
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
+  it("does not infer an identity from prompt text on a launch without one", async () => {
+    const actual = input([`Read --resume ${token} as an example.`]);
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect(findExactNativeResumeProcess(await actual.listProcesses(), 20, "claude-code", token)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
+  it("does not guess prompt boundaries from flattened process text", async () => {
+    const actual = input(["--resume", token, "Read notes."], false);
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
+  it.each([true, false].flatMap(missingFirst => [true, false].map(prompt => ({ missingFirst, prompt }))))(
+    "tolerates a missing argument read during delivery: %j", async ({ missingFirst, prompt }) => {
+      const args = ["--resume", token, ...(prompt ? ["Read notes."] : [])];
+      const readable = input(args);
+      const missing = input(args, false);
+      const rows = [await readable.listProcesses(), await missing.listProcesses()];
+      if (missingFirst) rows.reverse();
+      let read = 0;
+      const actual = { ...readable, listProcesses: async () => rows[read++ % 2]! };
+      expect((await observeClaudeDelivery(actual)).state).toBe(prompt ? "unknown" : "verified");
+      read = 0;
+      if (!prompt) expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    });
+  it("keeps argument boundaries in the two-sample process fingerprint", async () => {
+    const first = input(["--resume", token, "--name", "seat@rig", "Read notes."]);
+    const second = input(["--resume", token, "--name", "seat@rig Read notes."]);
+    const samples = [await first.listProcesses(), await second.listProcesses()];
+    expect(samples[0]![1]!.command).toBe(samples[1]![1]!.command);
+    expect(await verifyClaudePaneProcess({ ...first, listProcesses: async () => samples.shift()! })).toBeNull();
+    const deliverySamples = [await first.listProcesses(), await second.listProcesses()];
+    expect((await observeClaudeDelivery({ ...first, listProcesses: async () => deliverySamples.shift()! })).state).toBe("conflict");
+  });
+  it("reads the fork parent from exact process arguments for handover", async () => {
+    const actual = input(["--resume", parent, "--fork-session", "--session-id", token, "Read notes."]);
+    expect(claudeCommandForkParent((await actual.listProcesses())[1]!)).toBe(parent);
+  });
+  it("keeps a fork's own identity and parent with a prompt", async () => {
+    const actual = input(["--resume", parent, "--fork-session", "--session-id", token, "Read --resume other as text."]);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
   });
 });
