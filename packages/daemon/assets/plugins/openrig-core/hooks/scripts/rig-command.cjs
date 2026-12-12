@@ -18,15 +18,17 @@ function pairedPowerShell(candidate, text) {
   const q = value => "'" + value.replaceAll("'", "''") + "'";
   const cli = unquote(entry[1]), interpreter = unquote(executable[1]);
   // Finite complete generated grammar, not execution or arbitrary script parsing.
+  const cwd = "$openrigStart.WorkingDirectory = if ($MyInvocation.Line) { (Get-Location).ProviderPath } else { [Environment]::CurrentDirectory }\n";
+  const v6 = safe && source.includes(cwd);
   const expected = "\uFEFF" + (safe ? failurePrefix : "")
     + `$openrigQuoted = foreach ($openrigWord in (@(${q(cli)}) + @($args))) {\n`
     + String.raw`  '"' + [regex]::Replace([regex]::Replace([string]$openrigWord, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'` + "\n}\n"
     + "$openrigStart = New-Object System.Diagnostics.ProcessStartInfo\n$openrigStart.UseShellExecute = $false\n"
     + `$openrigStart.FileName = ${q(interpreter)}\n$openrigStart.Arguments = $openrigQuoted -join ' '\n`
-    + "$openrigStart.WorkingDirectory = (Get-Location).ProviderPath\n"
+    + (v6 ? cwd : "$openrigStart.WorkingDirectory = (Get-Location).ProviderPath\n")
     + "$openrigChild = [Diagnostics.Process]::Start($openrigStart)\ntry { $openrigChild.WaitForExit(); $global:LASTEXITCODE = $openrigChild.ExitCode } finally { $openrigChild.Dispose() }\nexit $LASTEXITCODE\n";
   if (source !== expected) throw Error("Unrecognized Windows paired PowerShell shim");
-  return { interpreter, cli, versions: [safe ? "\0windows-seat-bin-v5" : "\0windows-seat-bin-v4"] };
+  return { interpreter, cli, versions: [v6 ? "\0windows-seat-bin-v6" : safe ? "\0windows-seat-bin-v5" : "\0windows-seat-bin-v4"] };
 }
 
 // SeatLaunchEnvironment also supplies a rig-only bin for the CLI paired with
