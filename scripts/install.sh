@@ -136,7 +136,17 @@ install_main() {
   install_provider_args=
   if [ -n "$install_providers" ]; then
     set -- --providers "$install_providers"
-    install_provider_args=" --providers $install_providers"
+    install_provider_args=$(
+      printf " --providers '"
+      install_rest=$install_providers
+      while :; do
+        case "$install_rest" in
+          *\'*) printf '%s' "${install_rest%%\'*}" "'\\''"; install_rest=${install_rest#*\'} ;;
+          *) printf '%s' "$install_rest"; break ;;
+        esac
+      done
+      printf "'"
+    )
     install_provider_plan="Selected providers: $install_providers; setup skips providers not selected."
   else
     set --

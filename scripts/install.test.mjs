@@ -311,7 +311,7 @@ for (const args of [["--dry-run", "--providers", "claude"], ["--providers", "cod
   f.env.PATH = path.join(f.dir, "absent");
   const r = f.run(...args);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /--providers (claude|codex)/);
+  assert.match(r.stdout, /--providers '(claude|codex)'/);
   assert.ok(!r.stdout.includes("Checks both Claude Code and Codex"));
   assert.deepEqual(f.calls(), []);
 });
@@ -330,7 +330,7 @@ test("chosen-provider setup failure keeps its status, output and retry choice", 
   assert.equal(r.status, 43, r.stderr);
   assert.match(r.stderr, /setup native error/);
   assert.match(r.stderr, /SETUP NOT COMPLETE \(exit 43\)/);
-  assert.match(r.stderr, /rig setup --providers claude/);
+  assert.match(r.stderr, /rig setup --providers 'claude'/);
 });
 
 for (const code of ["npm error code EACCES", "npm ERR! code EACCES"]) test(`global-path npm permission error conditions the existing Node remedy: ${code}`, t => {
@@ -390,4 +390,34 @@ else {
   assert.match(r.stdout, /live npm output/);
   assert.match(r.stderr, /npm error code EACCES/);
   assert.match(r.stderr, /user-owned Node\/npm/);
+});
+
+for (const provider of ["claude, codex", "claude,'codex"]) {
+  test("provider preview is a copyable command with one provider argument: " + provider, t => {
+    const f = fixture(t); f.env.PATH = path.join(f.dir, "absent");
+    const r = f.run("--dry-run", "--providers", provider);
+    assert.equal(r.status, 0, r.stderr);
+    for (const step of ["3/4", "4/4"]) {
+      const line = r.stdout.split("\n").find(line => line.includes("[" + step + "]"));
+      const command = line.slice(line.indexOf("rig setup"));
+      const replay = spawnSync("/bin/sh", ["-c", 'rig() { printf "%s\\0" "$@"; }\n' + command], { encoding: "utf8" });
+      assert.equal(replay.status, 0, replay.stderr);
+      assert.deepEqual(replay.stdout.split("\0").slice(0, -1),
+        ["setup", ...(step === "3/4" ? ["--dry-run"] : []), "--providers", provider]);
+    }
+    assert.deepEqual(f.calls(), []);
+  });
+}
+test("setup failure prints a copyable space-containing provider choice", t => {
+  const provider = "claude, codex";
+  const f = fixture(t, { SETUP_EXIT: "43" });
+  const r = f.run("--providers", provider);
+  assert.equal(r.status, 43, r.stderr);
+  const command = r.stderr.match(/Fix those, then run (rig setup[^\n]+) again;/)[1];
+  const replay = spawnSync("/bin/sh", ["-c", 'rig() { printf "%s\\0" "$@"; }\n' + command], { encoding: "utf8" });
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.deepEqual(replay.stdout.split("\0").slice(0, -1), ["setup", "--providers", provider]);
+  assert.deepEqual(f.calls().filter(c => c.startsWith("installed:")), [
+    "installed:setup --dry-run --providers " + provider, "installed:setup --providers " + provider,
+  ]);
 });
