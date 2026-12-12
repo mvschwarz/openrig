@@ -5,11 +5,28 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+/**
+ * Add-Type compiles through csc.exe, which cannot write its output under a
+ * TEMP the ANSI code page cannot spell (a Chinese account name on an English
+ * Windows). Point this PowerShell process at the 8.3 name for the compile; the
+ * caller's TEMP is untouched for everything it later starts.
+ */
+const ASCII_TEMP = String.raw`
+foreach($name in 'TEMP','TMP'){
+ $dir=[Environment]::GetEnvironmentVariable($name)
+ if($dir -match '[^\x00-\x7F]'){
+  $short=(New-Object -ComObject Scripting.FileSystemObject).GetFolder($dir).ShortPath
+  if($short -match '[^\x00-\x7F]'){throw "$name is not ASCII and has no 8.3 name: $dir"}
+  [Environment]::SetEnvironmentVariable($name,$short)
+ }
+}
+`;
+
 /** Non-SSH command runners can own the same kill-on-close Windows job as sshd. */
 export async function windowsDaemonJobNeedsBreakaway(): Promise<boolean> {
   if (process.platform !== "win32") return false;
   const script = String.raw`
-$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'`+ASCII_TEMP+String.raw`
 Add-Type @'
 using System;using System.Runtime.InteropServices;using System.ComponentModel;
 public static class OpenRigDaemonJobProbe {
@@ -32,7 +49,7 @@ if([OpenRigDaemonJobProbe]::NeedsBreakaway()){[Console]::Write('yes')}else{[Cons
 // does not leave that job. Re-exec the finite startup CLI with an explicit,
 // OS-authorized breakaway; its ordinary child/lock/identity checks stay intact.
 const HELPER = String.raw`
-$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'`+ASCII_TEMP+String.raw`
 Add-Type -TypeDefinition @'
 using System;using System.Text;using System.Collections.Generic;using System.ComponentModel;using System.Runtime.InteropServices;
 public static class OpenRigDaemonBreakaway {
