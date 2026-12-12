@@ -1325,6 +1325,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error("Invalid policies.claude_compaction.preparation_root: use an absolute path or an empty string for the default");
     }
   },
+  "policies.claude_compaction.enabled": (_raw, value) => {
+    if (typeof value !== "boolean") {
+      throw new Error("Invalid policies.claude_compaction.enabled: expected a boolean");
+    }
+  },
   "policies.claude_compaction.threshold_percent": (raw, coerced) => {
     const trimmed = (raw ?? "").trim();
     if (!/^-?\d+$/.test(trimmed)) {
