@@ -885,10 +885,10 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (input && asked) {
       // This channel identifies its own machine. An onward name is resolved in that machine's registry: a matching local
       // alias or hostId doesn't establish its destination, so onward input stays unchanged for the receiving relay's check.
-      // A seat command always reaches this entry; transport can also name it by its entry id, recorded self id or "local".
+      // A seat command always reaches this entry; transport can name it by its actual self id or "local", not its entry label.
       const onward = !command && typeof asked.host === "string" ? asked.host.trim() : "";
       const via = hub.registryVia(() => loaded)();
-      let itself = onward === hostId || resolvesToLocalHost(onward, entry.hostId ?? null);
+      let itself = resolvesToLocalHost(onward, entry.hostId ?? null);
       // Pairing doesn't record the self id. Ask over this channel when the entry's list could apply, even if another local
       // entry uses the same name. An unreadable answer leaves the name onward; it doesn't establish this machine.
       if (!itself && via.ok && entry.typing_off?.length) {
@@ -925,9 +925,9 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       const remote = jsonObjectOf(text);
       const hasResult = remote && Array.isArray(remote.results) && typeof remote.sent === "number";
       const hasOutcome = remote && typeof remote.outcome === "string" && remote.outcome.trim().length > 0;
-      // An unreadable or unclassified successful answer doesn't confirm the rest. Keep an explicit upstream outcome and its
+      // An unreadable or unclassified 2xx/5xx answer doesn't confirm the rest. Keep an explicit upstream outcome and its
       // guidance; the seats this relay left out weren't sent either way. A 4xx refusal sent nothing at that machine.
-      if (!remote || (r.ok && !hasResult && !hasOutcome)) {
+      if (!remote || ((r.ok || r.status >= 500) && !hasResult && !hasOutcome)) {
         const refused = r.status >= 400 && r.status < 500;
         return c.json({ ok: false, outcome: refused ? "refused" : "unconfirmed", leftOut, remoteStatus: r.status,
           error: `${hostId}'s answer to the broadcast couldn't be read.`,

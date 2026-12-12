@@ -177,7 +177,7 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
     expect(forwarded("/api/transport/send")).toHaveLength(3);
   });
 
-  // Onward names belong to that machine's registry, not this relay's. Naming this entry itself still reaches its own seats.
+  // Onward names belong to that machine's registry, including the spelling this relay uses for its entry.
   it("a send or broadcast naming another machine goes on unchanged, even if this registry knows the name", async () => {
     const sendOn = JSON.stringify({ session: "lead-desk@team", text: "x", host: "elsewhere" });
     expect((await post("/api/transport/send", sendOn)).status).toBe(200);
@@ -187,11 +187,12 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
     expect(forwarded("/api/transport/send")).toEqual([{ method: "POST", path: "/api/transport/send", body: sendOn }]);
     expect(forwarded("/api/transport/broadcast").map((s) => JSON.parse(s.body!))).toEqual([broadcastOn, { rig: "team", text: "hi", host: "elsewhere" }]);
 
-    // Naming this entry is the local destination: its list holds.
+    // This entry's label is not the receiver's self id: its own routing decides.
     seen = [];
-    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini" })).status).toBe(403);
-    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host: "mini" })).status).toBe(403);
-    expect(seen.filter((s) => s.path.startsWith("/api/transport/"))).toEqual([]);
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini" })).status).toBe(200);
+    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host: "mini" })).status).toBe(200);
+    expect(seen.filter((s) => s.path.startsWith("/api/transport/"))).toHaveLength(2);
+    seen = [];
 
     registry(["lead-desk@team"], ["lead-desk@team"]);
     const onwardSend = JSON.stringify({ session: "lead-desk@team", text: "x", host: "office" });
@@ -220,7 +221,8 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
     // Without a recorded self id (pairing doesn't record one), that machine's own answer says which id it resolves as itself.
     registry(["lead-desk@team"]);
     seen = [];
-    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini" })).status).toBe(403);
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini" })).status).toBe(200);
+    seen = [];
     const bySelf = await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini-self" });
     expect(bySelf.status).toBe(403);
     expect(await bySelf.json()).toMatchObject({ host: "mini", session: "lead-desk@team", error: "protected_target" });
@@ -232,9 +234,9 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
   it("that machine's own id is asked over its channel only when its list could apply; an answer without one refuses nothing", async () => {
     registry(["lead-desk@team"], ["worker-a@team"]);
     for (const host of ["local", "", "mini", "office"]) await post("/api/transport/send", { session: "lead-desk@team", text: "x", host });
-    expect(healthAsked).toEqual(["mini"]);
-    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "elsewhere" })).status).toBe(200);
     expect(healthAsked).toEqual(["mini", "mini"]);
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "elsewhere" })).status).toBe(200);
+    expect(healthAsked).toEqual(["mini", "mini", "mini"]);
     // A seat not on the list, named through that machine's own id, still gets the send.
     expect((await post("/api/transport/send", { session: "worker-a@team", text: "x", host: "mini-self" })).status).toBe(200);
     // No list: nothing to check, nothing asked.
@@ -247,11 +249,11 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
     selfIds = {};
     expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini-self" })).status).toBe(200);
     expect(healthAsked).toEqual(["mini"]);
-    expect(forwarded("/api/transport/send").map((s) => JSON.parse(s.body!).host)).toEqual(["office", "elsewhere", "mini-self", "mini-self", "mini-self"]);
+    expect(forwarded("/api/transport/send").map((s) => JSON.parse(s.body!).host)).toEqual(["mini", "office", "elsewhere", "mini-self", "mini-self", "mini-self"]);
   });
 
-  it.each(["office", "office-self"])("onward %s is resolved by the receiver, whose own list still applies", async (host) => {
-    // Here, both spellings name machine C; there, the same spelling names machine D.
+  it.each(["office", "office-self", "mini"])("onward %s is resolved by the receiver, whose own list still applies", async (host) => {
+    // Here, office/office-self name machine C and mini names this channel; there, each names machine D.
     registry(["lead-desk@team"], ["lead-desk@team"], undefined, "office-self");
     let receiverList: string[] = [];
     const reached: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -294,17 +296,17 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
     expect(reached[2]?.body.sessions).toEqual(["worker-a@team"]);
   });
 
-  it("the channel's self id still identifies the dial-home machine when another local entry uses that name", async () => {
+  it.each(["office", "mini"])("the channel's self id %s identifies it even when a local entry uses that name", async (host) => {
     registry(["lead-desk@team"], ["worker-a@team"]);
-    selfIds.mini = "office";
-    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "hi", host: "office" })).status).toBe(403);
-    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host: "office" })).status).toBe(403);
+    selfIds.mini = host;
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "hi", host })).status).toBe(403);
+    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host })).status).toBe(403);
     expect(healthAsked).toEqual(["mini", "mini"]);
     expect(seen).toEqual([]);
   });
 
   // Unexpected intermediary replies exercise consistency; they do not establish an affected supported daemon version.
-  it.each([200, 202])("an unclassified %s mixed-broadcast JSON answer is unconfirmed", async (status) => {
+  it.each([200, 202, 503])("an unclassified %s mixed-broadcast JSON answer is unconfirmed", async (status) => {
     broadcastJson = { status, body: {} };
     const res = await post("/api/transport/broadcast", { sessions: ["desk-term", "worker-a@team"], text: "hi" });
     expect(res.status).toBe(202);
@@ -312,7 +314,7 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
       leftOut: [{ sessionName: "desk-term", sent: false }], guidance: expect.stringContaining("Don't send the whole broadcast again") });
   });
 
-  it.each([200, 202, 409])("a classified or refused %s mixed-broadcast answer keeps its outcome and guidance", async (status) => {
+  it.each([200, 202, 409, 503])("a classified or refused %s mixed-broadcast answer keeps its outcome and guidance", async (status) => {
     broadcastJson = { status, body: status === 409 ? { error: "busy", detail: "Original refusal" }
       : { outcome: "unconfirmed", guidance: "Read the worker's result before retrying.", detail: "Original reply" } };
     const res = await post("/api/transport/broadcast", { sessions: ["desk-term", "worker-a@team"], text: "hi" });
