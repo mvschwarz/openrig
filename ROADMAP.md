@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.31
+## Released in 0.7.32
 
-[0.7.31 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.31): OpenRig 0.7.31 makes it easier to follow work across a team of coding agents. Chats sharing a local MCP connection can now keep their requests and replies separate, and a new command waits for tasks and returns when work is available. You can also ask for a short recap when starting a Claude Code or Codex seat fresh. The queue, the CLI and the TUI get a round of fixes, many of them from people using OpenRig. Before you upgrade, note the three database migrations, and that seats you add to a rig with an assigned Claude account now start on that account. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.7.32 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.32): OpenRig 0.7.32 makes a team of coding agents more dependable day to day. Messages and wakes reach seats that 0.7.31 misread, more kinds of stalled work reach someone who can move it, and restores and handovers keep the right conversation. Queue listings and workflow reads do far less work as history grows. Most of the changes come from people using OpenRig. Before you upgrade, note the database migrations, the bundled plugin that replaces its installed copy at the first start, and the inventory a `rig network` enrollment may now share. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
 
 ## How to help
 
