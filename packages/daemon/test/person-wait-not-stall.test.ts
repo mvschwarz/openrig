@@ -20,8 +20,8 @@ afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 function seat(runtime = "claude-code") {
   const db = createFullTestDb(); databases.push(db);
   const rigRepo = new RigRepository(db), sessions = new SessionRegistry(db), bus = new EventBus(db);
-  const rig = rigRepo.createRig("r118"), node = rigRepo.addNode(rig.id, "dev.review", { role: "worker", runtime });
-  const name = "dev-review@r118", session = sessions.registerSession(node.id, name);
+  const rig = rigRepo.createRig("review-team"), node = rigRepo.addNode(rig.id, "dev.review", { role: "worker", runtime });
+  const name = "dev-review@review-team", session = sessions.registerSession(node.id, name);
   sessions.updateStatus(session.id, "running"); sessions.updateBinding(node.id, { tmuxSession: name });
   const generation = sessions.currentOccupantTenure(node.id)!.generationUuid;
   const store = new AgentActivityStore({ db, eventBus: bus, resolveOccupantGeneration: () => generation,
@@ -145,12 +145,12 @@ describe("the stuck sweep, with the store's answered waits", () => {
     repo.attachPermissionPromptReader(() => [{ destination: f.name, episode: f.generation, state: "clear",
       observedAt: new Date(f.now - 1.3 * MIN).toISOString(), evidenceRef: "permission hook" }]);
     if (withReader) repo.attachPersonWaitReader((session, sinceMs, untilMs) => f.store.endedPersonWaits({ sessionName: session, sinceMs, untilMs }));
-    const row = await repo.create({ sourceSession: "dev-build@r118", destinationSession: f.name, body: "review the change", nudge: false });
+    const row = await repo.create({ sourceSession: "dev-build@review-team", destinationSession: f.name, body: "review the change", nudge: false });
     repo.claim({ qitemId: row.qitemId, destinationSession: f.name });
     const claimed = new Date(f.now - 7 * MIN).toISOString();
     f.db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(claimed, claimed, row.qitemId);
     f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(claimed, row.qitemId);
-    const sweep = () => runStuckSweep({ db: f.db, queueRepo: repo, status: createStuckSweepStatus(), resolveOrchestrator: () => "dev-build@r118",
+    const sweep = () => runStuckSweep({ db: f.db, queueRepo: repo, status: createStuckSweepStatus(), resolveOrchestrator: () => "dev-build@review-team",
       unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false });
     return { repo, row, sweep };
   }

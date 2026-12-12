@@ -29,32 +29,32 @@ function fixture() {
 describe("a prompt alert whose seat's rig went away", () => {
   it("is retired with the removal as its reason, never as an answer; another rig's alert is untouched", async () => {
     const f = fixture();
-    const gone = await f.alert("dev-review@todo-count3");
+    const gone = await f.alert("dev-review@todo-app");
     const kept = await f.alert("dev-review@other");
-    expect(await f.retire(name => name === "todo-count3" ? "rig deleted" : null)).toBe(1);
+    expect(await f.retire(name => name === "todo-app" ? "rig deleted" : null)).toBe(1);
     const after = f.repo.getById(gone.qitemId)!;
     expect(after).toMatchObject({ state: "done", closureReason: "no-follow-on" });
     const last = f.notes(gone.qitemId).at(-1)!;
-    expect(last).toBe("prompt escalation retired: dev-review@todo-count3's rig was deleted; not an answer to its prompt");
+    expect(last).toBe("prompt escalation retired: dev-review@todo-app's rig was deleted; not an answer to its prompt");
     expect(last).not.toMatch(/answered|read clear/);
     expect(f.repo.getById(kept.qitemId)!.state).toBe("pending");
   });
 
   it("keeps an owner's explicit hold, noting the removal once", async () => {
     const f = fixture();
-    const held = await f.alert("dev-review@todo-count3");
-    await f.repo.update({ qitemId: held.qitemId, actorSession: "dev-build@todo-count3", state: "blocked",
+    const held = await f.alert("dev-review@todo-app");
+    await f.repo.update({ qitemId: held.qitemId, actorSession: "dev-build@todo-app", state: "blocked",
       blockedOn: "external:person-answer", transitionNote: "Owner will revisit the prompt" });
     expect(await f.retire(() => "rig archived")).toBe(0);
     expect(await f.retire(() => "rig archived")).toBe(0);
     expect(f.repo.getById(held.qitemId)).toMatchObject({ state: "blocked", blockedOn: "external:person-answer" });
-    expect(f.notes(held.qitemId).filter(n => n === "prompt escalation retained: dev-review@todo-count3's rig was archived; owner hold and wake retained"))
+    expect(f.notes(held.qitemId).filter(n => n === "prompt escalation retained: dev-review@todo-app's rig was archived; owner hold and wake retained"))
       .toHaveLength(1);
   });
 
   it("while the rig is still there, nothing changes", async () => {
     const f = fixture();
-    const row = await f.alert("dev-review@todo-count3");
+    const row = await f.alert("dev-review@todo-app");
     expect(await f.retire(() => null)).toBe(0);
     expect(f.repo.getById(row.qitemId)!.state).toBe("pending");
     expect(f.notes(row.qitemId).some(n => n.startsWith("prompt escalation retired"))).toBe(false);
@@ -63,10 +63,10 @@ describe("a prompt alert whose seat's rig went away", () => {
   it("deleting the rig retires its seat's open alert in the same act, through the rig repository's hook", async () => {
     const f = fixture();
     const rigRepo = new RigRepository(f.db), sessions = new SessionRegistry(f.db);
-    const rig = rigRepo.createRig("todo-count3");
+    const rig = rigRepo.createRig("todo-app");
     const node = rigRepo.addNode(rig.id, "dev.review", { role: "worker", runtime: "claude-code" });
-    sessions.registerSession(node.id, "dev-review@todo-count3");
-    const row = await f.alert("dev-review@todo-count3");
+    sessions.registerSession(node.id, "dev-review@todo-app");
+    const row = await f.alert("dev-review@todo-app");
     let retiring: Promise<number> | null = null;
     // As startup wires it: once the name has no unarchived row left.
     rigRepo.onRigDeleted = (deleted) => {
