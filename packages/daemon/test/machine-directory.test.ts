@@ -1,0 +1,260 @@
+// The network's machine directory: the read (GET /api/connector/machines) in the fleet inventory exporter's rounds, its
+// states when the account answers or doesn't, a Hosted box's file, and how /api/hosts reconciles it onto known machines.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
+import { NetworkInstallationStore, type AccountFetch, type NetworkInstallation } from "../src/domain/network/network-installations.js";
+import { FleetInventoryExporter } from "../src/domain/network/fleet-inventory.js";
+import { CORE_CAPABILITIES, MachineDirectory, parseDirectory, type NetworkDirectory } from "../src/domain/network/machine-directory.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { loadHostRegistry, resolveHost } from "../src/domain/hosts/hosts-registry-reader.js";
+import { hostsRoutes } from "../src/routes/hosts.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+
+const SELF = "host-primary";
+const KEY = `oik1_cust_inst-1_${"k".repeat(43)}`;
+let db: Database.Database;
+let home: string;
+let clock: number;
+const now = () => new Date(clock);
+const prevHome = process.env.OPENRIG_HOME;
+
+beforeEach(() => {
+  db = cloneAllMigrationsTestDb();
+  home = mkdtempSync(join(tmpdir(), "openrig-machine-directory-"));
+  clock = Date.parse("2026-12-12T16:30:00.000Z");
+});
+afterEach(() => {
+  db.close();
+  rmSync(home, { recursive: true, force: true });
+  setSelfHostId(null);
+  if (prevHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = prevHome;
+});
+
+const machine = (id: string, extra: Record<string, unknown> = {}) => ({
+  id, displayName: `Machine ${id}`, kind: "own", self: false, coreVersion: "0.7.52", capabilities: ["terminal-ws"], reportedAt: "2026-12-12T16:00:00.000Z",
+  routes: [{ kind: "tailnet", host: `${id}.tail.ts.net`, available: true, asOf: "2026-12-12T16:00:00.000Z" }], ...extra,
+});
+const answer = (machines: unknown[], network = { id: "net-1", name: "Maya's team" }) => ({ network, asOf: "2026-12-12T16:29:00.000Z", machines });
+
+/** The account's connector routes: enroll, and the directory read with a settable answer. Every directory read is kept. */
+class Account {
+  readonly reads: Array<{ url: string; headers: Record<string, string> }> = [];
+  readonly paths: string[] = [];
+  machines: () => { status: number; json: unknown } | "down" = () => ({ status: 200, json: answer([machine(SELF, { self: true }), machine("host-b")]) });
+  readonly fetch: AccountFetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    this.paths.push(path);
+    if (path === "/api/connector/enroll") return { status: 200, json: async () => ({ installation: { id: "inst-1", name: "lab" }, key: KEY }) };
+    if (path === "/api/connector/machines" && init.method === "GET") {
+      this.reads.push({ url, headers: init.headers });
+      const a = this.machines();
+      if (a === "down") throw new Error("connect ECONNREFUSED");
+      return { status: a.status, json: async () => a.json };
+    }
+    if (path === "/api/connector/inventory") return { status: 200, json: async () => ({ accepted: false, error: "not_shared", reason: "not_shared" }) };
+    if (path === "/api/connector/studio") return { status: 200, json: async () => ({ ownAccount: false }) };
+    return { status: 404, json: async () => ({ error: "not_found" }) };
+  };
+}
+
+async function enrolled(account: Account, share?: "off") {
+  const store = new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => SELF, now, timeoutMs: 1000 });
+  const installation = await store.enroll(new NetworkBindingStore(db, home), { code: "ec1.good", site: "https://account.example" });
+  if (share) store.setInventorySharing(installation.id, share);
+  return { store, installation };
+}
+
+function exporterFor(store: NetworkInstallationStore, directory?: MachineDirectory) {
+  return new FleetInventoryExporter({
+    installations: store, ...(directory ? { directory } : {}), coreVersion: () => "0.7.53",
+    readLocal: async () => ({ status: 200, body: [] }), loadRegistry: () => ({ ok: true, registry: { hosts: [], pullReceivers: [] } }),
+    activeBindings: () => [], selfHostId: () => SELF, now, timeoutMs: 500,
+  });
+}
+
+describe("parseDirectory", () => {
+  it("keeps the readable machines once each, display text cleaned, never-reported apart from none, and routes' hosts kept for Core", () => {
+    const parsed = parseDirectory(answer([
+      machine("host-a", { displayName: "Home\u001b[31m Mac\n" }),
+      machine("host-a", { displayName: "second copy" }),
+      machine("bad id/with slash"),
+      { displayName: "no id" },
+      machine("host-c", { reportedAt: null, capabilities: [], coreVersion: null, routes: [] }),
+      machine("host-d", { capabilities: ["terminal-ws", "Not A Name", 7, "terminal-ws"] }),
+    ]));
+    expect(parsed?.networkId).toBe("net-1");
+    expect(parsed?.machines.map((m) => m.id)).toEqual(["host-a", "host-c", "host-d"]);
+    expect(parsed?.machines[0]!.displayName).toBe("Home [31m Mac");
+    expect(parsed?.machines[0]!.routes[0]).toEqual({ kind: "tailnet", available: true, asOf: "2026-12-12T16:00:00.000Z", host: "host-a.tail.ts.net" });
+    expect(parsed?.machines[1]).toMatchObject({ reportedAt: null, capabilities: [], coreVersion: null, routes: [] });
+    expect(parsed?.machines[2]!.capabilities).toEqual(["terminal-ws"]);
+  });
+
+  it("isn't an answer without a network id or a machines list", () => {
+    expect(parseDirectory({ machines: [] })).toBeNull();
+    expect(parseDirectory({ network: { id: "net-1" } })).toBeNull();
+    expect(parseDirectory(null)).toBeNull();
+  });
+});
+
+describe("MachineDirectory states", () => {
+  const inst = (over: Partial<NetworkInstallation> = {}): NetworkInstallation => ({ id: "neti-1", site: "https://account.example/", installationId: "inst-1", name: "lab",
+    allowHttp: false, createdAt: "2026-12-12T00:00:00.000Z", network: { id: "net-1", handle: null, label: "Lab" }, endedAt: null, accountUnenroll: null, inventorySharing: null, ...over });
+
+  it("a good read is fresh; a failed one keeps the last good list as stale with its asOf; with none it's unavailable", () => {
+    const dir = new MachineDirectory({ now, hostedFile: join(home, "none.json") });
+    expect(dir.record(inst(), { status: 503, body: { error: "unavailable" } })).toBe(300_000);
+    expect(dir.networks([inst()])).toMatchObject([{ state: "unavailable", reason: "unavailable", machines: [] }]);
+    dir.record(inst(), { status: 200, body: answer([machine("host-b")]) });
+    expect(dir.networks([inst()])).toMatchObject([{ networkId: "net-1", networkName: "Maya's team", state: "fresh", asOf: "2026-12-12T16:29:00.000Z" }]);
+    dir.record(inst(), { error: "account_unavailable" });
+    expect(dir.networks([inst()])).toMatchObject([{ state: "stale", reason: "account_unavailable", asOf: "2026-12-12T16:29:00.000Z", machines: [{ id: "host-b" }] }]);
+    dir.record(inst(), { status: 200, body: { not: "an answer" } });
+    expect(dir.networks([inst()])[0]).toMatchObject({ state: "stale", reason: "unreadable_answer" });
+  });
+
+  it("an account without the route is unsupported (asked again in an hour), never an empty network; 401 and 403 drop the list until renewed", () => {
+    const dir = new MachineDirectory({ now, hostedFile: join(home, "none.json") });
+    dir.record(inst(), { status: 200, body: answer([machine("host-b")]) });
+    expect(dir.record(inst(), { status: 404, body: null })).toBe(3_600_000);
+    expect(dir.networks([inst()])).toMatchObject([{ state: "unsupported", machines: [] }]);
+    expect(dir.record(inst(), { status: 401, body: { error: "not_enrolled" } })).toBe(Number.POSITIVE_INFINITY);
+    expect(dir.networks([inst()])).toMatchObject([{ state: "not_enrolled", machines: [] }]);
+    expect(dir.record(inst(), { status: 403, body: { error: "ended" } })).toBe(Number.POSITIVE_INFINITY);
+    expect(dir.networks([inst()])).toMatchObject([{ state: "ended", machines: [] }]);
+  });
+
+  it("a good read not renewed in three cycles reads as stale; a replaced enrollment doesn't inherit the old list", () => {
+    const dir = new MachineDirectory({ now, hostedFile: join(home, "none.json") });
+    dir.record(inst(), { status: 200, body: answer([machine("host-b")]) });
+    clock += 15 * 60_000 + 1;
+    expect(dir.networks([inst()])[0]).toMatchObject({ state: "stale", reason: "not_read_lately", machines: [{ id: "host-b" }] });
+    expect(dir.networks([inst({ installationId: "inst-2" })])).toEqual([]);
+    dir.record(inst({ installationId: "inst-2" }), { error: "account_unavailable" });
+    expect(dir.networks([inst({ installationId: "inst-2" })])).toMatchObject([{ state: "unavailable", machines: [] }]);
+  });
+
+  it("a Hosted box's file is its one network's directory: stale after 15 minutes, nothing without it", () => {
+    const file = join(home, "hosted", "machine-directory.json");
+    const dir = new MachineDirectory({ now, hostedFile: file });
+    expect(dir.networks([])).toEqual([]);
+    mkdirSync(join(home, "hosted"));
+    writeFileSync(file, JSON.stringify({ ...answer([machine("host-h", { kind: "hosted", self: true })], { id: "net-h", name: "Research" }), fetchedAt: "2026-12-12T16:25:00.000Z" }));
+    expect(dir.networks([])).toMatchObject([{ source: "hosted", installation: null, networkId: "net-h", state: "fresh", readAt: "2026-12-12T16:25:00.000Z" }]);
+    clock = Date.parse("2026-12-12T16:40:00.001Z");
+    expect(dir.networks([])[0]).toMatchObject({ state: "stale" });
+    writeFileSync(file, "{ not json");
+    expect(dir.networks([])).toEqual([]);
+  });
+});
+
+describe("the read in the exporter's rounds", () => {
+  it("reads each enrollment's directory with its key, this build's version and all its capabilities, whether or not the inventory is shared", async () => {
+    const account = new Account();
+    const { store } = await enrolled(account, "off");
+    const directory = new MachineDirectory({ now, hostedFile: join(home, "none.json") });
+    const exp = exporterFor(store, directory);
+    await exp.round();
+    expect(account.reads).toHaveLength(1);
+    const read = account.reads[0]!;
+    expect(read.url).toBe(`https://account.example/api/connector/machines?instance=${SELF}`);
+    expect(read.headers.Authorization).toBe(`Bearer ${KEY}`);
+    expect(read.headers["X-OpenRig-Core-Version"]).toBe("0.7.53");
+    expect(read.headers["X-OpenRig-Capabilities"]).toBe(CORE_CAPABILITIES.join(","));
+    expect(CORE_CAPABILITIES).toEqual(["files-read-through", "native-sessions", "terminal-geometry", "terminal-relay", "terminal-ws"]);
+    expect(exp.directoryNetworks()).toMatchObject([{ networkId: "net-1", state: "fresh", machines: [{ id: SELF, self: true }, { id: "host-b" }] }]);
+  });
+
+  it("reads again only when due; a refusal that says the enrollment is over waits for a renewal (a kick)", async () => {
+    const account = new Account();
+    const { store, installation } = await enrolled(account);
+    const exp = exporterFor(store, new MachineDirectory({ now, hostedFile: join(home, "none.json") }));
+    await exp.round();
+    clock += 60_000;
+    await exp.round();
+    expect(account.reads).toHaveLength(1);
+    clock += 240_000;
+    account.machines = () => ({ status: 401, json: { error: "not_enrolled" } });
+    await exp.round();
+    expect(account.reads).toHaveLength(2);
+    expect(exp.directoryNetworks()[0]).toMatchObject({ state: "not_enrolled" });
+    clock += 3_600_000;
+    await exp.round();
+    expect(account.reads).toHaveLength(2);
+    account.machines = () => ({ status: 200, json: answer([machine("host-b")]) });
+    exp.kick(installation.id);
+    await exp.round();
+    expect(account.reads).toHaveLength(3);
+    expect(exp.directoryNetworks()[0]).toMatchObject({ state: "fresh" });
+  });
+
+  it("without a directory store, a round never asks for the directory (today's behaviour)", async () => {
+    const account = new Account();
+    const { store } = await enrolled(account);
+    const exp = exporterFor(store);
+    await exp.round();
+    expect(account.paths).not.toContain("/api/connector/machines");
+    expect(exp.directoryNetworks()).toEqual([]);
+  });
+});
+
+describe("GET /api/hosts with the directory", () => {
+  const record = (networkId: string, displayName: string, extra: Record<string, unknown> = {}) =>
+    ({ networkId, displayName, kind: "own", self: false, coreVersion: "0.7.52", capabilities: ["terminal-ws"], reportedAt: "2026-12-12T16:00:00.000Z",
+      routes: [{ kind: "tailnet", available: true, asOf: "2026-12-12T16:00:00.000Z" }], ...extra });
+  const net = (networkId: string, machines: unknown[], state: NetworkDirectory["state"] = "fresh"): NetworkDirectory =>
+    ({ source: "enrollment", installation: `neti-${networkId}`, networkId, networkName: `Network ${networkId}`, state, reason: null,
+      asOf: "2026-12-12T16:29:00.000Z", readAt: "2026-12-12T16:29:30.000Z", machines: parseDirectory(answer(machines))!.machines });
+
+  function app(networks: NetworkDirectory[]) {
+    const a = new Hono();
+    a.use("*", async (c, next) => { c.set("fleetInventory" as never, { directoryNetworks: () => networks } as never); await next(); });
+    a.route("/api/hosts", hostsRoutes());
+    return a;
+  }
+
+  it("with no directory the list is today's, field for field", async () => {
+    process.env.OPENRIG_HOME = home;
+    const res = await app([]).request("/api/hosts");
+    expect(await res.json()).toEqual({ ownName: "localhost", selected: "local", hosts: [], pullReceivers: [] });
+  });
+
+  it("joins a known machine by its hostId, lists one record per network, puts this machine under self, and lists the rest as unrouted", async () => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: box-b\n    transport: ssh\n    target: 10.0.0.2\n    hostId: host-b\n");
+    const res = await app([
+      net("net-1", [machine(SELF, { self: true, displayName: "Home Mac" }), machine("host-b", { displayName: "Build box" }), machine("host-c", { displayName: "Laptop" })]),
+      net("net-2", [machine("host-b", { displayName: "Shared box", routes: [] })], "stale"),
+    ]).request("/api/hosts");
+    const body = await res.json() as Record<string, any>;
+    expect(body.networks).toEqual([
+      { id: "net-1", name: "Network net-1", asOf: "2026-12-12T16:29:00.000Z", state: "fresh", reason: null, source: "enrollment" },
+      { id: "net-2", name: "Network net-2", asOf: "2026-12-12T16:29:00.000Z", state: "stale", reason: null, source: "enrollment" },
+    ]);
+    const b = body.hosts.find((h: any) => h.id === "box-b");
+    expect(b).toMatchObject({ transport: "ssh", hostId: "host-b", name: "Build box" });
+    expect(b.directory).toEqual([record("net-1", "Build box"), record("net-2", "Shared box", { routes: [] })]);
+    expect(JSON.stringify(body)).not.toContain("tail.ts.net");
+    expect(body.self).toEqual({ id: SELF, directory: [record("net-1", "Home Mac", { self: true })] });
+    expect(body.hosts.find((h: any) => h.id === SELF)).toBeUndefined();
+    expect(body.hosts.find((h: any) => h.id === "host-c")).toEqual({ id: "host-c", name: "Laptop", transport: null, status: "unrouted", terminal: false,
+      directory: [record("net-1", "Laptop")] });
+  });
+
+  it("lists the directory when this machine has no hosts.yaml, and ?host= still doesn't reach an unrouted machine", async () => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    const res = await app([net("net-1", [machine("host-c")])]).request("/api/hosts");
+    const body = await res.json() as Record<string, any>;
+    expect(body.hosts).toEqual([{ id: "host-c", name: "Machine host-c", transport: null, status: "unrouted", terminal: false, directory: [record("net-1", "Machine host-c")] }]);
+    writeFileSync(join(home, "hosts.yaml"), "hosts: []\n");
+    const loaded = loadHostRegistry(join(home, "hosts.yaml"));
+    expect(loaded.ok && resolveHost(loaded.registry, "host-c").ok).toBe(false);
+  });
+});

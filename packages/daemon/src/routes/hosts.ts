@@ -67,7 +67,9 @@ import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/defau
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
-import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
+import { directoryByMachine, type HostDirectoryRecord, type NetworkDirectory } from "../domain/network/machine-directory.js";
 import { broadcastTargetOf, broadcastTypingOff, relayedInputOf, relayedSeatCommandOf, sendIsTypingOff, typingOffReadBack, typingOffSendRefusal, withLeftOut } from "../domain/hosts/typing-off.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "../domain/hosts/host-headers.js";
@@ -442,13 +444,50 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     return typeof name === "string" && name.trim() ? name.trim() : null;
   }
 
+  /** The networks' machine directories on this list (machine-directory.ts; nothing when this daemon holds none, so an older
+   *  reader sees today's list):
+   *  - a known machine (its hostId, declared or learned the way queue routing trusts) gets `directory`, one record per
+   *    network, and the first network's name;
+   *  - this machine's own records go under `self`;
+   *  - a listed machine with no entry here is `unrouted`. `?host=` doesn't reach it until a route with authority exists:
+   *    a directory entry isn't one. */
+  function withDirectory<T extends { id: string; hostId?: string; name?: string | null; transport?: string }>(networks: NetworkDirectory[],
+    hosts: T[], learned: Record<string, { hostId: string }>): { hosts: Array<T | Record<string, unknown>>; extra: Record<string, unknown> } {
+    if (networks.length === 0) return { hosts, extra: {} };
+    const folded = directoryByMachine(networks);
+    const selfId = getSelfHostId();
+    const claimed = new Set<string>();
+    const records = (id: string | undefined): HostDirectoryRecord[] | undefined => (id ? folded.machines.get(id) : undefined);
+    const listed: Array<T | Record<string, unknown>> = hosts.map((h) => {
+      const id = h.hostId ?? (h.transport === "http" ? learned[h.id]?.hostId : undefined);
+      const found = records(id);
+      if (!id || !found) return h;
+      claimed.add(id);
+      return { ...h, name: found[0]!.displayName, directory: found };
+    });
+    let selfMachine: string | null = null;
+    const selfRecords: HostDirectoryRecord[] = [];
+    for (const [id, found] of folded.machines) {
+      if (id === selfId || found.some((r) => r.self)) {
+        selfMachine ??= id;
+        selfRecords.push(...found);
+        continue;
+      }
+      if (claimed.has(id)) continue;
+      listed.push({ id, name: found[0]!.displayName, transport: null, status: "unrouted", terminal: false, directory: found });
+    }
+    return { hosts: listed, extra: { networks: folded.networks, ...(selfMachine ? { self: { id: selfMachine, directory: selfRecords } } : {}) } };
+  }
+
   router.get("/", async (c) => {
     const store = c.get("settingsStore" as never) as SettingsStore | undefined;
     const selected = (store?.resolveOne("host.selected").value as string | undefined) ?? "local";
     const ownName = (store?.resolveOne("host.name").value as string | undefined) ?? "localhost";
+    const networks = (c.get("fleetInventory" as never) as { directoryNetworks?(): NetworkDirectory[] } | undefined)?.directoryNetworks?.() ?? [];
     const registryPath = defaultHostRegistryPath();
     if (!existsSync(registryPath)) {
-      return c.json({ ownName, selected, hosts: [], pullReceivers: [] });
+      const { hosts, extra } = withDirectory(networks, [], {});
+      return c.json({ ownName, selected, hosts, pullReceivers: [], ...extra });
     }
     const loaded = loadHostRegistry(registryPath);
     if (!loaded.ok) {
@@ -473,15 +512,18 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         : null;
       return { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r) };
     }));
+    const known = [...loaded.registry.hosts.map((h, i) => {
+      const terminal = terminals[i]!;
+      return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h) };
+    }), ...reverse];
+    const { hosts, extra } = withDirectory(networks, known, eligibleQueueBindings(loaded.registry, loadLearnedHostBindings()));
     return c.json({
       ownName,
       selected,
-      hosts: [...loaded.registry.hosts.map((h, i) => {
-        const terminal = terminals[i]!;
-        return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h) };
-      }), ...reverse],
+      hosts,
       // Address-less configuration has no transport or reachability status.
       pullReceivers: loaded.registry.pullReceivers ?? [],
+      ...extra,
     });
   });
 
