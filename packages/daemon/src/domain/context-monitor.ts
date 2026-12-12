@@ -112,18 +112,19 @@ export class ContextMonitor {
     for (const session of sessions) {
       if (!this.isCurrentSession(session, true)) continue;
       let observed: ContextUsage | null = null;
-      let rejectedConversation: string | null = null;
+      let rejectedConversationChange = false;
       const canReadContextUsage = session.runtime !== "codex" || !!session.resume_token;
       if (canReadContextUsage) {
         try {
           const sample = this.readContextUsage(session);
           observed = this.store.persist(session.node_id, sample);
           const accepted = observed === sample;
-          // An adopted writer may lack a generation stamp. A different conversation at this same seat can stop an
-          // old prepared map, but its rejected usage must neither start compaction nor select a restore packet.
+          // An unstamped different id does not prove that the live writer changed conversations. Hold this poll
+          // using the owned identity, without ending its map. A generation-owned or resume-recorded change reaches
+          // the normal conversation-change stop when its sample is accepted.
           if (!accepted && session.runtime === "claude-code" && !sample.occupantGeneration?.trim()
             && sample.sessionName === session.session_name && sample.sessionId && sample.sessionId !== observed.sessionId) {
-            rejectedConversation = sample.sessionId;
+            rejectedConversationChange = true;
           }
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
           // (PM decision 1: piggyback, no parallel sampler). Known samples only:
@@ -158,7 +159,7 @@ export class ContextMonitor {
 
       // Usage observation cannot establish that native OMP resumed the requested conversation.
       if (session.runtime !== "pi" && session.runtime !== "omp-tui") await this.normalizeStartupStatus(session, pass);
-      await this.maybeAutoCompact(session, observed, rejectedConversation);
+      await this.maybeAutoCompact(session, observed, rejectedConversationChange);
     }
     this.drainProviderWindowSamples();
   }
@@ -189,12 +190,12 @@ export class ContextMonitor {
   private async maybeAutoCompact(
     session: EligibleSession,
     usage: ContextUsage | null,
-    rejectedConversation: string | null,
+    rejectedConversationChange: boolean,
   ): Promise<void> {
     if (!this.compactionEnforcer) return;
     try {
       // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
-      const percentage = !rejectedConversation && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
+      const percentage = !rejectedConversationChange && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
       if (usage && usage.fresh && percentage != null) {
         await this.compactionEnforcer.maybeAutoCompact({
           nodeId: session.node_id,
@@ -213,11 +214,11 @@ export class ContextMonitor {
       // compacts (#2682).
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
-        lastUsedPercentage: percentage, sessionId: rejectedConversation ?? usage?.sessionId ?? null,
-        ...(rejectedConversation ? { conversationChangeOnly: true } : {}),
+        lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
+        ...(rejectedConversationChange ? { conversationChangeOnly: true } : {}),
         isObservationCurrent: () => this.isCurrentSession(session),
       });
-      if (rejectedConversation || (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage"))) return;
+      if (rejectedConversationChange || (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage"))) return;
       if (!this.compactionEnforcer.hasPendingPostCompactStage?.(session.session_name, { cwd: session.cwd, runtime: session.runtime })) return;
       await this.compactionEnforcer.drainPendingPostCompactStage({
         sessionName: session.session_name,
