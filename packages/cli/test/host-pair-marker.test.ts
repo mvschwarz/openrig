@@ -156,6 +156,104 @@ describe("rig host dial-home: the status's HTTP answer, and only this attempt's 
     } finally { await done(); }
   });
 
+  describe("what linking needs here is said before anything is sent", () => {
+    let dir: string; const saved: Record<string, string | undefined> = {};
+    const KEYS = ["OPENRIG_HOME", "OPENRIG_AUTH_BEARER_TOKEN", "OPENRIG_TERMINAL_BEARER_TOKEN"];
+    beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "dial-setup-")); for (const k of KEYS) saved[k] = process.env[k];
+      process.env.OPENRIG_HOME = dir; delete process.env.OPENRIG_AUTH_BEARER_TOKEN; delete process.env.OPENRIG_TERMINAL_BEARER_TOKEN; });
+    afterEach(() => { for (const k of KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } fs.rmSync(dir, { recursive: true, force: true }); });
+    const attempt = "E".repeat(22);
+    const TOKEN_REMEDY = "OpenRig on this machine runs without an operator token (fixture remedy: export it, restart, run again).";
+    const NO_PERSON = "No person is registered on the target host, so nobody there can be asked to approve pairing. On the target, register one: rig gateway human add <entityId>. No approval row was created.";
+    const UNSPENT = "Nothing was sent to the home (fixture).";
+    async function daemon(setup: object, post: (c: import("hono").Context) => Response | Promise<Response> = (c) => c.json({ state: "linking" }, 202)) {
+      let posted = 0;
+      const done = await home((app) => {
+        app.get("/api/hosts/dial-home", (c) => c.json({ state: "off", config: null, setup: { unspent: UNSPENT, ...setup } }));
+        app.post("/api/hosts/dial-home", (c) => { posted++; return post(c); });
+      });
+      return { done, posted: () => posted };
+    }
+
+    it("a default start with no person: both fixes in one message, and the attempt isn't sent", async () => {
+      const d = await daemon({ operatorToken: "absent", tokenRemedy: TOKEN_REMEDY, approver: { error: "pair_human_required", message: NO_PERSON } });
+      try {
+        const r = await rig(["dial-home", "https://home.example", "--attempt", attempt]);
+        expect(r.exitCode).toBe(1);
+        expect(r.err).toContain("Before this machine can link, 2 things on it:");
+        expect(r.err).toContain(`1. ${TOKEN_REMEDY}`);
+        expect(r.err).toContain("2. No person is registered on the target host");
+        expect(r.err).not.toContain("No approval row was created");
+        expect(r.err).toContain(UNSPENT);
+        expect(d.posted()).toBe(0);
+      } finally { await d.done(); }
+    });
+
+    it("OpenRig has a token and this terminal doesn't: the terminal's fix, before anything is sent", async () => {
+      const d = await daemon({ operatorToken: "configured", approver: null });
+      try {
+        const r = await rig(["dial-home", "https://home.example", "--attempt", attempt]);
+        expect(r.exitCode).toBe(1);
+        expect(r.err).toContain("this terminal didn't present the one OpenRig started with");
+        expect(r.err).toContain("--bearer <that token>");
+        expect(r.err).toContain("rig host approve");
+        expect(r.err).toContain(UNSPENT);
+        expect(d.posted()).toBe(0);
+      } finally { await d.done(); }
+    });
+
+    it("a token OpenRig doesn't take (401): the same fix, and the attempt is still usable", async () => {
+      const d = await daemon({ operatorToken: "configured", approver: null }, (c) => c.json({ error: "unauthorized" }, 401));
+      try {
+        const r = await rig(["dial-home", "https://home.example", "--attempt", attempt, "--bearer", "not-the-one"]);
+        expect(r.exitCode).toBe(1);
+        expect(r.err).toContain("this terminal didn't present the one OpenRig started with");
+        expect(r.err).toContain(UNSPENT);
+        expect(d.posted()).toBe(1);
+      } finally { await d.done(); }
+    });
+
+    it("an approver the daemon couldn't check is said, and the link goes ahead", async () => {
+      const unknown = "Who on this machine can approve the pairing couldn't be checked (registry unreadable).";
+      const d = await daemon({ operatorToken: "configured", approver: null, approverUnknown: unknown });
+      try {
+        const r = await rig(["dial-home", "https://home.example", "--attempt", attempt, "--bearer", "the-one"]);
+        expect(r.err).toContain(`${unknown} Linking anyway: approve the code here when it shows.`);
+        expect(d.posted()).toBe(1);
+      } finally { await d.done(); }
+    });
+
+    it.each([500, 404])("a setup read that fails (%i) doesn't stop the link: it posts as an older daemon's would", async (status) => {
+      let posted = 0;
+      const done = await home((app) => {
+        app.get("/api/hosts/dial-home", (c) => c.json({ error: "setup read failed" }, status as 500 | 404));
+        app.post("/api/hosts/dial-home", (c) => { posted++; return c.json({ state: "linking" }, 202); });
+      });
+      try {
+        await rig(["dial-home", "https://home.example", "--attempt", attempt, "--bearer", "the-one"]);
+        expect(posted).toBe(1);
+      } finally { await done(); }
+    });
+
+    it.each([
+      "No person is registered on the target host, so nobody there can be asked to approve pairing.",
+      "Its pairing request answered HTTP 500 with no reason given.",
+    ])("a pairing this machine refused at the dial says why (%s), and that the command was used", async (why) => {
+      let reads = 0;
+      const done = await home((app) => {
+        app.post("/api/hosts/dial-home", (c) => c.json({ state: "linking" }, 202));
+        app.get("/api/hosts/dial-home", (c) => c.json(++reads === 1 ? { state: "off", config: null, setup: { operatorToken: "configured", approver: null, unspent: UNSPENT } }
+          : { state: "off", config: null, lastLink: { outcome: "failed", at: "2026-12-12T10:00:00Z", attempt, why } }));
+      });
+      try {
+        const r = await rig(["dial-home", "https://home.example", "--attempt", attempt, "--bearer", "the-one"]);
+        expect(r.exitCode).toBe(1);
+        expect(r.err).toContain(`The link didn't complete (failed): this machine refused the pairing. ${why}`);
+        expect(r.err).toContain("make a new link command on the home machine: this one was used");
+      } finally { await done(); }
+    });
+  });
+
   it("the waiter never shows another attempt's code; this attempt's outcome comes from lastLink", async () => {
     const mine = "A".repeat(22), other = "B".repeat(22);
     const done = await home((app) => {
