@@ -269,5 +269,48 @@ describe("POST /api/sessions/:sessionName/resume-token", () => {
       expect(r2.status).toBe(422);
       expect(await r2.text()).not.toContain(rejectedValue);
     });
+
+    it("uses Pi session-file format validation for protocol: pi-rpc presets (accepts .jsonl path, refuses bare ID without echoing)", async () => {
+      writePreset("omo", [
+        "format: 1",
+        "name: omo",
+        "command: echo stub",
+        "maintainer: test",
+        "protocol: pi-rpc",
+        "resume: true",
+        "limits:",
+        '  - "pi-rpc test preset"',
+      ].join("\n") + "\n");
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, role, runtime) VALUES (?, ?, ?, ?, ?)")
+        .run("node-omo", "rig-1", "dev1.omo", "worker", "omo");
+
+      const { app, sessionRegistry } = createTestApp(db);
+      const s = sessionRegistry.registerSession("node-omo", "dev1-omo@test-rig");
+
+      // Bare ID must be refused (422) without echoing the token.
+      const bareId = "conv-123";
+      const badRes = await post(app, "dev1-omo@test-rig", { token: bareId, reason: "manual recovery" });
+      expect(badRes.status).toBe(422);
+      const badText = await badRes.text();
+      expect(badText).not.toContain(bareId);
+      expect(badText).toMatch(/absolute path/i);
+
+      // Valid absolute .jsonl path passes format validation (no file-existence check), stores community:omo, and stays redacted.
+      const sessionFile = "/var/lib/openrig/seats/dev1-omo@test-rig/session-4551.jsonl";
+      const okRes = await post(app, "dev1-omo@test-rig", { token: sessionFile, reason: "recovered pi-rpc session file" });
+      expect(okRes.status).toBe(200);
+      const json = await okRes.json() as Record<string, unknown>;
+      expect(json).toMatchObject({ ok: true, resumeType: "community:omo", provenance: "operator", redacted: true });
+      expect(JSON.stringify(json)).not.toContain(sessionFile);
+
+      const row = db.prepare("SELECT resume_token, resume_type, resume_provenance FROM sessions WHERE id = ?")
+        .get(s.id) as { resume_token: string; resume_type: string; resume_provenance: string };
+      expect(row).toEqual({ resume_token: sessionFile, resume_type: "community:omo", resume_provenance: "operator" });
+
+      const events = resumeTokenEvents(db);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ resumeType: "community:omo", source: "operator_set", redacted: true });
+      expect(JSON.stringify(events)).not.toContain(sessionFile);
+    });
   });
 });

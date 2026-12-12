@@ -41,7 +41,7 @@ import { launchStatusIsRunning } from "../domain/restore-orchestrator.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import type { MiddlewareHandler } from "hono";
 import type { EventBus } from "../domain/event-bus.js";
-import { validateCommunityResumeToken, validateResumeToken } from "../domain/resume-token-validation.js";
+import { validateCommunityResumeToken, validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { isCommunityHarnessRuntime } from "../domain/built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import type { PermissionDriftReader } from "../domain/permission-drift-observer.js";
@@ -830,7 +830,14 @@ sessionAdminRoutes.post("/:sessionName/resume-token", terminalAuthGuard(), async
         message: `Community harness "${ctx.runtime}" does not declare resume support (resume: true).`,
       }, 422);
     }
-    validation = validateCommunityResumeToken(ctx.runtime, body["token"]);
+    if (preset.preset.protocol === "pi-rpc") {
+      const fileValidation = validateSessionFileFormat(body["token"], ctx.runtime);
+      validation = fileValidation.ok
+        ? { ok: true, resumeType: `community:${ctx.runtime}`, token: fileValidation.token }
+        : fileValidation;
+    } else {
+      validation = validateCommunityResumeToken(ctx.runtime, body["token"]);
+    }
   } else {
     validation = validateResumeToken(ctx.runtime, body["token"]);
   }
