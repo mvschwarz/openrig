@@ -1042,9 +1042,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       const settings = new ContextPackSettingsStore();
       const policy = settings.resolveClaudeCompactionPolicy();
       // The work and topology trees whose chain files the restore reads, and the context library its world profile serves.
-      const root = (key: "workspace.root" | "topology.root" | "context.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      const root = (key: "workspace.root" | "workspace.catalog_path" | "topology.root" | "context.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      // The catalog names the project whose mission files the seat reads (managed-restore-read-access.ts projectMissionReads).
       return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null,
-        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root"), contextRoot: root("context.root") };
+        workspaceRoot: root("workspace.root"), catalogPath: root("workspace.catalog_path"), topologyRoot: root("topology.root"), contextRoot: root("context.root") };
     } catch { return null; }
   };
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,

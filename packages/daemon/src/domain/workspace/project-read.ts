@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { parse, YAMLParseError } from "yaml";
 import type { SettingsStore } from "../user-settings/settings-store.js";
 import { NODE_FILE_PRECEDENCE } from "../scope/node-file.js";
-import { readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
+import { inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
 
 /** `aliases` are the former ids the project declares in its project.yaml; rows tagged with one are still this project's.
  *  `aliasWarnings` name the ones it declares that can't apply, and why (#3261). */
@@ -47,6 +47,12 @@ export function workSource(root: string, dir: string, validate = true): string {
   }
   return source;
 }
+/** A project's missions root: its project.yaml `missions.root`, inside the project, else `missions`. */
+function declaredMissionsRoot(root: string, value: Record<string, any>): string {
+  const missions = value.missions?.root ?? "missions";
+  if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
+  return path.resolve(root, missions);
+}
 function projectEntry(id: string, root: string, aliases: string[] = [], aliasWarnings: string[] = [], onError?: (err: unknown) => void): ProjectRead {
   let p: ProjectRead = { id, root, name: id, sourcePath: null, missionsRoot: path.join(root, "missions"), aliases, ...(aliasWarnings.length ? { aliasWarnings } : {}) };
   try {
@@ -56,9 +62,7 @@ function projectEntry(id: string, root: string, aliases: string[] = [], aliasWar
     const declared = value.id ?? value.metadata?.id;
     if (declared && declared !== id) throw new ProjectReadError("project_identity_conflict", `Catalog ${id} conflicts with project identity ${declared}`);
     p.name = typeof value.metadata?.name === "string" ? value.metadata.name : id;
-    const missions = value.missions?.root ?? "missions";
-    if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
-    p.missionsRoot = path.resolve(p.root, missions);
+    p.missionsRoot = declaredMissionsRoot(p.root, value);
     p.sourcePath = workSource(p.root, p.root);
     if (fs.existsSync(p.missionsRoot)) insideProject(p.root, p.missionsRoot);
   } catch (err) { p.error = (err as Error).message; onError?.(err); }
@@ -105,6 +109,35 @@ export function catalogMissionsRoots(catalogPath: string): CatalogMissionsRoots 
     else if (!holdsNoScopes(failure)) unavailable.push(project.root);
   }
   return { roots, unavailable };
+}
+/** The missions root of the project a seat works on, chosen as `rig whoami` chooses its work project: the catalog's only
+ *  project, else the one that claims the seat's rig, else the deepest one whose root holds its working directory, else the
+ *  only one no rig claims. An uncatalogued workspace is its own single project. Null when no single project is chosen or
+ *  that project can't be read: then a seat is granted no project's missions. */
+export function seatMissionsRoot(input: { workspaceRoot: string; catalogPath?: string | null; session: string; cwd: string }): string | null {
+  const catalog = input.catalogPath || path.join(input.workspaceRoot, "workspace.yaml");
+  let project: { id: string; root: string } | null;
+  try {
+    try { project = selectCatalogProject(catalog); }
+    catch (err) {
+      if (!(err instanceof ProjectReadError) || err.code !== "project_required") return null;
+      project = inferCatalogProject(catalog, err, { rigName: rigFromSession(input.session), cwd: input.cwd }, []);
+    }
+    if (!project) {
+      const manifest = path.join(input.workspaceRoot, "project.yaml");
+      const value = fs.existsSync(manifest) ? yamlObject(manifest) : {};
+      project = { id: value.id ?? value.metadata?.id ?? "workspace", root: input.workspaceRoot };
+    }
+    // Only its identity and missions root are needed here, not a readable work source at its root.
+    const root = fs.realpathSync(project.root);
+    const manifest = path.join(root, "project.yaml");
+    const value = fs.existsSync(manifest) ? yamlObject(insideProject(root, manifest)) : {};
+    const declared = value.id ?? value.metadata?.id;
+    if (declared && declared !== project.id) return null;
+    const missionsRoot = declaredMissionsRoot(root, value);
+    if (fs.existsSync(missionsRoot)) insideProject(root, missionsRoot);
+    return missionsRoot;
+  } catch { return null; }
 }
 export function listProjects(c: Pick<ReadContext, "get">): { catalogPath: string; projects: ProjectRead[] } {
   const { workspace, catalog } = projectCatalogPaths(c);
