@@ -1,7 +1,8 @@
+import { powershellQuote } from "@openrig/daemon/windows-launch";
 import { shellQuote } from "./cross-host-executor.js";
 
 export function quoteQueueRecoveryValue(value: string, platform: NodeJS.Platform = process.platform): string {
-  return platform === "win32" ? "'" + value.replaceAll("'", "''") + "'" : shellQuote(value);
+  return platform === "win32" ? powershellQuote(value) : shellQuote(value);
 }
 
 /** A read-only reconciliation command for the operator's local shell. */
