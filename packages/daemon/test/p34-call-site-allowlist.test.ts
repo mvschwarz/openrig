@@ -72,8 +72,8 @@ const SANCTIONED: Record<string, { sites: number; why: string }> = {
     why: "quiet-hours hold: writes only a transition NOTE (the quiet-hold note, or the post-time 'release returned' note), never a state, in the same transaction as arming the window's quiet-release watchdog job (noteWithReleaseJob)",
   },
   "domain/queue-wake-ladder.ts": {
-    sites: 1,
-    why: "hook-review guidance on an existing prompt alert: summary + transition only, no state supplied, in the same transaction as its hook episode tag; delivery receipt and custody stay unchanged",
+    sites: 2,
+    why: "guidance on an existing prompt alert, summary + transition only, no state supplied, delivery receipt and custody unchanged: hook-review guidance in the same transaction as its hook episode tag; permission-prompt guidance once (ensureEscalationRow), in the same transaction as recording missing permission-hook evidence",
   },
   "domain/workflow-runtime.ts": {
     sites: 6,
@@ -226,9 +226,9 @@ describe("P34 RED 3 — the enumeration guard (rev 2: call-site granularity)", (
   it("the LIVE corpus matches the sanctioned set exactly, by CALL SITE", () => {
     const result = checkCallSites(realCorpus(), SANCTIONED);
     expect(result.violations).toEqual([]);
-    // Counts SITES, not files. 19 sites across 9 files.
+    // Counts SITES, not files. 20 sites across 9 files.
     expect(result.examined).toBe(TOTAL_SITES);
-    expect(result.examined).toBe(19);
+    expect(result.examined).toBe(20);
     expect(result.vacuous).toBe(false);
   });
 
@@ -332,6 +332,6 @@ describe("P34 RED 5 — KNOWN-NEGATIVE: a guard that examines nothing must FAIL"
   it("the LIVE run is NOT vacuous and examined the expected number of SITES", () => {
     const live = checkCallSites(realCorpus(), SANCTIONED);
     expect(live.vacuous).toBe(false);
-    expect(live.examined).toBe(19);
+    expect(live.examined).toBe(20);
   });
 });

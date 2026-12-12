@@ -2,7 +2,7 @@ import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
 import { RigDeliveryDrainStore } from "./rig-delivery-drain.js";
-import { DRAFT_HELD_WAKE_RESULT, PROMPT_ALERT_TAG, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap } from "./queue-wake-ladder.js";
+import { DRAFT_HELD_WAKE_RESULT, type PermissionPromptObservation, PROMPT_ALERT_TAG, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap } from "./queue-wake-ladder.js";
 import { LADDER_ATTEMPT_PREFIX } from "./queue-stuck-sweep.js";
 import { withUrgentLine } from "./urgent-line.js";
 import { quietCustodyBackstop, quietHoldCustody } from "./quiet-hold-custody.js";
@@ -2667,6 +2667,7 @@ export class QueueRepository {
     if (attempted.has(outboxId)) return "skipped";
     const alreadyHeld = this.outbox.getById(outboxId);
     if (alreadyHeld?.auditPointer && this.transferFence(alreadyHeld.auditPointer)) return "skipped";
+    if (alreadyHeld?.auditPointer && this.informationOnly(alreadyHeld.auditPointer)) return "skipped";
     if (alreadyHeld?.deliveryState === "retained" || alreadyHeld?.deliveryState === "retired") {
       if (this.deliveryDrains.holds(alreadyHeld.destinationSession)) return "retained";
       if (alreadyHeld.auditPointer && !this.wakeOutcomeStale(alreadyHeld)) this.recordNudgeAttempt(alreadyHeld.auditPointer, "retained:typing_guard");
@@ -3133,6 +3134,7 @@ export class QueueRepository {
     // A relinquished row's ownership moved to the destination; its fence stops this legacy
     // dispatch path too, not only the durable wake-intent drain that checks it at claim.
     if (this.transferFence(qitemId)) return;
+    if (this.informationOnly(qitemId)) return;
     if (!opts?.explicit && this.deliveryDrains.holds(destinationSession)) return;
     if (!this.transport) return;
     const outcome = await this.performWakeSend(qitemId, destinationSession, sourceSession, bodyOverride, undefined, undefined, trigger, undefined, opts?.explicit === true);
@@ -3145,6 +3147,15 @@ export class QueueRepository {
     // could be typed. The positive-evidence check itself rides the shared send path
     // (performWakeSend / classifyWakeResult) and covers this caller.
     this.recordNudgeAttempt(qitemId, outcome.nudgeResult, outcome.usageLimit);
+  }
+
+  /** An information-only row (OpenRig's roster-ready notice) is never typed into its seat, by any wake path: it waits for the
+   *  seat's next natural turn, as it was created to. Both wake paths check it here, so no retry, recovery or drain can. */
+  private informationOnly(qitemId: string): boolean {
+    try {
+      const row = this.db.prepare("SELECT qitem_id, source_session FROM queue_items WHERE qitem_id = ?").get(qitemId) as { qitem_id: string; source_session: string } | undefined;
+      return !!row && isRosterReadyNotice(row);
+    } catch { return false; }
   }
 
   /** The following startup intent drain owns durable pending wakes. Legacy packets
@@ -9308,11 +9319,11 @@ export class QueueRepository {
         return { status, targetSession: row.delivery_target_session };
       }
     }
-    // The scheduler's own due time (watchdog-due.ts). None when the job is due now or its time isn't a date the report can
-    // show; neither stops the move.
+    // The scheduler's own due time (watchdog-due.ts). None when the job is due now (no due time, or one that isn't later
+    // than now, as the scheduler's isDue reads it) or its time isn't a date the report can show; neither stops the move.
     const due = nextJobDueAt(job);
     const dueDate = due === null ? null : new Date(due);
-    const nextDueAt = dueDate && Number.isFinite(dueDate.getTime()) ? dueDate.toISOString() : undefined;
+    const nextDueAt = dueDate && Number.isFinite(dueDate.getTime()) && dueDate.getTime() > Date.now() ? dueDate.toISOString() : undefined;
     return { status: "not_yet_due", ...(nextDueAt ? { nextDueAt } : {}) };
   }
 
@@ -9977,6 +9988,20 @@ export class QueueRepository {
   private activityReader?: WaitingActivityReader;
   attachActivityReader(reader: WaitingActivityReader): void { this.activityReader = reader; }
 
+  private permissionPromptReader?: (destination?: string) => PermissionPromptObservation[];
+  attachPermissionPromptReader(reader: (destination?: string) => PermissionPromptObservation[]): void { this.permissionPromptReader = reader; }
+  readPermissionPrompts(destination?: string): PermissionPromptObservation[] { return this.permissionPromptReader?.(destination) ?? []; }
+
+  /** Current permission evidence, shared with the ladder. An old alert is not proof of a current wait;
+   * an absent/unreadable observation keeps ordinary recovery, without declaring the prompt answered. */
+  claimedWorkWaitsOnPerson(row: Pick<QueueItem, "state" | "claimedAt" | "destinationSession">): boolean {
+    if (!row.claimedAt || !["pending", "in-progress"].includes(row.state)) return false;
+    try {
+      const destination = physicalSessionName(this.db, row.destinationSession);
+      return this.readPermissionPrompts(destination).some(o => o.destination === destination && o.state === "blocked");
+    } catch { return false; }
+  }
+
   private compactionReader?: PickupCompactionReader;
   attachCompactionReader(reader: PickupCompactionReader): void { this.compactionReader = reader; }
 
@@ -10084,6 +10109,10 @@ export class QueueRepository {
       if (recovery && !localOnly) {
         if (!awaitingHuman && !humanUpdate) view.laterBackstop = { ...view.nextBackstop, note: "Conditional safety net; current delivery/recovery ownership is evaluated first." };
         view.nextBackstop = recovery;
+      } else if (!awaitingHuman && !humanUpdate && this.claimedWorkWaitsOnPerson({ state: view.state as QueueItem["state"], destinationSession: view.owner,
+        claimedAt: (inHand ?? this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as { claimed_at: string | null } | undefined)?.claimed_at ?? null })) {
+        view.nextBackstop = { owner: view.owner, mechanism: "waiting on the person at a permission prompt", dueAt: null, intervalSeconds: null,
+          note: "The person answers the native prompt. Ordinary recovery resumes when current permission evidence no longer establishes the wait." };
       } else if (!awaitingHuman && view.state === "pending" && (inHand ?? this.db.prepare("SELECT last_nudge_result FROM queue_items WHERE qitem_id = ?")
         .get(qitemId) as { last_nudge_result: string | null } | undefined)?.last_nudge_result === "retained:typing_guard") {
         // Held at the seat on purpose: not stuck, and not picked up. Nothing replays it; reading or delivering it is a

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { claudeCommandForkParent, codexCommandResumeToken, explainNativeRejection, findExactNativeResumeProcess, observeClaudePaneStartedAt, observeClaudeDelivery, observeCodexForkProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneEmptyShell, verifyPaneIdleShell, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
 
-import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { operationalLaunchArgs, teamRosterEditRules } from "../src/adapters/kernel-authority.js";
 
 const token = "00000000-0000-7000-8000-000000000001";
 const parent = "00000000-0000-7000-8000-0000000000fa";
@@ -947,5 +947,46 @@ describe("claudeCommandForkParent", () => {
     "",
   ])("names none for a command line that is no fork the proof accepts: %s", (command) => {
     expect(claudeCommandForkParent(command)).toBeNull();
+  });
+});
+
+
+describe("managed roster grants beside Claude resume identity", () => {
+  const workspace = process.platform === "win32" ? String.raw`C:\fixture\team one[qa]*(notes)!{x}?` : "/fixture/team one[qa]*(notes)!{x}?";
+  const [roster] = teamRosterEditRules({ teamPermissionDefault: true }, workspace);
+  function input(args: string) {
+    const list: NativeProcessRow[] = [
+      { pid: 20, ppid: 1, pgid: 20, tpgid: 21, executableName: "sh", command: "sh", startedAt },
+      { pid: 21, ppid: 20, pgid: 21, tpgid: 21, executableName: "claude", command: `claude ${args}`, startedAt },
+    ];
+    return { target: "%1", tmux: { getPanePid: async () => 20 }, listProcesses: async () => list, expectedToken: token };
+  }
+  it.each(["--allowedTools", "--allowed-tools"])("keeps the exact identity with the generated roster rule under %s", async flag => {
+    expect(roster).toBeDefined();
+    for (const options of [`${flag} Read(//fixture/RECAP.md) ${roster}`, `${flag}=Edit(//fixture/team/rosters/*.json)`]) {
+      const actual = input(`${options} --resume ${token}`);
+      expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+      expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+      expect(findExactNativeResumeProcess(await actual.listProcesses(), 20, "claude-code", token)?.pid).toBe(21);
+      expect(await verifyClaudePaneProcess({ ...actual, expectedToken: parent })).toBeNull();
+      expect((await observeClaudeDelivery({ ...actual, expectedToken: parent })).state).not.toBe("verified");
+    }
+  });
+  it.each(["Edit(//rosters/*.json)", "Edit(/C:/rosters/*.json)"])("recognizes a workspace at the filesystem root: %s", async rule => {
+    expect((await verifyClaudePaneProcess(input(`--allowedTools ${rule} --resume ${token}`)))?.process.pid).toBe(21);
+  });
+  it("keeps a generated roster grant separate from a fork's parent", async () => {
+    const actual = input(`--allowedTools ${roster} --resume ${parent} --fork-session --session-id ${token}`);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    expect(claudeCommandForkParent((await actual.listProcesses())[1]!.command)).toBe(parent);
+    expect(await verifyClaudePaneProcess({ ...actual, expectedToken: parent })).toBeNull();
+  });
+  it.each([
+    "Edit(//fixture/notes/*.json)", "Edit(//fixture/rosters/*)", "Edit(//fixture*/rosters/*.json)",
+    "Edit(//fixture[one]/rosters/*.json)", "Edit(relative/rosters/*.json)", "Edit", "",
+  ])("leaves other or unreadable Edit rule forms unproved: %s", async rule => {
+    const actual = input(`--allowedTools ${rule} --resume ${token}`);
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).not.toBe("verified");
   });
 });

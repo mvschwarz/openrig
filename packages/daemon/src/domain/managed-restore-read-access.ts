@@ -123,7 +123,7 @@ const PREVIOUS_PACKET_ROOT = process.platform === "win32" ? path.join(tmpdir(), 
 
 // These are permission patterns, not shell arguments. Keep literal path components
 // literal; the attempt/timestamp segment and the packaged Markdown subtree below are wildcards.
-function literalPath(value: string): string {
+export function literalPath(value: string): string {
   return value.replaceAll(path.sep, "/").replace(/[\\*?\[\]()!{}]/g, "\\$&");
 }
 

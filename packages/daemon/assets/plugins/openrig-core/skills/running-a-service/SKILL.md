@@ -89,42 +89,44 @@ So a daily duty at a time of day is built like this:
    (`TZ=<zone> date`). Arm a one-shot wake for yourself at that moment, on a row you hold:
    ```bash
    rig queue create --destination <your-session> --tags project:<project-id>,mission:<service> \
-     --summary "Start <service>'s daily clock at 09:00 <zone>" --body "Register its daily reminder, then close this row."
+     --summary "Start <service>'s clock for <duty> at 09:00 <zone>" --body "Register its reminder for <duty>, then close this row."
    rig queue claim <row-id>
    rig queue block <row-id> --on external:<service>-start-time --wake-after <minutes>m \
-     --continuation "Unless <service> is retired, register its daily reminder now, aimed at the owner its SPEC.md names, checking first for one already (running-a-service, step 2; runbook: <path>/RUNBOOK.md). Then close this row."
+     --continuation "Unless <service> is retired, register its daily reminder for <duty> now, aimed at the owner its SPEC.md names, checking first for one already (running-a-service, step 2; runbook: <path>/RUNBOOK.md). Then close this row."
    ```
 2. **At that wake, register the daily reminder** on the owner seat, once. First read the service's `SPEC.md`: when its
    `status:` is `retired`, register nothing and close the row; otherwise its `owner:` is the seat to aim at. OpenRig
-   doesn't stop a second reminder, so look first. When the `SPEC.md` records a reminder's job id and
-   `rig watchdog show <id>` says it's active, that's the reminder: register nothing. Otherwise (none recorded, or the
-   recorded one is stopped, as after a re-start or a `register` whose result you didn't see) list the owner's jobs in
-   full, `rig watchdog list --target <owner-session> --state active --full`, and look for a `periodic-reminder` whose
-   message names this service's runbook (your own `--wake-after` timers show as `periodic-reminder` too). If you still
-   can't tell, don't hold the service back: register it, tell the person both job ids, and stop the extra one
-   (`rig watchdog stop <id>`). Save `<service>-reminder.yaml` in the service folder:
+   doesn't stop a second reminder, so look first, for this duty: each duty on a clock has its own reminder (a 9:00
+   digest and a 15:00 check are two), and one duty's reminder isn't another's. When the `SPEC.md` records a job id
+   beside this duty and `rig watchdog show <id>` says it's active, that's its reminder: register nothing. Otherwise
+   (none recorded beside it, or the recorded one is stopped, as after a re-start or a `register` whose result you didn't
+   see) list the owner's jobs in full, `rig watchdog list --target <owner-session> --state active --full`, and look for a
+   `periodic-reminder` whose message names this duty, as written below (your own `--wake-after` timers show as
+   `periodic-reminder` too). If you still can't tell, don't hold the service back: register it, tell the person both
+   job ids, and stop the extra one (`rig watchdog stop <id>`). Save `<service>-<duty>-reminder.yaml` in the service
+   folder, with the duty's name and time in its message (`<duty>`, such as "the 09:00 digest"):
    ```yaml
    policy: periodic-reminder
    target:
      session: <owner-session>
-   message: "<Service title>: today's run. Follow <path>/RUNBOOK.md. On Saturday or Sunday in <zone>, skip it."
+   message: "<Service title>, <duty>: today's run. Follow <path>/RUNBOOK.md. On Saturday or Sunday in <zone>, skip it."
    ```
    ```bash
-   rig watchdog register --spec <path>/<service>-reminder.yaml --policy periodic-reminder \
+   rig watchdog register --spec <path>/<service>-<duty>-reminder.yaml --policy periodic-reminder \
      --target-session <owner-session> --interval-seconds 86400 --registered-by <your-session>
    ```
    The file's `target.session` wins over `--target-session`, so it must name the current owner: when the owner changes,
    change it here before registering, or write a new file.
    Register it yourself, aimed at the owner: a reminder that wakes the seat that registered it stops when that seat is
    replaced (a handover, a fresh launch or a runtime switch). If you are the owner too, check the reminder after your
-   seat is replaced, and if it stopped, re-start it with step 1. Write the watchdog id in the service's `SPEC.md`
-   standing duties. Its first reminder comes 24 hours after you register it, so the first run is the next day's 9:00,
-   not today's. When this re-starts a running service's clock (a new owner, a daylight-saving change, a drifted time),
-   the old reminder is already stopped, so unless today's run already happened, send it to the owner now, or that day
-   is skipped:
-   `rig send <owner-session> "<Service title>: today's run. Follow <path>/RUNBOOK.md."`. If this wake came late (you
-   were busy, or the machine slept), register anyway and tell the person the real daily time, or re-arm step 1 for the
-   next 9:00.
+   seat is replaced, and if it stopped, re-start it with step 1. Write the watchdog id beside this duty in the
+   service's `SPEC.md` standing duties. Its first reminder comes 24 hours after you register it, so the first run is
+   the next day's 9:00, not today's. When this re-starts a running service's clock (a new owner, a daylight-saving
+   change, a drifted time), the old reminder is already stopped, so unless today's run already happened, send it to the
+   owner now, or that day is skipped:
+   `rig send <owner-session> "<Service title>, <duty>: today's run. Follow <path>/RUNBOOK.md."`. If this wake came
+   late (you were busy, or the machine slept), register anyway and tell the person the real daily time, or re-arm
+   step 1 for the next 9:00.
 3. **The runbook skips weekends.** Its first step is `TZ=<zone> date +%u`: 6 or 7 is Saturday or Sunday, so the owner does
    nothing and stops. The reminder still arrives on those days.
 
@@ -160,7 +162,8 @@ runbook and its reminder, not in Work." Don't promise a Work version that shows 
 - **A new owner:** the old owner writes the handover in `NOTES.md` (duties, open rows, what it does unasked); the new owner
   takes over in one step (the `owner:` field changes, the old owner stops). The operator moves the clock, keeping its
   time of day: stop the old reminder, then re-start it with set-up step 1, so step 2 registers it at 9:00 aimed at the
-  new owner (change `target.session` in `<service>-reminder.yaml` first).
+  new owner (change `target.session` in `<service>-<duty>-reminder.yaml` first). If today's 9:00 has passed and today's
+  run didn't happen, the new owner does it now: the re-started clock covers the days after.
 - **Retire:** stop its reminders, close a clock row still waiting to start one
   (`rig queue update <row-id> --state done --closure-reason canceled`, which stops its wake too), set `status: retired`,
   keep the folder.

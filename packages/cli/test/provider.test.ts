@@ -185,6 +185,25 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(result.logs.join("\n")).not.toContain("A fresh conversation carries the handover");
   });
 
+  it("a completed account-home switch says the successor confirmed, and what happened to the seat's queue", async () => {
+    const result = await run(["switch", "--seat", "dev-a@rig", "--to-account", "api-account", "--account-home", "/accounts/api",
+      "--reason", "Plan limit"], runningDeps(port));
+    expect(result.exitCode).toBeFalsy();
+    expect(result.logs).toContain("Account-home switch for dev-a@rig: /accounts/api.");
+    expect(result.logs).toContain("The successor confirmed the handover: \"picking up the review\"");
+    expect(result.logs).toContain("Queue: 2 open rows stay addressed to the seat; 1 claims moved to the successor.");
+    expect(result.logs.join("\n")).not.toContain("not verified until a real tool turn");
+  });
+
+  it("an older daemon's switch result says the queue counts weren't reported, not zero", async () => {
+    const result = await run(["switch", "--seat", "dev-a@rig", "--to-account", "older-daemon", "--account-home", "/accounts/api",
+      "--reason", "Plan limit"], runningDeps(port));
+    expect(result.exitCode).toBeFalsy();
+    expect(result.logs).toContain("A fresh conversation carries the handover; the account is not verified until a real tool turn.");
+    expect(result.logs).toContain("Queue: the daemon didn't report the seat's open rows or moved claims.");
+    expect(result.logs.join("\n")).not.toMatch(/0 open rows|0 claims moved/);
+  });
+
   it("shows account-home dry-run settings, cleared choices and costs without requesting a switch", async () => {
     const before = seen.length;
     const args = ["switch", "--seat", "dev-a@rig", "--to-account", "api-account", "--account-home", "/accounts/api",
@@ -192,8 +211,9 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     const result = await run(args, runningDeps(port));
     const output = result.logs.join("\n");
     expect(output).toContain("Nothing changed.");
-    expect(output).toContain("model: gpt-5.5 (explicit)");
-    expect(output).toContain("effort: none (native_default)");
+    expect(output).toContain("  model: gpt-5.5 (as given)");
+    expect(output).toContain("  effort: none (the runtime's default)");
+    expect(output).toContain("  Codex profile: fast (the seat's own choice, kept)");
     expect(output).toContain("Cleared from codex: Codex profile old-profile.");
     expect(output).toContain("A fresh conversation carries only the handover.");
     expect(result.exitCode).toBeFalsy();
@@ -226,7 +246,8 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
         const request = JSON.parse(body);
         if (path.includes("old-daemon")) return send(200, { ok: true, dryRun: true });
         return send(200, { ok: true, dryRun: true, accountHome: request.clearAccountHome ? null : request.accountHome, from: "codex", to: "codex",
-          settings: { model: { value: "gpt-5.5", source: "explicit" }, effort: { value: null, source: "native_default" } },
+          settings: { model: { value: "gpt-5.5", source: "explicit" }, effort: { value: null, source: "native_default" },
+            codexConfigProfile: { value: "fast", source: "kept" } },
           dropped: [{ setting: "Codex profile", value: "old-profile" }], costs: ["A fresh conversation carries only the handover."],
           ...(request.tokenFile ? { accountToken: { label: request.accountLabel, tokenFile: request.tokenFile } } : {}) });
       }
@@ -246,7 +267,10 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
           message: "The staged successor could not be retired.", guidance: "Run rig seat set-runtime dev-a@rig --recover." });
         if (JSON.parse(body).toAccount === "recovery-pending") return send(200, { ok: true, changed: true,
           recoveryPending: true, warnings: ["Run rig seat set-runtime dev-a@rig --recover before retrying."] });
-        if (JSON.parse(body).accountHome || JSON.parse(body).clearAccountHome) return send(200, { ok: true, changed: true, recoveryPending: false });
+        // An older daemon's result: no confirmation and no queue counts.
+        if (JSON.parse(body).toAccount === "older-daemon") return send(200, { ok: true, changed: true, recoveryPending: false });
+        if (JSON.parse(body).accountHome || JSON.parse(body).clearAccountHome) return send(200, { ok: true, changed: true, recoveryPending: false,
+          confirmation: { note: "picking up the review", at: "2026-12-10T10:43:57.000Z" }, openRows: 2, claimsMoved: 1 });
         return send(200, { outcome: "succeeded" });
       }
       return send(500, { error: "not found" });

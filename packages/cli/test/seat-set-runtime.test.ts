@@ -114,6 +114,19 @@ describe("rig seat set-runtime", () => {
     expect(exitCode).toBeFalsy();
   });
 
+  it("an account move's dry run says which settings the seat keeps and clears nothing", async () => {
+    const move = { ...plan, from: "claude-code", to: "claude-code", accountHome: "/accounts/claude-plan",
+      settings: { model: { value: "claude-sonnet-5-5", source: "kept" }, effort: { value: "high", source: "kept" }, advisor: { value: null, source: "native_default" } },
+      permission: { mode: "manual", source: "kept" }, dropped: [] };
+    const { logs, exitCode } = await run({ status: 200, data: move }, ["dev.impl@my-rig", "--runtime", "claude-code",
+      "--account-home", "/accounts/claude-plan", "--reason", "Use plan", "--dry-run"]);
+    expect(logs).toContain("  model: claude-sonnet-5-5 (the seat's own choice, kept)");
+    expect(logs).toContain("  effort: high (the seat's own choice, kept)");
+    expect(logs).toContain("  permissions: manual (the seat's own choice, kept)");
+    expect(logs.join("\n")).not.toContain("Cleared from");
+    expect(exitCode).toBeFalsy();
+  });
+
   it("a dry run shows the target's settings and where each comes from, what is cleared, and the costs", async () => {
     const { calls, logs, exitCode } = await run({ status: 200, data: plan }, ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Codex limit", "--dry-run"]);
     expect(calls[0]).toMatchObject({ path: "/api/seat/set-runtime/dev.impl%40my-rig", body: { runtime: "claude-code", reason: "Codex limit", dryRun: true } });

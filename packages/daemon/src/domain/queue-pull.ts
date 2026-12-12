@@ -354,6 +354,12 @@ function unkindedPush(receipt: PullReceipt): boolean {
   return receipt.senderEntry === PUSH_RECEIPT_ENTRY && receipt.createKind === null;
 }
 
+/** The receipt, when it says it is a relay's or a pull's item (a pull's receipt, or a push receipt of the relay kind),
+ *  else null; a push receipt without a kind may be the seat's (#4658 follow-up). */
+function provenRelayReceipt(receipt: PullReceipt | null): PullReceipt | null {
+  return receipt && !unkindedPush(receipt) ? receipt : null;
+}
+
 /** Whether the row under this id is an item moved here from another id: a receipt names it under another remote id. */
 function isMovedItem(db: Database.Database, qitemId: string): boolean {
   return !!db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ? AND remote_qitem_id != ?`).get(qitemId, qitemId);
@@ -381,8 +387,8 @@ function selfRowKind(db: Database.Database, qitemId: string, digest: string | nu
 /** Under this host's own id (#4345 item 10), whether something recorded before this host told a seat's create from a
  *  relay's names the id: a push receipt without a kind for the id, or a row with this host as origin whose kind
  *  `selfRowKind` reads as unknown (which includes a row such a receipt moved to the id). A relay-side reference (a pull,
- *  or a relay naming this host) to such an id links nothing: an unknown kind may be the seat's. A database without the
- *  receipts table has no receipts. */
+ *  or a relay naming this host) to such an id links nothing, unless a relay's or a pull's own receipt for the id names
+ *  its item: an unknown kind may be the seat's. A database without the receipts table has no receipts. */
 function unclassifiedUnderSelf(db: Database.Database, qitemId: string, selfHostId: string): boolean {
   const query = (kinds: boolean) => db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE sender_host_id = ? AND remote_qitem_id = ? AND sender_entry = ?${kinds ? " AND create_kind IS NULL" : ""}`)
     .get(selfHostId, qitemId, PUSH_RECEIPT_ENTRY);
@@ -439,17 +445,18 @@ export function recordItemOrigin(db: Database.Database, qitemId: string, senderH
  * a sender that reported no id: it names no row here that is proven to be this sender's, and must never be read as some
  * other local row. A row erased here is null too: its receipt stays for retry matching, but it names nothing to link to.
  * Under this host's own id (#4345 item 10) a pull is on the relay side: a read-back local id maps to nothing, and so
- * does an id that something recorded before the two creates were told apart names; only a relay's or a pull's receipt
- * for the id, or a relay's own unmoved row under it, maps.
+ * does an id that something recorded before the two creates were told apart names, unless a relay's or a pull's receipt
+ * for the id names its item; only such a receipt, or a relay's own unmoved row under the id, maps.
  */
 export function resolvePulledReference(db: Database.Database, id: string, senderHostId: string | null): string | null {
   if (senderHostId === null) return null;
   const exists = (localId: string) => !!db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(localId);
   // Under this host's own id a pull is on the relay side (#4345 item 10). An id that something recorded before this host
-  // told a seat's create from a relay's names may be the seat's work, so it links nothing.
+  // told a seat's create from a relay's names may be the seat's work, so it links nothing, unless a relay's or a pull's
+  // receipt for the id names its item: that maps here as recordPushReceipt links a reply already waiting for it.
   const self = senderHostId === selfHostIdOf(db);
-  if (self && unclassifiedUnderSelf(db, id, senderHostId)) return null;
   const byRemote = getPullReceipt(db, senderHostId, id);
+  if (self && !provenRelayReceipt(byRemote) && unclassifiedUnderSelf(db, id, senderHostId)) return null;
   if (byRemote) return exists(byRemote.localQitemId) ? byRemote.localQitemId : null;
   // A row this sender's receipt already names: the sender read the local id back. Under this host's own id that id is
   // also one a relay's create could use, and its create moves from a moved row, so the reference doesn't take it either.
@@ -881,8 +888,9 @@ export function senderLocalItem(db: Database.Database, qitemId: string, senderHo
     : rowKind === "seat" || rowKind === "unknown" ? qitemId
     : seatReceipt?.localQitemId ?? (receipt && unkindedPush(receipt) ? rowKind === "relay" ? qitemId : receipt.localQitemId : undefined);
   const relayItem = receipt?.localQitemId ?? (rowKind === "relay" && !movedHere ? qitemId : undefined);
-  // A relay's reference to an id something unclassified names links nothing: an unknown kind may be the seat's.
-  if (provenLocal === false && unclassifiedUnderSelf(db, qitemId, senderHostId)) return null;
+  // A relay's reference to an id something unclassified names links nothing: an unknown kind may be the seat's. A relay's
+  // or a pull's own receipt for the id still names its item, as in resolvePulledReference.
+  if (provenLocal === false && !provenRelayReceipt(receipt) && unclassifiedUnderSelf(db, qitemId, senderHostId)) return null;
   if (provenLocal !== undefined) return found(provenLocal ? seatItem : relayItem);
   const all = [...new Set([ownRow ? qitemId : undefined, seatReceipt?.localQitemId, receipt?.localQitemId].filter((id): id is string => id !== undefined))];
   return found(all[0], all[1]);

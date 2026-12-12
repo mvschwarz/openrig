@@ -91,6 +91,9 @@ export interface ParkedOwnerConsumerDeps {
   occupantGeneration?: (sessionName: string) => string | null;
   /** The same enforcer's owed turn-boundary/restore/audit state, not an idle-time inference. */
   hasPendingPostCompactStage?: (sessionName: string) => boolean;
+  /** The seat's agent is signed out of its provider (provider_auth_error, nothing newer since): a reminder typed now only
+   *  fails at once. Only a positive result holds it; absent or unreadable reminds as before. */
+  seatSignedOut?: (sessionName: string) => boolean;
   /** Existing bound-terminal authority; only a positive result excludes automated reminders. */
   isTerminalSeat?: (sessionName: string) => boolean;
   /** The seat's typing guard is at queue-only (#3076): a person types there, so nothing is typed; its open rows already
@@ -468,6 +471,15 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const niReason = seat.activity.needsInput.reason ?? "";
             if (/usage.?limit/i.test(niReason)) {
               skipped.push({ seat: seat.sessionName, why: "usage-limit-defer-s16" });
+              return undefined;
+            }
+
+            // A seat signed out of its provider can't read a reminder until someone signs it in, so none is typed. Unreserved, so
+            // the next pass after sign-in reminds it; the stuck sweep tells someone who can act that it waits for sign-in.
+            let signedOut = false;
+            try { signedOut = deps.seatSignedOut?.(seat.sessionName) === true; } catch { /* not knowing reminds as before */ }
+            if (signedOut) {
+              skipped.push({ seat: seat.sessionName, why: "signed-out-awaiting-sign-in" });
               return undefined;
             }
 

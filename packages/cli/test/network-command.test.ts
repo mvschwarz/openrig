@@ -225,6 +225,57 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);
 });
 
+const nameTakenFallback = "Another connection to the account already uses that name. Choose another.";
+it.each([
+  ["the account's advice", "Reconnect the existing agent, Replace it, or use a new agent.", "Reconnect the existing agent, Replace it, or use a new agent."],
+  ["advice with terminal controls", "\u001b[31mReconnect\u001b[0m\nusing\tReplace\u0000or\u202euse a new agent.\u2028", "Reconnect using Replace or use a new agent."],
+  ["ordinary advice over the display cap", "a".repeat(401), "a".repeat(400)],
+  ["advice at the raw limit", "a".repeat(4096), "a".repeat(400)],
+  ["advice over the raw limit", "a".repeat(4097), nameTakenFallback],
+  ["oversized advice before whitespace cleaning", " ".repeat(4096) + "Reconnect.", nameTakenFallback],
+  ["no message", undefined, nameTakenFallback],
+  ["a null message", null, nameTakenFallback],
+  ["a JSON object", { action: "Reconnect" }, nameTakenFallback],
+  ["a JSON array", ["Reconnect"], nameTakenFallback],
+  ["a JSON string", '{"action":"Reconnect"}', nameTakenFallback],
+  ["an empty message", "", nameTakenFallback],
+  ["only whitespace and controls", " \t\n\u0000\u001b[31m\u001b[0m\u202e", nameTakenFallback],
+] as const)("a name_taken refusal shows %s in text and JSON", async (_case, message, expected) => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status: 409, json: async () => ({ error: "name_taken", message }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  expect(process.exitCode).toBeUndefined();
+
+  for (const json of [false, true]) {
+    process.exitCode = undefined;
+    await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha", ...(json ? ["--json"] : [])]);
+    const output = String(err.mock.calls.at(-1)?.[0]);
+    if (json) expect(JSON.parse(output)).toEqual({ error: "name_taken", message: expected });
+    else expect(output).toBe(`${expected} (name_taken)`);
+    expect(process.exitCode).toBe(1);
+  }
+  expect((await app.request("/api/network/bindings").then((r) => r.json())).bindings).toHaveLength(0);
+});
+
+it.each([
+  [400, "bad_names", "The account refused the participant names."],
+  [401, "not_enrolled", "The account doesn't recognize this installation any more. Get a new code from the account page and run rig network enroll <code> --site https://account.example/ --replace."],
+  [409, "other_conflict", nameTakenFallback],
+] as const)("an account %s %s refusal keeps Core's existing advice", async (status, error, message) => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status, json: async () => ({ error, message: "Reconnect instead." }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha", "--json"]);
+  expect(JSON.parse(String(err.mock.calls.at(-1)?.[0]))).toEqual({ error, message });
+  expect(process.exitCode).toBe(1);
+});
+
 it("with two networks: enroll names each, connect takes --network, status names it, and unenroll says what the account confirmed", async () => {
   // An account that names the code's network and can end an installation (until it's switched off below).
   const networks: Record<string, { id: string; handle: string; label: string }> = {
@@ -387,6 +438,124 @@ it("shows provider removal pending and superseded distinctly without credentials
   await cli().parseAsync(["node", "rig", "network", "status"]);
   const text = String(out.mock.calls.at(-1)?.[0]); expect(text).toContain("superseded"); expect(text).toContain("not confirmed removed");
   expect(text).not.toMatch(/private-work|private-removal/);
+});
+
+// Status must distinguish the current local connection from earlier records without changing either.
+function reconnected(state: "revoked" | "disconnected", extra: Partial<Parameters<NetworkBindingStore["create"]>[0]> = {}) {
+  let now = new Date("2026-12-11T10:00:00Z");
+  const store = new NetworkBindingStore(db, home, () => now);
+  const input = { session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "fixture-work-token", ...extra };
+  const old = store.create(input);
+  if (state === "revoked") store.markRevoked(old.id, "unknown or revoked credential");
+  else store.disconnect(old.id);
+  now = new Date("2026-12-11T11:00:00Z");
+  const current = store.create(input);
+  return { store, previous: store.get(old.id)!, current };
+}
+
+it.each(["revoked", "disconnected"] as const)("status puts the current connection before its %s history", async state => {
+  const { previous, current } = reconnected(state);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.startsWith(`${current.id}  `)).toBe(true);
+  expect(text).toContain(`\n  Previous local connections:\n    ${previous.id}  `);
+  expect(text).toContain(state);
+  expect(text.split(previous.id)).toHaveLength(2);
+  expect(text).not.toMatch(/same thread|disconnected by the account/);
+});
+
+it("status leaves ended connections standalone when there is no active replacement", async () => {
+  const { store, previous, current } = reconnected("revoked");
+  store.disconnect(current.id);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.split("\n").filter(line => line.startsWith("netb-")).map(line => line.split(" ")[0])).toEqual([previous.id, current.id]);
+  expect(text).not.toContain("Previous local connections:");
+});
+
+it("status keeps the raw JSON, stored bindings and history unchanged", async () => {
+  const { store } = reconnected("disconnected");
+  const before = store.list();
+  const raw = await app.request("/api/network/bindings").then(r => r.json());
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe(JSON.stringify(raw, null, 2));
+  expect(store.list()).toEqual(before);
+});
+
+it.each(["pending", "unconfirmed", "superseded"] as const)("history retains cleanup, conflict and %s provider-removal notices", async status => {
+  const provider = { id: "fixture", installation: "local", participant: "alex" };
+  const { store, previous, current } = reconnected("disconnected", { provider, removal: { revision: "r1", token: "fixture-removal-token" } });
+  if (status !== "pending") store.reportProviderRemoval(previous.id, { provider, removalRevision: "r1", status });
+  // Model cleanup still owed after the receipt, whose normal sweep would otherwise clear this flag.
+  db.prepare("UPDATE network_bindings SET credential_cleanup_pending = 1 WHERE id = ?").run(previous.id);
+  db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, settled_at, outcome, last_error)
+    VALUES ('qitem-history', ?, 'hub-history', '2026-12-11T10:00:00Z', '2026-12-11T10:01:00Z', 'closed_on_hub', 'closed elsewhere')`).run(previous.id);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.startsWith(`${current.id}  `)).toBe(true);
+  expect(text).toContain(`Previous local connections:\n    ${previous.id}`);
+  expect(text).toContain("credential cleanup pending; the connector will retry");
+  expect(text).toContain(`provider removal ${status}`);
+  expect(text).toContain("hub item hub-history was closed elsewhere before its result arrived; the result stays on qitem-history");
+  expect(text).not.toMatch(/fixture-work-token|fixture-removal-token/);
+});
+
+const sameAccount = { installation: { id: "neti-fixture", name: "alex", account: "inst-current" } };
+it("matches a renamed local seat by node and the same account/provider identity", async () => {
+  const { previous, current } = reconnected("revoked", sameAccount);
+  db.prepare("UPDATE network_bindings SET local_session = 'old-name@lab' WHERE id = ?").run(previous.id);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.startsWith(`${current.id}  `)).toBe(true);
+  expect(text).toContain(`Previous local connections:\n    ${previous.id}  old-name@lab`);
+});
+
+// These are older-daemon or distinct-identity response shapes; do not infer continuity from the shared display name.
+it.each([
+  ["another network URL", { hubUrl: "https://hub.example/another-network/mcp" }],
+  ["another hub seat", { hubSeat: "alex@other-network" }],
+  ["another local node with the same name", { nodeId: "other-node" }],
+  ["another local enrollment", { installationId: "neti-other" }],
+  ["a replaced account installation", { accountInstallationId: "inst-old", provider: { id: "account", installation: "neti-fixture", participant: "alex", remoteInstallation: "inst-old" } }],
+  ["another provider", { provider: { id: "other", installation: "neti-fixture", participant: "alex", remoteInstallation: "inst-current" } }],
+  ["another provider installation", { provider: { id: "account", installation: "neti-other", participant: "alex", remoteInstallation: "inst-current" } }],
+  ["another provider participant", { provider: { id: "account", installation: "neti-fixture", participant: "someone-else", remoteInstallation: "inst-current" } }],
+  ["missing node identity", { nodeId: undefined }],
+  ["missing enrollment metadata", { installationId: undefined }],
+  ["unknown legacy account installation", { accountInstallationId: null }],
+  ["missing provider metadata", { provider: undefined }],
+  ["no creation time", { createdAt: undefined }],
+  ["an invalid creation time", { createdAt: "unknown" }],
+  ["the same creation time", { createdAt: "2026-12-11T11:00:00Z" }],
+  ["a later ended record", { createdAt: "2026-12-11T12:00:00Z" }],
+] as const)("keeps %s visible as a separate binding", async (_description, changes) => {
+  const { previous, current } = reconnected("disconnected", sameAccount);
+  app = new Hono();
+  app.get("/api/network/bindings", c => c.json({ bindings: [current, { ...previous, ...changes, accountRemoval: "old-installation" }] }));
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text).not.toContain("Previous local connections:");
+  expect(text.split("\n").filter(line => line.startsWith("netb-")).map(line => line.split(" ")[0])).toEqual([current.id, previous.id]);
+  expect(text).toContain("may still be listed under the old installation");
+});
+
+it("does not assign history to either of two ambiguous active bindings", async () => {
+  const { previous, current } = reconnected("disconnected");
+  app = new Hono();
+  const other = { ...current, id: "netb-other-active" };
+  app.get("/api/network/bindings", c => c.json({ bindings: [current, other, previous] }));
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text).not.toContain("Previous local connections:");
+  expect(text.split("\n").map(line => line.split(" ")[0])).toEqual([current.id, other.id, previous.id]);
 });
 
 // The hub's rig_team lists the asking participant too; `peers` leaves out exactly the binding's own hub seat.

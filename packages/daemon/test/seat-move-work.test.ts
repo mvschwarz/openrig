@@ -6,7 +6,7 @@
 // the work may be under way at the source; no wake goes for it. A dry run writes nothing; an apply commits the accepted
 // member list first, so a retry with the same move id never moves new work, and a failure while moving leaves nothing moved.
 // Real queue, outbox, watchdog and session repositories and the real occupant invalidator, on the full schema.
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { Document, parse as parseYaml, parseDocument } from "yaml";
 import Database from "better-sqlite3";
@@ -1501,14 +1501,21 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(last?.occurrenceId).toBe(occurrenceId);
   });
 
-  // The maintainer's review of #4707, point 4: a moved job not yet due reports the scheduler's own due time, and a time
-  // that can't be shown as a date leaves it out instead of stopping the move. Registration refuses such an interval
-  // now; a job stored before that check can still hold one, so the case writes it to the row directly.
+  // The maintainer's review of #4707, point 4: a moved job not yet due reports the scheduler's own due time; a job the
+  // scheduler holds due now (a time already passed, or none) and a time that can't be shown as a date leave it out instead
+  // of stopping the move. Registration refuses such an interval now; a job stored before that check can still hold one,
+  // so the case writes it to the row directly. The clock is fixed, so a due time is later or earlier than now by design.
   it.each([
-    { name: "a reminder scanned more often than its interval", policy: "periodic-reminder", intervalSeconds: 600, scanIntervalSeconds: 60, evaluated: true, dueAfterMs: 60_000 },
-    { name: "an artifact job never evaluated, due at once", policy: "artifact-pool-ready", intervalSeconds: 600, scanIntervalSeconds: null, evaluated: false, dueAfterMs: null },
-    { name: "a stored reminder whose interval runs past the last date", policy: "periodic-reminder", intervalSeconds: 600, storedIntervalSeconds: 9_000_000_000_000, scanIntervalSeconds: null, evaluated: true, dueAfterMs: null },
-  ] as Array<{ name: string; policy: string; intervalSeconds: number; storedIntervalSeconds?: number; scanIntervalSeconds: number | null; evaluated: boolean; dueAfterMs: number | null }>)("a moved job not yet due reports when the scheduler next evaluates it: $name", ({ policy, intervalSeconds, storedIntervalSeconds, scanIntervalSeconds, evaluated, dueAfterMs }) => {
+    { name: "a reminder scanned more often than its interval", policy: "periodic-reminder", intervalSeconds: 600, scanIntervalSeconds: 60, evaluated: true, now: "2026-12-10T09:00:30.000Z", dueAfterMs: 60_000 },
+    { name: "a reminder whose due time has passed", policy: "periodic-reminder", intervalSeconds: 600, scanIntervalSeconds: 60, evaluated: true, now: "2026-12-10T10:00:00.000Z", dueAfterMs: null },
+    { name: "a reminder due one millisecond from now", policy: "periodic-reminder", intervalSeconds: 600, scanIntervalSeconds: 60, evaluated: true, now: "2026-12-10T09:00:59.999Z", dueAfterMs: 60_000 },
+    { name: "a reminder due at this very moment", policy: "periodic-reminder", intervalSeconds: 600, scanIntervalSeconds: 60, evaluated: true, now: "2026-12-10T09:01:00.000Z", dueAfterMs: null },
+    { name: "an artifact job never evaluated, due at once", policy: "artifact-pool-ready", intervalSeconds: 600, scanIntervalSeconds: null, evaluated: false, now: "2026-12-10T09:00:30.000Z", dueAfterMs: null },
+    { name: "a stored reminder whose interval runs past the last date", policy: "periodic-reminder", intervalSeconds: 600, storedIntervalSeconds: 9_000_000_000_000, scanIntervalSeconds: null, evaluated: true, now: "2026-12-10T09:00:30.000Z", dueAfterMs: null },
+  ] as Array<{ name: string; policy: string; intervalSeconds: number; storedIntervalSeconds?: number; scanIntervalSeconds: number | null; evaluated: boolean; now: string; dueAfterMs: number | null }>)("a moved job reports when the scheduler next evaluates it, only while that is still ahead: $name", ({ policy, intervalSeconds, storedIntervalSeconds, scanIntervalSeconds, evaluated, now, dueAfterMs }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(now));
+    onTestFinished(() => { vi.useRealTimers(); });
     const specYaml = policy === "periodic-reminder" ? `target: { session: ${SOURCE} }\nmessage: due time\n`
       : `target: { session: ${SOURCE} }\ncontext: { pools: [{ path: /tmp/artifacts }] }\n`;
     const job = jobs.register({ policy, specYaml, targetSession: SOURCE, intervalSeconds, scanIntervalSeconds, registeredBySession: SOURCE });
@@ -1517,7 +1524,7 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     if (evaluated) jobs.recordEvaluation(job.jobId, evaluatedAt, false);
     expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(evaluated ? evaluatedAt : null);
 
-    const result = apply(`move-due-${policy}-${storedIntervalSeconds ?? intervalSeconds}-${scanIntervalSeconds}`);
+    const result = apply(`move-due-${policy}-${storedIntervalSeconds ?? intervalSeconds}-${scanIntervalSeconds}-${Date.parse(now)}`);
 
     if (!result.ok || result.dryRun) throw new Error(`move refused: ${JSON.stringify(result)}`);
     const outcome = result.jobOutcomes.find((o) => o.jobId === job.jobId)!;

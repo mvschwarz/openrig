@@ -1,7 +1,7 @@
 {
   "name": "openrig",
   "displayName": "OpenRig",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Work with your OpenRig team from Claude Code: hand it work, follow it, answer its questions and read what it returns, through the rig command.",
   "author": {
     "name": "OpenRig Inc.",

@@ -305,9 +305,9 @@ configurations, as below; do not take the pin from a cached page summary.
    their folder as it is, offer a separate copy, such as a git worktree.
    If the plan declares non-interruptive or broad access, say so plainly before asking for their yes.
    Before their yes, explain the team's permission defaults. Claude's team
-   default adds allowances for ordinary `rig` commands, project reads and
-   common tests. Branches, commits, running their program, installs and other
-   shell commands may ask, depending on existing native rules. A Codex seat
+   default adds allowances for ordinary `rig` commands, project reads, common
+   tests and the team's roster file. Branches, commits, running their program,
+   installs and other shell commands may ask, depending on existing native rules. A Codex seat
    uses its configured writable roots and may ask for broader access. When a
    prompt appears, they can answer in that seat's terminal or through you.
    Their own agent's mode isn't the team's; existing user and project rules
@@ -334,10 +334,13 @@ configurations, as below; do not take the pin from a cached page summary.
      in this project. Keeping prompts on covers them all. A choice for other
      commands or another scope, such as a user-wide rule for `rig` commands,
      doesn't: make the one offer below for the commands it leaves out.
-   - **Otherwise, one offer if they want fewer interruptions:** name the
-     command families this goal will repeat in their folder (for example
-     `git switch`, `git add`, `git commit` and the project's test command)
-     and offer to allow just those, for this project only. For Claude seats
+   - **Otherwise, one offer before their yes:** name the command families
+     this goal will repeat in their folder that the team default leaves
+     asking: running what the team builds (for example `python3 <its tool>.py`
+     or `node <its script>`), the project's test command when it isn't one of
+     the common ones the default covers, and branch and commit commands such
+     as `git switch`, `git add` and `git commit`. Offer to allow just those,
+     for this project only, so the team's first job doesn't stop at each one. For Claude seats
      that's allow rules in the project's `.claude/settings.local.json`,
      normally loaded by Claude sessions in that folder, including their own,
      under the default setting sources; for a Codex seat, follow the same
@@ -460,6 +463,12 @@ configurations, as below; do not take the pin from a cached page summary.
     line on what it does (it shows that seat; closing the window leaves the
     seat running), or just its name if it has none. Never send them to a
     bare `tmux attach`. Don't answer another seat's prompt yourself.
+    A message for a seat stopped at a prompt isn't typed: OpenRig refuses the
+    send, so it can't pick an option. Put it in a queue row to that seat
+    instead (`rig queue create --destination <seat> --summary "<what>"
+    --body-file <file>`), which the seat reads at its next turn without a
+    permission question. Don't leave it in a file outside the seat's project
+    folder for it to read later: that read asks the person.
     A seat stopped at a prompt also reaches you as a queue row tagged
     `wake-escalation` and `wake-prompt-refusal`; nothing was typed into the
     seat. When OpenRig already sent that prompt to the person's return route

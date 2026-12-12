@@ -49,6 +49,32 @@ function mockTmux(overrides?: {
 }
 
 describe("ClaudeResumeAdapter", () => {
+
+  it("verifies a headerless team continuation with its emitted roster grant", async () => {
+    let emitted: string[] = [];
+    const startedAt = "Sat Jan  1 12:00:00 2000";
+    const tmux = mockTmux({ getPanePid: async () => 1234, getPaneCommand: async () => "sh",
+      capturePaneContent: async () => "Restored conversation\n❯" });
+    const adapter = new ClaudeResumeAdapter(tmux, {
+      pollMs: 0, maxWaitMs: 0, sleep: async () => {},
+      restoreReadPolicy: () => ({ workspaceRoot: path.resolve("/fixture/team (qa)") }),
+      launchTelemetry: async input => { emitted = input.args; return input.args; },
+      listProcesses: async () => [
+        { pid: 1234, ppid: 1, pgid: 1234, tpgid: 1235, executableName: "sh", command: "sh", startedAt },
+        { pid: 1235, ppid: 1234, pgid: 1235, tpgid: 1235, executableName: "claude", command: `claude ${emitted.join(" ")}`, startedAt },
+      ],
+    });
+    const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat@rig", "claude_id", "resume-id", "/repo", "floor"];
+    args[7] = "node";
+    args[11] = true;
+    args[16] = "/native/claude";
+    args[19] = { args: ["--model", "sonnet"], warnings: [] };
+    const result = await adapter.resume(...args);
+    expect(emitted).toContain("--allowedTools");
+    expect(emitted.some(arg => arg.startsWith("Edit(") && arg.endsWith("/rosters/*.json)"))).toBe(true);
+    expect(result).toMatchObject({ ok: true, launchedProcess: { pid: 1235, startedAt } });
+  });
+
   it("delivers oversized composed settings by file when restoring a Claude seat", async () => {
     const tmux = mockTmux();
     const openrigHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-settings-"));
