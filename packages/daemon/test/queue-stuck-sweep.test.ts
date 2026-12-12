@@ -300,16 +300,19 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(repo.getById(prior.qitemId)).toMatchObject({ summary: otherSummary, body: otherBody });
   });
 
-  it("leaves a finding retitled with --summary alone when its kind changes", async () => {
+  it.each(["custom", "current prefix", "legacy prefix"])("leaves a finding retitled with --summary alone when its kind changes: %s", async titleKind => {
     const row = await mkRow();
     repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
     ageClaim(row.qitemId, 60);
     await runSweep();
     const prior = (await findingsFor(row.qitemId))[0]!;
     // `rig queue update <finding> --summary "…"`: the title is its author's now, not the sweep's.
-    await repo.update({ qitemId: prior.qitemId, actorSession: "worker@r", summary: "Waiting on the build host; worker@r has it" });
+    const summary = titleKind === "custom" ? "Waiting on the build host; worker@r has it"
+      : titleKind === "current prefix" ? `Checked on ${row.qitemId}: worker will resume after lunch`
+        : `Stuck sweep: stalled-after-claim on ${row.qitemId} worker will resume after lunch`;
+    await repo.update({ qitemId: prior.qitemId, actorSession: row.sourceSession, summary });
     const retitled = repo.getById(prior.qitemId)!;
-    expect(retitled.summary).toBe("Waiting on the build host; worker@r has it");
+    expect(retitled.summary).toBe(summary);
     makeOverdue(row.qitemId);
     await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "resumed work" });
     const result = await runSweep();

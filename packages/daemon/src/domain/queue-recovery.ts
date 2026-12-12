@@ -1,6 +1,23 @@
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { lastMeaningfulTransition } from "./queue-waiting.js";
+import { isOpenRigSender } from "../lib/pane-envelope.js";
+import type { QueueItem } from "./queue-repository.js";
+import type { QueueTransition } from "./queue-transition-log.js";
+
+/** Generated titles belong to their owner after any handling. A sweep can create a finding
+ * under the work's source identity; only that initial creation is exempt, never later edits. */
+export function isUntouchedGeneratedTitle(
+  row: Pick<QueueItem, "summary" | "sourceSession">,
+  transitions: readonly QueueTransition[],
+  generator: string,
+  matchesTitle: (summary: string) => boolean,
+): boolean {
+  return row.summary != null && matchesTitle(row.summary)
+    && transitions.every((t, i) => t.actorSession === generator || isOpenRigSender(t.actorSession)
+      || (i === 0 && t.transitionNote === "created" && t.actorSession === row.sourceSession));
+}
+
 
 /** Common provenance on existing diagnostic queue rows, never a second ledger.
  * Both deadline and delivery detectors consult the same recovery disposition. */
