@@ -504,6 +504,35 @@ describe("the mission files of the project a seat works on", () => {
       expect(granted(path.join(ws, file)), file).toBe(false);
   });
 
+  // Claude allows a read only when the path as asked for and the file it resolves to both match, so a project reached
+  // through a directory link (or a workspace under macOS's /var or /tmp aliases) is granted by both names.
+  it("grants a project reached through a directory link by the name its catalog uses and by its real path", async () => {
+    const { workspaceRoot: ws, granted } = await missionReads(ws => {
+      write(path.join(ws, ".real", "team-ops", "missions", "m1", "evidence.md"));
+      symlinkSync(path.join(ws, ".real", "team-ops"), path.join(ws, "team-ops"), "dir");
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(granted(path.join(ws, "team-ops", "missions", "m1", "evidence.md"))).toBe(true);
+  });
+
+  // A missions root not created yet is checked through its nearest existing parent: one whose parent links outside the
+  // project grants nothing (the launch goes on), and an ordinary one inside the project is granted as it will be.
+  it("grants nothing for a missions root that resolves outside the project before it exists, and grants an uncreated one inside it", async () => {
+    const escaping = await missionReads(ws => {
+      const elsewhere = path.join(path.dirname(ws), "elsewhere");
+      mkdirSync(elsewhere, { recursive: true }); mkdirSync(path.join(ws, "team-ops"), { recursive: true });
+      symlinkSync(elsewhere, path.join(ws, "team-ops", "linked"), "dir");
+      write(path.join(ws, "team-ops", "project.yaml"), "id: team-ops\nmissions:\n  root: linked/missions\n");
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(escaping.trees).toEqual([]);
+    const uncreated = await missionReads(ws => {
+      mkdirSync(path.join(ws, "team-ops"), { recursive: true });
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(uncreated.granted(path.join(uncreated.workspaceRoot, "team-ops", "missions", "m1", "SPEC.md"))).toBe(true);
+  });
+
   it("follows the project's own missions.root", async () => {
     const { workspaceRoot: ws, granted } = await missionReads(ws => {
       catalog(ws, "  - id: demo-ops\n    root: demo-ops\n    rigs: [rig]\n  - id: other\n    root: other\n");

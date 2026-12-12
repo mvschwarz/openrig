@@ -110,10 +110,26 @@ export function catalogMissionsRoots(catalogPath: string): CatalogMissionsRoots 
   }
   return { roots, unavailable };
 }
+/** Whether a path lies inside a real root once resolved, also when it doesn't exist yet: its nearest existing ancestor is
+ *  resolved and the rest of the path is kept, the way a grant on it would be read. */
+function resolvesInside(realRoot: string, target: string): boolean {
+  let existing = path.resolve(target);
+  const rest: string[] = [];
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) return false;
+    rest.unshift(path.basename(existing));
+    existing = parent;
+  }
+  const rel = path.relative(realRoot, path.join(fs.realpathSync(existing), ...rest));
+  return !(path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`));
+}
 /** The missions root of the project a seat works on, chosen as `rig whoami` chooses its work project: the catalog's only
  *  project, else the one that claims the seat's rig, else the deepest one whose root holds its working directory, else the
- *  only one no rig claims. An uncatalogued workspace is its own single project. Null when no single project is chosen or
- *  that project can't be read: then a seat is granted no project's missions. */
+ *  only one no rig claims. An uncatalogued workspace is its own single project. It's returned as the catalog (or the
+ *  workspace setting) names it, so a reader can grant that spelling and the real one; it must resolve inside the project's
+ *  real root, created or not. Null when no single project is chosen, that project can't be read, or its missions root
+ *  resolves outside it: then a seat is granted no project's missions. */
 export function seatMissionsRoot(input: { workspaceRoot: string; catalogPath?: string | null; session: string; cwd: string }): string | null {
   const catalog = input.catalogPath || path.join(input.workspaceRoot, "workspace.yaml");
   let project: { id: string; root: string } | null;
@@ -123,20 +139,26 @@ export function seatMissionsRoot(input: { workspaceRoot: string; catalogPath?: s
       if (!(err instanceof ProjectReadError) || err.code !== "project_required") return null;
       project = inferCatalogProject(catalog, err, { rigName: rigFromSession(input.session), cwd: input.cwd }, []);
     }
-    if (!project) {
-      const manifest = path.join(input.workspaceRoot, "project.yaml");
+    let named: string;
+    if (project) {
+      // The chosen project as its catalog entry names it; selection returns the real root.
+      const entry = readProjectCatalog(catalog)?.find((e) => e.id === project!.id);
+      if (!entry) return null;
+      named = path.resolve(path.dirname(catalog), entry.root);
+    } else {
+      named = path.resolve(input.workspaceRoot);
+      const manifest = path.join(named, "project.yaml");
       const value = fs.existsSync(manifest) ? yamlObject(manifest) : {};
-      project = { id: value.id ?? value.metadata?.id ?? "workspace", root: input.workspaceRoot };
+      project = { id: value.id ?? value.metadata?.id ?? "workspace", root: named };
     }
     // Only its identity and missions root are needed here, not a readable work source at its root.
-    const root = fs.realpathSync(project.root);
-    const manifest = path.join(root, "project.yaml");
-    const value = fs.existsSync(manifest) ? yamlObject(insideProject(root, manifest)) : {};
+    const real = fs.realpathSync(named);
+    const manifest = path.join(real, "project.yaml");
+    const value = fs.existsSync(manifest) ? yamlObject(insideProject(real, manifest)) : {};
     const declared = value.id ?? value.metadata?.id;
     if (declared && declared !== project.id) return null;
-    const missionsRoot = declaredMissionsRoot(root, value);
-    if (fs.existsSync(missionsRoot)) insideProject(root, missionsRoot);
-    return missionsRoot;
+    const missionsRoot = declaredMissionsRoot(named, value);
+    return resolvesInside(real, missionsRoot) ? missionsRoot : null;
   } catch { return null; }
 }
 export function listProjects(c: Pick<ReadContext, "get">): { catalogPath: string; projects: ProjectRead[] } {
