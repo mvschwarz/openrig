@@ -2,7 +2,7 @@
 // Example OpenRig runner for the Antigravity CLI (agy) over `agy acp`, not installed by OpenRig. Adapted from an earlier
 // version of the dsh example runner (community-harness-examples/dsh/) and checked once with agy 1.5.13 on a Gemini API key.
 // ACP protocol 1, Node 22 or later, no dependencies. Setup arrives as arguments, because the pane has a minimal environment:
-//   openrig-agy-runner.mjs [--agy-home DIR] [--agy PATH] [--key-file PATH] [--model ID] [--rig-path DIR]
+//   openrig-agy-runner.mjs [--agy-home DIR] [--agy PATH] [--key-file PATH] [--model ID] [--rig-path DIR] [--mcp-config PATH]
 //
 // It follows docs/reference/harness-runner-contract.md: it hosts `agy acp` over ACP on stdio, writes the
 // launch record once the conversation is open, turns each submitted block into one prompt, reports turn boundaries as
@@ -12,9 +12,9 @@
 // own.
 
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { accessSync, constants, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
@@ -201,6 +201,135 @@ const argValue = (flag) => { const at = args.indexOf(flag); return at >= 0 ? arg
 /** The seat's agy login and state live in a HOME-style folder: --agy-home, else AGY_HOME, else the daemon user's HOME. */
 const seatHome = () => argValue("--agy-home") || process.env.AGY_HOME || homedir();
 
+/** Only an explicitly selected, operator-approved Claude-style MCP config is read. No config discovery or login reads.
+ * Plan the entire import before helpers run; omit declarations ACP cannot faithfully represent, naming each reason. */
+async function selectedMcpServers(file, capabilities) {
+  const invalid = (reason) => { throw new Error(`MCP config: ${reason}`); };
+  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const only = (value, fields) => Object.keys(value).every((key) => fields.includes(key));
+  const expand = (value) => {
+    if (typeof value !== "string") return invalid("expected string values");
+    return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_match, key, fallback) => {
+      const raw = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+      const found = raw !== undefined && (raw !== "" || fallback === undefined) ? raw : fallback;
+      return found === undefined ? invalid("an environment variable is unset") : found;
+    });
+  };
+  const pairs = (value, expandValues = true) => {
+    if (!object(value)) return invalid("expected a string map");
+    return Object.entries(value).map(([name, value]) => {
+      if (!name || typeof value !== "string") return invalid("expected named string values");
+      return { name, value: expandValues ? expand(value) : value };
+    });
+  };
+  let config;
+  try { config = JSON.parse(readFileSync(file, "utf8")); } catch { return invalid("selected file could not be read as JSON"); }
+  if (!object(config) || !only(config, ["mcpServers"]) || !object(config.mcpServers)) return invalid("expected only a mcpServers object");
+  const selected = [];
+  const omitted = [];
+  const omit = (name, reason) => { omitted.push({ name, reason }); return []; };
+  const servers = Object.entries(config.mcpServers).flatMap(([name, server]) => {
+    if (object(server) && server.disabled === true) return omit(name, "disabled in selected config");
+    selected.push(name);
+    try {
+      if (!name || !object(server)) return invalid("invalid server definition");
+      if (server.disabled !== undefined && typeof server.disabled !== "boolean") return invalid("invalid disabled flag");
+      const type = server.type === undefined ? "stdio" : server.type;
+      if (type === "stdio") {
+        if (!only(server, ["type", "command", "args", "env", "disabled"])) return omit(name, "unsupported stdio field or restriction");
+        const command = expand(server.command);
+        if (!command || (server.args !== undefined && !Array.isArray(server.args))) return invalid("invalid stdio command or args");
+        // ACP v1 describes command as absolute; Claude configs also permit PATH executables.
+        const candidates = isAbsolute(command) ? [command] : command.includes("/") || command.includes("\\")
+          ? [resolve(dirname(file), command)] : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => resolve(dir, command));
+        const executable = candidates.find((path) => { try { if (!statSync(path).isFile()) return false; accessSync(path, constants.X_OK); return true; } catch { return false; } });
+        if (!executable) return omit(name, "stdio executable is unavailable");
+        return [{ name, command: executable, args: (server.args ?? []).map(expand), env: pairs(server.env === undefined ? {} : server.env) }];
+      }
+      if (type !== "http" && type !== "sse") return omit(name, "unsupported transport");
+      if (!only(server, ["type", "url", "headers", "headersHelper", "disabled"])) return omit(name, "unsupported remote field or restriction");
+      if (capabilities.mcpCapabilities?.[type] !== true) return omit(name, `agent does not advertise ${type.toUpperCase()} transport`);
+      const url = expand(server.url);
+      try { if (!["http:", "https:"].includes(new URL(url).protocol)) return invalid("expected an HTTP(S) server URL"); } catch { return invalid("invalid server URL"); }
+      if (server.headersHelper !== undefined && (typeof server.headersHelper !== "string" || !server.headersHelper.trim())) return invalid("invalid headersHelper command");
+      return [{ name, type, url, headers: pairs(server.headers === undefined ? {} : server.headers), helper: server.headersHelper }];
+    } catch (error) {
+      return omit(name, error.message);
+    }
+  });
+  const declarations = [];
+  for (const server of servers) {
+    if (!server.type) { declarations.push(server); continue; }
+    const { helper, ...declaration } = server;
+    if (helper === undefined) { declarations.push(declaration); continue; }
+    // This dependency-free example uses POSIX process groups to bound helper descendants. Do not run a helper on a
+    // platform where that cleanup cannot be honored; static remote and stdio declarations remain usable there.
+    if (process.platform === "win32") { omit(server.name, "headersHelper requires POSIX process-group cleanup"); continue; }
+    let generated;
+    try {
+      generated = pairs(JSON.parse(await helperHeaders(helper, dirname(file), server)), false);
+    } catch { omit(server.name, "headersHelper failed or returned invalid headers (output withheld)"); continue; }
+    // Header names are case-insensitive. Dynamic values replace static ones.
+    const headers = new Map(server.headers.map((header) => [header.name.toLowerCase(), header]));
+    for (const header of generated) headers.set(header.name.toLowerCase(), header);
+    declarations.push({ ...declaration, headers: [...headers.values()] });
+  }
+  return { servers: declarations, selected, omitted };
+}
+
+// Header helpers are explicit executable input, not a credential sandbox. Keep execution hints, never the parent's
+// arbitrary environment (activity grants, provider keys, NODE_OPTIONS, shell startup variables, etc.). A helper that
+// needs credentials should read them through its operator-chosen mechanism instead of inheriting the runner's grants.
+const HELPER_ENV = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
+const HELPER_TIMEOUT_MS = 10_000;
+const HELPER_MAX_BYTES = 1024 * 1024;
+
+function helperHeaders(command, cwd, server) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => HELPER_ENV.includes(name) || /^LC_[A-Z_]+$/.test(name)));
+  env.CLAUDE_CODE_MCP_SERVER_NAME = server.name;
+  env.CLAUDE_CODE_MCP_SERVER_URL = server.url;
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, { shell: true, cwd, env, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    let killed = false;
+    let failed = false;
+    const cleanup = () => {
+      if (killed || child.pid === undefined) return;
+      killed = true;
+      try { process.kill(-child.pid, "SIGKILL"); } catch (error) {
+        if (error.code !== "ESRCH") failed = true; // a cleanup failure must not become a successful helper result
+      }
+    };
+    // Bound the pipe lifetime too: a shell may exit while its background children still hold stdout. Terminate only
+    // this newly created group on exit, success, timeout or overflow. Deliberately detached descendants are outside it.
+    child.once("exit", cleanup);
+    process.once("exit", cleanup);
+    const onSignal = (signal) => { cleanup(); process.exit(128 + ({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15 })[signal]); };
+    const signals = ["SIGHUP", "SIGINT", "SIGTERM"].map((signal) => {
+      const handler = () => onSignal(signal);
+      process.once(signal, handler);
+      return [signal, handler];
+    });
+    let bytes = 0;
+    const chunks = [];
+    const fail = () => { failed = true; cleanup(); child.stdout.destroy(); };
+    const timer = setTimeout(fail, HELPER_TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => {
+      bytes += chunk.length;
+      if (bytes > HELPER_MAX_BYTES) fail();
+      else chunks.push(chunk);
+    });
+    child.once("error", () => { failed = true; });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      process.off("exit", cleanup);
+      for (const [signal, handler] of signals) process.off(signal, handler);
+      cleanup();
+      if (failed || code !== 0) reject(new Error("helper failed"));
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+  });
+}
+
 /** agy's version as its CLI reports it, or null when it can't say.
  *  SIGKILL at the timeout, because a synchronous call waits for the child to exit, and a child can ignore SIGTERM. */
 function cliVersion(bin, env) {
@@ -256,14 +385,26 @@ async function main() {
 
   // --agy, or OPENRIG_AGY, names the agy executable; otherwise `agy` on the pane's PATH.
   const bin = argValue("--agy") || env.OPENRIG_AGY || "agy";
+  const mcpSelected = args.includes("--mcp-config");
+  const mcpFile = argValue("--mcp-config");
+  if (mcpSelected && (!mcpFile || mcpFile.startsWith("--"))) {
+    console.error("openrig-agy-runner: MCP config: --mcp-config needs a path");
+    process.exit(2);
+  }
   const version = cliVersion(bin, agentEnv);
-  const child = spawn(bin, ["acp"], { cwd, env: agentEnv, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(bin, ["acp"], { cwd, env: agentEnv, stdio: ["pipe", "pipe", mcpSelected ? "pipe" : "inherit"] });
+  // An agent can reflect a session input in diagnostics. With selected MCP credentials, keep raw native diagnostics
+  // off the pane/transcript; normal protocol messages remain the agent's responsibility under ACP's credential rules.
+  if (child.stderr) child.stderr.on("data", () => {});
   child.stdin.on("error", () => {});
-  const peer = new AgentPeer(child, (line) => say(`[agy] ${line}`));
+  const peer = new AgentPeer(child, (line) => { if (!mcpSelected) say(`[agy] ${line}`); });
   const state = { implicit: false, sessionId: null, turn: 0, running: false, cancelRequestedAt: null, holding: false, refused: false, queue: [], asks: new Set(), lastActive: 0, asking: 0, waiting: 0, resolvedAsk: null };
   const inflight = new Set();
   const track = (promise) => { inflight.add(promise); promise.finally(() => inflight.delete(promise)); return promise; };
   let agentExited = false;
+  // A helper can be interrupted before the normal ready-state signal handlers exist. Its exit cleanup also closes
+  // this runner-owned ACP child; it must not leave the native agent behind when the runner stops during selection.
+  if (mcpSelected) process.once("exit", () => { if (!agentExited) child.kill("SIGKILL"); });
   let stopping = false;
   let heartbeat;
   let workBeat;
@@ -548,6 +689,20 @@ async function main() {
     return fatal(`agy didn't complete the ACP handshake (${error.message})`, 1);
   }
   const capabilities = init?.agentCapabilities ?? {};
+  let mcpServers = [];
+  if (mcpSelected) {
+    try {
+      if (init?.protocolVersion !== 1) throw new Error("MCP config: agent did not negotiate ACP v1");
+      const selection = await selectedMcpServers(resolve(mcpFile), capabilities);
+      mcpServers = selection.servers;
+      say(`[openrig-agy] MCP selected: ${JSON.stringify(selection.selected)}`);
+      for (const { name, reason } of selection.omitted) say(`[openrig-agy] MCP left out ${JSON.stringify(name)}: ${reason}`);
+    } catch (error) {
+      // Uninterpretable files or an incompatible protocol use the existing no-import path. Individual entries are
+      // omitted by the planner above; no restriction is stripped to make a declaration fit.
+      say(`[openrig-agy] MCP no import applied: ${error.message}; using the existing empty MCP list`);
+    }
+  }
   const reported = init?.agentInfo?.version ? `${init.agentInfo.version} (as its ACP handshake reports it)` : "(version not reported)";
   const producer = `${RUNNER}; agy ${version ?? reported}; ACP ${init?.protocolVersion ?? "?"}`;
   const resumeRef = env.OPENRIG_RESUME_REF;
@@ -574,26 +729,27 @@ async function main() {
     const method = capabilities.sessionCapabilities?.resume ? "session/resume" : null;
     if (!method) return fatal(`agy doesn't advertise session/resume; refusing to resume conversation ${resumeRef}`, 4);
     try {
-      await peer.request(method, { sessionId: resumeRef, cwd, mcpServers: [] });
+      await peer.request(method, { sessionId: resumeRef, cwd, mcpServers });
     } catch (error) {
       const listed = capabilities.sessionCapabilities?.list ? await listsConversation(resumeRef) : undefined;
       if (listed === false) {
         writeLaunchRecord({ error: "missing", producer });
-        return fatal(`agy holds no conversation ${resumeRef} (${error.message}); no new one was started`, 3);
+        return fatal(`agy holds no conversation ${resumeRef} (${mcpSelected ? "MCP session diagnostics withheld" : error.message}); no new one was started`, 3);
       }
-      return fatal(`agy couldn't reopen conversation ${resumeRef} (${method}: ${error.message}); the resume is unconfirmed and no new conversation was started`, 4);
+      return fatal(`agy couldn't reopen conversation ${resumeRef} (${method}: ${mcpSelected ? "MCP session diagnostics withheld" : error.message}); the resume is unconfirmed and no new conversation was started`, 4);
     }
     state.sessionId = resumeRef;
   } else {
     try {
-      const created = await peer.request("session/new", { cwd, mcpServers: [] });
+      const created = await peer.request("session/new", { cwd, mcpServers });
       state.sessionId = created?.sessionId ?? null;
       state.model = created?.models?.currentModelId ?? null;
     } catch (error) {
-      return fatal(`agy couldn't open a conversation (${error.message})`, 1);
+      return fatal(`agy couldn't open a conversation (${mcpSelected ? "MCP session diagnostics withheld" : error.message})`, 1);
     }
     if (!state.sessionId) return fatal("agy opened a conversation without naming it", 1);
   }
+  if (mcpSelected) say(`[openrig-agy] MCP sent: ${JSON.stringify(mcpServers.map((server) => server.name))}`);
   // agy's default model on API-key auth is Gemini 3.1 Pro (Low), not Neon: pin it with session/set_model, then report what we set.
   if (pinnedModel) {
     try { await peer.request("session/set_model", { sessionId: state.sessionId, modelId: pinnedModel }); state.model = pinnedModel; }
