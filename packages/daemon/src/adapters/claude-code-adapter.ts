@@ -839,10 +839,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
     const configPrefix = opts.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(opts.configDir)} ` : "";
     if (opts.configDir != null && !configPrefix) warnings.push("This launch cannot privately apply the running Claude's config selector; ordinary pane selection is used.");
-    // Managed preparation normally pins cwd. Its fallback must do so too: the pane's shell can be elsewhere.
-    const cwdPrefix = fellBack && binding.cwd ? `cd ${shellQuote(binding.cwd)} && ` : "";
-    const core = `${cwdPrefix}${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
-    if (!this.seatLaunchEnvironment) return { ok: true, command: core, core, posix: false, warnings, ...launchResult() };
+    // Guard the complete envelope: assignments must reach exec, not cd, and a missing cwd must stop its setup steps too.
+    const inWorkingDirectory = (command: string) => fellBack && binding.cwd ? `cd ${shellQuote(binding.cwd)} || exit\n${command}` : command;
+    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
+    if (!this.seatLaunchEnvironment) return { ok: true, command: inWorkingDirectory(core), core: inWorkingDirectory(core), posix: false, warnings, ...launchResult() };
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     try { seatToken = this.claudeManagedLaunch?.seatTokenLaunch?.(binding.nodeId) ?? null; }
     catch (error) { return { ok: false, error: (error as Error).message }; }
@@ -858,7 +858,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const why = omitted.reason ?? "the seat's pane shell can't run the token step";
         warnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, why) ?? claudeSeatTokenFallbackNotice(seatToken.ref, why));
       }
-      return { ok: true, command, core, posix: !!seatToken && command.includes(seatToken.step), warnings, ...launchResult() };
+      return { ok: true, command: inWorkingDirectory(command), core: inWorkingDirectory(core), posix: !!seatToken && command.includes(seatToken.step), warnings, ...launchResult() };
     } catch (error) { return { ok: false, error: `The seat's launch environment couldn't be built: ${(error as Error).message}` }; }
   }
 
