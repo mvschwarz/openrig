@@ -89,8 +89,10 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --r
   `OPENRIG_SESSION_NAME=<address> rig queue list --owned --state pending,in-progress`.
 - Read each one in full (`rig queue show <qitemId> --full`). Show the person the question, in the team's words where
   the item gives them. Then ask for their answer.
-- Record only what the person actually tells you. Claim the item, then close it with exactly what they typed, nothing
-  else: no label such as "The person's answer:", no quotation marks, and no notes of your own.
+- Record only what the person actually tells you. A permission ask (`qitem-runner-permission-…`) isn't closed this way:
+  record its answer only with `rig seat decide-permission`, as below. For any other item, claim it, then close it with
+  exactly what they typed, nothing else: no label such as "The person's answer:", no quotation marks, and no notes of
+  your own.
 
   ```sh
   OPENRIG_SESSION_NAME=<address> rig queue claim <qitemId>
@@ -110,7 +112,9 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --r
   their answer to the seat, so don't send that prompt's answer yourself as well.
 - A Claude seat's own permission prompt in your work comes to your address by itself, as its own ask
   (`qitem-runner-permission-…`). Answer that ask, not the seat. Show the person its exact action and its options
-  (`rig queue show <qitemId> --full`), then record their answer with one of the options it offers:
+  (`rig queue show <qitemId> --full`). If the ask says the action was cut ("cut at 4000 characters"), tell them
+  they're seeing only part of it and that an allow lets the whole action run; to see all of it, they can answer the
+  prompt in the seat's own terminal, or say no. Then record their answer with one of the options it offers:
 
   ```sh
   OPENRIG_SESSION_NAME=<address> rig seat decide-permission <qitemId> --option <option id> \
