@@ -32,6 +32,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { formatDaemonHostForUrl } from "./daemon-url.js";
+import { displayLine, displayText } from "../domain/text-cut.js";
 import { credentialTaint, judgeChargeProvenance, piCredentialEvidence, piCredentialNotice, type PiCredentialEvidence } from "./pi-readiness.js";
 import { extractPiUsageFacts, parsePiSessionHeader, tiesPiForkHeader, type PiSessionBoundary, type PiUsageFact } from "../domain/pi-usage-facts.js";
 import { validateLaunchWrapper } from "../domain/launch-wrapper.js";
@@ -693,21 +694,19 @@ function piCredentialHint(message: string): string {
 /** The first usable diagnostic, on one line with control characters removed. Empty or control-only fields must not hide
  *  a later usable one. */
 function diagnosticText(details: unknown[]): string {
-  return details.map(detail => typeof detail === "string"
-    ? stripVTControlCharacters(detail).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim()
-    : "").find(Boolean) ?? "";
+  return details.map(detail => typeof detail === "string" ? displayLine(detail) : "").find(Boolean) ?? "";
 }
 /** A runner-owned label for the pane (a configured model or effort): painted as given, so
  *  terminal controls and bidi/format characters are neutralized first, as diagnostics are. */
 function paneLabel(text: string): string {
-  return stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  return displayLine(text);
 }
 
 
 function errorNotice(details: unknown[], runtime: RunnerRuntime | string): string {
   const text = diagnosticText(details);
   const marker = runtime === "omp" ? "[omp-runner] ERROR" : PI_RUNNER_ERROR_MARKER;
-  return `${marker} ${text.slice(0, 400) || "request failed"}${runtime === "pi" ? piCredentialHint(text) : ""}`;
+  return `${marker} ${displayText(text) || "request failed"}${runtime === "pi" ? piCredentialHint(text) : ""}`;
 }
 
 /** The one model-failure detector for both runtimes. Pi and OMP report a
@@ -781,7 +780,7 @@ export function mapPiEvent(event: Record<string, unknown>, runtime: RunnerRuntim
     case "compaction_end": {
       // Pi's compaction_end says `aborted` when it was cancelled, and carries `errorMessage` when it failed and wrote no
       // summary (Pi's docs/rpc.md). An end that names neither is done.
-      const failure = diagnosticText([event.errorMessage]).slice(0, 400);
+      const failure = displayText(diagnosticText([event.errorMessage]));
       return { mirrorLines: [event.aborted === true ? `[${runtime}] compaction cancelled`
         : failure ? `[${runtime}] compaction failed: ${failure}` : `[${runtime}] compaction done`],
         ...(runtime === "pi" ? { activity: { hookEvent: "Stop", subtype: "compaction" } } : {}) };
@@ -2447,8 +2446,7 @@ export class RunnerCore {
     if (event.type === "extension_ui_request") {
       const method = event.method;
       const dialog = method === "select" || method === "confirm" || method === "input" || method === "editor";
-      const detail = [event.title, event.message].filter((text): text is string => typeof text === "string")
-        .map(stripVTControlCharacters).join(" — ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 400);
+      const detail = displayText([event.title, event.message].filter((text): text is string => typeof text === "string").join(" — "));
       if (this.runtime !== "omp" && !dialog) {
         if (method === "notify") this.diag(`[${this.runtime}-runner] ${detail}`);
         return; // Pi notifications and other fire-and-forget UI requests expect no answer.

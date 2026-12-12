@@ -10,7 +10,7 @@ import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
@@ -790,9 +790,9 @@ function refusalMessage(body: unknown): string | null {
   const message = (body as { message?: unknown } | null)?.message;
   // Bound work before stripping terminal sequences from account-supplied text.
   if (typeof message !== "string" || message.length > 4096) return null;
-  const text = stripVTControlCharacters(message).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  const text = displayLine(message);
   if (!text) return null;
-  try { JSON.parse(text); return null; } catch { return text.slice(0, 400); }
+  try { JSON.parse(text); return null; } catch { return displayText(text); }
 }
 
 /** The account's site: https, or plain http on the person's choice, with no credential in it. */
