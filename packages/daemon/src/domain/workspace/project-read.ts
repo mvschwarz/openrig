@@ -110,18 +110,25 @@ export function catalogMissionsRoots(catalogPath: string): CatalogMissionsRoots 
   }
   return { roots, unavailable };
 }
-/** Whether a path lies inside a real root once resolved, also when it doesn't exist yet: its nearest existing ancestor is
- *  resolved and the rest of the path is kept, the way a grant on it would be read. */
+/** Whether a path lies inside a real root once resolved, also when it doesn't exist yet: its nearest present ancestor is
+ *  resolved and the rest of the path is kept, the way a grant on it would be read. Only a part that isn't there at all is
+ *  walked past; a link that doesn't resolve, or any other lookup error, isn't inside. */
 function resolvesInside(realRoot: string, target: string): boolean {
-  let existing = path.resolve(target);
+  let present = path.resolve(target);
   const rest: string[] = [];
-  while (!fs.existsSync(existing)) {
-    const parent = path.dirname(existing);
-    if (parent === existing) return false;
-    rest.unshift(path.basename(existing));
-    existing = parent;
+  for (;;) {
+    try { fs.lstatSync(present); break; }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      const parent = path.dirname(present);
+      if (parent === present) return false;
+      rest.unshift(path.basename(present));
+      present = parent;
+    }
   }
-  const rel = path.relative(realRoot, path.join(fs.realpathSync(existing), ...rest));
+  let real: string;
+  try { real = fs.realpathSync(present); } catch { return false; }
+  const rel = path.relative(realRoot, path.join(real, ...rest));
   return !(path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`));
 }
 /** The missions root of the project a seat works on, chosen as `rig whoami` chooses its work project: the catalog's only

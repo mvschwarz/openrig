@@ -517,7 +517,7 @@ describe("the mission files of the project a seat works on", () => {
 
   // A missions root not created yet is checked through its nearest existing parent: one whose parent links outside the
   // project grants nothing (the launch goes on), and an ordinary one inside the project is granted as it will be.
-  it("grants nothing for a missions root that resolves outside the project before it exists, and grants an uncreated one inside it", async () => {
+  it("grants nothing for a missions root that resolves outside the project before it exists, or through a dangling link, and grants an uncreated one inside it", async () => {
     const escaping = await missionReads(ws => {
       const elsewhere = path.join(path.dirname(ws), "elsewhere");
       mkdirSync(elsewhere, { recursive: true }); mkdirSync(path.join(ws, "team-ops"), { recursive: true });
@@ -526,6 +526,14 @@ describe("the mission files of the project a seat works on", () => {
       catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
     });
     expect(escaping.trees).toEqual([]);
+    // A link whose target doesn't exist isn't an absent folder to walk past: nothing is granted, and the launch goes on.
+    const dangling = await missionReads(ws => {
+      mkdirSync(path.join(ws, "team-ops"), { recursive: true });
+      symlinkSync(path.join(path.dirname(ws), "not-there"), path.join(ws, "team-ops", "linked"), "dir");
+      write(path.join(ws, "team-ops", "project.yaml"), "id: team-ops\nmissions:\n  root: linked/missions\n");
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(dangling.trees).toEqual([]);
     const uncreated = await missionReads(ws => {
       mkdirSync(path.join(ws, "team-ops"), { recursive: true });
       catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
