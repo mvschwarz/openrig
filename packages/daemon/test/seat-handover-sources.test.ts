@@ -439,6 +439,64 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     expect(rebuildChain.mock.invocationCallOrder[0]).toBeGreaterThan(launchHarness.mock.invocationCallOrder[0]!);
   });
 
+  it.each([false, true])("Claude rebuild uses a transcript-stamped packet only for the current conversation (row lags /clear=%s)", async lagged => {
+    const { node, sessionId } = seedSeat();
+    db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(node.id);
+    const beforeClear = "11111111-1111-4111-8111-111111111111";
+    const afterClear = "22222222-2222-4222-8222-222222222222";
+    sessionRegistry.updateResumeToken(sessionId, "claude_id", beforeClear, "hook");
+    const generation = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rebuild-transcript-identity-")));
+    try {
+      const seatDir = join(root, "rigs", "seat-rig", "seats", "dev-impl");
+      const packetDir = join(root, "packet");
+      const transcriptPath = join(root, `${beforeClear}.jsonl`);
+      mkdirSync(seatDir, { recursive: true });
+      mkdirSync(packetDir);
+      mkdirSync(join(root, "compaction", "restore-pending"), { recursive: true });
+      writeFileSync(join(seatDir, "RECAP.md"), "current recap");
+      writeFileSync(join(seatDir, "LEARNED.md"), "seat lessons");
+      writeFileSync(transcriptPath, "");
+      // The production Claude marker names both the conversation and its transcript.
+      writeFileSync(join(root, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({
+        version: 1, sessionId: beforeClear, transcriptPath, outputDir: packetDir,
+      }));
+      db.prepare(`INSERT INTO context_usage (node_id, session_id, session_name, occupant_generation, transcript_path)
+        VALUES (?, ?, ?, ?, ?)`).run(node.id, beforeClear, "dev-impl@seat-rig", generation, transcriptPath);
+      // /clear keeps the occupant but the SessionStart hook advances its conversation before telemetry catches up.
+      if (lagged) sessionRegistry.updateResumeToken(sessionId, "claude_id", afterClear, "hook");
+      launchHarness.mockResolvedValue({ ok: true, resumeToken: "33333333-3333-4333-8333-333333333333", resumeType: "claude_id" });
+      capturePaneScreen.mockResolvedValue("Claude Code\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+      const handover = new SeatHandoverService({
+        db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter: tmux(),
+        runtimeAdapters: { "claude-code": { runtime: "claude-code", launchHarness, checkReady } as unknown as RuntimeAdapter },
+        now: () => new Date("2026-04-24T18:30:00.000Z"), newSuccessorId: () => "01SUCCID0",
+        rebuildPrimingResolver: (seatRef, successorGeneration, predecessor) =>
+          buildRebuildPrimingChain(seatRef, { topologyRoot: root, openrigHome: root }, successorGeneration, predecessor),
+        rebuildArtifactExists: existsSync, readinessTimeoutMs: 50, sleep: async () => {},
+      });
+
+      const result = await handover.handover({ seatRef: "dev-impl@seat-rig", source: "rebuild", reason: "recover work" });
+
+      expect(result).toMatchObject({ ok: true });
+      if (!result.ok || !("result" in result) || result.result.sourceOutcome.mode !== "rebuild") throw new Error("expected a rebuilt seat");
+      const { primedArtifacts, gaps } = result.result.sourceOutcome;
+      expect(primedArtifacts.map(artifact => artifact.address)).toEqual([
+        join(seatDir, "RECAP.md"), join(seatDir, "LEARNED.md"), ...(!lagged ? [packetDir] : []),
+      ]);
+      const delivered = sendText.mock.calls.map(call => String(call[1])).join("\n");
+      expect(delivered).toContain(join(seatDir, "RECAP.md"));
+      expect(delivered).toContain(join(seatDir, "LEARNED.md"));
+      if (lagged) {
+        expect(gaps).toEqual([expect.stringContaining(`Restore packet ${packetDir} omitted: predecessor identity could not be established`)]);
+        expect(delivered).toContain(gaps[0]);
+      } else {
+        expect(gaps).toEqual([]);
+        expect(delivered).toContain(`- ${packetDir} — latest restore packet from the compaction seam`);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each(["retired-id", null])("rebuild delivers the recap and reports an omitted packet (%s)", async markerSession => {
     seedSeat({ resumeToken: "departing-id" });
     const root = mkdtempSync(join(tmpdir(), "priming-identity-"));
