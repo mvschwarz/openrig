@@ -4610,11 +4610,13 @@ export class QueueRepository {
   }
 
   /** One durable stop contains every eligible member's recovery intent before any subscriber or transport sees it. */
-  stopAnswerConversation(key: string, owner: AnswerConversationCaller, recipient?: string): AnswerConversationFollowUp[] {
+  stopAnswerConversation(key: string, owner: AnswerConversationCaller, recipient: string | undefined,
+    confirmWithinTransaction: () => void): AnswerConversationFollowUp[] {
     const result = this.db.transaction(() => {
       const conversation = this.db.prepare("SELECT 1 FROM queue_answer_conversations WHERE conversation_key = ? AND principal = ? AND caller = ?")
         .get(key, owner.principal, owner.caller);
       if (!conversation) throw new QueueRepositoryError("qitem_not_found", "No answer conversation for this caller.");
+      confirmWithinTransaction();
       const remaining = this.db.prepare<[string], LateAnswerRecord>(`SELECT l.* FROM queue_answer_questions q
         JOIN queue_late_answers l ON l.question_id = q.question_id
         WHERE q.conversation_key = ? AND q.confirmed_answer_id IS NULL AND q.confirmed_attention_id IS NULL ORDER BY q.position`).all(key);

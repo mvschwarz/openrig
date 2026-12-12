@@ -67,7 +67,8 @@ An `outcome: "answer"` includes the queue `item` and a stable `answerId`. Dedupl
 by that id before presenting it. On the next call, pass the ids the client confirms
 it received/presented in `confirmedAnswerIds`. Until confirmed, retrying returns the
 same answer unless the question is reopened and answered again: that correction has
-a new id. Any previously offered id remains confirmable, including on final stop;
+a new id. While the question's metadata is retained, any previously offered id
+remains confirmable, including on final stop;
 confirming it advances that question. Read the question directly to inspect a later
 correction after confirmation. Reading alone does not consume an answer.
 
@@ -76,7 +77,8 @@ non-answer (including erased answer content) returns an `attentionId`. Explicitl
 acknowledge it with `confirmedAttentionIds` to advance to B. This does not acknowledge
 an answer or follow a successor; a handed-off item can be followed separately with
 `qitemId` within the connection's permissions. A blocked question has no acknowledgeable
-id because it may still be answered. Reopening invalidates a final non-answer's token.
+id because it may still be answered. Reopening invalidates an unconfirmed final
+non-answer's token; an already accepted acknowledgement remains idempotent.
 
 At an orderly call end, use `conversationId`, `stop: true`, and any final
 `confirmedAnswerIds` and `confirmedAttentionIds`. A positive wait that times out,
@@ -88,6 +90,12 @@ armed through the existing native late-answer path, including an already answere
 B waiting behind A. A create arriving after the stop is armed too. Late answers
 require the grant's registered person and an explicit local lead destination.
 Questions without that opt-in remain readable but have no promised follow-up.
+Each read accepts its answer and attention confirmations together. Explicit stop
+accepts its final confirmations and records recovery in one transaction: a refused
+or failed stop leaves those confirmations unapplied. Do not re-send confirmations
+already accepted by an earlier read after their question metadata has been erased.
+Automatic timeout/disconnect recovery can stop without stale receipts; durable
+confirmations still decide which retained questions need follow-up.
 
 A returned `followUps` array names each eligible question and whether its stop was
 `recorded` or `unconfirmed`. A failed stop request reports `followUp: "unconfirmed"`;

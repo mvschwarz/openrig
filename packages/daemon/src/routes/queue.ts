@@ -2438,10 +2438,11 @@ export function queueRoutes(): Hono {
         return c.json({ error: "invalid_answer_confirmation" }, 400);
       }
       if (action === "stop") {
+        if ("recipient" in body && body.recipient !== undefined && typeof body.recipient !== "string") {
+          return c.json({ error: "answer_conversation_refused", message: "recipient must be a string when provided." }, 400);
+        }
         const recipient = "recipient" in body && typeof body.recipient === "string" ? body.recipient : undefined;
-        conversation.confirm(confirmed);
-        conversation.confirmAttention(attention);
-        return c.json({ followUps: conversation.stop(recipient) });
+        return c.json({ followUps: conversation.stop({ recipient, confirmedAnswerIds: confirmed, confirmedAttentionIds: attention }) });
       }
       const seconds = "waitSeconds" in body ? body.waitSeconds : 0;
       const store = c.get("settingsStore" as never) as SettingsStore | undefined;
@@ -2450,8 +2451,7 @@ export function queueRoutes(): Hono {
       if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 0 || seconds > ceiling) {
         return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
       }
-      conversation.confirm(confirmed);
-      conversation.confirmAttention(attention);
+      conversation.confirm(confirmed, attention);
       const result = await waitForAnswerConversation(conversation, getEventBus(c), seconds, c.req.raw.signal);
       if (seconds > 0) exemptSlowOpRequest(c);
       return c.json(result);

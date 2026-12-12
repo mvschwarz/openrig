@@ -80,7 +80,10 @@ export function waitForAnswerConversation(conversation: import("./queue-answer-c
         resolve(result.outcome === "waiting" && seconds > 0 ? { conversationId: result.conversationId, outcome: "timeout" } : result);
       } catch (error) { cleanup(); reject(error); }
     };
-    unsubscribe = bus.subscribe(event => { if (conversation.acceptsEvent(event)) check(); });
+    unsubscribe = bus.subscribe(event => {
+      try { if (conversation.acceptsEvent(event)) check(); }
+      catch (error) { cleanup(); reject(error); }
+    });
     untrack = trackQueueWait(() => check(true));
     timer = setTimeout(() => check(true), seconds * 1000);
     signal.addEventListener("abort", abort, { once: true });

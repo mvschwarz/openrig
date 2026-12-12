@@ -2358,13 +2358,27 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const signal = AbortSignal.any([ctx.mcpReq.signal, httpSignal]);
         const root = `/api/queue/answer-conversations/${encodeURIComponent(conversationId)}`;
         const person = personOf(access);
+        let includeConfirmations = true;
         let stopped: Promise<DaemonResponse<unknown> | undefined> | undefined;
         const recordStop = () => stopped ??= (async () => {
           for (const delay of WAIT_STOP_RETRY_DELAYS_MS) {
             if (delay) await sleep(delay);
-            const result = await hostPost(target, `${root}/stop`, { confirmedAnswerIds: confirmedAnswerIds ?? [], confirmedAttentionIds: confirmedAttentionIds ?? [], ...(person ? { recipient: `${person}@external` } : {}) },
+            const result = await hostPost(target, `${root}/stop`, {
+              confirmedAnswerIds: includeConfirmations ? confirmedAnswerIds ?? [] : [],
+              confirmedAttentionIds: includeConfirmations ? confirmedAttentionIds ?? [] : [],
+              ...(person ? { recipient: `${person}@external` } : {}) },
               { timeoutMs: WAIT_STOP_ATTEMPT_TIMEOUT_MS }).catch(() => undefined);
-            if (result && result.status < 500) return result;
+            if (result && result.status < 500) {
+              // An automatic ending can lose the read response after its receipts committed and were erased.
+              // Stop the still-owned conversation without claiming those receipts; its saved confirmations govern recovery.
+              if (!stop && includeConfirmations && result.status === 400
+                && structured(result.data).error === "answer_conversation_refused"
+                && (confirmedAnswerIds?.length || confirmedAttentionIds?.length)) {
+                includeConfirmations = false;
+                continue;
+              }
+              return result;
+            }
           }
           return undefined;
         })();
@@ -2396,6 +2410,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           });
           if (response.status >= 400) return response.status >= 500 || structured(response.data).error === "invalid_wait_seconds"
             ? withStop(mapResult(response)) : mapResult(response);
+          includeConfirmations = false;
           const data = structured(response.data);
           if (data.conversationId !== conversationId || !["answer", "waiting", "attention", "empty", "stopped", "timeout"].includes(String(data.outcome))) {
             return withStop(errorResult("The daemon did not confirm this answer conversation.", "answer_conversation_unconfirmed", "The daemon did not confirm this answer conversation."));
@@ -2409,7 +2424,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         } catch (error) { return withStop(caught(error)); }
       }
       if (!qitemId || confirmedAnswerIds !== undefined || confirmedAttentionIds !== undefined || stop !== undefined) {
-        return errorResult("Use qitemId, or conversationId with optional confirmedAnswerIds.", "invalid_queue_show", "Use qitemId, or conversationId with optional confirmedAnswerIds.");
+        return errorResult("Use qitemId, or conversationId with optional confirmedAnswerIds and confirmedAttentionIds.", "invalid_queue_show", "Use qitemId, or conversationId with optional confirmedAnswerIds and confirmedAttentionIds.");
       }
       let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;
       const withFollowUpOnError = async (failure: TextResult): Promise<TextResult> => {

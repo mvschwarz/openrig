@@ -77,7 +77,7 @@ export class QueueAnswerConversation {
     return this.db.prepare<[string], Question>("SELECT * FROM queue_answer_questions WHERE conversation_key = ? ORDER BY position").all(this.key);
   }
 
-  confirm(answerIds: readonly string[]): void {
+  confirm(answerIds: readonly string[], attentionIds: readonly string[] = []): void {
     this.db.transaction(() => {
       this.record();
       for (const answerId of answerIds) {
@@ -86,22 +86,21 @@ export class QueueAnswerConversation {
           .run(answerId, this.key, answerId);
         if (!result.changes) refused("Confirm only an answerId previously returned by this conversation.");
       }
+      this.confirmAttention(attentionIds);
     })();
   }
 
-  confirmAttention(attentionIds: readonly string[]): void {
-    this.db.transaction(() => {
-      this.record();
-      for (const attentionId of attentionIds) {
-        const question = this.questions().find(row => row.offered_attention_id === attentionId);
-        const item = question ? this.repo.getById(question.question_id) : null;
-        const closing = item ? this.repo.closingTransition(item.qitemId, item.state) : null;
-        if (!question || !item || isBlockerLive(item.state) || !closing
-          || attentionId !== this.attentionId(item.qitemId, closing.transitionId)) refused("Acknowledge only a final non-answer returned by this conversation.");
-        this.db.prepare("UPDATE queue_answer_questions SET confirmed_attention_id = ? WHERE question_id = ?")
-          .run(attentionId, question.question_id);
-      }
-    })();
+  private confirmAttention(attentionIds: readonly string[]): void {
+    for (const attentionId of attentionIds) {
+      const question = this.questions().find(row => row.offered_attention_id === attentionId || row.confirmed_attention_id === attentionId);
+      if (question?.confirmed_attention_id === attentionId) continue;
+      const item = question ? this.repo.getById(question.question_id) : null;
+      const closing = item ? this.repo.closingTransition(item.qitemId, item.state) : null;
+      if (!question || !item || isBlockerLive(item.state) || !closing
+        || attentionId !== this.attentionId(item.qitemId, closing.transitionId)) refused("Acknowledge only a final non-answer returned by this conversation.");
+      this.db.prepare("UPDATE queue_answer_questions SET confirmed_attention_id = ? WHERE question_id = ?")
+        .run(attentionId, question.question_id);
+    }
   }
 
   private attentionId(questionId: string, transitionId: number): string {
@@ -137,8 +136,8 @@ export class QueueAnswerConversation {
     return { conversationId, outcome: item.state === "pending" || item.state === "in-progress" ? "waiting" as const : "attention" as const, item };
   }
 
-  stop(recipient?: string) {
-    this.record();
-    return this.repo.stopAnswerConversation(this.key, this.owner, recipient);
+  stop(input: { recipient?: string; confirmedAnswerIds: readonly string[]; confirmedAttentionIds: readonly string[] }) {
+    return this.repo.stopAnswerConversation(this.key, this.owner, input.recipient,
+      () => this.confirm(input.confirmedAnswerIds, input.confirmedAttentionIds));
   }
 }

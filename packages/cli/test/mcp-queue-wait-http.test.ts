@@ -181,6 +181,116 @@ describe("bounded rig_queue_show over HTTP", () => {
       body: JSON.stringify(body),
     });
 
+    it.each(["timeout", "cancel", "disconnect"] as const)("review r2: accepted attention remains idempotent after reopening while B waits: %s", async mode => {
+      await question("qitem-r2-att-a", 0, "call-one", false);
+      await question("qitem-r2-att-b", 1);
+      await question("qitem-r2-att-c", 2);
+      repo.update({ qitemId: "qitem-r2-att-a", actorSession: LEAD, state: "canceled" });
+      const attentionId = (await next()).structuredContent?.attentionId;
+      expect(typeof attentionId).toBe("string");
+      await lateAnswer("qitem-r2-att-c");
+      const subscriptions = bus.subscriberCount;
+      const controller = new AbortController();
+      const waiting = raw(token, { jsonrpc: "2.0", id: 201, method: "tools/call", params: {
+        name: "rig_queue_show", arguments: { conversationId: "call-one", confirmedAttentionIds: [attentionId], waitSeconds: mode === "timeout" ? 1 : 50 },
+      } }, controller.signal).catch(() => undefined);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      repo.update({ qitemId: "qitem-r2-att-a", actorSession: LEAD, state: "pending", reopen: true, transitionNote: "new work after acknowledgement" });
+      if (mode === "cancel") await raw(token, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 201 } });
+      if (mode === "disconnect") controller.abort();
+      await waiting;
+      await expect.poll(async () => (await lateStatus("qitem-r2-att-b")).state).toBe("waiting-for-answer");
+      expect(await lateStatus("qitem-r2-att-c")).toMatchObject({ state: "queued" });
+      expect((await conversationRequest("stop", { confirmedAttentionIds: [attentionId] })).status).toBe(200);
+    });
+
+    it.each(["answer", "attention"] as const)("review r2: a successful read does not resend an erased %s confirmation on timeout", async kind => {
+      await question("qitem-r2-erase-a", 0, "call-one", false);
+      await question("qitem-r2-erase-b", 1);
+      if (kind === "answer") await lateAnswer("qitem-r2-erase-a");
+      else repo.update({ qitemId: "qitem-r2-erase-a", actorSession: LEAD, state: "canceled" });
+      const offered = await next();
+      const receipt = kind === "answer" ? { confirmedAnswerIds: [answerId(offered)] }
+        : { confirmedAttentionIds: [offered.structuredContent?.attentionId] };
+      const subscriptions = bus.subscriberCount;
+      const waiting = client.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one", ...receipt, waitSeconds: 1 } });
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-r2-erase-a", action: "delete" }] },
+        apply: true, nowIso: new Date().toISOString() });
+      const result = await waiting;
+      expect(result.structuredContent).toMatchObject({ outcome: "timeout", followUps: [{ qitemId: "qitem-r2-erase-b", followUp: "recorded" }] });
+      expect(repo.getById("qitem-r2-erase-a")).toBeNull();
+      expect(await lateStatus("qitem-r2-erase-b")).toMatchObject({ state: "waiting-for-answer" });
+    });
+
+    it.each(["read", "stop"] as const)("review r2: mixed confirmation refusal rolls back all receipts on %s", async action => {
+      await question("qitem-r2-mixed-a", 0, "call-one", false);
+      await question("qitem-r2-mixed-b", 1);
+      await lateAnswer("qitem-r2-mixed-a");
+      const id = answerId(await next());
+      expect((await conversationRequest(action, { confirmedAnswerIds: [id], confirmedAttentionIds: ["never-offered"] })).status).toBe(400);
+      expect(answerId(await next())).toBe(id);
+      expect(await lateStatus("qitem-r2-mixed-b")).toMatchObject({ state: "waiting" });
+    });
+
+    it.each(["cancel", "disconnect"] as const)("review r2: erasure after confirmation cannot strand B when the read response is lost: %s", async mode => {
+      await question("qitem-r2-lost-a", 0, "call-one", false);
+      await question("qitem-r2-lost-b", 1);
+      await lateAnswer("qitem-r2-lost-a");
+      const id = answerId(await next());
+      const subscriptions = bus.subscriberCount;
+      const controller = new AbortController();
+      const waiting = raw(token, { jsonrpc: "2.0", id: 202, method: "tools/call", params: {
+        name: "rig_queue_show", arguments: { conversationId: "call-one", confirmedAnswerIds: [id], waitSeconds: 50 },
+      } }, controller.signal).catch(() => undefined);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-r2-lost-a", action: "delete" }] },
+        apply: true, nowIso: new Date().toISOString() });
+      if (mode === "cancel") await raw(token, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 202 } });
+      else controller.abort();
+      await waiting;
+      await expect.poll(async () => (await lateStatus("qitem-r2-lost-b")).state).toBe("waiting-for-answer");
+    });
+
+    it.each([null, 7, {}])("review r2: malformed recipient refuses before confirming an answer: %s", async recipient => {
+      await question("qitem-r2-recipient-a", 0, "call-one", false);
+      await lateAnswer("qitem-r2-recipient-a");
+      const id = answerId(await next());
+      expect((await conversationRequest("stop", { recipient, confirmedAnswerIds: [id] })).status).toBe(400);
+      expect(answerId(await next())).toBe(id);
+    });
+
+    it("review r2: an event-filter database error releases its waiting request immediately", async () => {
+      await question("qitem-r2-filter", 0, "call-one", false);
+      const subscriptions = bus.subscriberCount;
+      const waiting = conversationRequest("read", { waitSeconds: 50 });
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      db.exec("DROP TABLE queue_answer_questions");
+      bus.publishTransient({ type: "queue.updated", qitemId: "qitem-r2-filter", fromState: "pending", toState: "pending",
+        closureReason: null, closureTarget: null, actorSession: LEAD, summary: "fixture event" });
+      expect((await waiting).status).toBe(500);
+      expect(bus.subscriberCount).toBe(subscriptions);
+    });
+
+    it.each([["answer", "recipient"], ["answer", "database"], ["attention", "recipient"], ["attention", "database"]] as const)
+    ("review r2: refused or failed stop rolls back its valid %s confirmation: %s", async (kind, failure) => {
+      await question("qitem-r2-stop-a", 0, "call-one", false);
+      await question("qitem-r2-stop-b", 1);
+      if (kind === "answer") await lateAnswer("qitem-r2-stop-a");
+      else repo.update({ qitemId: "qitem-r2-stop-a", actorSession: LEAD, state: "canceled" });
+      const offered = await next();
+      const receipts = kind === "answer" ? { confirmedAnswerIds: [answerId(offered)] }
+        : { confirmedAttentionIds: [offered.structuredContent?.attentionId] };
+      if (failure === "database") db.exec(`CREATE TRIGGER fail_r2_stop BEFORE UPDATE OF stopped ON queue_late_answers
+        BEGIN SELECT RAISE(ABORT, 'fixture stop failure'); END`);
+      const result = await conversationRequest("stop", { ...receipts, ...(failure === "recipient" ? { recipient: "wrong@external" } : {}) });
+      expect(result.status).toBe(failure === "recipient" ? 400 : 500);
+      const retried = (await next()).structuredContent;
+      expect(retried?.answerId).toBe(offered.structuredContent?.answerId);
+      expect(retried?.attentionId).toBe(offered.structuredContent?.attentionId);
+      expect(await lateStatus("qitem-r2-stop-b")).toMatchObject({ state: "waiting" });
+    });
+
     it("review repair: stopping from another request wakes a pending reader without late-answer opt-in", async () => {
       await question("qitem-concurrent-stop", 0, "call-one", false);
       const subscriptions = bus.subscriberCount;
@@ -299,13 +409,18 @@ describe("bounded rig_queue_show over HTTP", () => {
       await question("qitem-durable-stop-b", 1);
       await lateAnswer("qitem-durable-stop-b");
       let crashImage: Buffer | undefined;
+      let notifiedInTransaction = false;
       const unsubscribe = bus.subscribe(event => {
         if (!crashImage && "qitemId" in event && typeof event.qitemId === "string"
-          && event.qitemId.endsWith("-follow-up")) crashImage = db.serialize();
+          && event.qitemId.endsWith("-follow-up")) {
+          notifiedInTransaction = db.inTransaction;
+          crashImage = db.serialize();
+        }
       });
       await client.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one", stop: true } });
       unsubscribe();
       if (!crashImage) throw new Error("Expected a committed stop notification");
+      expect(notifiedInTransaction).toBe(false);
       const crashPath = path.join(home, "interrupted-stop.sqlite");
       fs.writeFileSync(crashPath, crashImage);
       const reopened = createDb(crashPath);
