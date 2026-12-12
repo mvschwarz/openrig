@@ -225,6 +225,53 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);
 });
 
+const nameTakenFallback = "Another connection to the account already uses that name. Choose another.";
+it.each([
+  ["the account's advice", "Reconnect the existing agent, Replace it, or use a new agent.", "Reconnect the existing agent, Replace it, or use a new agent."],
+  ["advice with terminal controls", "\u001b[31mReconnect\u001b[0m\nusing\tReplace\u0000or\u202euse a new agent.\u2028", "Reconnect using Replace or use a new agent."],
+  ["no message", undefined, nameTakenFallback],
+  ["a null message", null, nameTakenFallback],
+  ["a JSON object", { action: "Reconnect" }, nameTakenFallback],
+  ["a JSON array", ["Reconnect"], nameTakenFallback],
+  ["a JSON string", '{"action":"Reconnect"}', nameTakenFallback],
+  ["an empty message", "", nameTakenFallback],
+  ["only whitespace and controls", " \t\n\u0000\u001b[31m\u001b[0m\u202e", nameTakenFallback],
+] as const)("a name_taken refusal shows %s in text and JSON", async (_case, message, expected) => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status: 409, json: async () => ({ error: "name_taken", message }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  expect(process.exitCode).toBeUndefined();
+
+  for (const json of [false, true]) {
+    process.exitCode = undefined;
+    await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha", ...(json ? ["--json"] : [])]);
+    const output = String(err.mock.calls.at(-1)?.[0]);
+    if (json) expect(JSON.parse(output)).toEqual({ error: "name_taken", message: expected });
+    else expect(output).toBe(`${expected} (name_taken)`);
+    expect(process.exitCode).toBe(1);
+  }
+  expect((await app.request("/api/network/bindings").then((r) => r.json())).bindings).toHaveLength(0);
+});
+
+it.each([
+  [400, "bad_names", "The account refused the participant names."],
+  [401, "not_enrolled", "The account doesn't recognize this installation any more. Get a new code from the account page and run rig network enroll <code> --site https://account.example/ --replace."],
+  [409, "other_conflict", nameTakenFallback],
+] as const)("an account %s %s refusal keeps Core's existing advice", async (status, error, message) => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status, json: async () => ({ error, message: "Reconnect instead." }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha", "--json"]);
+  expect(JSON.parse(String(err.mock.calls.at(-1)?.[0]))).toEqual({ error, message });
+  expect(process.exitCode).toBe(1);
+});
+
 it("with two networks: enroll names each, connect takes --network, status names it, and unenroll says what the account confirmed", async () => {
   // An account that names the code's network and can end an installation (until it's switched off below).
   const networks: Record<string, { id: string; handle: string; label: string }> = {
