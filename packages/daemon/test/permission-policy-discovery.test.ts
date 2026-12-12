@@ -161,8 +161,24 @@ describe("Seam C permission-policy discovery", () => {
     expect(policyLines(result.warnings)).toEqual([
       "dev.impl: permission_policy absent; launch_posture=floor",
     ]);
-    // The seat still launches with the team default, and a separate line says so (#3230).
-    expect(result.warnings).toContain(teamDefaultLine("dev.impl"));
+    // A newly created Claude team records native Auto; the policy floor is a separate fact.
+    expect(result.warnings).toContain("dev.impl: new Claude team default selects native Auto (--permission-mode auto), unless the seat already has its own permission choice");
+    expect(result.warnings).not.toContain(teamDefaultLine("dev.impl"));
+  });
+
+  it("does not preview Auto over declared rules or an existing team", async () => {
+    const withRules = rigYaml().replace("        cwd: .", '        claude_permissions: { allow: ["Read"] }\n        cwd: .');
+    for (const input of [
+      { rigSpecYaml: withRules },
+      { rigSpecYaml: rigYaml(), rigNameOverride: "existing-team" },
+      { rigSpecYaml: rigYaml({ runtime: "codex" }) },
+      { rigSpecYaml: rigYaml({ name: "kernel" }) },
+      { rigSpecYaml: rigYaml({ memberPolicy: "none" }) },
+    ]) {
+      const result = await rigPreflight({ ...input, rigRoot: RIG_ROOT, fsOps: fsOps() });
+      expect(result.ready).toBe(true);
+      expect(result.warnings.join("\n")).not.toContain("new Claude team default selects native Auto");
+    }
   });
 
   it("says a team Codex seat with no policy launches with the team default, and gives a recorded none or a kernel seat no such line", async () => {

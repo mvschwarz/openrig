@@ -137,17 +137,21 @@ On Linux, if Codex cannot run commands and reports `bwrap: loopback: Failed RTM_
 ask the machine owner to follow [OpenAI's sandbox prerequisites](https://developers.openai.com/codex/concepts/sandboxing#prerequisites),
 including its `bwrap` AppArmor profile guidance; changes to AppArmor are the owner's choice.
 
-**Choose permissions before starting the team.** Ordinary OpenRig launches use
-Codex's `-s workspace-write`, with approval policy from your native configuration,
-or Claude Code's `acceptEdits`, which still leaves commands subject to native
-rules and prompts. A team seat with no permission policy (or with `standard` or
-`open`, whose rules aren't applied at launch), per-seat choice or (for Codex)
-named profile also gets a per-launch
-[team default](rig-spec.md#team-launch-defaults): Claude runs ordinary `rig`
-commands, project reads and common tests without prompting, while lifecycle
-commands such as `rig up` and `rig down` still ask; Codex also gets the OpenRig
-workspace root and its pod's state directory as writable directories. The
-kernel's own seats get a wider operational default. Codex's
+**New Claude teams start in native Auto.** With no explicit policy, native rules
+or saved seat choice, OpenRig records Auto for each new Claude seat, including
+starter and factory, and passes `--permission-mode auto`. Auto lets Claude decide
+which actions can proceed; it is not bypass and can still prompt. You do not
+have to choose a mode before starting. To choose Manual, ask the operator or use
+`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual"` for its
+next managed launch. See [team launch defaults](rig-spec.md#team-launch-defaults)
+to select Manual before a team's first launch. Existing teams and explicit
+Manual/custom choices keep their settings.
+
+Codex keeps `-s workspace-write` with its native approval configuration. A
+Codex seat without a policy, per-seat choice or named profile also gets the
+OpenRig workspace root and its pod's state directory as writable directories.
+Older Claude teams retain their allowance-based default; declared policies
+keep their existing meaning. Kernel defaults are unchanged. Codex's
 sandbox normally blocks network access, including the local OpenRig daemon, so
 before that plain launch OpenRig asks Codex for its own configuration and adds
 network access inside the sandbox only when Codex answers that no configuration
@@ -1486,17 +1490,17 @@ instance and entry packet. If you retry the original command, reuse that key.
 
 ## Have your agent configure permissions
 
-For a team with no permission policy, your agent recommends keeping the
+For a new team with no explicit permission choice, your agent keeps the
 [team default](rig-spec.md#team-launch-defaults), unless you already made an
-explicit choice for these harnesses and this scope. It offers additional
+explicit choice for these harnesses and this scope. New Claude teams use native Auto\nwithout a choose-first question; ask for Manual if you prefer it. It offers additional
 remembered allowances only if you want them:
 
 > Remember these selected OpenRig commands in your native settings for this
 > project? This is separate from the team launch default; stricter rules and
-> Claude lifecycle asks remain. **Yes / No — keep the team default**
+> any existing lifecycle asks remain. **Yes / No — keep the team default**
 
-A remembered allowance can cover the whole `rig` family, but on Claude team
-seats lifecycle commands such as `rig up` and `rig down` still ask. It is not
+A remembered allowance can cover the whole `rig` family, but on older Claude teams
+retaining the allowance-based default, lifecycle commands such as `rig up` and `rig down` still ask. It is not
 global YOLO or permission to invent work. The scope is your personal settings
 for this project unless you explicitly choose user-wide sessions, which can
 affect your other projects.

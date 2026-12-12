@@ -86,9 +86,8 @@ it does:
    `dev-design` to designer, and `review-r1` and `review-r2` to the two reviewers, using the actual addresses from step 4.
    Write the file with those addresses and hosts, today's date, and yourself as curator; the template below is the
    whole format. Write it with your file-writing tool, not a shell heredoc; if the tool can't create a missing
-   `rosters/` folder, create it first, which may also ask. OpenRig's team default lets you write this one file without
-   asking. It's outside the project folder, so under another permission policy the person may be asked to approve it:
-   if a prompt appears, say so in one line.
+   `rosters/` folder, create it first. This is outside the project folder, so the seat's native mode and rules
+   decide whether it asks. If a prompt appears, say so in one line.
 
    ```json
    {

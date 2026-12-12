@@ -150,6 +150,7 @@ export class RigInstantiator {
           });
           nodeIdMap[specNode.id] = node.id;
           opts?.recordCreated?.(rig.id, node.id);
+          new NativePermissionStore(this.db).recordNewTeamDefault(node.id);
         }
 
         for (const specEdge of spec.edges) {
@@ -892,6 +893,7 @@ export class PodRigInstantiator {
                 });
               }
             }
+            if (!opts?.targetRigId) new NativePermissionStore(this.deps.db).recordNewTeamDefault(node.id);
             nodeResults.push({ logicalId: qualifiedId, status: "materialized" });
             persistedEvents.push(event);
           }
@@ -1945,6 +1947,7 @@ export class PodRigInstantiator {
           const bootstrapAttachment = this.resolveMemberPolicyAttachment(member.permissionPolicy, rigSpec.permissionPolicy, rigRoot);
           if (bootstrapAttachment) this.persistNodePolicyProvenanceStrict(node.id, bootstrapAttachment);
           opts?.recordCreated?.(rigId, node.id);
+          new NativePermissionStore(this.deps.db).recordNewTeamDefault(node.id);
           return node.id;
         });
         let nodeId: string;

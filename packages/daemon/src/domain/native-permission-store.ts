@@ -207,6 +207,24 @@ export class NativePermissionStore {
     });
   }
 
+  /** Record the new-team choice once, at creation, through the existing native
+   * selection path. Existing teams, the kernel and authored choices keep their
+   * meaning; later Manual selections and restores use the same stored record. */
+  recordNewTeamDefault(nodeId: string): void {
+    const row = this.db.prepare(`SELECT n.runtime, r.name AS rig_name,
+      n.permission_policy AS member_policy, r.permission_policy AS rig_policy,
+      n.claude_permissions_json AS native_rules
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?`).get(nodeId) as {
+        runtime: string; rig_name: string; member_policy: string | null;
+        rig_policy: string | null; native_rules: string | null;
+      } | undefined;
+    if (!row || row.runtime !== "claude-code" || row.rig_name === "kernel"
+      || row.member_policy !== null || row.rig_policy !== null || row.native_rules !== null
+      || this.read(nodeId)) return;
+    this.write(nodeId, { runtime: "claude-code", mode: "auto" }, "openrig",
+      "Native Auto default for a new Claude team.");
+  }
+
   read(nodeId: string): StoredNativePermissionSelection | null {
     const row = this.db.prepare("SELECT * FROM node_permission_selections WHERE node_id = ?").get(nodeId) as {
       runtime: string; mode: string; actor: string; reason: string; updated_at: string;
