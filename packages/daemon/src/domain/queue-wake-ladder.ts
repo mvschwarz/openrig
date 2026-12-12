@@ -2020,7 +2020,7 @@ async function advancePromptRefusals(
       if (publishHookGuidance && isOpenRigSender(row.sourceSession)) {
         try {
           replaceGeneratedTitle = isUntouchedGeneratedTitle(row, deps.queueRepo.transitionLog.listForQitem(row.qitemId),
-            LADDER_ACTOR, summary => summary.startsWith("Wake escalation: "));
+            LADDER_ACTOR, summary => summary.startsWith("Wake escalation: ") || summary.startsWith("Waiting on the person: "));
         } catch (error) {
           (deps.log ?? console.error)(`[wake-ladder] title history unreadable for ${JSON.stringify(row.qitemId)}; preserving title: ${String(error)}`);
         }

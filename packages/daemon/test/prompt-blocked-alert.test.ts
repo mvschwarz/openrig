@@ -620,7 +620,11 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
       { handling: "retitled while pending", claim: false, title: "Person will review after lunch" },
       { handling: "retitled with generated prefix", claim: false, title: "Wake escalation: person will review after lunch" },
       { handling: "retitled while claimed", claim: true, title: "Wake escalation: person will review after lunch" },
-    ])("adds hook guidance once without another delivery when the alert is $handling", async ({ handling, claim, title }) => {
+      // The ladder's person-facing title, as its permission guidance writes it, is still its own to replace.
+      { handling: "untouched with the person-facing title", claim: false, title: "Waiting on the person: a permission prompt",
+        titledBy: "wake-ladder@system" },
+      { handling: "retitled with the person-facing prefix", claim: false, title: "Waiting on the person: person will review after lunch" },
+    ])("adds hook guidance once without another delivery when the alert is $handling", async ({ handling, claim, title, titledBy }) => {
       await refusal();
       const posts: unknown[] = []; const port = engine(posts);
       await tick(port, { now: observedAt }); // prior tick has no hook observation
@@ -631,13 +635,13 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
       await tick(port, { now: observedAt });
       expect(notes(alert.qitemId).some(n => n.startsWith("ladder-exhausted:"))).toBe(true);
       if (claim) repo.claim({ qitemId: alert.qitemId, destinationSession: alert.destinationSession });
-      if (title) await repo.update({ qitemId: alert.qitemId, actorSession: alert.destinationSession, summary: title });
+      if (title) await repo.update({ qitemId: alert.qitemId, actorSession: titledBy ?? alert.destinationSession, summary: title });
       const before = repo.getById(alert.qitemId)!;
       expect(before.state).toBe(claim ? "in-progress" : "pending");
       const receipts = notes(alert.qitemId).filter(n => n.startsWith("slack-owner-notification-") || n.includes("dispatched-to-engine"));
       await hookTick(port);
       const updated = repo.getById(alert.qitemId)!;
-      if (handling === "untouched") {
+      if (handling.startsWith("untouched")) {
         expect(updated.summary).toContain("Hooks need review");
         expect(updated.summary).toContain(tmuxAttachCommand(seat));
       } else expect(updated.summary).toBe(before.summary);
