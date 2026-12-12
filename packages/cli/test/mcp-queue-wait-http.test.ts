@@ -16,6 +16,7 @@ import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { eraseQueue } from "../../daemon/src/domain/queue-erasure.js";
 import { SettingsStore } from "../../daemon/src/domain/user-settings/settings-store.js";
 import { runStuckSweep } from "../../daemon/src/domain/queue-stuck-sweep.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
@@ -156,6 +157,554 @@ describe("bounded rig_queue_show over HTTP", () => {
     body: JSON.stringify({ qitemId: deliveryId, destinationSession: "fixture-person@external", humanIntent: "update", body, summary: body }),
   });
   const gatewayNotices = () => makeQueuePorts(repo, { loadHumanRegistry: loadPeople }).listHumanAlerts({});
+
+  describe("conversation answer wait", () => {
+    const question = async (id: string, position: number, conversationId = "call-one", lateAnswer = true) => {
+      const result = await client.callTool({ name: "rig_queue_create", arguments: {
+        qitemId: id, destination: LEAD, body: "Question", lateAnswer,
+        answerConversation: { id: conversationId, position },
+      } });
+      expect(result.isError, JSON.stringify(result.structuredContent)).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ answerConversation: { id: conversationId, position } });
+      return result;
+    };
+    const next = (conversationId = "call-one", confirmedAnswerIds: string[] = [], waitSeconds = 0) =>
+      client.callTool({ name: "rig_queue_show", arguments: { conversationId, confirmedAnswerIds, waitSeconds } });
+    const answerId = (result: Awaited<ReturnType<typeof next>>) => {
+      const id = result.structuredContent?.answerId;
+      if (typeof id !== "string") throw new Error("Expected identifiable answer");
+      return id;
+    };
+    const conversationRequest = (action: "read" | "stop", body: unknown = {}) => fetch(`${daemonUrl}/api/queue/answer-conversations/call-one/${action}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD,
+        "X-OpenRig-Principal": JSON.stringify({ source: "file", id: "lead" }) },
+      body: JSON.stringify(body),
+    });
+
+    it.each(["timeout", "cancel", "disconnect"] as const)("review r2: accepted attention remains idempotent after reopening while B waits: %s", async mode => {
+      await question("qitem-r2-att-a", 0, "call-one", false);
+      await question("qitem-r2-att-b", 1);
+      await question("qitem-r2-att-c", 2);
+      repo.update({ qitemId: "qitem-r2-att-a", actorSession: LEAD, state: "canceled" });
+      const attentionId = (await next()).structuredContent?.attentionId;
+      expect(typeof attentionId).toBe("string");
+      await lateAnswer("qitem-r2-att-c");
+      const subscriptions = bus.subscriberCount;
+      const controller = new AbortController();
+      const waiting = raw(token, { jsonrpc: "2.0", id: 201, method: "tools/call", params: {
+        name: "rig_queue_show", arguments: { conversationId: "call-one", confirmedAttentionIds: [attentionId], waitSeconds: mode === "timeout" ? 1 : 50 },
+      } }, controller.signal).catch(() => undefined);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      repo.update({ qitemId: "qitem-r2-att-a", actorSession: LEAD, state: "pending", reopen: true, transitionNote: "new work after acknowledgement" });
+      if (mode === "cancel") await raw(token, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 201 } });
+      if (mode === "disconnect") controller.abort();
+      await waiting;
+      await expect.poll(async () => (await lateStatus("qitem-r2-att-b")).state).toBe("waiting-for-answer");
+      expect(await lateStatus("qitem-r2-att-c")).toMatchObject({ state: "queued" });
+      expect((await conversationRequest("stop", { confirmedAttentionIds: [attentionId] })).status).toBe(200);
+    });
+
+    it.each(["answer", "attention"] as const)("review r2: a successful read does not resend an erased %s confirmation on timeout", async kind => {
+      await question("qitem-r2-erase-a", 0, "call-one", false);
+      await question("qitem-r2-erase-b", 1);
+      if (kind === "answer") await lateAnswer("qitem-r2-erase-a");
+      else repo.update({ qitemId: "qitem-r2-erase-a", actorSession: LEAD, state: "canceled" });
+      const offered = await next();
+      const receipt = kind === "answer" ? { confirmedAnswerIds: [answerId(offered)] }
+        : { confirmedAttentionIds: [offered.structuredContent?.attentionId] };
+      const subscriptions = bus.subscriberCount;
+      const waiting = client.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one", ...receipt, waitSeconds: 1 } });
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-r2-erase-a", action: "delete" }] },
+        apply: true, nowIso: new Date().toISOString() });
+      const result = await waiting;
+      expect(result.structuredContent).toMatchObject({ outcome: "timeout", followUps: [{ qitemId: "qitem-r2-erase-b", followUp: "recorded" }] });
+      expect(repo.getById("qitem-r2-erase-a")).toBeNull();
+      expect(await lateStatus("qitem-r2-erase-b")).toMatchObject({ state: "waiting-for-answer" });
+    });
+
+    it.each(["read", "stop"] as const)("review r2: mixed confirmation refusal rolls back all receipts on %s", async action => {
+      await question("qitem-r2-mixed-a", 0, "call-one", false);
+      await question("qitem-r2-mixed-b", 1);
+      await lateAnswer("qitem-r2-mixed-a");
+      const id = answerId(await next());
+      expect((await conversationRequest(action, { confirmedAnswerIds: [id], confirmedAttentionIds: ["never-offered"] })).status).toBe(400);
+      expect(answerId(await next())).toBe(id);
+      expect(await lateStatus("qitem-r2-mixed-b")).toMatchObject({ state: "waiting" });
+    });
+
+    it.each(["cancel", "disconnect"] as const)("review r2: erasure after confirmation cannot strand B when the read response is lost: %s", async mode => {
+      await question("qitem-r2-lost-a", 0, "call-one", false);
+      await question("qitem-r2-lost-b", 1);
+      await lateAnswer("qitem-r2-lost-a");
+      const id = answerId(await next());
+      const subscriptions = bus.subscriberCount;
+      const controller = new AbortController();
+      const waiting = raw(token, { jsonrpc: "2.0", id: 202, method: "tools/call", params: {
+        name: "rig_queue_show", arguments: { conversationId: "call-one", confirmedAnswerIds: [id], waitSeconds: 50 },
+      } }, controller.signal).catch(() => undefined);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-r2-lost-a", action: "delete" }] },
+        apply: true, nowIso: new Date().toISOString() });
+      if (mode === "cancel") await raw(token, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 202 } });
+      else controller.abort();
+      await waiting;
+      await expect.poll(async () => (await lateStatus("qitem-r2-lost-b")).state).toBe("waiting-for-answer");
+    });
+
+    it.each([null, 7, {}])("review r2: malformed recipient refuses before confirming an answer: %s", async recipient => {
+      await question("qitem-r2-recipient-a", 0, "call-one", false);
+      await lateAnswer("qitem-r2-recipient-a");
+      const id = answerId(await next());
+      expect((await conversationRequest("stop", { recipient, confirmedAnswerIds: [id] })).status).toBe(400);
+      expect(answerId(await next())).toBe(id);
+    });
+
+    it("review r2: an event-filter database error releases its waiting request immediately", async () => {
+      await question("qitem-r2-filter", 0, "call-one", false);
+      const subscriptions = bus.subscriberCount;
+      const waiting = conversationRequest("read", { waitSeconds: 50 });
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      db.exec("DROP TABLE queue_answer_questions");
+      bus.publishTransient({ type: "queue.updated", qitemId: "qitem-r2-filter", fromState: "pending", toState: "pending",
+        closureReason: null, closureTarget: null, actorSession: LEAD, summary: "fixture event" });
+      expect((await waiting).status).toBe(500);
+      expect(bus.subscriberCount).toBe(subscriptions);
+    });
+
+    it.each([["answer", "recipient"], ["answer", "database"], ["attention", "recipient"], ["attention", "database"]] as const)
+    ("review r2: refused or failed stop rolls back its valid %s confirmation: %s", async (kind, failure) => {
+      await question("qitem-r2-stop-a", 0, "call-one", false);
+      await question("qitem-r2-stop-b", 1);
+      if (kind === "answer") await lateAnswer("qitem-r2-stop-a");
+      else repo.update({ qitemId: "qitem-r2-stop-a", actorSession: LEAD, state: "canceled" });
+      const offered = await next();
+      const receipts = kind === "answer" ? { confirmedAnswerIds: [answerId(offered)] }
+        : { confirmedAttentionIds: [offered.structuredContent?.attentionId] };
+      if (failure === "database") db.exec(`CREATE TRIGGER fail_r2_stop BEFORE UPDATE OF stopped ON queue_late_answers
+        BEGIN SELECT RAISE(ABORT, 'fixture stop failure'); END`);
+      const result = await conversationRequest("stop", { ...receipts, ...(failure === "recipient" ? { recipient: "wrong@external" } : {}) });
+      expect(result.status).toBe(failure === "recipient" ? 400 : 500);
+      const retried = (await next()).structuredContent;
+      expect(retried?.answerId).toBe(offered.structuredContent?.answerId);
+      expect(retried?.attentionId).toBe(offered.structuredContent?.attentionId);
+      expect(await lateStatus("qitem-r2-stop-b")).toMatchObject({ state: "waiting" });
+    });
+
+    it("review repair: stopping from another request wakes a pending reader without late-answer opt-in", async () => {
+      await question("qitem-concurrent-stop", 0, "call-one", false);
+      const subscriptions = bus.subscriberCount;
+      const waiting = next("call-one", [], 50);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      expect((await conversationRequest("stop")).status).toBe(200);
+      expect((await waiting).structuredContent).toMatchObject({ outcome: "stopped" });
+      expect(bus.subscriberCount).toBe(subscriptions);
+    });
+
+    it("review repair: native stop uses the stored recipient when omitted and refuses a mismatch before stopping", async () => {
+      await question("qitem-native-stop", 0);
+      expect((await conversationRequest("stop", { recipient: "other@external" })).status).toBe(400);
+      expect((await next()).structuredContent).toMatchObject({ outcome: "waiting" });
+      const stopped = await conversationRequest("stop");
+      expect(stopped.status).toBe(200);
+      expect(await stopped.json()).toEqual({ followUps: [{ qitemId: "qitem-native-stop", followUp: "recorded" }] });
+      await lateAnswer("qitem-native-stop");
+      expect(await lateStatus("qitem-native-stop")).toMatchObject({ state: "queued" });
+    });
+
+    it("review repair: bad confirmations are 400 while a database failure is 500", async () => {
+      await question("qitem-native-errors", 0, "call-one", false);
+      const refused = await conversationRequest("read", { confirmedAnswerIds: ["never-offered"] });
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ error: "answer_conversation_refused" });
+      const invalidPosition = await fetch(`${daemonUrl}/api/queue/create`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD,
+          "X-OpenRig-Principal": JSON.stringify({ source: "file", id: "lead" }) },
+        body: JSON.stringify({ qitemId: "qitem-invalid-position", destinationSession: LEAD, body: "Question",
+          answerConversation: { id: "call-one", position: -1 } }),
+      });
+      expect(invalidPosition.status).toBe(400);
+      expect(repo.getById("qitem-invalid-position")).toBeNull();
+      await lateAnswer("qitem-native-errors");
+      db.exec("CREATE TRIGGER fail_offer BEFORE INSERT ON queue_answer_offers BEGIN SELECT RAISE(ABORT, 'fixture database failure'); END");
+      expect((await conversationRequest("read")).status).toBe(500);
+    });
+
+    it("review repair: a failed stop rolls back every member's flags and recovery before a retry", async () => {
+      await question("qitem-rollback-a", 0);
+      await question("qitem-rollback-b", 1);
+      await lateAnswer("qitem-rollback-b");
+      db.exec(`CREATE TRIGGER fail_stop BEFORE UPDATE OF stopped ON queue_late_answers
+        WHEN NEW.question_id = 'qitem-rollback-b' BEGIN SELECT RAISE(ABORT, 'fixture stop failure'); END`);
+      expect((await conversationRequest("stop")).status).toBe(500);
+      expect((await next()).structuredContent).toMatchObject({ outcome: "waiting" });
+      expect(await lateStatus("qitem-rollback-a")).toMatchObject({ state: "waiting" });
+      expect(await lateStatus("qitem-rollback-b")).toMatchObject({ state: "waiting" });
+      expect(await gatewayNotices()).toEqual([]);
+      db.exec("DROP TRIGGER fail_stop");
+      expect((await conversationRequest("stop")).status).toBe(200);
+      expect(await lateStatus("qitem-rollback-b")).toMatchObject({ state: "queued" });
+    });
+
+    it("review repair: erased answer content can be acknowledged without restoring it or acknowledging a reopened question", async () => {
+      await question("qitem-scrub-a", 0, "call-one", false);
+      await question("qitem-scrub-b", 1, "call-one", false);
+      await lateAnswer("qitem-scrub-a");
+      await next();
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-scrub-a", action: "scrub" }] },
+        apply: true, nowIso: new Date().toISOString() });
+      await lateAnswer("qitem-scrub-b");
+      const erased = await next();
+      expect(erased.structuredContent).toMatchObject({ outcome: "attention", item: { contentErasedAt: expect.any(String) } });
+      expect(JSON.stringify(erased)).not.toContain("The lead answer");
+      const attentionId = erased.structuredContent?.attentionId;
+      expect(typeof attentionId).toBe("string");
+      repo.update({ qitemId: "qitem-scrub-a", actorSession: LEAD, state: "pending", reopen: true, transitionNote: "needs a new answer" });
+      expect((await conversationRequest("read", { confirmedAttentionIds: [attentionId] })).status).toBe(400);
+      repo.update({ qitemId: "qitem-scrub-a", actorSession: LEAD, state: "canceled" });
+      const final = await next();
+      const acknowledged = await conversationRequest("read", { confirmedAttentionIds: [final.structuredContent?.attentionId] });
+      expect(acknowledged.status).toBe(200);
+      expect(await acknowledged.json()).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-scrub-b" } });
+    });
+
+    it("review repair: acknowledges a final non-answer without acknowledging a blocked question", async () => {
+      await question("qitem-final-a", 0);
+      await question("qitem-final-b", 1);
+      await repo.handoff({ qitemId: "qitem-final-a", fromSession: LEAD, toSession: "other@team", nudge: false });
+      await lateAnswer("qitem-final-b");
+      const a = await next();
+      expect(a.structuredContent).toMatchObject({ outcome: "attention", item: { qitemId: "qitem-final-a" } });
+      const attentionId = a.structuredContent?.attentionId;
+      expect(typeof attentionId).toBe("string");
+      expect(a.structuredContent).not.toHaveProperty("answerId");
+      const b = await client.callTool({ name: "rig_queue_show", arguments: {
+        conversationId: "call-one", confirmedAttentionIds: [attentionId],
+      } });
+      expect(b.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-final-b" } });
+      await question("qitem-blocked-a", 0, "blocked");
+      repo.update({ qitemId: "qitem-blocked-a", actorSession: LEAD, state: "blocked", blockedOn: "external:fixture" });
+      expect((await next("blocked")).structuredContent).not.toHaveProperty("attentionId");
+    });
+
+    it("review repair: lowered wait ceiling keeps the error and recovers every unheard question", async () => {
+      const store = new SettingsStore(path.join(home, "config.json"));
+      store.set("daemon.queue_wait_max_seconds", "65");
+      await question("qitem-ceiling-a", 0);
+      await question("qitem-ceiling-b", 1);
+      await lateAnswer("qitem-ceiling-b");
+      store.set("daemon.queue_wait_max_seconds", "50");
+      expect(await next("call-one", [], 65)).toMatchObject({ isError: true, structuredContent: {
+        code: "invalid_wait_seconds", followUps: [
+          { qitemId: "qitem-ceiling-a", followUp: "recorded" },
+          { qitemId: "qitem-ceiling-b", followUp: "recorded" },
+        ],
+      } });
+      expect(await lateStatus("qitem-ceiling-a")).toMatchObject({ state: "waiting-for-answer" });
+      expect(await lateStatus("qitem-ceiling-b")).toMatchObject({ state: "queued" });
+    });
+
+    it("review repair: a committed stop already contains B's recovery when the first notification is delivered", async () => {
+      await question("qitem-durable-stop-a", 0);
+      await question("qitem-durable-stop-b", 1);
+      await lateAnswer("qitem-durable-stop-b");
+      let crashImage: Buffer | undefined;
+      let notifiedInTransaction = false;
+      const unsubscribe = bus.subscribe(event => {
+        if (!crashImage && "qitemId" in event && typeof event.qitemId === "string"
+          && event.qitemId.endsWith("-follow-up")) {
+          notifiedInTransaction = db.inTransaction;
+          crashImage = db.serialize();
+        }
+      });
+      await client.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one", stop: true } });
+      unsubscribe();
+      if (!crashImage) throw new Error("Expected a committed stop notification");
+      expect(notifiedInTransaction).toBe(false);
+      const crashPath = path.join(home, "interrupted-stop.sqlite");
+      fs.writeFileSync(crashPath, crashImage);
+      const reopened = createDb(crashPath);
+      try {
+        const recovered = new QueueRepository(reopened, new EventBus(reopened), { validateRig: () => true, loadHumanRegistry: loadPeople });
+        recovered.attachOutbox(new OutboxHandler(reopened));
+        const b = recovered.getById("qitem-durable-stop-b");
+        if (!b) throw new Error("Missing retained question");
+        const status = recovered.lateAnswerStatus(b);
+        expect(status).toMatchObject({ state: "queued" });
+        expect(recovered.getById(status?.deliveryId ?? "")).toMatchObject({ body: "The lead answer" });
+      } finally { reopened.close(); }
+    });
+
+    it("review repair: a corrected answer keeps X confirmable on a final stop and recovers B", async () => {
+      await question("qitem-corrected-a", 0, "call-one", false);
+      await question("qitem-corrected-b", 1);
+      await lateAnswer("qitem-corrected-a");
+      const x = answerId(await next());
+      repo.update({ qitemId: "qitem-corrected-a", actorSession: LEAD, state: "pending", reopen: true, transitionNote: "correct answer" });
+      repo.update({ qitemId: "qitem-corrected-a", actorSession: LEAD, state: "done", closureReason: "no-follow-on", resolution: "Corrected answer" });
+      const y = await next();
+      expect(answerId(y)).not.toBe(x);
+      const ended = await client.callTool({ name: "rig_queue_show", arguments: {
+        conversationId: "call-one", stop: true, confirmedAnswerIds: [x],
+      } });
+      expect(ended.isError).not.toBe(true);
+      expect(ended.structuredContent).toMatchObject({ outcome: "stopped", followUps: [
+        { qitemId: "qitem-corrected-b", followUp: "recorded" },
+      ] });
+      expect(await lateStatus("qitem-corrected-b")).toMatchObject({ state: "waiting-for-answer" });
+    });
+
+    it("review repair: retention never rewinds append positions or restores erased content", async () => {
+      await question("qitem-retained-a", 0, "call-one", false);
+      await question("qitem-retained-b", 1, "call-one", false);
+      await lateAnswer("qitem-retained-a");
+      const erase = async (id: string) => eraseQueue(db, {
+        scope: { kind: "ids", entries: [{ qitemId: id, action: "delete" }] }, apply: true, nowIso: new Date().toISOString(),
+      });
+      await erase("qitem-retained-a");
+      expect(repo.getById("qitem-retained-a")).toBeNull();
+      await question("qitem-retained-c", 2, "call-one", false);
+      for (const id of ["qitem-retained-b", "qitem-retained-c"]) { await lateAnswer(id); await erase(id); }
+      await question("qitem-retained-d", 3, "call-one", false);
+      for (const id of ["qitem-retained-a", "qitem-retained-b", "qitem-retained-c"]) expect(repo.getById(id)).toBeNull();
+    });
+
+    it.each(["B-before-A", "A-before-B"])("returns the next answer promptly in question order: %s", async order => {
+      await question("qitem-call-a", 0);
+      await question("qitem-call-b", 1);
+      const subscriptions = bus.subscriberCount;
+      const waiting = next("call-one", [], 5);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      if (order === "B-before-A") await lateAnswer("qitem-call-b");
+      await lateAnswer("qitem-call-a");
+      const a = await waiting;
+      expect(a.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-a" } });
+      // A must return even while B is pending. A retry returns the same identity until confirmed.
+      expect(answerId(await next())).toBe(answerId(a));
+      if (order === "A-before-B") await lateAnswer("qitem-call-b");
+      const b = await next("call-one", [answerId(a)]);
+      expect(b.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-b" } });
+      expect((await next("call-one", [answerId(b)])).structuredContent).toMatchObject({ outcome: "empty" });
+      expect(await gatewayNotices()).toEqual([]);
+    });
+
+    it("adds a question through a concurrent HTTP create while the wait is open, and retries that create once", async () => {
+      await question("qitem-call-add-a", 0);
+      const subscriptions = bus.subscriberCount;
+      const waiting = next("call-one", [], 5);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      await question("qitem-call-add-b", 1);
+      await question("qitem-call-add-b", 1);
+      await lateAnswer("qitem-call-add-a");
+      const a = await waiting;
+      expect(a.structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-add-a" } });
+      const stopped = await next("call-one", [answerId(a)], 1);
+      expect(stopped.structuredContent).toMatchObject({ outcome: "timeout", followUps: [
+        { qitemId: "qitem-call-add-b", followUp: "recorded" },
+      ] });
+      await lateAnswer("qitem-call-add-b");
+      expect(await gatewayNotices()).toHaveLength(1);
+    });
+
+    it.each(["timeout", "cancel", "disconnect"] as const)("records every unconfirmed opted-in question on %s, with B pending or already answered", async mode => {
+      await question("qitem-call-stop-a", 0);
+      await question("qitem-call-stop-b", 1);
+      // An answered B is still unheard behind A.
+      await lateAnswer("qitem-call-stop-b");
+      const subscriptions = bus.subscriberCount;
+      if (mode === "timeout") {
+        expect((await next("call-one", [], 1)).structuredContent).toMatchObject({ outcome: "timeout", followUps: [
+          { qitemId: "qitem-call-stop-a", followUp: "recorded" },
+          { qitemId: "qitem-call-stop-b", followUp: "recorded" },
+        ] });
+      } else {
+        const controller = new AbortController();
+        const waiting = raw(token, { jsonrpc: "2.0", id: 193, method: "tools/call", params: {
+          name: "rig_queue_show", arguments: { conversationId: "call-one", waitSeconds: 50 },
+        } }, controller.signal).catch(() => undefined);
+        await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+        if (mode === "cancel") await raw(token, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 193 } });
+        else controller.abort();
+        await waiting;
+      }
+      await expect.poll(async () => (await lateStatus("qitem-call-stop-a")).state).toBe("waiting-for-answer");
+      await expect.poll(async () => (await lateStatus("qitem-call-stop-b")).state).toBe("queued");
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions);
+      await lateAnswer("qitem-call-stop-a");
+      expect(await gatewayNotices()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ qitemId: (await lateStatus("qitem-call-stop-a")).deliveryId }),
+        expect.objectContaining({ qitemId: (await lateStatus("qitem-call-stop-b")).deliveryId }),
+      ]));
+      expect(await gatewayNotices()).toHaveLength(2);
+    });
+
+    it.each(["timeout", "cancel", "disconnect"] as const)("records both pending questions on %s without touching another conversation for the same person", async mode => {
+      await question("qitem-call-pending-a", 0);
+      await question("qitem-call-pending-b", 1);
+      await question("qitem-other-call", 0, "call-two");
+      if (mode === "timeout") await next("call-one", [], 1);
+      else {
+        const subscriptions = bus.subscriberCount;
+        const controller = new AbortController();
+        const waiting = raw(token, { jsonrpc: "2.0", id: 194, method: "tools/call", params: {
+          name: "rig_queue_show", arguments: { conversationId: "call-one", waitSeconds: 50 },
+        } }, controller.signal).catch(() => undefined);
+        await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+        if (mode === "cancel") await raw(token, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 194 } });
+        else controller.abort();
+        await waiting;
+      }
+      for (const id of ["qitem-call-pending-a", "qitem-call-pending-b"]) {
+        await expect.poll(async () => (await lateStatus(id)).state).toBe("waiting-for-answer");
+        await lateAnswer(id);
+      }
+      expect(await lateStatus("qitem-other-call")).toMatchObject({ state: "waiting" });
+      await lateAnswer("qitem-other-call");
+      expect(await gatewayNotices()).toHaveLength(2);
+      expect((await next("call-two")).structuredContent).toMatchObject({ item: { qitemId: "qitem-other-call" }, outcome: "answer" });
+    });
+
+    it("does not follow up a confirmed answer, and arms a create arriving after the call stopped", async () => {
+      await question("qitem-call-confirmed", 0);
+      await lateAnswer("qitem-call-confirmed");
+      const a = await next();
+      await question("qitem-call-unheard", 1);
+      await next("call-one", [answerId(a)], 1);
+      await question("qitem-call-after-stop", 2);
+      expect(await lateStatus("qitem-call-confirmed")).toMatchObject({ state: "waiting" });
+      expect(await lateStatus("qitem-call-after-stop")).toMatchObject({ state: "waiting-for-answer" });
+      expect(await gatewayNotices()).toEqual([]);
+    });
+
+    it("rejects changed create membership and a confirmation that was never returned", async () => {
+      await question("qitem-call-retry", 0);
+      const changed = await client.callTool({ name: "rig_queue_create", arguments: {
+        qitemId: "qitem-call-retry", destination: LEAD, body: "Question", lateAnswer: true,
+        answerConversation: { id: "call-two", position: 0 },
+      } });
+      expect(changed.isError).toBe(true);
+      expect((await next("call-one", ["invented-answer"])).isError).toBe(true);
+      expect((await next("call-two")).isError).toBe(true);
+    });
+
+    it("retains membership and confirmed receipts across a database reopen", async () => {
+      await question("qitem-call-restart-a", 0);
+      await question("qitem-call-restart-b", 1);
+      await lateAnswer("qitem-call-restart-a");
+      const a = await next();
+      expect((await next("call-one", [answerId(a)])).structuredContent).toMatchObject({ outcome: "waiting" });
+      await client.close();
+      await mcp.close();
+      await stopDaemon();
+      db.close();
+      db = createDb(dbPath);
+      migrate(db, ALL_MIGRATIONS);
+      bus = new EventBus(db);
+      repo = makeRepo();
+      daemon = await startDaemon(0);
+      daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
+      mcp = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile: path.join(home, "tokens.json") });
+      client = new Client({ name: "resumed-wait-fixture", version: "1" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(mcp.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      await lateAnswer("qitem-call-restart-b");
+      expect((await next()).structuredContent).toMatchObject({ outcome: "answer", item: { qitemId: "qitem-call-restart-b" } });
+      expect(await gatewayNotices()).toEqual([]);
+    });
+
+    it("keeps a non-opted-in question readable without promising a follow-up", async () => {
+      await question("qitem-call-no-late", 0, "call-one", false);
+      expect((await next("call-one", [], 1)).structuredContent).toMatchObject({ outcome: "timeout", followUps: [] });
+      await lateAnswer("qitem-call-no-late");
+      expect(await gatewayNotices()).toEqual([]);
+      expect((await show("qitem-call-no-late")).structuredContent).toMatchObject({ item: { resolution: "The lead answer" } });
+    });
+
+    it.each(["blocked", "handed-off"] as const)("returns %s as attention rather than an answer", async state => {
+      await question("qitem-call-attention", 0);
+      if (state === "blocked") repo.update({ qitemId: "qitem-call-attention", actorSession: LEAD, state, blockedOn: "external:dependency" });
+      else await repo.handoff({ qitemId: "qitem-call-attention", fromSession: LEAD, toSession: "other@team", nudge: false });
+      const result = await next("call-one", [], 5);
+      expect(result.structuredContent).toMatchObject({ outcome: "attention", item: { state } });
+      expect(result.structuredContent).not.toHaveProperty("answerId");
+      expect(result.structuredContent).not.toHaveProperty("followUps");
+      expect(await lateStatus("qitem-call-attention")).toMatchObject({ state: "waiting" });
+      if (state === "blocked") {
+        await lateAnswer("qitem-call-attention");
+        expect((await next()).structuredContent).toMatchObject({ outcome: "answer" });
+      }
+    });
+
+    it("cancels a non-opted-in conversation without leaving a daemon wait subscription", async () => {
+      await question("qitem-call-no-late-cancel", 0, "call-one", false);
+      const subscriptions = bus.subscriberCount;
+      const controller = new AbortController();
+      const waiting = client.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one", waitSeconds: 50 } },
+        undefined, { signal: controller.signal }).catch((error: unknown) => error);
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      controller.abort();
+      await waiting;
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions);
+      await expect.poll(async () => (await next()).structuredContent?.outcome).toBe("stopped");
+      expect(await gatewayNotices()).toEqual([]);
+    });
+
+    it("stops an orderly call with a final confirmation and follows up only its unheard questions", async () => {
+      await question("qitem-call-orderly-a", 0);
+      await question("qitem-call-orderly-b", 1);
+      await lateAnswer("qitem-call-orderly-a");
+      const a = await next();
+      const ended = await client.callTool({ name: "rig_queue_show", arguments: {
+        conversationId: "call-one", stop: true, confirmedAnswerIds: [answerId(a)],
+      } });
+      expect(ended.structuredContent).toMatchObject({ outcome: "stopped", followUps: [
+        { qitemId: "qitem-call-orderly-b", followUp: "recorded" },
+      ] });
+      expect(await gatewayNotices()).toEqual([]);
+      expect(await lateStatus("qitem-call-orderly-a")).toMatchObject({ state: "waiting" });
+      await lateAnswer("qitem-call-orderly-b");
+      expect(await gatewayNotices()).toHaveLength(1);
+    });
+
+    it("does not share a named conversation between two grants for the same person and seat", async () => {
+      await question("qitem-call-private", 0);
+      const key = await addGrant(path.join(home, "tokens.json"), {
+        name: "second-person-connection", seat: LEAD, rigs: [], roots: [], workspace: false, owner: false, person: "fixture-person",
+      });
+      const second = new Client({ name: "second-connection", version: "1" });
+      try {
+        await second.connect(new StreamableHTTPClientTransport(new URL(mcp.url), { requestInit: { headers: { Authorization: `Bearer ${key}` } } }));
+        const denied = await second.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one" } });
+        expect(denied.isError).toBe(true);
+        const created = await second.callTool({ name: "rig_queue_create", arguments: {
+          qitemId: "qitem-second-connection", destination: LEAD, body: "Question", lateAnswer: true,
+          answerConversation: { id: "call-one", position: 0 },
+        } });
+        expect(created.isError).not.toBe(true);
+        await next("call-one", [], 1);
+        expect(await lateStatus("qitem-second-connection")).toMatchObject({ state: "waiting" });
+      } finally { await second.close(); }
+    });
+
+    it("records every eligible stop after a failed conversation read and keeps the read error", async () => {
+      await question("qitem-call-read-error", 0);
+      interceptDaemon = async request => new URL(request.url).pathname.endsWith("/read")
+        ? Response.json({ error: "fixture_read_failed" }, { status: 503 }) : undefined;
+      expect(await next("call-one", [], 5)).toMatchObject({ isError: true, structuredContent: {
+        code: "fixture_read_failed", followUps: [{ qitemId: "qitem-call-read-error", followUp: "recorded" }],
+      } });
+      expect(await lateStatus("qitem-call-read-error")).toMatchObject({ state: "waiting-for-answer" });
+    });
+
+    it("reports an unconfirmed stop instead of promising follow-ups when the stop write fails", async () => {
+      await question("qitem-call-error", 0);
+      interceptDaemon = async request => new URL(request.url).pathname.endsWith("/stop")
+        ? new Response(null, { status: 503 }) : undefined;
+      expect((await next("call-one", [], 1)).structuredContent).toMatchObject({ outcome: "timeout", followUp: "unconfirmed" });
+      const ended = await client.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one", stop: true } });
+      expect(ended).toMatchObject({ isError: true, structuredContent: { code: "answer_conversation_stop_unconfirmed", followUp: "unconfirmed" } });
+      expect(ended.structuredContent?.outcome).not.toBe("stopped");
+    });
+  });
 
   it.each(["blocked", "handed-off"] as const)("records a normal %s wait return without an answer", async state => {
     const id = `qitem-late-return-${state}`;
