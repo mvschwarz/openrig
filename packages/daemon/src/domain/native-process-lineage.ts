@@ -34,7 +34,7 @@ export interface NativeProcessRow {
 
 export type NativeRuntime = "claude-code" | "codex";
 
-function tokens(command: string): string[] {
+function tokens(command: string, limit = Infinity): string[] {
   // ps flattens argv: inline settings JSON retains its string delimiters.
   // A quote inside a name or filename is literal, not a shell span delimiter.
   // A `--settings` or `--mcp-config` JSON value keeps the spaces between its members too, as in
@@ -69,6 +69,7 @@ function tokens(command: string): string[] {
       depth -= 1;
     } else if (/\s/.test(char) && depth === 0) {
       append(index);
+      if (result.length >= limit) return result;
       start = index + 1;
     }
   }
@@ -76,6 +77,11 @@ function tokens(command: string): string[] {
   // promote text inside settings into apparent top-level identity options.
   append(command.length);
   return result;
+}
+
+function firstToken(command: string): string {
+  // Executable checks do not need to scan or allocate the rest of a process's argv.
+  return tokens(command, 1)[0] ?? "";
 }
 
 function executableName(token: string): string {
@@ -140,7 +146,7 @@ function nixWrappedClaudeExecutable(path: string, selectedExecutable?: string): 
 }
 
 function claudeProcess(row: NativeProcessRow, selectedExecutable?: string): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   if (!claudeExecutable(argv0, selectedExecutable)) return false;
   const osName = row.executableName ?? "";
   if (executableName(osName) === executableName(argv0)) return true;
@@ -154,7 +160,7 @@ function claudeProcess(row: NativeProcessRow, selectedExecutable?: string): bool
 }
 
 function needsClaudeExecutablePath(row: NativeProcessRow): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   const osName = row.executableName ?? "";
   return claudeExecutable(argv0)
     && executableName(osName) !== executableName(argv0)
@@ -173,14 +179,14 @@ function claudeProcessAfterScript(row: NativeProcessRow): boolean {
   // The OS name is the file's own name, or `claude`, which the native installer's versioned binary sets for itself when
   // a launcher execs it through its `claude` symlink (#2341).
   const osName = executableName(row.executableName ?? "");
-  return claudeExecutable(tokens(row.command)[0] ?? "") && claudeExecutable(path)
+  return claudeExecutable(firstToken(row.command)) && claudeExecutable(path)
     && (executableName(path) === osName || osName === "claude");
 }
 
 // The rows whose OS path the script rule reads: a foreground process whose argv[0] is a path named `claude` and
 // whose OS name is `claude`. A bare `claude` title carries no path and keeps today's result without a read.
 function mayBeClaudeAfterScript(row: NativeProcessRow): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   return argv0.startsWith("/") && executableName(argv0) === "claude" && executableName(row.executableName ?? "") === "claude"
     && row.pgid !== undefined && row.pgid > 0 && row.pgid === row.tpgid;
 }
@@ -637,7 +643,7 @@ export function unwitnessedClaudeRow(row: NativeProcessRow): boolean {
 function directClaudeChildren(parent: NativeProcessRow, processes: NativeProcessRow[], byPid: Map<number, NativeProcessRow>): Map<string, NativeProcessRow> {
   const children = new Map<string, NativeProcessRow>();
   if (parent.pgid === undefined) return children;
-  const isShell = (row: NativeProcessRow) => isShellForeground(executableName(tokens(row.command)[0]?.replace(/^-/, "") ?? ""));
+  const isShell = (row: NativeProcessRow) => isShellForeground(executableName(firstToken(row.command).replace(/^-/, "")));
   for (const row of processes) {
     if (row === parent || row.pgid !== parent.pgid || !witnessedClaudeRow(row)) continue;
     const identity = claudeSessionIdentity(claudeProcessArgs(row), claudeExactArgv(row) !== null);
@@ -749,10 +755,10 @@ function claudeBeneath(top: NativeProcessRow, byParent: Map<number, NativeProces
  *  package's cli.js/cli.mjs. Node's own options are not parsed, so none can hide the script. */
 function mayBeClaudeRuntime(row: NativeProcessRow): boolean {
   if (claudeProcess(row)) return true;
-  const [argv0 = "", ...args] = tokens(row.command);
+  const argv0 = firstToken(row.command);
   if (claudeExecutable(argv0)) return true;
   return executableName(argv0) === "node"
-    && args.some(arg => claudeExecutable(arg) || /\/@anthropic-ai\/claude-code\/cli\.m?js$/.test(arg));
+    && tokens(row.command).slice(1).some(arg => claudeExecutable(arg) || /\/@anthropic-ai\/claude-code\/cli\.m?js$/.test(arg));
 }
 
 /** The same OS observation serves menu input, restore proof and periodic identity.
@@ -773,7 +779,7 @@ export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: 
   // argv[0] isn't already the file; an exact launch is proved without it, and a helper timeout can't change its
   // fingerprint. Every other listing skips that read (on macOS it starts a helper process).
   const candidates = rows.filter(row => needsClaudeExecutablePath(row) || (mayBeClaudeAfterScript(row) && (options.claudeLaunchPaths === true
-    || (!!options.frozenExecutable && tokens(row.command)[0] !== options.frozenExecutable))));
+    || (!!options.frozenExecutable && firstToken(row.command) !== options.frozenExecutable))));
   if (candidates.length > 0) {
     const paths = await readNativeExecutablePaths(candidates.map(row => row.pid));
     for (const row of candidates) row.executablePath = paths.get(row.pid);
@@ -849,7 +855,7 @@ function runsFrozenScript(row: NativeProcessRow, selectedExecutable: string): bo
 
 /** A process whose argv[0] is an absolute path named `claude` and whose OS executable path is exactly the frozen file. */
 function runsFrozenFile(row: NativeProcessRow, selectedExecutable: string): boolean {
-  const argv0 = tokens(row.command)[0] ?? "";
+  const argv0 = firstToken(row.command);
   const path = row.executablePath;
   return !!path && path === selectedExecutable && path.startsWith("/") && !path.split("/").some(part => part === "." || part === "..")
     && argv0.startsWith("/") && executableName(argv0) === "claude";
