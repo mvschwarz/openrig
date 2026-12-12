@@ -41,7 +41,9 @@ export function windowsScopedLaunch(shell: string, command: string, selected: Re
   }
   const paneKeys = ["TMUX", "TMUX_PANE", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "SHELL", "PSMUX_SESSION", "PSMUX_SOCKET_NAME", "PSMUX_TARGET_SESSION", "PSMUX_SOCKET_PATH", "PSMUX_DATA_DIR"];
   for (const key of paneKeys) env.delete(key);
-  const prefix = `$ErrorActionPreference='Stop'\n$p=New-Object Diagnostics.ProcessStartInfo\n$p.UseShellExecute=$false\n$p.FileName=${q(executable)}\n$p.Arguments=${q(args)}\n$p.WorkingDirectory=(Get-Location).ProviderPath\n${inheritEnvironment ? "" : "$p.EnvironmentVariables.Clear()\n"}`;
+  // The directory psmux started this bootstrap in is the process's own. Windows PowerShell 5.1 reads a start directory
+  // that contains [ or ] as a wildcard pattern, so Get-Location reports its install directory instead of that folder.
+  const prefix = `$ErrorActionPreference='Stop'\n$p=New-Object Diagnostics.ProcessStartInfo\n$p.UseShellExecute=$false\n$p.FileName=${q(executable)}\n$p.Arguments=${q(args)}\n$p.WorkingDirectory=[Environment]::CurrentDirectory\n${inheritEnvironment ? "" : "$p.EnvironmentVariables.Clear()\n"}`;
   const inherited = (keys: string[]) => keys.map(key => `$v=[Environment]::GetEnvironmentVariable(${q(key)},'Process'); if ($null -ne $v) {$p.EnvironmentVariables[${q(key)}]=$v}\n`).join("");
   const suffix = inherited(paneKeys)
     + (recoveryKey ? `foreach($k in @($p.EnvironmentVariables.Keys)){if($k -match '^OPENRIG_LAUNCH_RECOVERY_[A-Fa-f0-9]{32}$'){$p.EnvironmentVariables.Remove($k)}}\n` : "")
