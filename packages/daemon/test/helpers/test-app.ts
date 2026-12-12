@@ -90,6 +90,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "087_seat_delivery_guard.sql": "extends outbox_entries (027 is excluded); delivery-guard suites use ALL_MIGRATIONS. Revisit if a core-fixture consumer uses retained delivery.",
   "100_typing_guard_modes.sql": "extends outbox_entries and its typing guard (027 and 087 are excluded); guard-mode and retry suites use ALL_MIGRATIONS.",
   "148_outbox_dispatched_index.sql": "indexes outbox_entries (027 is excluded); outbox suites migrate it inline.",
+  "226_outbox_owed_held_sender_notice_index.sql": "indexes outbox_entries' owed held-sender notices (027 is excluded); the owed-notice read falls back to the same unindexed query without it, and its plan test migrates ALL_MIGRATIONS.",
   "203_outbox_runner_receipts_index.sql": "indexes outbox_entries' runner receipts (027 and 100 are excluded); runner and outbox suites migrate ALL_MIGRATIONS.",
   "089_classification_identity_provenance.sql": "extends project_classifications (028 is excluded); classifier fixtures migrate it inline.",
   "129_stream_dispositions.sql": "companion of project_classifications (028 is excluded); stream-disposition suites migrate it inline.",

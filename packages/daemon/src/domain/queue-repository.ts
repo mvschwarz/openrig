@@ -171,6 +171,21 @@ export function humanAnswerId(askId: string, episodeKey?: string): string {
 }
 
 /** A row's nudge result when its wake couldn't be staged: the row stands, and its wake is owed. */
+/** Owed held-sender notices: byte-identical to idx_outbox_entries_owed_held_sender_notice's WHERE (migration 226), so the
+ *  wake ladder's per-tick read uses that partial index instead of every pending and failed outbox entry. 19 is the length
+ *  of HELD_SENDER_NOTICE_PREFIX (a test pins both). */
+export const OWED_HELD_SENDER_NOTICE_ROWS = "substr(outbox_id, 1, 19) = 'held-sender-notice-' AND delivery_state IN ('pending','failed')";
+const OWED_HELD_SENDER_NOTICE_INDEX = "idx_outbox_entries_owed_held_sender_notice";
+const owedHeldSenderNoticesSql = (from: string) => `SELECT rowid, outbox_id, destination_session, audit_pointer, delivery_state, ts_dispatched
+    FROM ${from}
+   WHERE ${OWED_HELD_SENDER_NOTICE_ROWS}
+     AND (? IS NULL OR ts_dispatched > ? OR (ts_dispatched = ? AND rowid > ?))
+   ORDER BY ts_dispatched, rowid LIMIT ?`;
+/** A page of owed held-sender notices after a (ts_dispatched, rowid) cursor, oldest first. Left to choose, SQLite picks the
+ *  delivery-state index over the partial one, so INDEXED BY holds it there. */
+export const OWED_HELD_SENDER_NOTICES_SQL = owedHeldSenderNoticesSql(`outbox_entries INDEXED BY ${OWED_HELD_SENDER_NOTICE_INDEX}`);
+/** The same page on a database migrated without 226 (a fixture that builds the outbox inline): same rows, unindexed. */
+const OWED_HELD_SENDER_NOTICES_UNINDEXED_SQL = owedHeldSenderNoticesSql("outbox_entries");
 const WAKE_NOT_RETAINED = "failed:wake not retained: ";
 
 export const QUEUE_STATES = [
@@ -1714,6 +1729,8 @@ export class QueueRepository {
   private readonly validateRig: (sessionRef: string) => boolean;
   private readonly canRecordDestination: (sessionRef: string) => boolean;
   private readonly hasLateAnswers: boolean;
+  /** Whether migration 226's owed held-sender notice index exists here; read once, on the first owed-notice page. */
+  private owedHeldNoticeIndexed: boolean | undefined;
   private transport: QueueNudgeTransport | undefined;
   /** W1 (transactional closure): the durable wake-intent store. A terminal act
    *  (handoff / handoff-and-complete) stages an outbox intent row INSIDE its
@@ -3529,11 +3546,10 @@ export class QueueRepository {
     if (!this.outbox) return [];
     // A page starts after `after` in the same order, so a caller can go past entries it can't act on yet.
     const ts = after?.ts ?? null;
-    return (this.db.prepare(`SELECT rowid, outbox_id, destination_session, audit_pointer, delivery_state, ts_dispatched FROM outbox_entries
-      WHERE substr(outbox_id, 1, ?) = ? AND delivery_state IN ('pending','failed')
-        AND (? IS NULL OR ts_dispatched > ? OR (ts_dispatched = ? AND rowid > ?))
-      ORDER BY ts_dispatched, rowid LIMIT ?`)
-      .all(HELD_SENDER_NOTICE_PREFIX.length, HELD_SENDER_NOTICE_PREFIX, ts, ts, ts, after?.rowid ?? 0, limit) as Array<{ rowid: number;
+    this.owedHeldNoticeIndexed ??= !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?")
+      .get(OWED_HELD_SENDER_NOTICE_INDEX);
+    return (this.db.prepare(this.owedHeldNoticeIndexed ? OWED_HELD_SENDER_NOTICES_SQL : OWED_HELD_SENDER_NOTICES_UNINDEXED_SQL)
+      .all(ts, ts, ts, after?.rowid ?? 0, limit) as Array<{ rowid: number;
         outbox_id: string; destination_session: string; audit_pointer: string | null; delivery_state: "pending" | "failed"; ts_dispatched: string }>)
       .map((row) => ({ outboxId: row.outbox_id, sender: row.destination_session, qitemId: row.audit_pointer, state: row.delivery_state,
         cursor: { ts: row.ts_dispatched, rowid: row.rowid } }));
