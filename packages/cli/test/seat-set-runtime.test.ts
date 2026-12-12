@@ -197,6 +197,15 @@ describe("rig seat set-runtime", () => {
     expect(json.exitCode).toBe(1);
   });
 
+  it("prints the adapter fallback warning when successor readiness fails", async () => {
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    const refusal = { ok: false, code: "runtime_switch_failed", message: "Successor readiness failed.", warnings: [warning] };
+    const { errors, exitCode } = await run({ status: 409, data: refusal },
+      ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Select account"]);
+    expect(errors.filter(line => line === "Warning: " + warning)).toEqual(["Warning: " + warning]);
+    expect(exitCode).toBe(1);
+  });
+
   it("a switch that didn't happen says why and what's unchanged, and exits 1", async () => {
     const refusal = { ok: false, code: "runtime_switch_failed", committed: false,
       message: "The claude-code successor didn't confirm the handover within 180 s, so it isn't shown able to carry on.",

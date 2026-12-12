@@ -69,6 +69,25 @@ describe("SuccessorSessionLauncher", () => {
     });
   }
 
+  it.each(["ordinary", "staged"].flatMap(path => ["ready", "not-ready", "throws"].map(readiness => ({ path, readiness }))))(
+    "keeps the adapter fallback warning ($path, $readiness)", async ({ path, readiness }) => {
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
+    const earlier = "Earlier launch preparation notice";
+    respawnPane.mockResolvedValue({ ok: true, warnings: [earlier] });
+    createSession.mockResolvedValue({ ok: true, warnings: ["Staging session notice"] });
+    const node = { id: "n", runtime: "claude-code", cwd: "/w" };
+    const result = path === "ordinary"
+      ? await launcher().createSuccessor({ node, departingSessionName: "a@r" })
+      : await launcher().stageSuccessor({ node, canonicalSession: "a@r", stagingSession: "openrig-switch-1",
+        occupantGeneration: "gen-1", onPaneCreated: () => {}, staged: { prepare: async () => [earlier] } });
+    expect(result.ok).toBe(readiness === "ready");
+    const notes = path === "ordinary" ? (result as { warnings?: string[] }).warnings : (result as { notes?: string[] }).notes;
+    expect(notes).toEqual(path === "ordinary" ? [earlier, warning] : [earlier, warning, "Staging session notice"]);
+  });
+
   it("uses the seat identity for guarded cutover when a detached binding shares the pane", async () => {
     db.exec(`INSERT INTO rigs (id,name) VALUES ('rig-1','rig');
       INSERT INTO nodes (id,rig_id,logical_id,runtime) VALUES ('live','rig-1','dev.live','codex'), ('old','rig-1','dev.old','codex');

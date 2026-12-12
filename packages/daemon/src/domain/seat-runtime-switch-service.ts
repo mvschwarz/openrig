@@ -148,6 +148,8 @@ export interface RuntimeSwitchRefusal {
   message: string;
   guidance?: string;
   switchId?: string;
+  /** Launch and preparation notices still apply if the successor never becomes ready. */
+  warnings?: string[];
   /** For a failed switch: whether it committed (it didn't, for every refusal this service returns). */
   committed?: boolean;
   /** The uncommitted successor/pane exchange still needs recovery; do not retry the switch. */
@@ -560,6 +562,7 @@ export class SeatRuntimeSwitchService {
     let successorPane: string | null = null;
     let activityGrantId: string | undefined;
     let stagedLimits: import("../adapters/tmux.js").SeatProcessLimitsNotice | undefined;
+    const warnings = [...ctx.plan.warnings];
     const abandon = async (why: string): Promise<RuntimeSwitchRefusal> => {
       if (activityGrantId) new ActivityGrantStore(db).revoke({ grantId: activityGrantId }, "cutover_abandoned");
       const retired = await this.retireStaging(row.staging_session, node.id, "Uncommitted successor", target);
@@ -569,7 +572,7 @@ export class SeatRuntimeSwitchService {
       if (this.deps.queueRepo) withdrawStagedSuccessorAsks(db, this.deps.queueRepo, node.id, successorGeneration, `Moving ${ctx.seatRef} to ${target} (switch ${id}) stopped: ${why}`);
       tmux.finishLaunchBinding(row.staging_session);
       return { ...failed(`${why}${retired.ok ? "" : ` The staged successor couldn't be retired (${retired.message}); recover with rig seat set-runtime ${ctx.seatRef} --recover.`}`, retired.ok ? undefined : `Recovery is pending for ${ctx.seatRef}. Run rig seat set-runtime ${ctx.seatRef} --recover.`), switchId: id, ...(!retired.ok ? { recoveryPending: true } : {}),
-        ...(stagedLimits ? { processLimits: stagedLimits } : {}) };
+        ...(stagedLimits ? { processLimits: stagedLimits } : {}), ...(warnings.length ? { warnings } : {}) };
     };
 
     // 1. The successor, on the target runtime, beside the predecessor.
@@ -646,12 +649,12 @@ export class SeatRuntimeSwitchService {
         firstInputText: handover },
     });
     stagedLimits = launch.processLimits;
+    warnings.push(...(launch.notes ?? []));
     if (!launch.ok) {
       const attention = launch.code === "successor_attention_required" ? " It is waiting at a login, trust or approval prompt." : "";
       return abandon(`The ${target} successor didn't start: ${launch.message}.${attention}`);
     }
     activityGrantId = launch.activityGrantId;
-    const warnings = [...ctx.plan.warnings, ...(launch.notes ?? [])];
     const processLimits = launch.processLimits;
 
     // 2. The handover. A first_input harness was given it at launch (#4719); any other successor has it typed in.

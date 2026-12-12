@@ -1142,6 +1142,7 @@ export class SeatHandoverService {
         return check?.warnings ?? [];
       } },
     });
+    warnings.push(...(launch.notes ?? []));
     if (!launch.ok) {
       const retired = stagingPane ? await this.successorLauncher.retireStagedClaudePane(stagingSession, stagingPane) : null;
       return { ...fail(launch.message, retired?.ok === false ? `${unchanged} Check staging session "${stagingSession}": ${retired.message}` : unchanged),
@@ -1224,7 +1225,7 @@ export class SeatHandoverService {
         contextDelivered: false, departingProcess: "not-touched", launchToken: token, occupantGeneration: generation,
         appliedLaunch: launch.appliedLaunch ?? null, sourceOutcome,
         launchAdditionNotes: input.launchAdditionNotes, startedWithoutRequired: input.startedWithoutRequired,
-        launchWarnings: [...warnings, ...(launch.notes ?? [])],
+        launchWarnings: warnings,
         processLimits: launch.processLimits, cleanup: null,
         beforeCommit: async () => {
           const ready = await launch.recheckReady?.();

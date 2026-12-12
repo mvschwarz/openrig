@@ -1168,6 +1168,22 @@ profiles:
     expect(store.read(nodeId)).toMatchObject({ mode: "auto", actor: "openrig", reason: "Native Auto default for a new Claude team." });
   });
 
+  it.each(["ready", "not-ready", "throws"])("an account switch keeps the adapter fallback warning (%s)", async readiness => {
+    const targetHome = path.join(home, "claude-auto-next"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).recordNewTeamDefault(nodeId);
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    const claude = adapter("claude-code");
+    vi.mocked(claude.launchHarness).mockResolvedValue({ ok: true, resumeToken: "11111111-2222-4333-8444-555555555555", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
+    const svc = service({ runtimeAdapters: { "claude-code": claude }, readinessTimeoutMs: 50 });
+    if (readiness === "ready") successorConfirms(svc);
+    const result = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", accountHome: targetHome });
+    expect(result.ok).toBe(readiness === "ready");
+    expect((result as { warnings?: string[] }).warnings?.filter(note => note === warning)).toEqual([warning]);
+  });
+
   it("a switch to Claude Code with an explicit Manual mode allows the successor's own steps too", async () => {
     const claude = adapter("claude-code");
     const svc = service({ runtimeAdapters: { codex: adapter("codex"), "claude-code": claude } });

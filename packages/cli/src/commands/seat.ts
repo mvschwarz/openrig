@@ -1984,6 +1984,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       if (res.status >= 400) {
         printSeatError(res.data as unknown as SeatStatusError, `Runtime switch failed (HTTP ${res.status})`);
+        for (const warning of (res.data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
         process.exitCode = res.status >= 500 ? 2 : 1;
         return;
       }

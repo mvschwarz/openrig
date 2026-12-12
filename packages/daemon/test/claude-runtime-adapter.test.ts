@@ -133,6 +133,19 @@ describe("automatic new-team Auto availability", () => {
     expect(command.mock.calls[0]![0]).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
     expect(result.warnings?.join(" ") ?? "").not.toContain("Auto default unavailable");
   });
+  it("does not put a POSIX folder guard around a Windows restart fallback", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const command = vi.fn(async () => "WINDOWS_RENDERED_LAUNCH");
+      const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(),
+        seatLaunchEnvironment: { command } as unknown as SeatLaunchEnvironment });
+      const result = await adapter.buildRestartCommand({ ...makeBinding("C:\\work"), permissionMode: "auto", automaticPermissionFallback: fallback },
+        { resumeToken: "11111111-2222-4333-8444-555555555555", executable: "claude", args: [], configDir: null });
+      expect(result).toMatchObject({ ok: true, command: "WINDOWS_RENDERED_LAUNCH", posix: false });
+      expect(command).toHaveBeenCalledTimes(1);
+    } finally { Object.defineProperty(process, "platform", platform); }
+  });
   it.each([true, false].flatMap(hasCwd => ["plain", "token", "account", "account-token-wrapper", "fish", "no-envelope"].map(prefix => ({ hasCwd, prefix }))))(
     "rebuilds a restart with the prior mode, restore reads and cwd ($hasCwd, $prefix)", async ({ hasCwd, prefix }) => {
     const tmux = mockTmux();

@@ -841,7 +841,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (opts.configDir != null && !configPrefix) warnings.push("This launch cannot privately apply the running Claude's config selector; ordinary pane selection is used.");
     // Guard the complete envelope: assignments must reach exec, not cd, and a missing cwd must stop its setup steps too.
     // The guard exits only the staged subshell, including when the pane itself is fish.
-    const guardedCwd = fellBack && !!binding.cwd;
+    const guardedCwd = fellBack && !!binding.cwd && process.platform !== "win32";
     const inWorkingDirectory = (command: string) => guardedCwd ? `cd ${shellQuote(binding.cwd)} || exit\n${command}` : command;
     const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
     if (!this.seatLaunchEnvironment) return { ok: true, command: inWorkingDirectory(core), core: inWorkingDirectory(core), posix: guardedCwd, warnings, ...launchResult() };

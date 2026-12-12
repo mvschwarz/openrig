@@ -2501,16 +2501,20 @@ describe("SeatHandoverService", () => {
     expect(await noReason.json()).toMatchObject({ ok: false, code: "missing_reason" });
   });
 
-  it("carries the automatic Auto fallback through a fresh Claude handover", async () => {
+  it.each(["ready", "not-ready", "throws"])("carries the automatic Auto fallback through a fresh Claude handover (%s)", async readiness => {
     const { node } = seedSeat({ runtime: "claude-code" });
     new NativePermissionStore(db).recordNewTeamDefault(node.id);
     capturePaneScreen.mockResolvedValue("Claude Code v2.1.303\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
-    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id" });
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
     const claudeService = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
       tmuxAdapter: tmux(), runtimeAdapters: { "claude-code": { runtime: "claude-code", launchHarness, checkReady } as unknown as RuntimeAdapter },
       predecessorRecapResolver: resolvePredecessorRecap as never, readinessTimeoutMs: 50, sleep: async () => {} });
     const result = await claudeService.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh", operator: "orch-lead@seat-rig" });
-    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    expect(result, JSON.stringify(result)).toMatchObject(readiness === "ready"
+      ? { ok: true, result: { warnings: [warning] } } : { ok: false, warnings: [warning] });
     expect(launchHarness.mock.calls[0]![0]).toMatchObject({ permissionMode: "auto",
       automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } });
     expect(new NativePermissionStore(db).read(node.id)).toMatchObject({ actor: "openrig" });
