@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
-import { STATEMENT_CACHE_MAX, withStatementCache } from "../src/db/statement-cache.js";
+import { STATEMENT_CACHE_MAX, attachesDatabase, withStatementCache } from "../src/db/statement-cache.js";
 
 // Each SQL text is compiled once per connection; a handle never sees another handle's mode, parameters or iteration.
 describe("statement cache", () => {
@@ -225,20 +225,58 @@ describe("statement cache", () => {
   it("lets a mode or parameters be set after a drop or close, and fails at the run, as the driver does", () => {
     const { db } = open();
     db.exec("CREATE TABLE soon_gone (n)");
-    const sql = "SELECT n FROM soon_gone WHERE n = ?";
-    const handles = [db.prepare(sql), db.prepare(sql), db.prepare(sql)];
-    const raw = Object.getPrototypeOf(db).prepare.call(db, sql) as Database.Statement;
+    const plucked = db.prepare("SELECT n FROM soon_gone WHERE n = ?");
+    const bound = db.prepare("SELECT n AS b FROM soon_gone WHERE n = ?");
+    const expanded = db.prepare("SELECT n AS e FROM soon_gone WHERE n = ?");
+    const raw = Object.getPrototypeOf(db).prepare.call(db, "SELECT n AS r FROM soon_gone WHERE n = ?") as Database.Statement;
     db.exec("DROP TABLE soon_gone");
     expect(() => raw.pluck()).not.toThrow();
-    expect(() => handles[0]!.pluck()).not.toThrow();
-    expect(() => handles[1]!.bind(1)).not.toThrow();
-    expect(() => handles[0]!.get(1)).toThrow(/no such table: soon_gone/);
-    expect(() => handles[1]!.get()).toThrow(/no such table: soon_gone/);
+    expect(() => plucked.pluck()).not.toThrow();
+    expect(() => bound.bind(1)).not.toThrow();
+    expect(() => plucked.get(1)).toThrow(/no such table: soon_gone/);
+    expect(() => bound.get()).toThrow(/no such table: soon_gone/);
     expect(() => raw.get(1)).toThrow(/no such table: soon_gone/);
     dbs.splice(dbs.indexOf(db), 1);
     db.close();
-    expect(() => handles[2]!.expand()).not.toThrow();
-    expect(() => handles[2]!.get(1)).toThrow(/not open/);
+    expect(() => expanded.expand()).not.toThrow();
+    expect(() => expanded.get(1)).toThrow(/not open/);
+  });
+
+  it("binds the values given at bind(), checks them there, and reports a setter's error at the setter", () => {
+    const { db } = open();
+    db.exec("CREATE TABLE later (n)");
+    const sql = "SELECT ? AS n FROM later";
+    const statement = db.prepare(sql);
+    const named = db.prepare("SELECT $v AS n FROM later");
+    db.exec("DROP TABLE later");
+    const values = [1];
+    statement.bind(values);
+    values[0] = 2;
+    const params = { v: 1 };
+    // A second handle of a text whose statement is already taken can't be compiled now: see the next test.
+    db.exec("CREATE TABLE later (n); INSERT INTO later VALUES (0)");
+    named.bind(params);
+    params.v = 2;
+    expect(statement.get()).toEqual({ n: 1 });
+    expect(named.get()).toEqual({ n: 1 });
+    // The driver's setter-time checks: too many values, binding twice, a mode for a statement that returns no data.
+    expect(() => db.prepare("SELECT ? AS n").bind(1, 2)).toThrow(RangeError);
+    const once = db.prepare("SELECT ? AS n").bind(1);
+    expect(() => once.bind(1)).toThrow(/only be invoked once/);
+    expect(() => db.prepare("DELETE FROM later").pluck()).toThrow(/only for statements that return data/);
+  });
+
+  it("keeps one limit: only the first handle of a text configured after it stops compiling takes the prepared statement", () => {
+    const { db } = open();
+    db.exec("CREATE TABLE gone_twice (n)");
+    const sql = "SELECT n FROM gone_twice";
+    const first = db.prepare(sql);
+    const second = db.prepare(sql);
+    db.exec("DROP TABLE gone_twice");
+    expect(() => first.pluck()).not.toThrow();
+    // The driver's second statement would take the mode and fail at the run; here the compile error comes at the setter.
+    expect(() => second.pluck()).toThrow(/no such table: gone_twice/);
+    expect(() => first.get()).toThrow(/no such table: gone_twice/);
   });
 
   it("stops reusing statements once a database is attached, since the cookies cover only main and temp", () => {
@@ -251,6 +289,39 @@ describe("statement cache", () => {
     db.prepare("SELECT v FROM t");
     db.prepare("SELECT v FROM t");
     expect(compiles()).toBe(before + 2);
+  });
+
+  it("sees an ATTACH behind comments, and takes no ATTACH from a name or a string", () => {
+    expect(attachesDatabase("/* note */ ATTACH ':memory:' AS aux")).toBe(true);
+    expect(attachesDatabase("-- note\nattach ':memory:' AS aux")).toBe(true);
+    expect(attachesDatabase("SELECT 1; /* a */ -- b\n  ATTACH ':memory:' AS aux")).toBe(true);
+    expect(attachesDatabase("SELECT attachment_type FROM bindings")).toBe(false);
+    expect(attachesDatabase("SELECT 'x; attach' AS s, \"attach\" FROM t")).toBe(false);
+    expect(attachesDatabase("SELECT '--'; ATTACH ':memory:' AS aux")).toBe(true);
+    const { db } = open();
+    db.prepare("/* aux */ ATTACH ':memory:' AS aux").run();
+    db.exec("CREATE TABLE aux.y (n)");
+    expect(db.prepare("SELECT n FROM aux.y").all()).toEqual([]);
+    db.exec("DROP TABLE aux.y");
+    expect(() => db.prepare("SELECT n FROM aux.y")).toThrow(/no such table: aux.y/);
+  });
+
+  it("ends a failed iteration's hold, so a sibling's iteration doesn't make it read busy", () => {
+    const { db } = open();
+    db.function("fail_on", (id: number) => { if (id === 2) throw new Error("step failed"); return id; });
+    const sql = "SELECT fail_on(id) AS x FROM t ORDER BY id";
+    // Both handles run the one shared statement: the sibling was prepared before the failure dropped it from the cache.
+    const handleA = db.prepare(sql);
+    const handleB = db.prepare(sql);
+    const iterA = handleA.iterate();
+    iterA.next();
+    expect(() => iterA.next()).toThrow(/step failed/);
+    expect(handleA.busy).toBe(false);
+    const iterB = handleB.iterate();
+    iterB.next();
+    expect(handleA.busy).toBe(false);
+    expect(handleB.busy).toBe(true);
+    iterB.return!();
   });
 
   it("keeps at most STATEMENT_CACHE_MAX texts", () => {
