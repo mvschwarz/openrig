@@ -40,4 +40,9 @@ it("reads back each machine's configured seats, and that only this daemon's rela
   expect(byId("other")).not.toHaveProperty("typingOff");
   expect(byId("other")).not.toHaveProperty("typing_off");
   expect(byId("laptop").typingOff).toMatchObject({ seats: ["lead-desk@team"], enforcedBy: "this-relay" });
+  // A machine called at its address is called directly by this machine's CLI; one that dials in is reached through this daemon,
+  // so the CLI's --host verbs are relayed and the choice covers them.
+  expect(byId("primary").typingOff.detail).toContain("anything that calls its daemon directly (including rig send --host");
+  expect(byId("laptop").typingOff.detail).toContain("including rig send --host, rig broadcast --host and MCP rig_send with a host from this machine, since a machine that dials in is reached through this daemon");
+  expect(byId("laptop").typingOff.detail).toContain("That machine isn't told and doesn't enforce it");
 });

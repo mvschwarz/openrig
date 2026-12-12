@@ -8,7 +8,7 @@ import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
 import { getSelfHostId } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHostEntry } from "./hosts-registry-reader.js";
 import { remoteJsonRequest, requestNeverConnected } from "./remote-daemon-http.js";
-import { listsSeat, seatNamesOn, seatOn, TYPING_OFF_DETAIL } from "./typing-off.js";
+import { broadcastTypingOff, sendIsTypingOff, typingOffSendRefusal, withLeftOut, type BroadcastTarget } from "./typing-off.js";
 
 /** A send's deadline, as `rig send --host` bounds its own (plus any wait for the seat to go idle). */
 export const REMOTE_SEND_TIMEOUT_MS = 60_000;
@@ -73,13 +73,9 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
   const target = talkHost(input.host, deps);
   if (!target.ok) return target.reply;
   // typing_off: a seat on this entry's list gets no direct typing from this relay, whatever the send's form. Nothing is
-  // sent, and the text isn't echoed. Queue work and actions on work items are other routes, and still pass. The choice follows
-  // the seat: when the list names any seat and not this spelling, that machine is asked which other names it knows this seat
-  // by, since its transport delivers to the seat under each.
-  if (target.host.typing_off?.length && (listsSeat(target.host, input.session)
-    || listsSeat(target.host, input.session, await seatNamesOn(target.host, input.session, deps)))) {
-    return { status: 403, body: { ok: false, host: input.host, session: input.session, sent: false, outcome: "refused",
-      error: "protected_target", detail: TYPING_OFF_DETAIL } };
+  // sent, and the text isn't echoed. Queue work and actions on work items are other routes, and still pass.
+  if (await sendIsTypingOff(target.host, input.session, deps)) {
+    return { status: 403, body: typingOffSendRefusal(input.host, input.session) };
   }
   const self = (deps.selfHostId ?? getSelfHostId)();
   // Host identity is added at this forwarding boundary, as the CLI adds it (send.ts runHttpHostSend).
@@ -165,7 +161,7 @@ export const UNKNOWN_SENDER_RELAYED_NOTICE =
 export interface RemoteBroadcastInput {
   host: string;
   /** The broadcast's target as this daemon's route reads it: named seats, or a rig, pod or every seat on that machine. */
-  target: { sessions: string[] } | { pod: string; rig?: string } | { rig: string } | { global: true };
+  target: BroadcastTarget;
   text: string;
   /** This daemon's transport-derived sender (the X-OpenRig-Session header), never a body claim; null when unsigned. */
   sender: string | null;
@@ -195,52 +191,11 @@ export interface RemoteBroadcastInput {
 export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: TalkDeps = {}): Promise<TalkReply> {
   const target = talkHost(input.host, deps);
   if (!target.ok) return target.reply;
-  const listed = target.host.typing_off ?? [];
-  const spec = input.target;
   const base = { host: input.host };
-
-  let forward: Record<string, unknown>;
-  const leftOut: Array<Record<string, unknown>> = [];
-  if ("sessions" in spec) {
-    // As for a relayed send, the choice follows the seat: a name that isn't listed is looked up on that machine for the seat's
-    // other names, and not knowing refuses nothing.
-    const off = await Promise.all(spec.sessions.map(async (s) => listed.length > 0
-      && (listsSeat(target.host, s) || listsSeat(target.host, s, await seatNamesOn(target.host, s, deps)))));
-    const sessions = spec.sessions.filter((s, i) => { if (off[i]) leftOut.push(
-      { ok: false, sessionName: s.trim(), sent: false, inputPhase: "not_reached", reason: "protected_target", error: TYPING_OFF_DETAIL }); return !off[i]; });
-    if (sessions.length === 0) {
-      return { status: 200, body: { ...base, total: leftOut.length, sent: 0, failed: leftOut.length, results: leftOut } };
-    }
-    forward = { sessions };
-  } else {
-    // A whole-machine broadcast can reach every listed seat. A rig or pod broadcast reaches a listed seat in that rig or pod as
-    // that machine's own seat status places it: a listed name isn't read as the seat's address just because it has an "@" (an
-    // attached terminal's name can, while its seat is in another rig). When that machine can't place it, the listed name is
-    // read as an ordinary address, pod-member@rig; a name that isn't one isn't counted, since not knowing refuses nothing.
-    // An empty rig is no rig, as that machine's pod broadcast reads it (it then searches every rig).
-    const rig = "rig" in spec && spec.rig ? spec.rig : undefined;
-    const pod = "pod" in spec ? spec.pod : undefined;
-    const inScope = async (seat: string): Promise<boolean> => {
-      const known = await seatOn(target.host, seat, deps);
-      if (known?.rig && (pod === undefined || known.pod)) {
-        return (rig === undefined || known.rig === rig) && (pod === undefined || known.pod === pod);
-      }
-      const at = seat.lastIndexOf("@");
-      if (at <= 0) return false;
-      const member = seat.slice(0, at);
-      return (rig === undefined || seat.slice(at + 1) === rig) && (pod === undefined || member === pod || member.startsWith(`${pod}-`));
-    };
-    const whole = rig === undefined && pod === undefined;
-    const counted = whole ? [] : await Promise.all(listed.map(inScope));
-    const reachable = whole ? listed : listed.filter((_, i) => counted[i]);
-    if (reachable.length > 0) {
-      const what = "pod" in spec ? `pod '${spec.pod}'${rig ? ` in rig '${rig}'` : ""}` : rig ? `rig '${rig}'` : "every seat";
-      return { status: 403, body: { ok: false, ...base, total: 0, sent: 0, failed: 0, results: [], error: "protected_target",
-        detail: `Nothing was sent to ${input.host}. Typing into ${reachable.join(", ")} is off here, and a broadcast to ${what} `
-          + `on that machine can't leave ${reachable.length === 1 ? "it" : "them"} out. Send to the other seats by name instead.` } };
-    }
-    forward = { ...spec };
-  }
+  const checked = await broadcastTypingOff(target.host, input.host, input.target, deps);
+  if (!checked.send) return { status: checked.status, body: checked.body };
+  const forward: Record<string, unknown> = { ...checked.target };
+  const leftOut = checked.leftOut;
 
   const self = (deps.selfHostId ?? getSelfHostId)();
   const origin = input.sender && self && input.sender.split("@").length === 2 ? `${input.sender}@${self}` : input.sender ?? undefined;
@@ -278,8 +233,7 @@ export async function broadcastToRemoteHost(input: RemoteBroadcastInput, deps: T
   }
   if (res.ok) {
     if (!remote || typeof remote.sent !== "number" || !Array.isArray(remote.results)) return unconfirmed("The remote did not confirm the broadcast.", res.status);
-    return { status: 200, body: { ...remote, ...base, total: Number(remote.total ?? remote.results.length) + leftOut.length,
-      failed: Number(remote.failed ?? 0) + leftOut.length, results: [...remote.results as unknown[], ...leftOut] } };
+    return { status: 200, body: { ...withLeftOut(remote as Record<string, unknown> & { results: unknown[] }, leftOut), ...base } };
   }
   // A refusal before that machine's fan-out (a 4xx) sent nothing; a server error may have come partway through it.
   if (res.kind === "http") {
