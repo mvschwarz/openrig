@@ -1257,6 +1257,42 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(check({ rigLookup: { ...lookup({ login: null, rigs: [RIG] }), recordedRig: () => null } })).toMatchObject({ status: "skipped" });
   });
 
+  // Windows has no /bin/sh and no login shell for an app to ask: the plugin's login stage runs only when its own environment
+  // sets SHELL. The row must not name `sh -l`, or run a login shell through cmd.exe, for a lookup that has no such stage.
+  describe("on Windows", () => {
+    const WIN_HOME = "C:\\Users\\sam\\.openrig-not-there";
+    const winCheck = (env: NodeJS.ProcessEnv, overrides: Partial<DoctorDeps> = {}) =>
+      runDoctorChecks(makeDeps({ platform: "win32", env: { USERPROFILE: "C:\\Users\\sam", OPENRIG_HOME: WIN_HOME, PATH: "C:\\Windows\\system32", ...env }, ...overrides }))
+        .checks.find((c) => c.name === "rig_login_shell");
+
+    it.each([
+      ["no SHELL, as in PowerShell or cmd", {}],
+      ["Git Bash's SHELL", { SHELL: "C:\\Program Files\\Git\\usr\\bin\\bash.exe" }],
+    ])("with %s, it asks no login shell and says why it checked nothing", (_label, env) => {
+      const execd: string[] = [];
+      const row = winCheck(env, { exec: (cmd: string) => { execd.push(cmd); return ""; } });
+      expect(row).toMatchObject({ status: "skipped" });
+      expect(row?.message).toContain("Windows has no login shell for an app to ask");
+      expect(row?.message).toContain("OPENRIG_RIG_BIN, then PATH, in the app's own environment");
+      expect(row?.message).not.toContain("sh -l");
+      expect(row?.message).not.toContain("bash.exe -l");
+      expect(execd.filter((cmd) => cmd.includes("-lc"))).toEqual([]);
+    });
+
+    it("OpenRig's home recording a rig is still the plugin's last place to look, so it passes", () => {
+      const row = winCheck({}, { rigLookup: { ...lookup({ login: null, rigs: [] }), recordedRig: () => ["C:\\node\\node.exe", "C:\\cli\\dist\\bin-wrapper.js"] } });
+      expect(row).toMatchObject({ status: "pass" });
+      expect(row?.message).toContain("Windows has no login shell for an app to ask, but OpenRig's home records the rig its daemon last started with");
+    });
+
+    it("an OPENRIG_RIG_BIN that runs is still honoured", () => {
+      const bin = "C:\\tools\\rig.cmd";
+      const row = winCheck({ OPENRIG_RIG_BIN: bin }, { rigLookup: lookup({ login: null, rigs: [bin] }) });
+      expect(row).toMatchObject({ status: "pass" });
+      expect(row?.message).toContain(`OPENRIG_RIG_BIN names an executable rig (${bin})`);
+    });
+  });
+
   it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(
     "a working explicit executable takes precedence even when the login path is %s", (login) => {
       const bin = "/opt/chosen rig/bin/rig";

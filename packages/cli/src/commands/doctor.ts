@@ -748,15 +748,22 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
     return { name, status: "pass",
       message: `OPENRIG_RIG_BIN names an executable rig (${configured}), selected before PATH or a login shell: an app finds it when it starts with OPENRIG_RIG_BIN in its own environment, not only in this shell. This checks the lookup, not an app itself.` };
   }
-  // An app's login shell starts from the app's own PATH, not this terminal's; a login profile usually adds to the PATH it
-  // starts with, so starting from this terminal's would find whatever this terminal finds.
-  const loginPath = lookup.loginShellPath({ env: { ...env, PATH: appStartPath(deps.platform ?? process.platform) } });
   // The plugin's last place to look, after any login shell: the rig OpenRig's daemon recorded in this home when it started.
   const recordedPass = (before: string): DoctorCheck | null => {
     const recorded = lookup.recordedRig?.({ env }) ?? null;
     return recorded ? { name, status: "pass",
       message: `${before}, but OpenRig's home records the rig its daemon last started with (${recorded.slice(1).join(" ")}, run on ${recorded[0]}), and the openrig plugin runs that one when an app such as Claude Desktop's Code tab finds rig on no PATH. This checks the lookup, not an app itself.` } : null;
   };
+  // Windows has no login shell to ask: the plugin runs one only when its own environment sets SHELL, which an app started
+  // from the Start menu or Explorer doesn't, and this terminal's SHELL (Git Bash) isn't what that app gets.
+  if ((deps.platform ?? process.platform) === "win32") {
+    const noLogin = "Windows has no login shell for an app to ask";
+    return recordedPass(noLogin)
+      ?? { name, status: "skipped", message: `${noLogin}: the openrig plugin looks rig up on OPENRIG_RIG_BIN, then PATH, in the app's own environment, and this check doesn't read that environment.` };
+  }
+  // An app's login shell starts from the app's own PATH, not this terminal's; a login profile usually adds to the PATH it
+  // starts with, so starting from this terminal's would find whatever this terminal finds.
+  const loginPath = lookup.loginShellPath({ env: { ...env, PATH: appStartPath(deps.platform ?? process.platform) } });
   if (loginPath === null) {
     return recordedPass(`Couldn't read a login shell's PATH (${shell} -l)`)
       ?? { name, status: "skipped", message: `Couldn't read a login shell's PATH (${shell} -l), so where apps find rig wasn't checked.` };
