@@ -206,6 +206,22 @@ describe("rig seat set-runtime", () => {
     expect(exitCode).toBe(1);
   });
 
+  it.each([false, true])("prints warnings while an account move waits on a person, without claiming completion (fallback=%s)", async fallback => {
+    const warnings = fallback ? ["Native Auto default unavailable; the earlier permission defaults were used."] : [];
+    const waiting = { ok: true, waiting: true, switchId: "01SW", seat: { ref: "dev.impl@my-rig" },
+      to: "claude-code", ask: { id: "ask1", askedOf: "person@external", answerBy: null },
+      message: "Waiting on a person: the successor asked a permission question (ask1).", warnings };
+    const args = ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Select account"];
+    const { logs, errors, exitCode } = await run({ status: 202, data: waiting }, args);
+    expect(logs).toEqual([waiting.message]);
+    expect(errors).toEqual(warnings.map(warning => "Warning: " + warning));
+    expect(exitCode).toBeFalsy();
+    const json = await run({ status: 202, data: waiting }, [...args, "--json"]);
+    expect(JSON.parse(json.logs.join("\n"))).toEqual(waiting);
+    expect(json.errors).toEqual([]);
+    expect(json.exitCode).toBeFalsy();
+  });
+
   it("a switch that didn't happen says why and what's unchanged, and exits 1", async () => {
     const refusal = { ok: false, code: "runtime_switch_failed", committed: false,
       message: "The claude-code successor didn't confirm the handover within 180 s, so it isn't shown able to carry on.",

@@ -140,6 +140,7 @@ export interface RuntimeSwitchWaiting {
   askedOf: string;
   answerBy: string | null;
   stagingSession: string;
+  warnings?: string[];
 }
 
 export interface RuntimeSwitchRefusal {
@@ -702,7 +703,8 @@ export class SeatRuntimeSwitchService {
         setDeadline(personWaitEnds);
         // A question first seen at or after the hour isn't announced: the switch stops at this poll, and the caller gets that.
         if (!askSeen && this.now().getTime() < personWaitEnds) {
-          try { ctx.input.onWaitingForPerson?.({ switchId: id, seat: ctx.seatRef, askId: ask.askId, askedOf: ask.askedOf, answerBy: ask.answerBy, stagingSession: row.staging_session }); }
+          try { ctx.input.onWaitingForPerson?.({ switchId: id, seat: ctx.seatRef, askId: ask.askId, askedOf: ask.askedOf, answerBy: ask.answerBy, stagingSession: row.staging_session,
+            ...(warnings.length ? { warnings: [...warnings] } : {}) }); }
           catch { /* the caller's own reply; the switch goes on */ }
         }
         askSeen = { askId: ask.askId, askedOf: ask.askedOf };
@@ -761,7 +763,7 @@ export class SeatRuntimeSwitchService {
           .run(`The commit failed (${(error as Error).message}) and the panes couldn't be exchanged back: ${back.message}`, stamp(), id);
         return { ...failed(`The commit failed (${(error as Error).message}), and the panes couldn't be put back (${back.message}).`,
           `The ${node.runtime} occupant still holds ${ctx.seatRef} by record. Recover with rig seat set-runtime ${ctx.seatRef} --recover.`), switchId: id, recoveryPending: true,
-          ...(stagedLimits ? { processLimits: stagedLimits } : {}) };
+          ...(warnings.length ? { warnings } : {}), ...(stagedLimits ? { processLimits: stagedLimits } : {}) };
       }
       return abandon(`The commit failed: ${(error as Error).message}.`);
     }

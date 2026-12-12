@@ -1998,6 +1998,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       // The successor's own permission question is waiting on a person; the switch goes on in the daemon.
       if (data["waiting"] === true) {
         console.log(String(data["message"]));
+        for (const warning of (data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
         return;
       }
       if (data["changed"] === false) {
