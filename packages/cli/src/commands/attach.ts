@@ -29,7 +29,8 @@ export function resolveAttachContext(tmuxExec?: TmuxExecFn, fileExec: TmuxFileEx
   | { attachmentType: "external_cli" }
   | { attachmentType: "tmux"; tmuxSession: string; tmuxWindow?: string; tmuxPane: string; tmuxSocketPath?: string } {
   const tmuxPane = process.env["TMUX_PANE"];
-  if (!tmuxPane) {
+  // A pane id can survive outside tmux; without TMUX it may resolve on another server.
+  if (!process.env["TMUX"] || !tmuxPane) {
     return { attachmentType: "external_cli" };
   }
 

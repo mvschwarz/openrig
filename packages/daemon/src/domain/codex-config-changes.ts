@@ -90,7 +90,9 @@ export function conversationPluginOffer(configs: string[]): string {
   return `Then, if you are Codex and this conversation uses that Codex home: ${series(configs)} ${configs.length === 1 ? "has" : "have"} `
     + `no entry for the optional openrig plugin for this conversation (${CODEX_CONVERSATION_PLUGIN_KEY}, not the team's `
     + "openrig-core@openrig), so the person hasn't chosen it or turned it down there. Unless you've already asked them in this "
-    + "conversation, ask after the changes, as its own question, whether they want it: it brings the team's questions and result "
+    + "conversation, they've told you no, or they've said not to ask about the plugin, ask after the changes, as its own question, whether they want it. "
+    + "Ask even if you expect a decline: naming it and saying you'll leave it out unless requested isn't asking. "
+    + "Keep a no, and don't repeat the offer if they said not to ask again. It brings the team's questions and result "
     + "into this conversation between turns (on a Codex whose codex queue has --resume, such as 0.171.0); without it they wait "
     + "until the person next writes. The rigs skill's writes-and-scope.md (\"When you are Codex\") says what it adds and writes. "
     + "A yes to the team's writes isn't a yes to it: their answer decides, and don't add it without one.";

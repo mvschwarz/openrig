@@ -50,19 +50,36 @@ The full rules are in step 2, "Bring seat permission prompts to the person here"
   prompt in work you handed over gets its own ask at your address (`qitem-runner-permission-…`) within seconds, even
   when you saw the prompt first: answer that ask, with
   `OPENRIG_SESSION_NAME=<address> rig seat decide-permission <ask> --option allow --relay --person-said '<their words>'`
-  (or `--option deny`) for a plain yes or no, or the plugin's `rig_seat_decide_permission`, and as its text says for
-  words or a condition. Then, unless it's still running, start the background wait again before you end your turn
+  (or `--option deny`), or the plugin's `rig_seat_decide_permission` with `relay: true` and `personSaid`.
+  Use this for a choice the person made for this prompt, including "Deny it; have it reviewed first": pass on deny
+  and all their words. Extra explanation doesn't turn their choice into yours. When you must decide whether an
+  action meets a condition, or apply their standing rule, use the same command/tool with `reason` and `personSaid`,
+  without `relay`. For example, "decide read-only git prompts" can cover `git status`: record your decision under
+  those words, not a fresh yes from them. `reason` alone doesn't record a person's own answer as a relay. Then, unless it's still running, start the background wait again before you end your turn
   (step 2), so the next prompt reaches you. Before you decide one under a standing instruction of theirs ("don't ask
   me about test runs"), read what the command touches, such as the files a test writes, and check it against what they
   asked to be asked about: if it's on that list, ask them. A relay is recorded as relayed by you, and unconfirmed,
   since OpenRig doesn't get it from them.
-  It takes their answer for as long as the prompt stays open. Don't type into the seat for it:
-  that answers it in the terminal, ends the ask, and needs their exception for a terminal command. If the reply says it
-  hasn't reached the prompt, the seat's hook stopped reading the ask: tell them, and answer that prompt in the seat like
-  one with no ask. A prompt with no ask
-  (a choice menu, a Codex seat's prompt, a seat on another machine) you answer in the seat: before sending their choice,
-  capture that seat again: if its prompt changed, don't reuse the answer. Then send exactly the choice they made for that prompt:
-  `rig send <seat>@<rig> "<key>" --dangerously-interact --reason 'task <id>: <their choice, in their words>'`, with
+  A task telling you to bring a particular question to the person still needs their answer; don't replace it with
+  a standing-rule decision. Use the ask for a standing-rule decision too, even if a capture shows no prompt:
+  it reports whether that ask is still open. If it is stale, ended or already answered, stop there; don't send keys
+  as a retry, except that an already-answered reply with `native.notReached` follows the recovery below: after a fresh
+  capture of the same prompt, only the first recorded choice may go to the terminal. Tell the person that this attempt sent no new answer and why. It takes their answer for as long as
+  the prompt stays open. Outside that recovery, don't type into the seat for it: that answers it in the terminal and ends the ask.
+  If the reply says the recorded answer hasn't reached the prompt (native.notReached), the hook hasn't read it
+  recently. That does not cancel the answer: a resumed hook can still consume it. Tell the person which answer
+  remains recorded and that delivery is unconfirmed; don't ask for a replacement as if it were canceled.
+  If you answer in the terminal after a fresh capture of that same prompt, send only the same recorded choice.
+  A different answer needs confirmation that the earlier one can no longer be consumed. Until then, don't send
+  conflicting keys or tell the person their changed choice took effect.
+  A prompt with no ask (a choice menu, a Codex seat's prompt, a seat on another machine) you answer in the seat.
+  Before sending a choice, capture that seat again: if the prompt is absent, send nothing; if it changed, don't
+  reuse the answer. Tell the person the answer wasn't sent and why.
+  For a current prompt with no ask, their explicit standing rule can authorize your own decision: read the whole
+  action and check that it fits the rule and their other limits. Record it as your decision under their quoted
+  rule, not a fresh answer from them. Otherwise bring the prompt to them.
+  Then send the key for their choice, or for your decision under that explicit rule:
+  `rig send <seat>@<rig> "<key>" --dangerously-interact --reason 'task <id>: <their choice, in their words; or your decision and their quoted standing rule>'`, with
   the goal's task ID (leave out `task <id>:` when there's no task), where `<key>` is the digit or letter that capture
   shows for their choice, never their words: the text is typed as keys, and a letter can pick a menu's shortcut. Keep
   the reason in single quotes, so the shell runs nothing in their words and the record keeps them as they wrote them;
@@ -73,15 +90,19 @@ The full rules are in step 2, "Bring seat permission prompts to the person here"
   send the key itself, written with bash or zsh quoting:
   `rig send <seat>@<rig> $'\e' --dangerously-interact --reason 'task <id>: <their choice, in their words>'`. It's sent
   once, with no Enter added. Then capture the seat and check the effect before sending anything more; never send or
-  resend an answer while its effect is unknown. Never answer a prompt on your own and record it as theirs,
-  even one that only reads: ask them, and send their answer. **An answer covers exactly the prompt it answered:** "yes,
+  resend an answer while its effect is unknown. Never record your own decision as theirs. Without an explicit
+  delegation covering this prompt, ask them, even for an action that only reads. **An answer covers exactly the prompt it answered:** "yes,
   this once" means that one prompt. Each later prompt goes back to them, even one that looks the same, only reads, or
   comes from the same seat or work, and never cite an earlier answer as their approval of a new prompt, in `--reason`
   or anywhere else. Never pick a "don't ask again" choice they didn't pick. If they've told you outright to decide a
   kind of future prompt (say, "approve prompts that only write inside my project"; "this once" never is one), you may
   decide each one: read its
   whole action, answer only when it's clearly inside what they said, and tell them you answered under that instruction,
-  not that they said yes. Say the same in `--reason`: your call under their instruction, not their approval. Bring
+  not that they said yes. When an ask exists, use `rig seat decide-permission` (or `rig_seat_decide_permission`),
+  without `--relay`: put your decision under their rule in `--reason` and quote the rule in `--person-said`.
+  With no ask, use the fresh-capture `rig send` path above and put both your decision and their quoted rule in
+  `--reason`, for example: 'my decision to allow read-only git status under their rule: decide read-only git prompts'.
+  Bring
   anything unclear or outside it back to them; a command's name or a path that looks like
   their project doesn't show what the action touches. Their instruction changes no permission setting.
   Don't send them to a bare `tmux attach` to answer: relay their choice this way, or point them to that seat in the
