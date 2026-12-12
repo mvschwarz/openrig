@@ -423,8 +423,42 @@ function claudeArgvIdentity(ids: ClaudeArgvIds, fork: boolean): string | null | 
 // execs the binary may also add --allow-dangerously-skip-permissions and repeat argv[0] as a positional token; neither
 // names a conversation, so both parsers skip them (claudeWrapperToken).
 const CLAUDE_SWITCH_FLAGS: ReadonlySet<string> = new Set([
-  "--chrome", "--no-chrome", "--allow-dangerously-skip-permissions",
+  "--chrome", "--no-chrome", "--allow-dangerously-skip-permissions", "--verbose",
 ]);
+
+// Claude 2.1.330 --help: exact OS argv preserves value boundaries, so launch-only values are opaque.
+// Keep flattened ps text on the existing readers below. Conversation selectors (continue/from-pr/cloud/teleport)
+// are deliberately absent: consuming their values would not establish which conversation they selected.
+const CLAUDE_EXACT_VALUE_FLAGS = new Map<string, "one" | "optional" | "many">([
+  ...["--agent", "--agents", "--append-system-prompt", "--autocompact", "--debug-file", "--effort",
+    "--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd", "--model",
+    "-n", "--name", "--output-format", "--permission-mode", "--permission-prompts", "--plugin-dir", "--plugin-url",
+    "--remote-control-session-name-prefix", "--setting-sources", "--settings", "--system-prompt",
+    "--system-prompt-snapshot", "--advisor", "--append-system-prompt-file"].map(flag => [flag, "one"] as const),
+  ...["-d", "--debug", "--prompt-suggestions", "--remote-control", "-w", "--worktree"].map(flag => [flag, "optional"] as const),
+  ...["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools",
+    "--file", "--mcp-config", "--tools"].map(flag => [flag, "many"] as const),
+]);
+const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
+  "--ax-screen-reader", "--bg", "--background", "--bare", "--brief", "--desktop", "--disable-slash-commands",
+  "--exclude-dynamic-system-prompt-sections", "--forward-subagent-text", "--ide", "--include-hook-events",
+  "--include-partial-messages", "--no-session-persistence", "-p", "--print", "--replay-user-messages",
+  "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
+]);
+
+function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
+  const arg = args[index]!, flag = arg.split("=", 1)[0]!;
+  if (CLAUDE_EXACT_SWITCH_FLAGS.has(arg)) return index;
+  const arity = CLAUDE_EXACT_VALUE_FLAGS.get(flag);
+  if (!arity) return undefined;
+  const inline = arg.includes("=");
+  if (arity === "optional") return !inline && args[index + 1] !== undefined && !args[index + 1]!.startsWith("-") ? index + 1 : index;
+  // A required value is one argument even when it starts with a dash (for example a literal system prompt).
+  if (!inline && args[index + 1] === undefined) return null;
+  let end = inline ? index : index + 1;
+  if (arity === "many") while (args[end + 1] !== undefined && !args[end + 1]!.startsWith("-")) end += 1;
+  return end;
+}
 
 function claudeWrapperToken(arg: string): boolean {
   return CLAUDE_SWITCH_FLAGS.has(arg) || (!arg.startsWith("-") && claudeExecutable(arg));
@@ -456,6 +490,9 @@ function claudeArgvIds(args: string[], exact = false): { ids: ClaudeArgvIds; for
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (index === 0 && /^\(\d+\.\d+\.\d+[^)]*\)$/.test(arg)) continue;
+    const exactEnd = exact ? claudeExactOptionEnd(args, index) : undefined;
+    if (exactEnd === null) return null;
+    if (exactEnd !== undefined) { index = exactEnd; continue; }
     if (arg === "--settings" || arg === "--advisor") {
       const value = args[++index];
       if (!value || value.startsWith("-")) return null;
@@ -513,6 +550,9 @@ function claudeSessionIdentity(args: string[], exact = false): string | null | {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (index === 0 && /^\(\d+\.\d+\.\d+[^)]*\)$/.test(arg)) continue;
+    const exactEnd = exact ? claudeExactOptionEnd(args, index) : undefined;
+    if (exactEnd === null) return unparsed;
+    if (exactEnd !== undefined) { index = exactEnd; continue; }
     if (["--permission-mode", "--model", "--name", "--settings", "--effort", "--advisor"].includes(arg)) {
       const value = args[++index];
       if (!value || value.startsWith("-")) return unparsed;
