@@ -226,13 +226,15 @@ export class ContextMonitor {
       // poll proves no conversation order: keep the restore owed until an accepted sample establishes the identity.
       const restoreSessionId = rejectedObservation
         ? (hookSessionId === usage?.sessionId ? hookSessionId : null)
-        : usage?.sessionId ?? hookSessionId;
+        : usage?.sessionId ?? null;
       await this.compactionEnforcer.drainPendingPostCompactStage({
         sessionName: session.session_name,
         cwd: session.cwd,
         runtime: session.runtime,
         transcriptPath: usage?.transcriptPath ?? null,
         sessionId: restoreSessionId,
+        // A hook alone may match the owed attempt, but cannot establish that its conversation ended.
+        ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
         isObservationCurrent: () => this.isCurrentSession(session),
       });
     } catch {

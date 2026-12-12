@@ -446,6 +446,73 @@ describe("ContextMonitor", () => {
     expect(completion).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["missing_sidecar", "parse_error"].flatMap(reason => ["sess-123", "conversation-B"].map(next => ({ reason, next }))))(
+    "keeps an owed restore after $reason with an older hook until accepted $next", async ({ reason, next }) => {
+      const now = Date.parse("2026-10-02T12:00:00Z");
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { node, sessionName } = seedClaudeNode();
+      db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("older-X", node.id);
+      const notice = vi.fn();
+      const completion = vi.fn();
+      const { send } = await compactFreshSeat(sessionName, now, 80,
+        { onRestoreDeliveryFailure: notice, onPostRestoreComplete: completion });
+      const sidecar = join(tmpDir, "state", "context-usage", `${sessionName}.json`);
+      if (reason === "missing_sidecar") rmSync(sidecar);
+      else writeFileSync(sidecar, "{");
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(store.getForNode(node.id, sessionName)).toMatchObject({ availability: "unknown", reason, sessionId: null });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(true);
+      expect(notice).toHaveBeenCalledWith(expect.objectContaining({ sessionName,
+        lastDelivery: expect.objectContaining({ ok: false, reason: "conversation_identity_unknown", failures: 2 }) }));
+      writeSidecar(sessionName, { ...VALID_SIDECAR, session_id: next, sampled_at: new Date(now).toISOString(),
+        context_window: { ...VALID_SIDECAR.context_window, used_percentage: 20, remaining_percentage: 80 } });
+      for (let i = 0; i < 5; i++) await monitor.pollOnce();
+      expect(store.getForNode(node.id, sessionName).sessionId).toBe(next);
+      expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
+      if (next === "sess-123") {
+        expect(send.mock.calls.map(call => call[1])).toEqual([
+          expect.stringContaining("OpenRig automatic compaction preparation is now required"),
+          expect.stringContaining("/compact"),
+          expect.stringContaining("OpenRig post-compaction turn boundary."),
+          expect.stringContaining("restoring this Claude session after compaction"),
+          expect.stringContaining("Now audit your compaction restore"),
+        ]);
+        expect(completion).toHaveBeenCalledTimes(1);
+      } else {
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+        expect(completion).not.toHaveBeenCalled();
+      }
+    });
+
+  it.each(["missing_sidecar", "parse_error"])("delivers an owed restore once with a matching hook alone after %s", async (reason) => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node, sessionName } = seedClaudeNode();
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("sess-123", node.id);
+    const completion = vi.fn();
+    const delivered = vi.fn();
+    const { send } = await compactFreshSeat(sessionName, now, 80, { onPostRestoreComplete: completion, onRestoreDeliveryComplete: delivered });
+    const sidecar = join(tmpDir, "state", "context-usage", `${sessionName}.json`);
+    if (reason === "missing_sidecar") rmSync(sidecar);
+    else writeFileSync(sidecar, "{");
+    for (let i = 0; i < 5; i++) await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName)).toMatchObject({ availability: "unknown", reason, sessionId: null });
+    expect(send.mock.calls.map(call => call[1])).toEqual([
+      expect.stringContaining("OpenRig automatic compaction preparation is now required"),
+      expect.stringContaining("/compact"),
+      expect.stringContaining("OpenRig post-compaction turn boundary."),
+      expect.stringContaining("restoring this Claude session after compaction"),
+      expect.stringContaining("Now audit your compaction restore"),
+    ]);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    // With no usage sample, completing delivery must not manufacture a width receipt.
+    expect(completion).not.toHaveBeenCalled();
+  });
+
   it.each(["fresh", "stale"])("keeps accepted %s sample precedence over an older hook for an owed restore", async (freshness) => {
     const now = Date.parse("2026-10-02T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);

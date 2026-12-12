@@ -1145,13 +1145,23 @@ export class ClaudeCompactionEnforcer {
    * as proof that compaction finished. No width receipt is recorded, because no current usage is
    * known.
    */
-  async drainPendingPostCompactStage(input: Omit<EnforcerInput, "usedPercentage">): Promise<EnforcerOutcome> {
+  async drainPendingPostCompactStage(input: Omit<EnforcerInput, "usedPercentage"> & {
+    /** An owned hook with no sample identity can match an owed conversation, but cannot prove a change. */
+    fallbackSessionId?: string | null;
+  }): Promise<EnforcerOutcome> {
     this.reconcilePreparations();
-    const unsampled: EnforcerInput = { ...input, usedPercentage: null };
+    const { fallbackSessionId, ...observation } = input;
+    const unsampled: EnforcerInput = { ...observation, usedPercentage: null };
     return this.withDeliveryGuard(unsampled, async () => {
       if (unsampled.runtime !== "claude-code") return { triggered: false, reason: "runtime_filter" };
       if (!this.pendingPostCompactRestore.has(unsampled.sessionName)) {
         return { triggered: false, reason: "no_pending_stage" };
+      }
+      // Resolve the fallback against this attempt under the delivery guard, not against another hook or retained row.
+      const conversation = this.pendingPreCompactPrep.get(unsampled.sessionName)?.sessionId
+        ?? this.records.get(unsampled.sessionName)?.record.sessionId;
+      if (!unsampled.sessionId && fallbackSessionId && (!conversation || fallbackSessionId === conversation)) {
+        unsampled.sessionId = fallbackSessionId;
       }
       const policy = this.settingsStore.resolveClaudeCompactionPolicy();
       if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
