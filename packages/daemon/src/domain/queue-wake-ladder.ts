@@ -2160,6 +2160,13 @@ function firstOwnerWakeOwed(deps: WakeLadderDeps, row: QueueItem, toOperator: bo
   return !view.orchRung && !view.exhausted && !view.opEngineDispatched && !(deps.deliveryEngine?.hasAcceptedEscalation?.(row) ?? false);
 }
 
+/** Seats that handed routed work on since `?`. It reads idx_queue_items_open_routed (routed rows only, migration 172), not
+ *  idx_queue_items_state: under that index the `done` arm walks every closed row in the queue on each tick. The `state IN`
+ *  term repeats HANDED_ON_STATE_SQL's states so the partial index can be searched by state. */
+export const HANDED_ON_ROUTED_SEATS_SQL = `SELECT DISTINCT destination_session AS seat
+    FROM queue_items INDEXED BY idx_queue_items_open_routed
+   WHERE state IN ('handed-off', 'done') AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL AND ts_updated >= ?`;
+
 /** Open rows with a return route and the seat each is stuck on: its own holder, or for a blocked row the seat it's blocked on,
  *  directly or through a row that seat holds. */
 function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subject: string; handedOn?: true }> {
@@ -2178,8 +2185,7 @@ function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subje
   });
   // A seat that holds no open routed work but just handed some on: its prompt is about that work (handedOnRoutedRow).
   const since = new Date(Date.now() - HANDED_ON_ROUTE_MINUTES * 60_000).toISOString();
-  const seats = db.prepare(`SELECT DISTINCT destination_session AS seat FROM queue_items WHERE ${HANDED_ON_STATE_SQL}
-      AND return_route IS NOT NULL AND ts_updated >= ?`).all(since) as Array<{ seat: string }>;
+  const seats = db.prepare(HANDED_ON_ROUTED_SEATS_SQL).all(since) as Array<{ seat: string }>;
   const handedOn = seats.flatMap(({ seat }) => {
     const row = handedOnRoutedRow(db, seat);
     return row ? [{ qitemId: row.qitemId, subject: seat, handedOn: true as const }] : [];
