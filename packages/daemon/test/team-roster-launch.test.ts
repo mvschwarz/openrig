@@ -14,17 +14,17 @@ const token = "00000000-0000-4000-8000-000000000301";
 
 // A seat on the team default has no permission mode of its own, so it takes the classic launch: one shell command typed into
 // its pane (sendText here, with no launch environment). A seat with a mode takes the managed launch (`sent`).
-function launch(extra: Partial<NodeBinding>) {
+function launch(extra: Partial<NodeBinding>, accepted = false) {
   const sent: string[][] = [];
   const typed: string[] = [];
   const tmux = {
     hasSession: vi.fn(async () => true),
-    getPaneCommand: vi.fn(async () => "sh"),
-    capturePaneContent: vi.fn(async () => ""),
-    getPanePid: vi.fn(async () => 100),
+    getPaneCommand: vi.fn(async () => accepted ? "claude" : "sh"),
+    capturePaneContent: vi.fn(async () => accepted ? "Claude Code v2.1.316\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏵⏵ accept edits on" : ""),
+    getPanePid: vi.fn(async () => accepted ? null : 100),
     listPanes: vi.fn(async () => [{ id: "%1" }]),
     sendShellCommand: vi.fn(async () => ({ ok: false as const, message: "inert boundary" })),
-    sendText: vi.fn(async (_session: string, command: string) => { typed.push(command); return { ok: false as const, message: "inert boundary" }; }),
+    sendText: vi.fn(async (_session: string, command: string) => { typed.push(command); return accepted ? { ok: true as const } : { ok: false as const, message: "inert boundary" }; }),
     sendKeys: vi.fn(async () => ({ ok: true as const })),
   } as unknown as TmuxAdapter;
   const adapter = new ClaudeCodeAdapter({ tmux, sleep: async () => {}, sessionIdFactory: () => token,
@@ -68,8 +68,9 @@ describe("a continuation uses the selected roster allowance", () => {
       ask: ["Edit(//fixture/manual.json)"], deny: ["Read(//fixture/private.txt)"] }, statusLine: { type: "command", command: "status" } };
     const captured = ["--settings", JSON.stringify(settings), ...(form === "settings" ? [] : [`--${form}`, roster, "Read(//fixture/another.md)"])];
     const { adapter, binding, typed } = launch({ teamPermissionDefault: false, launchPosture: "floor",
-      claudeExecutable: "/fixture/claude", claudeLaunch: { args: captured, warnings: [] } });
-    await adapter.launchHarness(binding, { name, resumeToken: token });
+      claudeExecutable: "/fixture/claude", claudeLaunch: { args: captured, warnings: [] } }, true);
+    const result = await adapter.launchHarness(binding, { name, resumeToken: token });
+    expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining([expect.stringContaining("no longer include the team's automatic roster edit allowance")]) });
     expect(typed).toHaveLength(1);
     const args = shellWords(typed[0]!);
     const current = JSON.parse(args[args.indexOf("--settings") + 1]!);
@@ -88,7 +89,10 @@ it.each(["settings", "allowedTools"])("provider resume reconciles the automatic 
   const authored = "Read(//fixture/reference.md)";
   const settings = { permissions: { allow: form === "settings" ? [roster, authored] : [authored] } };
   const sent: string[][] = [];
-  const tmux = { sendShellCommand: vi.fn(async () => ({ ok: false as const, message: "inert boundary" })) } as unknown as TmuxAdapter;
+  const tmux = { sendShellCommand: vi.fn(async () => ({ ok: true as const })),
+    getPaneCommand: async () => "claude", getPanePid: async () => null,
+    capturePaneContent: async () => "Claude Code v2.1.316\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏵⏵ accept edits on",
+  } as unknown as TmuxAdapter;
   const adapter = new ClaudeResumeAdapter(tmux, {
     restoreReadPolicy: () => ({ workspaceRoot: "/fixture/workspace" }),
     claudeManagedLaunch: { prepare: async () => ({ command: (args: readonly string[]) => { sent.push([...args]); return "claude"; },
@@ -100,7 +104,8 @@ it.each(["settings", "allowedTools"])("provider resume reconciles the automatic 
   args[11] = false;
   args[16] = "/fixture/claude";
   args[19] = { args: ["--settings", JSON.stringify(settings), ...(form === "settings" ? [] : ["--allowedTools", roster])], warnings: [] };
-  await adapter.resume(...args);
+  const result = await adapter.resume(...args);
+  expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining([expect.stringContaining("no longer include the team's automatic roster edit allowance")]) });
   expect(sent).toHaveLength(1);
   expect(allowOf(sent[0]!)).toContain(authored);
   expect(allowOf(sent[0]!)).not.toContain(roster);
