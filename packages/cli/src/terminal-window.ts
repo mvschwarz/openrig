@@ -226,22 +226,19 @@ end run`;
   return `Unrecognised or unavailable hosting terminal: ${JSON.stringify(host ?? "unknown")}.`;
 }
 
-/** One Windows Terminal window: a tab per composed page, a pane per seat attached in place with psmux. Source sessions stay intact. */
-async function openWindowsTerminalView(client: DaemonClient, view: string, deps: WindowDeps, expectedPlan?: string): Promise<OpenViewResult> {
-  const recovery = `rig terminal open ${shellQuote(view)} --window`;
-  const refused = (reason: string): OpenViewResult => ({ ...failure("tmux", `No terminal window was opened. ${reason} On the daemon's desktop, run: ${recovery}`), windowAttempted: false });
-  if (deps.env["CI"] && !["0", "false"].includes(deps.env["CI"])) return refused("This is a CI run.");
-  if (deps.env["SSH_CONNECTION"] || deps.env["SSH_CLIENT"] || deps.env["SSH_TTY"]) return refused("This is an SSH session; no desktop window is opened over SSH.");
+/** A refusal when no Windows Terminal window may be opened from here, else wt.exe and the measured viewport query. */
+async function windowsTerminal(deps: WindowDeps): Promise<string | { terminal: string; viewport: string }> {
+  if (deps.env["CI"] && !["0", "false"].includes(deps.env["CI"])) return "This is a CI run.";
+  if (deps.env["SSH_CONNECTION"] || deps.env["SSH_CLIENT"] || deps.env["SSH_TTY"]) return "This is an SSH session; no desktop window is opened over SSH.";
   const where = path.win32.join(deps.env["SystemRoot"] ?? "C:\\Windows", "System32", "where.exe");
   const terminal = (await deps.exec(where, ["wt.exe"]).catch(() => "")).trim().split(/\r?\n/)[0]!;
-  if (!path.win32.isAbsolute(terminal)) return refused("Windows Terminal (wt.exe) is unavailable. Install Windows Terminal, then retry.");
+  if (!path.win32.isAbsolute(terminal)) return "Windows Terminal (wt.exe) is unavailable. Install Windows Terminal, then retry.";
   const measured = await deps.columns?.().catch(() => undefined);
-  const viewport = Number.isSafeInteger(measured) && measured! > 0 ? `&viewportColumns=${measured}` : "";
-  const preview = await client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr${viewport}`, { headers: terminalAuthHeaders() });
-  if (preview.status >= 400 || !("composed" in preview.data)) return refused((preview.data as OpenViewResult).error ?? "Could not compose the requested view.");
-  const { composed, planId } = preview.data;
-  if (expectedPlan !== undefined && expectedPlan !== planId) return failure("tmux", "The terminal view changed since preview. Refresh the preview before opening.");
-  await assertLocalTmux(client, preview.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
+  return { terminal, viewport: Number.isSafeInteger(measured) && measured! > 0 ? `&viewportColumns=${measured}` : "" };
+}
+
+/** wt.exe arguments for one new window: a tab per composed page, a pane per local seat attached in place with psmux. */
+function windowsTerminalWindow(composed: Preview["composed"]) {
   const server = readTmuxServerArgs(composed.localTmuxServer);
   const degraded = [...composed.degraded];
   const opened: string[] = [];
@@ -255,7 +252,6 @@ async function openWindowsTerminalView(client: DaemonClient, view: string, deps:
     const argv = pane.attachArgv!;
     return [{ title: pane.label, argv: tmuxAttachArgv({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, "win32") }];
   })).filter(page => page.length);
-  if (!pages.length) return { ...refused("No conversations are attachable."), absent: composed.absent, degraded };
   // wt.exe splits its command line at every unescaped ';'.
   const literal = (word: string) => word.replaceAll(";", "\\;");
   const pane = (tile: { title: string; argv: string[] }) => ["--title", literal(tile.title.replace(/[\0-\x1f]/g, " ")), "--suppressApplicationTitle", ...tile.argv.map(literal)];
@@ -275,16 +271,107 @@ async function openWindowsTerminalView(client: DaemonClient, view: string, deps:
     }
   }
   if (pages.length > 1) args.push(";", "focus-tab", "--target", "0");
+  return { args, opened, degraded, pages: pages.length };
+}
+
+/** One Windows Terminal window: a tab per composed page, a pane per seat attached in place with psmux. Source sessions stay intact. */
+async function openWindowsTerminalView(client: DaemonClient, view: string, deps: WindowDeps, expectedPlan?: string): Promise<OpenViewResult> {
+  const recovery = `rig terminal open ${shellQuote(view)} --window`;
+  const refused = (reason: string): OpenViewResult => ({ ...failure("tmux", `No terminal window was opened. ${reason} On the daemon's desktop, run: ${recovery}`), windowAttempted: false });
+  const host = await windowsTerminal(deps);
+  if (typeof host === "string") return refused(host);
+  const preview = await client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr${host.viewport}`, { headers: terminalAuthHeaders() });
+  if (preview.status >= 400 || !("composed" in preview.data)) return refused((preview.data as OpenViewResult).error ?? "Could not compose the requested view.");
+  const { composed, planId } = preview.data;
+  if (expectedPlan !== undefined && expectedPlan !== planId) return failure("tmux", "The terminal view changed since preview. Refresh the preview before opening.");
+  await assertLocalTmux(client, preview.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
+  const { args, opened, degraded, pages } = windowsTerminalWindow(composed);
+  if (!pages) return { ...refused("No conversations are attachable."), absent: composed.absent, degraded };
   try {
-    await deps.launch(terminal, args);
+    await deps.launch(host.terminal, args);
   } catch (error) {
     return { ...failure("tmux", `Terminal window status is unknown. ${(error as Error).message} Inspect the desktop before retrying: ${recovery}`), windowAttempted: true, absent: composed.absent, degraded };
   }
   return {
-    provider: "tmux", ok: true, opened, remote: [], absent: composed.absent, degraded, pages: pages.length,
+    provider: "tmux", ok: true, opened, remote: [], absent: composed.absent, degraded, pages,
     window: { app: "Windows Terminal", surface: "window-requested" },
     notes: ["Requested a new Windows Terminal window; each pane attaches to its seat's own session. Existing conversations were preserved.",
       "Check the new terminal shows the intended view; window creation alone is not visual confirmation."],
+  };
+}
+
+/** `--all` on Windows: one Windows Terminal window per non-empty local rig, in the order the tmux fallback uses. */
+async function openAllWindowsTerminalWindows(client: DaemonClient, deps: WindowDeps): Promise<OpenAllResult> {
+  const refused = (code: string, error: string): OpenAllResult => ({ ok: false, provider: "tmux", rigs: [], windowAttempted: false, code, error });
+  let host: Awaited<ReturnType<typeof windowsTerminal>>;
+  let rigIdentities: Array<{ id: string; name: string }>;
+  try {
+    host = await windowsTerminal(deps);
+    if (typeof host === "string") return refused("terminal_window_failed", `No terminal window was opened. ${host}`);
+    const statusRes = await client.get<{ tmux?: { mode?: "inherit" | "isolated" } }>("/api/terminal/status", { headers: terminalAuthHeaders() });
+    if (statusRes.status >= 400) return refused("terminal_window_failed", `Cannot inspect tmux status (HTTP ${statusRes.status}).`);
+    await assertLocalTmux(client, statusRes.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
+    const viewsRes = await client.get<{ rigIdentities?: Array<{ id: string; name: string }>; error?: string }>("/api/terminal/views", { headers: terminalAuthHeaders() });
+    if (viewsRes.status >= 400 || !Array.isArray(viewsRes.data?.rigIdentities)) {
+      return refused("views_unavailable", viewsRes.data?.error ?? `Cannot list rig views (HTTP ${viewsRes.status}).`);
+    }
+    const byId = new Map(viewsRes.data.rigIdentities.map(rig => [rig.id, rig]));
+    rigIdentities = [...byId.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  } catch (err) {
+    return refused("terminal_window_failed", `No terminal window was opened. ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const rigs: OpenAllRigResult[] = [];
+  let anyWindowAttempted = false;
+  for (const identity of rigIdentities) {
+    const rig = identity.name;
+    const view = `rig:${identity.id}`;
+    const failed = (error: string, extra: Partial<OpenAllRigResult> = {}) =>
+      rigs.push({ rig, rigId: identity.id, view, outcome: "failed", opened: [], absent: [], degraded: [], skipped: [], error, ...extra });
+    let previewRes: { status: number; data: Preview | OpenViewResult };
+    try {
+      previewRes = await client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr&bulk=1${host.viewport}`, { headers: terminalAuthHeaders() });
+    } catch (err) {
+      failed(err instanceof Error ? err.message : String(err), { code: "terminal_window_failed" });
+      continue;
+    }
+    if (previewRes.status >= 400 || !("composed" in previewRes.data)) {
+      const errData = previewRes.data as OpenViewResult;
+      failed(errData.error ?? "Could not compose rig view.", errData.code ? { code: errData.code } : {});
+      continue;
+    }
+    const { composed, skipped = [] } = previewRes.data;
+    const { args, opened, degraded, pages } = windowsTerminalWindow(composed);
+    if (!pages) {
+      const outcome = skipped.length > 0 && composed.absent.length === 0 ? "skipped" : "absent";
+      rigs.push({ rig, rigId: identity.id, view, outcome, opened: [], absent: composed.absent, degraded, skipped });
+      continue;
+    }
+    try {
+      anyWindowAttempted = true;
+      await deps.launch(host.terminal, args);
+    } catch (err) {
+      failed(`Terminal window status is unknown. ${(err as Error).message} Inspect the desktop before retrying.`, { absent: composed.absent, degraded, skipped });
+      continue;
+    }
+    rigs.push({
+      rig, rigId: identity.id, view, outcome: "opened", opened, absent: composed.absent, degraded, skipped,
+      notes: ["Requested a new Windows Terminal window; each pane attaches to its seat's own session. Existing conversations were preserved."],
+    });
+  }
+  const anyOpened = rigs.some(r => r.outcome === "opened");
+  const anyFailed = rigs.some(r => r.outcome === "failed");
+  const failedSummary = rigs.filter(r => r.outcome === "failed").map(r => `${r.rig}: ${r.error}`).join("; ");
+  return {
+    ok: anyOpened,
+    provider: "tmux",
+    rigs,
+    ...(anyOpened ? { window: { app: "Windows Terminal", surface: "window-requested" } } : {}),
+    ...(anyFailed ? { windowAttempted: anyWindowAttempted } : {}),
+    ...(!anyOpened && anyFailed ? {
+      code: "terminal_window_failed",
+      error: anyWindowAttempted ? `Windows Terminal windows were requested, but none was confirmed: ${failedSummary}` : `No terminal window was opened. ${failedSummary}`,
+    } : {}),
+    ...(anyOpened ? { notes: ["Check each new terminal shows the intended rig; window creation alone is not visual confirmation."] } : {}),
   };
 }
 
@@ -808,6 +895,7 @@ export async function openAllTerminalWindows(
     return { ok: false, provider: "tmux", rigs: [], code: "unsupported_terminal_session", error: "--session selects a Herdr session; use --provider herdr." };
   }
 
+  if (deps.platform === "win32" && selected !== "herdr" && session === undefined) return openAllWindowsTerminalWindows(client, deps);
   const launchWindow = await windowLauncher(deps, windowNotes);
   if (typeof launchWindow === "string") {
     return { ok: false, provider: selected ?? "herdr", rigs: [], windowAttempted: false, code: "terminal_window_failed", error: `No terminal window was opened. ${launchWindow}`, notes: windowNotes };

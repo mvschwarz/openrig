@@ -377,6 +377,12 @@ preflighted, then applying per-rig workspaces), or `--provider tmux --window`
 daemon inventory projection in `toLiveSeatRow` does not populate `host`), and
 stopped/unbound/external seats become `absent`.
 
+On native Windows, `--all` without `--provider herdr` (including `--provider tmux --window`)
+requests one Windows Terminal window per non-empty rig instead of a tmux viewer session. Each window
+has a tab per page and a pane per local seat, attached in place with psmux as `rig terminal open
+<view> --window` does. No viewer session or ownership record is created, so `rig terminal close --all`
+does not close these windows; close them in Windows Terminal.
+
 Repeated bulk opens through the tmux fallback create another viewer session per
 non-empty rig. That path does not confirm or reuse an earlier viewer's current plan.
 
