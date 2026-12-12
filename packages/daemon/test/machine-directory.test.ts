@@ -360,6 +360,29 @@ describe("GET /api/hosts with the directory", () => {
     expect(body.hosts.map((h: any) => [h.id, h.machineId, h.name, h.transport])).toEqual([["laptop", "host-l", "Laptop", "reverse"]]);
   });
 
+  it("a linked machine behind a sign-in door gets its door pass on the identity and name reads, as forwarding does, so it's listed once", async () => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    writeFileSync(join(home, "token"), "t", { mode: 0o600 });
+    writeFileSync(join(home, "door.headers"), "Openrig-Door-Pass: pass-1\n", { mode: 0o600 });
+    writeFileSync(join(home, "hosts.yaml"), `hosts:\n  - id: laptop\n    transport: reverse\n    bearer_file: ${join(home, "token")}\n    headers_file: ${join(home, "door.headers")}\n`);
+    const seen: Array<[string, string | null]> = [];
+    // The door refuses a request without its pass, as a sign-in door in front of that machine's daemon does.
+    const via = (async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input instanceof Request ? input.url : input)).pathname;
+      const pass = new Headers(init?.headers).get("openrig-door-pass");
+      seen.push([path.slice(path.lastIndexOf("/")), pass]);
+      if (pass !== "pass-1") return new Response("sign in", { status: 302, headers: { location: "https://door.example/login" } });
+      if (path.endsWith("/healthz")) return Response.json({ selfHostId: "host-l" });
+      if (path.endsWith("/api/info")) return Response.json({ name: "its own name" });
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+    const hub = { status: () => ({ state: "connected" }), fetchVia: () => via, forget: () => {} };
+    const body = await (await app(() => [net("net-1", [machine("host-l", { displayName: "Laptop" })])], { reverseHub: hub as never }).request("/api/hosts")).json() as Record<string, any>;
+    expect(seen.filter(([p]) => p === "/healthz" || p === "/info")).toEqual(expect.arrayContaining([["/healthz", "pass-1"], ["/info", "pass-1"]]));
+    expect(body.hosts.map((h: any) => [h.id, h.machineId, h.name, h.transport])).toEqual([["laptop", "host-l", "Laptop", "reverse"]]);
+  });
+
   it("a rename shows on the next read and a removed machine is gone, while the paired entry stays", async () => {
     process.env.OPENRIG_HOME = home;
     setSelfHostId(SELF);

@@ -528,7 +528,9 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const hub = opts?.reverseHub ?? null;
     const reverse = await Promise.all((loaded.registry.reverseHosts ?? []).map(async (r) => {
       const link: ReverseHostStatus | { state: "unavailable" } = hub ? hub.status(r.id) : { state: "unavailable" };
-      const over: HostEntry = { id: r.id, transport: "http", url: reverseHostUrl(r.id), ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}) };
+      // Its door pass (headers_file) rides these reads as it rides forwarding, so a machine behind a sign-in door answers them too.
+      const over: HostEntry = { id: r.id, transport: "http", url: reverseHostUrl(r.id), ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}),
+        ...(r.headers_file ? { headers_file: r.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}) };
       const [name, selfIdRead] = link.state === "connected" && hub
         ? await Promise.all([remoteMachineName(over, 1500, hub.fetchVia(undefined)).catch(() => null),
           joining ? remoteSelfId(over, 1500, hub.fetchVia(undefined)).catch(() => null) : Promise.resolve(null)])
