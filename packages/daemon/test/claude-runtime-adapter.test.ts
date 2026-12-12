@@ -180,6 +180,12 @@ describe("automatic new-team Auto availability", () => {
       expect(sent.resume).toBe(token);
       expect(sent.tokenCwd).toBe(tokenStep ? sent.cwd : undefined);
       expect(sent.wrapperCwd).toBe(wrapped ? sent.cwd : undefined);
+      expect(result.posix).toBe(hasCwd || tokenStep);
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      vi.spyOn(adapter, "verifyRestartInPane").mockResolvedValue({ ok: true });
+      await adapter.sendRestartCommand(makeBinding(hasCwd ? cwd : ""), result, { resumeToken: token, executable });
+      expect(tmux.sendShellCommand).toHaveBeenCalledWith("r01-impl", result.command, undefined,
+        { sourceInPane: true, ...(hasCwd || tokenStep ? { posix: true } : {}) });
       // The cwd guard must also stop every setup statement when the folder is gone.
       if (hasCwd) {
         fs.rmdirSync(cwd);

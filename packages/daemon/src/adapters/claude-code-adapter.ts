@@ -840,9 +840,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const configPrefix = opts.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(opts.configDir)} ` : "";
     if (opts.configDir != null && !configPrefix) warnings.push("This launch cannot privately apply the running Claude's config selector; ordinary pane selection is used.");
     // Guard the complete envelope: assignments must reach exec, not cd, and a missing cwd must stop its setup steps too.
-    const inWorkingDirectory = (command: string) => fellBack && binding.cwd ? `cd ${shellQuote(binding.cwd)} || exit\n${command}` : command;
+    // The guard exits only the staged subshell, including when the pane itself is fish.
+    const guardedCwd = fellBack && !!binding.cwd;
+    const inWorkingDirectory = (command: string) => guardedCwd ? `cd ${shellQuote(binding.cwd)} || exit\n${command}` : command;
     const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
-    if (!this.seatLaunchEnvironment) return { ok: true, command: inWorkingDirectory(core), core: inWorkingDirectory(core), posix: false, warnings, ...launchResult() };
+    if (!this.seatLaunchEnvironment) return { ok: true, command: inWorkingDirectory(core), core: inWorkingDirectory(core), posix: guardedCwd, warnings, ...launchResult() };
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     try { seatToken = this.claudeManagedLaunch?.seatTokenLaunch?.(binding.nodeId) ?? null; }
     catch (error) { return { ok: false, error: (error as Error).message }; }
@@ -858,7 +860,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const why = omitted.reason ?? "the seat's pane shell can't run the token step";
         warnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, why) ?? claudeSeatTokenFallbackNotice(seatToken.ref, why));
       }
-      return { ok: true, command: inWorkingDirectory(command), core: inWorkingDirectory(core), posix: !!seatToken && command.includes(seatToken.step), warnings, ...launchResult() };
+      return { ok: true, command: inWorkingDirectory(command), core: inWorkingDirectory(core), posix: guardedCwd || (!!seatToken && command.includes(seatToken.step)), warnings, ...launchResult() };
     } catch (error) { return { ok: false, error: `The seat's launch environment couldn't be built: ${(error as Error).message}` }; }
   }
 
