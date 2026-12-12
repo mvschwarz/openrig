@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {Hono} from 'hono';
-import {ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt} from '../src/domain/claude-compaction-enforcer.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 import {compactionRoutes} from '../src/routes/compaction.js';
@@ -292,6 +292,21 @@ it.each(['owed','done','ended'])('a restart that finds another occupant settles 
  await stateOf(restarted);await staleTick(restarted);await new Promise(resolve=>setImmediate(resolve));
  expect(f.writes).toHaveLength(sent);
  expect(ended).toHaveBeenCalledWith({sessionName:seat,reason:'occupant_replaced',occupantGeneration:'generation-one',observedGeneration:{live:'generation-two',when:'restart'}});
+});
+
+it('#4839: a restart after the restore audit keeps the post-restore cooldown: a high sample prepares no new compaction until it has run',async()=>{
+ const f=fixture();const first=await compactedBy(f);
+ for(let i=0;i<3;i++)await staleTick(first);
+ expect(audits(f)).toHaveLength(1);
+ f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT-60_000);
+ // In memory, the restore work's own climb meets the cooldown.
+ expect(await first.maybeAutoCompact(high)).toEqual({triggered:false,reason:'post_restore_cooldown'});
+ const restarted=f.daemon();
+ expect(await restarted.maybeAutoCompact(high)).toEqual({triggered:false,reason:'post_restore_cooldown'});
+ expect(prepPrompts(f)).toHaveLength(1);
+ f.advance(60_000);
+ expect(await restarted.maybeAutoCompact(high)).toEqual({triggered:true});
+ expect(prepPrompts(f)).toHaveLength(2);
 });
 
 it("a record in a shape this daemon doesn't write is ignored, so it can't hold up the seat's compaction",async()=>{
