@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { shellQuote } from "../src/adapters/shell-quote.js";
 import { CHECK, LATE_TIMERS, check, failing, hasTmux, scaledClock } from "./helpers/runner-conformance.js";
 
 // The contract as a whole, wrapper support, advisory results, declared skips and tolerance of slow machines. Each break
@@ -149,6 +153,44 @@ describe.skipIf(!hasTmux)("the runner conformance check", () => {
     const result = report.results.find((r) => r.id === "4")!;
     expect(result.status).toBe("fail");
     expect(result.checks.filter((c) => !c.ok).map((c) => c.name)).toContainEqual("denied_by_seat: no idle Stop or beat while holding that attention");
+    expect(code).toBe(1);
+  }, 90_000);
+
+  it("keeps answering permissions and observing withdrawal while tmux commands are slow", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "runner-check-slow-tmux-"));
+    const realTmux = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
+    expect(realTmux).not.toBe("");
+    // Delayed process completion must not block the check's own HTTP stand-in. The scaled clock and every bound stay
+    // unchanged, including case 4's 2 s response limit and case 4b's late-answer/withdrawal checks.
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nsleep 0.12\nexec ${shellQuote(realTmux)} "$@"\n`, { mode: 0o755 });
+    const clock = scaledClock();
+    try {
+      const { code, report } = await check(["--cases", "4,4b", ...clock.args], " --startup-idle 0 --accepted-delay 4000", [], 90_000,
+        { ...clock.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` });
+      expect(failing(report)).toEqual([]);
+      expect(report.results.map(r => [r.id, r.status])).toEqual([["4", "pass"], ["4b", "pass"]]);
+      expect(code).toBe(0);
+    } finally { rmSync(bin, { recursive: true, force: true }); }
+  }, 90_000);
+
+  it("keeps long reads awake when a scripted answer timer fires before its deadline", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "runner-check-early-answer-"));
+    const timers = join(dir, "early-timers.cjs");
+    // Fire the stand-in's 300 ms answer timers early. A pending reply must not consume the only wake for that answer.
+    writeFileSync(timers, "const original = setTimeout;\nglobalThis.setTimeout = (fn, ms, ...rest) => original(fn, ms === 300 ? 100 : ms, ...rest);\n");
+    try {
+      const { code, report } = await check(["--cases", "4b"], "", ["--require", timers]);
+      expect(failing(report)).toEqual([]);
+      expect(report.results.map(r => [r.id, r.status])).toEqual([["4b", "pass"]]);
+      expect(code).toBe(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 90_000);
+
+  it("still rejects an answer slower than 2 s when the per-step wait is longer", async () => {
+    const { code, report } = await check(["--cases", "4", "--wait-ms", "16000"], " --permission-delay 2500");
+    expect(report.results[0]?.status).toBe("fail");
+    expect(report.results[0]?.checks.filter(c => !c.ok).map(c => c.name))
+      .toContain("404: it's answered at once (within 2 s)");
     expect(code).toBe(1);
   }, 90_000);
 
