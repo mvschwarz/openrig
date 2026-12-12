@@ -1716,6 +1716,7 @@ export class QueueRepository {
   private readonly validateRig: (sessionRef: string) => boolean;
   private readonly canRecordDestination: (sessionRef: string) => boolean;
   private readonly hasLateAnswers: boolean;
+  private readonly hasAnswerConversations: boolean;
   private transport: QueueNudgeTransport | undefined;
   /** W1 (transactional closure): the durable wake-intent store. A terminal act
    *  (handoff / handoff-and-complete) stages an outbox intent row INSIDE its
@@ -1860,6 +1861,7 @@ export class QueueRepository {
     this.validateRig = opts?.validateRig ?? (() => true);
     this.canRecordDestination = opts?.canRecordDestination ?? this.validateRig;
     this.hasLateAnswers = detectTable(db, "queue_late_answers");
+    this.hasAnswerConversations = detectTable(db, "queue_answer_questions");
     this.destinationAdvisory = opts?.destinationAdvisory ?? (() => null);
     if (opts?.transport) this.attachTransport(opts.transport);
     this.workflowFrontierPredicate = opts?.workflowFrontierPredicate;
@@ -4557,6 +4559,17 @@ export class QueueRepository {
       && this.originalLateAnswerClose(item.qitemId, late.answer_transition_id) ? item.resolution : null;
   }
 
+  /** Read only words supplied by this verified close, not the row's accumulated outcomes. No answer text is copied. */
+  conversationAnswerResolution(item: QueueItem, closing: QueueTransition): string | null {
+    const late = this.lateAnswerRecord("question_id", item.qitemId);
+    if (!late) return item.resolution;
+    if (item.destinationSession !== late.lead || closing.actorSession !== late.lead
+      || (closing.identityProvenance !== "transport:v1" && closing.identityProvenance !== "principal:v1")) return null;
+    const answer = this.db.prepare<[string, number], { answer_resolution_start: number }>(`SELECT answer_resolution_start
+      FROM queue_answer_questions WHERE question_id = ? AND answer_transition_id = ?`).get(item.qitemId, closing.transitionId);
+    return answer && item.resolution !== null ? item.resolution.slice(answer.answer_resolution_start) : null;
+  }
+
   private lateAnswerDelivery(late: LateAnswerRecord, answer: string | null, recipient: LateAnswerRecipientStatus) {
     const id = late.delivery_id;
     if (!late.queued || answer === null || this.getById(id, { waiting: false })?.body !== answer) {
@@ -4631,10 +4644,17 @@ export class QueueRepository {
       const followUps: AnswerConversationFollowUp[] = [];
       for (const late of eligible) {
         this.db.prepare("UPDATE queue_late_answers SET stopped = 1 WHERE question_id = ?").run(late.question_id);
-        const recovery = this.reconcileLateAnswer(this.getByIdOrThrow(late.question_id), { ...late, stopped: 1 }, true);
-        events.push(...recovery.followUpEvents);
-        staged.push(recovery.staged);
-        followUps.push({ qitemId: late.question_id, followUp: "recorded" });
+        try {
+          const recovery = this.reconcileLateAnswer(this.getByIdOrThrow(late.question_id), { ...late, stopped: 1 }, true);
+          events.push(...recovery.followUpEvents);
+          staged.push(recovery.staged);
+          followUps.push({ qitemId: late.question_id, followUp: "recorded" });
+        } catch (error) {
+          // Retention may erase this member's earlier follow-up. Preserve that tombstone without losing other members.
+          if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_erased"
+            || erasedIdKind(this.db, `${late.delivery_id}-follow-up`) === undefined) throw error;
+          followUps.push({ qitemId: late.question_id, followUp: "unconfirmed" });
+        }
       }
       events.push(this.eventBus.persistWithinTransaction({ type: "queue.answer_conversation_stopped", conversationKey: key, summary: null }));
       return { followUps, events, staged };
@@ -6514,13 +6534,19 @@ export class QueueRepository {
       ownerNotificationKind: notification?.kind,
       ownerNotificationLevel: notification?.level,
     });
-    if (this.hasLateAnswers && nextResolution !== null && qitem.resolution === null && input.state === "done"
+    if (this.hasLateAnswers && input.state === "done"
       && input.closureReason === "no-follow-on" && input.actorSession === qitem.destinationSession
       && (input.identityProvenance === "transport:v1" || input.identityProvenance === "principal:v1")) {
       const late = this.lateAnswerRecord("question_id", qitem.qitemId);
-      if (late?.lead === input.actorSession && late.answer_transition_id === null
-        && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
-        this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);
+      if (late?.lead === input.actorSession) {
+        if (this.hasAnswerConversations && isBlockerLive(qitem.state) && input.resolution?.trim() && nextResolution !== null) {
+          this.db.prepare(`UPDATE queue_answer_questions SET answer_transition_id = ?, answer_resolution_start = ? WHERE question_id = ?`)
+            .run(transition.transitionId, nextResolution.length - input.resolution.length, qitem.qitemId);
+        }
+        if (nextResolution !== null && qitem.resolution === null && late.answer_transition_id === null
+          && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
+          this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);
+        }
       }
     }
     if (parkWake) {

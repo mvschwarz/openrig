@@ -121,12 +121,11 @@ export class QueueAnswerConversation {
     const item = this.repo.getById(question.question_id);
     if (!item) return { conversationId, outcome: "attention" as const, qitemId: question.question_id };
     const closing = this.repo.closingTransition(item.qitemId, item.state);
-    const late = this.repo.lateAnswerStatus(item);
-    if (item.state === "done" && item.closureReason === "no-follow-on" && item.resolution?.trim() && closing
-      && !item.contentErasedAt && (!late || late.hasAnswer)) {
+    const resolution = closing ? this.repo.conversationAnswerResolution(item, closing) : null;
+    if (item.state === "done" && item.closureReason === "no-follow-on" && resolution?.trim() && closing && !item.contentErasedAt) {
       const answerId = createHash("sha256").update(JSON.stringify([item.qitemId, closing.transitionId])).digest("hex");
       this.db.prepare("INSERT OR IGNORE INTO queue_answer_offers (answer_id, question_id) VALUES (?, ?)").run(answerId, item.qitemId);
-      return { conversationId, outcome: "answer" as const, answerId, item };
+      return { conversationId, outcome: "answer" as const, answerId, item: { ...item, resolution } };
     }
     if (!isBlockerLive(item.state) && closing) {
       const attentionId = this.attentionId(item.qitemId, closing.transitionId);

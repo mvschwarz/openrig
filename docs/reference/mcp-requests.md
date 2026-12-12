@@ -67,7 +67,10 @@ An `outcome: "answer"` includes the queue `item` and a stable `answerId`. Dedupl
 by that id before presenting it. On the next call, pass the ids the client confirms
 it received/presented in `confirmedAnswerIds`. Until confirmed, retrying returns the
 same answer unless the question is reopened and answered again: that correction has
-a new id. While the question's metadata is retained, any previously offered id
+a new id. For a late-answer opted-in question, the answer contains only words supplied
+by the selected lead's verified close; a close without new words stays `attention`.
+Earlier fallback or other-actor outcomes do not become the lead's answer.
+While the question's metadata is retained, any previously offered id
 remains confirmable, including on final stop;
 confirming it advances that question. Read the question directly to inspect a later
 correction after confirmation. Reading alone does not consume an answer.
@@ -98,7 +101,10 @@ Automatic timeout/disconnect recovery can stop without stale receipts; durable
 confirmations still decide which retained questions need follow-up.
 
 A returned `followUps` array names each eligible question and whether its stop was
-`recorded` or `unconfirmed`. A failed stop request reports `followUp: "unconfirmed"`;
+`recorded` or `unconfirmed`. If retention erased a question's earlier follow-up,
+the stop preserves that erasure and reports that member as `unconfirmed`, while
+committing recovery for the other members. Unrelated database failures still fail
+the whole stop. A failed stop request reports `followUp: "unconfirmed"`;
 do not rely on those follow-ups. Disconnect failures are also logged by the HTTP
 adapter because it can no longer return a response. `recorded` means native recovery
 intent is saved, not that the person has received an update. Confirmation lost before

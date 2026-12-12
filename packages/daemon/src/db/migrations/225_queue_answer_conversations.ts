@@ -19,6 +19,9 @@ export const queueAnswerConversationsSchema: Migration = {
       confirmed_answer_id TEXT,
       offered_attention_id TEXT,
       confirmed_attention_id TEXT,
+      answer_transition_id INTEGER,
+      answer_resolution_start INTEGER CHECK (answer_resolution_start >= 0),
+      CHECK ((answer_transition_id IS NULL) = (answer_resolution_start IS NULL)),
       UNIQUE (conversation_key, position)
     );
     CREATE TABLE queue_answer_offers (

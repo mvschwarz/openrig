@@ -435,14 +435,20 @@ describe("bounded rig_queue_show over HTTP", () => {
       } finally { reopened.close(); }
     });
 
-    it("review repair: a corrected answer keeps X confirmable on a final stop and recovers B", async () => {
-      await question("qitem-corrected-a", 0, "call-one", false);
+    it.each([false, true])("review repair: a corrected answer keeps X confirmable on a final stop and recovers B (lateAnswer=%s)", async optedIn => {
+      await question("qitem-corrected-a", 0, "call-one", optedIn);
       await question("qitem-corrected-b", 1);
       await lateAnswer("qitem-corrected-a");
       const x = answerId(await next());
       repo.update({ qitemId: "qitem-corrected-a", actorSession: LEAD, state: "pending", reopen: true, transitionNote: "correct answer" });
-      repo.update({ qitemId: "qitem-corrected-a", actorSession: LEAD, state: "done", closureReason: "no-follow-on", resolution: "Corrected answer" });
+      const corrected = await fetch(`${daemonUrl}/api/queue/qitem-corrected-a/update`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD },
+        body: JSON.stringify({ state: "done", closureReason: "no-follow-on", resolution: "Corrected answer" }),
+      });
+      expect(corrected.status).toBe(200);
       const y = await next();
+      expect(y.structuredContent).toMatchObject({ outcome: "answer", item: { resolution: expect.stringContaining("Corrected answer") } });
+      expect(y.structuredContent?.attentionId).toBeUndefined();
       expect(answerId(y)).not.toBe(x);
       const ended = await client.callTool({ name: "rig_queue_show", arguments: {
         conversationId: "call-one", stop: true, confirmedAnswerIds: [x],
@@ -452,6 +458,82 @@ describe("bounded rig_queue_show over HTTP", () => {
         { qitemId: "qitem-corrected-b", followUp: "recorded" },
       ] });
       expect(await lateStatus("qitem-corrected-b")).toMatchObject({ state: "waiting-for-answer" });
+    });
+
+    it("review repair: an erased follow-up leaves its member unconfirmed without rolling back B recovery", async () => {
+      await question("qitem-erased-follow-up-a", 0);
+      await question("qitem-erased-follow-up-b", 1);
+      expect((await stop("qitem-erased-follow-up-a")).status).toBe(200);
+      const followUpId: unknown = (await lateStatus("qitem-erased-follow-up-a")).followUpId;
+      if (typeof followUpId !== "string") throw new Error("Expected A's single-question follow-up");
+      repo.update({ qitemId: followUpId, actorSession: LEAD, state: "done", closureReason: "no-follow-on" });
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: followUpId, action: "delete" }] },
+        apply: true, nowIso: new Date().toISOString() });
+      expect(repo.getById(followUpId)).toBeNull();
+      expect((await lateAnswer("qitem-erased-follow-up-b")).status).toBe(200);
+
+      const ended = await client.callTool({ name: "rig_queue_show", arguments: { conversationId: "call-one", stop: true } });
+      expect(ended.isError, JSON.stringify(ended.structuredContent)).not.toBe(true);
+      expect(ended.structuredContent).toMatchObject({ outcome: "stopped", followUps: [
+        { qitemId: "qitem-erased-follow-up-a", followUp: "unconfirmed" },
+        { qitemId: "qitem-erased-follow-up-b", followUp: "recorded" },
+      ] });
+      expect((await next()).structuredContent).toMatchObject({ outcome: "stopped" });
+      expect(await lateStatus("qitem-erased-follow-up-a")).toMatchObject({ state: "waiting-for-answer" });
+      const b = await lateStatus("qitem-erased-follow-up-b");
+      expect(b).toMatchObject({ state: "queued" });
+      expect(repo.getById(b.deliveryId)).toMatchObject({ body: "The lead answer" });
+      expect(repo.getById(followUpId)).toBeNull();
+      await expect(repo.create({ qitemId: followUpId, sourceSession: LEAD, destinationSession: LEAD, body: "Must stay erased" }))
+        .rejects.toMatchObject({ code: "qitem_erased" });
+    });
+
+    it.each(["unverified", "other-actor"])("review repair: an opted-in correction from %s is attention rather than an answer", async source => {
+      await question("qitem-untrusted-correction", 0);
+      expect((await lateAnswer("qitem-untrusted-correction")).status).toBe(200);
+      const original = answerId(await next());
+      repo.update({ qitemId: "qitem-untrusted-correction", actorSession: LEAD, state: "pending", reopen: true,
+        transitionNote: "correction requiring authorization" });
+      repo.update({ qitemId: "qitem-untrusted-correction", actorSession: source === "unverified" ? LEAD : "other@team",
+        identityProvenance: source === "unverified" ? undefined : "transport:v1",
+        state: "done", closureReason: "no-follow-on", resolution: "Untrusted correction" });
+      const result = await next();
+      expect(result.structuredContent).toMatchObject({ outcome: "attention", attentionId: expect.any(String) });
+      expect(result.structuredContent?.answerId).toBeUndefined();
+      expect((await conversationRequest("stop", { confirmedAnswerIds: [original] })).status).toBe(200);
+    });
+
+    it.each([false, true])("review r4: a lead close cannot offer another actor's earlier words (new words=%s)", async suppliesWords => {
+      await question("qitem-prior-other-words", 0);
+      repo.update({ qitemId: "qitem-prior-other-words", actorSession: "other@team", identityProvenance: "transport:v1",
+        state: "done", closureReason: "no-follow-on", resolution: "Words from another seat 💬" });
+      expect((await next()).structuredContent).toMatchObject({ outcome: "attention" });
+      repo.update({ qitemId: "qitem-prior-other-words", actorSession: LEAD, state: "pending", reopen: true,
+        transitionNote: "lead will answer" });
+      const words = "The lead's own answer 🧭";
+      repo.update({ qitemId: "qitem-prior-other-words", actorSession: LEAD, identityProvenance: "transport:v1",
+        state: "done", closureReason: "no-follow-on", ...(suppliesWords ? { resolution: words } : {}) });
+      const offered = await next();
+      if (suppliesWords) {
+        expect(offered.structuredContent).toMatchObject({ outcome: "answer", item: { resolution: words } });
+        expect(answerId(offered)).toEqual(expect.any(String));
+      } else {
+        expect(offered.structuredContent).toMatchObject({ outcome: "attention" });
+        expect(offered.structuredContent?.answerId).toBeUndefined();
+      }
+    });
+
+    it("review repair: an unrelated follow-up database failure still rolls back the whole stop", async () => {
+      await question("qitem-follow-up-fault-a", 0);
+      await question("qitem-follow-up-fault-b", 1);
+      expect((await lateAnswer("qitem-follow-up-fault-b")).status).toBe(200);
+      db.exec(`CREATE TRIGGER fail_follow_up BEFORE INSERT ON queue_items
+        WHEN NEW.qitem_id LIKE '%-follow-up' BEGIN SELECT RAISE(ABORT, 'fixture follow-up failure'); END`);
+      expect((await conversationRequest("stop")).status).toBe(500);
+      expect((await next()).structuredContent).toMatchObject({ outcome: "waiting" });
+      expect(await lateStatus("qitem-follow-up-fault-a")).toMatchObject({ state: "waiting" });
+      expect(await lateStatus("qitem-follow-up-fault-b")).toMatchObject({ state: "waiting" });
+      expect(await gatewayNotices()).toEqual([]);
     });
 
     it("review repair: retention never rewinds append positions or restores erased content", async () => {
