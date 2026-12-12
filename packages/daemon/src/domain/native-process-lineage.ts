@@ -1269,7 +1269,9 @@ export async function verifyClaudePaneProcess(input: Parameters<typeof observeNa
   const first = await observeClaudePaneProcess(input);
   if (!first) return null;
   const second = await observeClaudePaneProcess(input);
-  return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
+  const evidence = second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second));
+  // A later bracket (handover recovery) must retain arguments read before a missing second sample.
+  return second && evidence ? (second.evidence ? { ...second, evidence } : second) : null;
 }
 
 /** One foreground-runtime observation, without a conversation identity claim.
