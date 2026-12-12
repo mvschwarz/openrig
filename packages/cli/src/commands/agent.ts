@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import fs from "node:fs";
+import path from "node:path";
 import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
@@ -45,11 +46,11 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
 
       const client = deps.clientFactory(getDaemonUrl(status));
 
-      const res = await client.postText<{ valid?: boolean; errors?: string[]; advisories?: string[] }>("/api/agents/validate", yaml);
+      const res = await client.postText<{ valid?: boolean | null; errors?: string[]; advisories?: string[]; resolution?: "not_resolvable" | "unknown" }>("/api/agents/validate?sourcePath=" + encodeURIComponent(path.resolve(filePath)), yaml);
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
-        if (res.status >= 400 || !res.data.valid) process.exitCode = 1;
+        if (res.status >= 400 || (!res.data.valid && res.data.resolution !== "unknown")) process.exitCode = 1;
         return;
       }
 
@@ -67,6 +68,12 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
       const data = res.data;
       // Advisories are printed whether or not the spec is valid; they never make it invalid.
       for (const advisory of data.advisories ?? []) console.error(`⚠ agent spec advisory: ${advisory}`);
+      if (data.resolution) {
+        const label = data.resolution === "unknown" ? "resolution unknown" : "not resolvable";
+        console.error("Agent spec " + label + ":\n" + (data.errors ?? []).map((error) => "  " + error).join("\n"));
+        if (data.resolution === "not_resolvable") process.exitCode = 1;
+        return;
+      }
       if (data.valid) {
         const name = yamlScalar(yaml, "name") ?? "unknown";
         const version = yamlScalar(yaml, "version") ?? "unknown";

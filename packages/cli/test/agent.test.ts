@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import http from "node:http";
+import path from "node:path";
 import { Command } from "commander";
 import { agentCommand, type AgentDeps } from "../src/commands/agent.js";
 import { DaemonClient } from "../src/client.js";
@@ -70,7 +71,11 @@ function createMockDaemon() {
       let body = "";
       req.on("data", (c: Buffer) => { body += c.toString(); });
       req.on("end", () => {
-        if (body.includes("ADVISED")) {
+        if (body.includes("UNRESOLVABLE") || body.includes("UNKNOWN")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          const unknown = body.includes("UNKNOWN");
+          res.end(JSON.stringify({ valid: unknown ? null : false, errors: [unknown ? "Cannot read wrapped spec: EACCES" : 'No agent.yaml found at /missing/agent.yaml'], resolution: unknown ? "unknown" : "not_resolvable", sourcePath: url.searchParams.get("sourcePath") }));
+        } else if (body.includes("ADVISED")) {
           res.writeHead(200, { "Content-Type": "application/json" });
           const invalid = body.includes("ADVISED-INVALID");
           res.end(JSON.stringify({ valid: !invalid, errors: invalid ? ["name is required"] : [], advisories: ['defaults.effort: non-string value "3" ignored; effort must be a text value'] }));
@@ -153,4 +158,27 @@ describe("rig agent", () => {
     expect(output).toContain("missing runtime");
     expect(exitCode).toBe(1);
   });
+  it.each([
+    ["UNRESOLVABLE", "not resolvable", 1],
+    ["UNKNOWN", "resolution unknown", undefined],
+  ] as const)("prints %s distinctly and passes the absolute source location", async (content, label, exit) => {
+    for (const json of [false, true]) {
+      const program = new Command();
+      program.addCommand(agentCommand(agentDeps(content)));
+      const { logs, exitCode } = await captureLogs(() => program.parseAsync([
+        "node", "rig", "agent", "validate", "specs/agent.yaml", ...(json ? ["--json"] : []),
+      ]));
+      expect(exitCode).toBe(exit);
+      if (json) {
+        const data = JSON.parse(logs.join("\n"));
+        expect(data.sourcePath).toBe(path.resolve("specs/agent.yaml"));
+        expect(data.valid).toBe(content === "UNKNOWN" ? null : false);
+      } else {
+        expect(logs.join("\n")).toContain("Agent spec " + label + ":\n  ");
+        expect(logs.join("\n")).not.toContain("Agent spec valid:");
+        expect(logs.join("\n")).not.toContain("Agent spec invalid:");
+      }
+    }
+  });
+
 });
