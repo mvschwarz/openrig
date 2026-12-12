@@ -1,4 +1,5 @@
 import * as YAML from "yaml";
+import { markdownSectionBody } from "./markdown-section.js";
 import { isMissionDotId, isSliceDotId } from "./dot-id.js";
 import { isScaffoldPlaceholderText, hasAuthoredNumberedItem, isPristineScaffoldSection } from "./scaffold-placeholder.js";
 
@@ -250,15 +251,11 @@ function c1ArtifactProblems(frontmatterRaw: string | null): string[] | null {
 // advisories. Headings are literals owned by this file ("Intent",
 // "Proof contract", "Intent visual") — no user input reaches the regex.
 function hasH2(content: string, heading: string): boolean {
-  return new RegExp(`^##\\s+${heading}\\s*$`, "m").test(content);
+  return h2Body(content, heading) !== null;
 }
 
 function h2Body(content: string, heading: string): string | null {
-  const match = new RegExp(`^##\\s+${heading}\\s*$`, "m").exec(content);
-  if (!match) return null;
-  const rest = content.slice(match.index + match[0].length);
-  const next = rest.search(/^##\s+/m);
-  return next === -1 ? rest : rest.slice(0, next);
+  return markdownSectionBody(content, new RegExp(`^##\\s+${heading}\\s*$`), /^##\s+/);
 }
 
 // A pilot slice's single `## Requirements` R list (a planning pilot's draft format, 2026-11-15): bullets that start
