@@ -27,7 +27,7 @@ import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../do
 import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
-import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, nativeProcessEvidence, mergeNativeProcessEvidence, type NativeProcessEvidence, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { isPerSeatRoleGuidance, perSeatRoleSkipWarning, DEFAULT_CLAUDE_MANAGED_BLOCK_FILE } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
@@ -148,7 +148,7 @@ function claudeWrappedLookupReason(line: string): string {
 export type SharedLegacyCollectorCheck = (cwd: string, path: string, nodeId?: string, projectLaunch?: { paneSession?: string }) => boolean;
 
 type ClaudeLaunch = { binding: NodeBinding; token: string; inPlace?: boolean; committedFork?: boolean; shellInvocation?: string;
-  executable?: string; selectedScript?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess };
+  executable?: string; selectedScript?: string; scriptLaunch?: boolean; evidence?: NativeProcessEvidence; process?: ClaudeLaunchedProcess };
 
 function launchMatchesBinding(launch: ClaudeLaunch, binding: NodeBinding): boolean {
   return launch.binding.id === binding.id && launch.binding.tmuxPane === binding.tmuxPane
@@ -1058,19 +1058,23 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // the launch's record of the process it started (#1077). A process found through a script launch
       // is trusted on its first sight only once every other check has passed (below), so that an
       // unconfirmed sample is not what the launch is held to.
-      const pin = () => {
-        launch.fingerprint = first.fingerprint;
+      const pin = (evidence: NativeProcessEvidence) => {
+        launch.evidence = evidence;
         if (first.process.startedAt) launch.process = { pid: first.process.pid, startedAt: first.process.startedAt };
       };
-      if (!launch.fingerprint && !first.afterScript) pin();
-      if (launch.fingerprint !== undefined && first.fingerprint !== launch.fingerprint) return probe;
+      const firstEvidence = nativeProcessEvidence(first);
+      if (!launch.evidence && !first.afterScript) pin(firstEvidence);
+      const pinned = launch.evidence ? mergeNativeProcessEvidence(launch.evidence, firstEvidence) : firstEvidence;
+      if (!pinned) return probe;
       const native = await observeClaudePaneProcess(observation);
-      if (native?.fingerprint !== first.fingerprint || !await hasExpectedPane()
+      const confirmed = native && mergeNativeProcessEvidence(pinned, nativeProcessEvidence(native));
+      if (!native || !confirmed || !await hasExpectedPane()
         || await (multiplePanesAllowed ? this.tmux.getPanePid(tmuxPane) : readNamedSessionPid(this.tmux, tmuxSession)) !== native.panePid
         || launches.get(binding.nodeId) !== launch) return probe;
-      if (!launch.fingerprint) pin();
-      // Another check of this launch can pin while this one awaits; only the pinned process is verified.
-      if (launch.fingerprint !== first.fingerprint) return probe;
+      // Another check can pin while this one awaits. Recheck it and keep newly readable boundaries.
+      const retained = launch.evidence ? mergeNativeProcessEvidence(launch.evidence, confirmed) : confirmed;
+      if (!retained) return probe;
+      pin(retained);
       return verifiedProbe;
     } catch { return probe; }
   }

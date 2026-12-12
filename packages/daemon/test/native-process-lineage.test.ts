@@ -1033,12 +1033,27 @@ describe("Claude's trailing positional prompt", () => {
     expect(await verifyClaudePaneProcess(actual)).toBeNull();
     expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
   });
+  it.each([true, false].flatMap(missingFirst => [true, false].map(prompt => ({ missingFirst, prompt }))))(
+    "tolerates a missing argument read during delivery: %j", async ({ missingFirst, prompt }) => {
+      const args = ["--resume", token, ...(prompt ? ["Read notes."] : [])];
+      const readable = input(args);
+      const missing = input(args, false);
+      const rows = [await readable.listProcesses(), await missing.listProcesses()];
+      if (missingFirst) rows.reverse();
+      let read = 0;
+      const actual = { ...readable, listProcesses: async () => rows[read++ % 2]! };
+      expect((await observeClaudeDelivery(actual)).state).toBe(prompt ? "unknown" : "verified");
+      read = 0;
+      if (!prompt) expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    });
   it("keeps argument boundaries in the two-sample process fingerprint", async () => {
     const first = input(["--resume", token, "--name", "seat@rig", "Read notes."]);
     const second = input(["--resume", token, "--name", "seat@rig Read notes."]);
     const samples = [await first.listProcesses(), await second.listProcesses()];
     expect(samples[0]![1]!.command).toBe(samples[1]![1]!.command);
     expect(await verifyClaudePaneProcess({ ...first, listProcesses: async () => samples.shift()! })).toBeNull();
+    const deliverySamples = [await first.listProcesses(), await second.listProcesses()];
+    expect((await observeClaudeDelivery({ ...first, listProcesses: async () => deliverySamples.shift()! })).state).toBe("conflict");
   });
   it("reads the fork parent from exact process arguments for handover", async () => {
     const actual = input(["--resume", parent, "--fork-session", "--session-id", token, "Read notes."]);

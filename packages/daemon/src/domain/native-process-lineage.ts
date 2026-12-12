@@ -780,7 +780,23 @@ function rotationProcess(row: NativeProcessRow, rotation: ClaudeResumeRotation |
 }
 
 /** `afterScript`: found by the script-launch or symlink rule, not the exact-path match; its first proof must be pinned. */
-export type NativeProcessObservation = { panePid: number; paneStartedAt?: string; process: NativeProcessRow; fingerprint: string; afterScript?: true };
+export type NativeProcessObservation = { panePid: number; paneStartedAt?: string; process: NativeProcessRow; fingerprint: string; evidence?: NativeProcessEvidence; afterScript?: true };
+
+/** Stable process identity and separately readable argument boundaries. The existing fingerprint
+ * remains the complete snapshot for callers that require byte-for-byte observation equality. */
+export type NativeProcessEvidence = { fingerprint: string; argv?: readonly (string | null)[] };
+export function nativeProcessEvidence(observation: NativeProcessObservation): NativeProcessEvidence {
+  return observation.evidence ?? { fingerprint: observation.fingerprint };
+}
+
+/** Missing arguments do not prove replacement. Retain every known boundary when pinning a launch,
+ * so an unreadable later sample cannot erase evidence against a different readable one. */
+export function mergeNativeProcessEvidence(first: NativeProcessEvidence, second: NativeProcessEvidence): NativeProcessEvidence | null {
+  if (first.fingerprint !== second.fingerprint || first.argv?.some((value, i) =>
+    value !== null && second.argv?.[i] != null && value !== second.argv[i])) return null;
+  return { fingerprint: first.fingerprint,
+    argv: first.argv?.map((value, i) => value ?? second.argv?.[i] ?? null) ?? second.argv };
+}
 export type CodexProcessObservation = NativeProcessObservation;
 
 /** The process still running the frozen `#!` script: the kernel starts it as `<interpreter> [one shebang option] <script>
@@ -895,9 +911,14 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     }
     if (runtime === "codex" && !belongsToPane) return [];
   }
-  return matches.map(({ process, chain }) => ({ panePid, paneStartedAt: chain.at(-1)?.startedAt, process,
-    fingerprint: JSON.stringify(chain.map(row =>
-      [row.pid, row.ppid, row.startedAt, row.pgid, row.tpgid, row.executableName, row.command, row.executablePath, row.argv])) }));
+  return matches.map(({ process, chain }) => {
+    const identity = chain.map(row =>
+      [row.pid, row.ppid, row.startedAt, row.pgid, row.tpgid, row.executableName, row.command, row.executablePath]);
+    return { panePid, paneStartedAt: chain.at(-1)?.startedAt, process,
+      fingerprint: JSON.stringify(identity.map((row, i) => [...row, chain[i]!.argv])),
+      ...(runtime === "claude-code" ? { evidence: { fingerprint: JSON.stringify(identity),
+        argv: chain.map(row => validNativeArgv(row) ? JSON.stringify(row.argv) : null) } } : {}) };
+  });
 }
 
 function selectNativeProcess(rows: NativeProcessRow[], panePid: number, expectedToken?: string | null, requireResume = false, runtime: NativeRuntime = "codex", selectedExecutable?: string, rotation?: ClaudeResumeRotation | null, scriptLaunch?: boolean, requireArgv = false, selectedScript?: string): NativeProcessObservation | null {
@@ -1248,7 +1269,7 @@ export async function verifyClaudePaneProcess(input: Parameters<typeof observeNa
   const first = await observeClaudePaneProcess(input);
   if (!first) return null;
   const second = await observeClaudePaneProcess(input);
-  return second?.fingerprint === first.fingerprint ? second : null;
+  return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
 }
 
 /** One foreground-runtime observation, without a conversation identity claim.
@@ -1268,7 +1289,7 @@ export async function verifyClaudePaneRuntime(input: Parameters<typeof observeCl
   const first = await observeClaudePaneRuntime(input);
   if (!first) return null;
   const second = await observeClaudePaneRuntime(input);
-  return second?.fingerprint === first.fingerprint ? second : null;
+  return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
 }
 
 /** The `ps` start time (lstart, local time) of the one stable Claude foreground
@@ -1426,7 +1447,7 @@ export async function observeClaudeDelivery(
   opts: { unknownKeepsIdle?: boolean; consoleProcesses?: typeof readWindowsConsoleProcesses } = {},
 ): Promise<ClaudeDeliveryObservation> {
   const unknown = { state: "unknown" as const, detail: "Claude runtime identity could not be established" };
-  const sample = async (): Promise<ClaudeDeliveryObservation & { fingerprint?: string }> => {
+  const sample = async (): Promise<ClaudeDeliveryObservation & { evidence?: NativeProcessEvidence }> => {
     try {
       const pid = await input.tmux.getPanePid(input.target);
       if (!pid) return unknown;
@@ -1436,7 +1457,7 @@ export async function observeClaudeDelivery(
       if (!chain) return { state: "conflict", detail: "Multiple Claude processes occupy the bound foreground" };
       const native = chain[0];
       if (native) {
-        const fingerprint = native.fingerprint;
+        const evidence = nativeProcessEvidence(native);
         const identities = chain.map((link) => claudeSessionIdentity(claudeProcessArgs(link.process), claudeExactArgv(link.process) !== null));
         const named = new Set(identities.filter((value): value is string => typeof value === "string"));
         if (named.size > 1) {
@@ -1445,10 +1466,10 @@ export async function observeClaudeDelivery(
           // that held before forks were read, without verifying either.
           const unforked = new Set(identities.filter((value, index): value is string =>
             typeof value === "string" && !claudeArgvIds(claudeProcessArgs(chain[index]!.process), claudeExactArgv(chain[index]!.process) !== null)?.fork));
-          if (unforked.size <= 1) return { state: "unknown", detail: "A Claude process and a fork of a conversation share the bound foreground; current conversation is unverified", fingerprint };
-          return { state: "conflict", detail: "Claude processes in the bound foreground name different conversations", fingerprint };
+          if (unforked.size <= 1) return { state: "unknown", detail: "A Claude process and a fork of a conversation share the bound foreground; current conversation is unverified", evidence };
+          return { state: "conflict", detail: "Claude processes in the bound foreground name different conversations", evidence };
         }
-        if (!input.expectedToken) return { ...unknown, fingerprint };
+        if (!input.expectedToken) return { ...unknown, evidence };
         // argv records launch identity, not the current conversation: /clear can
         // rotate the hook-persisted token without replacing this process. A sole
         // launch-token mismatch cannot distinguish that from stale resume metadata.
@@ -1460,19 +1481,19 @@ export async function observeClaudeDelivery(
         const launchedAs = (index: number) => identities[index] === input.expectedToken
           || (identities[index] === input.rotation?.token && rotationProcess(chain[index]!.process, input.rotation));
         if (named.size === 1 && !chain.some((_link, index) => launchedAs(index))) {
-          return { state: "unknown", detail: "Claude launch identity differs from the stored conversation; current conversation is unverified", fingerprint };
+          return { state: "unknown", detail: "Claude launch identity differs from the stored conversation; current conversation is unverified", evidence };
         }
         return launchedAs(0)
-          ? { state: "verified", detail: "Expected Claude conversation in the bound foreground", fingerprint }
-          : { ...unknown, fingerprint };
+          ? { state: "verified", detail: "Expected Claude conversation in the bound foreground", evidence }
+          : { ...unknown, evidence };
       }
       // Main's rule here: only a single Codex process is a conflicting runtime.
       // A Codex launcher chain in a Claude seat keeps warn-and-send (#1088 review).
       const other = nativeProcessCandidates(rows, pid, "codex").length === 1 ? selectNativeProcess(rows, pid) : null;
-      if (other) return { state: "conflict", detail: "A different native runtime occupies the bound foreground", fingerprint: other.fingerprint };
+      if (other) return { state: "conflict", detail: "A different native runtime occupies the bound foreground", evidence: nativeProcessEvidence(other) };
       const root = await observedIdleShellRoot(rows, pid, opts.consoleProcesses);
       if (root) {
-        return { state: "idle_shell", detail: "The bound foreground is an idle shell with no receiving child", fingerprint: shellFingerprint(root) };
+        return { state: "idle_shell", detail: "The bound foreground is an idle shell with no receiving child", evidence: { fingerprint: shellFingerprint(root) } };
       }
       return unknown;
     } catch { return unknown; }
@@ -1486,8 +1507,9 @@ export async function observeClaudeDelivery(
     if (first.state === "idle_shell" && second.state === "unknown") return first;
     if (second.state === "idle_shell" && first.state === "unknown") return second;
   }
-  if (first.fingerprint && second.fingerprint && first.fingerprint !== second.fingerprint) {
+  const same = first.evidence && second.evidence && mergeNativeProcessEvidence(first.evidence, second.evidence);
+  if (first.evidence && second.evidence && !same) {
     return { state: "conflict", detail: "The observed foreground process changed during delivery verification" };
   }
-  return first.state === second.state && first.fingerprint && first.fingerprint === second.fingerprint ? second : unknown;
+  return first.state === second.state && same ? second : unknown;
 }
