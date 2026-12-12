@@ -378,6 +378,77 @@ describe("context observations retain their compaction target", () => {
       return { name, poller, prep };
     }
 
+    const r10Changes = (["prepared", "post-compact"] as const).flatMap(stage =>
+      (["fresh-known", "stale-known", "unknown"] as const).flatMap(sample =>
+        [false, true].flatMap(priorConflict => (["missing", "parse"] as const).flatMap(gap =>
+          (["absent", "older-A"] as const).map(hook => ({ stage, sample, priorConflict, gap, hook }))))));
+    it.each(r10Changes)("r10 retires A before write admission: $stage/$sample/held=$priorConflict/$gap/$hook", async ({ stage, sample, priorConflict, gap, hook }) => {
+      const { name, poller, prep } = await held();
+      if (stage === "post-compact") await poller.pollOnce();
+      const sidecar = join(home, "state", "context-usage", `${name}.json`);
+      const nodeId = guard.target(name).nodeId;
+      if (priorConflict) {
+        usage(name, 90, minutesAgo(0), "unproven-B");
+        writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(fs.readFileSync(sidecar, "utf8")), occupant_generation: null }));
+        await poller.pollOnce();
+        expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBe(true);
+      }
+      if (hook === "older-A") {
+        const session = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(nodeId) as { id: string };
+        registry.updateResumeToken(session.id, "claude_id", "native-fixture", "hook");
+      }
+      const before = send.mock.calls.length;
+      await guard.set(nodeId, true, "owner@fixture", "pause");
+      usage(name, sample === "unknown" ? null : 90, minutesAgo(sample === "stale-known" ? 20 : 0), "accepted-B");
+      await poller.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before);
+      expect(enforcer.getPreparationState(name)).toMatchObject({ attemptId: prep.attemptId, status: "stopped" });
+      expect(enforcer.hasPendingPostCompactStage(name)).toBe(false);
+      const record = JSON.parse(fs.readFileSync(join(dirname(prep.mapPath), "COMPACTION-STATE.json"), "utf8"));
+      expect(record.phase).toBe("ended");
+      if (gap === "missing") rmSync(sidecar); else writeFileSync(sidecar, "{");
+      await poller.pollOnce();
+      await guard.set(nodeId, false, "owner@fixture", "resume");
+      await poller.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before);
+    });
+
+    it.each((["prepared", "post-compact"] as const).flatMap(stage =>
+      (["fresh-known", "unknown"] as const).map(sample => ({ stage, sample }))))(
+      "r10 accepted A resolves its own conflict while paused, then delivers: $stage/$sample", async ({ stage, sample }) => {
+        const { name, poller } = await held();
+        if (stage === "post-compact") await poller.pollOnce();
+        const sidecar = join(home, "state", "context-usage", `${name}.json`);
+        usage(name, 90, minutesAgo(0), "unproven-B");
+        writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(fs.readFileSync(sidecar, "utf8")), occupant_generation: null }));
+        await poller.pollOnce();
+        expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBe(true);
+        const before = send.mock.calls.length;
+        const nodeId = guard.target(name).nodeId;
+        await guard.set(nodeId, true, "owner@fixture", "pause");
+        usage(name, sample === "unknown" ? null : 90);
+        await poller.pollOnce();
+        expect(enforcer.getPreparationState(name)?.conversationIdentityUnresolved).toBeUndefined();
+        expect(send).toHaveBeenCalledTimes(before);
+        rmSync(sidecar);
+        await guard.set(nodeId, false, "owner@fixture", "resume");
+        await poller.pollOnce();
+        expect(send).toHaveBeenCalledTimes(before + 1);
+      });
+
+    it("r10 records a fresh accepted dip while typing is paused", async () => {
+      const { name, poller, prep } = await held();
+      const nodeId = guard.target(name).nodeId;
+      await guard.set(nodeId, true, "owner@fixture", "pause");
+      usage(name, 20);
+      await poller.pollOnce();
+      expect(enforcer.getPreparationState(name)).toMatchObject({ attemptId: prep.attemptId, status: "stopped" });
+      rmSync(join(home, "state", "context-usage", `${name}.json`));
+      await guard.set(nodeId, false, "owner@fixture", "resume");
+      await poller.pollOnce();
+      expect(compacts()).toHaveLength(1);
+    });
+
     it("r9 records a confirmed conversation change while typing is paused", async () => {
       const { name, poller, prep } = await held();
       const nodeId = guard.target(name).nodeId;

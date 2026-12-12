@@ -985,7 +985,8 @@ export class ClaudeCompactionEnforcer {
     // An unsampled poll re-checks in drainPendingPreparedCompact.
     if (input.runtime === "claude-code" && input.usedPercentage != null) await this.recheckHeldNotices(input.sessionName);
     if (gated) return gated;
-    return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input));
+    if (input.runtime === "claude-code" && input.usedPercentage != null) this.reseedIfOwed(input.sessionName);
+    return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
   }
 
   private liveGeneration(session: string): string | null {
@@ -1169,8 +1170,7 @@ export class ClaudeCompactionEnforcer {
         ?? this.records.get(unsampled.sessionName)?.record.sessionId;
       const contrary = identityConflict === true
         || (!unsampled.sessionId && !!conversation && !!fallbackSessionId && fallbackSessionId !== conversation);
-      if (this.conversationIdentityHeld(unsampled, contrary)) return { triggered: false, reason: "conversation_identity_unknown" };
-      return undefined;
+      return this.observePendingStageIdentity(unsampled, contrary);
     };
     return this.withDeliveryGuard(unsampled, async () => {
       if (!unsampled.sessionId && fallbackSessionId) unsampled.sessionId = fallbackSessionId;
@@ -1466,16 +1466,8 @@ export class ClaudeCompactionEnforcer {
         return { triggered: false, reason: "stale_generation" };
       }
     }
-    if (pendingStage) {
-      const conversation = attempt?.sessionId ?? this.records.get(input.sessionName)?.record.sessionId;
-      // No evidence delivers; only a remembered contradiction holds. An accepted identity resolves the hold,
-      // and a proven change ends management without replaying /compact.
-      if (this.conversationIdentityHeld(input)) return { triggered: false, reason: "conversation_identity_unknown" };
-      if (conversation && input.sessionId && input.sessionId !== conversation) {
-        this.cancelPreparation(input.sessionName);
-        return { triggered: false, reason: "preparation_stopped" };
-      }
-    }
+    const identity = this.observePendingStageIdentity(input);
+    if (identity) return identity;
     // #3389: an accepted /compact is not a compaction. The first step waits for the seat's own report of it, up to a bound.
     if (pendingStage === "turn_boundary" && this.compactSignalPending(input.sessionName)) {
       return { triggered: false, reason: "awaiting_compact_signal" };
@@ -1608,31 +1600,34 @@ export class ClaudeCompactionEnforcer {
     return null;
   }
 
-  private async maybeAutoCompactUnchecked(input: EnforcerInput): Promise<EnforcerOutcome> {
-    if (input.runtime !== "claude-code") {
-      return { triggered: false, reason: "runtime_filter" };
+  /** Retire a different conversation's owed restore before resolving its hold. Custody-only: no input. */
+  private observePendingStageIdentity(input: EnforcerInput, contrary = false): EnforcerOutcome | undefined {
+    if (!this.pendingPostCompactRestore.has(input.sessionName)) return undefined;
+    const stageGen = this.pendingStageGeneration.get(input.sessionName);
+    const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
+    if (stageGen != null && liveGen != null && liveGen !== stageGen) {
+      this.invalidateOccupant(input.sessionName, stageGen);
+      return { triggered: false, reason: "stale_generation" };
     }
-    if (input.usedPercentage == null) {
-      return { triggered: false, reason: "no_usage_data" };
+    const conversation = this.pendingPreCompactPrep.get(input.sessionName)?.sessionId
+      ?? this.records.get(input.sessionName)?.record.sessionId;
+    if (!contrary && conversation && input.sessionId && input.sessionId !== conversation) {
+      // Leave the old conflict recorded until the old attempt is ended; never publish a resolved-but-owed A for B.
+      this.cancelPreparation(input.sessionName);
+      return { triggered: false, reason: "preparation_stopped" };
     }
+    if (this.conversationIdentityHeld(input, contrary)) return { triggered: false, reason: "conversation_identity_unknown" };
+    return undefined;
+  }
 
+  /** Apply an accepted sample's identity and dip bookkeeping even while typing is paused. */
+  private observeAutoCompact(input: EnforcerInput): EnforcerOutcome | undefined {
+    if (input.runtime !== "claude-code") return { triggered: false, reason: "runtime_filter" };
+    if (input.usedPercentage == null) return { triggered: false, reason: "no_usage_data" };
     const policy = this.settingsStore.resolveClaudeCompactionPolicy();
-    // Defense in depth: the CLI + daemon set() paths reject invalid
-    // threshold values, but a hand-edited ~/.openrig/config.json could
-    // still inject 0, 101, NaN, or a non-integer. The enforcer treats
-    // out-of-contract policy as disabled (safer-failure direction) so
-    // compaction lifecycle remains operator-controlled even on bad
-    // config. Mirrors the per-key constraint in
-    // user-settings/settings-store.ts KEY_CONSTRAINTS.
-    if (!isValidThresholdPercent(policy.thresholdPercent)) {
-      return { triggered: false, reason: "invalid_policy" };
-    }
-    this.recoverAfterRestart(input, policy.preparationRoot || null);
-    await this.noteEndedPreparation(input, policy);
-    // A trigger sample must not block work already owed to this occupant. Restore reads can
-    // themselves exceed a low threshold; keep the same stage, authorization and idle gates.
-    const drained = await this.drainPendingStage(input, policy);
-    if (drained) return drained;
+    if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
+    // An owed restore takes precedence over usage bookkeeping, as in the writing phase.
+    if (this.pendingPostCompactRestore.has(input.sessionName)) return this.observePendingStageIdentity(input);
     // Another conversation, proved by both sample and attempt naming theirs, ends an armed or held automatic attempt, on a
     // low sample as on a high one, as in the stale-sample drain: the map is of a context that is gone, and a later sample
     // whose conversation reads unknown must not compact with it.
@@ -1677,6 +1672,34 @@ export class ClaudeCompactionEnforcer {
     if (armed && this.conversationIdentityHeld(input)) return { triggered: false, reason: "conversation_identity_unknown" };
     // A climb back above the threshold keeps the dip's mark (belowSince): the attempt that dipped is never held (#2682).
 
+    return undefined;
+  }
+
+  private async maybeAutoCompactUnchecked(input: EnforcerInput): Promise<EnforcerOutcome> {
+    if (input.runtime !== "claude-code") {
+      return { triggered: false, reason: "runtime_filter" };
+    }
+    if (input.usedPercentage == null) {
+      return { triggered: false, reason: "no_usage_data" };
+    }
+
+    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
+    // Defense in depth: the CLI + daemon set() paths reject invalid
+    // threshold values, but a hand-edited ~/.openrig/config.json could
+    // still inject 0, 101, NaN, or a non-integer. The enforcer treats
+    // out-of-contract policy as disabled (safer-failure direction) so
+    // compaction lifecycle remains operator-controlled even on bad
+    // config. Mirrors the per-key constraint in
+    // user-settings/settings-store.ts KEY_CONSTRAINTS.
+    if (!isValidThresholdPercent(policy.thresholdPercent)) {
+      return { triggered: false, reason: "invalid_policy" };
+    }
+    this.recoverAfterRestart(input, policy.preparationRoot || null);
+    await this.noteEndedPreparation(input, policy);
+    // A trigger sample must not block work already owed to this occupant. Restore reads can
+    // themselves exceed a low threshold; keep the same stage, authorization and idle gates.
+    const drained = await this.drainPendingStage(input, policy);
+    if (drained) return drained;
     // No new automatic compaction while disabled. An already-owed stage above uses
     // drainPendingStage's existing operator-initiated manual exemption.
     if (!policy.enabled) {
