@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { accountHomePlanMatches } from "../lib/account-home-switch.js";
+import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, terminalAuthHeaders } from "../client.js";
@@ -1877,9 +1877,10 @@ how it ended.
 
 Costs: a new conversation (history isn't converted, only the handover carries
 over); the seat's pane and scrollback change; the team file isn't rewritten (a
-later converge reports a deferred change_runtime); the source runtime's model,
-effort, Codex profile and native permission choice are cleared, not mapped (an
-account move within one runtime keeps the permission choice); two processes run
+later converge reports a deferred change_runtime); on a change of runtime, the
+source runtime's model, effort, Codex profile and native permission choice are
+cleared, not mapped (an account move within one runtime keeps them unless one is
+given); two processes run
 until cutover; messages sent to the seat during the switch are
 held, not typed, and need sending again afterwards.
 Codex, Claude Code, Pi, OMP RPC (omp), the native OMP UI (omp-tui) and installed community-harness seats, single-pane seats only. --dry-run lists the details.
@@ -2002,8 +2003,6 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
         console.log(`${name} already runs ${String(data["to"])}. Nothing changed.`);
         return;
       }
-      const label = (source: string) => source === "explicit" ? "as given" : source === "agent_spec" ? "from the seat's agent spec" : "the runtime's default";
-      const settings = (data["settings"] ?? {}) as Record<string, { value: string | null; source: string }>;
       if (data["dryRun"]) console.log(`Runtime switch plan for ${name}: ${String(data["from"])} -> ${String(data["to"])}. Nothing changes until you run it without --dry-run.`);
       else if (data["recoveryPending"] === true) console.log(`Recovery is still pending for ${name} (switch ${String(data["switchId"])}); the runtime switch is not complete.`);
       else console.log(`Switched ${name} from ${String(data["from"])} to ${String(data["to"])} (switch ${String(data["switchId"])}).`);
@@ -2012,13 +2011,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       const accountToken = data["accountToken"] as { label: string; tokenFile: string } | undefined;
       if (accountToken) console.log(`Claude token reference: ${accountToken.label}, read from ${accountToken.tokenFile} at launch`);
       console.log(`Settings on ${String(data["to"])}:`);
-      for (const [key, title] of [["model", "model"], ["effort", "effort"], ["advisor", "advisor"], ["codexConfigProfile", "Codex profile"]] as const) {
-        const setting = settings[key];
-        if (!setting || (key === "advisor" && data["to"] !== "claude-code") || (key === "codexConfigProfile" && data["to"] !== "codex")) continue;
-        console.log(`  ${title}: ${setting.value ?? "none"} (${label(setting.source)})`);
-      }
-      const permission = data["permission"] as { mode: string; source: string } | undefined;
-      if (permission) console.log(`  permissions: ${permission.source === "explicit" ? `${permission.mode} (as given)` : permission.source === "kept" ? `${permission.mode} (the seat's own choice, kept)` : "the seat's member and rig policy"}`);
+      for (const line of switchPlanSettingLines(data)) console.log(line);
       const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; blocker?: { code: string; message: string } } | undefined;
       if (data["dryRun"] && permissionCheck?.blocker) {
         console.log(`Blocker (${permissionCheck.blocker.code}). ${permissionCheck.blocker.message}`);
@@ -2032,9 +2025,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
         console.log("Costs:");
         for (const cost of (data["costs"] as string[] | undefined) ?? []) console.log(`  - ${cost}`);
       } else {
-        const confirmation = data["confirmation"] as { note: string } | undefined;
-        if (confirmation) console.log(`The successor confirmed the handover: "${confirmation.note}"`);
-        console.log(`Queue: ${String(data["openRows"] ?? 0)} open rows stay addressed to the seat; ${String(data["claimsMoved"] ?? 0)} claims moved to the successor.`);
+        for (const line of switchOutcomeLines(data)) console.log(line);
       }
       for (const warning of (data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
       if (data["recoveryPending"] === true) process.exitCode = 1;

@@ -216,7 +216,7 @@ const COSTS = [
   "A new conversation: native history isn't converted; only the handover carries over.",
   "Same address, different terminal: the seat's session and address stay, its pane and scrollback change.",
   "The team file isn't rewritten: the database and rig export show the new runtime, the imported YAML keeps the old one, so a later converge reports a deferred change_runtime.",
-  "Source settings are cleared, not mapped: model, effort, Codex profile and, when the runtime changes, an explicit native permission choice (an account move within one runtime keeps it). A model or effort the seat's agent spec declares for the source runtime doesn't apply either.",
+  "When the runtime changes, source settings are cleared, not mapped: model, effort, Codex profile and an explicit native permission choice; a model or effort the seat's agent spec declares for the source runtime doesn't apply either. An account move within one runtime keeps the seat's model, effort, advisor, Codex profile and permission choice unless one is given.",
   "A second process runs on the target's account until cutover.",
   "OpenRig adds allow rules for a Claude successor's own switch steps (its identity read, the confirmation, its queue reads when it takes over), so in any permission mode they don't normally prompt. Two exceptions: the seat's own Claude deny and ask rules still come first (a matching deny rule blocks a step; a matching ask rule prompts, or under Claude's dontAsk mode denies it), and the confirmation gets no rule when the seat's name can't be written literally in one, so it follows the seat's permission mode: it can ask, or under dontAsk be denied. The read-only ones stay allowed in that Claude conversation until a fresh launch; its mode covers everything else.",
   "Messages sent to the seat while it switches are held, not typed; rig send says the seat is switching and until when, and they need sending again afterwards.",
@@ -357,11 +357,7 @@ export class SeatRuntimeSwitchService {
       const problem = isolatedClaudeAccountProblem(input.accountHome, node.cwd, !!input.accountToken, input.accountToken?.kind === "api-key");
       if (problem) return refuse("invalid_runtime_settings", problem);
     }
-    // An account change keeps this Pi seat's current model and effort unless explicitly changed.
-    if (target === "pi" && node.runtime === "pi") {
-      explicit.model ??= node.model ?? undefined;
-      explicit.effort ??= readSeatEffort(db, node.id)?.effective ?? node.effort ?? undefined;
-    }
+    // An account move within one runtime keeps the seat's own model and effort unless one is given (planRuntimeSwitchMaterials).
     const predecessorGeneration = sessionRegistry.currentOccupantTenure(node.id)?.generationUuid;
     const running = sessionRegistry.getSessionsForRig(node.rigId).filter((session) => session.nodeId === node.id && session.status === "running");
     const unsupported = !sessionName || !binding?.tmuxPane ? NO_PANE
@@ -802,11 +798,15 @@ export class SeatRuntimeSwitchService {
       }
       const at = this.now().toISOString();
       const spec = materials.resolvedSpec;
+      // The plan decides the authored effort: the seat's own when it kept it, else the plan's value. The seat's own choice is read
+      // now, within one runtime with no effort given, so a `rig seat set-effort` made while the successor confirmed survives.
+      const keepsEffort = materials.settings.effort.source === "kept";
+      const keepsChoice = target === node.runtime && ctx.input.effort === undefined;
       db.prepare(`UPDATE nodes SET runtime = ?, model = ?, effort = ?, effort_choice = ?, advisor = ?, codex_config_profile = ?,
         ${spec ? "resolved_spec_name = ?, resolved_spec_version = ?, resolved_spec_hash = ?, restore_policy = ?," : ""}
         occupant_lifecycle = 'active', continuity_outcome = 'fresh', handover_result = 'complete', previous_occupant = ?, handover_at = ? WHERE id = ?`)
-        .run(target, materials.settings.model.value, target === "pi" && node.runtime === "pi" && ctx.input.effort === undefined ? node.effort ?? null : materials.settings.effort.value,
-          target === "pi" && node.runtime === "pi" && ctx.input.effort === undefined ? readSeatEffort(db, node.id)?.choice ?? null : null, materials.settings.advisor.value, materials.settings.codexConfigProfile.value,
+        .run(target, materials.settings.model.value, keepsEffort ? node.effort ?? null : materials.settings.effort.value,
+          keepsChoice ? readSeatEffort(db, node.id)?.choice ?? null : null, materials.settings.advisor.value, materials.settings.codexConfigProfile.value,
           ...(spec ? [spec.name, spec.version, spec.hash, spec.restorePolicy] : []), ctx.sessionName, at, node.id);
       db.prepare("UPDATE nodes SET account_home = ?, claude_token_ref = CASE WHEN ? THEN ? ELSE claude_token_ref END WHERE id = ?")
         .run(ctx.input.accountHome ?? null, ctx.input.accountHome !== undefined || node.accountHome || (target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui")) ? 1 : 0,

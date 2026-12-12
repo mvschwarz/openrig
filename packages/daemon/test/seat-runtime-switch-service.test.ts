@@ -37,6 +37,7 @@ import { activityRoutes } from "../src/routes/activity.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
+import { readSeatEffort } from "../src/domain/seat-effort.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
@@ -1506,6 +1507,119 @@ profiles:
     expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({
       claudePermissions: rules, claudeAutoMode, permissionMode: "acceptEdits", claudeMcp,
     }), expect.objectContaining({ name: SEAT }));
+  });
+
+  it("a Codex account move keeps the seat's model, effort and Codex profile, says they're kept, and clears nothing", async () => {
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    db.prepare("UPDATE nodes SET effort_choice = 'xhigh' WHERE id = ?").run(nodeId);
+    const target = adapter("codex");
+    const svc = service({ runtimeAdapters: { codex: target } });
+    const move = { seatRef: SEAT, runtime: "codex", accountHome, reason: "Use API budget" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, settings: { model: { value: "gpt-5.5", source: "kept" }, effort: { value: "xhigh", source: "kept" },
+      codexConfigProfile: { value: "fast", source: "kept" } } });
+    expect((preview as { dropped: unknown[] }).dropped).toEqual([]);
+    expect((preview as { costs: string[] }).costs.join(" ")).toMatch(/account move within one runtime keeps the seat's model/);
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect(vi.mocked(target.launchHarness).mock.calls[0]![0]).toMatchObject({ model: "gpt-5.5", effort: "xhigh", codexConfigProfile: "fast" });
+    expect(nodeRow()).toMatchObject({ model: "gpt-5.5", effort: "high", effort_choice: "xhigh", codex_config_profile: "fast" });
+  });
+
+  it("a Claude account move keeps the seat's model, effort choice and advisor", async () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    db.prepare(`UPDATE nodes SET runtime = 'claude-code', model = 'claude-sonnet-5-5', effort = 'medium', effort_choice = 'high',
+      advisor = 'claude-opus-5-5', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?`).run(nodeId);
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account" } as const;
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, settings: { model: { value: "claude-sonnet-5-5", source: "kept" },
+      effort: { value: "high", source: "kept" }, advisor: { value: "claude-opus-5-5", source: "kept" } } });
+    expect((preview as { dropped: unknown[] }).dropped).toEqual([]);
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0]).toMatchObject({ model: "claude-sonnet-5-5", effort: "high", advisor: "claude-opus-5-5" });
+    expect(nodeRow()).toMatchObject({ runtime: "claude-code", model: "claude-sonnet-5-5", effort: "medium", effort_choice: "high", advisor: "claude-opus-5-5" });
+  });
+
+  it.each([["the seat's own model", "claude-sonnet-5-5"], ["another model", "claude-haiku-5-5"]])(
+    "a Claude account move given %s says the model is as given and doesn't also list it as cleared", async (_, model) => {
+      const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+      db.prepare(`UPDATE nodes SET runtime = 'claude-code', model = 'claude-sonnet-5-5', effort = 'medium', effort_choice = 'high',
+        claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?`).run(nodeId);
+      const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } });
+      const move = { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, model, reason: "Select account" } as const;
+      const preview = await svc.setRuntime({ ...move, dryRun: true });
+      expect(preview).toMatchObject({ ok: true, settings: { model: { value: model, source: "explicit" }, effort: { value: "high", source: "kept" } } });
+      expect((preview as { dropped: unknown[] }).dropped).toEqual([]);
+      successorConfirms(svc);
+      expect(await svc.setRuntime(move)).toMatchObject({ ok: true });
+      expect(nodeRow()).toMatchObject({ model, effort: "medium", effort_choice: "high" });
+    });
+
+  /** A Claude seat with no effort of its own, whose agent spec declares `high`, and an account move for it. */
+  const claudeSpecEffortSeat = () => {
+    const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
+    const project = path.join(home, "project"), agentDir = path.join(home, "agents", "impl");
+    fs.mkdirSync(project, { recursive: true }); fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "agent.yaml"), `name: impl\nversion: "1.0.0"\ndefaults:\n  effort: high\nprofiles:\n  default:\n    uses:\n      skills: []\n`);
+    db.prepare(`UPDATE nodes SET runtime = 'claude-code', model = 'claude-sonnet-5-5', effort = NULL, effort_choice = NULL, claude_token_ref = NULL,
+      codex_config_profile = NULL, cwd = ?, agent_ref = ?, profile = 'default', resolved_spec_name = 'impl' WHERE id = ?`).run(project, `path:${agentDir}`, nodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')").run(nodeId);
+    const claude = adapter("claude-code");
+    return { claude, svc: service({ runtimeAdapters: { "claude-code": claude } }),
+      move: { seatRef: SEAT, runtime: "claude-code", accountHome: targetHome, reason: "Select account" } as const };
+  };
+
+  /** The successor confirms after a `rig seat set-effort` made while the switch waited for it. */
+  const choiceMadeWhileConfirming = (svc: SeatRuntimeSwitchService, choice: string) => {
+    successorConfirms(svc);
+    const confirm = onSleep;
+    onSleep = () => { if (openSwitch()?.phase === "preparing") rigRepo.setNodeEffortChoice(nodeId, choice); return confirm?.(); };
+  };
+
+  it("a Claude account move with no effort of the seat's own saves the effort the plan took from its agent spec", async () => {
+    const { claude, svc, move } = claudeSpecEffortSeat();
+    const preview = await svc.setRuntime({ ...move, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, settings: { model: { value: "claude-sonnet-5-5", source: "kept" }, effort: { value: "high", source: "agent_spec" } } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect(vi.mocked(claude.launchHarness).mock.calls[0]![0]).toMatchObject({ effort: "high" });
+    expect(nodeRow()).toMatchObject({ effort: "high", effort_choice: null });
+    // What the seat's next handover or restore launches with.
+    expect(readSeatEffort(db, nodeId)?.effective).toBe("high");
+  });
+
+  it("a Claude account move keeps an effort choice made while the successor confirms, beside the spec's effort", async () => {
+    const { svc, move } = claudeSpecEffortSeat();
+    choiceMadeWhileConfirming(svc, "max");
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect(nodeRow()).toMatchObject({ effort: "high", effort_choice: "max" });
+    expect(readSeatEffort(db, nodeId)?.effective).toBe("max");
+  });
+
+  it("a Pi account move keeps an effort choice made while the successor confirms", async () => {
+    db.prepare("UPDATE nodes SET runtime = 'pi', model = 'mistral/devstral', effort = NULL, effort_choice = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const base = path.join(home, "state", "pi");
+    fs.mkdirSync(piSeatPaths(base, SEAT).agentDir, { recursive: true });
+    const accountHome = path.join(home, "account"); fs.mkdirSync(accountHome);
+    fs.writeFileSync(path.join(accountHome, "auth.json"), "selected-login");
+    const target = adapter("pi");
+    vi.mocked(target.launchHarness).mockImplementation(async binding => {
+      const successor = piSeatPaths(piAccountSwitchStateRoot(base, binding.launchGeneration!), SEAT);
+      fs.mkdirSync(successor.sessionsDir, { recursive: true });
+      const token = path.join(successor.sessionsDir, "conversation.jsonl");
+      fs.writeFileSync(token, "{}");
+      fs.writeFileSync(successor.runnerStatePath, JSON.stringify({ ready: true, sessionFile: token, launchId: "successor", updatedAt: "now" }));
+      return { ok: true, resumeType: "pi_session_file", resumeToken: token };
+    });
+    const svc = service({ runtimeAdapters: { pi: target } });
+    choiceMadeWhileConfirming(svc, "max");
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "pi", accountHome, reason: "Change budget" }))
+      .toMatchObject({ ok: true, changed: true, recoveryPending: false });
+    expect(nodeRow()).toMatchObject({ runtime: "pi", effort: null, effort_choice: "max" });
+    expect(readSeatEffort(db, nodeId)?.effective).toBe("max");
   });
 
   it("refuses unreadable target rules while keeping sends to the current occupant available", async () => {
