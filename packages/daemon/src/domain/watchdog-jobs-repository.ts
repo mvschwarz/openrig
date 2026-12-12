@@ -1,3 +1,4 @@
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { parseDocument, stringify } from "yaml";
@@ -354,8 +355,7 @@ export class WatchdogJobsRepository {
 
   /**
    * Issue #1180 — the latest context-usage sample recorded for a seat under its
-   * CURRENT occupant generation (sampled after the live tenure's boot, mirroring
-   * the GHOST-STAGE generation guard in ContextUsageStore). Null = no usable
+   * CURRENT occupant, using the same writer identity as ContextUsageStore. Null = no usable
    * sample; the caller decides between skip and terminal.
    */
   findContextUsageForSession(
@@ -371,9 +371,7 @@ export class WatchdogJobsRepository {
     if (!occupantGeneration) return null;
     const row = this.db
       .prepare(
-        `SELECT usage.used_percentage, usage.context_window_size,
-                usage.total_input_tokens, usage.total_output_tokens,
-                usage.sampled_at
+        `SELECT usage.*
            FROM sessions AS session
            JOIN occupant_tenures AS tenure
              ON tenure.node_id = session.node_id
@@ -385,18 +383,22 @@ export class WatchdogJobsRepository {
             AND usage.availability = 'known'
             AND COALESCE(usage.source, '') != 'runner_reported'
             AND usage.sampled_at IS NOT NULL
-            AND julianday(usage.sampled_at) >= julianday(tenure.boot_at)
           ORDER BY session.id DESC
           LIMIT 1`,
       )
       .get(occupantGeneration, targetSession, targetSession) as {
+      node_id: string;
+      session_id: string | null;
+      session_name: string | null;
+      occupant_generation?: string | null;
       used_percentage: number | null;
       context_window_size: number | null;
       total_input_tokens: number | null;
       total_output_tokens: number | null;
       sampled_at: string | null;
     } | undefined;
-    if (!row) return null;
+    if (!row || contextSampleOwnership(this.db, row.node_id, { sessionId: row.session_id,
+      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return null;
     const contextWindowSize = row.context_window_size ?? null;
     const usedPercentage = row.used_percentage ?? null;
     // Token estimate: seat-reported totals when present (Codex token_count),
@@ -576,7 +578,7 @@ export class WatchdogJobsRepository {
     if (!occupantGeneration) return null;
     const row = this.db
       .prepare(
-        `SELECT usage.transcript_path
+        `SELECT usage.node_id, usage.session_id, usage.session_name, usage.occupant_generation, usage.transcript_path
            FROM sessions AS session
            JOIN occupant_tenures AS tenure
              ON tenure.node_id = session.node_id
@@ -588,12 +590,14 @@ export class WatchdogJobsRepository {
             AND usage.transcript_path IS NOT NULL
             AND usage.transcript_path != ''
             AND usage.sampled_at IS NOT NULL
-            AND julianday(usage.sampled_at) >= julianday(tenure.boot_at)
           ORDER BY session.id DESC
           LIMIT 1`,
       )
-      .get(occupantGeneration, targetSession, targetSession) as { transcript_path: string } | undefined;
-    return row?.transcript_path ?? null;
+      .get(occupantGeneration, targetSession, targetSession) as { node_id: string; session_id: string | null;
+        session_name: string | null; occupant_generation: string | null; transcript_path: string } | undefined;
+    if (!row || contextSampleOwnership(this.db, row.node_id, { sessionId: row.session_id,
+      sessionName: row.session_name, occupantGeneration: row.occupant_generation }, occupantGeneration) !== "current") return null;
+    return row.transcript_path;
   }
 
   recordWatchedFileBinding(jobId: string, watchedFilePath: string, occupantGeneration: string): void {

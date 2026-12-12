@@ -38,7 +38,7 @@ describe("51-08 A1 wiring — the series accrues from the real poll tick", () =>
     const rig = rigRepo.createRig("t-rig");
     const node = rigRepo.addNode(rig.id, "dev.qa", { runtime: "claude-code" });
     sessionName = "dev-qa@t-rig";
-    const session = sessionRegistry.registerSession(node.id, sessionName);
+    const session = sessionRegistry.registerSession(node.id, sessionName, "initial", "fixture-generation");
     db.prepare("UPDATE sessions SET status = 'running' WHERE id = ?").run(session.id);
 
     monitor = new ContextMonitor(
@@ -67,6 +67,7 @@ describe("51-08 A1 wiring — the series accrues from the real poll tick", () =>
       join(tmpDir, "state", "context-usage", `${safe}.json`),
       JSON.stringify({
         session_name: sessionName,
+        occupant_generation: "fixture-generation",
         sampled_at: "2026-08-07T09:00:00.000Z",
         context_window: {
           context_window_size: 200000,

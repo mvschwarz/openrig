@@ -430,6 +430,109 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     expect(history.indexOf("RECAP-2000.md")).toBeLessThan(history.indexOf("RECAP-1000.md"));
   });
 
+  it("rebuild captures the departing identity before launch replaces it", async () => {
+    seedSeat({ resumeToken: "departing-id" });
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "rebuild" });
+    expect(result).toMatchObject({ ok: true });
+    expect(launchHarness).toHaveBeenCalled();
+    expect(rebuildChain).toHaveBeenCalledWith("dev-impl@seat-rig", expect.any(String), { sessionId: "departing-id", transcriptPath: null });
+    expect(rebuildChain.mock.invocationCallOrder[0]).toBeGreaterThan(launchHarness.mock.invocationCallOrder[0]!);
+  });
+
+  it.each([
+    { lagged: false, archived: false }, { lagged: true, archived: false },
+    { lagged: false, archived: true }, { lagged: true, archived: true },
+  ])("Claude rebuild uses its own transcript-stamped packet (row lags /clear=$lagged, newer archived row=$archived)", async ({ lagged, archived }) => {
+    const old = archived ? rigRepo.createRig("seat-rig") : null;
+    const oldNode = old ? rigRepo.addNode(old.id, "dev.impl", { runtime: "claude-code", cwd: "/project" }) : null;
+    if (old && oldNode) {
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(oldNode.id, "dev-impl@seat-rig").id, "exited");
+      rigRepo.archiveRig(old.id);
+    }
+    const { node, sessionId } = seedSeat();
+    db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(node.id);
+    const beforeClear = "11111111-1111-4111-8111-111111111111";
+    const afterClear = "22222222-2222-4222-8222-222222222222";
+    sessionRegistry.updateResumeToken(sessionId, "claude_id", beforeClear, "hook");
+    const generation = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rebuild-transcript-identity-")));
+    try {
+      const seatDir = join(root, "rigs", "seat-rig", "seats", "dev-impl");
+      const packetDir = join(root, "packet");
+      const transcriptPath = join(root, `${beforeClear}.jsonl`);
+      mkdirSync(seatDir, { recursive: true });
+      mkdirSync(packetDir);
+      mkdirSync(join(root, "compaction", "restore-pending"), { recursive: true });
+      writeFileSync(join(seatDir, "RECAP.md"), "current recap");
+      writeFileSync(join(seatDir, "LEARNED.md"), "seat lessons");
+      writeFileSync(transcriptPath, "");
+      // The production Claude marker names both the conversation and its transcript.
+      writeFileSync(join(root, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({
+        version: 1, sessionId: beforeClear, transcriptPath, outputDir: packetDir,
+      }));
+      db.prepare(`INSERT INTO context_usage (node_id, session_id, session_name, occupant_generation, transcript_path)
+        VALUES (?, ?, ?, ?, ?)`).run(node.id, beforeClear, "dev-impl@seat-rig", generation, transcriptPath);
+      // /clear keeps the occupant but the SessionStart hook advances its conversation before telemetry catches up.
+      if (lagged) sessionRegistry.updateResumeToken(sessionId, "claude_id", afterClear, "hook");
+      if (old && oldNode) {
+        sessionRegistry.updateStatus(sessionId, "exited");
+        rigRepo.unarchiveRig(old.id);
+        await new Promise(resolve => setTimeout(resolve, 2));
+        const newer = sessionRegistry.registerSession(oldNode.id, "dev-impl@seat-rig");
+        sessionRegistry.updateResumeToken(newer.id, "claude_id", "44444444-4444-4444-8444-444444444444", "hook");
+        sessionRegistry.updateStatus(newer.id, "exited");
+        rigRepo.archiveRig(old.id);
+      }
+      launchHarness.mockResolvedValue({ ok: true, resumeToken: "33333333-3333-4333-8333-333333333333", resumeType: "claude_id" });
+      capturePaneScreen.mockResolvedValue("Claude Code\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+      const handover = new SeatHandoverService({
+        db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter: tmux(),
+        runtimeAdapters: { "claude-code": { runtime: "claude-code", launchHarness, checkReady } as unknown as RuntimeAdapter },
+        now: () => new Date("2026-04-24T18:30:00.000Z"), newSuccessorId: () => "01SUCCID0",
+        rebuildPrimingResolver: (seatRef, successorGeneration, predecessor) =>
+          buildRebuildPrimingChain(seatRef, { topologyRoot: root, openrigHome: root }, successorGeneration, predecessor),
+        rebuildArtifactExists: existsSync, readinessTimeoutMs: 50, sleep: async () => {},
+      });
+
+      const result = await handover.handover({ seatRef: "dev-impl@seat-rig", source: "rebuild", reason: "recover work" });
+
+      expect(result).toMatchObject({ ok: true });
+      if (!result.ok || !("result" in result) || result.result.sourceOutcome.mode !== "rebuild") throw new Error("expected a rebuilt seat");
+      const { primedArtifacts, gaps } = result.result.sourceOutcome;
+      expect(primedArtifacts.map(artifact => artifact.address)).toEqual([
+        join(seatDir, "RECAP.md"), join(seatDir, "LEARNED.md"), ...(!lagged ? [packetDir] : []),
+      ]);
+      const delivered = sendText.mock.calls.map(call => String(call[1])).join("\n");
+      expect(delivered).toContain(join(seatDir, "RECAP.md"));
+      expect(delivered).toContain(join(seatDir, "LEARNED.md"));
+      if (lagged) {
+        expect(gaps).toEqual([expect.stringContaining(`Restore packet ${packetDir} omitted: predecessor identity could not be established`)]);
+        expect(delivered).toContain(gaps[0]);
+      } else {
+        expect(gaps).toEqual([]);
+        expect(delivered).toContain(`- ${packetDir} — latest restore packet from the compaction seam`);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["retired-id", null])("rebuild delivers the recap and reports an omitted packet (%s)", async markerSession => {
+    seedSeat({ resumeToken: "departing-id" });
+    const root = mkdtempSync(join(tmpdir(), "priming-identity-"));
+    try {
+      mkdirSync(join(root, "compaction", "restore-pending"), { recursive: true });
+      writeFileSync(join(root, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({ outputDir: "/retired-packet", sessionId: markerSession }));
+      rebuildChain.mockImplementation((seatRef: string, generation: string, predecessor: Parameters<typeof buildRebuildPrimingChain>[3]) =>
+        buildRebuildPrimingChain(seatRef, { topologyRoot: root, openrigHome: root }, generation, predecessor));
+      artifactExists.mockReturnValue(true);
+      const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "rebuild" });
+      expect(result).toMatchObject({ ok: true, result: { sourceOutcome: { mode: "rebuild", gaps: [expect.stringContaining("Restore packet /retired-packet omitted")] } } });
+      const delivered = sendText.mock.calls.map(call => String(call[1])).join("\n");
+      expect(delivered).toContain("RECAP.md");
+      expect(delivered).toContain("LEARNED.md");
+      expect(delivered).toContain("Restore packet /retired-packet omitted");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([
     ["older marker", "2026-08-27T10:30:00Z", 0, true],
     ["older marker, many older recaps", "2026-08-27T12:30:00+02:00", 5, true],
@@ -441,7 +544,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     ["newer marker", "2026-08-27T13:00:00Z", 5, false],
     ["zoneless marker", "2026-08-27T10:30:00", 0, false],
   ] as const)("rebuild: the real builder's packet hint reaches the briefing instruction (#4324, %s)", async (_name, createdAt, olderRecaps, hinted) => {
-    seedSeat();
+    seedSeat({ resumeToken: "departing-id" });
     const topologyRoot = mkdtempSync(join(tmpdir(), "i4324-topo-"));
     const openrigHome = mkdtempSync(join(tmpdir(), "i4324-home-"));
     try {
@@ -455,8 +558,9 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       const packetDir = join(openrigHome, "packet");
       mkdirSync(packetDir);
       mkdirSync(join(openrigHome, "compaction", "restore-pending"), { recursive: true });
-      writeFileSync(join(openrigHome, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({ version: 1, createdAt, outputDir: packetDir }));
-      rebuildChain.mockImplementation((seatRef: string) => buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome }));
+      writeFileSync(join(openrigHome, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt, outputDir: packetDir }));
+      rebuildChain.mockImplementation((seatRef: string, generation: string, predecessor: Parameters<typeof buildRebuildPrimingChain>[3]) =>
+        buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome }, generation, predecessor));
       artifactExists.mockImplementation((path: string) => existsSync(path));
 
       const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "degraded-incumbent", source: "rebuild" });
@@ -1013,7 +1117,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   }
 
   async function chain(): Promise<Array<{ address: string; label: string; optional?: true }>> {
-    const result = await buildRebuildPrimingChain(SEAT, { topologyRoot, openrigHome });
+    const result = await buildRebuildPrimingChain(SEAT, { topologyRoot, openrigHome }, undefined, { sessionId: "departing-id", transcriptPath: null });
     if (!("artifacts" in result)) throw new Error(`expected artifacts, got: ${JSON.stringify(result)}`);
     return result.artifacts;
   }
@@ -1034,7 +1138,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   it("a valid restore-pending marker's packet is NAMED in the chain — after LEARNED, before the superseded recaps", async () => {
     const packetDir = join(openrigHome, "packet-x");
     mkdirSync(packetDir, { recursive: true });
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2026-08-27T00:00:00Z", outputDir: packetDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt: "2026-08-27T00:00:00Z", outputDir: packetDir }));
     mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "old recap");
 
@@ -1051,7 +1155,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
 
   it("a marker whose packet dir is GONE still declares the address (the service records it as a named gap, never silently dropped)", async () => {
     const goneDir = join(openrigHome, "packet-deleted");
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: goneDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", outputDir: goneDir }));
 
     const addresses = (await chain()).map((artifact) => artifact.address);
     expect(addresses).toContain(goneDir);
@@ -1081,7 +1185,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   it("superseded recaps are marked optional; the current recap, LEARNED and the restore packet are not", async () => {
     const packetDir = join(openrigHome, "packet-y");
     mkdirSync(packetDir, { recursive: true });
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: packetDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", outputDir: packetDir }));
     mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "older");
 
@@ -1099,7 +1203,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   function seedPacket(createdAt: unknown, opts: { recap?: boolean; olderRecaps?: boolean } = {}): string {
     const packetDir = join(openrigHome, "packet-z");
     mkdirSync(packetDir, { recursive: true });
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: packetDir, ...(createdAt === undefined ? {} : { createdAt }) }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", outputDir: packetDir, ...(createdAt === undefined ? {} : { createdAt }) }));
     if (opts.recap !== false) {
       writeFileSync(join(seatDir, "RECAP.md"), "recap");
       utimesSync(join(seatDir, "RECAP.md"), RECAP_MTIME, RECAP_MTIME);
@@ -1182,12 +1286,12 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
 
   it("invalid markers and a gone packet dir are unchanged by the hint", async () => {
     writeFileSync(join(seatDir, "RECAP.md"), "recap");
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z" }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt: "2000-01-01T00:00:00Z" }));
     expect((await chain()).find((artifact) => artifact.address === markerPath())?.label).toBe(
       "restore-pending marker present but INVALID (no packet address) — inspect the marker itself",
     );
     const goneDir = join(openrigHome, "packet-gone");
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z", outputDir: goneDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt: "2000-01-01T00:00:00Z", outputDir: goneDir }));
     expect((await chain()).map((artifact) => artifact.address)).toEqual([join(seatDir, "RECAP.md"), join(seatDir, "LEARNED.md"), goneDir]);
   });
 

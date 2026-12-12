@@ -507,6 +507,18 @@ describe("notices whose compaction debt ended without a delivery", () => {
     } finally { f.db.close(); }
   });
 
+  it("r12 a conversation retirement closes only its notices without claiming a manual cancel", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one"), uptake = await f.uptake("one"), other = await f.restore("two");
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "conversation_changed", attemptId: "one" });
+      f.closedWith(restore, "canceled", "conversation changed");
+      f.closedWith(uptake, "canceled", "conversation changed");
+      expect(f.queue.getById(restore)?.resolution).not.toContain("rig compact --cancel");
+      expect(f.queue.getById(other)?.state).toBe("pending");
+    } finally { f.db.close(); }
+  });
+
   it("a new attempt supersedes the earlier attempts' notices and keeps its own", async () => {
     const f = await fixture();
     try {
@@ -641,6 +653,8 @@ describe("notices whose compaction debt ended without a delivery", () => {
     const f = await fixture();
     try {
       const older = await f.restore("gone-seat-attempt");
+      // A fast runner can create several notices in one millisecond; make this fixture strictly older.
+      f.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run("2000-01-01T00:00:00.000Z", older);
       for (let i = 0; i < 1000; i++) await f.restore(`kept-${i}`, "kept@demo");
       for (let pass = 0; pass < 2; pass++) closeNoticesOfRemovedSeats(f.queue, (name) => name === "kept@demo");
       expect(f.queue.getById(older)?.state).toBe("pending");
@@ -702,4 +716,43 @@ describe("notices whose compaction debt ended without a delivery", () => {
       expect(stays.map(id => f.queue.listTransitions(id))).toEqual(before);
     } finally { f.db.close(); }
   });
+});
+
+
+it.each(["agent", "human"])("r9 requires conversation confirmation before manual identity-held restore (%s)", async recipient => {
+  const db = createAllMigrationsTestDb();
+  const human = { entityId: "human-owner", class: "human", displayName: "Owner", address: "human-owner@external", connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+  if (recipient === "human") vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+  try {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("identity-notice");
+    const owner = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
+    const seat = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+    if (recipient === "agent") {
+      sessions.registerSession(owner.id, "owner@identity-notice");
+      sessions.updateBinding(owner.id, { tmuxSession: "owner@identity-notice" });
+      rigs.addEdge(rig.id, owner.id, seat.id, "delegates_to");
+    }
+    sessions.registerSession(seat.id, "writer@identity-notice");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: recipient === "human" ? [human] : [] }), transport: { send } });
+    const failure: RestoreDeliveryFailure = { sessionName: "writer@identity-notice", attemptId: "identity-hold",
+      mapPath: "/maps/identity-hold/RESTORE-MAP.md", lastDelivery: { stage: "turn_boundary", at: "2026-01-01T00:00:00Z",
+        ok: false, reason: "conversation_identity_unknown", failures: 2 } };
+    await reportRestoreDeliveryFailure(db, queue, failure);
+    const id = "qitem-compaction-restore-identity-hold";
+    expect(queue.getById(id)?.body).toContain("confirm that the current conversation is the one the restore map or packet belongs to");
+    // A previously opened delivery notice must gain the same warning when its evidence changes to an identity hold.
+    // Queue bodies are immutable; seed the old wording as a pre-upgrade notice.
+    db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ?")
+      .run("Earlier notice: cancel and send the saved map.", "Earlier delivery refusal", id);
+    await reportRestoreDeliveryFailure(db, queue, failure);
+    expect(queue.getById(id)?.summary).toContain("confirm the conversation before manual restore");
+    expect(queue.listTransitions(id).at(-1)?.transitionNote).toContain("confirm that the current conversation is the one the restore map or packet belongs to");
+    expect(queue.getById(id)?.body).toContain("Earlier notice: cancel and send the saved map.");
+    const count = queue.listTransitions(id).length;
+    await reportRestoreDeliveryFailure(db, queue, failure);
+    expect(queue.listTransitions(id)).toHaveLength(count);
+  } finally { db.close(); }
 });
