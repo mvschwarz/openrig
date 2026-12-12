@@ -457,6 +457,51 @@ export class AgentActivityStore {
     return start?.eventAt ?? null;
   }
 
+  /** How long the seat waited at permission prompts the person has since answered, counting only the part inside
+   *  [sinceMs, untilMs], and when the latest of those waits ended. A wait starts at a prompt hook the "blocked" reading
+   *  trusts (a `permission_prompt` notification, a prompt confirmed from the pane, or Claude's PermissionRequest) and ends
+   *  at the same occupant's next hook that shows it running or idle, or that clears the prompt. A wait still open, one
+   *  another occupant's hook ends, and a request no prompt hook confirmed aren't counted: not knowing isn't an answer.
+   *  Read in the emitter's order from the recent window, so a wait older than that window counts as nothing. Null when
+   *  no answered wait falls inside the range. */
+  endedPersonWaits(input: { sessionName: string; sinceMs: number; untilMs: number }): { waitedMs: number; lastEndedAt: string } | null {
+    if (!(input.untilMs > input.sinceMs)) return null;
+    const session = this._resolveSession({ sessionName: physicalSessionName(this.db, input.sessionName) });
+    if (!session) return null;
+    const rows = this.db.prepare(`
+      SELECT payload FROM (
+        SELECT payload, seq FROM events
+        WHERE node_id = ? AND type = 'agent.activity'
+        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+      ORDER BY json_extract(payload, '$.activity.eventAt') ASC,
+        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) ASC, seq ASC`).all(session.node_id) as EventPayloadRow[];
+    let open: { at: number; generation: string } | null = null;
+    let waitedMs = 0;
+    let lastEndedAt: string | null = null;
+    for (const row of rows) {
+      const activity = parseActivityPayload(row.payload)?.activity;
+      // As the prompt start reads it: a stored hook with the generation it carried. A record without one can't be tied to
+      // an occupant, so it neither starts nor ends a wait.
+      if (!activity || typeof activity.generation !== "string" || !activity.generation || !activity.eventAt) continue;
+      const at = Date.parse(activity.eventAt);
+      if (!Number.isFinite(at)) continue;
+      const state = hookEventState(activity.rawEvent, activity.rawSubtype, session.runtime, activity.communityRunner === true, activity.piRpc === true);
+      const prompt = state === "needs_input" && (activity.rawSubtype === "permission_prompt"
+        || activity.rawEvent === "PermissionPromptConfirmed" || activity.rawEvent === "PermissionRequest");
+      if (prompt) {
+        if (!open || open.generation !== activity.generation) open = { at, generation: activity.generation };
+        continue;
+      }
+      if (!open) continue;
+      if (activity.generation !== open.generation) { open = null; continue; }
+      if (activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
+      const counted = Math.min(at, input.untilMs) - Math.max(open.at, input.sinceMs);
+      if (counted > 0) { waitedMs += counted; lastEndedAt = activity.eventAt; }
+      open = null;
+    }
+    return waitedMs > 0 && lastEndedAt ? { waitedMs, lastEndedAt } : null;
+  }
+
   getLatestForNode(input: {
     nodeId?: string | null;
     sessionName?: string | null;

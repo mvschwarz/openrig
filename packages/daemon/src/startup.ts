@@ -2858,6 +2858,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     getCodexPermissionState: (nodeId, raisedAt) => seatActivityService.codexPermissionState(nodeId, raisedAt),
     getSeatState: nodeId => seatActivityService.getSeatState(nodeId),
   }));
+  // The pickup rule's other side of that evidence: a prompt the person has since answered was their time, not the claim's.
+  queueRepoInstance.attachPersonWaitReader((sessionName, sinceMs, untilMs) => agentActivityStore.endedPersonWaits({ sessionName, sinceMs, untilMs }));
   const sessionTransport = deps.sessionTransport;
   let wakeRecovery: WakeRecovery = { start() {}, stop: async () => {} };
   if (sessionTransport) {
