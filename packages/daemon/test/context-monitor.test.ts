@@ -99,7 +99,12 @@ describe("ContextMonitor", () => {
 
   function writeSidecar(sessionName: string, data: Record<string, unknown>) {
     const safeName = sessionName.replace(/[^a-zA-Z0-9@._-]/g, "_");
-    writeFileSync(join(tmpDir, "state", "context-usage", `${safeName}.json`), JSON.stringify(data));
+    writeFileSync(join(tmpDir, "state", "context-usage", `${safeName}.json`), JSON.stringify({
+      occupant_generation: (() => {
+        const row = db.prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY rowid DESC LIMIT 1").get(sessionName) as { node_id: string } | undefined;
+        return row ? sessionRegistry.currentOccupantTenure(row.node_id)?.generationUuid : undefined;
+      })(), ...data,
+    }));
   }
 
   function writeCodexTokenCount(threadId: string) {

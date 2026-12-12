@@ -351,10 +351,10 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     // (rebuild-priming-chain.ts): RECAP.md, LEARNED.md, latest restore packet
     // when the seat's restore-pending marker names one, superseded recaps
     // newest-first from the rebuild's snapshot. The service existence-filters (named gaps).
-    rebuildPrimingResolver: (seatRef, generation) => buildRebuildPrimingChain(seatRef, {
+    rebuildPrimingResolver: (seatRef, generation, predecessor) => buildRebuildPrimingChain(seatRef, {
       topologyRoot: String(new SettingsStore().resolveOne("topology.root").value),
       openrigHome: OPENRIG_HOME,
-    }, generation),
+    }, generation, predecessor),
     retireRebuildHistory: (seatRef, generation) => {
       const parsed = parseSessionName(seatRef);
       if (parsed.kind !== "canonical") return [`Rebuild recap history retained: invalid seat ref ${seatRef}`];

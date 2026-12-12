@@ -1,3 +1,4 @@
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 import { z } from "zod";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import type { CodexPermissionEnvelope, CodexPermissionContinuity, CodexRebuildPermissions } from "./codex-rebuild-permissions.js";
@@ -22,7 +23,7 @@ import { declaredCapabilities } from "./connection-contract.js";
 import { SeatHandoverPlanner, parseHandoverSource, SEAT_HANDOVER_SOURCE_CAPABILITIES, type SeatHandoverPlan, type SeatHandoverSource } from "./seat-handover-planner.js";
 import { discoverClaudeConversationRecords, discoverResumeToken } from "./agent-images/resume-token-discovery.js";
 import { resolveRebuildArtifacts } from "./session-source-rebuild-resolver.js";
-import { PACKET_PREDATES_RECAP_HINT, type RebuildPrimingChain } from "./rebuild-priming-chain.js";
+import { PACKET_PREDATES_RECAP_HINT, type RebuildPrimingChain, type RebuildPredecessorIdentity } from "./rebuild-priming-chain.js";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, sep } from "node:path";
 import { keptGuidanceSeatLine, lstatLinkInfo, putBackSeatGuidance, readNodeStartupSnapshot, seatStartupTextFiles, type SeatStartupTextFile } from "./restore-guidance.js";
@@ -115,7 +116,9 @@ function forkParentSources(forkRef: string, now: ForkParentNow | null, resolved:
     const records = [now.telemetry, now.resumeToken];
     return { holds: id => records.includes(id), disagreement: `The sources of its fork parent ${forkRef} disagree: its telemetry and its resume token name different conversations, and its process could not be read, so neither was taken as the parent's current one; a successor on either is not taken as a distinct fork.` };
   }
-  return { holds: id => resolved !== null && id === resolved, disagreement: null };
+  // Even an unowned historical record can name a shared conversation; it cannot authorize a new fork.
+  const named = [resolved, now?.telemetry, now?.resumeToken].filter((id): id is string => !!id);
+  return { holds: id => named.includes(id), disagreement: null };
 }
 
 /** #3044 2nd review: the fork source is the seat itself when it resolves to the seat's session, or to a session row of
@@ -391,7 +394,7 @@ interface SeatHandoverServiceDeps {
    * chain. Wired in production to seat-recap-store (listRecapChain) + the
    * topology.root seat layout.
    */
-  rebuildPrimingResolver?: (seatRef: string, generation: string | null) => RebuildPrimingChain | Promise<RebuildPrimingChain>;
+  rebuildPrimingResolver?: (seatRef: string, generation: string | null, predecessor: RebuildPredecessorIdentity) => RebuildPrimingChain | Promise<RebuildPrimingChain>;
   /** Physical cutover only: the predecessor process has been proved gone. */
   retireRebuildHistory?: (seatRef: string, generation: string) => string[];
   /** OPR.0.5.5.5 — filesystem existence check for declared rebuild artifacts
@@ -685,6 +688,9 @@ export class SeatHandoverService {
     // PROCESS is force-replaced at the in-place respawn (it exits in place; its provider session file is
     // the durable wake target). (fork/rebuild were rejected above; discovered was finalized above.)
 
+    // Resolve identity while the departing registration and telemetry still belong to the predecessor.
+    const rebuildPredecessor = parsed.source.mode === "rebuild"
+      ? this.rebuildPredecessorIdentity(node.id, latestSession.session_name) : undefined;
     // 1. Capture the departing seat's context BEFORE the respawn replaces it.
     const capturedContext = await this.captureDepartingContext(latestSession.session_name);
     const predecessorGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid;
@@ -992,7 +998,7 @@ export class SeatHandoverService {
       // durable chain — the live incumbent's context is deliberately not
       // trusted. The executed set, its gaps, and an empty chain are all named.
       const chain = this.rebuildPrimingResolver
-        ? await this.rebuildPrimingResolver(input.seatRef, occupantGeneration)
+        ? await this.rebuildPrimingResolver(input.seatRef, occupantGeneration, rebuildPredecessor!)
         : { emptyReason: "no rebuild priming resolver wired on this daemon" };
       let primedArtifacts: Array<{ address: string; label: string; optional?: true }> = [];
       let gaps: string[] = [];
@@ -1002,7 +1008,7 @@ export class SeatHandoverService {
           { mode: "rebuild", ref: { kind: "artifact_set", value: chain.artifacts.map((artifact) => artifact.address) } },
           { exists: this.rebuildArtifactExists },
         );
-        gaps = [...resolved.gaps, ...(chain.historyGap ? [chain.historyGap] : [])];
+        gaps = [...resolved.gaps, ...(chain.historyGap ? [chain.historyGap] : []), ...(chain.packetGap ? [chain.packetGap] : [])];
         if (resolved.ok) {
           const present = new Set(resolved.files.map((file) => file.absolutePath));
           primedArtifacts = chain.artifacts.filter((artifact) => present.has(artifact.address));
@@ -1686,7 +1692,7 @@ export class SeatHandoverService {
     // #3218 item 2: the parent's current conversation from its process when it can be read; its records otherwise. A
     // disagreement between its sources is said in the result, never settled by picking one silently.
     const sources = fork.ok ? forkParentSources(forkRef, parentNow, fork.nativeId)
-      : parentNow?.process ? forkParentSources(forkRef, parentNow, null) : null;
+      : parentNow ? forkParentSources(forkRef, parentNow, null) : null;
     const said = sources?.disagreement ? ` ${sources.disagreement}` : "";
     // A result that says the disagreement is marked, so a caller that keeps only some outcomes keeps it too.
     const mark = <T extends object>(held: T): T & { sourcesDisagree?: true } => sources?.disagreement ? { ...held, sourcesDisagree: true } : held;
@@ -2423,6 +2429,20 @@ export class SeatHandoverService {
     return this.db.prepare(
       "SELECT id, runtime, cwd, model, codex_config_profile, effort, advisor FROM nodes WHERE rig_id = ? AND logical_id = ?"
     ).get(status.rig_id, status.logical_id) as NodeRow;
+  }
+
+  private rebuildPredecessorIdentity(nodeId: string, sessionName: string): RebuildPredecessorIdentity {
+    const unavailable = { sessionId: null, transcriptPath: null };
+    try {
+      const discovered = discoverResumeToken(this.db, sessionName);
+      const sessionId = discovered.ok ? discovered.result.nativeId : null;
+      if (!sessionId) return unavailable;
+      const row = this.db.prepare("SELECT session_id, session_name, occupant_generation, transcript_path FROM context_usage WHERE node_id = ?")
+        .get(nodeId) as { session_id: string | null; session_name: string | null; occupant_generation: string | null; transcript_path: string | null } | undefined;
+      const owned = row?.session_id === sessionId && contextSampleOwnership(this.db, nodeId, {
+        sessionId: row.session_id, sessionName: row.session_name, occupantGeneration: row.occupant_generation }) === "current";
+      return { sessionId, transcriptPath: owned ? row.transcript_path : null };
+    } catch { return unavailable; }
   }
 
   private lookupLatestSession(nodeId: string): SessionRow | null {

@@ -116,7 +116,7 @@ export class ContextMonitor {
       if (canReadContextUsage) {
         try {
           observed = this.readContextUsage(session);
-          this.store.persist(session.node_id, observed);
+          observed = this.store.persist(session.node_id, observed);
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
           // (PM decision 1: piggyback, no parallel sampler). Known samples only:
           // unknown is a query-side judgment, never a stored zero (Option-A bar

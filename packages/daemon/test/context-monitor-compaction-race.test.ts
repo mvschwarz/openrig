@@ -74,6 +74,7 @@ describe("context observations retain their compaction target", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, `${name}.json`), JSON.stringify({
       session_name: name, session_id: sessionId, sampled_at: sampledAt,
+      occupant_generation: registry.currentOccupantGenerationForSession(name),
       context_window: { used_percentage: percentage, remaining_percentage: percentage === null ? null : 100 - percentage,
         total_input_tokens: 1000, total_output_tokens: 100, context_window_size: 200000 },
     }));

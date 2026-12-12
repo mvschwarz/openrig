@@ -115,7 +115,7 @@ describe("Node Inventory Projection", () => {
     const context = new ContextUsageStore(db, { stateDir: "/unused" });
     const sampledAt = new Date(Date.now() - (state === "stale" ? FRESHNESS_THRESHOLD_MS : 1000)).toISOString();
     if (state !== "missing") context.persist("node-1", context.normalizeSample({
-      session_id: "conversation", session_name: "dev-impl@test-rig", sampled_at: sampledAt,
+      session_id: "conversation", session_name: "dev-impl@test-rig", sampled_at: sampledAt, occupant_generation: generation,
       context_window: { used_percentage: 42, remaining_percentage: 58, context_window_size: 200000 },
     }));
     const entry = getNodeInventoryWithContext(db, "rig-1", context).find(n => n.nodeId === "node-1")!;

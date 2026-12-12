@@ -10,6 +10,7 @@ import { declaredRuntimeHomes } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 import {
   contextUsageDirectory,
   legacyContextUsageDirectory,
@@ -25,12 +26,9 @@ export interface ContextUsageStoreOpts {
   codexHomeDir?: string | null;
   /** Explicit CODEX_HOME. codexHomeDir above is the legacy OS-home input. */
   codexHome?: string;
-  // GHOST-STAGE (c-id): resolve the LIVE occupant's boot time (atom-B tenure) for a node, so a
-  // reading sampled BEFORE the current occupant booted (a prior generation) is rejected instead of
-  // driving the threshold. null = UNKNOWN → the gate is inert (note-2).
+  /** Legacy option retained for callers; ownership no longer follows timestamps. */
   resolveOccupantBootAt?: (nodeId: string) => string | null;
-  /** #3044 C3: the LIVE occupant's generation for a node. A reading that recorded it is that occupant's own, whatever
-   *  its time: a recovered successor sampled before the commit registered it. null = UNKNOWN → the time gate decides. */
+  /** Resolve the current writer generation; defaults to the session registry. */
   resolveOccupantGeneration?: (nodeId: string) => string | null;
 }
 
@@ -110,7 +108,6 @@ export class ContextUsageStore {
   private codexHome?: string;
 
   private readonly runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
-  private readonly resolveOccupantBootAt?: (nodeId: string) => string | null;
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
   constructor(db: Database.Database, opts: ContextUsageStoreOpts) {
     this.db = db;
@@ -118,30 +115,13 @@ export class ContextUsageStore {
     this.stateDir = opts.stateDir;
     this.codexHomeDir = opts.codexHomeDir ?? safeHomeDir();
     this.codexHome = opts.codexHome;
-    this.resolveOccupantBootAt = opts.resolveOccupantBootAt;
     this.resolveOccupantGeneration = opts.resolveOccupantGeneration;
   }
 
-  /**
-   * GHOST-STAGE (c-id): is this reading from a generation PRIOR to the node's live occupant?
-   * A reading sampled strictly before the current occupant booted belongs to a retired tenure
-   * (the frozen-88% specimen in the mixed-gen window after handover, where the name is reused so
-   * session_mismatch cannot catch it). Returns false when boot time is UNKNOWN or the reading has
-   * no sampled_at — the gate is inert (note-2: never treat unknown as stale), leaving
-   * session_mismatch + freshness as the remaining guards. boot_at is SQLite datetime('now') (UTC,
-   * no zone marker), so it is parsed as UTC; a bare Date.parse would read it as local time.
-   * #3044 C3: a reading recorded with the live occupant's generation is its own, so the time doesn't apply.
-   */
-  private isPriorGenerationReading(nodeId: string, row: ContextUsageRow): boolean {
-    if (row.occupant_generation && row.occupant_generation === this.resolveOccupantGeneration?.(nodeId)) return false;
-    const sampledAt = row.sampled_at;
-    if (!sampledAt) return false;
-    const bootAt = this.resolveOccupantBootAt?.(nodeId) ?? null;
-    if (!bootAt) return false;
-    const sampled = Date.parse(sampledAt);
-    const boot = parseSqliteUtcMs(bootAt);
-    if (Number.isNaN(sampled) || Number.isNaN(boot)) return false;
-    return sampled < boot;
+  private ownershipReason(nodeId: string, identity: { sessionId?: string | null; sessionName?: string | null; occupantGeneration?: string | null }): ContextUnknownReason | null {
+    const owner = contextSampleOwnership(this.db, nodeId, identity, undefined, this.resolveOccupantGeneration);
+    return owner === "current" ? null : owner === "foreign_generation" ? "stale_generation"
+      : owner === "foreign_session" ? "session_mismatch" : "ownership_unknown";
   }
 
   /** Get the sidecar file path for a session. */
@@ -299,6 +279,9 @@ export class ContextUsageStore {
         ...this.unknownUsage("parse_error"),
         sessionId,
         sessionName: sessionId !== null && typeof raw.session_name === "string" ? raw.session_name : null,
+        occupantGeneration: typeof raw.occupant_generation === "string" ? raw.occupant_generation : null,
+        transcriptPath: typeof raw.transcript_path === "string" ? raw.transcript_path : null,
+        sampledAt: typeof raw.sampled_at === "string" ? raw.sampled_at : null,
       };
     }
 
@@ -374,7 +357,22 @@ export class ContextUsageStore {
   }
 
   /** Persist a context usage record for a node. Upserts; a reading identical to the stored row writes nothing (#3895). */
-  persist(nodeId: string, usage: ContextUsage): void {
+  persist(nodeId: string, usage: ContextUsage): ContextUsage {
+    // Historical compaction readings keep their own generation pairing, even for a retired writer.
+    settleClaudeCompactionAfter(this.db, nodeId, usage);
+    if (usage.availability === "known" || usage.sessionId || usage.occupantGeneration) {
+      const reason = this.ownershipReason(nodeId, usage);
+      if (reason) {
+        // A leftover writer must not erase the last owned sample, high or low. Consumers of this poll
+        // receive that same accepted observation instead of continuing with the rejected raw reading.
+        const current = this.db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1")
+          .get(nodeId) as { session_name: string } | undefined;
+        const previous = this.getForNode(nodeId, current?.session_name ?? null);
+        if (previous.availability === "known" || previous.sessionId || previous.occupantGeneration) return previous;
+        // Unknown current state must not carry the rejected conversation into pending compaction or resume reads.
+        usage = { ...this.unknownUsage(reason), source: usage.source };
+      }
+    }
     this.db.prepare(`
       INSERT INTO context_usage (
         node_id, session_id, session_name, availability, reason, source,
@@ -437,8 +435,7 @@ export class ContextUsageStore {
       usage.configuredBudget?.tokens ?? null,
       usage.compactionUsedPercentage ?? null,
     );
-    // #4219: the first context reading after an observed compaction settles its `tokens_after`.
-    settleClaudeCompactionAfter(this.db, nodeId, usage);
+    return usage;
   }
 
   /** Accepted runner events own current facts. The context table cannot revive a prior run or omitted component. */
@@ -483,11 +480,10 @@ export class ContextUsageStore {
       return this.unknownUsage("session_mismatch");
     }
 
-    // GHOST-STAGE (c-id): generation guard. Under handover the name is REUSED, so session_mismatch
-    // passes while the table still holds the retiree's pre-boot reading (the mixed-gen window).
-    // Reject readings from before the live occupant booted → insufficient-data, evaluate current-gen only.
-    if (this.isPriorGenerationReading(nodeId, row)) {
-      return this.unknownUsage("stale_generation");
+    if (row.availability === "known" || row.session_id || row.occupant_generation) {
+      const reason = this.ownershipReason(nodeId, { sessionId: row.session_id, sessionName: row.session_name,
+        occupantGeneration: row.occupant_generation });
+      if (reason) return this.unknownUsage(reason);
     }
 
     return this.rowToUsage(row);
@@ -527,10 +523,10 @@ export class ContextUsageStore {
         continue;
       }
 
-      // GHOST-STAGE (c-id): generation guard — see getForNode. Reject pre-boot (prior-gen) readings.
-      if (this.isPriorGenerationReading(entry.nodeId, row)) {
-        result.set(entry.nodeId, this.unknownUsage("stale_generation"));
-        continue;
+      if (row.availability === "known" || row.session_id || row.occupant_generation) {
+        const reason = this.ownershipReason(entry.nodeId, { sessionId: row.session_id, sessionName: row.session_name,
+          occupantGeneration: row.occupant_generation });
+        if (reason) { result.set(entry.nodeId, this.unknownUsage(reason)); continue; }
       }
 
       result.set(entry.nodeId, this.rowToUsage(row));
@@ -587,6 +583,7 @@ export class ContextUsageStore {
       compactionUsedPercentage: row.compaction_used_percentage,
       transcriptPath: row.transcript_path,
       sessionId: row.session_id,
+      occupantGeneration: row.occupant_generation ?? null,
       sessionName: row.session_name,
       sampledAt: row.sampled_at,
       fresh,

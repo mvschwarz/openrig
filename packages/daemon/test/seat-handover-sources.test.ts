@@ -430,6 +430,33 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     expect(history.indexOf("RECAP-2000.md")).toBeLessThan(history.indexOf("RECAP-1000.md"));
   });
 
+  it("rebuild captures the departing identity before launch replaces it", async () => {
+    seedSeat({ resumeToken: "departing-id" });
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "rebuild" });
+    expect(result).toMatchObject({ ok: true });
+    expect(launchHarness).toHaveBeenCalled();
+    expect(rebuildChain).toHaveBeenCalledWith("dev-impl@seat-rig", expect.any(String), { sessionId: "departing-id", transcriptPath: null });
+    expect(rebuildChain.mock.invocationCallOrder[0]).toBeGreaterThan(launchHarness.mock.invocationCallOrder[0]!);
+  });
+
+  it.each(["retired-id", null])("rebuild delivers the recap and reports an omitted packet (%s)", async markerSession => {
+    seedSeat({ resumeToken: "departing-id" });
+    const root = mkdtempSync(join(tmpdir(), "priming-identity-"));
+    try {
+      mkdirSync(join(root, "compaction", "restore-pending"), { recursive: true });
+      writeFileSync(join(root, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({ outputDir: "/retired-packet", sessionId: markerSession }));
+      rebuildChain.mockImplementation((seatRef: string, generation: string, predecessor: Parameters<typeof buildRebuildPrimingChain>[3]) =>
+        buildRebuildPrimingChain(seatRef, { topologyRoot: root, openrigHome: root }, generation, predecessor));
+      artifactExists.mockReturnValue(true);
+      const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "rebuild" });
+      expect(result).toMatchObject({ ok: true, result: { sourceOutcome: { mode: "rebuild", gaps: [expect.stringContaining("Restore packet /retired-packet omitted")] } } });
+      const delivered = sendText.mock.calls.map(call => String(call[1])).join("\n");
+      expect(delivered).toContain("RECAP.md");
+      expect(delivered).toContain("LEARNED.md");
+      expect(delivered).toContain("Restore packet /retired-packet omitted");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([
     ["older marker", "2026-08-27T10:30:00Z", 0, true],
     ["older marker, many older recaps", "2026-08-27T12:30:00+02:00", 5, true],
@@ -441,7 +468,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     ["newer marker", "2026-08-27T13:00:00Z", 5, false],
     ["zoneless marker", "2026-08-27T10:30:00", 0, false],
   ] as const)("rebuild: the real builder's packet hint reaches the briefing instruction (#4324, %s)", async (_name, createdAt, olderRecaps, hinted) => {
-    seedSeat();
+    seedSeat({ resumeToken: "departing-id" });
     const topologyRoot = mkdtempSync(join(tmpdir(), "i4324-topo-"));
     const openrigHome = mkdtempSync(join(tmpdir(), "i4324-home-"));
     try {
@@ -455,8 +482,9 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       const packetDir = join(openrigHome, "packet");
       mkdirSync(packetDir);
       mkdirSync(join(openrigHome, "compaction", "restore-pending"), { recursive: true });
-      writeFileSync(join(openrigHome, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({ version: 1, createdAt, outputDir: packetDir }));
-      rebuildChain.mockImplementation((seatRef: string) => buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome }));
+      writeFileSync(join(openrigHome, "compaction", "restore-pending", "dev-impl@seat-rig.json"), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt, outputDir: packetDir }));
+      rebuildChain.mockImplementation((seatRef: string, generation: string, predecessor: Parameters<typeof buildRebuildPrimingChain>[3]) =>
+        buildRebuildPrimingChain(seatRef, { topologyRoot, openrigHome }, generation, predecessor));
       artifactExists.mockImplementation((path: string) => existsSync(path));
 
       const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "degraded-incumbent", source: "rebuild" });
@@ -1013,7 +1041,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   }
 
   async function chain(): Promise<Array<{ address: string; label: string; optional?: true }>> {
-    const result = await buildRebuildPrimingChain(SEAT, { topologyRoot, openrigHome });
+    const result = await buildRebuildPrimingChain(SEAT, { topologyRoot, openrigHome }, undefined, { sessionId: "departing-id", transcriptPath: null });
     if (!("artifacts" in result)) throw new Error(`expected artifacts, got: ${JSON.stringify(result)}`);
     return result.artifacts;
   }
@@ -1034,7 +1062,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   it("a valid restore-pending marker's packet is NAMED in the chain — after LEARNED, before the superseded recaps", async () => {
     const packetDir = join(openrigHome, "packet-x");
     mkdirSync(packetDir, { recursive: true });
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2026-08-27T00:00:00Z", outputDir: packetDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt: "2026-08-27T00:00:00Z", outputDir: packetDir }));
     mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "old recap");
 
@@ -1051,7 +1079,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
 
   it("a marker whose packet dir is GONE still declares the address (the service records it as a named gap, never silently dropped)", async () => {
     const goneDir = join(openrigHome, "packet-deleted");
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: goneDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", outputDir: goneDir }));
 
     const addresses = (await chain()).map((artifact) => artifact.address);
     expect(addresses).toContain(goneDir);
@@ -1081,7 +1109,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   it("superseded recaps are marked optional; the current recap, LEARNED and the restore packet are not", async () => {
     const packetDir = join(openrigHome, "packet-y");
     mkdirSync(packetDir, { recursive: true });
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: packetDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", outputDir: packetDir }));
     mkdirSync(join(seatDir, "recap-superseded"), { recursive: true });
     writeFileSync(join(seatDir, "recap-superseded", "RECAP-1000.md"), "older");
 
@@ -1099,7 +1127,7 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
   function seedPacket(createdAt: unknown, opts: { recap?: boolean; olderRecaps?: boolean } = {}): string {
     const packetDir = join(openrigHome, "packet-z");
     mkdirSync(packetDir, { recursive: true });
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, outputDir: packetDir, ...(createdAt === undefined ? {} : { createdAt }) }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", outputDir: packetDir, ...(createdAt === undefined ? {} : { createdAt }) }));
     if (opts.recap !== false) {
       writeFileSync(join(seatDir, "RECAP.md"), "recap");
       utimesSync(join(seatDir, "RECAP.md"), RECAP_MTIME, RECAP_MTIME);
@@ -1182,12 +1210,12 @@ describe("buildRebuildPrimingChain (production resolver, OPR.0.5.5.5 fix B3)", (
 
   it("invalid markers and a gone packet dir are unchanged by the hint", async () => {
     writeFileSync(join(seatDir, "RECAP.md"), "recap");
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z" }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt: "2000-01-01T00:00:00Z" }));
     expect((await chain()).find((artifact) => artifact.address === markerPath())?.label).toBe(
       "restore-pending marker present but INVALID (no packet address) — inspect the marker itself",
     );
     const goneDir = join(openrigHome, "packet-gone");
-    writeFileSync(markerPath(), JSON.stringify({ version: 1, createdAt: "2000-01-01T00:00:00Z", outputDir: goneDir }));
+    writeFileSync(markerPath(), JSON.stringify({ version: 1, sessionId: "departing-id", createdAt: "2000-01-01T00:00:00Z", outputDir: goneDir }));
     expect((await chain()).map((artifact) => artifact.address)).toEqual([join(seatDir, "RECAP.md"), join(seatDir, "LEARNED.md"), goneDir]);
   });
 
