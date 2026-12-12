@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { PodBundleAssembler, type PodAssemblerFsOps } from "../src/domain/pod-bundle-assembler.js";
 import { validatePodBundleManifest, parsePodBundleManifest, serializePodBundleManifest, type PodBundleManifest } from "../src/domain/bundle-types.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
+import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { RigSpec } from "../src/domain/types.js";
 import { resolveAgentRef } from "../src/domain/agent-resolver.js";
@@ -53,6 +54,43 @@ function mockFs(files: Record<string, string | Uint8Array>, modes: Record<string
 }
 
 // -- Helpers --
+
+describe("agent names shared by different source folders", () => {
+  it.each(["member", "import", "wrapped base"])("keeps both sources when a %s has the same spec name", (kind) => {
+    const spec = makeRigSpec();
+    const member = spec.pods[0]!.members[0]!;
+    member.agentRef = "local:agents/left";
+    spec.pods[0]!.members.push({ ...member, id: "second", agentRef: kind === "member" ? "local:agents/right" : "local:agents/controller" });
+    spec.pods[0]!.members.push({ ...member, id: "repeat" });
+    const files: Record<string, string> = {
+      [`${RIG_ROOT}/rig.yaml`]: rigSpecYaml(spec),
+      [`${RIG_ROOT}/agents/left/agent.yaml`]: validAgentYaml("worker", { skills: ["role"] }),
+      [`${RIG_ROOT}/agents/right/agent.yaml`]: validAgentYaml("worker", { skills: ["role"] }),
+      [`${RIG_ROOT}/agents/left/skills/role/SKILL.md`]: "left role",
+      [`${RIG_ROOT}/agents/right/skills/role/SKILL.md`]: "right role",
+      [`${RIG_ROOT}/agents/controller/agent.yaml`]: kind === "import"
+        ? validAgentYaml("controller", { imports: "imports:\n  - ref: local:../right\n" })
+        : 'name: controller\nversion: "1.0"\nwraps:\n  ref: local:../right\nprofiles: {}\n',
+    };
+    const fs = mockFs(files);
+    for (const m of spec.pods[0]!.members) expect(resolveAgentRef(m.agentRef, RIG_ROOT, fs).ok).toBe(true);
+    const outputDir = "/tmp/colliding-agent-names";
+    const { manifest } = new PodBundleAssembler({ fsOps: fs }).assemble({
+      rigRoot: RIG_ROOT, rigSpecPath: `${RIG_ROOT}/rig.yaml`, outputDir, bundleName: "test", bundleVersion: "1.0",
+    });
+    const written = (fs as unknown as { _written: Record<string, string | Uint8Array> })._written;
+    const packaged = RigSpecSchema.normalize(RigSpecCodec.parse(String(written[`${outputDir}/rig.yaml`])) as Record<string, unknown>);
+    const loaded = packaged.pods[0]!.members.map(m => resolveAgentRef(m.agentRef, outputDir, fs));
+    expect(loaded.every(result => result.ok)).toBe(true);
+    if (!loaded[0]!.ok || !loaded[1]!.ok || !loaded[2]!.ok) throw new Error("Packaged agents did not resolve");
+    const left = loaded[0]!.resolved;
+    const right = kind === "member" ? loaded[1]!.resolved : loaded[1]!.imports.find(agent => agent.spec.name === "worker")!;
+    expect(fs.readFile(`${left.sourcePath}/skills/role/SKILL.md`)).toBe("left role");
+    expect(fs.readFile(`${right.sourcePath}/skills/role/SKILL.md`)).toBe("right role");
+    expect(loaded[2]!.resolved.sourcePath).toBe(left.sourcePath);
+    expect(manifest.agents).toHaveLength(2);
+  });
+});
 
 const RIG_ROOT = "/project/rigs/my-rig";
 
