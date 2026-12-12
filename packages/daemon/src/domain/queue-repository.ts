@@ -9319,11 +9319,11 @@ export class QueueRepository {
         return { status, targetSession: row.delivery_target_session };
       }
     }
-    // The scheduler's own due time (watchdog-due.ts). None when the job is due now or its time isn't a date the report can
-    // show; neither stops the move.
+    // The scheduler's own due time (watchdog-due.ts). None when the job is due now (no due time, or one that isn't later
+    // than now, as the scheduler's isDue reads it) or its time isn't a date the report can show; neither stops the move.
     const due = nextJobDueAt(job);
     const dueDate = due === null ? null : new Date(due);
-    const nextDueAt = dueDate && Number.isFinite(dueDate.getTime()) ? dueDate.toISOString() : undefined;
+    const nextDueAt = dueDate && Number.isFinite(dueDate.getTime()) && dueDate.getTime() > Date.now() ? dueDate.toISOString() : undefined;
     return { status: "not_yet_due", ...(nextDueAt ? { nextDueAt } : {}) };
   }
 
