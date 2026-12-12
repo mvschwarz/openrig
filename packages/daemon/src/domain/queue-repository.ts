@@ -6310,6 +6310,25 @@ export class QueueRepository {
             { rejectedBlocker: effectiveBlockedOn, blockerState: blocker.state },
           );
         }
+        // #4712 — a blocker that is itself parked counts as live, so two rows could park on each other and
+        // neither would ever release the other. Follow the blocker's own qitem chain; reaching this row refuses.
+        // The walk reads inside the update's transaction, so two parks at once cannot both pass.
+        if (effectiveBlockedOn !== input.qitemId) {
+          const chain = [input.qitemId, effectiveBlockedOn];
+          let next: QueueItem | null = blocker;
+          while (next && next.state === "blocked" && next.blockedOn?.startsWith("qitem-")) {
+            if (next.blockedOn === input.qitemId) {
+              throw new QueueRepositoryError(
+                "blocker_cycle",
+                `blocked_on ${effectiveBlockedOn} waits, through its own blockers, on ${input.qitemId}: ${[...chain, input.qitemId].join(" -> ")}. A park that closes a loop never lifts. Park on the work the loop is waiting for instead, or close one of the rows.`,
+                { rejectedBlocker: effectiveBlockedOn, blockerChain: [...chain, input.qitemId] },
+              );
+            }
+            if (chain.includes(next.blockedOn)) break;
+            chain.push(next.blockedOn);
+            next = this.getById(next.blockedOn);
+          }
+        }
       } else {
         const typedPrefix = typedGateBlockerPrefix(effectiveBlockedOn);
         if (typedPrefix && !isTypedGateBlocker(effectiveBlockedOn)) {
