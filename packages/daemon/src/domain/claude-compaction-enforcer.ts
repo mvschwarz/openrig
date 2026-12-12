@@ -2583,6 +2583,10 @@ export class ClaudeCompactionEnforcer {
         if (record.mode === "manual" && this.lateCompactSignal.has(session)) this.setManualStage(session, "audit-sent", undefined, record.operatorInitiated);
         // Not bounded by the restart window: it sends no input, and the notice's id keeps it to one per attempt.
         this.watchRestoreUptake(session, record);
+        // The post-restore cooldown runs from the audit, as in memory: a restart must not let restore work compact again.
+        if (record.doneAt !== undefined && this.now() < record.doneAt + this.postCompactRestoreCooldownMs) {
+          this.postCompactRestoreCooldownUntil.set(session, record.doneAt + this.postCompactRestoreCooldownMs);
+        }
       }
       return;
     }
