@@ -200,7 +200,7 @@ afterAll(async () => {
   fs.rmSync(tmuxDir, { recursive: true, force: true });
 });
 
-describe.runIf(available()).sequential("Claude installed version, native (private tmux socket, stub installations)", () => {
+describe.runIf(available())("Claude installed version, native (private tmux socket, stub installations)", { concurrent: false }, () => {
   async function setup(name: string, opts: { seatPath: string; command: string;
     /** What the launch reports it ran, as a launch naming its executable (managed, or a recorded launch path) does. */
     launchedExecutable?: { path: string; isScript: boolean; launcher?: string };

@@ -137,13 +137,26 @@ describe("rig snapshot list", () => {
     expect(out).not.toContain("snap-old");
   });
 
-  it.each(["success-first", "error-first", "thrown"])("keeps usable history and marks %s reads incomplete", async (order) => {
+  it("stops a restore when the exact-id history returns an object instead of a list", async () => {
+    const d = fakeDaemon();
+    vi.mocked(d.deps.clientFactory("").get)
+      .mockResolvedValueOnce({ status: 200, data: [{ id: RIG_ID, name: "solo" }] })
+      .mockResolvedValueOnce({ status: 200, data: {} });
+    const { out, exitCode } = await run(restoreCommand(d.deps), ["restore", "snap-1", "--rig", "solo"]);
+    expect(exitCode).toBe(1);
+    expect(out).toContain("expected a snapshot list");
+    expect(d.requests.some(request => request.startsWith("POST"))).toBe(false);
+  });
+
+  it.each(["success-first", "error-first", "thrown", "wrong-shape", "null-row"])("keeps usable history and marks %s reads incomplete", async (order) => {
     const rigs = [{ id: RIG_ID, name: "solo" }, { id: REMOVED_RIG_ID, name: "solo" }];
     const d = fakeDaemon(order === "success-first" ? rigs : rigs.reverse());
     const get = vi.mocked(d.deps.clientFactory("").get).getMockImplementation();
     if (!get) throw new Error("Missing fixture GET implementation");
     vi.spyOn(d.deps.clientFactory(""), "get").mockImplementation(async (url) => {
       if (url === `/api/rigs/${REMOVED_RIG_ID}/snapshots`) {
+        if (order === "wrong-shape") return { status: 200, data: {} };
+        if (order === "null-row") return { status: 200, data: [null] };
         if (order === "thrown") throw new Error("socket hang up");
         return { status: 503, data: { error: "unavailable" } };
       }
@@ -151,7 +164,8 @@ describe("rig snapshot list", () => {
     });
     const { out, exitCode } = await run(snapshotCommand(d.deps), ["snapshot", "list", "solo"]);
     expect(out).toContain(REMOVED_RIG_ID);
-    expect(out).toContain(order === "thrown" ? "socket hang up" : "unavailable");
+    if (order === "wrong-shape" || order === "null-row") expect(out).toContain("expected a list of snapshot records");
+    else expect(out).toContain(order === "thrown" ? "socket hang up" : "unavailable");
     expect(out).toContain("INCOMPLETE");
     expect(out).toContain("snap-1");
     expect(out).not.toContain("No snapshots");

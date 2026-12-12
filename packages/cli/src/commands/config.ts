@@ -1,6 +1,7 @@
 import { Command } from "commander";
-import { ConfigStore, ENV_MAP, VALID_KEYS, type ResolvedSetting, type ValidKey } from "../config-store.js";
+import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
 import { initWorkspaceCommand } from "./config-init-workspace.js";
+import { readOpenRigUrl } from "../openrig-compat.js";
 
 function formatRow(key: string, value: unknown): string {
   const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
@@ -45,8 +46,10 @@ function getContextPressureFallbackInfo(store: ConfigStore, key: string): Contex
   return { effectiveValue, explanation };
 }
 
-// These settings remain boot-only; capture interval/line settings reload live.
-const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms", "db.path", "terminal.tmux_server"];
+// These settings remain boot-only; capture interval/line settings and the two poll intervals reload live.
+const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.path", "terminal.tmux_server"];
+// The running daemon checks config.json about once a second and moves its pollers to a changed value.
+const LIVE_POLL_KEYS = ["daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms"];
 const BOOT_ONLY_PREFIXES = ["transcripts.enabled", "transcripts.path"];
 
 function isBootOnlyKey(key: string): boolean {
@@ -93,6 +96,9 @@ Keys:
   daemon.*               port, host, seat_poll_interval_ms (startup-only seat-pollers cadence, 1000–2000; default 1000),
                          identity_poll_interval_ms (startup-only identity-reconciler cadence, 5000–30000; default 5000),
                          start_readiness_wait_seconds (how long a start waits for its child's readiness, in seconds; default 180)
+                         queue_wait_max_seconds (ceiling for queue reads, in seconds; default 50)
+                         allowed_hosts, allowed_origins (comma lists: extra names and browser origins the daemon accepts,
+                         read at startup; OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set)
                          daemon.host is configuration, not a listener list. See rig daemon status.
   db.path
   transcripts.*          enabled, path, lines, poll_interval_seconds
@@ -138,7 +144,8 @@ Keys:
                          (the idle-seat reaper's opt-in policy; off by default)
   snapshots.periodic.*   enabled, interval_seconds, retention_keep
   queue.*                pickup_stall_threshold_minutes (S04 pickup-receipt stall threshold),
-                         stuck_sweep_interval_seconds, stuck_sweep_unclaimed_age_minutes (S02 standing stuck sweep),
+                         stuck_sweep_interval_seconds, stuck_sweep_unclaimed_age_minutes,
+                         stuck_sweep_max_rows_per_pass (S02 standing stuck sweep; default 200, 0 = unlimited),
                          wake_retry_interval_seconds, wake_retry_cap, wake_unconfirmed_window_minutes,
                          wake_swap_grace_seconds (S01 wake-or-escalate ladder),
                          wake_human_rung (always | explicit-only — post agent-to-agent escalations to a person;
@@ -148,6 +155,8 @@ Keys:
                            an unreadable registry does not suppress eligibility; delivery still needs a ready route)
   retention.*            enabled, transitions_days, watchdog_days, usage_samples_days,
                          watchdog_keep_per_job, batch_size
+  retention.recaps_keep  keep this many superseded recaps per seat after each successful recap-write.
+                         0 keeps all (default). The current RECAP.md is separate. Removed recaps can't be recovered.
   retention.events_days  delete the history-only event types (views, snapshots, watchdog firings, queue events) older
                          than N days; 0 keeps them (default). Removed events no longer replay from /api/events, leave
                          the telemetry export, the log and the feed, and can't be brought back. Read at the next sweep
@@ -281,12 +290,25 @@ Precedence: CLI flag > environment variable > config file > default`)
               ? `${key} file override saved; effective value ${resolved.value} (source: default)`
               : `${key} = ${resolved.value}`);
         }
+        if (key === "daemon.allowed_origins") for (const note of ignoredOriginEntries(value)) console.error(`warning: ${note}`);
+        // OPENRIG_URL names the daemon this shell's commands reach, which reads its own machine's config.json: this command
+        // saved only the file named here, so the notices below can't say that daemon applies it.
+        const target = isBootOnlyKey(key) || LIVE_POLL_KEYS.includes(key) ? readOpenRigUrl() : undefined;
         // SWEEP-c: boot-only key + running daemon = stale-until-restart; say so loudly.
         if (isBootOnlyKey(key) && (await probeDaemonRunning())) {
-          console.error(resolved.source === "env"
-            ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
-            : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (rig daemon stop && rig daemon start).`);
+          console.error(target
+            ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
+            : resolved.source === "env"
+              ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
+              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (rig daemon stop && rig daemon start).`);
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
+        }
+        if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
+          console.error(target
+            ? `note: this saved '${key}' in ${store.configPath}; the daemon at ${target} (OPENRIG_URL) applies it within about a second only if that is the config.json it reads and its own environment doesn't set it, so for a daemon on another machine, set it there. rig ps --resources shows the cadence it is using.`
+            : resolved.source === "env"
+              ? `note: the running daemon applies '${key}' within about a second unless its own environment sets it, as this shell's does; rig ps --resources shows the cadence it is using.`
+              : `note: the running daemon applies '${key}' within about a second unless its own environment sets it; rig ps --resources shows the cadence it is using.`);
         }
       } catch (err) {
         console.error((err as Error).message);

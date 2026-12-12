@@ -17,10 +17,20 @@ export const ompFiles = {
   linkInfo: lstatLinkInfo,
 };
 
-/** Model rename and removal of files and subtrees in the adapters' in-memory fixtures. */
+/** Raw copies, rename and removal for fixtures whose source files are explicitly UTF-8 text. */
 export function memoryProjectionFiles(files: Record<string, string>) {
   const entries = (root: string) => Object.keys(files).filter(key => key === root || key.startsWith(root + "/"));
   return {
+    readBytes(source: string): Buffer {
+      const text = files[source];
+      if (text === undefined) throw new Error("Missing " + source);
+      return Buffer.from(text);
+    },
+    copyFile(source: string, destination: string): void {
+      const text = files[source];
+      if (text === undefined) throw new Error("Missing " + source);
+      files[destination] = text;
+    },
     rename(from: string, to: string) {
       const keys = entries(from);
       if (!keys.length) throw new Error("Missing " + from);

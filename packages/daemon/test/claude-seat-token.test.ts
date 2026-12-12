@@ -8,9 +8,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
-import { claudeSeatTokenStep, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown } from "../src/domain/claude-seat-token.js";
+import { claudeSeatTokenFallbackNotice, claudeSeatTokenStep, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown } from "../src/domain/claude-seat-token.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
-import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { claudeTokenStepSessionProblem, SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { TmuxAdapter, type TmuxFileOps } from "../src/adapters/tmux.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -130,21 +130,38 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' "$CLAUDE_CONFIG_DIR" "\${CLAUDE_CODE_O
     expect(f.events).toEqual([]);
   });
 
-  it.each([undefined, "/accounts/member", "/accounts/daemon"])("a staged managed clear uses configured home %s and removes only the old account token", async baseline => {
-    const f = fixture({ label: "old", tokenFile: "/absent/old-token" }, baseline === "/accounts/daemon" ? { CLAUDE_CONFIG_DIR: baseline } : {});
+  // A staged clear takes the seat back to its configured default login, so each credential here is named by where it comes from.
+  // - The old account's own token is the seat's saved reference: a readable file holding its own value. The clear passes no
+  //   reference, so it is never applied, read or recovered as the default, readable or not.
+  // - The old account's home, which the shell may still name, isn't the successor's: it gets the configured one.
+  // - A CLAUDE_CODE_OAUTH_TOKEN the new staging shell exports comes from the configured default environment (its startup
+  //   files, here), so the successor keeps it, as any launch on the default login does. With none there, it gets none.
+  // That the staging session is built only from configured environment, never the predecessor's, is pinned in
+  // successor-session-launcher.test.ts.
+  it.each([undefined, "/accounts/member", "/accounts/daemon"])("a staged managed clear uses configured home %s, never the old account's token, and keeps only a default environment's token", async baseline => {
+    const oldRoot = mkdtempSync(path.join(tmpdir(), "staged-clear-old-account-")); cleanup.push(() => rmSync(oldRoot, { recursive: true, force: true }));
+    const oldTokenFile = path.join(oldRoot, "old-account.token");
+    writeFileSync(oldTokenFile, "synthetic-old-account-token", { mode: 0o600 });
+    const f = fixture({ label: "old", tokenFile: oldTokenFile }, baseline === "/accounts/daemon" ? { CLAUDE_CONFIG_DIR: baseline } : {});
     f.db.exec("ALTER TABLE nodes ADD COLUMN account_home TEXT");
     f.db.prepare("UPDATE nodes SET account_home = ?, env_json = ? WHERE id = 'node'")
       .run(path.join(f.root, "old-account"), baseline === "/accounts/member" ? JSON.stringify({ CLAUDE_CONFIG_DIR: baseline }) : null);
     writeFileSync(path.join(f.root, "bin", "claude"), `#!/bin/sh
 if [ "$1" = --help ]; then printf '%s\\n' '--permission-mode <mode> (choices: "auto", "default")'; exit 0; fi
-printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
+printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
 `);
     const managed = await f.managed.prepare({ nodeId: "node", session: "staging", pane: "%2", generation: "next-gen", accountHome: null, accountToken: null,
       runtimeSwitch: { fromRuntime: "claude-code", session: "seat@rig", pane: "%1", generation: "gen" } }, "auto");
     expect(managed.configDir).toBe(baseline ?? path.join(f.root, "home", ".claude"));
     expect(f.managed.configPaths(path.join(f.root, "work"), "node", null).statePath).toBe(baseline ? path.join(baseline, ".claude.json") : path.join(f.root, "home", ".claude.json"));
-    const result = await f.run(managed.command([]), { CLAUDE_CONFIG_DIR: "/accounts/old", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-old" });
-    expect(result.stdout).toBe(`${baseline ?? ""}|`);
+    expect(managed.seatToken).toBeUndefined();
+    const command = managed.command([]);
+    expect(command).not.toContain(oldTokenFile);
+    // The new staging shell exports the default environment's token: kept.
+    expect((await f.run(command, { CLAUDE_CONFIG_DIR: "/accounts/old", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-default-login" })).stdout)
+      .toBe(`${baseline ?? ""}|synthetic-default-login`);
+    // It exports none: the successor gets none, and never the old account's.
+    expect((await f.run(command, { CLAUDE_CONFIG_DIR: "/accounts/old" })).stdout).toBe(`${baseline ?? ""}|absent`);
   });
 
   it("an account-home plan uses its explicit setup-token file and fails closed if that file disappears", async () => {
@@ -536,6 +553,89 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     expect(sendShellCommand.mock.calls[0]![3]).toEqual({ sourceInPane: true, posix: true });
   });
 
+  it("a launch that leaves the token step out says which check left it out, with no value read from the pane or the session", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const omittedBy = async (launch: SeatLaunchEnvironment) => {
+        const reasons: string[] = [];
+        const command = await launch.command("seat@rig", "claude --resume abc", { runtime: "claude-code", nodeId: "node", claudeTokenStep: fixtureStep,
+          onClaudeTokenOmitted: (reason) => reasons.push(reason) });
+        return { included: command.includes(fixtureStep), reasons };
+      };
+      const leak = "pane-or-session-value-not-for-the-warning";
+      const proven: Record<string, string> = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" };
+      const failingRead = (getPaneCommand: () => Promise<string | null>, getSessionEnv: (session: string, key: string) => Promise<string | undefined>) => {
+        const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-omitted-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+        const cli = path.join(root, "rig");
+        writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+        return new SeatLaunchEnvironment({ getPaneCommand, getSessionEnv } as unknown as TmuxAdapter,
+          { PATH: "/usr/bin:/bin", HOME: root, OPENRIG_HOME: path.join(root, "instance") }, root, cli);
+      };
+      const unproven = (why: string) => `${why}, so the pane wasn't proven to be this seat's`;
+      const noIdentity = unproven("the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)");
+      const cases: Array<[SeatLaunchEnvironment, string]> = [
+        [classicLaunch("fish"), "the seat's pane shell is fish, which can't run the token step"],
+        [classicLaunch("fish", undefined, true), "the seat's pane shell is fish, which can't run the token step"],
+        [classicLaunch("nu"), "the seat's pane shell is Nushell, which can't run the token step"],
+        [classicLaunch("zsh", {}), noIdentity],
+        [classicLaunch("zsh", { OPENRIG_SESSION_NAME: "seat@rig" }), noIdentity],
+        [classicLaunch("zsh", { OPENRIG_NODE_ID: leak, OPENRIG_SESSION_NAME: "seat@rig" }), unproven("the tmux session's OPENRIG_NODE_ID names another seat")],
+        [failingRead(async () => { throw new Error(leak); }, async (_session, key) => proven[key]), unproven("the seat's pane shell couldn't be read")],
+        [failingRead(async () => "zsh", async () => { throw new Error(leak); }), unproven("the tmux session's OpenRig identity couldn't be read")],
+      ];
+      for (const [launch, reason] of cases) expect(await omittedBy(launch)).toEqual({ included: false, reasons: [reason] });
+      // A launch that keeps the step names no reason, including one whose correction failed after the session proved it's this seat's.
+      for (const launch of [classicLaunch("zsh"), classicLaunch("claude.exe"), classicLaunch(null), classicLaunch("zsh", undefined, true)]) {
+        expect(await omittedBy(launch)).toEqual({ included: true, reasons: [] });
+      }
+      expect(warn.mock.calls.flat().join("\n")).not.toContain(leak);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("the session check a switch reads before it relaunches a seat gives the launch's own reason, and says when it couldn't check", async () => {
+    const sessionWith = (identity: Record<string, string>) => ({ getSessionEnv: async (_session: string, key: string) => identity[key] });
+    const leak = "session-value-not-for-the-report";
+    expect(await claudeTokenStepSessionProblem(sessionWith({}), "seat@rig", "node")).toEqual({
+      problem: "the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's" });
+    expect(await claudeTokenStepSessionProblem(sessionWith({ OPENRIG_NODE_ID: leak, OPENRIG_SESSION_NAME: "seat@rig" }), "seat@rig", "node"))
+      .toEqual({ problem: "the tmux session's OPENRIG_NODE_ID names another seat, so the pane wasn't proven to be this seat's" });
+    expect(await claudeTokenStepSessionProblem(sessionWith({ OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" }), "seat@rig", "node")).toBeNull();
+    // A read that fails now, or no tmux adapter to read with, is unchecked: the relaunch's own launch decides. Nothing read is named.
+    const failed = await claudeTokenStepSessionProblem({ getSessionEnv: async () => { throw new Error(leak); } }, "seat@rig", "node");
+    expect(failed).toEqual({ unchecked: true });
+    expect(JSON.stringify(failed)).not.toContain(leak);
+    expect(await claudeTokenStepSessionProblem(undefined, "seat@rig", "node")).toEqual({ unchecked: true });
+  });
+
+  it("a resume in a pane whose session doesn't name this seat says so in its not-applied warning", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-unproven-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+      const cli = path.join(root, "rig");
+      writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+      const sendShellCommand = vi.fn(async (_target: string, _command: string, _beforeInput?: () => void, _options?: object) => ({ ok: true as const }));
+      // The kept pane's new shell, then the resumed Claude; the tmux session carries no OpenRig identity.
+      const tmux = { getPaneCommand: vi.fn().mockResolvedValueOnce("zsh").mockResolvedValue("claude"), capturePaneContent: async () => "", getPanePid: async () => null,
+        getSessionEnv: async () => undefined, sendShellCommand,
+        sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+      const launch = new SeatLaunchEnvironment(tmux, { PATH: "/usr/bin:/bin", HOME: root, OPENRIG_HOME: path.join(root, "instance") }, root, cli);
+      const ref = { label: "work", tokenFile: "/fixture/work.token" };
+      const tokenNotApplied = vi.fn((_nodeId: string, notAppliedRef: typeof ref, reason: string) => claudeSeatTokenFallbackNotice(notAppliedRef, reason));
+      const resume = new ClaudeResumeAdapter(tmux, { seatLaunchEnvironment: launch, pollMs: 1, maxWaitMs: 2, sleep: async () => {},
+        claudeManagedLaunch: { seatTokenLaunch: () => ({ step: fixtureStep, ref, warnings: [] }), tokenNotApplied } as never });
+      const result = await resume.resume("seat@rig", "claude_id", "conversation", root, undefined, undefined, undefined, "node");
+      const reason = "the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset), so the pane wasn't proven to be this seat's";
+      expect(result).toMatchObject({ ok: true });
+      // The recorded not-applied event and the warning both carry the check that failed, not "the pane shell".
+      expect(tokenNotApplied).toHaveBeenCalledWith("node", ref, reason);
+      expect((result as { warnings?: string[] }).warnings).toContain(
+        `This seat's Claude subscription token (work) wasn't applied: ${reason}. Claude started without it, on whatever credential it would `
+        + "otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one in the seat's env:), which may be "
+        + "another account. Fix the file, or choose another with rig provider switch --seat.");
+      expect(sendShellCommand.mock.calls[0]![1]).not.toContain(fixtureStep);
+    } finally { warn.mockRestore(); }
+  });
+
   // Through the real sender, which reads the pane again on its own (a first read that names nothing: a pane being respawned).
   const throughSender = async (reads: Array<string | null>, withToken: boolean) => {
     const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-sender-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
@@ -620,11 +720,32 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     expect(without.stdout).toBe("absent|fixture-key|fixture-auth|1");
   });
 
-  it("a seat without one launches exactly as before", async () => {
+  // Each token here is named by where it comes from. A seat on its default login has no token of its own, and the daemon
+  // forwards none here, so the only token is one its pane shell exports (its startup files, for example after
+  // `claude setup-token`). That is its login, as on a launch without an explicit permission mode.
+  it("a seat without one applies no token of its own: Claude gets the token its pane shell exports, or none", async () => {
     const f = fixture();
+    expect((await f.prepare()).seatToken).toBeUndefined();
     const command = await f.command();
-    expect(command).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+    expect(JSON.parse((await f.run(command, { CLAUDE_CODE_OAUTH_TOKEN: "synthetic-pane-login" })).stdout)).toEqual({ TOKEN: "synthetic-pane-login" });
     expect(JSON.parse((await f.run(command)).stdout)).toEqual({ TOKEN: "absent" });
+    expect(f.events).toEqual([]);
+  });
+
+  // What decides the login is unchanged: an account home, the seat's own token or its API key. None of them keeps a token
+  // the pane shell exports.
+  it("a seat with an account home, its own token or its API key launches as before: the pane shell's token never reaches Claude", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-decides-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const pane = { CLAUDE_CODE_OAUTH_TOKEN: "synthetic-pane-login" };
+    const accountHome = path.join(root, "account-home"); mkdirSync(accountHome);
+    const homed = fixture();
+    expect(JSON.parse((await homed.run(await homed.command(accountHome), pane)).stdout)).toEqual({ TOKEN: "absent" });
+    const tokenFile = path.join(root, "claude-work.token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const own = fixture({ label: "work", tokenFile });
+    expect(JSON.parse((await own.run(await own.command(), pane)).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    const keyFile = path.join(root, "api-key"); writeFileSync(keyFile, SYNTHETIC, { mode: 0o600 });
+    const keyed = fixture({ label: "api", tokenFile: keyFile, kind: "api-key" });
+    expect(JSON.parse((await keyed.run(await keyed.command(), pane)).stdout)).toEqual({ API: SYNTHETIC, TOKEN: "absent" });
   });
 
   it("is kept on the seat as a reference only, and can be cleared", () => {

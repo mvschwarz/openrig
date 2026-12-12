@@ -30,7 +30,7 @@ const TEAM_CLAUDE_ALLOW = [
   ...["pwd", "ls", "cat", "head", "tail", "rg", "grep", "find"].map(command => `Bash(${command}:*)`),
   ...["npm test", "npm run test", "pnpm test", "pnpm run test", "yarn test", "yarn run test",
     "bun test", "bun run test", "node --test", "npx vitest", "npx jest", "pytest", "python -m pytest",
-    "python3 -m pytest", "go test", "cargo test", "make test"].map(command => `Bash(${command}:*)`),
+    "python3 -m pytest", "python -m unittest", "python3 -m unittest", "go test", "cargo test", "make test"].map(command => `Bash(${command}:*)`),
 ];
 const TEAM_CLAUDE_ASK = [
   "up", "down", "start", "launch", "restore", "fork", "bootstrap", "create", "add", "remove",
@@ -55,7 +55,7 @@ const LIFECYCLE_READ_FLAGS = {
   "handover": { read: "--dry-run", flags: ["--recover", "--json"] },
   "seat handover": { read: "--dry-run", flags: ["--recover", "--json"] },
   "seat launch": { read: "--plan", flags: ["--fresh", "--stop", "--recap", "--json"] },
-  "seat restart": { read: "--plan", flags: ["--keep-conversation", "--verify", "--restart-anyway", "--json"] },
+  "seat restart": { read: "--plan", flags: ["--keep-conversation", "--verify", "--restart-anyway", "--all-rigs", "--detach", "--json"] },
   "setup": { read: "--dry-run", flags: ["--json", "--full", "--no-herdr", "--ghostty", "--no-ghostty"] },
   "compact": { read: "--state", flags: ["--json", "--skip-map", "--cancel"] },
 };

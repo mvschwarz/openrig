@@ -53,7 +53,9 @@ function runningDeps(port: number): StatusDeps {
       }),
       fetch: vi.fn(async () => ({ ok: true })),
     }),
-    clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+    // The stub server answers only the route a case is about and leaves every other request open, so the client's 5 s
+    // default wait is injected as 1 s: those requests end in a second, not five.
+    clientFactory: (baseUrl) => new DaemonClient(baseUrl, { timeoutMs: 1_000 }),
   };
 }
 
@@ -531,6 +533,14 @@ describe("Up CLI", () => {
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
   });
 
+  it("directs a remote restore's --env recovery to the selected host", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "existing-rig", "--host", "runner", "--env", "DEBUG=1"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(logs.join("\n")).toContain('On host "runner", run rig seat set-env');
+  });
+
   it("up --env sends each KEY=VALUE as envOverride, splitting at the first equals sign", async () => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
@@ -667,7 +677,9 @@ describe("Up CLI", () => {
       });
       expect(upCalls()).toBe(0);
       expect(exitCode).toBe(1);
-      expect(logs.join("\n")).toContain("A restore keeps the rig's own env: block");
+      const guidance = logs.join("\n");
+      expect(guidance).toContain("A restore keeps each seat's saved env:");
+      expect(guidance).toContain("rig seat set-env <seat> KEY=VALUE --reason <text>");
     });
   });
 

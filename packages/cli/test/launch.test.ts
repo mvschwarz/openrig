@@ -103,6 +103,39 @@ describe("rig launch --seats", () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it("sends a kept model with an exact snapshot to the single-node route", async () => {
+    const deps = makeDeps({ "dev.pi/launch": { status: 201, data: { ok: true, nodeId: "n1", logicalId: "dev.pi", status: "resumed" } } });
+    await launchCommand(deps).parseAsync(["node", "rig", "rig-1", "dev.pi", "--snapshot-id", "snap-1", "--keep-model", "gpt-6.1-sol"]);
+    expect(deps._client.post).toHaveBeenCalledWith("/api/rigs/rig-1/nodes/dev.pi/launch",
+      { snapshotId: "snap-1", keepModel: "gpt-6.1-sol" }, { timeoutMs: 120_000 });
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([[false], [true]])("says when the daemon reports no kept model for a launched seat (json %s), and still exits 0", async (json) => {
+    const deps = makeDeps({ "dev.pi/launch": { status: 201, data: { ok: true, nodeId: "n1", logicalId: "dev.pi",
+      launched: [{ nodeId: "n1", logicalId: "dev.pi", status: "resumed" }] } } });
+    await launchCommand(deps).parseAsync(["node", "rig", "rig-1", "dev.pi", "--snapshot-id", "snap-1", "--keep-model", "gpt-6.1-sol", ...(json ? ["--json"] : [])]);
+    expect(errors.join("\n")).toContain("didn't report a kept model");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("says nothing extra when the daemon reports the kept model", async () => {
+    const deps = makeDeps({ "dev.pi/launch": { status: 201, data: { ok: true, nodeId: "n1", logicalId: "dev.pi",
+      launched: [{ nodeId: "n1", logicalId: "dev.pi", status: "resumed", keptModel: { model: "gpt-6.1-sol", insteadOf: "gpt-6-astra" } }] } } });
+    await launchCommand(deps).parseAsync(["node", "rig", "rig-1", "dev.pi", "--snapshot-id", "snap-1", "--keep-model", "gpt-6.1-sol"]);
+    expect(errors.join("\n")).not.toContain("kept model");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([[[]], [["--seats", "dev.pi", "--snapshot-id", "s"]], [["--plan", "--snapshot-id", "s"]],
+    [["--retry-startup-from", "/absent", "--rig-root", "/project"]]])("refuses --keep-model it can't apply %j before a request", async (extra) => {
+    const deps = makeDeps({});
+    await launchCommand(deps).parseAsync(["node", "rig", "rig-1", "dev.pi", "--keep-model", "gpt-6.1-sol", ...extra]);
+    expect(deps._client.post).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    expect(errors.join("\n")).toContain("--keep-model");
+  });
+
   it("keeps retry refusal nonzero and does not claim launch", async () => {
     const directory = mkdtempSync(join(tmpdir(), "first-start-cli-"));
     const fragment = join(directory, "member.json");

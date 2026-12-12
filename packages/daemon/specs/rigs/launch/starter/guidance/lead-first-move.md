@@ -62,7 +62,18 @@ name replaces it with a new team. Don't run them unless the person asked; check 
 ## Publish the team's roster
 
 A roster tells anyone who uses `rig roster find` who to ask on this team and why. Write one the first time you start,
-alongside the goal, and never replace one that exists:
+after you've claimed the person's goal row and while it's still open, and never replace one that exists. The file is
+outside the project folder, so writing it may stop for the person's approval. If someone is set to answer this seat's
+permission requests (`rig seat set-permissions-to`), the question goes to them first. Otherwise OpenRig brings it to
+the person through the goal's `returnRoute`, but only while the goal row is yours and open: once you close it, the
+question no longer reaches their conversation. The route is whatever the goal row records, and
+`rig queue show <id> --json` shows it as `returnRoute` when there is one. A route can come from the sender
+(`rig queue create --return-route`, for example), from the openrig plugin, which gives a person's own conversation
+one by default, and from a handoff, which keeps the one the work had. With no route, or a route on another host,
+the question goes through the seat's usual escalation instead.
+So write the roster before you close the goal. A goal the person gives you in your own
+pane has no row; write the roster then, while they're there to answer. If no goal has reached you yet, do this after
+it does:
 
 1. Take the rig's name from `rig whoami --json` (`identity.rigName`). It is `starter` unless this team was launched
    under another name; `<rig>` below means that name. If it is null, the rig name is unavailable: skip the roster
@@ -76,8 +87,9 @@ alongside the goal, and never replace one that exists:
 5. Match `dev-build` (you) to builder and `dev-review` to reviewer, using the actual addresses from step 4.
    Write the file with those addresses and hosts, today's date, and yourself as curator; the template below is the
    whole format. Write it with your file-writing tool, not a shell heredoc; if the tool can't create a missing
-   `rosters/` folder, create it first, which may also ask. The file is outside the project folder, so the person may be
-   asked to approve this write: say so in one line first.
+   `rosters/` folder, create it first, which may also ask. OpenRig's team default lets you write this one file without
+   asking. It's outside the project folder, so under another permission policy the person may be asked to approve it:
+   if a prompt appears, say so in one line.
 
    ```json
    {

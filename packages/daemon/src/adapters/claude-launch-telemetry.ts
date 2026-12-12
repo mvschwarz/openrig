@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { StatusLineDecision } from "../domain/types.js";
 import path from "node:path";
 import { projectRootForLocalSettings } from "../domain/claude-credential-precedence.js";
 import { isLaunchCollectorCommand, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
@@ -18,6 +19,7 @@ export type ClaudeLaunchTelemetry = (input: {
   executable?: string;
   activitySelected?: boolean;
   warnings: string[];
+  onStatusLineDecision?: (decision: StatusLineDecision) => void;
   /** #3766: leave the project's shared settings as they are (an in-place restart, whose running Claude may still read them). */
   keepProjectSettings?: boolean;
   /** #3245: false when this launch runs with launch.claude_sideload off, so it loads no openrig-core whatever the session's
@@ -26,7 +28,7 @@ export type ClaudeLaunchTelemetry = (input: {
 }) => Promise<string[]>;
 
 type Settings = Record<string, unknown>;
-type SettingsLayer = { file: string; settings: Settings };
+type SettingsLayer = { file: string; name: "user" | "project" | "local"; settings: Settings };
 export type ClaudeLocalSettingsCleanup = { file: string; apply: () => void };
 function asObject(value: unknown): Settings | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Settings : undefined;
@@ -50,23 +52,23 @@ function settingsLayers(args: string[], cwd: string, configDir: string, warnings
     else if (arg.startsWith("--setting-sources=")) sources = arg.slice("--setting-sources=".length);
   }
   const enabled = sources.split(",");
-  const files = [
-    ...(enabled.includes("user") ? [path.join(configDir, "settings.json")] : []),
-    ...(enabled.includes("project") ? [path.join(cwd, ".claude", "settings.json")] : []),
+  const files: Array<{ file: string; name: SettingsLayer["name"] }> = [
+    ...(enabled.includes("user") ? [{ file: path.join(configDir, "settings.json"), name: "user" as const }] : []),
+    ...(enabled.includes("project") ? [{ file: path.join(cwd, ".claude", "settings.json"), name: "project" as const }] : []),
   ];
   let localRootUnreadable = false;
   if (enabled.includes("local")) {
-    files.push(path.join(cwd, ".claude", "settings.local.json"));
+    files.push({ file: path.join(cwd, ".claude", "settings.local.json"), name: "local" });
     try {
       const localRoot = projectRootForLocalSettings(cwd);
-      if (localRoot && localRoot !== cwd) files.push(path.join(localRoot, ".claude", "settings.local.json"));
+      if (localRoot && localRoot !== cwd) files.push({ file: path.join(localRoot, ".claude", "settings.local.json"), name: "local" });
     } catch {
       localRootUnreadable = true;
     }
   }
-  const layers = files.map(file => {
+  const layers = files.map(({ file, name }) => {
     const settings = readSettings(file);
-    return settings && { file, settings };
+    return settings && { file, name, settings };
   });
   if (localRootUnreadable) {
     warnings.push("OpenRig could not read the Claude project root and left the status line to Claude.");
@@ -108,6 +110,7 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   events: readonly ActivityRelayEvent[] | undefined;
   throttleSeconds: number | null;
   prepareLocalCleanup?: () => ClaudeLocalSettingsCleanup | undefined;
+  onStatusLineDecision?: (decision: StatusLineDecision) => void;
 };
 
 function settingsPath(file: string): string {
@@ -117,12 +120,16 @@ function settingsPath(file: string): string {
 
 /** Put telemetry in Claude's one launch-local settings value before applying any planned project cleanup. */
 export function withClaudeLaunchTelemetry(args: string[], material: LaunchMaterial, warnings: string[]): string[] {
-  if (args.includes("--bare") || args.includes("--safe-mode")) return args;
+  if (args.includes("--bare") || args.includes("--safe-mode")) {
+    material.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
+    return args;
+  }
   const layers = settingsLayers(args, material.cwd, material.configDir, warnings);
   const layerSettings = layers.map(layer => layer?.settings);
   const layersReadable = !layerSettings.includes(undefined);
   const node = durableNodeExecutable();
   let customLineKept = false;
+  let decision: StatusLineDecision = { decision: "unknown", reason: layersReadable ? "collector_unavailable" : "settings_unreadable", collectorAdded: false };
   let cleanup: ClaudeLocalSettingsCleanup | undefined;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
@@ -162,6 +169,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       });
       const statusFields = layerSettings.reduce<Settings>((fields, layer) => ({ ...fields, ...asObject(layer?.statusLine) }), {});
       result.statusLine = { ...statusFields, ...statusLine, type: "command", command };
+      decision = { decision: "collector_added", collectorAdded: true };
     } else {
       if (customLine && customLine !== commandedLines[0] && layersReadable) {
         // A project collector can stay in place for another occupant. Give this launch the renderer it would mask.
@@ -174,6 +182,10 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
         else delete result.statusLine;
       }
       customLineKept = !!customLine && (layersReadable || customLine === statusLine);
+      if (customLineKept) {
+        const layer = customLine === statusLine ? "--settings" : layers.find(layer => asObject(layer?.settings.statusLine) === customLine)?.name;
+        decision = { decision: "kept_custom", ...(layer ? { layer } : {}), collectorAdded: false };
+      }
     }
     return result;
   }, () => {
@@ -181,6 +193,10 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       if (material.throttleSeconds !== null) warnings.push("OpenRig kept the configured Claude status line and skipped its context collector throttle.");
       else if (material.collector) warnings.push("OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input");
     }
+    material.onStatusLineDecision?.(decision);
     cleanup?.apply();
+  }, reason => {
+    // The private overlay never took effect. Its renderer/collector decision does not describe the fallback arguments.
+    material.onStatusLineDecision?.({ decision: "unknown", reason, collectorAdded: false });
   });
 }

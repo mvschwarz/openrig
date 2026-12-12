@@ -62,7 +62,12 @@ describe("rig start kernel wait evidence", () => {
     expect(result.errors).not.toContain("Kernel failed to start");
     expect(result.exitCode).toBe(1); expect(result.received).not.toContain("/api/rigs/summary");
   });
-  it.each(["auth_blocked", "spec_missing", "bootstrap_failed", "degraded"])("retains an actually reported terminal failure: %s", async (state) => {
+  it("reports a degraded kernel as not ready and stops before restore", async () => {
+    const result = await run("degraded");
+    expect(result.errors).toContain("Kernel did not report ready before the deadline: state=degraded");
+    expect(result.received).not.toContain("/api/rigs/summary");
+  });
+  it.each(["auth_blocked", "spec_missing", "bootstrap_failed"])("retains an actually reported terminal failure: %s", async (state) => {
     const result = await run(state);
     expect(result.errors).toContain(`Kernel failed to start: state=${state}, detail=fixture detail`);
     expect(result.exitCode).toBe(1); expect(result.received).not.toContain("/api/rigs/summary");
@@ -86,6 +91,14 @@ describe("rig start kernel wait evidence", () => {
     expect(result.logs).toContain("kernel rig already managed");
     expect(result.logs).toContain("rig up kernel --existing");
     expect(result.errors).toBe(""); expect(result.exitCode).toBe(0);
+    expect(result.received).toContain("/api/rigs/summary");
+  });
+  it("prints the reason and recovery command for an interrupted kernel restore", async () => {
+    const detail = "Interrupted kernel restore attempt-1 could not continue because a recorded seat no longer qualifies. Bring it back with: rig up kernel --existing";
+    const result = await run("skipped", 200, 200, {}, false, detail);
+    expect(result.logs).toContain(`Kernel auto-boot skipped: ${detail}`);
+    expect(result.errors).toBe("");
+    expect(result.exitCode).toBe(0);
     expect(result.received).toContain("/api/rigs/summary");
   });
   it("keeps the opt-out explanation when the kernel was skipped on purpose", async () => {

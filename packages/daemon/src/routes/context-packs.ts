@@ -107,7 +107,7 @@ export function contextPacksRoutes(): Hono {
     }
     try {
       const topologyRoot = String(new SettingsStore().resolveOne("topology.root").value);
-      return c.json(writeSeatRecapAt({ topologyRoot, rig: body.rig, seat: body.seat, content: body.content }));
+      return c.json(await writeSeatRecapAt({ topologyRoot, rig: body.rig, seat: body.seat, content: body.content }));
     } catch (err) {
       if (err instanceof RecapWriteError) return c.json({ error: "recap_write_refused", message: err.message }, 400);
       return c.json({ error: "recap_write_failed", message: (err as Error).message }, 500);

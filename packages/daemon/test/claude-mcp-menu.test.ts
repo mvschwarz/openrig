@@ -1,5 +1,4 @@
 // Supplied menu captures and modeled process/input execution; no native Claude approval input.
-import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import type { Server } from "node:http";
@@ -9,8 +8,6 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { assessNativeResumeProbe } from "../src/domain/native-resume-probe.js";
@@ -21,6 +18,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { classifyPaneActivity, mapPaneState, probeSessionActivity, SessionTransport } from "../src/domain/session-transport.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const oldMenu = `  2 new MCP servers found in .mcp.json
   Select any you wish to enable.
@@ -57,7 +55,7 @@ afterAll(() => {
 
 describe("current Claude MCP menus through assessment, readiness and HTTP send", () => {
   it.each(frames)("$id", async frame => {
-    const db = new Database(":memory:"); cleanup.push(() => db.close()); migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb(); cleanup.push(() => db.close());
     db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
       INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('node','rig','worker','claude-code');
       INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('binding','node','worker@test','%1');

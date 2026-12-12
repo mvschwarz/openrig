@@ -22,7 +22,8 @@ type Receipt = { attempts: number; retryAt?: string; message: string; nextAction
   queueOnlyTarget?: boolean };
 
 /** Occurrence custody uses the existing outbox. The watchdog's own loop is its only retry driver.
- * Condition policies keep their existing receipts; this is for scheduled periodic reminders, including digests. */
+ * This is for scheduled periodic reminders, including digests, and for the artifact policies (`artifact-pool-ready`,
+ * `edge-artifact-required`); other condition policies keep their existing receipts. */
 export function withWatchdogReceipts(send: DeliveryFn, deps: {
   outbox: OutboxHandler; now?: () => Date; retryIntervalSeconds?: number; retryCap?: number;
   isQueueOnlySeat?: (sessionName: string) => boolean;
@@ -36,8 +37,10 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
   const readLimit = (session: string) => {
     try { return deps.readUsageLimitState?.(session) ?? null; } catch { return null; }
   };
-  const members = (source: WatchdogDeliverySource) => source.policy !== "periodic-reminder" || !source.occurrenceId ? []
-    : (source.members ?? [{ jobId: source.jobId, occurrenceId: source.occurrenceId }])
+  const members = (source: WatchdogDeliverySource) => !source.occurrenceId
+    || !(source.policy === "periodic-reminder" || source.policy === "artifact-pool-ready" || source.policy === "edge-artifact-required") ? []
+    : (source.policy === "periodic-reminder" ? (source.members ?? [{ jobId: source.jobId, occurrenceId: source.occurrenceId }])
+      : [{ jobId: source.jobId, occurrenceId: source.occurrenceId }])
       .map(member => ({ ...member, id: PREFIX + member.occurrenceId }));
   const read = (id: string): Receipt | undefined => {
     const row = outbox.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string | null };
@@ -53,10 +56,11 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     if (entries.every(e => e?.deliveryState === "delivered")) {
       const first = read(selected[0]!.id);
       return { status: "ok", occurrenceTracked: true, reconciled: true, outboxIds: selected.map(m => m.id), sentMessage: first?.message,
+        targetSession: entries[0]?.destinationSession,
         ...(first?.queueOnly ? { code: first.queueOnly.code, ...(first.queueOnly.qitemId ? { queuedQitemId: first.queueOnly.qitemId } : {}) } : {}) };
     }
     if (entries.every(e => e?.deliveryState === "retained" || e?.deliveryState === "retired")) {
-      return { status: "retained", occurrenceTracked: true, reconciled: true,
+      return { status: "retained", occurrenceTracked: true, reconciled: true, targetSession: entries[0]?.destinationSession,
         outboxIds: [...new Set(selected.flatMap(m => [m.id, ...(read(m.id)?.heldIds ?? [])]))] };
     }
     for (let i = 0; i < entries.length; i++) {
@@ -77,11 +81,11 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
           save(entry.outboxId, receipt);
         }
       }
-      if (receipt?.ended || receipt?.terminalReason) return selected.length > 1 ? { status: "failed", occurrenceTracked: true, deferred: true }
-        : { status: "failed", occurrenceTracked: true, outboxIds: [entry.outboxId],
+      if (receipt?.ended || receipt?.terminalReason) return selected.length > 1 ? { status: "failed", occurrenceTracked: true, deferred: true, targetSession: entry.destinationSession }
+        : { status: "failed", occurrenceTracked: true, targetSession: entry.destinationSession, outboxIds: [entry.outboxId],
           error: receipt.error ?? receipt.terminalReason, occurrenceComplete: true, terminalReason: receipt.terminalReason, nextAction: receipt.nextAction };
       if (entry.deliveryState === "sending" || entry.deliveryState === "indeterminate") {
-        if (selected.length > 1) return { status: "failed", occurrenceTracked: true, deferred: true };
+        if (selected.length > 1) return { status: "failed", occurrenceTracked: true, deferred: true, targetSession: entry.destinationSession };
         // At a queue-only seat the interrupted write was a queue row or note: nothing could have been typed, so the
         // occurrence isn't ended. Its own open row is its delivery; without one it's owed again, under the same id (the
         // row is created idempotently by that id), so a park's one-shot wake isn't spent without a row or note.
@@ -99,55 +103,143 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
           })();
           if (!queued) return null;
           return { status: "ok", occurrenceTracked: true, reconciled: true, outboxIds: [entry.outboxId], sentMessage: receipt.message,
-            code: QUEUED_AS_ROW, queuedQitemId: qitemId };
+            targetSession: entry.destinationSession, code: QUEUED_AS_ROW, queuedQitemId: qitemId };
         }
-        return { status: "failed", occurrenceTracked: true, occurrenceComplete: true,
+        return { status: "failed", occurrenceTracked: true, occurrenceComplete: true, targetSession: entry.destinationSession,
           inputPhase: "attempted", error: "Prior scheduled input is unconfirmed; no replay was attempted.",
           outboxIds: selected.map(m => m.id),
           nextAction: `Inspect outbox ${entry.outboxId} and the recipient before any manual replay; input is unconfirmed. This occurrence ends; the next regular cycle is a new occurrence.` };
       }
+      if (entry.deliveryState === "pending" && source.policy !== "periodic-reminder") {
+        // A claim rolled back before transport restores attempts to zero; that intent is still owed, not uncertain.
+        if (receipt?.attempts === 0) continue;
+        // An artifact intent exists before transport by contract. Without a durable result, do not replay it; persist
+        // uncertainty so later passes don't mistake this for a still-unclaimed intent.
+        outbox.db.prepare("UPDATE outbox_entries SET delivery_state = 'indeterminate' WHERE outbox_id = ? AND delivery_state = 'pending'").run(entry.outboxId);
+        return { status: "failed", occurrenceTracked: true, occurrenceComplete: true, targetSession: entry.destinationSession,
+          inputPhase: "attempted", error: "Prior artifact send intent has no recorded result; no replay was attempted.",
+          outboxIds: [entry.outboxId], nextAction: `Inspect outbox ${entry.outboxId} and the recipient before any manual replay; this occurrence ends without a result.` };
+      }
       if (entry.deliveryState === "delivered" || entry.deliveryState === "retained" || entry.deliveryState === "retired"
         || (receipt?.retryAt && Date.parse(receipt.retryAt) > now().getTime())) {
         // A pass can have collected new jobs before another member's receipt landed. Re-group next pass.
-        return { status: "failed", occurrenceTracked: true, deferred: true, retryAt: receipt?.retryAt };
+        return { status: "failed", occurrenceTracked: true, deferred: true, retryAt: receipt?.retryAt, targetSession: entry.destinationSession };
       }
     }
     return null;
   };
 
   const deliver: DeliveryFn = async (request, source) => {
-    const selected = members(source);
-    if (!selected.length) return send(request, source);
+    let selected = members(source);
+    let activeRequest: typeof request = { ...request };
+    let deliveryClaimed = false;
+    // Before the claim the owed occurrence follows the current recipient. A claimed attempt keeps its recipient: the
+    // delivery compares each re-check with it and ends with no input when a move changed it (#4420), so a claimed
+    // receipt is never redirected.
+    const resolveTarget = () => {
+      const target = source.resolveTarget?.();
+      if (target === null) return null;
+      if (target && !deliveryClaimed) activeRequest = { ...activeRequest, targetSession: target };
+      return target ?? activeRequest.targetSession;
+    };
+    /** Gives the claim back with no input written: the same occurrence stays owed, without spending its attempt. */
+    const releaseClaim = () => outbox.db.transaction(() => {
+      for (const member of selected) {
+        const receipt = read(member.id);
+        const attempts = Math.max(0, (receipt?.attempts ?? 1) - 1);
+        // An unattempted intent is pending; after earlier no-input attempts it is failed and still retryable.
+        outbox.db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ? AND delivery_state = 'sending'")
+          .run(attempts === 0 ? "pending" : "failed", member.id);
+        if (receipt) save(member.id, { ...receipt, attempts });
+      }
+    })();
+    /** A queue-only artifact delivery becomes a delivered receipt, at the seat it was written for. A receipt an attempt
+     *  already holds (in flight or uncertain) is left as it is. */
+    const recordQueued = (members: typeof selected, code: QueueOnlyDeliveryCode, delivery: DeliveryOutcome) => outbox.db.transaction(() => {
+      for (const member of members) {
+        if (!outbox.getById(member.id)) {
+          outbox.record({ outboxId: member.id, senderSession: "watchdog@system", destinationSession: delivery.targetSession ?? activeRequest.targetSession,
+            body: activeRequest.message, auditPointer: member.jobId });
+        }
+        if (!["pending", "failed"].includes(outbox.getById(member.id)!.deliveryState)) continue;
+        // An owed receipt from an earlier no-input attempt at another seat follows the delivery, as a claim's does.
+        outbox.db.prepare("UPDATE outbox_entries SET destination_session = ? WHERE outbox_id = ?")
+          .run(delivery.targetSession ?? activeRequest.targetSession, member.id);
+        const receipt = read(member.id);
+        outbox.claimForDelivery(member.id);
+        outbox.finalizeDelivery(member.id, "delivered");
+        save(member.id, { attempts: receipt?.attempts ?? 0, message: request.message,
+          queueOnly: { code, ...(delivery.queuedQitemId ? { qitemId: delivery.queuedQitemId } : {}) } });
+      }
+    })();
+    const initialTarget = resolveTarget();
+    if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached" };
+    if (source.resolveTarget) activeRequest = { ...activeRequest, refreshTarget: resolveTarget };
+    // At a queue-only seat the artifact policies write their queue row or note as they do without receipts; queue-only
+    // restart recovery stays with the periodic reminders (#4420). Only a written row or note is recorded, below.
+    let queued: typeof selected = [];
+    if (source.policy !== "periodic-reminder" && deps.isQueueOnlySeat?.(activeRequest.targetSession)) { queued = selected; selected = []; }
+    if (!selected.length) {
+      const delivery = await send(activeRequest, source);
+      // Nothing was written and nothing is spent: the job stays due for its current recipient, or until it resolves.
+      if ((delivery.recipientChanged || delivery.recipientUnresolved) && (delivery.sent === false || delivery.inputPhase === "not_reached")) {
+        return { ...delivery, deferred: true };
+      }
+      // The row or note is this occurrence's delivery. Its receipt lets a pass after a failed history write reconcile it,
+      // at this seat or at the typed seat the work moved to, instead of sending it again (#4420).
+      if (delivery.status === "ok" && isQueueOnlyDeliveryCode(delivery.code)) recordQueued(queued, delivery.code, delivery);
+      return { ...delivery, targetSession: delivery.targetSession ?? activeRequest.targetSession };
+    }
     const prior = reconcile(source);
     if (prior) return prior;
     const claimed = outbox.db.transaction(() => {
       for (const member of selected) {
-        if (!outbox.getById(member.id)) {
-          outbox.record({ outboxId: member.id, senderSession: "watchdog@system", destinationSession: request.targetSession,
-            body: request.message, auditPointer: member.jobId });
+        const existing = outbox.getById(member.id);
+        if (!existing) {
+          outbox.record({ outboxId: member.id, senderSession: "watchdog@system", destinationSession: activeRequest.targetSession,
+            body: activeRequest.message, auditPointer: member.jobId });
           save(member.id, { attempts: 0, message: request.message });
+        } else if (["pending", "failed"].includes(existing.deliveryState) && existing.destinationSession !== activeRequest.targetSession) {
+          // No input started for this receipt. Carry the same owed occurrence to the current recipient before claiming it;
+          // an in-flight or uncertain row is never redirected or replayed here.
+          outbox.db.prepare("UPDATE outbox_entries SET destination_session = ? WHERE outbox_id = ? AND delivery_state IN ('pending', 'failed')")
+            .run(activeRequest.targetSession, member.id);
         }
       }
       // Synchronous transaction: no other drainer can claim a subset between the check and these writes.
       if (selected.some(m => !["pending", "failed"].includes(outbox.getById(m.id)!.deliveryState))) return false;
-      const queueOnlyTarget = deps.isQueueOnlySeat?.(request.targetSession) === true;
+      const queueOnlyTarget = deps.isQueueOnlySeat?.(activeRequest.targetSession) === true;
       for (const member of selected) {
         outbox.claimForDelivery(member.id);
-        const receipt = read(member.id)!;
-        save(member.id, { attempts: (receipt?.attempts ?? 0) + 1, message: request.message,
+        const receipt = read(member.id) ?? { attempts: 0, message: request.message };
+        save(member.id, { attempts: receipt.attempts + 1, message: request.message,
           ...(receipt.ignoreLimitThrough ? { ignoreLimitThrough: receipt.ignoreLimitThrough } : {}), ...(queueOnlyTarget ? { queueOnlyTarget } : {}) });
       }
       return true;
     })();
     if (!claimed) return { status: "failed", occurrenceTracked: true, deferred: true };
-    const beforeLimit = selected.some(m => wakes.hasOwedOneShotParkWake(m.jobId)) ? readLimit(request.targetSession) : null;
+    deliveryClaimed = true;
+    const beforeTransportTarget = resolveTarget();
+    if (!beforeTransportTarget || beforeTransportTarget !== activeRequest.targetSession) {
+      releaseClaim();
+      return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached" };
+    }
+    const beforeLimit = selected.some(m => wakes.hasOwedOneShotParkWake(m.jobId)) ? readLimit(activeRequest.targetSession) : null;
     let result: DeliveryOutcome;
-    try { result = await send(request, source); }
+    try { result = await send(source.resolveTarget ? { ...activeRequest, refreshTarget: resolveTarget } : activeRequest, source); }
     catch (error) { result = { status: "failed", error: (error as Error).message }; }
     const noInput = result.sent === false || result.inputPhase === "not_reached";
-    const permanent = result.transportReason === "transport_unavailable" || result.code === "terminal_seat"
-      || result.code === "retained_quota_full";
-    const afterLimit = noInput && result.transportReason === "target_needs_input" && beforeLimit ? readLimit(request.targetSession) : null;
+    if ((result.recipientChanged || result.recipientUnresolved) && noInput) {
+      // Moved, or not resolvable (a draining seat), before any input: not a failed attempt. The next pass claims it again
+      // for the current recipient once it resolves.
+      releaseClaim();
+      return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession };
+    }
+    // A reminder whose send can't reach its seat ends, as on main. An artifact job keeps its receipt for custody only: a
+    // refusal before input leaves it owed and the job active, as main leaves an artifact job (#4420).
+    const permanent = source.policy === "periodic-reminder" && (result.transportReason === "transport_unavailable"
+      || result.code === "terminal_seat" || result.code === "retained_quota_full");
+    const afterLimit = noInput && result.transportReason === "target_needs_input" && beforeLimit ? readLimit(activeRequest.targetSession) : null;
     const memberOutcomes: Record<string, DeliveryOutcome> = {};
     outbox.db.transaction(() => {
       for (const member of selected) {
@@ -199,7 +291,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
             ? { queueOnly: { code: result.code, ...(result.queuedQitemId ? { qitemId: result.queuedQitemId } : {}) } } : {}),
           ...(retryAt ? { retryAt } : {}), ...(nextAction ? { nextAction } : {}),
           ...(terminalReason ? { terminalReason } : {}) });
-        memberOutcomes[member.jobId] = { ...result, ...(usageLimit ? { error } : {}), occurrenceTracked: true, ...(ended ? { occurrenceComplete: true } : {}),
+        memberOutcomes[member.jobId] = { ...result, targetSession: result.targetSession ?? activeRequest.targetSession,
+          ...(usageLimit ? { error } : {}), occurrenceTracked: true, ...(ended ? { occurrenceComplete: true } : {}),
           outboxIds: [...new Set([member.id, ...(result.outboxIds ?? [])])], ...(retryAt ? { retryAt } : {}),
           ...(nextAction ? { nextAction } : {}), ...(terminalReason ? { terminalReason } : {}) };
       }

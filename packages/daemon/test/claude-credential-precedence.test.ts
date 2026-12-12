@@ -89,8 +89,8 @@ describe("what would outrank a Claude seat's own subscription token", () => {
       ["CLAUDE_CODE_OAUTH_TOKEN", "this seat's env: (member or rig) or a one-off launch name"],
       ["CLAUDE_CODE_OAUTH_TOKEN", `the env block of project settings ${path.join(f.cwd, ".claude", "settings.json")}`],
     ]);
-    // The pane shell's own exports, which a launch without a permission mode keeps, can't be read.
-    expect(back.notChecked).toContain("the pane shell's own exports (its startup files), which a launch without an explicit permission mode keeps");
+    // The pane shell's own exports, whose token a seat on its default login keeps, can't be read.
+    expect(back.notChecked).toContain("the pane shell's own exports (its startup files), whose CLAUDE_CODE_OAUTH_TOKEN a seat on its default login keeps");
     expect(JSON.stringify(back)).not.toMatch(/"(x|y|z)"/);
     // Moving to a token, the same token isn't something that outranks it.
     expect((await f.managed.credentialPrecedence("node")).instead).toBeUndefined();

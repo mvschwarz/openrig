@@ -1,13 +1,14 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { buildQueueTransfer, QUEUE_TRANSFER_COLUMNS, readQueueTransfer } from "../src/domain/queue-transfer-export.js";
+import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { keptDestination } from "../src/domain/queue-erasure.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 let db: Database.Database;
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
 });
 afterEach(() => db.close());
 
@@ -34,7 +35,9 @@ function seed() {
 it("matches the migrated queue and source history column inventories", () => {
   for (const [table, columns] of Object.entries({ ...QUEUE_TRANSFER_COLUMNS,
     mission_control_actions: [...QUEUE_TRANSFER_COLUMNS.mission_control_actions, "imported_from"],
-    queue_transitions_archive: [...QUEUE_TRANSFER_COLUMNS.queue_transitions, "archived_at"] })) {
+    queue_transitions_archive: [...QUEUE_TRANSFER_COLUMNS.queue_transitions, "archived_at"],
+    // #4345: a marker's record kind stays on its host; a transferred marker has none, and keeps the rule for unknown kinds.
+    queue_erased_ids: [...QUEUE_TRANSFER_COLUMNS.queue_erased_ids, "record_kind"] })) {
     expect(db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all().map(row => row.name).sort()).toEqual([...columns].sort());
   }
   expect(QUEUE_TRANSFER_COLUMNS.queue_items).toHaveLength(40);
@@ -134,7 +137,7 @@ it("leaves claims, unrelated work and late reports untouched across disjoint exp
   db.pragma("query_only = ON");
   const earlier = buildQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] });
   buildQueueTransfer(db, { kind: "qitems", names: ["qitem-b"] });
-  expect(db.serialize()).toEqual(before);
+  expectSameBytes(db.serialize(), before);
   db.pragma("query_only = OFF");
   db.exec(`UPDATE queue_items SET state = 'done', resolution = 'late report' WHERE qitem_id = 'qitem-a';
     UPDATE queue_items SET state = 'in-progress' WHERE qitem_id = 'qitem-b';`);
@@ -150,4 +153,24 @@ it("retains the scrub marker but never re-exports content written after a scrub"
   const { archive } = buildQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] });
   expect(JSON.parse(archive).rows[0]).toMatchObject({ contentErasedAt: "scrub time", body: "", humanAnswers: null });
   for (const text of ["archived note", "live note", "old principal", "current principal", "audit reason"]) expect(archive).not.toContain(text);
+});
+
+it("exports a scrubbed row's handoff delivery record as a scrub leaves it, and nothing else a caller wrote", () => {
+  seed();
+  const note = (over: Record<string, string> = {}) => "cross-host-handoff-kept " + JSON.stringify({ toSession: "b@other", hostId: "elsewhere", successor: "qitem-s1", late: false, receiver: "entry:elsewhere", ...over });
+  const add = db.prepare("INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, transition_note, identity_provenance, identity_principal) VALUES (?, 'qitem-a', '1', 'canceled', ?, ?, ?, ?)");
+  add.run(10, REPLY_TO_CHOICE_ACTOR, note(), null, null);
+  add.run(11, REPLY_TO_CHOICE_ACTOR, note(), "claimed:v1", "claimed principal");
+  add.run(12, "someone@rig", note(), null, null);
+  add.run(13, REPLY_TO_CHOICE_ACTOR, note({ successor: "qitem-s2" }) + " and more text", null, null);
+  add.run(14, REPLY_TO_CHOICE_ACTOR, note({ toSession: "r01-dev" }), null, null);
+  add.run(15, REPLY_TO_CHOICE_ACTOR, note({ toSession: "free text name" }), null, null);
+  add.run(16, REPLY_TO_CHOICE_ACTOR, note({ toSession: "_ops-agent@rig-b" }), null, null);
+  add.run(17, REPLY_TO_CHOICE_ACTOR, note({ toSession: "_ops-agent" }), null, null);
+  // After a scrub a destination the closure-target rule doesn't keep is left as its digest, still a record.
+  const kept = (toSession: string) => note({ toSession: keptDestination(toSession) });
+  const exported = () => readQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] }).rows[0]!.transitions as Array<{ transitionId: number; transitionNote: string | null }>;
+  expect(exported().filter((t) => t.transitionId >= 10).map((t) => t.transitionNote)).toEqual([note(), note(), note(), note({ successor: "qitem-s2" }) + " and more text", note({ toSession: "r01-dev" }), note({ toSession: "free text name" }), note({ toSession: "_ops-agent@rig-b" }), note({ toSession: "_ops-agent" })]);
+  db.exec("UPDATE queue_items SET content_erased_at = 'scrub time' WHERE qitem_id = 'qitem-a'");
+  expect(exported().map((t) => [t.transitionId, t.transitionNote])).toEqual([[3, null], [5, null], [10, note()], [11, null], [12, null], [13, null], [14, kept("r01-dev")], [15, kept("free text name")], [16, kept("_ops-agent@rig-b")], [17, kept("_ops-agent")]]);
 });

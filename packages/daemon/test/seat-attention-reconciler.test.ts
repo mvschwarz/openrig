@@ -267,10 +267,11 @@ describe("SeatAttentionReconciler", () => {
     sessionRegistry.updateStatus(session.id, "running");
     sessionRegistry.updateStartupStatus(session.id, "ready");
     sessionRegistry.updateBinding(node.id, { tmuxSession: session.sessionName, tmuxPane: "%1" });
+    const identityObservedAtMs = Math.max(Date.now(), decodeTime(session.id)) + 1;
     new SeatIdentityStore(db).upsert({ nodeId: node.id, verdict: "mismatch", evidenceSource: "pane_process",
       reason: "process_identity_ambiguous", evidence: { registeredPane: "%1", observedPid: 10,
         observedCommand: "sh", matchedLayer: null }, sessionName: session.sessionName,
-      observedAt: new Date(Math.max(Date.now(), decodeTime(session.id)) + 1).toISOString() });
+      observedAt: new Date(identityObservedAtMs).toISOString() });
     db.prepare("UPDATE sessions SET resume_token = 'saved-token' WHERE id = ?").run(session.id);
     const contradicted = ["other-runtime", "direct-other", "other-conversation"].includes(mode);
     const listProcesses = vi.fn(async () => mode === "direct-other" ? [] : [
@@ -286,7 +287,8 @@ describe("SeatAttentionReconciler", () => {
         listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }]),
         getPanePid: vi.fn(async () => 10), getPaneCommand: vi.fn(async () => mode === "direct-other" ? "claude" : "sh"),
       } });
-    while (Date.now() <= decodeTime(session.id) + 2) await new Promise(resolve => setTimeout(resolve, 1));
+    // Setup can outlast the session-id clock; the new proof must follow the observation we seeded.
+    while (Date.now() <= identityObservedAtMs) await new Promise(resolve => setTimeout(resolve, 1));
     const result = await checked.clearAttention(session.sessionName, { reason: "Check native identity" });
     expect(result).toMatchObject({ ok: false, code: "not_demonstrably_responsive" });
     expect(new SeatIdentityStore(db).getForNode(node.id)).toMatchObject({

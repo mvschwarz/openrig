@@ -263,11 +263,11 @@ describe("CodexResumeAdapter", () => {
   describe("verifyResume", () => {
     const fastOptions = { pollMs: 1, maxWaitMs: 5, sleep: async () => {} };
 
-    it("does not claim readiness from a Codex process name alone", async () => {
+    it("does not claim readiness from a Codex process name alone, and keeps the launch for attention", async () => {
       const adapter = new CodexResumeAdapter(mockTmux({
         getPaneCommand: async () => "codex", capturePaneContent: async () => "",
       }), fastOptions);
-      expect(await adapter.resume("pane", "codex_id", "same-id", "/repo")).toMatchObject({ ok: false, code: "resume_failed" });
+      expect(await adapter.resume("pane", "codex_id", "same-id", "/repo")).toMatchObject({ ok: false, code: "attention_required" });
     });
 
     it("probe returns resumed (codex foreground and ready prompt) -> { ok: true }", async () => {
@@ -371,7 +371,7 @@ describe("CodexResumeAdapter", () => {
       if (!result.ok) expect(result.message).toContain("returned to shell");
     });
 
-    it("probe stays inconclusive (unknown pane) past timeout -> { ok: false, code: 'resume_failed' }", async () => {
+    it("probe stays inconclusive (unknown pane) past timeout -> kept for attention, not claimed ready or failed", async () => {
       const adapter = new CodexResumeAdapter(
         mockTmux({
           getPaneCommand: async () => "unknown-binary",
@@ -384,8 +384,27 @@ describe("CodexResumeAdapter", () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.code).toBe("resume_failed");
-        expect(result.message).toContain("timed out");
+        expect(result.code).toBe("attention_required");
+        expect(result.message).toContain("launch retained");
+      }
+    });
+
+    // With Codex as the pane's foreground, a resume whose window ends at one of Codex's own screens is a live Codex a
+    // person can answer, so it's kept for attention with that screen's detail, never failed and rolled back.
+    it.each([
+      ["workspace trust", "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "workspace trust approval"],
+      ["hook review", "Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook trust approval"],
+      ["model selection", "› 1. gpt-8-example\n  2. gpt-8-other", "model selection"],
+      ["update", "Update available!", "update flow"],
+    ])("a codex foreground at the %s screen when the window ends -> kept for attention, not resume_failed", async (_name, screen, detail) => {
+      const adapter = new CodexResumeAdapter(mockTmux({ getPaneCommand: async () => "codex", capturePaneContent: async () => screen }), fastOptions);
+
+      const result = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo");
+
+      expect(result).toMatchObject({ ok: false, code: "attention_required" });
+      if (!result.ok) {
+        expect(result.message).toContain("launch retained");
+        expect(result.message).toContain(detail);
       }
     });
 
@@ -521,11 +540,46 @@ describe("CodexResumeAdapter launch_wrapper", () => {
         runtime: "codex",
         codexHome: "/seat/codex-home",
         launchWrapper: wrapper,
+        startOnFailedCorrection: expect.any(Function),
       },
     }]);
     expect((sendText.mock.calls[0] as unknown as [string, string])[1]).toBe(
       "/usr/bin/env 'codex-wrapper' '--flag' '--' codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -m 'gpt-5.4-cheap' -c 'model_reasoning_effort=\"high\"' resume 'uuid-123' -C '/repo'",
     );
+  });
+
+  // The seat's node, passed last (after the guidance observation) as the Claude and Pi resume paths pass it, reaches the launch environment so the launch
+  // checks the session belongs to that node. The cell above, without it, keeps the previous target.
+  it("passes a trailing nodeId to the launch environment", async () => {
+    const targets: unknown[] = [];
+    const seatLaunchEnvironment = {
+      command: vi.fn(async (_session: string, cmd: string, target: unknown) => { targets.push(target); return cmd; }),
+    } as never;
+    const adapter = new CodexResumeAdapter(mockTmux({ sendText: vi.fn(async () => ({ ok: true as const })) }), { seatLaunchEnvironment });
+
+    const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
+      false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
+    expect(res.ok).toBe(true);
+    expect(targets).toEqual([{ codexCwd: "/repo", runtime: "codex", nodeId: "node-7", codexHome: "/seat/codex-home", startOnFailedCorrection: expect.any(Function) }]);
+  });
+
+  // #3703 (Root, 12-08): the legacy resume opts in to starting when its launch correction fails, and the launch's warning
+  // reaches the resume's warnings, so the restore says what wasn't corrected.
+  it("opts in to warn-and-start and carries the launch's warning into the resume's warnings", async () => {
+    const targets: Array<Record<string, unknown>> = [];
+    const seatLaunchEnvironment = {
+      command: vi.fn(async (_session: string, cmd: string, target: Record<string, unknown>) => {
+        targets.push(target);
+        (target.startOnFailedCorrection as (warning: string) => void)("seat@rig: OpenRig couldn't correct this Codex resume's launch environment");
+        return cmd;
+      }),
+    } as never;
+    const adapter = new CodexResumeAdapter(mockTmux({ sendText: vi.fn(async () => ({ ok: true as const })) }), { seatLaunchEnvironment });
+    const res = await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", "/repo", null, "floor", undefined, undefined,
+      false, false, false, "/seat/codex-home", undefined, undefined, undefined, undefined, "node-7");
+    expect(res.ok).toBe(true);
+    expect(typeof targets[0]!.startOnFailedCorrection).toBe("function");
+    expect((res as { warnings?: string[] }).warnings).toContain("seat@rig: OpenRig couldn't correct this Codex resume's launch environment");
   });
 
   it("refuses selected launchWrapper when seatLaunchEnvironment is absent without falling back to env/bare codex", async () => {

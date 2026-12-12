@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { processStart } from "../src/commands/acp.js";
-import { claimRow, HARNESSES, resolveHarness, rowRun, type ExecRun } from "../src/commands/exec.js";
+import { claimRow, HARNESSES, readRun, resolveHarness, rowRun, settleRun, type ExecRun } from "../src/commands/exec.js";
 import { readRows, writeRows } from "./fixtures/exec-file-queue.js";
 
 // `rig exec` end to end: each `rig exec …` is its own process that exits as the CLI does, the connector it starts is
@@ -436,6 +436,16 @@ describe("rig exec", () => {
     expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
   }, 40_000);
 
+  it("prints a run as it's recorded, without the connector id its lookup keeps for itself", async () => {
+    const h = setup();
+    const runId = "exec-20261106000000-12345678";
+    const recorded = JSON.parse(record(h, runId, { state: "finished", outcome: "completed", summary: "the agent ended its turn (end_turn)", endedAt: "2026-11-06T00:00:09Z" }));
+    expect(JSON.parse((await rig(h, ["history", "--json"])).out)).toEqual([recorded]);
+    const status = JSON.parse((await rig(h, ["status", runId, "--json"])).out);
+    expect(status).not.toHaveProperty("connectorId");
+    expect(status).toMatchObject(recorded);
+  }, 40_000);
+
   it("lists only this rig's exec runs and resumes a recorded session on the same row", async () => {
     const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "fake-session-1" });
     expect(JSON.parse((await rig(h, ["history", "--json"])).out)).toEqual([]);
@@ -533,4 +543,148 @@ describe("rig exec", () => {
     expect(result.out).toContain("recorded native session");
     expect(runIds(h)).toEqual([source]);
   }, 40_000);
+});
+
+describe("rig exec run lookup", () => {
+  const lookupHome = () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-exec-lookup-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    return home;
+  };
+  const writeRecord = (home: string, runId: string, fields: Record<string, unknown> = {}) => {
+    const runs = join(home, "acp", "runs");
+    mkdirSync(runs, { recursive: true });
+    writeFileSync(join(runs, `${runId}.json`), JSON.stringify({
+      runId, qitemId: "qitem-task", harness: "claude", agent: ["claude-agent-acp"], cwd: home, self: SEAT, pollMs: 1000, native: "x",
+      state: "started", pid: 1, requestedAt: "2026-11-06T00:00:00Z", transcript: join(runs, `${runId}.jsonl`), connectorLog: join(runs, `${runId}.connector.log`), ...fields,
+    }));
+  };
+  const inHome = async <T>(home: string, fn: () => T | Promise<T>): Promise<T> => {
+    const previous = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = home;
+    try { return await fn(); } finally { if (previous === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = previous; }
+  };
+  const settledEnd = { state: "interrupted" as const, outcome: "unknown" as const, summary: "planted record", endedAt: "2026-11-06T00:01:00Z" };
+
+  it("uses the selected filename for the run's paths and keeps the record's own id as the connector marker", async () => {
+    const home = lookupHome();
+    writeRecord(home, "safe", { runId: "../escaped", state: "requested" });
+    const run = await inHome(home, () => readRun("safe"));
+    expect(run?.runId).toBe("safe");
+    expect(run?.connectorId).toBe("../escaped");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(home, "acp", "runs", "safe.start.json"))).toBe(true);
+    expect(existsSync(join(home, "acp", "escaped.start.json"))).toBe(false);
+  });
+
+  it("ignores a runId planted in a slot's ended record, so the merged identity stays the filename", async () => {
+    const home = lookupHome();
+    writeRecord(home, "safe", { state: "started" });
+    writeFileSync(join(home, "acp", "runs", "safe.end.json"), JSON.stringify({ by: "settled", ended: { runId: "other", state: "interrupted" } }));
+    const run = await inHome(home, () => readRun("safe"));
+    expect(run?.runId).toBe("safe");
+    expect(existsSync(join(home, "acp", "runs", "other.json"))).toBe(false);
+  });
+
+  it("keeps a ./ and a ../ spelling on the record each selects, slots beside it and none in runs", async () => {
+    const home = lookupHome();
+    writeRecord(home, "safe", { state: "started" });
+    writeFileSync(join(home, "acp", "escaped.json"), JSON.stringify({
+      runId: "escaped", qitemId: "qitem-task", harness: "claude", agent: ["claude-agent-acp"], cwd: home, self: SEAT, pollMs: 1000, native: "x",
+      state: "requested", pid: 1, requestedAt: "2026-11-06T00:00:00Z", transcript: join(home, "acp", "escaped.jsonl"), connectorLog: join(home, "acp", "escaped.connector.log"),
+    }));
+    expect((await inHome(home, () => readRun("./safe")))?.runId).toBe("safe");
+    const escaped = await inHome(home, () => readRun("../escaped"));
+    expect(escaped?.runId).toBe("../escaped");
+    expect(escaped?.connectorId).toBe("escaped");
+    const settled = await inHome(home, () => settleRun(escaped!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(home, "acp", "escaped.start.json"))).toBe(true);
+    expect(existsSync(join(home, "acp", "runs", "escaped.start.json"))).toBe(false);
+  });
+
+  it("settles the run a ./-prefixed spelling selects, under the record's own filename", async () => {
+    const home = lookupHome();
+    writeRecord(home, "exec-ab", { state: "requested" });
+    const run = await inHome(home, () => readRun("./exec-ab"));
+    expect(run?.runId).toBe("exec-ab");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(home, "acp", "runs", "exec-ab.start.json"))).toBe(true);
+    expect(readdirSync(join(home, "acp", "runs")).filter((name) => name.includes("./"))).toEqual([]);
+  });
+
+  it("uses the record's on-disk case as the identity on a case-insensitive filesystem", async () => {
+    const home = lookupHome();
+    writeRecord(home, "exec-ab", { state: "started" });
+    const runs = join(home, "acp", "runs");
+    const caseInsensitive = existsSync(join(runs, "EXEC-AB.json"));
+    const run = await inHome(home, () => readRun("EXEC-AB"));
+    if (caseInsensitive) {
+      expect(run?.runId).toBe("exec-ab");
+      expect(run?.connectorId).toBe("exec-ab");
+    } else {
+      expect(run).toBeUndefined();
+    }
+  });
+
+  it("resolves a leading / inside runs and keeps that record", async () => {
+    const home = lookupHome();
+    writeRecord(home, "exec-ab", { state: "started" });
+    const run = await inHome(home, () => readRun("/exec-ab"));
+    expect(run?.runId).toBe("exec-ab");
+    expect(run?.connectorId).toBe("exec-ab");
+  });
+
+  it("keeps a linked lookup as the same run, with its slots beside the record", async () => {
+    const home = lookupHome();
+    const runs = join(home, "acp", "runs");
+    const outside = join(home, "outside");
+    mkdirSync(runs, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "victim.json"), JSON.stringify({
+      runId: "victim", qitemId: "qitem-task", harness: "claude", agent: ["claude-agent-acp"], cwd: home, self: SEAT, pollMs: 1000, native: "x",
+      state: "requested", pid: 1, requestedAt: "2026-11-06T00:00:00Z", transcript: join(outside, "victim.jsonl"), connectorLog: join(outside, "victim.connector.log"),
+    }));
+    try { symlinkSync(outside, join(runs, "link"), "dir"); } catch { return; } // Windows without symlink privilege
+    const run = await inHome(home, () => readRun("link/victim"));
+    expect(run?.runId).toBe("link/victim");
+    expect(run?.connectorId).toBe("victim");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(outside, "victim.start.json"))).toBe(true);
+    expect(existsSync(join(runs, "victim.start.json"))).toBe(false);
+  });
+
+  it("settles a run looked up through a second name for its record file under the record's own id, and keeps the link", async () => {
+    const home = lookupHome();
+    writeRecord(home, "x", { state: "requested" });
+    const runs = join(home, "acp", "runs");
+    try { symlinkSync(join(runs, "x.json"), join(runs, "alias.json"), "file"); } catch { return; } // Windows without symlink privilege
+    const run = await inHome(home, () => readRun("alias"));
+    expect(run?.runId).toBe("x");
+    expect(run?.connectorId).toBe("x");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    // The slot a connector running as `x` checks, beside its record; none under the alias.
+    expect(existsSync(join(runs, "x.start.json"))).toBe(true);
+    expect(existsSync(join(runs, "alias.start.json"))).toBe(false);
+    expect(existsSync(join(runs, "alias.end.json"))).toBe(false);
+    // The record `x` is settled, and the alias is still a link to it.
+    expect(JSON.parse(readFileSync(join(runs, "x.json"), "utf8")).state).toBe("interrupted");
+    expect(lstatSync(join(runs, "alias.json")).isSymbolicLink()).toBe(true);
+    expect((await inHome(home, () => readRun("x")))?.state).toBe("interrupted");
+  });
+
+  it("writes the settled run record owner-only, with no temporary file left behind", async () => {
+    if (process.platform === "win32") return;
+    const home = lookupHome();
+    writeRecord(home, "safe", { state: "started" });
+    const run = (await inHome(home, () => readRun("safe")))!;
+    await inHome(home, () => settleRun(run, settledEnd));
+    const runs = join(home, "acp", "runs");
+    expect(statSync(join(runs, "safe.json")).mode & 0o777).toBe(0o600);
+    expect(readdirSync(runs).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
 });

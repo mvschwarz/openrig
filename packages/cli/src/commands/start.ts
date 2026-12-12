@@ -11,6 +11,8 @@ import {
   startDaemon,
   waitForKernelReady,
   skippedKernelMessage,
+  kernelStartupFailed,
+  kernelEntranceMessage,
   type LifecycleDeps, daemonStatusGuard } from "../daemon-lifecycle.js";
 import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
@@ -323,7 +325,13 @@ ever run). Left-out rigs don't change the exit code.
       // Restoring an existing kernel a reboot left down: before that restore existed the kernel read
       // `skipped` here and start went on to the other rigs, so it still does, saying what it saw.
       let kernelRestore: { state: "restoring" | "failed"; kernelState: string | null; detail: string | null } | undefined;
-      if (!kernelResult.ok && kernelResult.existingRestore) {
+      if (!kernelResult.ok && kernelResult.entrance) {
+        // OPENRIG_URL's entrance (a sign-in door) stopped the wait, so this says nothing about the kernel: name the entrance. It comes
+        // first, since a restore an earlier poll read is no longer known.
+        console.error(kernelEntranceMessage(kernelResult.entrance));
+        process.exitCode = 1;
+        return;
+      } else if (!kernelResult.ok && kernelResult.existingRestore) {
         // The restore returned without a ready kernel (errors, or seats that did not come up).
         const failed = kernelResult.existingRestore === "finished" || kernelResult.kernelState === "bootstrap_failed";
         kernelRestore = { state: failed ? "failed" : "restoring", kernelState: kernelResult.kernelState, detail: kernelResult.detail };
@@ -341,7 +349,7 @@ ever run). Left-out rigs don't change the exit code.
           // This command does not restore a kernel the daemon skipped; say why, and the way back.
           if (!opts.json) console.log(skippedKernelMessage(kernelResult.detail));
         } else {
-          const terminalFailure = ["auth_blocked", "spec_missing", "bootstrap_failed", "degraded"].includes(kernelResult.kernelState ?? "");
+          const terminalFailure = kernelStartupFailed(kernelResult.kernelState);
           console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${kernelResult.detail ?? "none"}`);
           console.error("Cannot proceed to rig restore without a working kernel.");
           console.error("Fix: resolve the kernel issue, then rerun: rig start");

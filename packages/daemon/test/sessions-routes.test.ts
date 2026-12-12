@@ -221,6 +221,43 @@ describe("Session routes", () => {
     expect(sessionRegistry.getSessionsForRig(rig.id)).toEqual([]);
   });
 
+  it("POST .../launch passes a kept model with an explicit snapshot to the launch", async () => {
+    const { app, rigRepo, restoreOrchestrator } = createTestApp(db);
+    const rig = rigRepo.createRig("keep-model");
+    rigRepo.addNode(rig.id, "worker", { runtime: "codex" });
+    const launchSingleNode = vi.spyOn(restoreOrchestrator, "launchSingleNode").mockResolvedValue({
+      ok: true, launched: [], alreadyRunning: [], failedTargets: [], unmatchedIds: [],
+      nonTargetEffects: { mode: "unchanged", reason: null, affected: [] },
+    } as any);
+    await app.request(`/api/rigs/${rig.id}/nodes/worker/launch`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshotId: "snap-1", keepModel: " gpt-6.1-sol " }),
+    });
+    expect(launchSingleNode).toHaveBeenCalledWith(rig.id, "worker", expect.objectContaining({ snapshotId: "snap-1", keepModel: "gpt-6.1-sol" }));
+  });
+
+  it.each([
+    [{ keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: null, keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "", keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "  ", keepModel: "gpt-6.1-sol" }, "invalid_keep_model"],
+    [{ snapshotId: "snap-1", keepModel: "  " }, "invalid_keep_model"],
+    [{ snapshotId: "snap-1", keepModel: 7 }, "invalid_keep_model"],
+    [{ keepModel: "gpt-6.1-sol", retryStartupFrom: { member: { id: "worker" }, rigRoot: "/project" } }, "invalid_retry"],
+  ])("POST .../launch refuses a kept model it can't apply: %j -> %s", async (body, code) => {
+    const { app, rigRepo, sessionRegistry, restoreOrchestrator } = createTestApp(db);
+    const rig = rigRepo.createRig("keep-model-usage");
+    rigRepo.addNode(rig.id, "worker", { runtime: "codex" });
+    const launchSingleNode = vi.spyOn(restoreOrchestrator, "launchSingleNode");
+    const res = await app.request(`/api/rigs/${rig.id}/nodes/worker/launch`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ ok: false, code });
+    expect(launchSingleNode).not.toHaveBeenCalled();
+    expect(sessionRegistry.getSessionsForRig(rig.id)).toEqual([]);
+  });
+
   it.each([false, true])("POST .../launch rejects a recreated snapshot seat before dispatch (pod: %s)", async pod => {
     const tmux = mockTmuxAdapter();
     const createSession = vi.spyOn(tmux, "createSession");

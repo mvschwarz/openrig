@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
@@ -18,6 +17,7 @@ import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-
 import { seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog } from "../src/domain/seat-skill-storage.js";
 import { applySeatSkills, inspectSeatSkills, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
 import { reanchorBuiltinStartupFile } from "../src/domain/builtin-startup-files.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const POINTER = resolve(fileURLToPath(new URL(".", import.meta.url)), "../assets/guidance/openrig-seat-skills.md");
 const roots: string[] = [];
@@ -26,7 +26,7 @@ const scratch = (name: string) => { const dir = mkdtempSync(join(tmpdir(), name)
 // The daemon's own schema, with the outbox each `--apply` attempt is reserved in.
 const dbs: Array<{ close(): void }> = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
-const daemonDb = () => { const db = createDb(); migrate(db, ALL_MIGRATIONS); dbs.push(db); return db; };
+const daemonDb = () => { const db = createAllMigrationsTestDb(); dbs.push(db); return db; };
 
 describe("A: the constant seat-skills pointer in the project's guidance", () => {
   const text = readFileSync(POINTER, "utf8");

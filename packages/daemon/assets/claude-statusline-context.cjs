@@ -47,7 +47,8 @@ process.stdin.on("end", () => {
       // settings files and guesses no runtime default.
       configured_budget_tokens: configuredBudgetTokens(contextWindow.context_window_size),
       session_id: raw.session_id ?? null,
-      session_name: raw.session_name ?? null,
+      // Managed samples belong to the seat; Claude's session_name is a conversation title.
+      session_name: process.env.OPENRIG_SESSION_NAME || (raw.session_name ?? null),
       occupant_generation: process.env.OPENRIG_OCCUPANT_GENERATION || process.env.RIGGED_OCCUPANT_GENERATION || null,
       transcript_path: raw.transcript_path ?? null,
       // Claude's own client-side cost estimate for this session (cumulative; not an invoice).
@@ -61,6 +62,10 @@ process.stdin.on("end", () => {
       process.exit(0);
     }
 
+    if (process.argv[4] === "--throttle" && process.argv[5] === raw.session_name && raw.session_id) {
+      const interval = Number(process.argv[6]);
+      if (Number.isInteger(interval) && interval >= 1 && interval <= 120 && withinInterval(outputPath, sample, interval)) return;
+    }
     writeJsonAtomic(outputPath, sample);
 
     if (providerUsageTarget) {
@@ -71,7 +76,7 @@ process.stdin.on("end", () => {
       }
       const rateLimits = normalizeRateLimits(raw.rate_limits);
       const providerUsage = {
-        seatSession: raw.session_name || raw.session_id,
+        seatSession: process.env.OPENRIG_SESSION_NAME || raw.session_name || raw.session_id,
         asOf: new Date().toISOString(),
         ...(rateLimits ? { accountKind: "subscription", rateLimits } : {}),
       };
@@ -82,6 +87,19 @@ process.stdin.on("end", () => {
     process.exit(0);
   }
 });
+
+// Native launches compare the last committed reading directly. A skipped update leaves its timestamp intact.
+function withinInterval(outputPath, sample, seconds) {
+  let previous;
+  try { previous = JSON.parse(fs.readFileSync(outputPath, "utf8")); }
+  catch { return false; }
+  const before = previous?.context_window?.used_percentage;
+  const after = sample.context_window.used_percentage;
+  const age = Date.now() - Date.parse(previous?.sampled_at);
+  return previous?.session_id === sample.session_id && previous.occupant_generation === sample.occupant_generation
+    && Number.isFinite(before) && Number.isFinite(after) && before >= 0 && after <= 100
+    && Math.floor(after) >= Math.floor(before) && age >= 0 && age < seconds * 1000;
+}
 
 function configuredBudgetTokens(windowSize) {
   const value = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || "";
@@ -99,7 +117,7 @@ function resolveOutputPath(target, raw) {
     return target;
   }
 
-  const sessionKey = raw.session_name || raw.session_id;
+  const sessionKey = process.env.OPENRIG_SESSION_NAME || raw.session_name || raw.session_id;
   if (!sessionKey) {
     return null;
   }

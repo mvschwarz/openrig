@@ -2,9 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
+import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -22,6 +20,7 @@ import { PodRepository } from "../src/domain/pod-repository.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RigSpec } from "../src/domain/types.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const opened: Database.Database[] = [];
 afterEach(() => {
@@ -32,10 +31,9 @@ afterEach(() => {
 });
 
 function createTestDb() {
-  const db = new Database(":memory:");
+  const db = cloneAllMigrationsTestDb();
   opened.push(db);
   db.pragma("foreign_keys = ON");
-  migrate(db, ALL_MIGRATIONS);
   return db;
 }
 

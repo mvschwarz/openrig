@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
-import { listRecapChain, RECAP_FILENAME } from "./context-packs/seat-recap-store.js";
+import { listRecapChain, RECAP_FILENAME, resolveSeatRecapDirectory, snapshotRecapHistory, type RecapChainEntry } from "./context-packs/seat-recap-store.js";
 import { parseSessionName } from "./session-name.js";
+import { SettingsStore } from "./user-settings/settings-store.js";
 
 /**
  * OPR.0.5.5.5 (fix round B3) — THE production rebuild priming chain, extracted
@@ -17,32 +18,52 @@ import { parseSessionName } from "./session-name.js";
  *   4. superseded recap chain, newest first, marked `optional`: the briefing
  *      lists these as history to read only when needed, not as required reading.
  *
- * The builder only DECLARES addresses; the handover service existence-filters
+ * With retention enabled the builder snapshots superseded recaps for an active rebuild and declares
+ * the artifact addresses; the handover service existence-filters
  * them (a declared-but-missing address is recorded as a named GAP, never
  * silently dropped). An unparseable seat ref is a NAMED empty chain, never a
  * guess.
  */
-export function buildRebuildPrimingChain(
+export type RebuildPrimingChain =
+  | { artifacts: Array<{ address: string; label: string; optional?: true }>; historyGap?: string }
+  | { emptyReason: string };
+
+export async function buildRebuildPrimingChain(
   seatRef: string,
   opts: { topologyRoot: string; openrigHome: string },
-): { artifacts: Array<{ address: string; label: string; optional?: true }> } | { emptyReason: string } {
+  generation?: string | null,
+): Promise<RebuildPrimingChain> {
   const parsed = parseSessionName(seatRef);
   if (parsed.kind !== "canonical") {
     return { emptyReason: `seat ref '${seatRef}' did not parse as canonical <seat>@<rig> — no durable chain resolved, never guessed` };
   }
   const seatDir = join(opts.topologyRoot, "rigs", parsed.rig, "seats", parsed.member);
   const recapPath = join(seatDir, RECAP_FILENAME);
+  let history: RecapChainEntry[] = [];
+  let historyGap: string | undefined;
+  try {
+    if (generation === undefined || new SettingsStore().resolveOne("retention.recaps_keep").value === 0) {
+      history = listRecapChain(seatDir);
+    } else if (generation === null) {
+      if (listRecapChain(seatDir).length > 0) historyGap = "Superseded recap history was omitted because the rebuild could not reserve an occupant generation for its history snapshot.";
+    } else if (existsSync(seatDir)) {
+      const checked = resolveSeatRecapDirectory({ topologyRoot: opts.topologyRoot, rig: parsed.rig, seat: parsed.member });
+      history = await snapshotRecapHistory(checked, generation);
+    }
+  } catch (error) {
+    historyGap = `Superseded recap history could not be resolved: ${error instanceof Error ? error.message : String(error)}`;
+  }
   const artifacts = [
     { address: recapPath, label: "authored seat recap (highest trust)" },
     { address: join(seatDir, "LEARNED.md"), label: "seat lineage lessons" },
     ...restorePacketLeg(seatRef, opts.openrigHome, recapPath),
-    ...listRecapChain(seatDir).reverse().map((entry, index) => ({
+    ...history.reverse().map((entry, index) => ({
       address: entry.path,
       label: `superseded recap (${index + 1} generation${index === 0 ? "" : "s"} back)`,
       optional: true as const,
     })),
   ];
-  return { artifacts };
+  return { artifacts, ...(historyGap ? { historyGap } : {}) };
 }
 
 /**

@@ -379,6 +379,66 @@ function fenceFor(content: string): string {
   return "`".repeat(longest + 1);
 }
 
+/** A runtime switch's staged successor on this node, while the switch can still commit (preparing or confirmed, not yet
+ *  committed): the reserved generation it runs under. Its native asks reach the seat's person as the current occupant's do,
+ *  and its answer goes back to the process that asked, through that process's own hook. Null when the node has no such
+ *  switch, or the store keeps no switch records. */
+export function stagedSuccessorGeneration(db: Database.Database, nodeId: string): string | null {
+  return stagedSuccessor(db, nodeId)?.generation ?? null;
+}
+
+/** The same staged successor, with the tmux session it runs in until the switch commits. */
+export function stagedSuccessor(db: Database.Database, nodeId: string): { generation: string; stagingSession: string } | null {
+  try {
+    const row = db.prepare(`SELECT successor_generation, staging_session FROM seat_runtime_switches WHERE node_id = ? AND committed_at IS NULL
+      AND phase IN ('preparing', 'confirmed') ORDER BY created_at DESC LIMIT 1`).get(nodeId) as { successor_generation: string; staging_session: string } | undefined;
+    return row ? { generation: row.successor_generation, stagingSession: row.staging_session } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The staged successor's open native ask, newest first, while it's still in its answer window: who has it, and until when.
+ *  A runtime switch waits on it rather than on its own deadline. An ask without a readable answer-by isn't waited on, so the
+ *  wait always has an end. Null when there's none, or it can't be read. */
+export function openStagedAsk(db: Database.Database, nodeId: string, generation: string, now = Date.now()):
+  { askId: string; askedOf: string; answerBy: string | null } | null {
+  try {
+    const rows = db.prepare(`SELECT qitem_id, destination_session, tags FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?) ORDER BY ts_created DESC`)
+      .all(`${NODE_TAG}${nodeId}`, `${GENERATION_TAG}${generation}`) as Array<{ qitem_id: string; destination_session: string; tags: string | null }>;
+    for (const row of rows) {
+      const tags = JSON.parse(row.tags ?? "[]") as unknown;
+      if (!Array.isArray(tags) || !tags.includes(RUNNER_PERMISSION_TAG) || !tags.some((tag) => typeof tag === "string" && tag.startsWith(NATIVE_HOOK_TAG))) continue;
+      const by = tags.find((tag): tag is string => typeof tag === "string" && tag.startsWith(ANSWER_BY_TAG))?.slice(ANSWER_BY_TAG.length) ?? null;
+      if (!by || !Number.isFinite(Date.parse(by)) || Date.parse(by) < now) continue;
+      return { askId: row.qitem_id, askedOf: row.destination_session, answerBy: by };
+    }
+  } catch { /* unreadable: no ask is known to wait */ }
+  return null;
+}
+
+/** A runtime switch that ends before commit withdraws its staged successor's open asks, naming why: that successor is
+ *  retired, so an answer would reach no one. Returns how many it withdrew. */
+export function withdrawStagedSuccessorAsks(db: Database.Database, queueRepo: Pick<QueueRepository, "update">, nodeId: string,
+  generation: string, why: string): number {
+  let withdrawn = 0;
+  try {
+    const rows = db.prepare(`SELECT qitem_id, source_session FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)`)
+      .all(RUNNER_PERMISSION_TAG, `${NODE_TAG}${nodeId}`, `${GENERATION_TAG}${generation}`) as Array<{ qitem_id: string; source_session: string }>;
+    for (const row of rows) {
+      queueRepo.update({ qitemId: row.qitem_id, actorSession: row.source_session, state: "canceled",
+        transitionNote: `${WITHDRAWN_NOTE} reason=runtime_switch_ended: ${why} The staged successor that asked is retired, so an answer here would reach no one.` });
+      withdrawn++;
+    }
+  } catch { /* unreadable: each ask still closes on its hook's next read */ }
+  return withdrawn;
+}
+
 export class RunnerPermissions {
   // Routes construct short-lived services; counts must span those instances while a queue create awaits.
   private static readonly submissions = new WeakMap<Database.Database, Map<string, number>>();
@@ -501,8 +561,12 @@ export class RunnerPermissions {
   private async submitNative(seat: RunnerPermissionSeat, request: RunnerPermissionRequest): Promise<SubmitResult> {
     const hook = request.nativeHook!, action = request.action!;
     const name = harnessName(hook);
+    // A runtime switch's staged successor asks from its own staging session, not the seat's terminal.
+    const staged = stagedSuccessor(this.deps.db, seat.nodeId);
+    const where = staged?.generation === seat.generation
+      ? `tmux session ${staged.stagingSession}, where the seat's staged successor waits during a runtime switch` : "the seat's terminal";
     const notAsked = (why: string): SubmitResult => ({ ok: true, state: "not_asked",
-      reason: `${why.charAt(0).toUpperCase()}${why.slice(1)}. Nothing was decided: ${name}'s own prompt stays open in the seat's terminal.` });
+      reason: `${why.charAt(0).toUpperCase()}${why.slice(1)}. Nothing was decided: ${name}'s own prompt stays open in ${where}.` });
     const ids = new Set(request.options.map((option) => option.optionId));
     if (request.options.length < 2 || request.options.length > 4 || ids.size !== request.options.length
       || request.options.some((option) => !OPTION_ID.test(option.optionId) || !ANSWERABLE_KINDS.has(option.kind))) {
@@ -721,6 +785,8 @@ export class RunnerPermissions {
    *  from it is no answer: the one authority helper decides whether that is positive replacement or absence (not current,
    *  not unknown) or unknown (the callback alone never makes the ask current, even if the helper then reads it as current). */
   private seatAuthority(origin: { nodeId: string; generation: string }): { current: boolean; unknown: boolean } {
+    // A switch's staged successor holds the seat's asks with the occupant until the switch commits or ends.
+    if (stagedSuccessorGeneration(this.deps.db, origin.nodeId) === origin.generation) return { current: true, unknown: false };
     let generation: string | null;
     try { generation = this.deps.currentGeneration(origin.nodeId); } catch { generation = null; }
     if (generation !== null) return { current: generation === origin.generation, unknown: false };
@@ -1106,15 +1172,32 @@ export class RunnerPermissions {
     return current;
   }
 
-  /** A relaunch makes every open ask from the seat's earlier generations stale, so none of them can still be answered. */
+  /** A relaunch makes every open ask from the seat's earlier generations stale, so none of them can still be answered.
+   *  While a runtime switch waits, the occupant and its staged successor both hold the seat's asks: neither closes the
+   *  other's. If the occupant's generation can't be read then, an ask closes only on the authority helper's positive
+   *  evidence that its generation was replaced or is absent; an occupant nobody can name keeps its asks answerable. */
   private withdrawEarlierGenerations(seat: RunnerPermissionSeat): void {
+    const kept = new Set([seat.generation]);
+    const staged = stagedSuccessorGeneration(this.deps.db, seat.nodeId);
+    let occupantUnknown = false;
+    if (staged) {
+      kept.add(staged);
+      let current: string | null;
+      try { current = this.deps.currentGeneration(seat.nodeId); } catch { current = null; }
+      if (current) kept.add(current); else occupantUnknown = true;
+    }
     const open = this.deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state = 'pending'
-      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)
-      AND NOT EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)`)
-      .all(`${NODE_TAG}${seat.nodeId}`, `${GENERATION_TAG}${seat.generation}`) as Array<{ qitem_id: string }>;
+      AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)`)
+      .all(`${NODE_TAG}${seat.nodeId}`) as Array<{ qitem_id: string }>;
     for (const { qitem_id } of open) {
       const item = this.deps.queueRepo.getById(qitem_id);
-      if (item && runnerPermissionOrigin(item)) this.close(item, STALE_NOTE, "relaunched: a later occupant holds this seat");
+      const origin = item ? runnerPermissionOrigin(item) : null;
+      if (!item || !origin || kept.has(origin.generation)) continue;
+      if (occupantUnknown) {
+        const authority = this.deps.queueRepo.runnerPermissionAuthority(origin);
+        if (authority !== "replaced" && authority !== "absent") continue;
+      }
+      this.close(item, STALE_NOTE, "relaunched: a later occupant holds this seat");
     }
   }
 

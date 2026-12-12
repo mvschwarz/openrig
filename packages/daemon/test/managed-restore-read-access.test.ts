@@ -343,7 +343,7 @@ it.each(["fresh", "resume"])("%s: adds the sideload-off skill reads the launch i
       const adapter = new ClaudeResumeAdapter(tmux, { openrigHome: f.home, ...(sideloadOffReads ? { sideloadOffReads } : {}) });
       vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
       await adapter.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, undefined, "node", undefined, undefined, false, true,
-        ...Array(10).fill(undefined), claudeSideload);
+        ...Array(12).fill(undefined), claudeSideload);
     } else {
       const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.home, sessionIdFactory: () => CHILD, ...(sideloadOffReads ? { sideloadOffReads } : {}),
         fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
@@ -524,7 +524,7 @@ it.each([
   // Only the resume's own command is checked, not the launch's above.
   f.commands.length = 0;
   const resumed = await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true,
-    undefined, undefined, undefined, undefined, "/native/claude", undefined, undefined, continuation, undefined, undefined, false);
+    undefined, undefined, undefined, undefined, "/native/claude", undefined, undefined, continuation, undefined, undefined, undefined, undefined, false);
   expect(resumed.ok, JSON.stringify(resumed)).toBe(true);
   expect(f.commands).toHaveLength(1);
   granted(argvOf(f.commands[0]!));

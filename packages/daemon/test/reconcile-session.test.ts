@@ -19,9 +19,7 @@ import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import * as transcriptCapture from "../src/domain/transcript-capture.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 /** Fully-instrumented tmux adapter: records every call by method name. */
 function spyTmux(overrides?: Partial<Record<string, unknown>>) {
@@ -329,8 +327,7 @@ describe("binding-only missing-pane repair", () => {
   const sessionName = "worker@repair-fixture";
 
   beforeEach(() => {
-    db = createDb(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmux = spyTmux({
       probeSession: vi.fn(async () => ({ state: "present" })),
       listSessions: vi.fn(async () => [{ name: sessionName, windows: 1, created: "123", attached: false }]),

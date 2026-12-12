@@ -4,9 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
@@ -15,6 +12,7 @@ import { SuccessorSessionLauncher } from "../src/domain/successor-session-launch
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3901: a handover's cutover holds the retiree's signals to the terminal (tmux session and server) its pane was resolved
 // in. On a real tmux server, with the real adapter, delivery guard and process table: a later terminal read that comes
@@ -24,6 +22,22 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
   const exec = promisify(execFile);
   /** The adapter's terminal identity read (killSession's, and the pin's). */
   const isTerminalRead = (argv: string[]) => argv.includes("display-message") && argv.some((arg) => arg.startsWith("#{session_id}|"));
+
+  /**
+   * Resolves once the tmux server on this socket has exited. kill-server returns while the server is still shutting down,
+   * and a new-session in that window can reach the exiting server and fail with "server exited unexpectedly", leaving no
+   * server at all. tmux leaves the socket file behind, so only a refused connection shows the server is gone.
+   */
+  async function serverExited(tmux: (...a: string[]) => Promise<string>) {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const refused = await tmux("list-sessions").then(() => false,
+        (error: { stderr?: string }) => /no server running|error connecting/.test(String(error.stderr)));
+      if (refused) return;
+      if (Date.now() > deadline) throw new Error("the tmux server didn't exit within 5 s of kill-server");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
 
   async function harness(hooks: { before?: (argv: string[]) => void; after?: (argv: string[], tmux: (...a: string[]) => Promise<string>) => Promise<void> } = {}) {
     // Short socket path for macOS sockaddr_un, no inherited server, no config.
@@ -41,8 +55,7 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
       await hooks.after?.(argv, tmux);
       return out;
     }, server);
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
     const guard = new SeatDeliveryGuard(db, (target) => resolveGuardTarget(db, target));
     guard.recoverActivation();
@@ -98,19 +111,30 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
 
   it("a server replaced after the pane is resolved still stops the cutover: nothing is signalled and the new terminal's agent runs on", async () => {
     let replaced = false;
+    const hookErrors: unknown[] = [];
     let runAgent: (ms: number) => string = () => "";
     const h = await harness({ after: async (argv, tmux) => {
       // Just after the first terminal read (as the pane is resolved), the server is replaced; another terminal takes the
       // name and the old ids, and runs an agent the exit would recognise.
       if (replaced || !isTerminalRead(argv)) return;
       replaced = true;
-      await tmux("kill-server");
-      await tmux("new-session", "-d", "-s", NAME, `exec ${runAgent(301_000)}`);
+      try {
+        await tmux("kill-server");
+        await serverExited(tmux);
+        await tmux("new-session", "-d", "-s", NAME, `exec ${runAgent(301_000)}`);
+        await tmux("has-session", "-t", `=${NAME}`);
+      } catch (error) {
+        hookErrors.push(error);
+        throw error;
+      }
     } });
     runAgent = h.runAgent;
     try {
       const result = await h.handover();
       expect(replaced).toBe(true);
+      // The adapter's terminal read catches this hook's error, so a failed replacement would otherwise end as a guard
+      // result (no server: an unreadable terminal and a dead pane) rather than as the setup failure it is.
+      expect(hookErrors).toEqual([]);
       expect(result).toMatchObject({ ok: false, code: "guard_target_changed", step: "create_successor", replacementStarted: false,
         message: expect.stringMatching(/no longer in the tmux session and server it was first read in/) });
       expect(h.signalled).toEqual([]);

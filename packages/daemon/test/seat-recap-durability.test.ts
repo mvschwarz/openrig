@@ -43,66 +43,68 @@ vi.mock("node:fs", async () => {
 import { listRecapChain, writeSeatRecap } from "../src/domain/context-packs/seat-recap-store.js";
 
 let seatDir: string | undefined;
+// The process-owned reservation releases its lock on close, but keeps the same file.
+const publishedSeatFiles = [".recap-write.sqlite", "RECAP.md", "recap-superseded"];
 afterEach(() => { fault.phase = ""; fault.linkCode = ""; if (seatDir) rmSync(seatDir, { recursive: true, force: true }); });
 
-function seed() {
+async function seed() {
   seatDir = mkdtempSync(join(tmpdir(), "recap-durability-"));
-  writeSeatRecap({ seatDir, content: "## Decisions\nfirst recap", now: () => 1 });
-  writeSeatRecap({ seatDir, content: "## Decisions\ncurrent recap", now: () => 2 });
+  await writeSeatRecap({ seatDir, content: "## Decisions\nfirst recap", now: () => 1 });
+  await writeSeatRecap({ seatDir, content: "## Decisions\ncurrent recap", now: () => 2 });
   return seatDir;
 }
 
 describe("recap publication durability", () => {
-  it.each(["EOPNOTSUPP", "ENOTSUP", "EPERM", "EXDEV"])("archives exclusively when links fail with %s", (code) => {
-    const dir = seed();
+  it.each(["EOPNOTSUPP", "ENOTSUP", "EPERM", "EXDEV"])("archives exclusively when links fail with %s", async (code) => {
+    const dir = await seed();
     fault.linkCode = code;
-    writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 2 });
+    await writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 2 });
     expect(readFileSync(join(dir, "RECAP.md"), "utf8")).toBe("## Decisions\nnew recap");
     expect(listRecapChain(dir).map(e => readFileSync(e.path, "utf8"))).toEqual(["## Decisions\nfirst recap", "## Decisions\ncurrent recap"]);
     expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(2);
-    expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+    expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
   });
 
-  it.each(["fallback-copy", "publish"])("removes an owned fallback archive after %s failure", (phase) => {
-    const dir = seed();
+  it.each(["fallback-copy", "publish"])("removes an owned fallback archive after %s failure", async (phase) => {
+    const dir = await seed();
     const chain = listRecapChain(dir);
     fault.linkCode = "EOPNOTSUPP";
     fault.phase = phase;
-    expect(() => writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 2 })).toThrow();
+    await expect(writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 2 })).rejects.toThrow();
     expect(readFileSync(join(dir, "RECAP.md"), "utf8")).toBe("## Decisions\ncurrent recap");
     expect(listRecapChain(dir)).toEqual(chain);
     expect(readFileSync(chain[0]!.path, "utf8")).toBe("## Decisions\nfirst recap");
     expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(1);
-    expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+    expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
   });
 
-  it("preserves a collided archive when the current source cannot be copied", () => {
-    const dir = seed();
+  it("preserves a collided archive when the current source cannot be copied", async () => {
+    const dir = await seed();
     const chain = listRecapChain(dir);
     fault.phase = "source";
-    expect(() => writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 2 })).toThrow("unreadable archive source");
+    await expect(writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 2 })).rejects.toThrow("unreadable archive source");
     expect(readFileSync(join(dir, "RECAP.md"), "utf8")).toBe("## Decisions\ncurrent recap");
     expect(listRecapChain(dir)).toEqual(chain);
     expect(readFileSync(chain[0]!.path, "utf8")).toBe("## Decisions\nfirst recap");
     expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(1);
-    expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+    expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
   });
   for (const phase of ["write", "archive", "link", "publish"]) {
-    it(`preserves readable current and prior chain after ${phase} failure`, () => {
-      const dir = seed();
+    it(`preserves readable current and prior chain after ${phase} failure`, async () => {
+      const dir = await seed();
       const chain = listRecapChain(dir);
       fault.phase = phase;
-      expect(() => writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 3 })).toThrow();
+      await expect(writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 3 })).rejects.toThrow();
       expect(readFileSync(join(dir, "RECAP.md"), "utf8")).toBe("## Decisions\ncurrent recap");
       expect(listRecapChain(dir)).toEqual(chain);
       expect(readFileSync(chain[0]!.path, "utf8")).toBe("## Decisions\nfirst recap");
       expect(readdirSync(join(dir, "recap-superseded"))).toHaveLength(1);
-      expect(readdirSync(dir).sort()).toEqual(["RECAP.md", "recap-superseded"]);
+      expect(readdirSync(dir).sort()).toEqual(publishedSeatFiles);
     });
   }
-  it("publishes all new bytes and archives precisely the previous current", () => {
-    const dir = seed();
-    writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 3 });
+  it("publishes all new bytes and archives precisely the previous current", async () => {
+    const dir = await seed();
+    await writeSeatRecap({ seatDir: dir, content: "## Decisions\nnew recap", now: () => 3 });
     expect(readFileSync(join(dir, "RECAP.md"), "utf8")).toBe("## Decisions\nnew recap");
     expect(listRecapChain(dir).map(e => readFileSync(e.path, "utf8"))).toEqual(["## Decisions\nfirst recap", "## Decisions\ncurrent recap"]);
   });

@@ -5,6 +5,7 @@ import { isTypedGateBlocker } from "./queue-blocker.js";
 import { isHumanSeatSessionRef } from "./session-name.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress } from "./gateway/human-registry.js";
 import { hasParkWakeRetirements, localQueueWakeSource, parkWakeNotRetiredSql, readWithCurrentParkBoundary } from "./current-park-arm.js";
+import { isoOrNull } from "./watchdog-due.js";
 
 export type ParkWakeKind = "watchdog" | "timer" | "blocker";
 export type ParkWakePhase = "armed" | "fired";
@@ -20,7 +21,8 @@ export const USAGE_LIMIT_POOL_TAG_PREFIX = "usage-limit-pool:";
 export function timerExpiresAt(registeredAt: string, intervalSeconds: number): string | undefined {
   const registeredAtMs = Date.parse(registeredAt);
   if (!Number.isFinite(registeredAtMs) || !Number.isFinite(intervalSeconds)) return undefined;
-  return new Date(registeredAtMs + intervalSeconds * 1000).toISOString();
+  // A cadence too long for a Date has no expiry to show (undefined), never a thrown RangeError.
+  return isoOrNull(registeredAtMs + intervalSeconds * 1000) ?? undefined;
 }
 
 export interface QueueWakeRecord {
@@ -321,6 +323,32 @@ export class QueueWakeRepository {
     });
   }
 
+  /** Current blocked rows whose latest, unretired park arm references this watchdog. Recurring and conditional
+   *  jobs remain attached after an occurrence fires, so movement planning must not use delivery history to drop them. */
+  findCurrentBlockedQitemsByAttachedWatchdog(jobId: string): Array<{ qitemId: string; state: string }> {
+    if (!this.available) return [];
+    return readWithCurrentParkBoundary(boundary => this.db.prepare(
+      `SELECT DISTINCT w.qitem_id, q.state
+         FROM ${this.localWakes} w
+         JOIN queue_items q ON q.qitem_id = w.qitem_id
+        WHERE w.phase = 'armed' AND w.wake_ref = ? AND w.wake_kind = 'watchdog'
+          AND q.state = 'blocked'
+          AND w.transition_id = (
+            SELECT MAX(a.transition_id) FROM ${this.localWakes} a
+             WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM queue_transitions t
+             WHERE t.qitem_id = w.qitem_id AND t.transition_id > w.transition_id AND t.state <> 'blocked'
+          )
+          ${boundary}
+          ${parkWakeNotRetiredSql(this.db)}`,
+    ).all(jobId), this.db).map((row) => {
+      const r = row as { qitem_id: string; state: string };
+      return { qitemId: r.qitem_id, state: r.state };
+    });
+  }
+
   /** A current attachment keeps a shared generated job alive until consumed.
    *  A retained attempt never consumes it; a failed one does, except on a repeating timer, which retries. */
   findLiveQitemsByAttachedWatchdog(jobId: string): Array<{ qitemId: string; state: string }> {
@@ -362,13 +390,30 @@ export class QueueWakeRepository {
   /** An ordinary one-shot park has no later cycle to replace a failed wake.
    * Repeating waits and provider-limit expiry keep their own existing lifecycle. */
   hasOwedOneShotParkWake(jobId: string): boolean {
-    return this.findCurrentQitemsByGeneratedTimer(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId))
-      && !this.isRepeatingTimer(jobId);
+    if (this.isRepeatingTimer(jobId)) return false;
+    // A row transferred to another host isn't this host's to wake, the timer's own row included (#4479).
+    if (this.findCurrentQitemsByGeneratedTimer(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId) && !this.transferredAway(row.qitemId))) return true;
+    // #4479: a park's timer whose generating row no longer uses it (a seat move re-armed that row's wake elsewhere) still
+    // owes its occurrence to a local row attached to it that it hasn't woken yet. A job no park generated is unchanged, and
+    // so is one whose park's timer was cleared (#1933: it is no longer that park's timer). A row transferred to another
+    // host isn't local: it is left out, as the shared reminder's delivery leaves it out.
+    const generated = this.findQitemsByGeneratedTimer(jobId);
+    return generated.length > 0 && !generated.some(row => this.clearedTimer(row.qitemId, jobId))
+      && this.findLiveQitemsByAttachedWatchdog(jobId).some(row => !this.isUsageLimitBlocker(row.qitemId) && !this.transferredAway(row.qitemId));
+  }
+
+  /** A job referenced by any timer wake is queue-controlled (one-shot park timer or repeating queue wait), not an
+   *  operator reminder whose target may be retargeted with the seat. Historical arms count too: a fired timer's outcome
+   *  is still interpreted by the row's own wake state machine. */
+  hasTimerArm(jobId: string): boolean {
+    return this.available && this.db.prepare(`SELECT 1 FROM ${this.localWakes} WHERE wake_kind = 'timer' AND wake_ref = ? LIMIT 1`).get(jobId) !== undefined;
   }
 
   /** Active park-generated timers that are still their blocked row's current wake and still target the
    *  row's owner. These wake the seat that owns the row, not a particular occupant, so a seat swap keeps
-   *  them; any other job the retiring occupant registered still stops. */
+   *  them; any other job the retiring occupant registered still stops. A repeating wait counts by the row it
+   *  waits on rather than by its stored target: it sends to the row's current owner, so after the row moves to
+   *  another seat (#4420) its stored target still names the old one, and it must still be kept. */
   currentParkTimerIds(): string[] {
     if (!this.available) return [];
     const candidates = readWithCurrentParkBoundary(boundary => this.db.prepare(
@@ -379,7 +424,10 @@ export class QueueWakeRepository {
         WHERE w.phase = 'armed' AND (w.wake_kind = 'timer' OR (w.wake_kind = 'watchdog' AND EXISTS (
             SELECT 1 FROM ${this.localWakes} generated WHERE generated.wake_ref = w.wake_ref AND generated.wake_kind = 'timer'
           )))
-          AND q.state = 'blocked' AND j.state = 'active' AND j.target_session = q.destination_session
+          AND q.state = 'blocked' AND j.state = 'active'
+          AND (j.target_session = q.destination_session
+            OR (w.wake_kind = 'timer'
+              AND CASE WHEN json_valid(j.spec_yaml) THEN json_extract(j.spec_yaml, '$.context.queue_wait.qitemId') END = w.qitem_id))
           AND w.transition_id = (
             SELECT MAX(a.transition_id) FROM ${this.localWakes} a
              WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed'
@@ -421,6 +469,17 @@ export class QueueWakeRepository {
       `SELECT 1 FROM watchdog_jobs j WHERE j.job_id = ? AND j.state = 'active' AND j.policy = 'periodic-reminder'
           AND NOT EXISTS (SELECT 1 FROM ${this.localWakes} w WHERE w.wake_ref = j.job_id AND w.wake_kind = 'timer')`,
     ).get(ref) !== undefined;
+  }
+
+  /** A row a queue transfer relinquished to another host (queue_transfer_relinquished), as QueueRepository.transferFence
+   *  reads it; a database without the table has none. */
+  private transferredAway(qitemId: string): boolean {
+    try {
+      return this.db.prepare("SELECT 1 FROM queue_transfer_relinquished WHERE qitem_id = ?").get(qitemId) !== undefined;
+    } catch (err) {
+      if (err instanceof Error && /no such table: queue_transfer_relinquished/.test(err.message)) return false;
+      throw err;
+    }
   }
 
   private isUsageLimitBlocker(qitemId: string): boolean {

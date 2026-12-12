@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
+import type Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { physicalSessionName } from "../src/domain/session-registry.js";
 import { createWakeRecovery } from "../src/domain/wake-recovery.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -17,9 +16,8 @@ const MISSING = (session: string) =>
 /** One running seat, one stopped on purpose (exited), one whose tmux session was gone at start (detached), and an
  *  address no transport holds. The transport behaves like tmux: only the running seat has a session. */
 function team() {
-  const db = new Database(":memory:");
+  const db = cloneAllMigrationsTestDb();
   databases.push(db);
-  migrate(db, ALL_MIGRATIONS);
   db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'rig1')").run();
   for (const [seat, status] of [["a", "running"], ["b", "exited"], ["c", "detached"]] as const) {
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, 'rig-1', ?, 'claude-code')").run(`node-${seat}`, `dev.${seat}`);

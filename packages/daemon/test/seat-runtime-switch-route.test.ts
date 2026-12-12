@@ -2,9 +2,10 @@
 // malformed request is refused with the field named, only the staged successor (its session and its reserved generation)
 // can confirm, and the summary `rig send` reads says whether the seat is switching. The switch itself is covered with
 // fakes in seat-runtime-switch-service.test.ts.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { SeatRuntimeSwitchService } from "../src/domain/seat-runtime-switch-service.js";
 
 const SEAT = "dev-impl@seat-rig";
 const SUCCESSOR = "0b9d8c7e-successor-generation";
@@ -83,11 +84,56 @@ describe("the runtime switch routes", () => {
     });
   });
 
+  // #4692 r3: another seat's tmux session can hold this seat's dotted logical-id spelling, and seat status then finds that seat by
+  // that name, as delivery does. The recovery direction names this seat by its address, which no other seat can hold.
+  it("the recovery direction recovers the switching seat, even when another seat's tmux session holds its dotted spelling", async () => {
+    const other = setup.rigRepo.addNode(setup.rigRepo.findRigsByName("seat-rig")[0]!.id, "other.seat", { runtime: "codex", cwd: "/work" }).id;
+    const session = setup.sessionRegistry.registerSession(other, "dev.impl@seat-rig");
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    setup.sessionRegistry.updateBinding(other, { attachmentType: "tmux", tmuxSession: "dev.impl@seat-rig", tmuxPane: "%1" });
+    openSwitch();
+    const pending = await post(`set-runtime/${encodeURIComponent(SEAT)}`, { runtime: "claude-code", reason: "Codex limit", dryRun: true });
+    expect(pending.body).toMatchObject({ ok: false, code: "runtime_switch_pending", switchId: "sw1" });
+    const ref = /rig seat set-runtime (\S+) --recover/.exec(JSON.stringify(pending.body))?.[1];
+    expect(ref).toBe(SEAT);
+    // What's checked is which seat the route recovers; the recovery itself is covered with fakes in the service test.
+    const recover = vi.spyOn(SeatRuntimeSwitchService.prototype, "recover").mockResolvedValue({ ok: true, outcome: "checked", switchId: "sw1" });
+    try {
+      await post(`set-runtime/${encodeURIComponent(ref!)}/recover`, {});
+      expect(recover).toHaveBeenCalledWith(nodeId);
+    } finally { recover.mockRestore(); }
+  });
+
   it("the seat's status says whether it is switching, and until when", async () => {
     const read = async () => (await (await setup.app.request(`/api/seat/status/${encodeURIComponent(SEAT)}`)).json()) as { runtimeSwitch?: unknown };
     expect((await read()).runtimeSwitch).toBeUndefined();
     openSwitch();
     expect((await read()).runtimeSwitch).toMatchObject({ id: "sw1", phase: "preparing", from: "codex", to: "claude-code", committed: false,
       deadlineAt: "2026-10-24T03:00:00.000Z" });
+  });
+
+  // The staged successor's own permission question can wait on a person for up to an hour. The switch keeps waiting in the
+  // daemon; the call answers at once (202), naming the question and who has it, and saying the seat's messages and wakes are
+  // held meanwhile, instead of blocking that long.
+  it("answers at once, naming the question, when the staged successor waits on a person; the switch goes on", async () => {
+    let finish!: (value: unknown) => void;
+    const run = vi.spyOn(SeatRuntimeSwitchService.prototype, "setRuntime").mockImplementation(async (input) => {
+      input.onWaitingForPerson?.({ switchId: "sw1", seat: SEAT, askId: "qitem-permission-ask", askedOf: "human-owner@external",
+        answerBy: "2026-12-11T18:00:00.000Z", stagingSession: "openrig-switch-sw1" });
+      return new Promise((resolve) => { finish = resolve; }) as never;
+    });
+    const res = await post(`set-runtime/${encodeURIComponent(SEAT)}`, { runtime: "claude-code", reason: "Select account" });
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ ok: true, waiting: true, switchId: "sw1", seat: { ref: SEAT },
+      ask: { id: "qitem-permission-ask", askedOf: "human-owner@external", answerBy: "2026-12-11T18:00:00.000Z" } });
+    expect(String(res.body.message)).toContain("asked a permission question (qitem-permission-ask); it's in human-owner@external's Needs you.");
+    expect(String(res.body.message)).toContain("The switch waits in the daemon up to an hour from its start for the person, then gives the successor its usual time to confirm");
+    expect(String(res.body.message)).toContain(`messages and queue wakes to ${SEAT} are held, not typed`);
+    expect(String(res.body.message)).toContain(`rig seat status ${SEAT} shows the switch and how it ended.`);
+    expect(res.body).not.toHaveProperty("changed");
+    // The switch itself is still running in the daemon; it settles later on its own.
+    expect(run).toHaveBeenCalledTimes(1);
+    finish({ ok: false, code: "runtime_switch_failed", message: "settled later" });
+    run.mockRestore();
   });
 });

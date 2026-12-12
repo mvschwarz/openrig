@@ -141,6 +141,7 @@ export interface HealthListProjection {
   limit: number;
   truncated: boolean;
   records: HealthRecord[];
+  turnResults?: import("./recent-turn-results.js").HealthTurnResults;
   /** Present when a source bounded its input; see HealthSourceCoverage. */
   coverage?: HealthSourceCoverage[];
 }

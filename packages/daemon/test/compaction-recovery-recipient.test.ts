@@ -7,20 +7,18 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as humanSelection from "../src/domain/workflow-human-destination.js";
 import * as queueOwner from "../src/domain/queue-owner.js";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import { recheckHeldNotices, recordedRecoveryInability, moveNoticesFromUnableRecipient, newestCompleteMap, reportPreparationFailure, reportRestoreDeliveryFailure,
-  reportRestoreUptakeUnknown } from "../src/domain/compaction-restore-notice.js";
+import { recheckHeldNotices, recordedRecoveryInability, moveNoticesFromUnableRecipient, newestCompleteMap, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown } from "../src/domain/compaction-restore-notice.js";
 import { ClaudeCompactionEnforcer, COMPACTION_RECORD_FILE, type PreparationFailure, type RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
 import { ContextMonitor } from "../src/domain/context-monitor.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "alice@external";
 const EVIDENCE = "its own managed compaction ended 3 automatic attempts without /compact while its context stayed above the compaction threshold (latest attempt a3)";
@@ -32,7 +30,7 @@ afterEach(() => { vi.restoreAllMocks(); for (const d of dirs.splice(0)) rmSync(d
 
 /** A rig where owner delegates to writer and to reviewer, an optional receiving agent, and a queue over them. */
 function world(opts: { person?: boolean; receiver?: boolean } = {}) {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const rigs = new RigRepository(db), sessions = new SessionRegistry(db), rig = rigs.createRig("rr");
   const seat = (name: string) => {
     const node = rigs.addNode(rig.id, name, { runtime: "claude-code" });

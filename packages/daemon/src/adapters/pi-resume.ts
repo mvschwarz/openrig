@@ -16,7 +16,7 @@ import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js
 import type { ResumeResult } from "./claude-resume.js";
 import { piTrust, yoloEnabled } from "./yolo-mode.js";
 import {
-  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState, type RunnerRuntime, type PiRunnerLaunchOpts,
+  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type RunnerRuntime, type PiRunnerLaunchOpts,
 } from "./pi-runner-protocol.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 
@@ -160,10 +160,13 @@ export class PiResumeAdapter {
         openRouterCharge: this.runtime === "pi" && (this.options.openRouterChargeEnabled?.() ?? false),
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
       };
-      const cmd = buildPiRunnerCommand({ ...runnerOpts, launchPath: this.options.launchPath });
+      // As on fresh launch (pi-runtime-adapter.ts): native Windows OMP starts the daemon's Node from PowerShell.
+      const native = this.runtime === "omp" && this.tmux.isNativeWindows;
+      const cmd = native ? buildWindowsPiRunnerLaunch({ ...runnerOpts, launchPath: this.options.launchPath }, process.execPath)
+        : buildPiRunnerCommand({ ...runnerOpts, launchPath: this.options.launchPath });
       // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
-      // keeps the pane's own lookup, as before.
-      const fallback = buildPiRunnerCommand(runnerOpts);
+      // keeps the pane's own lookup, as before. A native launch is staged by its file path, not its length.
+      const fallback = native ? cmd : buildPiRunnerCommand(runnerOpts);
       let command = this.runtime === "pi" && this.options.seatLaunchEnvironment
         ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { runtime: this.runtime, nodeId, accountHome, ...(authority ? { generation: authority.generation } : {}) })
         : cmd;

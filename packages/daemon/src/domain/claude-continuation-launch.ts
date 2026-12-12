@@ -1,3 +1,4 @@
+import { parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { basename } from "node:path";
@@ -42,7 +43,7 @@ export function continuationArguments(argv: string[], help: string): { args: str
   return { args, warnings: [...new Set(warnings)], dropped: [...new Set(dropped)] };
 }
 
-export async function captureClaudeContinuation(pid: number, executable: string, comparePane?: (env: Readonly<Record<string, string>>) => Promise<string[] | null>): Promise<ClaudeContinuationLaunch> {
+export async function captureClaudeContinuation(pid: number, executable: string, comparePane?: (env: Readonly<Record<string, string>>) => Promise<string[] | null>, script?: string): Promise<ClaudeContinuationLaunch> {
   const warnings: string[] = [];
   const launch = await readNativeProcessLaunch(pid);
   if (!launch) return { warnings: ["The running Claude argv/environment could not be read; using the seat's ordinary launch settings."] };
@@ -54,7 +55,7 @@ export async function captureClaudeContinuation(pid: number, executable: string,
       : "Only CLAUDE_CONFIG_DIR is captured; other values use ordinary pane forwarding and current credential/identity channels.");
   const configDir = launch.env.CLAUDE_CONFIG_DIR ?? null;
   try {
-    const { stdout } = await exec(executable, ["--help"], { env: { PATH: process.env.PATH, HOME: process.env.HOME, ...(configDir === null ? {} : { CLAUDE_CONFIG_DIR: configDir }) }, encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await exec(executable, [...(script ? [script] : []), "--help"], { windowsHide: true, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}), ...(configDir === null ? {} : { CLAUDE_CONFIG_DIR: configDir }) }, encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 });
     if (!stdout.includes("--settings") || !stdout.includes("--resume")) throw new Error("unmapped help");
     const mapped = continuationArguments(launch.argv, stdout);
     if (mapped.args.some(a => a === "--settings" || a.startsWith("--settings="))) warnings.push("Custom --settings is retained; its credential precedence is not verified by this switch. Check Claude /status for the active billing source.");
@@ -147,7 +148,8 @@ function isEncodedLaunchPolicy(word: string): boolean {
  *  longer file name, isn't OpenRig's. */
 const isPermissionHookCommand = (hook: unknown): boolean => {
   if (!isObject(hook) || hook["type"] !== "command" || typeof hook["command"] !== "string") return false;
-  const words = shellWords(hook["command"]);
+  const parsed = parseManagedClaudeNodeCommand(hook["command"]);
+  const words = parsed ? [parsed.executable, ...parsed.args] : shellWords(hook["command"]);
   return words.length === 3 && /^node(?:js)?(?:\.exe)?$/.test(basename(words[0]!)) && basename(words[1]!) === PERMISSION_HOOK_SCRIPT
     && (words[2] === "team" || words[2] === "kernel" || isEncodedLaunchPolicy(words[2]!));
 };
@@ -250,14 +252,45 @@ export function sentClaudeAutoMode(args: string[], seat?: ClaudeSettingsSeat): C
   return (blocks[0]?.value!["autoMode"] as ClaudeAutoMode | undefined) ?? null;
 }
 
+/** Remove only named automatic allow rules from readable captured settings and native allow flags. Opaque authored
+ *  settings files keep their ordinary handling. A current explicit seat policy is composed after this reconciliation. */
+function withoutAllowRules(args: string[], rules: readonly string[], seat?: ClaudeSettingsSeat): string[] {
+  if (!rules.length) return [...args];
+  const removed = new Set(rules);
+  const updated = [...args];
+  for (const entry of settingsValues(args, seat)) {
+    const permissions = entry.value?.["permissions"];
+    if (!isObject(permissions) || !Array.isArray(permissions["allow"])) continue;
+    const allow = permissions["allow"].filter(rule => typeof rule !== "string" || !removed.has(rule));
+    if (allow.length === permissions["allow"].length) continue;
+    const value = JSON.stringify({ ...entry.value, permissions: { ...permissions, allow } });
+    if (entry.inline) updated[entry.at] = `--settings=${value}`; else updated[entry.at + 1] = value;
+  }
+  const result: string[] = [];
+  for (let at = 0; at < updated.length; at++) {
+    const arg = updated[at]!;
+    if (arg === "--allowedTools" || arg === "--allowed-tools") {
+      let end = at + 1;
+      while (end < updated.length && !updated[end]!.startsWith("-")) end++;
+      const values = updated.slice(at + 1, end).filter(rule => !removed.has(rule));
+      if (values.length || end === at + 1) result.push(arg, ...values);
+      at = end - 1;
+    } else if (arg.startsWith("--allowedTools=") || arg.startsWith("--allowed-tools=")) {
+      if (!removed.has(arg.slice(arg.indexOf("=") + 1))) result.push(arg);
+    } else result.push(arg);
+  }
+  return result;
+}
+
 /** `autoMode` is the block this launch sends (null: none); undefined leaves captured settings as they are.
  *  `policy` is the composed policy of a seat that records Claude rules (SeatPermissionPolicy): it replaces the running
  *  rule lists and permission hook, and the running process keeps everything else. Undefined (a seat without rules)
- *  leaves captured settings as they are. */
+ *  leaves captured settings as they are, except for the automatic rules named by `replacedAllows`. */
 export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefined, fallback: string[], conversation: string, effort?: string | null, posture?: string,
-  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = []): string[] {
+  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = [], replacedAllows: readonly string[] = []): string[] {
   if (!launch?.args) return fallback;
-  const ruled = policy === undefined ? [...launch.args] : withPermissions(launch.args, policy, seat) ?? [...launch.args];
+  const captured = withoutAllowRules(launch.args, replacedAllows, seat);
+  const ruled = policy === undefined ? captured : withPermissions(captured, policy, seat) ?? captured;
   const args = autoMode === undefined ? ruled : withAutoMode(ruled, autoMode, seat) ?? ruled;
   // Keep restore's existing explicit seat-effort precedence.
   if (effort) {

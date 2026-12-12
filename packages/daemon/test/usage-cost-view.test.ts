@@ -2,14 +2,12 @@
 // its native session; the cost view labels each seat's figure by kind, source, window and coverage, and reports
 // absent or stale evidence as such, never as zero. Codex shows tokens with the method-scoped no-cost note.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { usageSamplesSchema } from "../src/db/migrations/062_usage_samples.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -19,6 +17,7 @@ import { UsageSamplesStore } from "../src/domain/usage-samples-store.js";
 import { computeCostView, CODEX_NO_COST_NOTE, queryUsageSeries } from "../src/domain/usage-series.js";
 import { telemetryRoutes } from "../src/routes/telemetry.js";
 import type { ReadinessResult } from "../src/domain/runtime-adapter.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -54,8 +53,9 @@ describe("ContextUsageStore reads the estimate", () => {
 });
 
 function seriesDb(withCost = true): Database.Database {
+  if (withCost) return createAllMigrationsTestDb();
   const db = createDb();
-  if (withCost) migrate(db, ALL_MIGRATIONS); else db.exec(usageSamplesSchema.sql);
+  db.exec(usageSamplesSchema.sql);
   return db;
 }
 function claude(samples: UsageSamplesStore, at: string, session: string, cost: number | null, tokens = 100) {
@@ -172,8 +172,7 @@ describe("computeCostView", () => {
 
 describe("the poll tick carries the estimate into the series", () => {
   it("a Claude sidecar's cost lands on the context row with its native session", async () => {
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const rig = new RigRepository(db).createRig("t-rig");
     const node = new RigRepository(db).addNode(rig.id, "dev.qa", { runtime: "claude-code" });
     const session = new SessionRegistry(db).registerSession(node.id, "dev-qa@t-rig");

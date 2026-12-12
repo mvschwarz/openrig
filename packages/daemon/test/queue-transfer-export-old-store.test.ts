@@ -1,18 +1,20 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { QUEUE_TRANSFER_COLUMNS } from "../src/domain/queue-transfer-export.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
 import { exportLocalQueue } from "../src/queue-transfer-export-surface.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 function store(old: boolean | number, change: (db: Database.Database) => void, check: (file: string, home: string, migration: string) => void) {
   const home = mkdtempSync(join(tmpdir(), "queue-export-old-"));
   const file = join(home, "source.sqlite");
-  const db = new Database(file);
+  const db = createDb(file);
   try {
     const cutoff = typeof old === "number" ? old : old ? 196 : Infinity;
     migrate(db, ALL_MIGRATIONS.filter(m => Number.parseInt(m.name, 10) < cutoff));
@@ -42,7 +44,7 @@ function store(old: boolean | number, change: (db: Database.Database) => void, c
     const before = readFileSync(file);
     check(file, home, migration);
     // The actual local export opens this file readonly: no migrations or data writes.
-    expect(readFileSync(file)).toEqual(before);
+    expectSameBytes(readFileSync(file), before);
   } finally {
     if (db.open) db.close();
     rmSync(home, { recursive: true, force: true });

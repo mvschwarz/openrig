@@ -39,7 +39,10 @@ Assistants that run on your machine can reach OpenRig's MCP server locally. Many
 - **`rig_whoami`** answers the seat its grant names, though the member has no session.
 
 To wait for one task's answer in the same read, call `rig_queue_show` with its `qitemId` and optional `waitSeconds`
-(an integer from 0 to 50). Omitted or zero keeps today's immediate read. A positive wait holds only while that item
+(an integer from 0 to the serving daemon's ceiling, 50 by default). An operator can raise the ceiling with
+`rig config set daemon.queue_wait_max_seconds <seconds>`. The daemon serving the read applies its own setting
+to new waits. Requests above that ceiling return an error naming the limit.
+Omitted or zero gives an immediate read. A positive wait holds only while that item
 is `pending` or `in-progress`; a claim, progress note or another item's change does not finish it. It returns at once
 when the item leaves those states, including `blocked`, `done`, `handed-off`, `failed`, `denied` or `canceled`.
 State, closure reason, resolution, transitions and any visible successor keep their usual meaning; no successor is
@@ -379,23 +382,35 @@ An unusable `newWorkRetryAfterSeconds` uses the bounded 600-second new-work dela
 existing-work settlement and landed same-ID retries remain usable; the authenticated token does not become
 unavailable. Other grants are unaffected. No service or service-shaped principal id is needed.
 
+### Submit a managed seat's startup proof
+
+Add `startup_proof: ["submit"]` to a scoped HTTP grant's `objects` to offer `rig_startup_proof_submit`.
+After reading the startup text, the seat sends the `challengeId` and `answer` from that text. The proof applies to the
+grant's primary seat. A connection that can choose between seats for other tools still uses its primary seat here.
+The MCP server uses the activity endpoint recorded in its OpenRig home for the same daemon. The hook credential stays
+on the server. A verified submission records orientation for an existing, current challenge. It does not issue a
+challenge, change startup readiness, or grant access to other activity operations.
+
 ## Assistants connected through a grant service
 
 With `rig mcp serve --http --grant-service <url>`, an outside service answers each connection's key with its grant
-(`openrig.grant/v1`): the seat it acts as, its rigs, and the object/action pairs it may use. Each pair offers one tool,
-and nothing else is offered:
+(`openrig.grant/v1`): the seat it acts as, any further seats a conversation may choose (`seats`), its rigs, and the
+object/action pairs it may use. Each pair offers one tool,
+and nothing else is offered, except `rig_join` when the grant names further `seats`:
 
 | Pair | Tool |
 |---|---|
 | `queue`/`create`, `queue`/`show`, `queue`/`list` | `rig_queue_create`, `rig_queue_show`, `rig_queue_list` |
 | `queue`/`claim`, `queue`/`update` | `rig_queue_claim`, `rig_queue_update` |
+| `queue`/`wait` | `rig_queue_wait`: waits for new requests addressed to the connection's seat, or the seat a call chose with `as`, and returns them without claiming them. The conversation calls it, when its person has turned that on, and claims what it takes; nothing wakes a conversation that isn't running |
 | `team`/`list` | `rig_team` |
 | `artifact`/`read` | `rig_artifact_read` |
 | `question`/`read`, `question`/`answer` | `rig_question_list`, `rig_question_answer`, only when the grant names its person (below) |
 
 - **One seat per connected assistant:** the service gives each connection its own seat and keeps it across that
-  connection's reconnects. The seat must be one of the rig's nodes; a node created without a launch is enough. The caller
-  is exactly that seat.
+  connection's reconnects. The seat must be one of the rig's nodes; a node created without a launch is enough. Without `as`,
+  the caller is exactly that seat. A grant that names further `seats` lets each conversation choose one with `rig_join`
+  and pass its handle as `as`; [Requests through OpenRig's MCP tools](mcp-requests.md) gives the limits.
 - **What it reaches:**
   - It hands work to its rigs' other seats, never to a person or another host's seat.
   - It reads the items it sent and the items addressed to it from those seats or from an external address

@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { expectedConversation, resolveExpectedConversation, resolveVerifiedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { unknownModelObservation, type CurrentModelReader } from "../domain/model-divergence/current-model-reader.js";
 import { RemoteControlObservationStore } from "../domain/remote-control-observations.js";
+import { currentTurnResults } from "../domain/recent-turn-results.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
@@ -149,6 +150,7 @@ sessionsRoutes.get("/", (c) => {
 
 // GET /api/rigs/:rigId/nodes — node inventory projection
 // ?refresh=true triggers a context-monitor re-sample before responding
+// ?model=false skips the model observation (each row reads it as not-requested), for a reader that discards it
 nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   const rigId = c.req.param("rigId")!;
   const deps = getDeps(c);
@@ -221,7 +223,8 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
   // always present, so "not yet known" is a value, never an absence a consumer can misread.
   // selfHostId ONLY — never host.name (display-only; the DP4 conflation healthz already refuses).
   const hostSelfId = getSelfHostId();
-  const modelReader = c.get("currentModelReader" as never) as CurrentModelReader | undefined;
+  const skipModel = c.req.query("model") === "false";
+  const modelReader = skipModel ? undefined : c.get("currentModelReader" as never) as CurrentModelReader | undefined;
   const observations = modelReader ? await modelReader.observeInventory(withTerminalAndWork) : null;
   // #3513: the Remote Control session the seat's own hooks last reported, for its current occupant and conversation;
   // null when none applies. An observation with its time ("last seen"), not proof of a live connection.
@@ -235,7 +238,8 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
     }
   };
   const nodes = withTerminalAndWork.map((n, i) => ({ ...n, hostSelfId,
-    modelObservation: observations?.[i] ?? unknownModelObservation("observer-unavailable"),
+    modelObservation: observations?.[i] ?? unknownModelObservation(skipModel ? "not-requested" : "observer-unavailable"),
+    turnResults: currentTurnResults(deps.rigRepo.db, n),
     remoteControl: remoteControlOf(n.nodeId),
   }));
   return c.json(nodes);
@@ -282,6 +286,12 @@ nodesRoutes.get("/:logicalId", async (c) => {
     seatActivity: deps.seatActivityService,
     agentActivity: deps.agentActivityStore,
   });
+  if (detail.canonicalSessionName && deps.agentActivityStore) {
+    detail.latestHookActivity = deps.agentActivityStore.getLatestForNode({
+      nodeId: detail.nodeId, sessionName: detail.canonicalSessionName,
+      order: detail.runtime === "claude-code" ? "source" : "arrival",
+    });
+  }
   Object.assign(detail, {
     needsAttention: detailWithTerminalAndWork?.needsAttention,
     arbitratedNeedsInput: detailWithTerminalAndWork?.arbitratedNeedsInput,
@@ -354,16 +364,22 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
   if (!seat.ok) return c.json({ ok: false, code: seat.code, error: seat.error }, seat.code === "seat_ambiguous" ? 409 : 404);
   const node = rig.nodes.find((entry) => entry.logicalId === seat.logicalId)!;
 
-  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
+  const body = await c.req.json().catch(() => ({})) as { snapshotId?: string; keepModel?: unknown; retryStartupFrom?: { member?: Record<string, unknown>; rigRoot?: string } };
   if (body.retryStartupFrom !== undefined) {
     const retry = body.retryStartupFrom;
-    if (body.snapshotId || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
-      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId." }, 400);
+    if (body.snapshotId || body.keepModel !== undefined || !retry || !retry.member || typeof retry.member !== "object" || Array.isArray(retry.member) || typeof retry.rigRoot !== "string") {
+      return c.json({ ok: false, code: "invalid_retry", message: "Supply retryStartupFrom.member and an absolute rigRoot, without snapshotId or keepModel." }, 400);
     }
     const instantiator = c.get("podInstantiator" as never) as PodRigInstantiator | undefined;
     if (!instantiator) return c.json({ ok: false, code: "internal_error", message: "Pod instantiator unavailable" }, 500);
     const result = await instantiator.retryFirstStart(rigId, node.id, retry.member, retry.rigRoot);
     return c.json(result, result.ok ? 201 : processLimitsStatus(result.code) ?? (result.code === "failed" ? 500 : 409));
+  }
+
+  // A model the seat's original process ran, for this launch from that exact snapshot only.
+  const keepModel = typeof body.keepModel === "string" ? body.keepModel.trim() : undefined;
+  if (body.keepModel !== undefined && (!keepModel || typeof body.snapshotId !== "string" || !body.snapshotId.trim())) {
+    return c.json({ ok: false, code: "invalid_keep_model", message: "keepModel needs a model id and the snapshotId of the launch it applies to." }, 400);
   }
 
   if (node.podId || body.snapshotId !== undefined) {
@@ -380,7 +396,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }

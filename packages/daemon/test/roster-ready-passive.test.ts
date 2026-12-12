@@ -1,7 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -12,11 +9,11 @@ import { diagnoseSeatParked } from "../src/domain/parked-query.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor } from "../src/domain/policies/parked-owner-consumer.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@team";
 function fixture(delivery = false) {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   const send = vi.fn().mockResolvedValue({ ok: true, verified: true });
   if (delivery) { repo.attachTransport({ send }); repo.attachOutbox(new OutboxHandler(db)); }
@@ -45,6 +42,26 @@ describe("passive roster-ready information", () => {
       await repo.drainPendingWakeIntents();
       expect(repo.getById(notice.qitemId)!.body).toBe(notice.body);
       expect(readAssignedWorkBySession(db).get(seat)?.assignedWorkCount).toBe(1);
+    } finally { await new Promise<void>(resolve => setImmediate(resolve)); db.close(); }
+  });
+
+  // One rule at the wake send itself: whatever path asks (a retry of a recorded wake, a successor wake, a forced nudge),
+  // the notice is never typed into its seat; ordinary work still is.
+  it.each([true, false])("is never typed into its seat by a forced or successor wake (wake intents: %s); ordinary work still is", async withOutbox => {
+    const { db, repo } = fixture();
+    const send = vi.fn().mockResolvedValue({ ok: true, verified: true });
+    repo.attachTransport({ send });
+    if (withOutbox) repo.attachOutbox(new OutboxHandler(db));
+    try {
+      await noticeRosterReady(repo, "team-id", [seat]);
+      const notice = rosterReadyNoticeId("team-id", seat);
+      await repo.maybeNudge(notice, seat, true, OPENRIG_SENDER, undefined, "openrig");
+      await repo.deliverWakeForSuccessor(notice, seat, true, OPENRIG_SENDER);
+      expect(send).not.toHaveBeenCalled();
+      expect(repo.getById(notice)!.lastNudgeAttempt).toBeNull();
+      const work = await repo.create({ sourceSession: "person@team", destinationSession: seat, body: "Real work", nudge: false });
+      await repo.maybeNudge(work.qitemId, seat, true, "person@team");
+      expect(send).toHaveBeenCalledTimes(1);
     } finally { await new Promise<void>(resolve => setImmediate(resolve)); db.close(); }
   });
 

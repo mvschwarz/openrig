@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
-import { doctorCommand, runDoctorChecks, readLiveLogicalIds, type DoctorDeps } from "../src/commands/doctor.js";
+import { doctorCommand, runDoctorChecks, readLiveSpecNodes, type DoctorDeps } from "../src/commands/doctor.js";
 import { DaemonClient } from "../src/client.js";
 import { resolveCmuxSettingsPath } from "../src/cmux-config.js";
 import type { NetworkInterfaceInfo } from "node:os";
@@ -1007,7 +1007,7 @@ describe("doctor --spec topology HTTP deadlines", () => {
       checkPort: async () => false, specPath, readFile: path => path === specPath ? spec : null,
       configStore: { resolve: () => ({ ...defaultConfig, daemon: { host: "127.0.0.1", port } }) },
       fetch: (url, init) => globalThis.fetch(url, init),
-      fetchLiveLogicalIds: name => readLiveLogicalIds(base, name, ownerClient),
+      fetchLiveSpecNodes: name => readLiveSpecNodes(base, name, ownerClient),
     })));
     const task = program.parseAsync(["node", "rig", "doctor", "--json", "--spec", specPath]);
     let timer: ReturnType<typeof setTimeout> | undefined;

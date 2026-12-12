@@ -3,6 +3,7 @@ import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAdd
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import { reusedStatement } from "../db/reused-statement.js";
 import { COMPOSER_COLLAPSED_PASTE_PATTERN, composerPasteUncertainty, composerContainsOwnedText, ownCollapsedPaste, type ComposerInput, type ComposerOwnership } from "./composer-prompts.js";
 
 /** A binding is captured before waiting. Never rebind an old operation to a new occupant. */
@@ -24,7 +25,7 @@ interface Lease {
   humanEpoch: number;
   inputFrame?: string;
   /** `pastedAt`: when notePasted saw the paste go in (epoch ms). */
-  staged?: { text: string; collapsedPaste: string | null; pastedAt?: number };
+  staged?: { text: string; collapsedPaste: string | null; pastedAt?: number; noAutomaticResubmit?: boolean };
   /** #2429: the delivery's own check found the paste this guard left unsubmitted, then the adapter submitted it. */
   ownLeftover?: "recognized" | "submitted";
   /** A lifecycle lease at queue-only: each write is checked as draft-aware, without draft-aware's lifecycle refusal. */
@@ -577,7 +578,8 @@ export class SeatDeliveryGuard {
     }
     if (!input || input.state === "unknown") {
       // No Enter was sent, so the paste stays there unsubmitted, and the next delivery may recognize it as OpenRig's.
-      if (submit && lease.staged) this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
+      if (submit && lease.staged && !lease.staged.noAutomaticResubmit)
+        this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
       throw unknown(input);
     }
     if (leftover === "recognize" && !submit && this.ownsLeftover(target, input)) { lease.ownLeftover = "recognized"; return; }
@@ -615,7 +617,8 @@ export class SeatDeliveryGuard {
       // terminal where no OpenRig input shows it. It's ours only if no writable client was active since our paste;
       // otherwise the paste stays, recorded as a leftover, with no Enter.
       if (collapsed && rereads > 1 && await this.clientActiveSince(target, lease.staged!.pastedAt)) {
-        this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged! });
+        if (!lease.staged!.noAutomaticResubmit)
+          this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged! });
         throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't confirm the collapsed paste is still its own: a terminal client was active since it was pasted. Automatic delivery is held.",
           inputReadDiagnostic("draft-aware", input, "client_activity_since_paste"));
       }
@@ -702,12 +705,12 @@ export class SeatDeliveryGuard {
     this.scope.getStore()!.get(target.nodeId)!.staged = { text, collapsedPaste: null };
   }
 
-  async notePasted(name: string, text: string): Promise<void> {
+  async notePasted(name: string, text: string, noAutomaticResubmit?: boolean): Promise<void> {
     try {
       if (!this.needsInputCheck(name)) return;
       const target = this.target(name);
       const lease = this.scope.getStore()!.get(target.nodeId)!;
-      lease.staged = { text, collapsedPaste: null, pastedAt: Date.now() };
+      lease.staged = { text, collapsedPaste: null, pastedAt: Date.now(), noAutomaticResubmit };
       const input = await this.inspectInput?.(target, lease.inputFrame ? { text, frame: lease.inputFrame } : undefined).catch(() => null) ?? null;
       if (input) lease.staged.collapsedPaste = ownCollapsedPaste(input, text);
     } catch { /* Observation cannot turn a completed paste into a claimed no-write failure. */ }
@@ -764,7 +767,8 @@ export class SeatDeliveryGuard {
  * seat, so unarchived matches win; archived ones count only when nothing else
  * matches. Exactly one match is still required. */
 export function resolveGuardTarget(db: Database.Database, name: string): GuardTarget | null {
-  const rows = db.prepare(`SELECT n.id AS nodeId,
+  // Reuse the plan, not its rows: each input check must still see a changed binding or occupant.
+  const rows = reusedStatement(db, `SELECT n.id AS nodeId,
       coalesce(b.tmux_session, replace(n.logical_id,'.','-') || '@' || r.name) AS session,
       b.tmux_pane AS pane,
       (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=n.id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant,
@@ -795,11 +799,16 @@ export function resolveGuardTarget(db: Database.Database, name: string): GuardTa
   return target;
 }
 
-/** An external-CLI seat's newest occupant generation by its external session name, which resolveGuardTarget's address
- *  rules don't match: the one unarchived external_cli binding with that name, else null (none or several). */
-export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
-  const rows = db.prepare(`SELECT (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
+/** An external-CLI seat by its external session name, which resolveGuardTarget's address rules don't match: the one
+ *  unarchived external_cli binding with that name (its node and newest occupant generation), else null (none or several). */
+export function resolveExternalCliNode(db: Database.Database, name: string): { nodeId: string; occupant: string | null } | null {
+  const rows = db.prepare(`SELECT b.node_id AS nodeId, (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
     FROM bindings b JOIN nodes n ON n.id=b.node_id JOIN rigs r ON r.id=n.rig_id
-    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ occupant: string | null }>;
-  return rows.length === 1 ? rows[0]!.occupant : null;
+    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ nodeId: string; occupant: string | null }>;
+  return rows.length === 1 ? rows[0]! : null;
+}
+
+/** An external-CLI seat's newest occupant generation by its external session name (see resolveExternalCliNode). */
+export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
+  return resolveExternalCliNode(db, name)?.occupant ?? null;
 }

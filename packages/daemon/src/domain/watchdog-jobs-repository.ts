@@ -1,5 +1,11 @@
 import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import { parseDocument, stringify } from "yaml";
 import { ulid } from "ulid";
+import { readCompactionCondition, type CompactionCondition } from "./compaction-observations.js";
+import { resolveExternalCliNode, resolveGuardTarget } from "./seat-delivery-guard.js";
+import { LAST_DATE_MS } from "./watchdog-due.js";
+import { RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -69,6 +75,7 @@ export const PHASE_C_POLICIES = PHASE_D_POLICIES;
 export type WatchdogPolicyName = (typeof PHASE_D_POLICIES)[number];
 
 export type WatchdogJobState = "active" | "stopped" | "terminal";
+export const WATCHDOG_JOB_STATES: readonly WatchdogJobState[] = ["active", "stopped", "terminal"];
 
 /** Issue #1180 — watchdog context samples share the compact-display freshness
  *  window (ContextUsageStore.FRESHNESS_THRESHOLD_MS): a seat only samples on a
@@ -100,18 +107,33 @@ export interface WatchdogJob {
   watchedFilePath: string | null;
   /** Occupant generation that qualified watchedFilePath. */
   watchedFileGeneration: string | null;
-  /** Visible lifecycle of the generated transcript binding. */
+  /** Transcript binding for byte thresholds; null when the job does not use one. */
   bindingState: "pending-binding" | "bound" | null;
   thresholdBytes: number | null;
   /** Issue #1180 — per-watchdog token threshold; null = not token-gated. */
   thresholdTokens: number | null;
   /** Issue #1180 — per-watchdog percent-of-seat-window threshold; null = not percent-gated. */
   thresholdPercent: number | null;
+  /** Issue #4219 — fire when the current occupant's own-compaction count reaches this; null = not count-gated. */
+  thresholdCompactions: number | null;
+  /** Issue #4219 — fire when the latest own compaction's tokens after reach (are at or above) this; null = not floor-gated. */
+  thresholdFloorTokens: number | null;
   requiresJobId: string | null;
   /** The latest occupant generation for which this threshold fired. */
   lastFiredGeneration: string | null;
   /** The condition this job last told its target about; null when none. */
   lastFiredCondition: string | null;
+  /** #4398: set only on a job a rig's `watchdogs:` list declared: the rig's name, the rig that owns it now, and the
+   *  declaration's id. Null on every other job. */
+  declaredRigName: string | null;
+  declaredRigId: string | null;
+  declarationId: string | null;
+}
+
+export function isGeneratedContinuityWatch(input: Pick<WatchdogJob, "registeredBySession" | "specYaml">): boolean {
+  return input.registeredBySession === "daemon@kernel" &&
+    input.specYaml.includes("generated_by: continuity-policy-materializer") &&
+    /continuity_mode: (managed-compaction|apprentice-handover)/.test(input.specYaml);
 }
 
 export interface RegisterWatchdogJobInput {
@@ -129,7 +151,11 @@ export interface RegisterWatchdogJobInput {
   thresholdBytes?: number | null;
   thresholdTokens?: number | null;
   thresholdPercent?: number | null;
+  thresholdCompactions?: number | null;
+  thresholdFloorTokens?: number | null;
   requiresJobId?: string | null;
+  /** #4398: a declared job's identity (all three or none); see WatchdogJob.declarationId. */
+  declared?: { rigName: string; rigId: string; declarationId: string } | null;
 }
 
 export type EnsureAutoRegistrationInput = RegisterWatchdogJobInput;
@@ -157,9 +183,14 @@ interface JobRow {
   threshold_bytes?: number | null;
   threshold_tokens?: number | null;
   threshold_percent?: number | null;
+  threshold_compactions?: number | null;
+  threshold_floor_tokens?: number | null;
   requires_job_id?: string | null;
   last_fired_generation_uuid?: string | null;
   last_fired_condition?: string | null;
+  declared_rig_name?: string | null;
+  declared_rig_id?: string | null;
+  declaration_id?: string | null;
 }
 
 export class WatchdogJobsError extends Error {
@@ -191,6 +222,14 @@ export function validateCadences(input: Pick<RegisterWatchdogJobInput, "interval
     throw new WatchdogJobsError("interval_invalid", `scan_interval_seconds cannot be turned into a cadence (got ${String(scan)})`,
       { field: "scan_interval_seconds", intervalSeconds: scan });
   }
+  // An interval whose next run a Date can't hold can't be scheduled or shown: a park with one already fails and rolls back,
+  // and an update or registration is refused the same way here, before anything is stored. (A scan interval keeps its
+  // native binding range; a reader shows a due time it can't hold as unknown.)
+  if (Date.now() + input.intervalSeconds * 1000 > LAST_DATE_MS) {
+    throw new WatchdogJobsError("interval_invalid",
+      `interval_seconds is too long to schedule (got ${input.intervalSeconds}): its next run would fall after the latest date a timer can hold`,
+      { field: "interval_seconds", intervalSeconds: input.intervalSeconds });
+  }
 }
 
 /** Defensive additive-column detect (mirrors queue-repository's detectQueueColumn): a harness whose
@@ -204,12 +243,41 @@ function detectWatchdogColumn(db: Database.Database, columnName: string): boolea
   }
 }
 
+function scheduleWithoutRecipient(specYaml: string): string | null {
+  try {
+    const document = parseDocument(specYaml);
+    if (document.errors.length || !document.contents) return null;
+    const value = document.toJSON() as Record<string, unknown> | null;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const target = value.target;
+    if (typeof target === "string" || target === undefined || target === null) value.target = null;
+    else if (typeof target === "object" && !Array.isArray(target)) {
+      const otherTargetFacts = { ...(target as Record<string, unknown>) };
+      delete otherTargetFacts.session;
+      value.target = Object.keys(otherTargetFacts).length > 0 ? otherTargetFacts : null;
+    } else return null;
+    return JSON.stringify(value);
+  } catch {
+    return null;
+  }
+}
+
+/** #4420: whether two stored specs are the same apart from the reminder's recipient, as a seat move's retarget leaves
+ *  them (retargetForMove). Not when either is missing or doesn't parse. */
+export function sameSpecApartFromRecipient(left: string | undefined, right: string | undefined): boolean {
+  if (left === undefined || right === undefined) return false;
+  const schedule = scheduleWithoutRecipient(left);
+  return schedule !== null && schedule === scheduleWithoutRecipient(right);
+}
+
 export class WatchdogJobsRepository {
   private readonly hasGenColumn: boolean;
   private readonly hasTargetGenColumn: boolean;
   private readonly hasContextUsageColumns: boolean;
   private readonly hasWatchedFileGenerationColumn: boolean;
   private readonly hasThresholdUnitsColumns: boolean;
+  private readonly hasCompactionUnitsColumns: boolean;
+  private readonly hasDeclaredColumns: boolean;
   /** Per job, the spec and interval a caller's update replaced, for a delivery still in flight (see updateInPlace). */
   private readonly updatedFrom = new Map<string, Array<{ specYaml: string; intervalSeconds: number }>>();
   /** Per job, the schedule its delivery in flight started under (see deliverySchedule). */
@@ -227,6 +295,8 @@ export class WatchdogJobsRepository {
     this.hasContextUsageColumns = detectWatchdogColumn(db, "last_fired_generation_uuid");
     this.hasWatchedFileGenerationColumn = detectWatchdogColumn(db, "watched_file_generation_uuid");
     this.hasThresholdUnitsColumns = detectWatchdogColumn(db, "threshold_tokens");
+    this.hasCompactionUnitsColumns = detectWatchdogColumn(db, "threshold_compactions");
+    this.hasDeclaredColumns = detectWatchdogColumn(db, "declaration_id");
   }
 
   /**
@@ -237,16 +307,25 @@ export class WatchdogJobsRepository {
     const hasBytes = input.thresholdBytes != null;
     const hasTokens = input.thresholdTokens != null;
     const hasPercent = input.thresholdPercent != null;
-    if (Number(hasBytes) + Number(hasTokens) + Number(hasPercent) !== 1) {
+    const hasCompactions = input.thresholdCompactions != null;
+    const hasFloor = input.thresholdFloorTokens != null;
+    if (Number(hasBytes) + Number(hasTokens) + Number(hasPercent) + Number(hasCompactions) + Number(hasFloor) !== 1) {
       throw new WatchdogJobsError(
         "threshold_invalid",
-        "context-usage-threshold requires exactly one of threshold_bytes, threshold_tokens, or threshold_percent",
+        "context-usage-threshold requires exactly one of threshold_bytes, threshold_tokens, threshold_percent, threshold_compactions, or threshold_floor_tokens",
         {
           thresholdBytes: input.thresholdBytes ?? null,
           thresholdTokens: input.thresholdTokens ?? null,
           thresholdPercent: input.thresholdPercent ?? null,
+          thresholdCompactions: input.thresholdCompactions ?? null,
+          thresholdFloorTokens: input.thresholdFloorTokens ?? null,
         },
       );
+    }
+    for (const [name, has, value] of [["threshold_compactions", hasCompactions, input.thresholdCompactions], ["threshold_floor_tokens", hasFloor, input.thresholdFloorTokens]] as const) {
+      if (has && (!Number.isSafeInteger(value) || (value ?? 0) <= 0)) {
+        throw new WatchdogJobsError("threshold_invalid", `${name} must be a positive integer (got ${String(value)})`);
+      }
     }
     if (hasBytes && (!Number.isInteger(input.thresholdBytes) || (input.thresholdBytes ?? 0) <= 0)) {
       throw new WatchdogJobsError(
@@ -371,16 +450,18 @@ export class WatchdogJobsRepository {
           "context-usage-threshold token/percent units require migration 124_context_usage_watchdog_units",
         );
       }
+      if ((input.thresholdCompactions != null || input.thresholdFloorTokens != null) && !this.hasCompactionUnitsColumns) {
+        throw new WatchdogJobsError(
+          "context_usage_schema_missing",
+          "context-usage-threshold compaction units require migration 214_watchdog_compaction_units",
+        );
+      }
       this.validateThresholdUnits(input);
     }
-    const generatedContinuityJob =
-      input.registeredBySession === "daemon@kernel" &&
-      input.specYaml.includes("generated_by: continuity-policy-materializer") &&
-      /continuity_mode: (managed-compaction|apprentice-handover)/.test(input.specYaml);
     // Issue #1180: token/percent jobs measure the seat's sampled context use,
     // not a transcript file — only byte-gated jobs need a watched file.
     const byteGated = isContextUsageThreshold && input.thresholdBytes != null;
-    if (byteGated && !input.watchedFilePath && !generatedContinuityJob) {
+    if (byteGated && !input.watchedFilePath && !isGeneratedContinuityWatch(input)) {
       throw new WatchdogJobsError(
         "watched_file_unresolved",
         `no transcript file could be resolved for ${input.targetSession}`,
@@ -446,9 +527,23 @@ export class WatchdogJobsRepository {
         isContextUsageThreshold ? (input.thresholdPercent ?? null) : null,
       );
     }
+    if (this.hasCompactionUnitsColumns) {
+      columns.push("threshold_compactions", "threshold_floor_tokens");
+      values.push(
+        isContextUsageThreshold ? (input.thresholdCompactions ?? null) : null,
+        isContextUsageThreshold ? (input.thresholdFloorTokens ?? null) : null,
+      );
+    }
     if (this.hasWatchedFileGenerationColumn) {
       columns.push("watched_file_generation_uuid");
       values.push(watchedFileGeneration);
+    }
+    if (input.declared) {
+      if (!this.hasDeclaredColumns) {
+        throw new WatchdogJobsError("declared_schema_missing", "a rig-declared watchdog requires migration 224_rig_declared_watchdogs");
+      }
+      columns.push("declared_rig_name", "declared_rig_id", "declaration_id");
+      values.push(input.declared.rigName, input.declared.rigId, input.declared.declarationId);
     }
     this.db
       .prepare(
@@ -456,6 +551,21 @@ export class WatchdogJobsRepository {
       )
       .run(...values);
     return this.getByIdOrThrow(jobId);
+  }
+
+  /**
+   * Issue #4219 — what a count or floor condition reads for a seat: its current occupant's own compactions since launch,
+   * from the cached reader (the one reading path; nothing is counted here). The seat is the node the name addresses (as the
+   * target generation resolves it, else the one external-CLI seat of that name), its runtime from the node.
+   * Null = the name resolves to no node (the policy treats it as unknown).
+   */
+  findCompactionConditionForSession(targetSession: string): CompactionCondition | null {
+    // The node the name addresses, as the target generation resolves it (never the newest session row by name: an
+    // archived rig's seat can hold that), else the one external-CLI seat of that name.
+    const nodeId = resolveGuardTarget(this.db, targetSession)?.nodeId ?? resolveExternalCliNode(this.db, targetSession)?.nodeId ?? null;
+    if (!nodeId) return null;
+    const node = this.db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined;
+    return node ? readCompactionCondition(this.db, nodeId, node.runtime) : null;
   }
 
   /** Transcript path sampled during the requested seat occupant generation. */
@@ -759,6 +869,36 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
+  /** One page of jobs, filtered in SQL by state and target, in a stable order (registration time, then id). The answer and
+   *  its decoding are bounded by the page; the database still reads and sorts every job the filter selects, since no index
+   *  covers that order. `after` continues after that job. `nextAfter` is the page's last id when more jobs match, and null
+   *  when this page completes the selection. */
+  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (opts.states && opts.states.length > 0) {
+      where.push(`state IN (${opts.states.map(() => "?").join(", ")})`);
+      args.push(...opts.states);
+    }
+    if (opts.target !== undefined) {
+      where.push("target_session = ?");
+      args.push(opts.target);
+    }
+    if (opts.after !== undefined) {
+      const cursor = this.db.prepare(`SELECT registered_at FROM watchdog_jobs WHERE job_id = ?`).get(opts.after) as { registered_at: string } | undefined;
+      if (!cursor) throw new WatchdogJobsError("job_not_found", `watchdog job not found: ${opts.after} (the page to continue after)`, { jobId: opts.after });
+      where.push("(registered_at > ? OR (registered_at = ? AND job_id > ?))");
+      args.push(cursor.registered_at, cursor.registered_at, opts.after);
+    }
+    const limit = opts.limit;
+    const rows = this.db
+      .prepare(`SELECT * FROM watchdog_jobs${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY registered_at ASC, job_id ASC${limit !== undefined ? " LIMIT ?" : ""}`)
+      .all(...args, ...(limit !== undefined ? [limit + 1] : [])) as JobRow[];
+    const more = limit !== undefined && rows.length > limit;
+    const page = more ? rows.slice(0, limit) : rows;
+    return { jobs: page.map(rowToJob), nextAfter: more ? page[page.length - 1]!.job_id : null };
+  }
+
   listActive(): WatchdogJob[] {
     const rows = this.db
       .prepare(`SELECT * FROM watchdog_jobs WHERE state = 'active' ORDER BY registered_at ASC`)
@@ -773,6 +913,50 @@ export class WatchdogJobsRepository {
       .prepare(`SELECT * FROM watchdog_jobs WHERE state = 'active' AND instr(spec_yaml, ?) > 0 ORDER BY registered_at ASC`)
       .all(text) as JobRow[];
     return rows.map(rowToJob);
+  }
+
+  /** #4420: move an eligible recipient-only job without replacing its identity or history. The expected hash is the
+   *  accepted manifest's spec identity; the SQL predicate also compares the exact bytes read so a concurrent edit
+   *  cannot be overwritten between verification and the conditional update. */
+  retargetForMove(input: { jobId: string; expectedTargetSession: string; expectedSpecHash: string; destinationSession: string }): boolean {
+    if (!this.hasTargetGenColumn) return false;
+    const row = this.db.prepare(
+      "SELECT spec_yaml, interval_seconds FROM watchdog_jobs WHERE job_id = ? AND state = 'active' AND target_session = ?",
+    ).get(input.jobId, input.expectedTargetSession) as { spec_yaml: string; interval_seconds: number } | undefined;
+    if (!row || createHash("sha256").update(row.spec_yaml).digest("hex") !== input.expectedSpecHash) return false;
+    let specYaml: string;
+    try {
+      const document = parseDocument(row.spec_yaml);
+      if (document.errors.length || !document.contents) return false;
+      // Resolve aliases to independent values before changing the recipient: a target scalar/map may also
+      // be aliased by an artifact-pool path, which must keep its original value.
+      const value = document.toJSON() as Record<string, unknown> | null;
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+      const target = value.target;
+      if (typeof target === "string") value.target = input.destinationSession;
+      else if (target === undefined || target === null) value.target = { session: input.destinationSession };
+      else if (typeof target === "object" && !Array.isArray(target)) {
+        value.target = { ...(target as Record<string, unknown>), session: input.destinationSession };
+      } else return false;
+      specYaml = stringify(value);
+    } catch {
+      return false;
+    }
+    const result = this.db.prepare(
+      `UPDATE watchdog_jobs
+          SET target_session = ?, spec_yaml = ?, target_generation_uuid = NULL
+        WHERE job_id = ? AND state = 'active' AND target_session = ? AND spec_yaml = ?`,
+    ).run(input.destinationSession, specYaml, input.jobId, input.expectedTargetSession, row.spec_yaml);
+    if (result.changes !== 1) return false;
+    const started = this.inFlight.get(input.jobId);
+    const beforeSchedule = scheduleWithoutRecipient(row.spec_yaml);
+    const movedSchedule = scheduleWithoutRecipient(specYaml);
+    if (started?.specYaml === row.spec_yaml && started.intervalSeconds === row.interval_seconds
+      && beforeSchedule !== null && beforeSchedule === movedSchedule) {
+      const replaced = [...(this.updatedFrom.get(input.jobId) ?? []), { specYaml: row.spec_yaml, intervalSeconds: row.interval_seconds }];
+      this.updatedFrom.set(input.jobId, replaced.slice(-8));
+    }
+    return true;
   }
 
   /** Record the evaluation and attempted fire. A delivery's schedule snapshot
@@ -859,8 +1043,9 @@ export class WatchdogJobsRepository {
     snapshot: Pick<WatchdogJob, "specYaml" | "intervalSeconds">,
   ): boolean {
     if (current.specYaml === snapshot.specYaml && current.intervalSeconds === snapshot.intervalSeconds) return true;
-    return (this.updatedFrom.get(current.jobId) ?? []).some((replaced) =>
-      replaced.specYaml === snapshot.specYaml && replaced.intervalSeconds === snapshot.intervalSeconds);
+    if ((this.updatedFrom.get(current.jobId) ?? []).some((replaced) =>
+      replaced.specYaml === snapshot.specYaml && replaced.intervalSeconds === snapshot.intervalSeconds)) return true;
+    return false;
   }
 
   private writeSchedule(jobId: string, specYaml: string, intervalSeconds: number, lastEvaluationAt: string | null): void {
@@ -930,6 +1115,67 @@ export class WatchdogJobsRepository {
     return this.getByIdOrThrow(newest.jobId);
   }
 
+  /** #4398: every job a rig of this name declared, history included, oldest first. */
+  listDeclared(rigName: string): WatchdogJob[] {
+    if (!this.hasDeclaredColumns) return [];
+    const rows = this.db.prepare(
+      `SELECT * FROM watchdog_jobs WHERE declared_rig_name = ? AND declaration_id IS NOT NULL
+       ORDER BY registered_at ASC, job_id ASC`,
+    ).all(rigName) as JobRow[];
+    return rows.map(rowToJob);
+  }
+
+  /** #4398: the active or stopped jobs the rig with this id owns now. */
+  listDeclaredOwnedBy(rigId: string): WatchdogJob[] {
+    if (!this.hasDeclaredColumns) return [];
+    const rows = this.db.prepare(
+      `SELECT * FROM watchdog_jobs WHERE declared_rig_id = ? AND declaration_id IS NOT NULL AND state IN ('active', 'stopped')
+       ORDER BY registered_at ASC, job_id ASC`,
+    ).all(rigId) as JobRow[];
+    return rows.map(rowToJob);
+  }
+
+  /** #4398: move a declared job to the rig that owns it now (a later generation of the same rig name). */
+  setDeclaredOwner(jobId: string, rigId: string): void {
+    this.db.prepare(`UPDATE watchdog_jobs SET declared_rig_id = ? WHERE job_id = ? AND declaration_id IS NOT NULL`).run(rigId, jobId);
+  }
+
+  /**
+   * #4398: a declared job's new interval and spec, in any state other than terminal, keeping its id, history and last
+   * evaluation. An active job goes through `updateInPlace`, as `rig watchdog update` does; a stopped one stays stopped.
+   */
+  rewriteDeclared(jobId: string, specYaml: string, intervalSeconds: number): void {
+    const job = this.getByIdOrThrow(jobId);
+    if (job.specYaml === specYaml && job.intervalSeconds === intervalSeconds) return;
+    if (job.state === "active") {
+      this.updateInPlace(jobId, specYaml, intervalSeconds, job.lastEvaluationAt);
+      return;
+    }
+    this.db.prepare(`UPDATE watchdog_jobs SET spec_yaml = ?, interval_seconds = ? WHERE job_id = ? AND state = 'stopped'`)
+      .run(specYaml, intervalSeconds, jobId);
+  }
+
+  /** Put a stopped job back to active, only while its recorded stop reason is still `reason`. Returns whether it did. */
+  resumeStopped(jobId: string, reason: string): boolean {
+    return this.db.prepare(
+      `UPDATE watchdog_jobs SET state = 'active', terminal_reason = NULL WHERE job_id = ? AND state = 'stopped' AND terminal_reason = ?`,
+    ).run(jobId, reason).changes > 0;
+  }
+
+  /** Put a terminal job back to active (same id and history), only while its terminal reason is still `reason`. */
+  reviveTerminal(jobId: string, reason: string): boolean {
+    return this.db.prepare(
+      `UPDATE watchdog_jobs SET state = 'active', terminal_reason = NULL WHERE job_id = ? AND state = 'terminal' AND terminal_reason = ?`,
+    ).run(jobId, reason).changes > 0;
+  }
+
+  /** Undo a `markTerminal(jobId, reason)`: put back the state and reason the job had, only while `reason` is still its own. */
+  restoreTerminal(jobId: string, reason: string, state: WatchdogJobState, terminalReason: string | null): boolean {
+    return this.db.prepare(
+      `UPDATE watchdog_jobs SET state = ?, terminal_reason = ? WHERE job_id = ? AND state = 'terminal' AND terminal_reason = ?`,
+    ).run(state, terminalReason, jobId, reason).changes > 0;
+  }
+
   markTerminal(jobId: string, reason: string): void {
     this.db
       .prepare(
@@ -948,7 +1194,12 @@ export class WatchdogJobsRepository {
         { jobId, state: existing.state },
       );
     }
-    if (existing.state === "stopped") return existing;
+    if (existing.state === "stopped") {
+      // #4398: a stop after `rig down` replaces its reason, so the target's next start doesn't resume the job.
+      if (existing.terminalReason !== RIG_DOWN_STOP_REASON || reason === RIG_DOWN_STOP_REASON) return existing;
+      this.db.prepare(`UPDATE watchdog_jobs SET terminal_reason = ? WHERE job_id = ? AND state = 'stopped'`).run(reason, jobId);
+      return this.getByIdOrThrow(jobId);
+    }
     this.db
       .prepare(`UPDATE watchdog_jobs SET state = 'stopped', terminal_reason = ? WHERE job_id = ?`)
       .run(reason, jobId);
@@ -1015,14 +1266,19 @@ function rowToJob(row: JobRow): WatchdogJob {
     targetGeneration: row.target_generation_uuid ?? null,
     watchedFilePath: row.watched_file_path ?? null,
     watchedFileGeneration: row.watched_file_generation_uuid ?? null,
-    bindingState: row.policy === "context-usage-threshold"
+    bindingState: row.policy === "context-usage-threshold" && row.threshold_bytes != null
       ? (row.watched_file_path && row.watched_file_generation_uuid ? "bound" : "pending-binding")
       : null,
     thresholdBytes: row.threshold_bytes ?? null,
     thresholdTokens: row.threshold_tokens ?? null,
     thresholdPercent: row.threshold_percent ?? null,
+    thresholdCompactions: row.threshold_compactions ?? null,
+    thresholdFloorTokens: row.threshold_floor_tokens ?? null,
     requiresJobId: row.requires_job_id ?? null,
     lastFiredGeneration: row.last_fired_generation_uuid ?? null,
     lastFiredCondition: row.last_fired_condition ?? null,
+    declaredRigName: row.declared_rig_name ?? null,
+    declaredRigId: row.declared_rig_id ?? null,
+    declarationId: row.declaration_id ?? null,
   };
 }

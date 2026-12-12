@@ -36,6 +36,7 @@ import { SEAT_LAUNCH_DIR_ENV } from "../src/domain/seat-launch-environment.js";
 import {
   persistedPluginPaths, pluginPathsOf, seatCorePluginDir, seatCorePluginSelection, vendoredCorePluginDir, withCorePlugin,
 } from "../src/domain/claude-core-plugin-env.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 import { ensureSeatSkillPlugin, recordSeatSkillFollowing, recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import type { AgentResolverFsOps } from "../src/domain/agent-resolver.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -922,11 +923,11 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
 });
 
 // A handover successor is a respawned pane in the seat's tmux session. This runs the real SeatHandoverService on an
-// isolated tmux server (a per-run -L socket, torn down by session name, never kill-server) and reads what each
-// successor pane's shell has in its environment.
+// isolated tmux server (a per-run -L socket, stopped with kill-server at the end) and reads what each
+// successor pane's shell has in its environment, at the moment a real harness would be typed into it.
 describe("handover successor, on a real tmux server", () => {
   const pexec = promisify(execFile);
-  const SOCK = `openrig-coreplug-${process.pid}`;
+  const SOCK = tmuxFixtureName("coreplug");
   const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
   delete cleanEnv.TMUX;
   // A test run from inside a seat that loads the plugin must not hand its own plugin variables to the tmux server under test.
@@ -942,15 +943,16 @@ describe("handover successor, on a real tmux server", () => {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { env: cleanEnv, stdio: "ignore" }); return true; } catch { return false; } })();
   const scratch = mkdtempSync(join(tmpdir(), "coreplug-handover-"));
-  const seats: string[] = [];
   afterAll(async () => {
-    for (const seat of seats) await tmux(`kill-session -t ${q(seat)}`).catch(() => {});
+    // The adapter starts this server as a bare `tmux -D`, which tmux runs with exit-empty off: it outlives its last
+    // session, and only kill-server ends it.
+    // tmux() always adds -L ${SOCK}, so this stops this block's private server and no other.
+    await tmux("kill-server").catch(() => {});
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  async function paneEnviron(seat: string, tag: string): Promise<Record<string, string>> {
+  async function paneEnviron(pane: string, tag: string): Promise<Record<string, string>> {
     const file = join(scratch, `${tag}.env`);
-    const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
     await tmux(`send-keys -t ${q(pane)} -l -- ${q(`env > ${q(file)}.part && mv ${q(file)}.part ${q(file)}`)}`);
     await tmux(`send-keys -t ${q(pane)} Enter`);
     // A successor pane's new shell can take seconds to start on a loaded runner: 5 s wasn't enough on macOS CI, where the
@@ -958,7 +960,7 @@ describe("handover successor, on a real tmux server", () => {
     for (let i = 0; i < 200 && !existsSync(file); i++) await sleep(100);
     if (!existsSync(file)) {
       const screen = await tmux(`capture-pane -p -t ${q(pane)}`).catch((error: unknown) => `(capture failed: ${String(error)})`);
-      throw new Error(`pane ${pane} of ${seat} didn't write its environment within 20 s; it shows:\n${screen}`);
+      throw new Error(`pane ${pane} (${tag}) didn't write its environment within 20 s; it shows:\n${screen}`);
     }
     const out: Record<string, string> = {};
     for (const line of readFileSync(file, "utf8").split("\n")) {
@@ -973,7 +975,6 @@ describe("handover successor, on a real tmux server", () => {
     handover: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn()): Promise<Record<string, string>> {
     const { pluginsDir, vendored } = vendoredPlugins(scratch);
     const seat = `dev-impl@${rigName}`;
-    seats.push(seat);
     const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
     try {
       const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db);
@@ -996,9 +997,16 @@ describe("handover successor, on a real tmux server", () => {
       sessionRegistry.updateStartupStatus(sessionRegistry.getSessionsForRig(rig.id)[0]!.id, "ready", new Date("2026-08-07T09:00:00Z").toISOString());
       // `rig seat set-cwd`: the seat's next launch, here its successor, starts in the new folder.
       if (movedTo) { mkdirSync(movedTo, { recursive: true }); expect(rigRepo.setNodeCwd(node.id, movedTo, scratch)).toBe(true); }
+      // The successor's environment is read where a real harness is launched, before the restore packet is typed. That
+      // packet carries the predecessor's screen, here the shell's login banner, and the successor's shell would run its
+      // lines as commands: on a system whose banner names commands such as `brew`, they consumed the keys typed after it.
+      let successor: Record<string, string> | undefined;
       const runtime = {
         runtime: "claude-code",
-        async launchHarness() { return { ok: true, resumeToken: "tok", resumeType: "claude_id" }; },
+        async launchHarness(binding: { tmuxSession: string | null; tmuxPane: string | null }) {
+          successor = await paneEnviron(binding.tmuxPane ?? binding.tmuxSession!, rigName);
+          return { ok: true, resumeToken: "tok", resumeType: "claude_id" };
+        },
         async checkReady() { return { ready: true }; },
       };
       const service = new SeatHandoverService({
@@ -1008,13 +1016,10 @@ describe("handover successor, on a real tmux server", () => {
         readinessTimeoutMs: 3000, sleep,
       });
       const result = await handover(() => service.handover({ seatRef: seat, reason: "context ~85%", source: "fresh", operator: "orch@seat" }));
-      expect(result.ok).toBe(true);
+      expect(result.ok, (result as { message?: string }).message).toBe(true);
       await sleep(300);
       lastHandover = { result, pane: await tmux(`capture-pane -p -J -S -200 -t ${q(seat)}`), catalogPath: skillPaths.catalogPath };
-      // The successor's first turn was typed into this test's shell; clear any line it left open before reading the env.
-      await tmux(`send-keys -t ${q(seat)} C-c`);
-      await sleep(200);
-      return await paneEnviron(seat, rigName);
+      return successor!;
     } finally {
       db.close();
     }

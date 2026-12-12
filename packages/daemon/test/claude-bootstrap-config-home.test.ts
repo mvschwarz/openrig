@@ -177,6 +177,7 @@ describe.skipIf(process.platform === "win32")("Claude managed bootstrap selects 
     f.db.exec(`CREATE TABLE node_permission_selections(node_id TEXT, runtime TEXT, mode TEXT);
       CREATE TABLE node_startup_context(node_id TEXT PRIMARY KEY, projection_entries_json TEXT, resolved_files_json TEXT, startup_actions_json TEXT, runtime TEXT);
       CREATE TABLE sessions(id TEXT, node_id TEXT, session_name TEXT);
+      CREATE TABLE bootstrap_runs(rig_id TEXT, source_kind TEXT, source_ref TEXT, created_at TEXT);
       INSERT INTO sessions VALUES ('session', 'node', 'seat');`);
     for (const schema of [seatIdentityVerdictsSchema, seatIdentityPanePidSchema, seatIdentityProcessEvidenceSchema]) f.db.exec(schema.sql);
     const statuses: string[] = [];
@@ -307,7 +308,7 @@ function classicLaunch(f: ReturnType<typeof fixture>, childEnv: Record<string, s
 }
 
 describe.skipIf(process.platform === "win32")("classic bootstrap when the daemon selects CLAUDE_CONFIG_DIR", () => {
-  it("child inheriting the daemon's default-looking selection gets onboarding and trust (the mvs-dev-01 shape)", async () => {
+  it("child inheriting the daemon's default-looking selection gets onboarding and trust (a reported shape)", async () => {
     const f = fixture("default-looking", false, false);
     const binding = classicLaunch(f, { HOME: f.env.HOME, CLAUDE_CONFIG_DIR: f.env.CLAUDE_CONFIG_DIR });
     await f.adapter.deliverStartup([], binding);
