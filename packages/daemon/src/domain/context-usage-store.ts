@@ -356,7 +356,8 @@ export class ContextUsageStore {
     };
   }
 
-  /** Persist a context usage record for a node. Upserts; a reading identical to the stored row writes nothing (#3895). */
+  /** Persist a context usage record for a node. Upserts; a reading identical to the stored row writes nothing (#3895).
+   * Returns the input object when accepted, a fallback object when rejected; only accepted observations belong in history. */
   persist(nodeId: string, usage: ContextUsage): ContextUsage {
     // Historical compaction readings keep their own generation pairing, even for a retired writer.
     settleClaudeCompactionAfter(this.db, nodeId, usage);

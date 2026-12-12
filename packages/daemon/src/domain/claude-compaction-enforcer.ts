@@ -1162,7 +1162,11 @@ export class ClaudeCompactionEnforcer {
    *  `lastUsedPercentage` and `sessionId` are the seat's newest sample, however old: a map whose context has since dropped
    *  below the threshold, or whose conversation changed (Claude Code's own compaction, a person's /compact or /clear, also
    *  while the daemon was down), never compacts (#2682). */
-  async drainPendingPreparedCompact(input: Omit<EnforcerInput, "usedPercentage"> & { lastUsedPercentage?: number | null }): Promise<EnforcerOutcome> {
+  async drainPendingPreparedCompact(input: Omit<EnforcerInput, "usedPercentage"> & {
+    lastUsedPercentage?: number | null;
+    /** A rejected legacy sample may end another conversation's map, but cannot authorize any compaction. */
+    conversationChangeOnly?: boolean;
+  }): Promise<EnforcerOutcome> {
     const { lastUsedPercentage, ...rest } = input;
     const unsampled = { ...rest, usedPercentage: null };
     this.recoverSeat(input);
@@ -1187,7 +1191,7 @@ export class ClaudeCompactionEnforcer {
       this.stopPreparation(input.sessionName, "below_threshold_while_prepared", attempt);
       return { triggered: false, reason: "preparation_stopped" };
     }
-    if (!this.mapReady(attempt)) return { triggered: false, reason: "no_pending_stage" };
+    if (input.conversationChangeOnly || !this.mapReady(attempt)) return { triggered: false, reason: "no_pending_stage" };
     const dropped = lastUsedPercentage != null && lastUsedPercentage < threshold;
     if (dropped && !attempt.compactInFlight) {
       // A held map ends, as on a fresh dip. An attempt not held keeps its deadline (and a later fresh sample above may

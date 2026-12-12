@@ -223,6 +223,53 @@ describe("ContextMonitor", () => {
     expect(send.mock.calls[0]?.[1]).toContain("OpenRig automatic compaction preparation is now required");
   });
 
+  it("does not append a rejected writer's retained reading to cost-bearing history", async () => {
+    const { node, sessionName } = seedClaudeNode();
+    monitor = new ContextMonitor(db, store, undefined, undefined, undefined, new UsageSamplesStore(db));
+    const accepted = { ...VALID_SIDECAR, sampled_at: new Date().toISOString(), cost: { total_cost_usd: 1.5 } };
+    writeSidecar(sessionName, accepted);
+    await monitor.pollOnce();
+    const history = () => db.prepare("SELECT native_session_id, sampled_at, client_cost_estimate_usd FROM usage_samples WHERE node_id = ? ORDER BY id").all(node.id);
+    const original = history();
+    expect(original).toEqual([{ native_session_id: accepted.session_id, sampled_at: accepted.sampled_at, client_cost_estimate_usd: 1.5 }]);
+    writeSidecar(sessionName, { ...accepted, occupant_generation: "retired-writer", session_id: "retired-conversation" });
+    await monitor.pollOnce();
+    expect(history()).toEqual(original);
+    writeSidecar(sessionName, accepted);
+    await monitor.pollOnce();
+    expect(history()).toEqual(original);
+  });
+
+  it.each([
+    { retained: true, known: true }, { retained: true, known: false },
+    { retained: false, known: true }, { retained: false, known: false },
+  ])("stops an adopted writer's old compaction map after /clear (retained=$retained, known=$known)", async ({ retained, known }) => {
+    const { node } = seedClaimedNode();
+    const sessionName = "adopted-session";
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("conversation-A", node.id);
+    const drain = vi.spyOn(ClaudeCompactionEnforcer.prototype, "drainPendingPreparedCompact");
+    const send = installRealCompactionEnforcer();
+    const usage = { ...VALID_SIDECAR, session_name: sessionName, session_id: "conversation-A", occupant_generation: null,
+      sampled_at: new Date().toISOString(), context_window: { ...VALID_SIDECAR.context_window, used_percentage: 90 } };
+    writeSidecar(sessionName, usage);
+    await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]).toContain("OpenRig automatic compaction preparation is now required");
+    if (!retained) db.prepare("DELETE FROM context_usage WHERE node_id = ?").run(node.id);
+    writeSidecar(sessionName, { ...usage, session_id: "conversation-B", context_window: known ? usage.context_window : undefined });
+    await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(drain).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "conversation-B", lastUsedPercentage: null }));
+    expect(await drain.mock.results.at(-1)!.value).toMatchObject({ triggered: false, reason: "preparation_stopped" });
+    const current = store.getForNode(node.id, sessionName);
+    expect(current.sessionId).toBe(retained ? "conversation-A" : null);
+    expect(current.usedPercentage).toBe(retained ? 90 : null);
+    // A later unknown poll must not revive the ended map.
+    rmSync(join(tmpDir, "state", "context-usage", `${sessionName}.json`));
+    await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("gives a held preparation Claude's compaction figure from a stale sample", async () => {
     const { sessionName } = seedClaudeNode();
     const drainPendingPreparedCompact = vi.fn(async () => ({ triggered: false as const, reason: "no_pending_stage" as const }));

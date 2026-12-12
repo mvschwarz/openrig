@@ -36,11 +36,13 @@ export interface DiscoveryFailure {
 
 export type DiscoveryOutcome = { ok: true; result: DiscoveryResult } | { ok: false; failure: DiscoveryFailure };
 
-export function discoverResumeToken(db: Database.Database, sourceSession: string): DiscoveryOutcome {
+export function discoverResumeToken(db: Database.Database, sourceSession: string, nodeId?: string): DiscoveryOutcome {
   sourceSession = savedSessionName(db, sourceSession);
-  const sessionRow = db
-    .prepare("SELECT id, node_id, resume_token FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
-    .get(sourceSession) as { id: string; node_id: string; resume_token: string | null } | undefined;
+  // A caller that has selected a node must not borrow a newer archived same-name node's conversation.
+  const sessionRow = (nodeId === undefined
+    ? db.prepare("SELECT id, node_id, resume_token FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(sourceSession)
+    : db.prepare("SELECT id, node_id, resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1").get(nodeId, sourceSession)
+  ) as { id: string; node_id: string; resume_token: string | null } | undefined;
   if (!sessionRow) {
     return {
       ok: false,

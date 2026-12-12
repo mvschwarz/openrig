@@ -439,7 +439,16 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     expect(rebuildChain.mock.invocationCallOrder[0]).toBeGreaterThan(launchHarness.mock.invocationCallOrder[0]!);
   });
 
-  it.each([false, true])("Claude rebuild uses a transcript-stamped packet only for the current conversation (row lags /clear=%s)", async lagged => {
+  it.each([
+    { lagged: false, archived: false }, { lagged: true, archived: false },
+    { lagged: false, archived: true }, { lagged: true, archived: true },
+  ])("Claude rebuild uses its own transcript-stamped packet (row lags /clear=$lagged, newer archived row=$archived)", async ({ lagged, archived }) => {
+    const old = archived ? rigRepo.createRig("seat-rig") : null;
+    const oldNode = old ? rigRepo.addNode(old.id, "dev.impl", { runtime: "claude-code", cwd: "/project" }) : null;
+    if (old && oldNode) {
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(oldNode.id, "dev-impl@seat-rig").id, "exited");
+      rigRepo.archiveRig(old.id);
+    }
     const { node, sessionId } = seedSeat();
     db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(node.id);
     const beforeClear = "11111111-1111-4111-8111-111111111111";
@@ -465,6 +474,15 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
         VALUES (?, ?, ?, ?, ?)`).run(node.id, beforeClear, "dev-impl@seat-rig", generation, transcriptPath);
       // /clear keeps the occupant but the SessionStart hook advances its conversation before telemetry catches up.
       if (lagged) sessionRegistry.updateResumeToken(sessionId, "claude_id", afterClear, "hook");
+      if (old && oldNode) {
+        sessionRegistry.updateStatus(sessionId, "exited");
+        rigRepo.unarchiveRig(old.id);
+        await new Promise(resolve => setTimeout(resolve, 2));
+        const newer = sessionRegistry.registerSession(oldNode.id, "dev-impl@seat-rig");
+        sessionRegistry.updateResumeToken(newer.id, "claude_id", "44444444-4444-4444-8444-444444444444", "hook");
+        sessionRegistry.updateStatus(newer.id, "exited");
+        rigRepo.archiveRig(old.id);
+      }
       launchHarness.mockResolvedValue({ ok: true, resumeToken: "33333333-3333-4333-8333-333333333333", resumeType: "claude_id" });
       capturePaneScreen.mockResolvedValue("Claude Code\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
       const handover = new SeatHandoverService({

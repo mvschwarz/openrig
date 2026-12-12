@@ -2434,7 +2434,7 @@ export class SeatHandoverService {
   private rebuildPredecessorIdentity(nodeId: string, sessionName: string): RebuildPredecessorIdentity {
     const unavailable = { sessionId: null, transcriptPath: null };
     try {
-      const discovered = discoverResumeToken(this.db, sessionName);
+      const discovered = discoverResumeToken(this.db, sessionName, nodeId);
       const sessionId = discovered.ok ? discovered.result.nativeId : null;
       if (!sessionId) return unavailable;
       const row = this.db.prepare("SELECT session_id, session_name, occupant_generation, transcript_path FROM context_usage WHERE node_id = ?")

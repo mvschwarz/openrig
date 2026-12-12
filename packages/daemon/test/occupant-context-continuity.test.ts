@@ -67,7 +67,7 @@ describe("context samples belong to the continuing occupant", () => {
     await monitor.pollOnce();
     if (hasPrevious) {
       expect(maybeAutoCompact).toHaveBeenCalledWith(expect.objectContaining({ usedPercentage: 30, sessionId: "current-conversation" }));
-      expect(appendContextSample).toHaveBeenCalledWith(expect.objectContaining({ usedPercentage: 30, nativeSessionId: "current-conversation" }), expect.any(String));
+      expect(appendContextSample).not.toHaveBeenCalled(); // the fallback is not a new observation
     } else {
       expect(maybeAutoCompact).not.toHaveBeenCalled();
       expect(appendContextSample).not.toHaveBeenCalled();

@@ -106,6 +106,21 @@ describe("ClaudeCompactionEnforcer", () => {
     vi.restoreAllMocks();
   });
 
+  it.each(["conversation-A", "conversation-B"])("a cancellation-only conversation signal cannot compact: %s", async sessionId => {
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport);
+    const seat = { sessionName: "claude-seat@rig", runtime: "claude-code", sessionId: "conversation-A" };
+    await enforcer.maybeAutoCompact({ ...seat, usedPercentage: 90 });
+    expect(send).toHaveBeenCalledTimes(1);
+    const result = await enforcer.drainPendingPreparedCompact({ ...seat, sessionId, conversationChangeOnly: true });
+    expect(result.triggered).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    // A matching signal leaves the map for a later owned reading; a changed conversation ends it.
+    const owned = await enforcer.drainPendingPreparedCompact(seat);
+    expect(owned.triggered).toBe(sessionId === "conversation-A");
+    expect(send).toHaveBeenCalledTimes(sessionId === "conversation-A" ? 2 : 1);
+  });
+
   it("HG-5: opt-in default-off — disabled policy must NOT trigger send", async () => {
     const settings = makeSettingsStore(POLICY_DISABLED);
     const { transport, send } = makeSessionTransport();
