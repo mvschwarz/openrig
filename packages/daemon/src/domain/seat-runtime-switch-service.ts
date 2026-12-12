@@ -729,14 +729,15 @@ export class SeatRuntimeSwitchService {
       }
       const at = this.now().toISOString();
       const spec = materials.resolvedSpec;
-      // The plan decides: only an effort it kept as the seat's own stays as the seat's two values.
+      // The plan decides the authored effort: the seat's own when it kept it, else the plan's value. The seat's own choice is read
+      // now, within one runtime with no effort given, so a `rig seat set-effort` made while the successor confirmed survives.
       const keepsEffort = materials.settings.effort.source === "kept";
+      const keepsChoice = target === node.runtime && ctx.input.effort === undefined;
       db.prepare(`UPDATE nodes SET runtime = ?, model = ?, effort = ?, effort_choice = ?, advisor = ?, codex_config_profile = ?,
         ${spec ? "resolved_spec_name = ?, resolved_spec_version = ?, resolved_spec_hash = ?, restore_policy = ?," : ""}
         occupant_lifecycle = 'active', continuity_outcome = 'fresh', handover_result = 'complete', previous_occupant = ?, handover_at = ? WHERE id = ?`)
-        // A kept effort stays as the seat's authored effort and its own choice; a given or spec effort is saved as planned.
         .run(target, materials.settings.model.value, keepsEffort ? node.effort ?? null : materials.settings.effort.value,
-          keepsEffort ? readSeatEffort(db, node.id)?.choice ?? null : null, materials.settings.advisor.value, materials.settings.codexConfigProfile.value,
+          keepsChoice ? readSeatEffort(db, node.id)?.choice ?? null : null, materials.settings.advisor.value, materials.settings.codexConfigProfile.value,
           ...(spec ? [spec.name, spec.version, spec.hash, spec.restorePolicy] : []), ctx.sessionName, at, node.id);
       db.prepare("UPDATE nodes SET account_home = ?, claude_token_ref = CASE WHEN ? THEN ? ELSE claude_token_ref END WHERE id = ?")
         .run(ctx.input.accountHome ?? null, ctx.input.accountHome !== undefined || node.accountHome || (target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui")) ? 1 : 0,
