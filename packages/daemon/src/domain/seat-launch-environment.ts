@@ -451,9 +451,10 @@ export class SeatLaunchEnvironment {
         // pass the original leading assignments through a subshell-local function.
         // The constant eval defers function-name parsing until alias lookup is ruled out.
         // What the shell's lookup found, by the shape of `command -v`'s answer and never its text, for the launch's record.
+        // An alias is matched first: its text can hold a slash (`alias claude='/opt/bin/claude --flag'`) without being a path.
         const lookupRecord = target.claudeLookupFile ? [
-          'case "$_openrig_claude_executable" in */*) _openrig_claude_lookup="$_openrig_claude_executable" ;; ' +
-            "'alias '*) _openrig_claude_lookup=alias ;; '') _openrig_claude_lookup=none ;; *) _openrig_claude_lookup=function ;; esac",
+          "case \"$_openrig_claude_executable\" in 'alias '*) _openrig_claude_lookup=alias ;; " +
+            "*/*) _openrig_claude_lookup=\"$_openrig_claude_executable\" ;; '') _openrig_claude_lookup=none ;; *) _openrig_claude_lookup=function ;; esac",
           `printf '%s\\n' "$_openrig_claude_lookup" > ${shellQuote(target.claudeLookupFile)} 2>/dev/null || :`,
         ] : [];
         return [
