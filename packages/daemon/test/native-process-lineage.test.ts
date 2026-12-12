@@ -990,3 +990,63 @@ describe("managed roster grants beside Claude resume identity", () => {
     expect((await observeClaudeDelivery(actual)).state).not.toBe("verified");
   });
 });
+
+describe("Claude's trailing positional prompt", () => {
+  function input(args: string[], exact = true) {
+    const argv = ["claude", ...args];
+    const process: NativeProcessRow = { pid: 21, ppid: 20, pgid: 21, tpgid: 21, executableName: "claude",
+      command: argv.join(" "), ...(exact ? { argv } : {}), startedAt };
+    const list = [{ pid: 20, ppid: 1, pgid: 20, tpgid: 21, executableName: "zsh", command: "-zsh", startedAt }, process];
+    return { target: "%1", tmux: { getPanePid: async () => 20 }, listProcesses: async () => list, expectedToken: token };
+  }
+  it.each(["Read the startup notes.", "Read --resume other and --session-id other as words, not options.", "claude --fork-session is text here.", ""])(
+    "keeps the exact resume with one opaque prompt: %s", async prompt => {
+      const actual = input(["--permission-mode", "auto", "--settings", "/settings.json", "--resume", token, "--name", "seat@rig", prompt]);
+      expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+      expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+      expect(await verifyClaudePaneProcess({ ...actual, expectedToken: parent })).toBeNull();
+    });
+  it("keeps option-looking text after the option terminator opaque", async () => {
+    const actual = input(["--resume", token, "--", "--session-id other --fork-session"]);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+  });
+  it.each([
+    ["--resume", token, "--session-id", parent, "Read notes."],
+    ["--resume", token, "--resume", parent, "Read notes."],
+    ["--resume", token, "--fork-session", "Read notes."],
+    ["--resume", token, "Read notes.", "--session-id", parent],
+    ["--resume", token, "--unknown-option"],
+  ])("keeps conflicting identities and unrecognised options unproved: %j", async args => {
+    const actual = input(args);
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
+  it("does not infer an identity from prompt text on a launch without one", async () => {
+    const actual = input([`Read --resume ${token} as an example.`]);
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect(findExactNativeResumeProcess(await actual.listProcesses(), 20, "claude-code", token)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
+  it("does not guess prompt boundaries from flattened process text", async () => {
+    const actual = input(["--resume", token, "Read notes."], false);
+    expect(await verifyClaudePaneProcess(actual)).toBeNull();
+    expect((await observeClaudeDelivery(actual)).state).toBe("unknown");
+  });
+  it("keeps argument boundaries in the two-sample process fingerprint", async () => {
+    const first = input(["--resume", token, "--name", "seat@rig", "Read notes."]);
+    const second = input(["--resume", token, "--name", "seat@rig Read notes."]);
+    const samples = [await first.listProcesses(), await second.listProcesses()];
+    expect(samples[0]![1]!.command).toBe(samples[1]![1]!.command);
+    expect(await verifyClaudePaneProcess({ ...first, listProcesses: async () => samples.shift()! })).toBeNull();
+  });
+  it("reads the fork parent from exact process arguments for handover", async () => {
+    const actual = input(["--resume", parent, "--fork-session", "--session-id", token, "Read notes."]);
+    expect(claudeCommandForkParent((await actual.listProcesses())[1]!)).toBe(parent);
+  });
+  it("keeps a fork's own identity and parent with a prompt", async () => {
+    const actual = input(["--resume", parent, "--fork-session", "--session-id", token, "Read --resume other as text."]);
+    expect((await verifyClaudePaneProcess(actual))?.process.pid).toBe(21);
+    expect((await observeClaudeDelivery(actual)).state).toBe("verified");
+  });
+});

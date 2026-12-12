@@ -1625,7 +1625,7 @@ export class SeatHandoverService {
       // older than the process, or a Claude that writes none) leaves the launch's conversation as the
       // record, said as unconfirmed, never a refusal. The fork parent its launch named comes from the proven argv either
       // way: only the session file is unread (#3246 review).
-      const launched = claudeCommandForkParent(native.process.command ?? "");
+      const launched = claudeCommandForkParent(native.process);
       const launchParent = launched ? { launchForkParent: launched } : {};
       if (!current) return { ok: true, currentUnread: true, ...launchParent };
       // #3218 item 1: a successor still on its launch's conversation is classified too (a fork parent may have run
@@ -1637,7 +1637,7 @@ export class SeatHandoverService {
       }
       // #3044 2nd review (B2): the conversation a fork launch forked from, as the proven process's own argv names it
       // (`--resume <parent> --fork-session`): the same value the launch used, whatever the seat's rows say now.
-      const forked = claudeCommandForkParent(native.process.command ?? "");
+      const forked = claudeCommandForkParent(native.process);
       return { ok: true, currentToken: current, ...(forked ? { launchForkParent: forked } : {}) };
     } catch (err) {
       return { ok: false, message: `Could not inspect pane "${attempt.pane}": ${err instanceof Error ? err.message : String(err)}` };

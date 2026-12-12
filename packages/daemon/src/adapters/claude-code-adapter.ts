@@ -1131,7 +1131,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (!options.positiveConflictOnly) return "another";
       // Fresh readiness keeps unidentified Claude processes unknown; strict resume callers above
       // retain their existing rule. Reuse the exact argv parser, not a best-effort token search.
-      const named = claudeCommandSessionToken(native.process.command);
+      const named = claudeCommandSessionToken(native.process);
       return named !== null && named !== launch.token ? "another" : "unknown";
     }
     if (await observeCodexPaneProcess(observation)) {

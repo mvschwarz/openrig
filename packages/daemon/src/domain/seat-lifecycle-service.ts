@@ -1252,7 +1252,7 @@ export class SeatLifecycleService {
       const sidecar = this.transcripts.readSidecar(session.session_name);
       if (!sidecar.ok) return { detail: "Claude's status sidecar for this session isn't available, so its transcript isn't known." };
       const recorded = sidecar.data.session_id ?? null;
-      const own = claudeCommandSessionToken(process.command);
+      const own = claudeCommandSessionToken(process);
       // A resumed Claude can rotate to a new session id; the registry's recorded rotation from the
       // launched id to the sidecar's joins them too.
       const rotated = this.db.prepare("SELECT 1 FROM sessions WHERE id = ? AND resume_token = ? AND resume_rotated_from = ?")

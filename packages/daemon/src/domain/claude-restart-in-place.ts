@@ -1251,7 +1251,7 @@ export function reconstructedLauncher(found: { launcher: string | null; file?: s
  *  process, at or beneath it, and naming the conversation. */
 function paneForegroundHolds(rows: NativeProcessRow[], panePid: number, row: NativeProcessRow, token: string): boolean {
   const root = rows.find((candidate) => candidate.pid === panePid);
-  if (!root?.tpgid || root.tpgid <= 0 || row.pgid !== root.tpgid || claudeCommandSessionToken(row.command) !== token) return false;
+  if (!root?.tpgid || root.tpgid <= 0 || row.pgid !== root.tpgid || claudeCommandSessionToken(row) !== token) return false;
   const byPid = new Map(rows.map((candidate) => [candidate.pid, candidate]));
   for (let at: NativeProcessRow | undefined = row, hops = 0; at && hops <= rows.length; at = byPid.get(at.ppid), hops++) {
     if (at.pid === panePid) return true;

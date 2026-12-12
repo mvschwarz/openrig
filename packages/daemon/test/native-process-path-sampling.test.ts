@@ -18,7 +18,7 @@ beforeEach(() => { vi.resetAllMocks(); });
 afterEach(() => { restoreProc(); Object.defineProperty(process, "platform", platform); });
 describe.each(Object.entries(SOURCES))("from %s", (source, serve) => {
   afterEach(() => { if (source === "/proc") expect(execute).not.toHaveBeenCalled(); });
-  it("batches only unresolved version-named Claude candidates; healthy seats need no extra subprocess", async () => {
+  it("batches executable-path reads only for unresolved version-named Claude candidates", async () => {
     const healthy = [row(10, "zsh", "-zsh"), row(11, "claude", "claude"), row(12, "codex", "codex"), row(13, "2.1.289", "/x/.local/share/claude/versions/2.1.289"), row(14, "2.1.289", "unrelated")];
     serve(healthy);
     expect(await listNativeProcesses()).toHaveLength(5);
@@ -37,7 +37,7 @@ describe.each(Object.entries(SOURCES))("from %s", (source, serve) => {
     serve([row(10, "zsh", "-zsh"), row(30, "claude", `${installed} --resume token`), row(31, "claude", "claude --resume token"),
       { ...row(32, "claude", `${installed} --resume other`), pgid: 99 }, row(33, "claude", "ugrep -G --hidden")]);
     paths.mockResolvedValue(new Map([[30, installed]]));
-    // Today's lister, which every other caller uses: no read, so no subprocess on macOS for healthy native seats.
+    // The ordinary lister needs no executable-path read for this already identified native binary.
     expect((await listNativeProcesses()).find(r => r.pid === 30)?.executablePath).toBeUndefined();
     expect(paths).not.toHaveBeenCalled();
     const rows = await listNativeProcesses({ claudeLaunchPaths: true });
