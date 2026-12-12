@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { parse, YAMLParseError } from "yaml";
 import type { SettingsStore } from "../user-settings/settings-store.js";
 import { NODE_FILE_PRECEDENCE } from "../scope/node-file.js";
-import { readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
+import { inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, readCatalogAliasReport, rigFromSession, selectCatalogProject, workspaceAliases, yamlObject, ProjectReadError, type IgnoredAlias } from "./project-catalog.js";
 
 /** `aliases` are the former ids the project declares in its project.yaml; rows tagged with one are still this project's.
  *  `aliasWarnings` name the ones it declares that can't apply, and why (#3261). */
@@ -47,6 +47,12 @@ export function workSource(root: string, dir: string, validate = true): string {
   }
   return source;
 }
+/** A project's missions root: its project.yaml `missions.root`, inside the project, else `missions`. */
+function declaredMissionsRoot(root: string, value: Record<string, any>): string {
+  const missions = value.missions?.root ?? "missions";
+  if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
+  return path.resolve(root, missions);
+}
 function projectEntry(id: string, root: string, aliases: string[] = [], aliasWarnings: string[] = [], onError?: (err: unknown) => void): ProjectRead {
   let p: ProjectRead = { id, root, name: id, sourcePath: null, missionsRoot: path.join(root, "missions"), aliases, ...(aliasWarnings.length ? { aliasWarnings } : {}) };
   try {
@@ -56,9 +62,7 @@ function projectEntry(id: string, root: string, aliases: string[] = [], aliasWar
     const declared = value.id ?? value.metadata?.id;
     if (declared && declared !== id) throw new ProjectReadError("project_identity_conflict", `Catalog ${id} conflicts with project identity ${declared}`);
     p.name = typeof value.metadata?.name === "string" ? value.metadata.name : id;
-    const missions = value.missions?.root ?? "missions";
-    if (typeof missions !== "string" || path.isAbsolute(missions) || missions.split(/[\\/]/).includes("..")) throw new ProjectReadError("missions_root_escape", "Invalid project missions.root");
-    p.missionsRoot = path.resolve(p.root, missions);
+    p.missionsRoot = declaredMissionsRoot(p.root, value);
     p.sourcePath = workSource(p.root, p.root);
     if (fs.existsSync(p.missionsRoot)) insideProject(p.root, p.missionsRoot);
   } catch (err) { p.error = (err as Error).message; onError?.(err); }
@@ -105,6 +109,64 @@ export function catalogMissionsRoots(catalogPath: string): CatalogMissionsRoots 
     else if (!holdsNoScopes(failure)) unavailable.push(project.root);
   }
   return { roots, unavailable };
+}
+/** Whether a path lies inside a real root once resolved, also when it doesn't exist yet: its nearest present ancestor is
+ *  resolved and the rest of the path is kept, the way a grant on it would be read. Only a part that isn't there at all is
+ *  walked past; a link that doesn't resolve, or any other lookup error, isn't inside. */
+function resolvesInside(realRoot: string, target: string): boolean {
+  let present = path.resolve(target);
+  const rest: string[] = [];
+  for (;;) {
+    try { fs.lstatSync(present); break; }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      const parent = path.dirname(present);
+      if (parent === present) return false;
+      rest.unshift(path.basename(present));
+      present = parent;
+    }
+  }
+  let real: string;
+  try { real = fs.realpathSync(present); } catch { return false; }
+  const rel = path.relative(realRoot, path.join(real, ...rest));
+  return !(path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`));
+}
+/** The missions root of the project a seat works on, chosen as `rig whoami` chooses its work project: the catalog's only
+ *  project, else the one that claims the seat's rig, else the deepest one whose root holds its working directory, else the
+ *  only one no rig claims. An uncatalogued workspace is its own single project. It's returned as the catalog (or the
+ *  workspace setting) names it, so a reader can grant that spelling and the real one; it must resolve inside the project's
+ *  real root, created or not. Null when no single project is chosen, that project can't be read, or its missions root
+ *  resolves outside it: then a seat is granted no project's missions. */
+export function seatMissionsRoot(input: { workspaceRoot: string; catalogPath?: string | null; session: string; cwd: string }): string | null {
+  const catalog = input.catalogPath || path.join(input.workspaceRoot, "workspace.yaml");
+  let project: { id: string; root: string } | null;
+  try {
+    try { project = selectCatalogProject(catalog); }
+    catch (err) {
+      if (!(err instanceof ProjectReadError) || err.code !== "project_required") return null;
+      project = inferCatalogProject(catalog, err, { rigName: rigFromSession(input.session), cwd: input.cwd }, []);
+    }
+    let named: string;
+    if (project) {
+      // The chosen project as its catalog entry names it; selection returns the real root.
+      const entry = readProjectCatalog(catalog)?.find((e) => e.id === project!.id);
+      if (!entry) return null;
+      named = path.resolve(path.dirname(catalog), entry.root);
+    } else {
+      named = path.resolve(input.workspaceRoot);
+      const manifest = path.join(named, "project.yaml");
+      const value = fs.existsSync(manifest) ? yamlObject(manifest) : {};
+      project = { id: value.id ?? value.metadata?.id ?? "workspace", root: named };
+    }
+    // Only its identity and missions root are needed here, not a readable work source at its root.
+    const real = fs.realpathSync(named);
+    const manifest = path.join(real, "project.yaml");
+    const value = fs.existsSync(manifest) ? yamlObject(insideProject(real, manifest)) : {};
+    const declared = value.id ?? value.metadata?.id;
+    if (declared && declared !== project.id) return null;
+    const missionsRoot = declaredMissionsRoot(named, value);
+    return resolvesInside(real, missionsRoot) ? missionsRoot : null;
+  } catch { return null; }
 }
 export function listProjects(c: Pick<ReadContext, "get">): { catalogPath: string; projects: ProjectRead[] } {
   const { workspace, catalog } = projectCatalogPaths(c);
