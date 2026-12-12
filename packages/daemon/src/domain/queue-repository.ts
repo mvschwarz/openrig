@@ -1,4 +1,4 @@
-import { registerAnswerQuestion, checkAnswerQuestionRetry, type AnswerConversation } from "./queue-answer-conversation.js";
+import { registerAnswerQuestion, checkAnswerQuestionRetry, type AnswerConversation, type AnswerConversationCaller, type AnswerConversationFollowUp } from "./queue-answer-conversation.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
@@ -4607,6 +4607,39 @@ export class QueueRepository {
     this.notifyCommitted(followUpEvents);
     this.notifyLateAnswer(staged);
     return this.lateAnswerStatus(item);
+  }
+
+  /** One durable stop contains every eligible member's recovery intent before any subscriber or transport sees it. */
+  stopAnswerConversation(key: string, owner: AnswerConversationCaller, recipient?: string): AnswerConversationFollowUp[] {
+    const result = this.db.transaction(() => {
+      const conversation = this.db.prepare("SELECT 1 FROM queue_answer_conversations WHERE conversation_key = ? AND principal = ? AND caller = ?")
+        .get(key, owner.principal, owner.caller);
+      if (!conversation) throw new QueueRepositoryError("qitem_not_found", "No answer conversation for this caller.");
+      const remaining = this.db.prepare<[string], LateAnswerRecord>(`SELECT l.* FROM queue_answer_questions q
+        JOIN queue_late_answers l ON l.question_id = q.question_id
+        WHERE q.conversation_key = ? AND q.confirmed_answer_id IS NULL AND q.confirmed_attention_id IS NULL ORDER BY q.position`).all(key);
+      const eligible = remaining.filter(late => late.principal === owner.principal
+        && this.getById(late.question_id)?.sourceSession === owner.caller);
+      if (recipient !== undefined && eligible.some(late => late.recipient !== recipient)) {
+        throw new QueueRepositoryError("answer_conversation_refused", "The recipient must match each opted-in question.");
+      }
+      this.db.prepare("UPDATE queue_answer_conversations SET stopped = 1 WHERE conversation_key = ?").run(key);
+      const events: PersistedEvent[] = [];
+      const staged: Array<ReturnType<QueueRepository["stageLateAnswer"]>> = [];
+      const followUps: AnswerConversationFollowUp[] = [];
+      for (const late of eligible) {
+        this.db.prepare("UPDATE queue_late_answers SET stopped = 1 WHERE question_id = ?").run(late.question_id);
+        const recovery = this.reconcileLateAnswer(this.getByIdOrThrow(late.question_id), { ...late, stopped: 1 }, true);
+        events.push(...recovery.followUpEvents);
+        staged.push(recovery.staged);
+        followUps.push({ qitemId: late.question_id, followUp: "recorded" });
+      }
+      events.push(this.eventBus.persistWithinTransaction({ type: "queue.answer_conversation_stopped", conversationKey: key, summary: null }));
+      return { followUps, events, staged };
+    })();
+    this.notifyCommitted(result.events);
+    for (const update of result.staged) this.notifyLateAnswer(update);
+    return result.followUps;
   }
 
   private lateAnswerFollowUp(late: LateAnswerRecord): QueueItem | null {

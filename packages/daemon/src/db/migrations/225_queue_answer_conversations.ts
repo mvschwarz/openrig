@@ -9,15 +9,21 @@ export const queueAnswerConversationsSchema: Migration = {
       conversation_id TEXT NOT NULL,
       principal TEXT NOT NULL,
       caller TEXT NOT NULL,
-      stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1))
+      stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1)),
+      next_position INTEGER NOT NULL DEFAULT 0 CHECK (next_position >= 0)
     );
     CREATE TABLE queue_answer_questions (
       question_id TEXT PRIMARY KEY REFERENCES queue_items(qitem_id) ON DELETE CASCADE,
       conversation_key TEXT NOT NULL REFERENCES queue_answer_conversations(conversation_key) ON DELETE CASCADE,
       position INTEGER NOT NULL CHECK (position >= 0),
-      offered_answer_id TEXT,
       confirmed_answer_id TEXT,
+      offered_attention_id TEXT,
+      confirmed_attention_id TEXT,
       UNIQUE (conversation_key, position)
+    );
+    CREATE TABLE queue_answer_offers (
+      answer_id TEXT PRIMARY KEY,
+      question_id TEXT NOT NULL REFERENCES queue_answer_questions(question_id) ON DELETE CASCADE
     );
   `,
 };

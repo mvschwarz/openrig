@@ -2338,14 +2338,15 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       ...worded("rig_queue_show", "Read one queue item and its transitions. For a task you handed off, this is where its answer is: the state, the closure reason and target, the notes the assignee recorded, and evidenceRef when it names an artifact (read it with rig_artifact_read). When the item was handed off, successor names the next item (on another host: its id and host); follow it with rig_queue_show. null means none was found. A revision names the work it revises in chainOfRecord. The item's sourceSession is who created it, and each transition's actorSession and identityPrincipal (with its grant) name who made that change, not necessarily you; for an external connection, viewer is you (this connection), and createdBy and each transition's actor say whether that one is you (you: null when no principal was recorded to tell). host needs the daemon's owner (the stdio server, an HTTP owner token, or unauthenticated loopback), not an ordinary scoped grant. Conversation mode records confirmations and stop/follow-up intent, and requires a writable grant.", READ_ONLY),
       inputSchema: z.object({
         qitemId: z.string().optional().describe("Read one queue item; use either qitemId or conversationId"),
-        conversationId: z.string().trim().min(1).optional().describe("Read the next unconfirmed answer from your ordered answerConversation questions, using the same authenticated local HTTP connection. An answer returns immediately, without waiting for later questions. Retry returns the same answerId until you explicitly confirm it. Other states are not final answers. Timeout, cancellation and disconnect stop this conversation and arrange all eligible opted-in unconfirmed follow-ups, including answers waiting behind the first question. Use a new conversation id for a new call."),
-        stop: z.boolean().optional().describe("With conversationId: end this call now and record eligible unheard follow-ups. May include final confirmedAnswerIds. A stopped conversation stays stopped; use a new id for a new call."),
+        conversationId: z.string().trim().min(1).optional().describe("Read the next unconfirmed answer from your ordered answerConversation questions, using the same authenticated local HTTP connection. An answer returns immediately, without waiting for later questions. Retry returns the same answerId unless the question is reopened and answered again; any previously offered id remains confirmable. Other states are not final answers. A positive wait timeout, cancellation and disconnect stop this conversation and arrange all eligible opted-in unconfirmed follow-ups, including answers waiting behind the first question. Immediate reads, attention and empty do not stop it. Use a new conversation id for a new call."),
+        stop: z.boolean().optional().describe("With conversationId: end this call now and record eligible unheard follow-ups. May include final confirmedAnswerIds and confirmedAttentionIds. A stopped conversation stays stopped; use a new id for a new call."),
         confirmedAnswerIds: z.array(z.string()).optional().describe("With conversationId only: answerIds this client confirms it received/presented. Confirm on the next call, after deduplicating by answerId. Reading alone never consumes or confirms an answer."),
+        confirmedAttentionIds: z.array(z.string()).optional().describe("With conversationId only: attentionIds for final non-answers the client acknowledges. This advances past that closed question without treating it as an answer or following a successor. Blocked questions have no attentionId."),
         waitSeconds: z.number().int().min(0).optional().describe(`Wait at most this many seconds while this item is pending or in-progress, up to the serving daemon's ${QUEUE_WAIT_MAX_SECONDS_KEY} (default ${DEFAULT_QUEUE_WAIT_MAX_SECONDS}). Omitted or 0 reads immediately. Other states return immediately; no successor is followed. At the bound, waited names a timeout, not completion.`),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
-    async ({ qitemId, host, waitSeconds, conversationId, confirmedAnswerIds, stop }, ctx) => {
+    async ({ qitemId, host, waitSeconds, conversationId, confirmedAnswerIds, confirmedAttentionIds, stop }, ctx) => {
       if (conversationId !== undefined) {
         if (qitemId !== undefined || host !== undefined || !options.requestSignal || !options.principalSource || !seatOf() || access?.readOnly) {
           const message = "Use conversationId alone on an authenticated local writable HTTP connection with a seat.";
@@ -2361,7 +2362,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const recordStop = () => stopped ??= (async () => {
           for (const delay of WAIT_STOP_RETRY_DELAYS_MS) {
             if (delay) await sleep(delay);
-            const result = await hostPost(target, `${root}/stop`, { confirmedAnswerIds: confirmedAnswerIds ?? [], ...(person ? { recipient: `${person}@external` } : {}) },
+            const result = await hostPost(target, `${root}/stop`, { confirmedAnswerIds: confirmedAnswerIds ?? [], confirmedAttentionIds: confirmedAttentionIds ?? [], ...(person ? { recipient: `${person}@external` } : {}) },
               { timeoutMs: WAIT_STOP_ATTEMPT_TIMEOUT_MS }).catch(() => undefined);
             if (result && result.status < 500) return result;
           }
@@ -2390,10 +2391,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             }
             return withStop(mapResult({ status: 200, data: { conversationId, outcome: "stopped" } }, undefined, { structured: true }));
           }
-          const response = await hostPost(target, `${root}/read`, { waitSeconds: waitSeconds ?? 0, confirmedAnswerIds: confirmedAnswerIds ?? [] }, {
+          const response = await hostPost(target, `${root}/read`, { waitSeconds: waitSeconds ?? 0, confirmedAnswerIds: confirmedAnswerIds ?? [], confirmedAttentionIds: confirmedAttentionIds ?? [] }, {
             timeoutMs: Math.min(waitSeconds ?? 0, MAX_QUEUE_WAIT_SECONDS) * 1000 + QUEUE_WAIT_REQUEST_MARGIN_MS, signal,
           });
-          if (response.status >= 400) return response.status >= 500 ? withStop(mapResult(response)) : mapResult(response);
+          if (response.status >= 400) return response.status >= 500 || structured(response.data).error === "invalid_wait_seconds"
+            ? withStop(mapResult(response)) : mapResult(response);
           const data = structured(response.data);
           if (data.conversationId !== conversationId || !["answer", "waiting", "attention", "empty", "stopped", "timeout"].includes(String(data.outcome))) {
             return withStop(errorResult("The daemon did not confirm this answer conversation.", "answer_conversation_unconfirmed", "The daemon did not confirm this answer conversation."));
@@ -2406,7 +2408,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           return data.outcome === "timeout" || data.outcome === "stopped" ? withStop(result) : result;
         } catch (error) { return withStop(caught(error)); }
       }
-      if (!qitemId || confirmedAnswerIds !== undefined || stop !== undefined) {
+      if (!qitemId || confirmedAnswerIds !== undefined || confirmedAttentionIds !== undefined || stop !== undefined) {
         return errorResult("Use qitemId, or conversationId with optional confirmedAnswerIds.", "invalid_queue_show", "Use qitemId, or conversationId with optional confirmedAnswerIds.");
       }
       let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;

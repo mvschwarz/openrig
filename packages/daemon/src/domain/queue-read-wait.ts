@@ -62,8 +62,9 @@ export function waitForQueueItem(repo: QueueRepository, bus: EventBus, qitemId: 
 }
 
 /** A conversation reads its next unconfirmed question on native queue events, without polling or consuming answers. */
-export function waitForAnswerConversation(read: () => ReturnType<import("./queue-answer-conversation.js").QueueAnswerConversation["next"]>,
+export function waitForAnswerConversation(conversation: import("./queue-answer-conversation.js").QueueAnswerConversation,
   bus: EventBus, seconds: number, signal: AbortSignal) {
+  const read = () => conversation.next();
   type Result = ReturnType<typeof read> | { conversationId: string; outcome: "timeout" };
   return new Promise<Result>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -79,7 +80,7 @@ export function waitForAnswerConversation(read: () => ReturnType<import("./queue
         resolve(result.outcome === "waiting" && seconds > 0 ? { conversationId: result.conversationId, outcome: "timeout" } : result);
       } catch (error) { cleanup(); reject(error); }
     };
-    unsubscribe = bus.subscribe(() => check());
+    unsubscribe = bus.subscribe(event => { if (conversation.acceptsEvent(event)) check(); });
     untrack = trackQueueWait(() => check(true));
     timer = setTimeout(() => check(true), seconds * 1000);
     signal.addEventListener("abort", abort, { once: true });

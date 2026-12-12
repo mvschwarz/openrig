@@ -613,6 +613,7 @@ export function queueRoutes(): Hono {
         : err.code === "reply_to_not_found" ? 400
         : err.code === "invalid_human_questions" ? 400
         : err.code === "late_answer_refused" ? 400
+        : err.code === "answer_conversation_refused" ? 400
         // OPR.0.4.6.WF3 FR-6: the frontier close-path guard — operator
         // misuse of a queue verb on a live workflow packet; structured
         // 400 with the what/why/fix message, never a 500.
@@ -2432,9 +2433,14 @@ export function queueRoutes(): Hono {
       if (!Array.isArray(confirmed) || !confirmed.every((id): id is string => typeof id === "string")) {
         return c.json({ error: "invalid_answer_confirmation" }, 400);
       }
+      const attention = "confirmedAttentionIds" in body ? body.confirmedAttentionIds : [];
+      if (!Array.isArray(attention) || !attention.every((id): id is string => typeof id === "string")) {
+        return c.json({ error: "invalid_answer_confirmation" }, 400);
+      }
       if (action === "stop") {
         const recipient = "recipient" in body && typeof body.recipient === "string" ? body.recipient : undefined;
         conversation.confirm(confirmed);
+        conversation.confirmAttention(attention);
         return c.json({ followUps: conversation.stop(recipient) });
       }
       const seconds = "waitSeconds" in body ? body.waitSeconds : 0;
@@ -2445,7 +2451,8 @@ export function queueRoutes(): Hono {
         return c.json({ error: "invalid_wait_seconds", message: `waitSeconds must be an integer from 0 to ${ceiling}` }, 400);
       }
       conversation.confirm(confirmed);
-      const result = await waitForAnswerConversation(() => conversation.next(), getEventBus(c), seconds, c.req.raw.signal);
+      conversation.confirmAttention(attention);
+      const result = await waitForAnswerConversation(conversation, getEventBus(c), seconds, c.req.raw.signal);
       if (seconds > 0) exemptSlowOpRequest(c);
       return c.json(result);
     } catch (error) { return errorResponse(c, error); }

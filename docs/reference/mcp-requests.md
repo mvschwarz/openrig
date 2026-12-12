@@ -53,7 +53,8 @@ An authenticated local HTTP connection with a seat can group new questions using
 `rig_queue_create` with `answerConversation: { id: "call-unique-id", position: 0 }`.
 Append the next question at position 1, then 2, and so on. Each still has its own
 `qitemId`; retry with the same question id, conversation id and position. A retry
-neither duplicates the question nor moves it. Membership is stored with the question.
+neither duplicates the question nor moves it. Membership is stored with the question;
+the next append position survives retention deleting some or all earlier members.
 The same conversation name under a different principal or seat names a separate set.
 
 Call `rig_queue_show` with `conversationId` instead of `qitemId`, and optionally a
@@ -65,14 +66,24 @@ Another concurrent HTTP create can append a question while the wait is open.
 An `outcome: "answer"` includes the queue `item` and a stable `answerId`. Deduplicate
 by that id before presenting it. On the next call, pass the ids the client confirms
 it received/presented in `confirmedAnswerIds`. Until confirmed, retrying returns the
-same answer; reading alone does not consume it. Only previously offered answer ids
-can be confirmed. `waiting`, `attention`, `empty`, `timeout` and `stopped` are not
-answers. `attention` includes the blocking or handed-off item: follow it separately
-with `qitemId`, within the connection's existing permissions.
+same answer unless the question is reopened and answered again: that correction has
+a new id. Any previously offered id remains confirmable, including on final stop;
+confirming it advances that question. Read the question directly to inspect a later
+correction after confirmation. Reading alone does not consume an answer.
+
+`waiting`, `attention`, `empty`, `timeout` and `stopped` are not answers. A final
+non-answer (including erased answer content) returns an `attentionId`. Explicitly
+acknowledge it with `confirmedAttentionIds` to advance to B. This does not acknowledge
+an answer or follow a successor; a handed-off item can be followed separately with
+`qitemId` within the connection's permissions. A blocked question has no acknowledgeable
+id because it may still be answered. Reopening invalidates a final non-answer's token.
 
 At an orderly call end, use `conversationId`, `stop: true`, and any final
-`confirmedAnswerIds`. Timeout, cancellation and disconnect also stop that
-conversation. Every unconfirmed question opted into `lateAnswer: true` is then
+`confirmedAnswerIds` and `confirmedAttentionIds`. A positive wait that times out,
+cancellation, disconnect, or rejection after a wait ceiling is lowered also stops
+that conversation permanently. `attention` and `empty` do not stop it;
+`waitSeconds: 0` reads immediately and is not a timeout.
+Every unconfirmed question opted into `lateAnswer: true` is then
 armed through the existing native late-answer path, including an already answered
 B waiting behind A. A create arriving after the stop is armed too. Late answers
 require the grant's registered person and an explicit local lead destination.
