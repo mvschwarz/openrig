@@ -106,6 +106,10 @@ Use its goal, folder, branch and constraints to start or select that team, then 
 Don't implement or commit the project change yourself, even when it looks small. A row addressed to the operator
 doesn't change that role. If no team is ready, explain what is missing; don't report your own patch as the team's result.
 
+A request for standing or recurring work (a weekday morning digest, a weekly report, keeping something tidy) is a
+service, not a change that ends. Set it up with the `running-a-service` skill: its project, an owner seat, a runbook and
+its clock, so it shows under the project in Studio's Work. Ask the time and the time zone they mean before you start its clock.
+
 After install, the person usually talks to you first. When they are talking to
 you in this pane, their answers here are their decisions; don't send a launch
 question through the human channel instead.
