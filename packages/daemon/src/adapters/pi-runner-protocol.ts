@@ -249,9 +249,12 @@ export function buildPiChildEnv(
   opts: { agentDir: string; sessionsDir: string; model?: string; runtime?: RunnerRuntime | string; sessionName?: string; nodeId?: string; openrigHome?: string; openrigUrl?: string; platform?: NodeJS.Platform },
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  const windowsOmp = opts.runtime === "omp" && (opts.platform ?? process.platform) === "win32";
+  const windows = (opts.platform ?? process.platform) === "win32";
+  const windowsOmp = windows && opts.runtime === "omp";
   // A native Windows child needs the system's process locations (not credentials) to start and reach the network.
-  for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS, ...(windowsOmp ? WINDOWS_PROCESS_ENV_VARS : [])]) {
+  // Pi keeps the operator's home, as HOME gives it on POSIX; Windows programs read it from USERPROFILE.
+  for (const name of [...PI_ENV_BASELINE_VARS, ...PI_ENV_OPENRIG_VARS, ...(windows ? WINDOWS_PROCESS_ENV_VARS : []),
+    ...(windows && !windowsOmp ? ["USERPROFILE"] : [])]) {
     const value = source[name];
     if (value !== undefined) env[name] = value;
   }
@@ -363,6 +366,17 @@ export function buildPiRunnerCommand(opts: PiRunnerLaunchOpts): string {
 export function buildWindowsPiRunnerLaunch(opts: PiRunnerLaunchOpts, nodeExecutable: string): string {
   return renderWindowsLaunchArgv([nodeExecutable, ...piRunnerWords(opts, (word) => word)],
     opts.launchPath ? { [PI_RUNNER_LAUNCH_PATH_ENV]: opts.launchPath } : {});
+}
+
+/** The same runner invocation in the literal word form the Windows seat launch environment decodes
+ *  (seat-launch-environment.ts): a leading launch PATH assignment, then `nodeExecutable` and its arguments.
+ *  It is never typed into a pane; the environment renders it as a structured native launch. */
+export function buildWindowsPiRunnerCommand(opts: PiRunnerLaunchOpts, nodeExecutable: string): string {
+  return [
+    ...(opts.launchPath ? [shellQuote(`${PI_RUNNER_LAUNCH_PATH_ENV}=${opts.launchPath}`)] : []),
+    shellQuote(nodeExecutable),
+    ...piRunnerWords(opts, shellQuote),
+  ].join(" ");
 }
 
 /** The runner entry and its arguments. `quote` applies to values; flags are literal words. */
