@@ -236,6 +236,16 @@ function jsonObjectOf(text: string): Record<string, unknown> | null {
   } catch { return null; }
 }
 
+/** The id a machine that dials in resolves as itself (its /healthz selfHostId, what `rig host doctor` learns), asked over its channel
+ *  with the headers the forwarder sends, without following a redirect. Null when there's no readable answer within 5 seconds. */
+async function selfIdOverChannel(fetchVia: typeof fetch, id: string, headers: Record<string, string>, signal: AbortSignal): Promise<string | null> {
+  try {
+    const r = await fetchVia(`${reverseHostUrl(id)}/healthz`, { headers, redirect: "manual", signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
+    const self = r.ok ? jsonObjectOf(await r.text())?.selfHostId : undefined;
+    return typeof self === "string" && self !== "" ? self : null;
+  } catch { return null; }
+}
+
 export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?: () => LoadResult; reverseHub?: ReverseChannelHub | null; homeDialer?: HomeDialer | null }): Hono {
   const router = new Hono();
   const bearerToken = opts?.bearerToken ?? null;
@@ -880,11 +890,17 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       // rule that machine applies (resolvesToLocalHost), with its id as this registry knows it (the entry's id, or its recorded
       // hostId). Only another machine is onward.
       const onward = !command && typeof asked.host === "string" ? asked.host.trim() : "";
-      const itself = onward === hostId || resolvesToLocalHost(onward, entry.hostId ?? null);
-      const targetId = itself ? hostId : onward;
       // That machine as every other remote path reaches it (a dial-home machine by its projected address, pairing token and door's
       // pass), so the seat-name lookup goes the same way. Only a machine with a list here is checked.
       const via = hub.registryVia(() => loaded)();
+      let itself = onward === hostId || resolvesToLocalHost(onward, entry.hostId ?? null);
+      // Pairing doesn't record that machine's own id here, so a name no entry here answers to may still be it. That machine says
+      // which id it resolves as itself (its /healthz selfHostId), asked over its channel only when its list could apply. An answer
+      // that can't be read leaves the name onward, as before.
+      if (!itself && via.ok && entry.typing_off?.length && !resolveHost(via.registry, onward).ok) {
+        itself = await selfIdOverChannel(hub.fetchVia(undefined), entry.id, headers, c.req.raw.signal) === onward;
+      }
+      const targetId = itself ? hostId : onward;
       const resolved = via.ok ? resolveHost(via.registry, targetId) : null;
       const relayed = resolved?.ok && resolved.host.transport === "http" && resolved.host.typing_off?.length ? resolved.host : null;
       const deps = { fetchImpl: hub.fetchVia(undefined) };

@@ -16,6 +16,9 @@ const prevHome = process.env.OPENRIG_HOME;
 let seen: Array<{ method: string; path: string; body?: string }> = [];
 // How that machine answers a broadcast: its usual JSON, or an answer this relay can't read.
 let broadcastReply: "json" | "text" | "empty" | "refused" = "json";
+// The id each machine resolves as itself, as its /healthz says it (none: a health answer without one); and every machine asked.
+let selfIds: Record<string, string | undefined> = {};
+let healthAsked: string[] = [];
 
 // That machine's seats, as its own seat status answers for each name. The lead desk's seat is also known by its attached terminal's name.
 const LEAD = { current_occupant: "desk-term", rig_name: "team", logical_id: "lead.desk" };
@@ -25,8 +28,8 @@ const SEATS: Record<string, typeof LEAD> = {
   "worker-a@team": { current_occupant: "worker-a@team", rig_name: "team", logical_id: "worker.a" },
 };
 
-/** That machine, on the far end of its channel: answers seat status for the names above, records everything else it's sent, and
- *  answers a broadcast for the seats it was asked to reach. */
+/** That machine, on the far end of its channel: answers seat status for the names above and its health with its own id, records
+ *  everything else it's sent, and answers a broadcast for the seats it was asked to reach. */
 function machine(hub: ReverseChannelHub, id: string): HomeChannel {
   let channel!: HomeChannel;
   const answer = (frameId: string, status: number, body: unknown, raw?: string) => queueMicrotask(() => channel.onFrame(JSON.stringify(
@@ -39,6 +42,11 @@ function machine(hub: ReverseChannelHub, id: string): HomeChannel {
       if (f.path.startsWith("/api/seat/status/")) {
         const seat = SEATS[decodeURIComponent(f.path.slice("/api/seat/status/".length))];
         answer(f.id, seat ? 200 : 404, seat ?? { error: "seat_not_found" });
+        return;
+      }
+      if (f.path === "/healthz") {
+        healthAsked.push(id);
+        answer(f.id, 200, { status: "ok", ...(selfIds[id] ? { selfHostId: selfIds[id] } : {}) });
         return;
       }
       seen.push({ method: f.method, path: f.path, ...(f.body !== undefined ? { body: f.body } : {}) });
@@ -80,6 +88,8 @@ afterAll(() => { rmSync(home, { recursive: true, force: true }); if (prevHome ==
 beforeEach(() => {
   seen = [];
   broadcastReply = "json";
+  selfIds = { mini: "mini-self", office: "office-self" };
+  healthAsked = [];
   registry(["lead-desk@team"]);
   const hub = new ReverseChannelHub();
   machine(hub, "mini");
@@ -196,11 +206,38 @@ describe("typing_off through the forwarder a dial-home machine is reached by", (
     expect(forwarded("/api/transport/broadcast")).toEqual([]);
     expect((await post("/api/transport/send", { session: "worker-a@team", text: "x", host: "local" })).status).toBe(200);
     expect(forwarded("/api/transport/send")).toHaveLength(1);
-    // Without a recorded self id, only the entry's own id, "local" and empty mean that machine.
+    // Without a recorded self id (pairing doesn't record one), that machine's own answer says which id it resolves as itself.
     registry(["lead-desk@team"]);
     seen = [];
     expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini" })).status).toBe(403);
+    const bySelf = await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini-self" });
+    expect(bySelf.status).toBe(403);
+    expect(await bySelf.json()).toMatchObject({ host: "mini", session: "lead-desk@team", error: "protected_target" });
+    expect((await post("/api/transport/broadcast", { rig: "team", text: "hi", host: "mini-self" })).status).toBe(403);
+    expect(seen.filter((s) => s.path.startsWith("/api/transport/"))).toEqual([]);
+  });
+
+  // That machine is asked for its own id only for a name no entry here answers to, and only when this entry has a list. An answer
+  // without an id leaves the name onward, as before.
+  it("that machine's own id is asked over its channel only when its list could apply; an answer without one refuses nothing", async () => {
+    registry(["lead-desk@team"], ["worker-a@team"]);
+    for (const host of ["local", "", "mini", "office"]) await post("/api/transport/send", { session: "lead-desk@team", text: "x", host });
+    expect(healthAsked).toEqual([]);
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "elsewhere" })).status).toBe(200);
+    expect(healthAsked).toEqual(["mini"]);
+    // A seat not on the list, named through that machine's own id, still gets the send.
+    expect((await post("/api/transport/send", { session: "worker-a@team", text: "x", host: "mini-self" })).status).toBe(200);
+    // No list: nothing to check, nothing asked.
+    registry();
+    healthAsked = [];
     expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini-self" })).status).toBe(200);
+    expect(healthAsked).toEqual([]);
+    // A machine whose health answer carries no id: the name goes on as sent.
+    registry(["lead-desk@team"]);
+    selfIds = {};
+    expect((await post("/api/transport/send", { session: "lead-desk@team", text: "x", host: "mini-self" })).status).toBe(200);
+    expect(healthAsked).toEqual(["mini"]);
+    expect(forwarded("/api/transport/send").map((s) => JSON.parse(s.body!).host)).toEqual(["office", "elsewhere", "mini-self", "mini-self", "mini-self"]);
   });
 
   it("a broadcast target is read as that machine's route reads it: sessions null, an object or empty is no list", async () => {
