@@ -147,6 +147,9 @@ describe("automatic new-team Auto availability", () => {
         args: ["--permission-mode", "auto", "--model", "sonnet", "--settings", JSON.stringify({ custom: "kept", permissions: { allow: ["Read(/old-restore)"] } })],
       });
       expect(result.ok).toBe(true); if (!result.ok) return;
+      expect(result.command).toContain("'--permission-mode' 'acceptEdits'");
+      expect(result.command).not.toContain("'auto'");
+      expect(result.command).toContain("'--model' 'sonnet'");
       // Execute the exact built command from a different directory; the stand-in only reports its own argv/env/cwd.
       const sent = JSON.parse(execFileSync("/bin/sh", ["-c", result.command], { cwd: stateDir, encoding: "utf8" }));
       expect(sent.cwd).toBe(cwd);
