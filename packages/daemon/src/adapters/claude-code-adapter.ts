@@ -1,12 +1,13 @@
 import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
-import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, withAllowedRules } from "../domain/claude-continuation-launch.js";
+import { compactionPacketLaunchEnv, managedRestoreReadRules, sideloadOffSkillReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs } from "../domain/claude-mcp.js";
+import { CLAUDE_PLUGIN_DIRS_ENV, claudeSideloadEnabled, claudeSideloadPolicyFile } from "../domain/claude-core-plugin-env.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -122,10 +123,22 @@ function claudeSideloadRefusalLine(paneContent: string): string | null {
 /** Whether a plain capture may hold a refusal, even one wrapped mid-word; only then is a joined capture read. */
 const mayShowSideloadRefusal = (paneContent: string): boolean => paneContent.replace(/\n/g, "").includes("disableSideloadFlags");
 
-function claudeSideloadRefusalReason(line: string): string {
+function claudeSideloadRefusalReason(line: string, policyFile: string | undefined, sideload: boolean | undefined): string {
   return `the pane shows Claude Code's refusal (${line}). If that line is from this launch, Claude Code's managed settings turn on `
     + "disableSideloadFlags, which rejects the plugin folders (CLAUDE_CODE_PLUGIN_DIRS) and launch flags OpenRig uses to load "
-    + "this seat's skills and plugins, so this seat can't start while that setting applies.";
+    + "this seat's skills and plugins, so this seat can't start while that setting applies."
+    + (policyFile ? ` ${claudeSideloadSuggestion(policyFile, sideload)}` : "");
+}
+
+/** #3245: only with the policy file as evidence (claudeSideloadPolicyFile), what a person can choose; nothing is changed. */
+function claudeSideloadSuggestion(policyFile: string, sideload: boolean | undefined): string {
+  // As the launch applied it; a readiness check given no launch's value reads the setting as it is now.
+  return sideload ?? claudeSideloadEnabled()
+    ? `${policyFile} sets disableSideloadFlags. To start Claude seats under it, run \`rig config set launch.claude_sideload false\` `
+      + "and relaunch: seats then start without OpenRig's plugin folders, get their skills as a list to read, and each launch "
+      + "names what they don't get (such as openrig-core's refocus and compaction-restore hooks)."
+    : `${policyFile} sets disableSideloadFlags, and launch.claude_sideload is already off, so OpenRig passed no plugin folders: `
+      + "the refused variable or flag came from this seat's terminal environment or its launch command.";
 }
 
 /** #3746: the wrapped classic launch's refusal when `claude` in the pane's shell is a function or alias, from the last lines
@@ -169,6 +182,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private sleep: (ms: number) => Promise<void>;
   private stateDir: string | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
+  private sideloadOffReads: ((nodeId: string) => { files: string[]; trees: string[] }) | null;
   private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
   private remoteControlLaunch: ((nodeId: string) => boolean | null) | null;
   private launchTelemetry?: ClaudeLaunchTelemetry;
@@ -199,6 +213,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     stateDir?: string;
     /** The compaction settings the restore reads from, so the launch grants those files too. */
     restoreReadPolicy?: () => RestoreReadPolicy | null;
+    /** #3245: what a seat with launch.claude_sideload off reads by path, granted with the restore reads. */
+    sideloadOffReads?: (nodeId: string) => { files: string[]; trees: string[] };
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
      *  launch; absent, no launch adds it. */
     hookBridgeLaunch?: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>;
@@ -235,6 +251,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.stateDir = deps.stateDir ?? null;
     this.restoreReadPolicy = deps.restoreReadPolicy ?? null;
+    this.sideloadOffReads = deps.sideloadOffReads ?? null;
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
     this.remoteControlLaunch = deps.remoteControlLaunch ?? null;
     this.launchTelemetry = deps.launchTelemetry;
@@ -513,6 +530,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           ...(binding.claudeLaunch?.configDir !== undefined ? { continuationConfigDir: binding.claudeLaunch.configDir } : {}),
           ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}),
           session: binding.tmuxSession, pane: binding.tmuxPane, generation: binding.launchGeneration,
+          ...(binding.claudeSideload !== undefined ? { claudeSideload: binding.claudeSideload } : {}),
           ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome, accountToken: binding.accountHome === null ? binding.accountToken : binding.accountToken ?? null } : {}),
           ...(opts.forkSource && binding.claudeForkFrom ? { claudeForkFrom: binding.claudeForkFrom } : {}),
           ...(binding.runtimeSwitchFrom ? { runtimeSwitch: { fromRuntime: binding.runtimeSwitchFrom.runtime, session: binding.runtimeSwitchFrom.session,
@@ -597,9 +615,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       paneSession: binding.tmuxSession!, onStatusLineDecision: decision => { statusLineDecision = decision; },
       configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
       executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
+      ...(binding.claudeSideload === false ? { claudeSideload: false } : {}),
     }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
     const restoreContext = (nativeSessionId: string) => ({
       openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...restorePolicy, userHome,
+      ...(binding.claudeSideload === false && this.sideloadOffReads ? { skillReads: this.sideloadOffReads(binding.nodeId) } : {}),
     });
     const remoteControl = this.remoteControlLaunch?.(binding.nodeId) ?? null;
     // A runtime switch's successor also gets its own switch steps (binding.runtimeSwitchAllow), whatever its permission mode.
@@ -772,7 +792,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null | undefined = this.launchTelemetry && binding.cwd ? null : undefined;
     const decisionResult = () => statusLineDecision === undefined ? {} : { statusLineDecision };
     const settingsSeat = { openrigHome: this.stateDir, session: binding.tmuxSession };
-    let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
+    // #3245: with launch.claude_sideload off the relaunch reads its skills by path; the kept arguments may predate that.
+    const skillRules = binding.claudeSideload === false && this.sideloadOffReads ? sideloadOffSkillReadRules(this.sideloadOffReads(binding.nodeId)) : [];
+    let composed: string[] = [...withAllowedRules(opts.args, skillRules), "--resume", opts.resumeToken];
     const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
     // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
@@ -780,7 +802,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (this.launchTelemetry && binding.cwd) {
       composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: binding.tmuxSession,
         paneSession: binding.tmuxSession, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
-        warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
+        warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; },
+        ...(binding.claudeSideload === false ? { claudeSideload: false } : {}) });
     }
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     if (binding.permissionMode !== undefined) {
@@ -789,7 +812,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const managed = await this.claudeManagedLaunch.prepare({ nodeId: binding.nodeId, cwd: binding.cwd, executable: opts.executable,
           ...(opts.configDir !== undefined ? { continuationConfigDir: opts.configDir } : {}),
           ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}),
-          session: binding.tmuxSession, pane: binding.tmuxPane, generation: binding.launchGeneration }, binding.permissionMode);
+          session: binding.tmuxSession, pane: binding.tmuxPane, generation: binding.launchGeneration,
+          ...(binding.claudeSideload !== undefined ? { claudeSideload: binding.claudeSideload } : {}) }, binding.permissionMode);
         warnings.push(...managed.warnings);
         const command = managed.command(nativeArgs, { ...claudeResumeLaunchEnv(opts.resumeToken), ...packetEnv });
         return { ok: true, command, core: command, posix: false, warnings, ...decisionResult() };
@@ -803,7 +827,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
     const configPrefix = opts.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(opts.configDir)} ` : "";
     if (opts.configDir != null && !configPrefix) warnings.push("This launch cannot privately apply the running Claude's config selector; ordinary pane selection is used.");
-    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
+    // #3245: with launch.claude_sideload off the classic relaunch drops the plugin variable the pane's shell may have (a
+    // managed launch forwards only the names it chooses). `env -u` works in any pane shell, and its exec keeps the process
+    // the shell exec'd, so Claude stays the pane's process.
+    const unsetPrefix = binding.claudeSideload === false ? `/usr/bin/env -u ${CLAUDE_PLUGIN_DIRS_ENV} ` : "";
+    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${unsetPrefix}${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
     if (!this.seatLaunchEnvironment) return { ok: true, command: core, core, posix: false, warnings, ...decisionResult() };
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     try { seatToken = this.claudeManagedLaunch?.seatTokenLaunch?.(binding.nodeId) ?? null; }
@@ -904,10 +932,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const refusal = probe.code === "returned_to_shell" && mayShowSideloadRefusal(paneContent)
       ? claudeSideloadRefusalLine((await this.tmux.capturePaneContent(paneTarget, 40, { joinWrappedLines: true })) ?? paneContent)
       : null;
-    if (refusal) return { ready: false, reason: claudeSideloadRefusalReason(refusal), code: "returned_to_shell" };
+    if (refusal) return { ready: false, reason: claudeSideloadRefusalReason(refusal, this.sideloadPolicyFile(), binding.claudeSideload), code: "returned_to_shell" };
 
     if (probe.status === "resumed") return "provedWithoutLaunch" in probe ? { ready: true, provedWithoutLaunch: true } : { ready: true };
     return { ready: false, reason: probe.detail, code: probe.code };
+  }
+
+  /** #3245: the managed settings file that sets disableSideloadFlags, read only to explain a refusal. */
+  private sideloadPolicyFile(): string | undefined {
+    return claudeSideloadPolicyFile((file) => this.fs.readFile(file));
   }
 
   /** Best-effort public seam for tmux-bound Claude sessions adopted outside the launch path. */
@@ -1357,7 +1390,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         ok: false,
         probe: probeEvidence,
         error: `Claude resume failed: ${notFound ? claudeNotFoundReason(notFound) : lookup ? claudeWrappedLookupReason(lookup)
-          : refusal ? claudeSideloadRefusalReason(refusal) : "pane returned to shell instead of entering Claude"}`,
+          : refusal ? claudeSideloadRefusalReason(refusal, this.sideloadPolicyFile(), binding.claudeSideload) : "pane returned to shell instead of entering Claude"}`,
         recovery: "retry_fresh",
       };
     }

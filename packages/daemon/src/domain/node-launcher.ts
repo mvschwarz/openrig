@@ -18,7 +18,7 @@ import { SeatIdentityStore } from "./seat-identity-store.js";
 import type { OccupantKind } from "./session-registry.js";
 import { mergeSeatEnv, seatEnvLaunchVars, type SeatEnv } from "./seat-env.js";
 import { withoutRuntimeHomes } from "./seat-runtime-home.js";
-import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
+import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, claudeSideloadEnabled, claudeSideloadRemovedEnv, seatCodexCorePluginDir, seatCorePluginDir, seatPluginEnv } from "./claude-core-plugin-env.js";
 import { durableNodeExecutable } from "./durable-node-executable.js";
 import { launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 import { retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
@@ -30,6 +30,8 @@ import type { Session, Binding } from "./types.js";
 
 export type LaunchResult =
   | { ok: true; sessionName: string; session: Session; binding: Binding; warnings?: string[];
+    /** #3245: `launch.claude_sideload` as this launch applied it, for the rest of the launch to apply the same. */
+    claudeSideload: boolean;
     /** #3253: a takeover that went ahead without the seat's requested process limit (the request stays stored). */
     processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
   | { ok: false; code: string; message: string;
@@ -80,6 +82,8 @@ interface LaunchOpts {
   /** A launch from a spec: create the member's declared working folder when it isn't there yet, before the terminal
    *  starts in it. A restore or relaunch leaves this unset, so a saved folder missing on this machine isn't recreated. */
   createCwd?: boolean;
+  /** #3245: `launch.claude_sideload` as the calling operation read it; without it the launch reads it. */
+  claudeSideload?: boolean;
 }
 
 interface NodeLauncherDeps {
@@ -246,7 +250,8 @@ export class NodeLauncher {
     // Create tmux session with OpenRig identity env vars. A duplicate is a
     // collision, never authority to kill an unmanaged same-name session.
     const specEnv = this.rigRepo.getEffectiveSeatEnv(node.id);
-    const corePluginDir = seatCorePluginDir(node, this.db, opts?.pluginPaths, this.pluginsDir);
+    const sideload = opts?.claudeSideload ?? claudeSideloadEnabled();
+    const corePluginDir = seatCorePluginDir(node, this.db, sideload, opts?.pluginPaths, this.pluginsDir);
     // #2426: a seat that loads the vendored plugin itself drops OpenRig's earlier copies of its skills before it starts.
     // A kept pane's running occupant is stopped only inside takeOverPane, so there the copies wait until it has ended.
     const retireCoreCopies = () => corePluginDir ? retireSeatCoreSkillCopiesForNode(this.db, node.id, corePluginDir) : [];
@@ -254,7 +259,7 @@ export class NodeLauncher {
     // OPR.0.7.0.13 — the seat's own skills, from storage keyed by its rig and logical seat (every launch path).
     const seatSkillDir = seatSkillPluginDirForNode(this.db, node.id);
     // OPR.0.7.0.9: the seat's own plugin folders (copies in its seat storage), after its generated plugin.
-    const additionPluginDirs = seatLaunchAdditionsForLaunch(this.db, node.id).additions?.pluginDirs ?? [];
+    const additionPluginDirs = seatLaunchAdditionsForLaunch(this.db, node.id, sideload).additions?.pluginDirs ?? [];
     const codexCorePluginDir = seatCodexCorePluginDir(node, this.db, opts?.pluginPaths, this.pluginsDir);
     const sessionCwd = opts?.cwd ?? node.cwd ?? undefined;
     // A spec's member starts in the folder it declares: one that isn't there yet is created before the terminal starts,
@@ -271,7 +276,7 @@ export class NodeLauncher {
       ...this.sessionEnv,
       ...(node.runtime ? this.runtimeSessionEnv[node.runtime] : undefined),
       // A one-off CLAUDE_CONFIG_DIR or CODEX_HOME is left out: a seat's home comes from its stored env: alone.
-      ...seatEnvLaunchVars(withPluginDirs(mergeSeatEnv(specEnv, oneOff && withoutRuntimeHomes(oneOff)), [corePluginDir, seatSkillDir, ...additionPluginDirs])),
+      ...seatEnvLaunchVars(seatPluginEnv(mergeSeatEnv(specEnv, oneOff && withoutRuntimeHomes(oneOff)), [corePluginDir, seatSkillDir, ...additionPluginDirs], node.runtime, sideload)),
       // The launch project of a seat that loads the plugin, so a Claude started elsewhere inside the seat is not taken for it.
       // For a Codex seat it is also the selection signal its plugin hooks check, beside the interpreter they run with.
       [SEAT_PROJECT_DIR_ENV]: corePluginDir || codexCorePluginDir ? sessionCwd : undefined,
@@ -284,12 +289,16 @@ export class NodeLauncher {
     if (!selectedRegistrationAllowed()) {
       return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch." };
     }
+    // #3245: a Claude seat with launch.claude_sideload off mustn't get CLAUDE_CODE_PLUGIN_DIRS from tmux's environment.
+    const removeEnv = claudeSideloadRemovedEnv(node.runtime, sideload);
+    const removedEnv = removeEnv.length ? { removeEnv } : {};
     const tmuxResult = opts?.keepPane
-      ? await this.takeOverPane(sessionName, opts.keepPane, sessionCwd, openRigEnv, node.id, node.runtime ?? null, opts.standby, opts.emptyShellRecheck)
+      ? await this.takeOverPane(sessionName, opts.keepPane, sessionCwd, openRigEnv, node.id, node.runtime ?? null, opts.standby, opts.emptyShellRecheck, removeEnv)
       // #3253: the launch mode is passed only when there is one, so a launch without it calls createSession as before.
       : opts?.processLimitsMode
-        ? await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv, { processLimitsMode: opts.processLimitsMode })
-        : await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv);
+        ? await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv, { processLimitsMode: opts.processLimitsMode, ...removedEnv })
+        : removeEnv.length ? await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv, removedEnv)
+          : await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv);
     if (!tmuxResult.ok) {
       return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
@@ -437,6 +446,7 @@ export class NodeLauncher {
       sessionName,
       session: session!,
       binding: binding!,
+      claudeSideload: sideload,
       warnings: launchWarnings.length > 0 ? launchWarnings : undefined,
       ...(tmuxResult.ok && "processLimits" in tmuxResult && tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
     };
@@ -446,7 +456,7 @@ export class NodeLauncher {
    *  scrollback; #3901: a Claude Code or Codex occupant exits through its own shutdown first), then a shell starts in it
    *  with this launch's environment, for the runtime to launch into. Nothing is touched when the pane isn't in the session. */
   private async takeOverPane(sessionName: string, pane: string, cwd: string | undefined, env: Record<string, string>, nodeId: string,
-    runtime: string | null, standby?: import("./seat-standby.js").StandbyStop, emptyShellRecheck?: boolean):
+    runtime: string | null, standby?: import("./seat-standby.js").StandbyStop, emptyShellRecheck?: boolean, removeEnv: readonly string[] = []):
     Promise<{ ok: true; warnings?: string[]; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
       | { ok: false; code: string; message: string; retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
         warnings?: string[] }> {
@@ -490,7 +500,8 @@ export class NodeLauncher {
     // leaves the session as it was.
     const folderWarning = seatFolderEnvWarning(sessionName, await recordSeatFolderEnvInSession(this.tmuxAdapter, sessionName, env));
     shell ??= (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
-    const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery" });
+    const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery",
+      ...(removeEnv.length ? { removeEnv } : {}) });
     if (!respawned.ok) {
       return { ok: false, code: "pane_not_respawned", ...(folderWarning ? { warnings: [folderWarning] } : {}),
         message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };

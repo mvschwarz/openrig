@@ -31,7 +31,7 @@ import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CommunityHarnessRuntimeAdapter } from "../src/adapters/community-harness-runtime-adapter.js";
 import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
-import { SEAT_SKILLS_BOOTSTRAP_LINE, describeSkillRouterFootprint, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { SEAT_SKILLS_BOOTSTRAP_LINE, describeSkillRouterFootprint, ensureSeatSkillPlugin, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { prepareSeatLaunchAdditions, recordConversationPrompt, systemPromptPendingNote } from "../src/domain/seat-launch-additions.js";
 import * as nodeFs from "node:fs";
@@ -1243,6 +1243,39 @@ describe("StartupOrchestrator", () => {
 
   // OPR.0.7.0.9: a seat's own launch additions, prepared in its seat storage, reach its launch binding; a peer gets
   // none. The prompt a conversation starts with is recorded, and a resume after it changed reports it pending.
+  // #3245: with launch.claude_sideload off, the skill list names openrig-core when the seat selected it. A fresh start
+  // follows its own plan, even an empty one; a restore or native resume that projects nothing reads the one saved last time.
+  // A pod-aware native resume passes isRestore false, with its token and the saved context kept.
+  describe("openrig-core's selection with launch.claude_sideload off", () => {
+    let savedHome: string | undefined, home: string;
+    beforeEach(() => {
+      savedHome = process.env["OPENRIG_HOME"];
+      home = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "sideload-off-core-"));
+      process.env["OPENRIG_HOME"] = home;
+    });
+    afterEach(() => {
+      if (savedHome === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = savedHome;
+      nodeFs.rmSync(home, { recursive: true, force: true });
+    });
+
+    it.each([
+      ["a fresh start", { isRestore: false }, false],
+      ["a restore", { isRestore: true }, true],
+      ["a pod-aware native resume", { isRestore: false, preserveStartupContext: true, resumeToken: "conv-1", resumeType: "claude_id" }, true],
+    ] as const)("%s with an empty plan, after a launch that selected it (%j): openrig-core named %s", async (_label, overrides, named) => {
+      const core = nodePath.join(home, "plugins", "openrig-core");
+      nodeFs.mkdirSync(nodePath.join(core, ".claude-plugin"), { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(core, ".claude-plugin", "plugin.json"), "{}");
+      const seed = seedSession();
+      ensureSeatSkillPlugin(seatSkillPaths({ rigId: seed.rigId, logicalId: "impl", runtime: "claude-code" }));
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
+        .run(seed.nodeId, JSON.stringify([{ category: "plugin", effectiveId: "openrig-core", absolutePath: core }]));
+      const result = await createOrchestrator().startNode(makeInput(seed, { claudeSideload: false, ...overrides }));
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(JSON.stringify(result.warnings ?? []).includes("openrig-core isn't loaded")).toBe(named);
+    });
+  });
+
   describe("a seat's launch additions at start", () => {
     let savedHome: string | undefined;
     const temps: string[] = [];
@@ -2923,6 +2956,17 @@ describe("StartupOrchestrator", () => {
         expect(seat.typed.filter((t) => t.includes(RECAP))).toHaveLength(1);
         expect(seat.submitted.filter((t) => t.includes(RECAP))).toHaveLength(1);
         expect(row(seed.sessionId)).toEqual({ continuity: "fresh", recap: "consumed" });
+      });
+
+      it("#3245: a refused start's event keeps both the launch's launch.claude_sideload and its held recap", async () => {
+        const seed = seedSession(), seat = claudeSeat({ refuseFromCheck: 1 });
+        const first = await seat.orchestrator.startNode(makeInput(seed, { adapter: seat.adapter, startupActions: [makeIdentityAction()],
+          claudeSideload: false, predecessorRecap: { nativeId: "claude-before", runtime: "claude-code" } }));
+        expect(first).toMatchObject({ ok: false, startupStatus: "attention_required" });
+        const event = getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId);
+        expect(event).toMatchObject({ freshContextPending: true, claudeSideload: false, heldRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" } });
+        expect(seat.orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toMatchObject({ mode: "fresh", claudeSideload: false,
+          predecessorRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" } });
       });
 
       it("continues a fresh start that held no recap without typing one", async () => {

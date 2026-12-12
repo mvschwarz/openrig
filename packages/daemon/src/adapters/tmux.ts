@@ -2190,7 +2190,8 @@ export class TmuxAdapter {
       "-s", escapeTmuxCommandSeparator(tmuxSessionNameFormat(name)), ...command.map(escapeTmuxCommandSeparator)]);
   }
 
-  async createSession(name: string, cwd?: string, env?: Record<string, string>, launchOpts?: { processLimitsMode?: ProcessLimitsMode }): Promise<TmuxResult> {
+  async createSession(name: string, cwd?: string, env?: Record<string, string>,
+    launchOpts?: { processLimitsMode?: ProcessLimitsMode; removeEnv?: readonly string[] }): Promise<TmuxResult> {
     const launchEnv = env === undefined ? undefined : { ...env };
     const nodeId = readPlatformEnv(launchEnv ?? {}, "OPENRIG_NODE_ID", this.isNativeWindows ? "win32" : "linux");
     if (this.deliveryGuard && (!nodeId || !this.deliveryGuard.ownsLifecycle(nodeId))) {
@@ -2294,7 +2295,7 @@ export class TmuxAdapter {
   }
 
   private async createSessionUnchecked(name: string, cwd?: string, env?: Record<string, string>,
-    launchOpts?: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }): Promise<TmuxResult> {
+    launchOpts?: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string; removeEnv?: readonly string[] }): Promise<TmuxResult> {
     // These are the daemon's resolved capture settings, not seat overrides.
     // An empty per-session value prevents the tmux server's inherited values
     // from pinning an old policy over config.json inside a newly launched seat.
@@ -2365,7 +2366,8 @@ export class TmuxAdapter {
     // never stops for the limit: when systemd-run fails after the check passed, the pane's command exits before
     // entering the scope, and the seat starts again without the limit, with the warning (in the same pane when tmux
     // kept it, else in a new session of the same name); when the start can't be told, nothing is run again.
-    const startAgain = async (more: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }) => {
+    const startAgain = async (retry: { processLimitsMode?: ProcessLimitsMode; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string }) => {
+      const more = { ...retry, ...(launchOpts?.removeEnv ? { removeEnv: launchOpts.removeEnv } : {}) };
       const kept = await this.probeSession(name).catch(() => ({ state: "unknown" as const }));
       if (kept.state !== "present") return this.createSessionUnchecked(name, cwd, env, more);
       const replacement = notices.replacement;
@@ -2400,7 +2402,7 @@ export class TmuxAdapter {
     // and restart the fresh pane so its shell starts without it. The session
     // exists either way, so a failure here is a warning, never a failed launch.
     try {
-      if (await this.excludeParentSessionEnv(exactTarget(name), Object.keys(seatEnv), name) && !scopedCommand) {
+      if (await this.excludeParentSessionEnv(exactTarget(name), Object.keys(seatEnv), name, launchOpts?.removeEnv) && !scopedCommand) {
         if (!/^%\d+$/.test(created)) throw new Error(`new-session reported no pane id ("${created}"), so no pane was restarted`);
         const respawn = ["tmux", "respawn-pane", "-k", "-t", this.paneAddress(name, created)];
         if (cwd != null) respawn.push("-c", cwd);
@@ -2452,17 +2454,22 @@ export class TmuxAdapter {
    * values stay. Returns whether anything was marked. Throws when the global
    * environment can't be read: the caller can't tell whether the seat inherits
    * an identity, so it reports a warning (the launch still goes ahead). */
-  private async excludeParentSessionEnv(sessionTarget: string, keep: readonly string[] = [], sessionName?: string): Promise<boolean> {
+  private async excludeParentSessionEnv(sessionTarget: string, keep: readonly string[] = [], sessionName?: string, remove: readonly string[] = []): Promise<boolean> {
     const inherited = await this.globalEnvironment();
     const compare = (key: string) => process.platform === "win32" ? key.toUpperCase() : key;
     const kept = new Set(keep.map(compare));
     const keys = parentSessionEnvKeys(inherited).filter((key) => !kept.has(compare(key)));
-    for (const key of keys) {
+    // The caller's names (#3245: CLAUDE_CODE_PLUGIN_DIRS for a Claude seat with launch.claude_sideload off) are removed
+    // whether tmux holds them globally or only in this session (an earlier launch's -e, a client's update-environment).
+    const listed = new Set(keys.map(compare));
+    const named = remove.filter((key) => !kept.has(compare(key)) && !listed.has(compare(key)));
+    for (const key of [...keys, ...named]) {
       const argv = ["tmux", "set-environment", "-t", sessionTarget, "-r", key];
       if (sessionName !== undefined) await this.runNamedSession(argv, sessionName, posixJoinArgv(argv));
       else await this.run(argv, posixJoinArgv(argv));
     }
-    return keys.length > 0;
+    // A named removal restarts the fresh pane even when the global environment lacks it: the session may hold it.
+    return keys.length > 0 || named.length > 0;
   }
 
   /**
@@ -2987,7 +2994,9 @@ export class TmuxAdapter {
        *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
       launchEnv?: Record<string, string>;
       /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
-      seatEnvironment?: SeatEnvironmentReconciliation },
+      seatEnvironment?: SeatEnvironmentReconciliation;
+      /** Names the successor must not get from the session's or tmux's environment (`tmux set-environment -r`). */
+      removeEnv?: readonly string[] },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       const warnings: string[] = [];
@@ -3030,7 +3039,7 @@ export class TmuxAdapter {
   private async respawnPaneUnchecked(paneTarget: string, command?: string,
     opts?: { cwd?: string; env?: Record<string, string>; processLimitsMode?: ProcessLimitsMode; keepLimitOf?: string;
       groupSeatOf?: string; launchEnv?: Record<string, string>; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string;
-      retryLoginShell?: string }): Promise<TmuxResult> {
+      retryLoginShell?: string; removeEnv?: readonly string[] }): Promise<TmuxResult> {
     const exact = exactTarget(paneTarget);
     const argv = ["tmux", "respawn-pane", "-t", exact];
     if (opts?.cwd != null) argv.push("-c", opts.cwd);
@@ -3064,7 +3073,7 @@ export class TmuxAdapter {
     // parent-session identity there first (sessions made before this existed).
     // A failure here is a warning; the respawn goes ahead as it did before.
     try {
-      await this.excludeParentSessionEnv(exact, Object.keys(paneEnv ?? {}));
+      await this.excludeParentSessionEnv(exact, Object.keys(paneEnv ?? {}), undefined, opts?.removeEnv);
     } catch (err) {
       warnings.push(parentSessionEnvWarning(exact, err));
     }

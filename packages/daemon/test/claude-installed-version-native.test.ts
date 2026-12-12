@@ -434,9 +434,9 @@ describe.runIf(available())("Claude installed version, native (private tmux sock
     const ctx = await setup("kept-version-file", { seatPath: `${nativeBin}:${toolBin}:/usr/bin:/bin`, command: q(v300) });
     expect(ctx.first.args.split(" ")[0], "the command line names only the version file").toBe(v300);
     ctx.db.prepare("UPDATE sessions SET claude_launch = NULL WHERE id = ?").run(ctx.sessionId);
-    const continuation = await (ctx.app.restoreOrchestrator as unknown as { claudeContinuationExecutable(pane: string, keepLaunch: boolean,
+    const continuation = await (ctx.app.restoreOrchestrator as unknown as { claudeContinuationExecutable(pane: string, sideload: boolean, keepLaunch: boolean,
       session: string, nodeId: string): Promise<{ executable: string; launcher?: { path: string; how: string; reconstructed: boolean } } | undefined> })
-      .claudeContinuationExecutable(ctx.pane, false, ctx.seat, ctx.nodeId);
+      .claudeContinuationExecutable(ctx.pane, true, false, ctx.seat, ctx.nodeId);
     expect(continuation).toMatchObject({ executable: v300,
       launcher: { path: link, reconstructed: true, how: expect.stringContaining("looked up on the running Claude's own PATH") } });
   }, 90_000);
@@ -453,9 +453,9 @@ describe.runIf(available())("Claude installed version, native (private tmux sock
     if (!recorded) ctx.db.prepare("UPDATE sessions SET claude_launch = NULL WHERE id = ?").run(ctx.sessionId);
 
     // The kept pane's read of the running Claude, by the restore path's own reader, before the takeover ends it.
-    const continuation = await (ctx.app.restoreOrchestrator as unknown as { claudeContinuationExecutable(pane: string, keepLaunch: boolean,
+    const continuation = await (ctx.app.restoreOrchestrator as unknown as { claudeContinuationExecutable(pane: string, sideload: boolean, keepLaunch: boolean,
       session: string, nodeId: string): Promise<{ executable: string; launcher?: { path: string; how: string; reconstructed: boolean } } | undefined> })
-      .claudeContinuationExecutable(ctx.pane, false, ctx.seat, ctx.nodeId);
+      .claudeContinuationExecutable(ctx.pane, true, false, ctx.seat, ctx.nodeId);
     expect(continuation, "the running Claude's resolved file, with the installation's launcher carried forward").toMatchObject({ executable: v300,
       launcher: recorded ? { path: link, reconstructed: false } : { path: link, reconstructed: true, how: expect.stringContaining("reconstructed when the pane was kept") } });
 

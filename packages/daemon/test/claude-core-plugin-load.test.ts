@@ -6,7 +6,7 @@ import { createServer, type Server } from "node:http";
 import Database from "better-sqlite3";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
@@ -34,7 +34,7 @@ import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-p
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { SEAT_LAUNCH_DIR_ENV } from "../src/domain/seat-launch-environment.js";
 import {
-  persistedPluginPaths, pluginPathsOf, seatCorePluginDir, vendoredCorePluginDir, withCorePlugin,
+  persistedPluginPaths, pluginPathsOf, seatCorePluginDir, seatCorePluginSelection, vendoredCorePluginDir, withCorePlugin,
 } from "../src/domain/claude-core-plugin-env.js";
 import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 import { ensureSeatSkillPlugin, recordSeatSkillFollowing, recordSeatSkillWrite, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
@@ -75,6 +75,15 @@ function vendoredPlugins(root: string): { pluginsDir: string; vendored: string }
   mkdirSync(join(vendored, ".claude-plugin"), { recursive: true });
   writeFileSync(join(vendored, ".claude-plugin", "plugin.json"), "{}");
   return { pluginsDir, vendored };
+}
+
+/** #3245: runs with launch.claude_sideload off, through its env override, as `rig config set launch.claude_sideload false`. */
+async function sideloadOff<T>(fn: () => Promise<T> | T): Promise<T> {
+  const saved = process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"];
+  process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"] = "false";
+  try { return await fn(); } finally {
+    if (saved === undefined) delete process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"]; else process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"] = saved;
+  }
 }
 
 function fakeTmux(created: Array<{ name: string; env: Record<string, string> | undefined }>, sessionEnvCalls: string[] = []): TmuxAdapterType {
@@ -118,6 +127,17 @@ describe("which Claude seats load the vendored plugin", () => {
     }
   });
 
+  it("#3245: is left out with launch.claude_sideload off, while the seat's selection still reads as selected", async () => {
+    const { pluginsDir, vendored } = vendoredPlugins(root);
+    const db = new Database(":memory:");
+    try {
+      const node = { id: "n", runtime: "claude-code" };
+      expect(seatCorePluginDir(node, db, false, [vendored], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginSelection(node, db, [vendored], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(node, db, true, [vendored], pluginsDir)).toBe(vendored);
+    } finally { db.close(); }
+  });
+
   it("is left out when the plugin is not vendored", () => {
     expect(vendoredCorePluginDir(join(root, "plugins"))).toBeUndefined();
     mkdirSync(join(root, "plugins", "openrig-core"), { recursive: true });
@@ -158,17 +178,17 @@ describe("which Claude seats load the vendored plugin", () => {
     const db = createFullTestDb();
     try {
       const claude = { id: "n", runtime: "claude-code" };
-      expect(seatCorePluginDir(claude, db, [vendored], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(claude, db, true, [vendored], pluginsDir)).toBe(vendored);
       // A path that spells the same folder differently, and a symlink to it, are the same plugin.
-      expect(seatCorePluginDir(claude, db, [`${pluginsDir}/./openrig-core/`], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(claude, db, true, [`${pluginsDir}/./openrig-core/`], pluginsDir)).toBe(vendored);
       symlinkSync(vendored, join(root, "alias"));
-      expect(seatCorePluginDir(claude, db, [join(root, "alias")], pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir(claude, db, true, [join(root, "alias")], pluginsDir)).toBe(vendored);
       // Another plugin, even one called openrig-core somewhere else, is not the shipped one.
-      expect(seatCorePluginDir(claude, db, [join(root, "other", "openrig-core")], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir(claude, db, [], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir({ id: "n", runtime: "codex" }, db, [vendored], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir({ id: "n", runtime: null }, db, [vendored], pluginsDir)).toBeUndefined();
-      expect(seatCorePluginDir(claude, db, [vendored], join(root, "nowhere"))).toBeUndefined();
+      expect(seatCorePluginDir(claude, db, true, [join(root, "other", "openrig-core")], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir(claude, db, true, [], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir({ id: "n", runtime: "codex" }, db, true, [vendored], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir({ id: "n", runtime: null }, db, true, [vendored], pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir(claude, db, true, [vendored], join(root, "nowhere"))).toBeUndefined();
     } finally {
       db.close();
     }
@@ -187,7 +207,7 @@ describe("which Claude seats load the vendored plugin", () => {
       save(ids[1]!, JSON.stringify([{ category: "plugin", absolutePath: "/elsewhere" }, { category: "runtime_resource", absolutePath: vendored }]));
       save(ids[2]!, "[]");
       save(ids[4]!, "{ not json");
-      const pick = (id: string) => seatCorePluginDir({ id, runtime: "claude-code" }, db, undefined, pluginsDir);
+      const pick = (id: string) => seatCorePluginDir({ id, runtime: "claude-code" }, db, true, undefined, pluginsDir);
       expect(pick(ids[0]!)).toBe(vendored);
       expect(pick(ids[1]!)).toBeUndefined();
       expect(pick(ids[2]!)).toBeUndefined();
@@ -214,9 +234,9 @@ describe("which Claude seats load the vendored plugin", () => {
         db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')").run(nodeId, JSON.stringify([entry]));
       save(underHome!, { category: "plugin", resourcePath: "openrig-home:plugins/openrig-core", absolutePath: "/old-home/.openrig/plugins/openrig-core" });
       save(ownPath!, { category: "plugin", resourcePath: "/old-home/.openrig/plugins/openrig-core", absolutePath: "/old-home/.openrig/plugins/openrig-core" });
-      expect(seatCorePluginDir({ id: underHome!, runtime: "claude-code" }, db, undefined, pluginsDir)).toBe(vendored);
+      expect(seatCorePluginDir({ id: underHome!, runtime: "claude-code" }, db, true, undefined, pluginsDir)).toBe(vendored);
       expect(persistedPluginPaths(db, underHome!, root)).toEqual([vendored]);
-      expect(seatCorePluginDir({ id: ownPath!, runtime: "claude-code" }, db, undefined, pluginsDir)).toBeUndefined();
+      expect(seatCorePluginDir({ id: ownPath!, runtime: "claude-code" }, db, true, undefined, pluginsDir)).toBeUndefined();
       expect(pluginPathsOf([{ category: "plugin", resourcePath: "openrig-home:plugins/openrig-core", absolutePath: "/old-home/.openrig/plugins/openrig-core" }], "/new-home/.openrig"))
         .toEqual(["/new-home/.openrig/plugins/openrig-core"]);
     } finally {
@@ -320,6 +340,73 @@ profiles:
   });
 });
 
+describe("#3245 rig up with launch.claude_sideload off", () => {
+  let root: string;
+  let savedHome: string | undefined;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "claude-core-rigup-off-"));
+    // The OpenRig home holds the vendored plugin, as on a real install, so every reader finds the same copy.
+    savedHome = process.env["OPENRIG_HOME"];
+    process.env["OPENRIG_HOME"] = root;
+  });
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = savedHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // The launch reads the setting once, when its terminal is created: one turned back on during the launch changes nothing in it.
+  it.each([["off for the whole launch", false], ["turned back on once the terminal exists", true]] as const)("starts a seat that selected openrig-core without plugin folders, sends it a list naming the plugin's skills, and names its hooks: %s", async (_label, turnedOn) => {
+    const RIG_ROOT = "/project/rigs/my-rig";
+    const { pluginsDir, vendored } = vendoredPlugins(root);
+    mkdirSync(join(vendored, "skills", "refocusing"), { recursive: true });
+    writeFileSync(join(vendored, "skills", "refocusing", "SKILL.md"), "---\nname: refocusing\ndescription: Use when a seat may have lost the outcome.\n---\n\nRefocus.\n");
+    const files: Record<string, string> = {
+      [`${RIG_ROOT}/agents/lead/agent.yaml`]: `name: lead\nversion: "1.0"\nresources:\n  skills: []\n  plugins:\n    - id: openrig-core\n      source:\n        kind: local\n        path: ${vendored}\nprofiles:\n  default:\n    uses:\n      skills: []\n      plugins: [openrig-core]\n`,
+    };
+    const spec = { version: "0.2", name: "off-rig", pods: [{ id: "dev", label: "Dev", edges: [],
+      members: [{ id: "lead", agentRef: "local:agents/lead", profile: "default", runtime: "claude-code", cwd: "." }] }], edges: [] } as RigSpec;
+    const db = createFullTestDb();
+    try {
+      const rigRepo = new RigRepository(db);
+      const created: Array<{ name: string; env: Record<string, string> | undefined }> = [];
+      const tmux = fakeTmux(created);
+      if (turnedOn) {
+        const create = tmux.createSession.bind(tmux);
+        tmux.createSession = (async (...args: Parameters<typeof create>) => {
+          try { return await create(...args); } finally { delete process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"]; }
+        }) as typeof tmux.createSession;
+      }
+      const sessionRegistry = new SessionRegistry(db);
+      const eventBus = new EventBus(db);
+      const adapter: RuntimeAdapter = {
+        runtime: "claude-code", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+        deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })),
+        launchHarness: vi.fn(async () => ({ ok: true })),
+      };
+      const inst = new PodRigInstantiator({
+        db, rigRepo, podRepo: new PodRepository(db), sessionRegistry, eventBus,
+        nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, pluginsDir }),
+        startupOrchestrator: new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} }),
+        fsOps: { readFile: (p: string) => { if (p in files) return files[p]!; throw new Error(`Not found: ${p}`); }, exists: (p: string) => p in files },
+        adapters: { "claude-code": adapter }, tmuxAdapter: tmux,
+      });
+      const result = await sideloadOff(() => inst.instantiate(RigSpecCodec.serialize(spec), RIG_ROOT));
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(created[0]!.env).not.toHaveProperty(PLUGIN_ENV);
+      expect(vi.mocked(adapter.launchHarness).mock.calls[0]![0]).toMatchObject({ claudeSideload: false });
+      expect(JSON.stringify(result)).toContain("claude_sideload_off: openrig-core isn't loaded (launch.claude_sideload is off)");
+      const sentFiles = vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([f]) => f);
+      const list = sentFiles.find((f) => f.path === "openrig-seat-skills.md");
+      expect(list, JSON.stringify(sentFiles.map((f) => f.path))).toBeDefined();
+      expect(readFileSync(list!.absolutePath, "utf8")).toContain(`Read before you use it: \`${join(vendored, "skills", "refocusing", "SKILL.md")}\``);
+      // The agent is told, in the list it reads, that the plugin's hooks don't run in its session.
+      expect(readFileSync(list!.absolutePath, "utf8")).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("a Claude seat's launch env, on the launch paths that don't re-resolve the spec", () => {
   const dbs: ReturnType<typeof createFullTestDb>[] = [];
   let root: string;
@@ -339,6 +426,33 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     for (const id of Object.keys(sel)) expect((await launcher.launchNode(rig.id, id, { pluginPaths: sel[id] })).ok).toBe(true);
     expect(created[0]!.env).toMatchObject({ [PLUGIN_ENV]: vendored, [SEAT_ENV_KEYS_VAR]: PLUGIN_ENV });
     for (const c of created.slice(1)) expect(c.env).not.toHaveProperty(PLUGIN_ENV);
+  });
+
+  it("#3245 fresh launch with launch.claude_sideload off: no plugin folder at all, and the seat's own list is left out", async () => {
+    const { pluginsDir, vendored } = vendoredPlugins(root);
+    const db = createFullTestDb(); dbs.push(db);
+    const rigRepo = new RigRepository(db);
+    const rig = rigRepo.createRig("plugin-off");
+    rigRepo.addNode(rig.id, "selects", { runtime: "claude-code", cwd: "/work/seat" });
+    rigRepo.addNode(rig.id, "own", { runtime: "claude-code", env: { [PLUGIN_ENV]: OWN_LIST } });
+    rigRepo.addNode(rig.id, "codex", { runtime: "codex", env: { [PLUGIN_ENV]: OWN_LIST } });
+    const seat = seatSkillPaths({ rigId: rig.id, logicalId: "selects", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const created: Array<{ name: string; env: Record<string, string> | undefined }> = [];
+    const launcher = new NodeLauncher({ db, rigRepo, sessionRegistry: new SessionRegistry(db), eventBus: new EventBus(db),
+      tmuxAdapter: fakeTmux(created), sessionEnv: { OPENRIG_HOME: "/state" }, pluginsDir });
+    try {
+      await sideloadOff(async () => {
+        for (const id of ["selects", "own", "codex"]) expect((await launcher.launchNode(rig.id, id, { pluginPaths: [vendored] })).ok).toBe(true);
+      });
+      const [selects, own, codex] = created.map((c) => c.env ?? {});
+      expect(selects).not.toHaveProperty(PLUGIN_ENV);
+      expect(selects).not.toHaveProperty(SEAT_PROJECT_DIR_ENV);
+      expect(selects).not.toHaveProperty(SEAT_NODE_ENV);
+      expect(own).not.toHaveProperty(PLUGIN_ENV);
+      // Another runtime's env is its own: the setting is about Claude seats.
+      expect(codex).toMatchObject({ [PLUGIN_ENV]: OWN_LIST });
+    } finally { rmSync(seat.root, { recursive: true, force: true }); }
   });
 
   it("fresh launch: a seat that loads the plugin is told its launch project, and one that doesn't is not", async () => {
@@ -421,7 +535,9 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
   function restoreHarness(entries: unknown[], memberEnv?: Record<string, string>, opts: { fresh?: boolean; files?: unknown[]; realFs?: boolean;
     seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"]; armContinuity?: RestoreOrchestratorDeps["armContinuity"];
     /** The seat's saved folder, and a restore's `--cwd` for this run. */
-    cwd?: string; cwdOverride?: string } = {}) {
+    cwd?: string; cwdOverride?: string;
+    /** A seat in no pod: its restore resumes through the legacy path, before startup runs with no resume token. */
+    legacy?: boolean } = {}) {
     const { pluginsDir } = vendoredPlugins(root);
     const db = createFullTestDb(); dbs.push(db);
     const rigRepo = new RigRepository(db);
@@ -432,7 +548,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
     const rig = rigRepo.createRig("restore-test");
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("restore-pod", rig.id, "Test");
-    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", podId: "restore-pod", ...(memberEnv ? { env: memberEnv } : {}),
+    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", ...(opts.legacy ? {} : { podId: "restore-pod" }), ...(memberEnv ? { env: memberEnv } : {}),
       ...(opts.cwd ? { cwd: opts.cwd } : {}) });
     const name = "test-c@restore-test";
     const token = "00000000-0000-4000-8000-000000000006";
@@ -462,6 +578,7 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
       created,
       rigId: rig.id,
       projected,
+      tmux,
       async run() {
         const down = await new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotCapture, tmuxAdapter: tmux }).teardown(rig.id);
         expect(down.errors).toEqual([]);
@@ -475,7 +592,12 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
             : { exists: () => false, readFile: () => "", writeFile: () => {}, mkdirp: () => {}, copyFile: () => {} } });
         const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/state" }, pluginsDir });
         const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
-          checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume: new ClaudeResumeAdapter(tmux),
+          checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume: (() => {
+            const resume = new ClaudeResumeAdapter(tmux);
+            // The legacy path's own resume isn't what's under test: it reports the conversation resumed.
+            if (opts.legacy) vi.spyOn(resume, "resume").mockResolvedValue({ ok: true } as Awaited<ReturnType<ClaudeResumeAdapter["resume"]>>);
+            return resume;
+          })(),
           codexResume: new CodexResumeAdapter(tmux), listProcesses, ...(opts.seatSkillSelection ? { seatSkillSelection: opts.seatSkillSelection } : {}),
           ...(opts.armContinuity ? { armContinuity: opts.armContinuity } : {}) });
         const project = adapter.project.bind(adapter);
@@ -496,6 +618,14 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const own = restoreHarness([{ category: "plugin", absolutePath: vendored }], { [PLUGIN_ENV]: OWN_LIST });
     await own.run();
     expect(own.created[0]).toMatchObject({ [PLUGIN_ENV]: `${OWN_LIST}:${vendored}` });
+  });
+
+  it("#3245 restore with launch.claude_sideload off: neither the plugin nor the seat's own list", async () => {
+    const { vendored } = vendoredPlugins(root);
+    const own = restoreHarness([{ category: "plugin", absolutePath: vendored }], { [PLUGIN_ENV]: OWN_LIST });
+    await sideloadOff(() => own.run());
+    expect(own.created).toHaveLength(1);
+    expect(own.created[0]).not.toHaveProperty(PLUGIN_ENV);
   });
 
   // #3328. This checks the seat terminal's environment (what a classic Claude or Codex launch inherits). A managed Claude
@@ -646,6 +776,83 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     expect(JSON.stringify(result)).toContain(`kept ${target}`);
   }, 30_000);
 
+  it("#3245 fresh restore, end to end, with launch.claude_sideload off: the seat is sent its skill list, and no plugin folder", async () => {
+    const h = restoreHarness([], undefined, { fresh: true, realFs: true });
+    const seat = seatSkillPaths({ rigId: h.rigId, logicalId: "test.c", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const body = "---\nname: review\ndescription: Use to review a change.\n---\n\nReview it.\n";
+    const src = join(root, "src-review", "review", "SKILL.md"), file = join(seat.skillsRoot, "review", "SKILL.md");
+    for (const path of [src, file]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, body); }
+    recordSeatSkillWrite(seat.skillsRoot, file, src, body);
+    const result = await sideloadOff(() => h.run());
+    expect(result).toMatchObject({ ok: true, result: { nodes: [{ logicalId: "test.c", status: "fresh-primed" }] } });
+    expect(h.created[0]).not.toHaveProperty(PLUGIN_ENV);
+    const sent = JSON.stringify([...vi.mocked(h.tmux.sendText).mock.calls, ...vi.mocked(h.tmux.sendShellCommand).mock.calls]);
+    expect(sent).toContain("These are files to read, not Claude Code skills");
+    expect(sent).toContain(join(seat.skillsRoot, "review", "SKILL.md"));
+  }, 30_000);
+
+  it("#3245 restore (native resume) with launch.claude_sideload off types nothing into the conversation, and names where the list is", async () => {
+    const h = restoreHarness([], undefined, { realFs: true });
+    const seat = seatSkillPaths({ rigId: h.rigId, logicalId: "test.c", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const body = "---\nname: review\ndescription: Use to review a change.\n---\n\nReview it.\n";
+    const src = join(root, "src-review", "review", "SKILL.md"), file = join(seat.skillsRoot, "review", "SKILL.md");
+    for (const path of [src, file]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, body); }
+    recordSeatSkillWrite(seat.skillsRoot, file, src, body);
+    const result = await sideloadOff(() => h.run());
+    expect(JSON.stringify(result)).toContain(`claude_sideload_off: the resumed conversation isn't sent this seat's skill list; it's in ${seat.catalogPath}`);
+    expect(readFileSync(seat.catalogPath, "utf8")).toContain("These are files to read, not Claude Code skills");
+    expect(JSON.stringify(vi.mocked(h.tmux.sendText).mock.calls)).not.toContain("files to read");
+  }, 30_000);
+
+  it("#3245 fresh restore with launch.claude_sideload off sends no skill list whose path is a link out of the seat's storage", async () => {
+    const h = restoreHarness([], undefined, { fresh: true, realFs: true });
+    const seat = seatSkillPaths({ rigId: h.rigId, logicalId: "test.c", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const body = "---\nname: review\ndescription: Use to review a change.\n---\n\nReview it.\n";
+    const src = join(root, "src-review", "review", "SKILL.md"), file = join(seat.skillsRoot, "review", "SKILL.md");
+    for (const path of [src, file]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, body); }
+    recordSeatSkillWrite(seat.skillsRoot, file, src, body);
+    const outside = join(root, "outside-secret.md");
+    writeFileSync(outside, "not the seat's to send\n");
+    symlinkSync(outside, seat.catalogPath);
+    const result = await sideloadOff(() => h.run());
+    expect(JSON.stringify(result)).toContain(`seat_catalog_refused: ${seat.catalogPath}`);
+    const sent = JSON.stringify([...vi.mocked(h.tmux.sendText).mock.calls, ...vi.mocked(h.tmux.sendShellCommand).mock.calls]);
+    expect(sent).not.toContain("not the seat's to send");
+    expect(sent).not.toContain(seat.catalogPath);
+  }, 30_000);
+
+  it("#3245 legacy restore (native resume, no pod) with launch.claude_sideload off types nothing into the conversation either", async () => {
+    const h = restoreHarness([], undefined, { realFs: true, legacy: true });
+    const seat = seatSkillPaths({ rigId: h.rigId, logicalId: "test.c", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const body = "---\nname: review\ndescription: Use to review a change.\n---\n\nReview it.\n";
+    const src = join(root, "src-review", "review", "SKILL.md"), file = join(seat.skillsRoot, "review", "SKILL.md");
+    for (const path of [src, file]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, body); }
+    recordSeatSkillWrite(seat.skillsRoot, file, src, body);
+    const result = await sideloadOff(() => h.run());
+    // The fixture's pane fails the restore's process check afterwards; startup has run by then.
+    expect(JSON.stringify(result)).toContain("Exact native session resumed");
+    expect(JSON.stringify(result)).toContain(`claude_sideload_off: the resumed conversation isn't sent this seat's skill list; it's in ${seat.catalogPath}`);
+    expect(JSON.stringify([...vi.mocked(h.tmux.sendText).mock.calls, ...vi.mocked(h.tmux.sendShellCommand).mock.calls])).not.toContain("files to read");
+  }, 30_000);
+
+  it("#3245 fresh restore with the setting on sends no skill list: the seat loads its skills from its plugin", async () => {
+    const h = restoreHarness([], undefined, { fresh: true, realFs: true });
+    const seat = seatSkillPaths({ rigId: h.rigId, logicalId: "test.c", runtime: "claude-code" });
+    ensureSeatSkillPlugin(seat);
+    const body = "---\nname: review\ndescription: Use to review a change.\n---\n\nReview it.\n";
+    const src = join(root, "src-review", "review", "SKILL.md"), file = join(seat.skillsRoot, "review", "SKILL.md");
+    for (const path of [src, file]) { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, body); }
+    recordSeatSkillWrite(seat.skillsRoot, file, src, body);
+    await h.run();
+    expect(h.created[0]).toMatchObject({ [PLUGIN_ENV]: seat.pluginDir });
+    const sent = JSON.stringify([...vi.mocked(h.tmux.sendText).mock.calls, ...vi.mocked(h.tmux.sendShellCommand).mock.calls]);
+    expect(sent).not.toContain("this seat's skills");
+  }, 30_000);
+
   it("fresh restore, end to end: a file whose recorded source changed comes back as the copy the seat had, never today's bytes", async () => {
     const src = join(root, "src-fresh2", "orient", "SKILL.md");
     mkdirSync(join(src, ".."), { recursive: true });
@@ -763,7 +970,9 @@ describe("handover successor, on a real tmux server", () => {
     return out;
   }
 
-  async function successorEnviron(rigName: string, saved: unknown[], seatSkills = false, movedTo?: string): Promise<Record<string, string>> {
+  let lastHandover: { result: Awaited<ReturnType<SeatHandoverService["handover"]>>; pane: string; catalogPath: string } | undefined;
+  async function successorEnviron(rigName: string, saved: unknown[], seatSkills = false, movedTo?: string,
+    handover: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn()): Promise<Record<string, string>> {
     const { pluginsDir, vendored } = vendoredPlugins(scratch);
     const seat = `dev-impl@${rigName}`;
     const db = createDb(); db.pragma("foreign_keys = ON"); migrate(db, ALL_MIGRATIONS);
@@ -772,7 +981,8 @@ describe("handover successor, on a real tmux server", () => {
       const discoveryRepo = new DiscoveryRepository(db), eventBus = new EventBus(db);
       const rig = rigRepo.createRig(rigName);
       const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", cwd: scratch });
-      if (seatSkills) ensureSeatSkillPlugin(seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "claude-code" }));
+      const skillPaths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "claude-code" });
+      if (seatSkills) ensureSeatSkillPlugin(skillPaths);
       db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
         .run(node.id, JSON.stringify(saved.map((p) => p === "vendored" ? { category: "plugin", absolutePath: vendored } : p)));
       const adapter = new TmuxAdapter(exec);
@@ -805,8 +1015,10 @@ describe("handover successor, on a real tmux server", () => {
         predecessorRecapResolver: () => ({ recap: [], recordPath: join(scratch, "none.jsonl") }),
         readinessTimeoutMs: 3000, sleep,
       });
-      const result = await service.handover({ seatRef: seat, reason: "context ~85%", source: "fresh", operator: "orch@seat" });
+      const result = await handover(() => service.handover({ seatRef: seat, reason: "context ~85%", source: "fresh", operator: "orch@seat" }));
       expect(result.ok, (result as { message?: string }).message).toBe(true);
+      await sleep(300);
+      lastHandover = { result, pane: await tmux(`capture-pane -p -J -S -200 -t ${q(seat)}`), catalogPath: skillPaths.catalogPath };
       return successor!;
     } finally {
       db.close();
@@ -830,6 +1042,53 @@ describe("handover successor, on a real tmux server", () => {
     const moved = join(scratch, "moved seat");
     const env = await successorEnviron("launchdir-moved", [], false, moved);
     expect(env[SEAT_LAUNCH_DIR_ENV]).toBe(moved);
+  }, 90_000);
+
+  it.runIf(available)("#3245: has no plugin folder when launch.claude_sideload is turned off after the predecessor started with it on", async () => {
+    // The predecessor's launch left the variable in the seat's tmux session environment, which the respawned pane starts from.
+    const env = await successorEnviron("coreplug-flip", ["vendored"], false, undefined, sideloadOff);
+    expect((await tmux(`show-environment -t ${q("dev-impl@coreplug-flip")} ${PLUGIN_ENV}`)).trim()).toBe(`-${PLUGIN_ENV}`);
+    expect(env).not.toHaveProperty(PLUGIN_ENV);
+  }, 90_000);
+
+  it.runIf(available)("#3245: has no plugin folder with launch.claude_sideload off, though the seat selected the plugin and keeps skills", async () => {
+    const { vendored } = vendoredPlugins(scratch);
+    const coreSkill = join(vendored, "skills", "refocusing", "SKILL.md");
+    mkdirSync(dirname(coreSkill), { recursive: true });
+    writeFileSync(coreSkill, "---\nname: refocusing\ndescription: Use when a long-running agent may have lost the outcome.\n---\n\nRefocus.\n");
+    try {
+      const env = await sideloadOff(() => successorEnviron("coreplug-off", ["vendored"], true));
+      expect(env).not.toHaveProperty(PLUGIN_ENV);
+      expect(env).not.toHaveProperty(SEAT_PROJECT_DIR_ENV);
+      const { result, pane, catalogPath } = lastHandover!;
+      // The handover names what the successor doesn't get, as a launch does: core's hooks, and no activity relay at all,
+      // since the seat's saved selection has no claude_activity_hooks.
+      expect(result.ok && result.result.launchAdditionNotes).toEqual(expect.arrayContaining([
+        expect.stringContaining("claude_sideload_off: openrig-core isn't loaded"),
+        expect.stringContaining("claude_sideload_off: this seat's profile doesn't select claude_activity_hooks"),
+      ]));
+      // Its first turn points to the skill list, which names core's skill where the vendored plugin keeps it.
+      expect(readFileSync(catalogPath, "utf8")).toContain(`Read before you use it: \`${coreSkill}\``);
+      expect(readFileSync(catalogPath, "utf8")).toContain("OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here.");
+      expect(pane).toContain(catalogPath);
+    } finally {
+      rmSync(join(vendored, "skills"), { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  it.runIf(available)("#3245: rewrites the router a predecessor started with the setting on, so the successor reads it as a file", async () => {
+    const { vendored } = vendoredPlugins(scratch);
+    const coreSkill = join(vendored, "skills", "refocusing", "SKILL.md");
+    mkdirSync(dirname(coreSkill), { recursive: true });
+    writeFileSync(coreSkill, "---\nname: refocusing\ndescription: Use when a long-running agent may have lost the outcome.\n---\n\nRefocus.\n");
+    try {
+      await successorEnviron("coreplug-router", ["vendored"], true, undefined, sideloadOff);
+      const router = join(dirname(lastHandover!.catalogPath), "plugin", "skills", "openrig-seat-router", "SKILL.md");
+      expect(readFileSync(router, "utf8")).toContain("This file and the skills it lists are files to read, not Claude Code skills");
+      expect(readFileSync(router, "utf8")).toContain(coreSkill);
+    } finally {
+      rmSync(join(vendored, "skills"), { recursive: true, force: true });
+    }
   }, 90_000);
 
   it.runIf(available)("has the seat's own skill plugin, the same storage as its predecessor's", async () => {
@@ -889,7 +1148,8 @@ printf '{"PLUGIN_DIRS":"%s","LEAKED":"%s","PROJECT":"%s","NODE":"%s"}' "\${CLAUD
     return { managed, run, vendored, seatSkillDir };
   }
   const target = { nodeId: "node", session: "seat@rig", pane: "%1" };
-  const launch = async (f: ReturnType<typeof fixture>) => (await f.managed.prepare(target, "auto")).command(["--permission-mode", "auto"]);
+  const launch = async (f: ReturnType<typeof fixture>, claudeSideload?: boolean) =>
+    (await f.managed.prepare({ ...target, ...(claudeSideload !== undefined ? { claudeSideload } : {}) }, "auto")).command(["--permission-mode", "auto"]);
 
   it("gives a seat that selected the plugin the vendored plugin from its pane, and nothing else the pane holds", async () => {
     const vendored = "/v/plugins/openrig-core";
@@ -898,6 +1158,15 @@ printf '{"PLUGIN_DIRS":"%s","LEAKED":"%s","PROJECT":"%s","NODE":"%s"}' "\${CLAUD
     const f = fixture({ sessionKeys: PLUGIN_ENV });
     const seen = await f.run(await launch(f), { ...vars, LEAKED: "should-not-pass" });
     expect(seen).toEqual({ PLUGIN_DIRS: vendored, LEAKED: "absent", PROJECT: "absent", NODE: "absent" });
+  });
+
+  it("#3245: forwards no plugin folder for a launch with launch.claude_sideload off, whatever the pane holds", async () => {
+    const f = fixture({ memberEnv: { [PLUGIN_ENV]: OWN_LIST }, sessionKeys: PLUGIN_ENV, saved: ["vendored"], seatSkills: true });
+    const seen = await f.run(await launch(f, false), { [PLUGIN_ENV]: `${OWN_LIST}:${f.vendored}` });
+    expect(seen).toEqual({ PLUGIN_DIRS: "absent", LEAKED: "absent", PROJECT: "absent", NODE: "absent" });
+    // The launch's own value decides, whatever the setting says by the time it runs.
+    const on = await sideloadOff(async () => f.run(await launch(f, true), { [PLUGIN_ENV]: `${OWN_LIST}:${f.vendored}` }));
+    expect(on.PLUGIN_DIRS).toBe(`${OWN_LIST}:${f.vendored}`);
   });
 
   it("gives a seat that declared its own list the composed list, once", async () => {
