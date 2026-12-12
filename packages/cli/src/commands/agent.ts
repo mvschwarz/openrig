@@ -46,14 +46,14 @@ export function agentCommand(depsOverride?: AgentDeps): Command {
 
       const client = deps.clientFactory(getDaemonUrl(status));
 
-      // Status supplies a PID for the recorded local daemon, not for an explicit URL or a discovered endpoint.
-      // Even a loopback override could be a tunnel, so it does not establish a shared filesystem.
+      // Status supplies a PID for the recorded local daemon, including a loopback URL whose port and health PID match.
+      // An unconfirmed override or discovered endpoint does not establish a shared filesystem.
       const sourcePath = status.state === "running" && status.pid !== undefined && !status.explicitRemote
         ? path.resolve(filePath) : undefined;
       const route = "/api/agents/validate" + (sourcePath ? "?sourcePath=" + encodeURIComponent(sourcePath) : "");
       const res = await client.postText<{ valid?: boolean | null; errors?: string[]; advisories?: string[]; resolution?: "not_resolvable" | "unknown" }>(route, yaml);
       if (!sourcePath && res.status < 400 && res.data.resolution === "unknown") {
-        res.data.errors = ["The selected daemon is not known to share this CLI's filesystem; wraps references were not checked. Run validation using the local daemon on the spec's host."];
+        res.data.errors = ["The selected daemon is not known to share this CLI's filesystem; wraps references were not checked. Run validation on the spec's host and unset OPENRIG_URL to use its recorded daemon, or point OPENRIG_URL at that daemon's loopback address."];
       }
 
       if (opts.json) {

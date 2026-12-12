@@ -1402,6 +1402,25 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  it.each([
+    ["unknown resolution", 200, null, "unknown", false],
+    ["known invalid spec", 200, false, "not_resolvable", true],
+    ["HTTP client failure", 400, null, "unknown", true],
+    ["HTTP server failure", 500, null, "unknown", true],
+  ] as const)("rig_agent_validate preserves %s without mistaking uncertainty for failure", async (_case, status, valid, resolution, isError) => {
+    const data = { valid, resolution, errors: ["The source location is unavailable."] };
+    await setup({ postText: vi.fn(async () => ({ status, data })) });
+    try {
+      const result = await mcpClient.callTool({
+        name: "rig_agent_validate",
+        arguments: { yaml: 'name: wrapper\nversion: "1.0"\nwraps: { ref: "local:../base" }\nprofiles: {}\n' },
+      });
+      expect(Boolean(result.isError)).toBe(isError);
+      const content = result.content as Array<{ type: string; text: string }>;
+      expect(JSON.parse(content[0].text)).toEqual(data);
+    } finally { await cleanup(); }
+  });
+
   // T11: MCP tools URL-encode path parameters
   it("snapshot_create URL-encodes rigId in path", async () => {
     const postFn = vi.fn(async () => ({

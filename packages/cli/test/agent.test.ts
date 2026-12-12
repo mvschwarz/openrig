@@ -154,6 +154,7 @@ describe("rig agent", () => {
         if (json) expect(JSON.parse(output)).toMatchObject({ valid: null, resolution: "unknown" });
         else expect(output).toContain("Agent spec resolution unknown:");
         expect(output).toContain("not known to share this CLI's filesystem");
+        expect(output).toContain("unset OPENRIG_URL");
         expect(requested.at(-1)).toBe("/api/agents/validate");
       }
       // A remote daemon can still validate structure, including a known structural failure.
@@ -165,6 +166,49 @@ describe("rig agent", () => {
       const invalid = await captureLogs(() => new Command().addCommand(agentCommand(deps)).parseAsync(["agent", "validate", "agent.yaml", "--json"], { from: "user" }));
       expect(JSON.parse(invalid.logs.join("\n"))).toMatchObject({ valid: false });
       expect(invalid.exitCode).toBe(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([
+    ["recorded IPv4 loopback", "http://127.0.0.1:8743", 8743, 123, true],
+    ["recorded localhost", "http://localhost:8743", 8743, 123, true],
+    ["recorded IPv6 loopback", "http://[::1]:8743", 8743, 123, true],
+    ["another PID", "http://127.0.0.1:8743", 8743, 999, false],
+    ["another port", "http://127.0.0.1:8743", 8744, 123, false],
+    ["no health PID", "http://127.0.0.1:8743", 8743, undefined, false],
+    ["remote with matching numbers", "http://remote.example:8743", 8743, 123, false],
+    ["no startup record", "http://127.0.0.1:8743", undefined, 123, false],
+  ] as const)("checks wrapper resolution only for the same local daemon: %s", async (_case, url, recordedPort, healthPid, local) => {
+    vi.stubEnv("OPENRIG_URL", url);
+    const requested: string[] = [];
+    const deps: AgentDeps = {
+      lifecycleDeps: mockLifecycleDeps({
+        exists: (p) => p === STATE_FILE && recordedPort !== undefined,
+        readFile: (p) => p === STATE_FILE && recordedPort !== undefined ? JSON.stringify(runningState(recordedPort)) : null,
+        fetch: async () => ({ ok: true, json: async () => healthPid === undefined ? {} : { pid: healthPid } }),
+      }),
+      clientFactory: () => ({
+        postText: async (route: string, body: string) => {
+          requested.push(route);
+          const response = await agentsRoutes.request(route.replace("/api/agents", ""), { method: "POST", body });
+          return { status: response.status, data: await response.json() };
+        },
+      }) as DaemonClient,
+      readFile: () => 'name: custom\nversion: "1.0"\nwraps: { ref: "local:../missing-base-4855" }\nprofiles: { default: {} }\n',
+    };
+    try {
+      for (const json of [false, true]) {
+        const { logs, exitCode } = await captureLogs(() => new Command().addCommand(agentCommand(deps)).parseAsync(
+          ["agent", "validate", "caller-only-4855/agent.yaml", ...(json ? ["--json"] : [])], { from: "user" },
+        ));
+        const output = logs.join("\n");
+        expect(exitCode).toBe(local ? 1 : undefined);
+        if (json) expect(JSON.parse(output)).toMatchObject(local
+          ? { valid: false, resolution: "not_resolvable" } : { valid: null, resolution: "unknown" });
+        else expect(output).toContain(local ? "Agent spec not resolvable:" : "Agent spec resolution unknown:");
+        expect(requested.at(-1)).toBe("/api/agents/validate" + (local
+          ? "?sourcePath=" + encodeURIComponent(path.resolve("caller-only-4855/agent.yaml")) : ""));
+      }
     } finally { vi.unstubAllEnvs(); }
   });
 

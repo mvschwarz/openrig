@@ -128,7 +128,7 @@ export async function checkBundleFolder(folder: string) {
     } catch { agentFindings++; add("portable_agents", "finding", "Agent manifest could not be read or parsed.", path.relative(root, dir)); }
   };
   for (const pod of spec.pods as Array<{ members: Array<{ agent_ref?: string }> }>) for (const member of pod.members) agent(member.agent_ref);
-  if (!agentFindings) add("portable_agents", "pass", "Declared agent refs/imports resolve inside this folder and their manifests validate.");
+  if (!agentFindings) add("portable_agents", "pass", "Declared agent refs/imports resolve inside this folder and their manifest structure validates; wrapper reference chains are not checked here.");
   if (!checks.slice(beforeReferences).some(c => c.ruleId === "referenced_files")) add("referenced_files", "pass", "Declared docs, startup files and agent resource paths checked for readability.");
 
   try { authoredCompatibility(root); add("minimum_versions", "pass", "Authored minimum versions are absent or correctly shaped."); }
