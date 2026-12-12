@@ -654,6 +654,35 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
         .toEqual(receipts);
     });
 
+    it.each(["unreadable", "empty"])("keeps the title with %s history while joining hook guidance once", async historyState => {
+      await refusal();
+      const posts: unknown[] = []; const port = engine(posts);
+      await tick(port, { now: observedAt });
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+      const alert = alerts()[0]!;
+      await vi.waitFor(() => expect(notes(alert.qitemId).some(n => n.startsWith("slack-owner-notification-posted "))).toBe(true));
+      await tick(port, { now: observedAt });
+      const before = repo.getById(alert.qitemId)!;
+      const read = repo.transitionLog.listForQitem.bind(repo.transitionLog);
+      const history = vi.spyOn(repo.transitionLog, "listForQitem").mockImplementation(id => {
+        if (id !== alert.qitemId) return read(id);
+        if (historyState === "unreadable") throw new Error("title history unavailable");
+        return [];
+      });
+      const log = vi.fn();
+      try { await hookTick(port, { log }); } finally { history.mockRestore(); }
+      const updated = repo.getById(alert.qitemId)!;
+      expect(updated).toMatchObject({ summary: before.summary, body: before.body, state: before.state });
+      expect(updated.tags?.some(t => t.includes("|hook-review:session-1:%1:123|"))).toBe(true);
+      expect(notes(alert.qitemId).filter(n => n.startsWith("hook-review observed:"))).toHaveLength(1);
+      expect(notes(alert.qitemId).join("\n")).toContain("through Codex's hook review");
+      if (historyState === "unreadable") expect(log).toHaveBeenCalledWith(expect.stringContaining("title history unavailable"));
+      await hookTick(port); // A healthy read later must not repeat an already joined episode.
+      expect(posts).toHaveLength(1);
+      expect(alerts()).toHaveLength(1);
+      expect(notes(alert.qitemId).filter(n => n.startsWith("hook-review observed:"))).toHaveLength(1);
+    });
+
     it("retains unresolved routing without claiming delivery when no person is registered", async () => {
       const posts: unknown[] = []; const port = engine(posts, false);
       await hookTick(port);

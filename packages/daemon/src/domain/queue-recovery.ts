@@ -13,9 +13,17 @@ export function isUntouchedGeneratedTitle(
   generator: string,
   matchesTitle: (summary: string) => boolean,
 ): boolean {
-  return row.summary != null && matchesTitle(row.summary)
-    && transitions.every((t, i) => t.actorSession === generator || isOpenRigSender(t.actorSession)
+  return transitions.length > 0 && row.summary != null && matchesTitle(row.summary)
+    && transitions.every((t, i) => t.actorSession === generator || isOpenRigSender(t.actorSession) || isUsageLimitReceipt(t)
       || (i === 0 && t.transitionNote === "created" && t.actorSession === row.sourceSession));
+}
+
+/** QueueRepository.recordNudgeAttempt's receipt is delivery bookkeeping, not an owner's handling.
+ * Other daemon/system notes remain handling; the actor alone is not an exemption. */
+function isUsageLimitReceipt(transition: QueueTransition): boolean {
+  return transition.actorSession === "daemon@system"
+    && /^wake reached .+, or may have, at its usage limit \(recorded .+; resets .+\); delivery=.+\. Its agent isn't expected to read it before the reset\.$/
+      .test(transition.transitionNote ?? "");
 }
 
 

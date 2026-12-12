@@ -2260,8 +2260,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // Keep the original evidence as history, but do not leave it presented as
         // the current reason when a different condition now owns this recovery.
         // Only the sweep's own findings are mutable here, and only while they carry
-        // the title it wrote: other recovery rows that share custody, and a title a
-        // person or agent set, keep their author's text.
+        // the title it wrote: other recovery rows that share custody, and any owner-handled
+        // finding (including a claim, note or tag), keep both their title and evidence body.
         if (sharedRow && isFindingRow(sharedRow)) {
           const currentKind = findingKindOf(sharedRow);
           const pickupOrDeadline = (kind: string) => kind === "stalled-after-claim" || kind === "overdue-claim";
@@ -2269,16 +2269,23 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             && c.kind === "undelivered-human-notice"
             && deps.queueRepo.isRegisteredHumanUpdate(c.row);
           if (currentKind && currentKind !== c.kind && ((pickupOrDeadline(currentKind) && pickupOrDeadline(c.kind)) || humanUpdateNotice)
-            && stillStuck(c) // the new reason must still hold on the row as it is now
-            && isUntouchedGeneratedTitle(sharedRow, deps.queueRepo.transitionLog.listForQitem(sharedRow.qitemId),
-              STUCK_SWEEP_SESSION, summary => sweepTitled(summary, c.row.qitemId))) {
-            const marker = "\n\n--- Original finding (historical) ---\n";
-            const original = sharedRow.body.includes(marker) ? sharedRow.body.split(marker, 2)[1]! : sharedRow.body;
-            const body = evidenceBody(deps.db, { ...c, route: sharedRow.destinationSession }, false,
-              seatEvidenceLines(c.row.destinationSession, deps.seatEvidence, now), guidanceFor({ ...c, route: sharedRow.destinationSession })) + marker + original;
-            const summary = findingTitle(c.kind, c.row.qitemId, c.ageMinutes);
-            deps.db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ? AND body = ? AND summary = ? AND state IN ('pending', 'in-progress', 'blocked')")
-              .run(body, summary, shared.qitemId, sharedRow.body, sharedRow.summary);
+            && stillStuck(c)) { // the new reason must still hold on the row as it is now
+            let replaceGeneratedText = false;
+            try {
+              replaceGeneratedText = isUntouchedGeneratedTitle(sharedRow, deps.queueRepo.transitionLog.listForQitem(sharedRow.qitemId),
+                STUCK_SWEEP_SESSION, summary => sweepTitled(summary, c.row.qitemId));
+            } catch (error) {
+              log(`[stuck-sweep] title history unreadable for ${JSON.stringify(sharedRow.qitemId)}; preserving title and body: ${String(error)}`);
+            }
+            if (replaceGeneratedText) {
+              const marker = "\n\n--- Original finding (historical) ---\n";
+              const original = sharedRow.body.includes(marker) ? sharedRow.body.split(marker, 2)[1]! : sharedRow.body;
+              const body = evidenceBody(deps.db, { ...c, route: sharedRow.destinationSession }, false,
+                seatEvidenceLines(c.row.destinationSession, deps.seatEvidence, now), guidanceFor({ ...c, route: sharedRow.destinationSession })) + marker + original;
+              const summary = findingTitle(c.kind, c.row.qitemId, c.ageMinutes);
+              deps.db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ? AND body = ? AND summary = ? AND state IN ('pending', 'in-progress', 'blocked')")
+                .run(body, summary, shared.qitemId, sharedRow.body, sharedRow.summary);
+            }
           }
         }
         const moving = sharedRow ? moveUnanswered(c, sharedRow) : null;

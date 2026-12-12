@@ -2016,9 +2016,15 @@ async function advancePromptRefusals(
       && !(deps.deliveryEngine?.hasAcceptedEscalation?.(row) ?? false);
     if (addedKeys.length || kindChanged || pruneDeparted) {
       const publishHookGuidance = group.hookReview && addedKeys.includes(group.hookReview);
-      const replaceGeneratedTitle = publishHookGuidance && isOpenRigSender(row.sourceSession)
-        && isUntouchedGeneratedTitle(row, deps.queueRepo.transitionLog.listForQitem(row.qitemId), LADDER_ACTOR,
-          summary => summary.startsWith("Wake escalation: "));
+      let replaceGeneratedTitle = false;
+      if (publishHookGuidance && isOpenRigSender(row.sourceSession)) {
+        try {
+          replaceGeneratedTitle = isUntouchedGeneratedTitle(row, deps.queueRepo.transitionLog.listForQitem(row.qitemId),
+            LADDER_ACTOR, summary => summary.startsWith("Wake escalation: "));
+        } catch (error) {
+          (deps.log ?? console.error)(`[wake-ladder] title history unreadable for ${JSON.stringify(row.qitemId)}; preserving title: ${String(error)}`);
+        }
+      }
       const events = deps.db.transaction(() => {
         // The original body and its delivery receipt stay immutable. Publish newly
         // observed hook guidance on this same readable record before any exhausted
