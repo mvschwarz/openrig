@@ -189,7 +189,7 @@ export class ContextMonitor {
     if (!this.compactionEnforcer) return;
     try {
       // A retained fallback is owned history, not this poll's observation. Any rejected writer leaves a prepared
-      // map cancellation-only and lets the validated current hook take precedence for an owed restore.
+      // map cancellation-only; an owed restore needs agreement between retained usage and the hook.
       const rejectedObservation = usage !== null && !sampleAccepted;
       // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
       const percentage = !rejectedObservation && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
@@ -222,8 +222,11 @@ export class ContextMonitor {
       const hookIdentity = { sessionName: session.session_name, sessionId: session.resume_token };
       const hookSessionId = contextSampleOwnership(this.db, session.node_id, hookIdentity, session.generation_uuid) === "current"
         ? session.resume_token : null;
-      // On a rejected poll, the retained sample can predate a proven hook change.
-      const restoreSessionId = (rejectedObservation ? hookSessionId : null) ?? usage?.sessionId ?? hookSessionId;
+      // A matching hook belongs to this occupant, but may predate the retained sample. A disagreement on a rejected
+      // poll proves no conversation order: keep the restore owed until an accepted sample establishes the identity.
+      const restoreSessionId = rejectedObservation
+        ? (hookSessionId === usage?.sessionId ? hookSessionId : null)
+        : usage?.sessionId ?? hookSessionId;
       await this.compactionEnforcer.drainPendingPostCompactStage({
         sessionName: session.session_name,
         cwd: session.cwd,

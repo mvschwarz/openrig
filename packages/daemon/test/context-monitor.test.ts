@@ -190,8 +190,8 @@ describe("ContextMonitor", () => {
 
   // Bring a seat to the point just after /compact: fresh 80% usage sends the preparation prompt,
   // then the next tick sends /compact, leaving the post-compact turn boundary pending.
-  async function compactFreshSeat(sessionName: string, now: number, threshold = 80) {
-    const send = installRealCompactionEnforcer(threshold);
+  async function compactFreshSeat(sessionName: string, now: number, threshold = 80, opts: ConstructorParameters<typeof ClaudeCompactionEnforcer>[2] = {}) {
+    const send = installRealCompactionEnforcer(threshold, opts);
     const writeUsage = (percentage: number, sampledAt: number) => writeSidecar(sessionName, {
       ...VALID_SIDECAR,
       sampled_at: new Date(sampledAt).toISOString(),
@@ -391,7 +391,7 @@ describe("ContextMonitor", () => {
   it.each([
     ["fresh", "unstamped"], ["stale", "unstamped"],
     ["fresh", "foreign-generation"], ["stale", "foreign-generation"],
-  ])("uses the proven hook change with %s retained A after a rejected %s third conversation", async (freshness, rejection) => {
+  ])("holds %s retained A after a rejected %s poll, then ends it on accepted B", async (freshness, rejection) => {
     const now = Date.parse("2026-10-02T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);
     const { node, sessionName } = seedClaudeNode();
@@ -403,8 +403,47 @@ describe("ContextMonitor", () => {
     await monitor.pollOnce();
     expect(store.getForNode(node.id, sessionName)).toMatchObject({ sessionId: "sess-123", fresh: freshness === "fresh" });
     expect(send).toHaveBeenCalledTimes(2);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(true);
+    // The hook can be older than A; only B's accepted sample establishes the change here.
+    writeSidecar(sessionName, { ...VALID_SIDECAR, session_id: "conversation-B", sampled_at: new Date(Date.now()).toISOString() });
+    await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName).sessionId).toBe("conversation-B");
+    expect(send).toHaveBeenCalledTimes(2);
     expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
     expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+  });
+
+  it.each(["fresh", "stale"])("keeps an owed restore with %s retained A when the hook still names older X", async (freshness) => {
+    const now = Date.parse("2026-10-02T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { node, sessionName } = seedClaudeNode();
+    db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("older-X", node.id);
+    const notice = vi.fn();
+    const completion = vi.fn();
+    const { send, writeUsage } = await compactFreshSeat(sessionName, now, 80,
+      { onRestoreDeliveryFailure: notice, onPostRestoreComplete: completion });
+    if (freshness === "stale") vi.mocked(Date.now).mockReturnValue(now + 600_001);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(Date.now()).toISOString(),
+      session_id: "foreign-C", occupant_generation: "retired-generation" });
+    await monitor.pollOnce();
+    await monitor.pollOnce();
+    expect(store.getForNode(node.id, sessionName)).toMatchObject({ sessionId: "sess-123", fresh: freshness === "fresh" });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(true);
+    expect(notice).toHaveBeenCalledWith(expect.objectContaining({ sessionName,
+      lastDelivery: expect.objectContaining({ ok: false, reason: "conversation_identity_unknown", failures: 2 }) }));
+    // The generation-owned A reading is accepted even while the older hook has not caught up.
+    writeUsage(20, Date.now());
+    for (let i = 0; i < 4; i++) await monitor.pollOnce();
+    expect(send.mock.calls.map(call => call[1])).toEqual([
+      expect.stringContaining("OpenRig automatic compaction preparation is now required"),
+      expect.stringContaining("/compact"),
+      expect.stringContaining("OpenRig post-compaction turn boundary."),
+      expect.stringContaining("restoring this Claude session after compaction"),
+      expect.stringContaining("Now audit your compaction restore"),
+    ]);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
+    expect(completion).toHaveBeenCalledTimes(1);
   });
 
   it.each(["fresh", "stale"])("keeps accepted %s sample precedence over an older hook for an owed restore", async (freshness) => {
@@ -421,7 +460,7 @@ describe("ContextMonitor", () => {
     expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(true);
   });
 
-  it("reports an owed restore with unknown identity, then resumes it from the owned hook record", async () => {
+  it("keeps an owed restore without retained identity until an owned sample arrives", async () => {
     const now = Date.parse("2026-10-02T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);
     const { node, sessionName } = seedClaudeNode();
@@ -441,6 +480,10 @@ describe("ContextMonitor", () => {
     expect(notice).toHaveBeenCalledWith(expect.objectContaining({ sessionName,
       lastDelivery: expect.objectContaining({ ok: false, reason: "conversation_identity_unknown", failures: 2 }) }));
     db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("sess-123", node.id);
+    await monitor.pollOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(true);
+    writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString() });
     for (let i = 0; i < 4; i++) await monitor.pollOnce();
     expect(send).toHaveBeenCalledTimes(5);
     expect(send.mock.calls[3]?.[1]).toContain("restoring this Claude session after compaction");
