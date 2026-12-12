@@ -1492,7 +1492,8 @@ instance and entry packet. If you retry the original command, reuse that key.
 
 For a new team with no explicit permission choice, your agent keeps the
 [team default](rig-spec.md#team-launch-defaults), unless you already made an
-explicit choice for these harnesses and this scope. New Claude teams use native Auto\nwithout a choose-first question; ask for Manual if you prefer it. It offers additional
+explicit choice for these harnesses and this scope. New Claude teams use native Auto
+without a choose-first question; ask for Manual if you prefer it. It offers additional
 remembered allowances only if you want them:
 
 > Remember these selected OpenRig commands in your native settings for this
