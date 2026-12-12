@@ -18,7 +18,7 @@ import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { InPlaceRestartIo, ProcessFacts } from "../src/domain/seat-restart-in-place.js";
-import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, observeAfterStop, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
+import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, observeAfterStop, parseEffectiveSettings, procCmdlineArgv, readSeatCodexThread, shellWords } from "../src/domain/seat-restart-in-place.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { CodexThreadIdResolver, type CodexThreadEvidence } from "../src/domain/codex-thread-id.js";
@@ -747,6 +747,7 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
       { reason: "no_cli_thread", fullyReadable: true },
       { reason: "sqlite_unreadable", fullyReadable: false, incomplete: "unreadable" },
       { reason: "no_log_row", fullyReadable: false, incomplete: "unreadable" },
+      { reason: "no_log_row", fullyReadable: false, incomplete: "discovery" },   // a failed discovery is no plain miss
     ];
     for (const evidence of misses) {
       const w = world({ runningArgs: fresh, evidence });
@@ -758,6 +759,15 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
       expect(await resumed.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversationProof: "argv",
         currentConversation: expect.stringMatching(/^not established: /) });
     }
+  });
+
+  it("a record another capture writes while the seat's log read awaits stands, unreplaced, and is the answer", async () => {
+    let current: { threadId: string; recordedAt: string } | null = { threadId: "019a-a", recordedAt: "t1" };
+    const stored: unknown[] = [];
+    const store = { codexThreadOfProcess: () => current as never, recordCodexThread: (_id: string, r: unknown) => { stored.push(r); } };
+    const io = { readThreadEvidence: async () => { current = { threadId: "019b-b", recordedAt: "t2" }; return { thread: "019a-a", fullyReadable: true }; } };
+    expect(await readSeatCodexThread(io, store, "node-1", "sess-1", { pid: 200, startedAt: LSTART }, "/home/.codex")).toMatchObject({ thread: "019b-b", by: "record" });
+    expect(stored).toEqual([]);
   });
 
   it("a verified current thread wins over stale argv: Codex resumed on A that moved to the stored conversation in the same process", async () => {

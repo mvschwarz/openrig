@@ -1275,14 +1275,16 @@ export async function darwinProcessFacts(pid: number, reads: DarwinProcessReads 
 }
 
 /** #4474: the thread a Codex process is on, current logs first: what its own start-time-gated logs resolve (recorded when
- *  the read was complete), else the seat's record of that process on a plain `no_log_row` miss. `evidence` is the read. */
+ *  the read was complete), else the seat's record of that process on a plain `no_log_row` miss read completely. `evidence` is the read. */
 export async function readSeatCodexThread(io: Pick<InPlaceRestartIo, "readThreadEvidence">, records: CodexThreadRecordStore, nodeId: string,
   sessionId: string, process: { pid: number; startedAt: string }, codexHome: string): Promise<{ thread?: string; by?: "logs" | "record"; evidence: CodexThreadEvidence }> {
-  let evidence: CodexThreadEvidence;
-  try { evidence = await io.readThreadEvidence(process.pid, process.startedAt, codexHome); }
-  catch { evidence = { reason: "sqlite_unreadable", fullyReadable: false, incomplete: "unreadable" }; }
-  const current = await readCurrentCodexThread(nodeId, sessionId, process, () => ({ ...(evidence.thread ? { thread: evidence.thread } : {}),
-    reason: evidence.incomplete === "unreadable" ? "sqlite_unreadable" : evidence.reason, complete: evidence.fullyReadable }), records);
+  // The read runs inside the helper, between its record snapshots, so a record another capture writes meanwhile stands.
+  let evidence: CodexThreadEvidence = { reason: "sqlite_unreadable", fullyReadable: false, incomplete: "unreadable" };
+  const current = await readCurrentCodexThread(nodeId, sessionId, process, async () => {
+    try { evidence = await io.readThreadEvidence(process.pid, process.startedAt, codexHome); } catch { /* unreadable, as initialised */ }
+    return { ...(evidence.thread ? { thread: evidence.thread } : {}),
+      reason: evidence.incomplete === "unreadable" ? "sqlite_unreadable" : evidence.reason, complete: evidence.fullyReadable };
+  }, records);
   return { ...current, evidence };
 }
 

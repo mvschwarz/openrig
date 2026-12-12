@@ -38,7 +38,7 @@ export function parseCodexThreadRecord(json: string | null | undefined): CodexTh
 /** What one start-time-gated log read of a process found. */
 export interface CodexLogRead {
   thread?: string;
-  /** Why it named no thread. Only a plain `no_log_row` miss (Codex pruned the rows, or never wrote any) lets the record answer. */
+  /** Why it named no thread. Only a plain `no_log_row` miss (Codex pruned the rows, or never wrote any), read completely, lets the record answer. */
   reason?: CodexCaptureDiagnostic["reason"];
   /** False when the read detected incompleteness: a thread it names is used but not recorded. */
   complete?: boolean;
@@ -47,7 +47,7 @@ export interface CodexLogRead {
 /**
  * A seat's Codex thread for one process, current logs first. The gated log join is read every time; a thread it resolves
  * is the answer and replaces a record that names another. The seat's record of that exact process answers only a plain
- * `no_log_row` miss: ambiguous or unreadable logs are never turned into an answer by the record. A record another capture
+ * `no_log_row` miss read completely: ambiguous, unreadable or incompletely discovered logs are never turned into an answer by the record. A record another capture
  * made while this read awaited came from a later read: it stands, unreplaced, and is the answer.
  */
 export async function readCurrentCodexThread(
@@ -68,7 +68,7 @@ export async function readCurrentCodexThread(
     }
     return { thread: read.thread, by: "logs" };
   }
-  return read.reason === "no_log_row" && after ? { thread: after.threadId, by: "record" } : {};
+  return read.reason === "no_log_row" && read.complete !== false && after ? { thread: after.threadId, by: "record" } : {};
 }
 
 /** `readCurrentCodexThread` over a reader that reports its miss: the miss reaches `report` only when no thread is the answer. */
