@@ -304,6 +304,137 @@ describe("ContextMonitor", () => {
     expect(send.mock.calls[1]?.[1]).toContain("/compact");
   });
 
+
+  it.each(["unstamped", "foreign-generation"].flatMap(rejection =>
+    ["missing_sidecar", "parse_error", "no_reading"].flatMap(reason =>
+      ["sess-123", "conversation-B"].flatMap(next =>
+        [false, true].map(restart => ({ rejection, reason, next, restart }))))))(
+    "keeps a prepared map's $rejection conflict through $reason (restart=$restart) until accepted $next",
+    async ({ rejection, reason, next, restart }) => {
+      const now = Date.parse("2026-10-02T12:00:00Z");
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { node, sessionName } = seedClaudeNode();
+      db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("sess-123", node.id);
+      let send = installRealCompactionEnforcer();
+      const usage = { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
+        context_window: { ...VALID_SIDECAR.context_window, used_percentage: 90 } };
+      writeSidecar(sessionName, usage);
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(1);
+      const attemptId = send.enforcer.getPreparationState(sessionName)!.attemptId;
+      writeSidecar(sessionName, { ...usage, session_id: "unproven-B",
+        occupant_generation: rejection === "unstamped" ? null : "retired-generation" });
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(1);
+      if (restart) send = installRealCompactionEnforcer(80, { daemonInstance: "restarted-daemon" });
+      const before = send.mock.calls.length;
+      const sidecar = join(tmpDir, "state", "context-usage", `${sessionName}.json`);
+      if (reason === "missing_sidecar") rmSync(sidecar);
+      else if (reason === "parse_error") writeFileSync(sidecar, "{");
+      else vi.spyOn(store, "persist").mockImplementationOnce(() => { throw new Error("fixture read failed"); });
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before);
+      expect(send.enforcer.getPreparationState(sessionName)).toMatchObject({
+        attemptId, status: "waiting", conversationIdentityUnresolved: true });
+      writeSidecar(sessionName, { ...usage, session_id: next });
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before + (next === "sess-123" ? 1 : 0));
+      if (next === "sess-123") expect(send.mock.calls.at(-1)?.[1].startsWith("/compact")).toBe(true);
+      else expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+    });
+
+  it.each(["missing_sidecar", "parse_error"].flatMap(reason => [false, true].map(restart => ({ reason, restart }))))(
+    "keeps a disagreeing hook's prepared-map hold through absent evidence after $reason (restart=$restart)",
+    async ({ reason, restart }) => {
+      const { node, sessionName } = seedClaudeNode();
+      let send = installRealCompactionEnforcer();
+      const usage = { ...VALID_SIDECAR, sampled_at: new Date().toISOString(),
+        context_window: { ...VALID_SIDECAR.context_window, used_percentage: 90 } };
+      writeSidecar(sessionName, usage);
+      await monitor.pollOnce();
+      db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("older-X", node.id);
+      const sidecar = join(tmpDir, "state", "context-usage", `${sessionName}.json`);
+      if (reason === "missing_sidecar") rmSync(sidecar);
+      else writeFileSync(sidecar, "{");
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(1);
+      db.prepare("UPDATE sessions SET resume_token = NULL WHERE node_id = ?").run(node.id);
+      if (restart) send = installRealCompactionEnforcer(80, { daemonInstance: "restarted-daemon" });
+      const before = send.mock.calls.length;
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before);
+      writeSidecar(sessionName, usage);
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before + 1);
+      expect(send.mock.calls.at(-1)?.[1].startsWith("/compact")).toBe(true);
+    });
+
+  it.each(["rejected", "hook"].flatMap(conflict =>
+    ["missing_sidecar", "parse_error", "no_reading"].flatMap(reason =>
+      [false, true].map(restart => ({ conflict, reason, restart })))))(
+    "keeps an owed restore's $conflict hold through absent evidence after $reason (restart=$restart)",
+    async ({ conflict, reason, restart }) => {
+      const now = Date.parse("2026-10-02T12:00:00Z");
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { node, sessionName } = seedClaudeNode();
+      const notice = vi.fn();
+      let { send } = await compactFreshSeat(sessionName, now, 80, { onRestoreDeliveryFailure: notice });
+      const sidecar = join(tmpDir, "state", "context-usage", `${sessionName}.json`);
+      if (conflict === "rejected") writeSidecar(sessionName, { ...VALID_SIDECAR, session_id: "unproven-B",
+        sampled_at: new Date(now).toISOString(), occupant_generation: null });
+      else {
+        db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("older-X", node.id);
+        rmSync(sidecar);
+      }
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(2);
+      db.prepare("UPDATE sessions SET resume_token = NULL WHERE node_id = ?").run(node.id);
+      if (restart) send = installRealCompactionEnforcer(80, { daemonInstance: "restarted-daemon", onRestoreDeliveryFailure: notice });
+      const before = send.mock.calls.length;
+      if (reason === "missing_sidecar") rmSync(sidecar, { force: true });
+      else if (reason === "parse_error") writeFileSync(sidecar, "{");
+      else vi.spyOn(store, "persist").mockImplementationOnce(() => { throw new Error("fixture read failed"); });
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before);
+      expect(notice).toHaveBeenCalledWith(expect.objectContaining({
+        lastDelivery: expect.objectContaining({ reason: "conversation_identity_unknown", ok: false }) }));
+      writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
+        context_window: { ...VALID_SIDECAR.context_window, used_percentage: 20 } });
+      for (let i = 0; i < 4; i++) await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before + 3);
+      expect(send.mock.calls.slice(before).map(call => call[1])).toEqual([
+        expect.stringContaining("OpenRig post-compaction turn boundary."),
+        expect.stringContaining("restoring this Claude session after compaction"),
+        expect.stringContaining("Now audit your compaction restore"),
+      ]);
+      expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
+    });
+
+  it.each(["prepared", "post-compact"].flatMap(stage =>
+    ["missing_sidecar", "parse_error", "no_reading"].map(reason => ({ stage, reason }))))(
+    "delivers and reports the $stage path with no identity evidence after $reason",
+    async ({ stage, reason }) => {
+      const now = Date.parse("2026-10-02T12:00:00Z");
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { sessionName } = seedClaudeNode(); // No hook or resume token.
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const send = installRealCompactionEnforcer();
+      writeSidecar(sessionName, { ...VALID_SIDECAR, sampled_at: new Date(now).toISOString(),
+        context_window: { ...VALID_SIDECAR.context_window, used_percentage: 90 } });
+      await monitor.pollOnce();
+      if (stage === "post-compact") await monitor.pollOnce();
+      const before = send.mock.calls.length;
+      const sidecar = join(tmpDir, "state", "context-usage", `${sessionName}.json`);
+      if (reason === "missing_sidecar") rmSync(sidecar);
+      else if (reason === "parse_error") writeFileSync(sidecar, "{");
+      else vi.spyOn(store, "persist").mockImplementationOnce(() => { throw new Error("fixture read failed"); });
+      await monitor.pollOnce();
+      expect(send).toHaveBeenCalledTimes(before + 1);
+      expect(send.mock.calls.at(-1)?.[1]).toContain(stage === "prepared" ? "/compact" : "OpenRig post-compaction turn boundary.");
+      expect(warning).toHaveBeenCalledWith("[compaction] delivering without current conversation identity",
+        expect.objectContaining({ sessionName, stage: stage === "prepared" ? "compact" : "turn_boundary" }));
+    });
+
   it("drains A's owed restore exactly once while an unproven B remains the newest sample", async () => {
     const now = Date.parse("2026-10-02T12:00:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);

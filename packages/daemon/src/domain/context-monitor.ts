@@ -207,21 +207,24 @@ export class ContextMonitor {
         });
         return;
       }
+      // Read the owned hook once. Without an accepted sample it can agree with the attempt or expose a conflict;
+      // it cannot establish that a different conversation replaced it.
+      const hookIdentity = { sessionName: session.session_name, sessionId: session.resume_token };
+      const hookSessionId = contextSampleOwnership(this.db, session.node_id, hookIdentity, session.generation_uuid) === "current"
+        ? session.resume_token : null;
       // The newest sample, however old: a held map whose context has since dropped, or whose conversation changed, never
       // compacts (#2682).
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
         lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
         ...(rejectedObservation ? { conversationChangeOnly: true } : {}),
+        ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
         isObservationCurrent: () => this.isCurrentSession(session),
       });
       if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;
       if (!this.compactionEnforcer.hasPendingPostCompactStage?.(session.session_name, { cwd: session.cwd, runtime: session.runtime })) return;
       // A rejected write cannot start /compact, but it must not strand this occupant's owed restore.
       // When usage is absent, the existing hook/resume record can still identify its conversation.
-      const hookIdentity = { sessionName: session.session_name, sessionId: session.resume_token };
-      const hookSessionId = contextSampleOwnership(this.db, session.node_id, hookIdentity, session.generation_uuid) === "current"
-        ? session.resume_token : null;
       // A matching hook belongs to this occupant, but may predate the retained sample. A disagreement on a rejected
       // poll proves no conversation order: keep the restore owed until an accepted sample establishes the identity.
       const restoreSessionId = rejectedObservation
@@ -232,9 +235,11 @@ export class ContextMonitor {
         cwd: session.cwd,
         runtime: session.runtime,
         transcriptPath: usage?.transcriptPath ?? null,
-        sessionId: restoreSessionId,
-        // A hook alone may match the owed attempt, but cannot establish that its conversation ended.
-        ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
+        sessionId: rejectedObservation ? null : restoreSessionId,
+        // Retained usage plus a matching hook can deliver, but cannot clear an earlier unresolved conflict.
+        ...(rejectedObservation
+          ? { identityConflict: !restoreSessionId, fallbackSessionId: restoreSessionId }
+          : !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
         isObservationCurrent: () => this.isCurrentSession(session),
       });
     } catch {
