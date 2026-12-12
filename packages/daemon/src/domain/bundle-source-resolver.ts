@@ -121,6 +121,17 @@ export class LegacyBundleSourceResolver {
 
 import { parsePodBundleManifest, validatePodBundleManifest, normalizeIncludedLoginFiles, type PodBundleManifest } from "./bundle-types.js";
 
+/** Resolve a pod bundle's rig spec inside its extraction root, refusing a path that escapes it.
+ *  The manifest validator already keeps `rig_spec` a safe relative path; this is the same containment
+ *  the legacy resolver has had, applied at the one point the pod resolver turns it into a real path. */
+export function podRigSpecPath(tempDir: string, rigSpec: string): string {
+  const specPath = nodePath.resolve(tempDir, rigSpec);
+  if (!isPathInsideRoot(specPath, tempDir)) {
+    throw new Error(`Rig spec path '${rigSpec}' escapes bundle workspace`);
+  }
+  return specPath;
+}
+
 /** Result of resolving a pod-aware bundle */
 export interface PodBundleResolvedSource {
   specPath: string;
@@ -179,7 +190,7 @@ export class PodBundleSourceResolver {
         includedLoginFiles: normalizeIncludedLoginFiles(m["included_login_files"]),
       };
 
-      const specPath = nodePath.join(tempDir, manifest.rigSpec);
+      const specPath = podRigSpecPath(tempDir, manifest.rigSpec);
       if (!fs.existsSync(specPath)) {
         throw new Error(`Bundle missing rig spec at ${manifest.rigSpec}`);
       }
