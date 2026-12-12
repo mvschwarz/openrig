@@ -150,7 +150,7 @@ runbook and its reminder, not in Work." Don't promise a Work version that shows 
 
 OpenRig's built-in web UI (not Studio) fills a mission's Queue tab from its slices, so a service with no areas shows
 "NO QITEMS" there even when rows tagged to it are open. Don't read that as no open work:
-`rig queue list --mission <service>` lists them.
+`rig queue list -A --mission <service> --tag project:<project-id>` lists them.
 
 ## Run it
 - **Intake:** claim a row that's the service's; hand one that isn't to its owner with one line. The receiver tags (see set-up step 7).
