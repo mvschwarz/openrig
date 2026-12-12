@@ -95,8 +95,17 @@ runner looks up `omp` on the daemon's PATH, then the pane's, and starts only
 an `omp.exe` or `omp.com` it finds there, so an npm `.cmd` or `.ps1` shim on
 its own is not enough. OMP keeps its settings, logs and sessions in the
 seat's folder: the runner points both `HOME` and `USERPROFILE` there.
-Resuming a seat continues its recorded session file. `runtime: omp-tui` isn't
-part of this native experiment yet.
+Resuming a seat continues its recorded session file.
+
+## Oh My Pi terminal UI seats
+
+A member with `runtime: omp-tui` runs OMP's own terminal UI in a psmux
+PowerShell pane. The daemon resolves `omp` on its launch PATH, and an npm
+`omp.cmd` shim starts its Node entry. OMP gets the same arguments and the same
+allowlisted environment as on Linux and macOS, plus the Windows system
+locations (`SystemRoot`, `WINDIR`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`). Its
+`HOME` and `USERPROFILE` both point at the seat's folder, and the paired `rig`
+comes first on its PATH. A resume reopens the seat's recorded session file.
 
 The native path uses one command and npm shim resolver shared by the daemon
 and the standalone hook. Launch and observation share Windows environment
