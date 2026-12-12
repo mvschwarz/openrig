@@ -304,15 +304,16 @@ configurations, as below; do not take the pin from a cached page summary.
    separates project files, not that Codex home. `rig setup` lists these writes. If they'd rather keep
    their folder as it is, offer a separate copy, such as a git worktree.
    If the plan declares non-interruptive or broad access, say so plainly before asking for their yes.
-   Before their yes, explain the team's permission defaults. Claude's team
-   default adds allowances for ordinary `rig` commands, project reads, common
-   tests and the team's roster file. Branches, commits, running their program,
-   installs and other shell commands may ask, depending on existing native rules. A Codex seat
-   uses its configured writable roots and may ask for broader access. When a
-   prompt appears, they can answer in that seat's terminal or through you.
-   Their own agent's mode isn't the team's; existing user and project rules
-   can still affect the seats. Their yes starts the team; it isn't a yes to
-   later prompts.
+   Before their yes, explain the team's permission defaults. A newly created
+   Claude team with no explicit policy, native rules or saved choice starts in
+   native Auto. OpenRig selects it explicitly; Auto lets Claude decide which
+   actions can proceed and can still prompt. Explain how to choose Manual
+   through `rig seat set-permissions <seat> --mode manual --reason "Prefer Manual"`;
+   if already chosen, preserve it before first launch using the materialize-only
+   path in `applying-a-permission-policy`. Do not add a choose-first question.
+   Existing teams and custom choices keep their settings. Codex keeps its
+   configured writable roots and may ask for broader access. Their launch yes
+   does not answer later native prompts; their own agent's mode is separate.
    - **A Codex seat with network off can't reach OpenRig from its sandbox.** `rig`
      reaches OpenRig over 127.0.0.1, so in a seat whose `codex_permissions`
      turn network off, every queue read, claim, question and handoff waits
@@ -333,8 +334,9 @@ configurations, as below; do not take the pin from a cached page summary.
      and don't ask again, when it covers the commands this goal will repeat
      in this project. Keeping prompts on covers them all. A choice for other
      commands or another scope, such as a user-wide rule for `rig` commands,
-     doesn't: make the one offer below for the commands it leaves out.
-   - **Otherwise, one offer before their yes:** name the command families
+     doesn't authorize broader changes. For a new default-Auto team, explain
+     Manual without requiring another choice.
+   - **For existing or custom permission setups, only when wanted:** name the command families
      this goal will repeat in their folder that the team default leaves
      asking: running what the team builds (for example `python3 <its tool>.py`
      or `node <its script>`), the project's test command when it isn't one of
@@ -347,7 +349,7 @@ configurations, as below; do not take the pin from a cached page summary.
      skill's Codex rules. On their yes, apply it with
      `applying-a-permission-policy`. Say what still asks: a command joined
      with `&&`, `;` or a pipe asks unless every part is allowed, and on Claude
-     seats OpenRig's lifecycle commands still ask. On a no, keep the team
+     seats retaining the allowance-based default, OpenRig's lifecycle commands still ask. On a no, keep the team
      default and don't offer again.
    For a team that already exists, `rig seat status <seat>` shows each seat's
    planned permissions: the native mode, where it comes from, what OpenRig
@@ -637,7 +639,7 @@ This is not bypass mode; explicit user ask/deny rules still apply. Codex launche
 access**, not a command allowlist, within the OS user's existing rights. Its
 full-access and migration notices are acknowledged for that launch. Explicit
 seat permission choices, authored policies and named Codex profiles keep their
-existing meaning. Other teams use the narrower launch default described in
+existing meaning. New Claude teams select native Auto as described in
 `applying-a-permission-policy` unless an explicit choice takes precedence. These
 grants do not change role responsibilities or authorize unselected work.
 

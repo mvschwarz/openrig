@@ -16,7 +16,7 @@ import { claudePostureFlag, claudeClassicRendererEnvPrefix } from "./yolo-mode.j
 import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { observeClaudePaneRuntime, observeClaudeResumeLaunch, verifyClaudePaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { observeClaudePermission, type AppliedLaunchObservation } from "../domain/permission-drift.js";
-import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
+import { automaticPermissionFallbackWarning, unresolvedClaudePermissionModes, type AutomaticPermissionFallback } from "../domain/native-permission-selection.js";
 import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs, type SeatLaunchAdditions } from "../domain/seat-launch-additions.js";
 
@@ -103,6 +103,7 @@ export class ClaudeResumeAdapter {
     occupantGeneration?: string,
     observeClaudeReopen?: boolean,
     script?: string,
+    automaticPermissionFallback?: AutomaticPermissionFallback,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Claude resume not available" };
@@ -119,6 +120,7 @@ export class ClaudeResumeAdapter {
     const mcpArg = mcpArgs.map(arg => ` ${shellQuote(arg)}`).join("");
     const additionArgs = seatLaunchAdditionArgs(launchAdditions);
     const additionArg = seatLaunchAdditionShellArgs(launchAdditions, shellQuote); // each flag bare, each value quoted
+    const defaultWarnings: string[] = [];
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (selectedPermissionMode !== undefined) {
       try {
@@ -127,7 +129,14 @@ export class ClaudeResumeAdapter {
           ...(executable ? { executable } : {}), ...(script ? { script } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}),
           ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true,
           ...(continuation?.configDir !== undefined ? { continuationConfigDir: continuation.configDir } : {}) }, selectedPermissionMode);
-      } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
+      } catch (error) {
+        const warning = automaticPermissionFallbackWarning(error, selectedPermissionMode, automaticPermissionFallback);
+        if (!warning) return { ok: false, code: "permission_selection_refused", message: (error as Error).message };
+        selectedPermissionMode = undefined;
+        kernelAuthority = automaticPermissionFallback!.kernelAuthority;
+        teamPermissionDefault = automaticPermissionFallback!.teamPermissionDefault;
+        defaultWarnings.push(warning);
+      }
     }
     // A seat's own subscription token, as on a fresh launch (claude-code-adapter.ts).
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
@@ -136,7 +145,7 @@ export class ClaudeResumeAdapter {
       catch (error) { return { ok: false, code: "api_key_unavailable", message: (error as Error).message }; }
     }
     const requiresApiKey = seatToken?.ref.kind === "api-key";
-    const tokenWarnings: string[] = [...(managed?.warnings ?? seatToken?.warnings ?? [])];
+    const tokenWarnings: string[] = [...defaultWarnings, ...(managed?.warnings ?? seatToken?.warnings ?? [])];
     if (seatToken) tokenWarnings.push(...(await this.options.claudeManagedLaunch?.tokenPrecedenceWarnings?.(nodeId!, seatToken.ref) ?? []));
     const choice = { claudePermissions, claudeAutoMode, kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture, permissionMode: selectedPermissionMode,
       // The version gate reads the Claude this resume runs, not PATH's.

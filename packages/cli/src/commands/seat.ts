@@ -62,7 +62,7 @@ interface SeatStatusResponse {
     supported?: { compaction: string; model: string }; limits?: string; error?: string;
   };
   permissions?: {
-    selectionState: "explicit" | "inherit" | "unknown";
+    selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: { mode: string } | null;
     lastLaunchArguments: { value: string | null; approvalPolicy?: string } | null;
     nativeEffect: "unverified";
@@ -445,10 +445,10 @@ function printHuman(status: SeatStatusResponse): void {
       if (source === "system_default") return "OpenRig default";
       return source;
     };
-    const modeStr = p.desired?.mode
+    const modeStr = p.desired?.mode && p.selectionState !== "automatic"
       ? `${p.desired.mode} (explicit)`
       : p.effective
-      ? `${p.effective.effectiveMode} (${formatSource(p.effective.source)}${p.effective.fallbackReason ? `; ${p.effective.fallbackReason}` : ""})`
+      ? `${p.effective.effectiveMode} (${formatSource(p.effective.source)}${p.effective.fallbackReason ? `; ${p.effective.fallbackReason}` : ""}${p.selectionState === "automatic" ? "; automatic default recorded" : ""})`
       : p.selectionState;
     console.log(`Permission mode for future launches: ${modeStr}`);
     console.log(`Last launch arguments: ${p.lastLaunchArguments?.value ?? "unknown"}${p.lastLaunchArguments?.approvalPolicy ? `; approval=${p.lastLaunchArguments.approvalPolicy}` : ""}`);
@@ -1984,6 +1984,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       if (res.status >= 400) {
         printSeatError(res.data as unknown as SeatStatusError, `Runtime switch failed (HTTP ${res.status})`);
+        for (const warning of (res.data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
         process.exitCode = res.status >= 500 ? 2 : 1;
         return;
       }
@@ -1997,6 +1998,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       // The successor's own permission question is waiting on a person; the switch goes on in the daemon.
       if (data["waiting"] === true) {
         console.log(String(data["message"]));
+        for (const warning of (data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
         return;
       }
       if (data["changed"] === false) {
@@ -2012,9 +2014,11 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       if (accountToken) console.log(`Claude token reference: ${accountToken.label}, read from ${accountToken.tokenFile} at launch`);
       console.log(`Settings on ${String(data["to"])}:`);
       for (const line of switchPlanSettingLines(data)) console.log(line);
-      const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; blocker?: { code: string; message: string } } | undefined;
+      const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; fallback?: string; blocker?: { code: string; message: string } } | undefined;
       if (data["dryRun"] && permissionCheck?.blocker) {
         console.log(`Blocker (${permissionCheck.blocker.code}). ${permissionCheck.blocker.message}`);
+      } else if (data["dryRun"] && permissionCheck?.fallback) {
+        console.log(permissionCheck.fallback);
       } else if (data["dryRun"] && permissionCheck?.status === "offered") {
         console.log(`The installed Claude offers permission mode '${permissionCheck.mode}'.`);
       }

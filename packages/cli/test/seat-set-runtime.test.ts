@@ -159,6 +159,18 @@ describe("rig seat set-runtime", () => {
     expect(json.exitCode).toBe(0);
   });
 
+  it("describes kept automatic Auto and its unavailable-support fallback without calling it the person's choice", async () => {
+    const fallback = "Native Auto default unavailable for the successor; its launch will keep the prior team defaults if support is still unavailable.";
+    const answer = { status: 200, data: { ...plan, from: "claude-code", to: "claude-code", accountHome: "/accounts/next", permission: { mode: "auto", source: "kept", automaticDefault: true },
+      permissionCheck: { mode: "auto", status: "unverified", fallback } } };
+    const human = await run(answer, ["dev.impl@my-rig", "--runtime", "claude-code", "--account-home", "/accounts/next", "--reason", "Move account", "--dry-run"]);
+    expect(human.logs).toContain("  permissions: OpenRig's automatic Auto default, kept; member and rig policies still take precedence");
+    expect(human.logs).toContain(fallback);
+    expect(human.logs.join("\n")).not.toContain("Blocker");
+    expect(human.logs.join("\n")).not.toContain("auto (the seat's own choice");
+    expect(human.exitCode).toBeFalsy();
+  });
+
   it("a completed switch says the successor confirmed, and what happened to the seat's queue", async () => {
     const done = { ...plan, dryRun: false, switchId: "01SW", confirmation: { note: "picking up the review", at: "x" }, openRows: 3, claimsMoved: 1, recoveryPending: false };
     const { calls, logs, exitCode } = await run({ status: 200, data: done }, ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Codex limit", "--confirm-timeout", "120"]);
@@ -183,6 +195,31 @@ describe("rig seat set-runtime", () => {
     const json = await run({ status: 200, data: pending }, [...args, "--json"]);
     expect(JSON.parse(json.logs.join("\n"))).toEqual(pending);
     expect(json.exitCode).toBe(1);
+  });
+
+  it("prints the adapter fallback warning when successor readiness fails", async () => {
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    const refusal = { ok: false, code: "runtime_switch_failed", message: "Successor readiness failed.", warnings: [warning] };
+    const { errors, exitCode } = await run({ status: 409, data: refusal },
+      ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Select account"]);
+    expect(errors.filter(line => line === "Warning: " + warning)).toEqual(["Warning: " + warning]);
+    expect(exitCode).toBe(1);
+  });
+
+  it.each([false, true])("prints warnings while an account move waits on a person, without claiming completion (fallback=%s)", async fallback => {
+    const warnings = fallback ? ["Native Auto default unavailable; the earlier permission defaults were used."] : [];
+    const waiting = { ok: true, waiting: true, switchId: "01SW", seat: { ref: "dev.impl@my-rig" },
+      to: "claude-code", ask: { id: "ask1", askedOf: "person@external", answerBy: null },
+      message: "Waiting on a person: the successor asked a permission question (ask1).", warnings };
+    const args = ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Select account"];
+    const { logs, errors, exitCode } = await run({ status: 202, data: waiting }, args);
+    expect(logs).toEqual([waiting.message]);
+    expect(errors).toEqual(warnings.map(warning => "Warning: " + warning));
+    expect(exitCode).toBeFalsy();
+    const json = await run({ status: 202, data: waiting }, [...args, "--json"]);
+    expect(JSON.parse(json.logs.join("\n"))).toEqual(waiting);
+    expect(json.errors).toEqual([]);
+    expect(json.exitCode).toBeFalsy();
   });
 
   it("a switch that didn't happen says why and what's unchanged, and exits 1", async () => {

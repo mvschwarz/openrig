@@ -1,3 +1,4 @@
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -247,6 +248,15 @@ describe("Node Inventory Projection", () => {
     } finally {
       setDaemonTmuxServer([]);
     }
+  });
+
+  it("Claude inventory resume keeps its existing launch display when automatic Auto is recorded", () => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig", { resumeType: "claude", resumeToken: "abc-123-def" });
+    new NativePermissionStore(db).recordNewTeamDefault("node-1");
+    // The batched permission resolver serves Codex; Claude's displayed resume is not a fresh-launch plan.
+    expect(getNodeInventory(db, "rig-1").find(e => e.logicalId === "dev.impl")?.resumeCommand)
+      .toBe("claude --permission-mode acceptEdits --resume 'abc-123-def'");
   });
 
   // Test 5: resumeCommand uses correct runtime syntax

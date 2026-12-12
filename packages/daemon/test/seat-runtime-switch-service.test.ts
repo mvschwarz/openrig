@@ -1149,6 +1149,66 @@ profiles:
     expect(handover).toContain(`  rig seat set-runtime ${SEAT} --confirm ${id} --note "`);
   });
 
+  it.each([false, true])("a Claude account move preserves automatic provenance (later policy=%s)", async policy => {
+    const targetHome = path.join(home, "claude-auto-next"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    const store = new NativePermissionStore(db); store.recordNewTeamDefault(nodeId);
+    if (policy) db.prepare("UPDATE nodes SET permission_policy = 'builtin:locked', policy_launch_posture = 'floor' WHERE id = ?").run(nodeId);
+    const claude = adapter("claude-code");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    const request = { seatRef: SEAT, runtime: "claude-code", reason: "Select account", accountHome: targetHome };
+    const preview = await svc.setRuntime({ ...request, dryRun: true });
+    expect(preview).toMatchObject({ ok: true, permission: { mode: "auto", source: "kept", automaticDefault: true } });
+    expect(preview).not.toHaveProperty("permissionCheck.blocker");
+    successorConfirms(svc);
+    expect(await svc.setRuntime(request)).toMatchObject({ ok: true, changed: true });
+    const binding = vi.mocked(claude.launchHarness).mock.calls[0]![0];
+    expect(binding.permissionMode).toBe(policy ? undefined : "auto");
+    expect(binding.automaticPermissionFallback).toEqual(policy ? undefined : { kernelAuthority: false, teamPermissionDefault: true });
+    expect(store.read(nodeId)).toMatchObject({ mode: "auto", actor: "openrig", reason: "Native Auto default for a new Claude team." });
+  });
+
+  it.each(["ready", "not-ready", "throws"])("an account switch keeps the adapter fallback warning (%s)", async readiness => {
+    const targetHome = path.join(home, "claude-auto-next"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).recordNewTeamDefault(nodeId);
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    const claude = adapter("claude-code");
+    vi.mocked(claude.launchHarness).mockResolvedValue({ ok: true, resumeToken: "11111111-2222-4333-8444-555555555555", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
+    const svc = service({ runtimeAdapters: { "claude-code": claude }, readinessTimeoutMs: 50 });
+    if (readiness === "ready") successorConfirms(svc);
+    const result = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", accountHome: targetHome });
+    expect(result.ok).toBe(readiness === "ready");
+    expect((result as { warnings?: string[] }).warnings?.filter(note => note === warning)).toEqual([warning]);
+  });
+
+  it("keeps the adapter fallback warning when the commit and reverse pane exchange both fail", async () => {
+    const targetHome = path.join(home, "claude-auto-next"); fs.mkdirSync(targetHome);
+    db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
+    new NativePermissionStore(db).recordNewTeamDefault(nodeId);
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    const claude = adapter("claude-code");
+    vi.mocked(claude.launchHarness).mockResolvedValue({ ok: true, resumeToken: "11111111-2222-4333-8444-555555555555", resumeType: "claude_id", warnings: [warning] });
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
+    successorConfirms(svc);
+    db.exec("CREATE TEMP TRIGGER fail_switch_commit BEFORE UPDATE OF runtime ON nodes BEGIN SELECT RAISE(FAIL, 'controlled commit failure'); END");
+    const exchange = fakeTmux.swapRuntimeSwitchPanes.getMockImplementation()!;
+    fakeTmux.swapRuntimeSwitchPanes.mockImplementationOnce(exchange)
+      .mockResolvedValueOnce({ ok: false, code: "runtime_switch_target_changed", message: "reverse exchange failed" });
+
+    const result = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Select account", accountHome: targetHome });
+    expect(result).toMatchObject({ ok: false, recoveryPending: true,
+      guidance: expect.stringContaining("rig seat set-runtime " + SEAT + " --recover") });
+    expect((result as { message: string }).message).toContain("controlled commit failure");
+    expect((result as { message: string }).message).toContain("reverse exchange failed");
+    expect(fakeTmux.swapRuntimeSwitchPanes).toHaveBeenCalledTimes(2);
+    expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxPane).toBe("%0");
+    expect(panes.get(SEAT)).toBe("%5");
+    expect((result as { warnings?: string[] }).warnings?.filter(note => note === warning)).toEqual([warning]);
+  });
+
   it("a switch to Claude Code with an explicit Manual mode allows the successor's own steps too", async () => {
     const claude = adapter("claude-code");
     const svc = service({ runtimeAdapters: { codex: adapter("codex"), "claude-code": claude } });
@@ -1230,11 +1290,17 @@ profiles:
     body: "Allow Bash(printf QA_PERMISSION_PROBE)?", nudge: false, tags: ["runner-permission", `permission-node:${nodeId}`,
       `permission-generation:${generation}`, "permission-native-hook:claude-code", `permission-answer-by:${new Date(answerBy).toISOString()}`] })).qitemId;
 
-  it("a staged successor's own permission question holds the switch open until it's answered, says so once, then the move goes on", async () => {
+  it.each([false, true])("a staged successor's own permission question holds the switch open until it's answered, says so once, then the move goes on (fallback=%s)", async fallback => {
     const targetHome = path.join(home, "claude-api-2"); fs.mkdirSync(targetHome);
     db.prepare("UPDATE nodes SET runtime = 'claude-code', claude_token_ref = NULL, codex_config_profile = NULL WHERE id = ?").run(nodeId);
-    new NativePermissionStore(db).write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
-    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } });
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    const permissions = new NativePermissionStore(db);
+    const claude = adapter("claude-code");
+    if (fallback) {
+      permissions.recordNewTeamDefault(nodeId);
+      vi.mocked(claude.launchHarness).mockResolvedValue({ ok: true, resumeToken: "11111111-2222-4333-8444-555555555555", resumeType: "claude_id", warnings: [warning] });
+    } else permissions.write(nodeId, { runtime: "claude-code", mode: "manual" }, "the person", "chose Manual");
+    const svc = service({ runtimeAdapters: { "claude-code": claude } });
     const waiting = vi.fn();
     let askId: string | null = null, polls = 0;
     onSleep = async () => {
@@ -1251,6 +1317,8 @@ profiles:
     expect(result).toMatchObject({ ok: true, changed: true, confirmation: { note: "Answered; carrying on" } });
     expect(waiting).toHaveBeenCalledTimes(1);
     expect(waiting).toHaveBeenCalledWith(expect.objectContaining({ askId, askedOf: "lead@seat-rig", seat: SEAT }));
+    const notices = waiting.mock.calls[0]![0].warnings ?? [];
+    expect(notices.filter((note: string) => note === warning)).toEqual(fallback ? [warning] : []);
     expect(openSwitch()).toMatchObject({ phase: "finished" });
   });
 

@@ -136,7 +136,7 @@ export interface ClaudeSeatRelaunch {
    *  what that launch selected and why, on every relaunch that reached the selection. */
   relaunchInPane(rigId: string, logicalId: string, snapshotId: string, opts?: { effort?: string }): Promise<
     | { ok: true; status: "resumed"; warnings: string[]; effort?: LaunchEffortSelection }
-    | { ok: false; effect: "none" | "unknown"; code: string; message: string; effort?: LaunchEffortSelection }>;
+    | { ok: false; effect: "none" | "unknown"; code: string; message: string; warnings?: string[]; effort?: LaunchEffortSelection }>;
 }
 
 /** What would outrank a Claude seat's own token at its next launch (`ClaudeManagedLaunch.credentialPrecedence`). */

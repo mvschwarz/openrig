@@ -12,6 +12,16 @@ export interface StoredNativePermissionSelection extends NativePermissionSelecti
   updatedAt: string;
 }
 
+export type ProvenancedPermissionSelection = NativePermissionSelection & Partial<Pick<StoredNativePermissionSelection, "actor" | "reason">>;
+
+const NEW_TEAM_AUTO_REASON = "Native Auto default for a new Claude team.";
+
+/** Only the default written by creation; an operator's Auto remains an explicit choice. */
+export function isNewTeamAutoDefault(selection: { runtime: string; mode: string; actor?: string; reason?: string } | null | undefined): boolean {
+  return selection?.runtime === "claude-code" && selection.mode === "auto" && selection.actor === "openrig"
+    && selection.reason === NEW_TEAM_AUTO_REASON;
+}
+
 export type PermissionModeSource = "explicit" | "member_spec" | "rig_spec" | "kernel_default" | "system_default";
 
 export interface ResolvedSeatPermission {
@@ -23,7 +33,7 @@ export interface ResolvedSeatPermission {
 }
 
 export type LaunchOverrideSelectionFact =
-  | { state: "available"; value: { runtime: string; mode: string } | null | undefined }
+  | { state: "available"; value: { runtime: string; mode: string; actor?: string; reason?: string } | null | undefined }
   | { state: "unavailable"; error: unknown };
 
 export interface LaunchDefaultMetadata {
@@ -44,7 +54,7 @@ export interface LaunchOverrideFacts {
   claudePermissions?: ClaudePermissionRules;
   claudeAutoMode?: ClaudeAutoModeChoice;
   launchDefaultMetadata?: LaunchDefaultMetadata | null;
-  target?: { selection: NativePermissionSelection | null; codexProfile: string | null };
+  target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null };
 }
 
 export function validatePersistedPermissionSelection(row: { runtime: string; mode: string }): NativePermissionSelection {
@@ -79,7 +89,7 @@ function resolveLaunchDefaultFromMetadata(
 /** Pure launch-permission decision over already-read facts, shared by NativePermissionStore.launchOverride and batched node inventory. */
 export function resolveLaunchOverrideFromFacts(
   facts: LaunchOverrideFacts,
-): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions"> {
+): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "automaticPermissionFallback"> {
   const ruleBinding = { ...(facts.claudePermissions === undefined ? {} : { claudePermissions: facts.claudePermissions }),
     ...(facts.claudeAutoMode === undefined ? {} : { claudeAutoMode: facts.claudeAutoMode }) };
   let selection: NativePermissionSelection | null;
@@ -112,13 +122,23 @@ export function resolveLaunchOverrideFromFacts(
     if (selection) throw new Error(`Seat ${facts.nodeId} records both a Codex permission envelope and the ${selection.mode} mode; launch refused. Choose one with rig seat set-permissions <seat> --codex-permissions <file> or --mode <mode> --reason <reason>.`);
     return { codexPermissions, kernelAuthority: false, teamPermissionDefault: false };
   }
+  const recorded = facts.target ? facts.target.selection : facts.selection.state === "available" ? facts.selection.value : undefined;
+  const automatic = isNewTeamAutoDefault(recorded);
+  const policyOverridesDefault = automatic && (facts.launchDefaultMetadata?.memberPolicy != null
+    || facts.launchDefaultMetadata?.rigPolicy != null || facts.claudePermissions !== undefined);
+  if (policyOverridesDefault) selection = null;
   const launchDefault = selection
     ? undefined
     : resolveLaunchDefaultFromMetadata(facts.runtime, facts.launchDefaultMetadata, facts.target?.codexProfile, facts.claudePermissions !== undefined);
   if (launchDefault === "kernel") {
     return { ...ruleBinding, kernelAuthority: true, teamPermissionDefault: false, launchPosture: facts.runtime === "codex" ? "full_bypass" : "floor" };
   }
-  return { ...ruleBinding, kernelAuthority: false, teamPermissionDefault: launchDefault === "team", ...permissionBindingOverride(selection) };
+  const priorDefault = automatic
+    ? resolveLaunchDefaultFromMetadata(facts.runtime, facts.launchDefaultMetadata, undefined, facts.claudePermissions !== undefined)
+    : undefined;
+  return { ...ruleBinding, kernelAuthority: false, teamPermissionDefault: launchDefault === "team", ...permissionBindingOverride(selection),
+    ...(policyOverridesDefault ? { permissionMode: undefined } : {}),
+    ...(automatic && !policyOverridesDefault ? { automaticPermissionFallback: { kernelAuthority: priorDefault === "kernel", teamPermissionDefault: priorDefault === "team" } } : {}) };
 }
 
 /** Why a seat whose policy asks for auto launches at the floor: only Claude Code has an auto mode. */
@@ -163,7 +183,7 @@ export class NativePermissionStore {
    *  `target`: the target runtime's explicit selection (or none, to inherit policy) and its Codex profile, since the
    *  stored ones belong to the runtime being left. A Codex envelope, like Claude rules, stays with the seat and applies
    *  whenever it runs Codex, until an explicit mode replaces it. */
-  launchOverride(nodeId: string, runtime: string, target?: { selection: NativePermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions"> {
+  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "automaticPermissionFallback"> {
     const claudePermissions = runtime === "claude-code" ? readClaudePermissionRules(this.db, nodeId) : undefined;
     const claudeAutoMode = runtime === "claude-code" ? readClaudeAutoModeForLaunch(this.db, nodeId) : undefined;
     let selection: LaunchOverrideSelectionFact;
@@ -171,8 +191,8 @@ export class NativePermissionStore {
       selection = { state: "available", value: target.selection };
     } else {
       try {
-        const row = this.db.prepare("SELECT runtime, mode FROM node_permission_selections WHERE node_id = ?").get(nodeId) as {
-          runtime: string; mode: string;
+        const row = this.db.prepare("SELECT runtime, mode, actor, reason FROM node_permission_selections WHERE node_id = ?").get(nodeId) as {
+          runtime: string; mode: string; actor: string; reason: string;
         } | undefined;
         selection = { state: "available", value: row ?? null };
       } catch (error) {
@@ -207,6 +227,29 @@ export class NativePermissionStore {
     });
   }
 
+  /** Record the new-team choice once, at creation, through the existing native
+   * selection path. Existing teams, the kernel and authored choices keep their
+   * meaning; later Manual selections and restores use the same stored record. */
+  recordNewTeamDefault(nodeId: string): string | undefined {
+    try {
+      const row = this.db.prepare(`SELECT n.runtime, r.name AS rig_name,
+        n.permission_policy AS member_policy, r.permission_policy AS rig_policy,
+        n.claude_permissions_json AS native_rules
+        FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?`).get(nodeId) as {
+          runtime: string; rig_name: string; member_policy: string | null;
+          rig_policy: string | null; native_rules: string | null;
+        } | undefined;
+      if (!row || row.runtime !== "claude-code" || row.rig_name === "kernel"
+        || row.member_policy !== null || row.rig_policy !== null || row.native_rules !== null
+        || this.read(nodeId)) return;
+      this.write(nodeId, { runtime: "claude-code", mode: "auto" }, "openrig",
+        NEW_TEAM_AUTO_REASON);
+    } catch (error) {
+      // This optional default must not roll back creation or overwrite an unreadable choice.
+      return `Seat ${nodeId}: native Auto default unavailable (${(error as Error).message}); keeping the existing permission path.`;
+    }
+  }
+
   read(nodeId: string): StoredNativePermissionSelection | null {
     const row = this.db.prepare("SELECT * FROM node_permission_selections WHERE node_id = ?").get(nodeId) as {
       runtime: string; mode: string; actor: string; reason: string; updated_at: string;
@@ -233,10 +276,11 @@ export class NativePermissionStore {
     const floorMode = omp ? "always-ask" : runtime === "codex" ? "floor" : "acceptEdits";
     // Level 1: Explicit per-seat selection (records actor + reason, overrides member and rig)
     const explicit = this.read(nodeId);
-    if (explicit) {
-      if (explicit.runtime !== runtime) {
-        throw new Error("Seat runtime changed since permission selection; explicitly select again or inherit.");
-      }
+    if (explicit && explicit.runtime !== runtime) {
+      throw new Error("Seat runtime changed since permission selection; explicitly select again or inherit.");
+    }
+    const automatic = isNewTeamAutoDefault(explicit);
+    if (explicit && !automatic) {
       return {
         effectiveMode: explicit.mode,
         source: "explicit",
@@ -375,6 +419,10 @@ export class NativePermissionStore {
       };
     }
 
+    if (automatic && readClaudePermissionRules(this.db, nodeId) === undefined) {
+      return { effectiveMode: "auto", source: "system_default", permissionMode: "auto" };
+    }
+
     // Level 4: System default floor
     return {
       effectiveMode: floorMode,
@@ -390,6 +438,7 @@ export class NativePermissionStore {
     return {
       ...binding,
       ...override,
+      automaticPermissionFallback: override.automaticPermissionFallback,
       ...(override.kernelAuthority ? { permissionMode: undefined } : {}),
       ...(permissionMode ? { permissionMode } : {}),
     };

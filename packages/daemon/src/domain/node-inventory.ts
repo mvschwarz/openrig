@@ -230,7 +230,7 @@ function resolveBasePolicyPosture(
 }
 
 type PermissionSelectionsLookup =
-  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string }> }
+  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string; actor?: string; reason?: string }> }
   | { state: "unavailable"; error: unknown };
 
 type CodexResumeResolution =
@@ -289,14 +289,16 @@ function resolveCodexResumeResolution(
 
 function readPermissionSelectionsMap(db: Database.Database): PermissionSelectionsLookup {
   try {
-    const rows = db.prepare("SELECT node_id, runtime, mode FROM node_permission_selections").all() as Array<{
+    const rows = db.prepare("SELECT node_id, runtime, mode, actor, reason FROM node_permission_selections").all() as Array<{
       node_id: string;
       runtime: string;
       mode: string;
+      actor: string;
+      reason: string;
     }>;
     return {
       state: "available",
-      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode }])),
+      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode, actor: row.actor, reason: row.reason }])),
     };
   } catch (error) {
     return { state: "unavailable", error };
