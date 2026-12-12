@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -141,8 +141,9 @@ describe("a link's setup is checked before anything dials", () => {
     expect(NO_OPERATOR_TOKEN_TO_LINK).toContain("systemd or launchd");
   });
 
+  const two = (): LoadResult => ({ ok: true, entities: [person, { ...person, entityId: "bo", address: "bo@external" }] });
   it("with a token and several people but no default: that fix alone, and nothing dials", async () => {
-    const two = (): LoadResult => ({ ok: true, entities: [person, { ...person, entityId: "bo", address: "bo@external" }] });
+    vi.stubEnv("OPENRIG_HOME", home());   // no participants file: known to name no default
     const m = machine("local-operator", two);
     expect(await m.setup()).toMatchObject({ operatorToken: "configured", approver: { error: "pair_human_required" } });
     expect(await m.setup()).not.toHaveProperty("tokenRemedy");
@@ -150,7 +151,50 @@ describe("a link's setup is checked before anything dials", () => {
     expect(r.status).toBe(409);
     const j = await r.json() as { steps: string[] };
     expect(j.steps).toEqual([expect.stringContaining("rig gateway default")]);
+    expect(j.steps[0]).not.toContain("--human");   // dial-home has no --human; that's rig host pair's
     expect(m.dials).toEqual([]);
+  });
+
+  // Fail open: a read that fails is no evidence. It's said as unknown, and the link goes ahead; the pairing's own approval decides.
+  const unknownCases: Array<[string, () => LoadResult, RegExp, (() => void)?]> = [
+    ["the person registry can't be read", () => ({ ok: false, error: "registry projection HAND-EDITED or drifted" } as LoadResult), /HAND-EDITED or drifted/],
+    ["reading the person registry throws", () => { throw new Error("EACCES: the projection can't be opened"); }, /EACCES/],
+    ["several people and the file naming the default can't be read", two, /default can't be read/, () => {
+      const dir = home(); mkdirSync(join(dir, "gateway"), { recursive: true });
+      writeFileSync(join(dir, "gateway", "participants.yaml"), "version: [unclosed\n");
+      vi.stubEnv("OPENRIG_HOME", dir);
+    }],
+  ];
+  it.each(unknownCases)("%s: said as unknown, the status still reads, and the link dials", async (_name, registry, why, arrange) => {
+    arrange?.();
+    const m = machine("local-operator", registry);
+    const setup = await m.setup();
+    expect(setup).toMatchObject({ operatorToken: "configured", approver: null });
+    expect(String(setup.approverUnknown)).toMatch(/couldn't be checked/);
+    expect(String(setup.approverUnknown)).toMatch(why);
+    const r = await m.link();
+    expect(r.status).toBe(202);
+    await vi.waitFor(() => expect(m.dials).toEqual([ATTEMPT]));
+  });
+
+  it("an unknown approver beside a missing token: only the token's step refuses", async () => {
+    const m = machine(null, () => ({ ok: false, error: "registry unreadable" } as LoadResult));
+    const r = await m.link();
+    expect(r.status).toBe(409);
+    expect(((await r.json()) as { steps: string[] }).steps).toEqual([NO_OPERATOR_TOKEN_TO_LINK]);
+    expect(m.dials).toEqual([]);
+  });
+
+  it("the pair request itself answers as before when the approver can't be read", async () => {
+    const dir = home(); mkdirSync(join(dir, "gateway"), { recursive: true });
+    writeFileSync(join(dir, "gateway", "participants.yaml"), "version: [unclosed\n");
+    vi.stubEnv("OPENRIG_HOME", dir);
+    for (const [registry, error] of [[() => ({ ok: false, error: "registry unreadable" } as LoadResult), "pair_human_registry_unavailable"], [two, "pair_human_required"]] as const) {
+      const app = new Hono(); app.route("/api/hosts", hostsRoutes({ bearerToken: "local-operator", humanRegistry: registry }));
+      const r = await app.request("/api/hosts/pair-request", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requester: "home" }) });
+      expect(r.status).toBe(409);
+      expect(((await r.json()) as { error: string }).error).toBe(error);
+    }
   });
 
   it("with a token and a person, the link dials as before", async () => {

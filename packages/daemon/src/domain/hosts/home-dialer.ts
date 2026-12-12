@@ -33,8 +33,10 @@ export const NO_OPERATOR_TOKEN_TO_LINK = "OpenRig on this machine runs without a
   + "export OPENRIG_AUTH_BEARER_TOKEN=\"$(openssl rand -hex 32)\", then rig daemon stop, then rig start, then run the same rig host "
   + "dial-home command again here. Keep that export where OpenRig starts (your shell profile, or the service's environment when systemd "
   + "or launchd starts OpenRig), or a later start won't dial the home.";
-/** Said with any refusal before a dial. */
-export const LINK_ATTEMPT_UNSPENT = "Nothing was sent to the home, and this link command stays usable until it expires (10 minutes after the home made it): run it again once that's done.";
+/** Said with any refusal before a dial. It speaks for this run only: whether the command was used earlier, here or elsewhere, isn't
+ *  known on this machine. */
+export const LINK_ATTEMPT_UNSPENT = "This run sent nothing to the home, so it didn't use the link command. Once that's done, run the same command again "
+  + "if it's still unused and under 10 minutes old; otherwise make a new one on the home.";
 
 const HOME_URL = /^https?:\/\/[^\s/?#@]{1,260}(\/[^\s?#]*)?$/;
 const HOST_ID = /^[A-Za-z0-9._-]{1,200}$/;

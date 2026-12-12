@@ -213,6 +213,28 @@ describe("rig host dial-home: the status's HTTP answer, and only this attempt's 
       } finally { await d.done(); }
     });
 
+    it("an approver the daemon couldn't check is said, and the link goes ahead", async () => {
+      const unknown = "Who on this machine can approve the pairing couldn't be checked (registry unreadable).";
+      const d = await daemon({ operatorToken: "configured", approver: null, approverUnknown: unknown });
+      try {
+        const r = await rig(["dial-home", "https://home.example", "--attempt", attempt, "--bearer", "the-one"]);
+        expect(r.err).toContain(`${unknown} Linking anyway: approve the code here when it shows.`);
+        expect(d.posted()).toBe(1);
+      } finally { await d.done(); }
+    });
+
+    it.each([500, 404])("a setup read that fails (%i) doesn't stop the link: it posts as an older daemon's would", async (status) => {
+      let posted = 0;
+      const done = await home((app) => {
+        app.get("/api/hosts/dial-home", (c) => c.json({ error: "setup read failed" }, status as 500 | 404));
+        app.post("/api/hosts/dial-home", (c) => { posted++; return c.json({ state: "linking" }, 202); });
+      });
+      try {
+        await rig(["dial-home", "https://home.example", "--attempt", attempt, "--bearer", "the-one"]);
+        expect(posted).toBe(1);
+      } finally { await done(); }
+    });
+
     it("a pairing this machine refused at the dial says why, and that the command was used", async () => {
       const why = "No person is registered on the target host, so nobody there can be asked to approve pairing.";
       let reads = 0;

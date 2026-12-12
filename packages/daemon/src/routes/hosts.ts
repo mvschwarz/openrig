@@ -490,21 +490,25 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   // ---------------------------------------------------------------------
 
   /** Who here approves a pairing request (the named person, else the default one), or the refusal saying why nobody can. The pair
-   *  request uses it, and so does a link's check before it dials: a pair request refused there would spend the home's link attempt. */
-  function pairingApprover(human?: string): { person: { address: string } } | { refusal: { error: string; addresses?: string[]; message: string } } {
+   *  request uses it, and so does a link's check before it dials: a pair request refused there would spend the home's link attempt.
+   *  `unknown` marks a refusal that rests on a read that failed (the registry, or the file naming the default among several people), not
+   *  on an established absence: the pair request still can't pick an approver, but a check that only advises must not treat it as one. */
+  function pairingApprover(human?: string): { person: { address: string } } | { refusal: { error: string; addresses?: string[]; message: string }; unknown?: true; why?: string } {
     const registry = (opts?.humanRegistry ?? loadHumanRegistry)();
     // Nobody registered on this host (never, or no longer): the fix is here, and the requester's CLI prints this.
     const noPerson = { error: "pair_human_required", addresses: [] as string[],
       message: "No person is registered on the target host, so nobody there can be asked to approve pairing. On the target, register one: rig gateway human add <entityId> --display-name <name> --delivery-class B --default (a connector --binding is optional). No approval row was created." };
-    if (!registry.ok) return { refusal: registry.noHumans ? noPerson : { error: "pair_human_registry_unavailable", message: registry.error } };
+    if (!registry.ok) return registry.noHumans ? { refusal: noPerson }
+      : { refusal: { error: "pair_human_registry_unavailable", message: registry.error }, unknown: true, why: registry.error };
     if (registry.entities.length === 0) return { refusal: noPerson };
     // Named, or else the default person (chosen, or the only one); never the first of several.
-    const fallback = human ? null : resolveDefaultPerson(registry.entities).person;
+    const chosen = human ? null : resolveDefaultPerson(registry.entities);
+    const fallback = chosen?.person ?? null;
     const humans = human ? registry.entities.filter((entity) => entity.address === human) : fallback ? [fallback] : [];
     if (humans.length !== 1) return { refusal: {
       error: "pair_human_required", addresses: registry.entities.map((entity) => entity.address),
       message: "Pair approval needs one registered human, or a default when several exist. Inspect rig gateway participants --json; select --human <entityId>@external, or choose a default with rig gateway default <id>. No approval row was created.",
-    } };
+    }, ...(chosen && chosen.person === null && chosen.unknown ? { unknown: true as const, why: chosen.reason } : {}) };
     return { person: humans[0]! };
   }
 
@@ -837,24 +841,39 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
   // made, and removing it. Linking answers at once and runs in the background: the person approves the pairing code on this machine.
   // What linking needs on this machine, checked before a dial: the attempt's pair request is refused without an operator token or a
   // person to approve it, and a refused pair request spends the home's one-use attempt. `setup` lets dial-home say all of it first.
+  // Fail open: only an absence the check established (no operator token, nobody registered, several people and a readable file naming
+  // no default) is a setup step. A read that failed or threw is said as unknown, and the link goes ahead: the pairing's own approval on
+  // this machine still decides.
   const linkSetup = () => {
-    const approver = pairingApprover();
-    // Said to the person on this machine, which the pair request calls "the target", and before any request exists.
-    const here = "refusal" in approver ? { ...approver.refusal, message: approver.refusal.message.replace("on the target host", "on this machine")
-      .replace("On the target, register one", "Register one here").replace(/ No approval row was created\.$/, "") } : null;
+    let approver: ReturnType<typeof pairingApprover> | { thrown: string };
+    try { approver = pairingApprover(); } catch (e) { approver = { thrown: (e as Error).message || String(e) }; }
+    const known = "refusal" in approver && !approver.unknown ? approver.refusal : null;
+    // Said to the person on this machine, which the pair request calls "the target", and before any request exists. Several people:
+    // dial-home has no --human, so the remedy is choosing the default.
+    const here = !known ? null : known.addresses?.length
+      ? { ...known, message: "Several people are registered on this machine and none is the default, so nobody can be asked to approve the link. Choose one: rig gateway default <id> (rig gateway participants --json lists them)." }
+      : { ...known, message: known.message.replace("on the target host", "on this machine").replace("On the target, register one", "Register one here")
+        .replace(/ No approval row was created\.$/, "") };
+    const unknown = "thrown" in approver ? approver.thrown : "refusal" in approver && approver.unknown ? (approver.why ?? approver.refusal.message) : null;
     return { operatorToken: bearerToken ? "configured" as const : "absent" as const, ...(bearerToken ? {} : { tokenRemedy: NO_OPERATOR_TOKEN_TO_LINK }),
-      approver: here, unspent: LINK_ATTEMPT_UNSPENT };
+      approver: here, ...(unknown ? { approverUnknown: `Who on this machine can approve the pairing couldn't be checked (${unknown}).` } : {}),
+      unspent: LINK_ATTEMPT_UNSPENT };
   };
   router.get("/dial-home", (c) => {
     const d = opts?.homeDialer;
-    return c.json(d ? { ...d.status(), config: d.config(), setup: linkSetup() } : { state: "off", config: null });
+    if (!d) return c.json({ state: "off", config: null });
+    // The link's state is read even if the setup check itself fails: it's an extra, and dial-home then links without it.
+    let setup: ReturnType<typeof linkSetup> | undefined;
+    try { setup = linkSetup(); } catch { setup = undefined; }
+    return c.json({ ...d.status(), config: d.config(), ...(setup ? { setup } : {}) });
   });
   router.post("/dial-home", async (c) => {
     const d = opts?.homeDialer;
     if (!d) return c.json({ error: "dial_home_unavailable" }, 503);
-    const setup = linkSetup();
-    const steps = [...(setup.operatorToken === "absent" ? [NO_OPERATOR_TOKEN_TO_LINK] : []), ...(setup.approver ? [setup.approver.message] : [])];
-    if (steps.length) return c.json({ error: "link_setup_needed", message: [...steps, LINK_ATTEMPT_UNSPENT].join(" "), steps, ...(setup.approver ? { approver: setup.approver } : {}) }, 409);
+    let setup: ReturnType<typeof linkSetup> | undefined;
+    try { setup = linkSetup(); } catch { setup = undefined; }
+    const steps = !setup ? [] : [...(setup.operatorToken === "absent" ? [NO_OPERATOR_TOKEN_TO_LINK] : []), ...(setup.approver ? [setup.approver.message] : [])];
+    if (setup && steps.length) return c.json({ error: "link_setup_needed", message: [...steps, LINK_ATTEMPT_UNSPENT].join(" "), steps, ...(setup.approver ? { approver: setup.approver } : {}) }, 409);
     const b = (await c.req.json().catch(() => ({}))) as { homeUrl?: unknown; attempt?: unknown; headersFile?: unknown };
     const homeUrl = typeof b.homeUrl === "string" ? b.homeUrl.trim() : "", attempt = typeof b.attempt === "string" ? b.attempt.trim() : "";
     // A home behind a sign-in door: the private file holding the door's pass (a path only; the daemon reads it for each dial).

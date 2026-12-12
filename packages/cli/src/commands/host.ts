@@ -1247,12 +1247,14 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
         if (headersFile !== undefined && (!headersFile || !isAbsolute(headersFile))) { console.error(`--headers-file needs an absolute path (got '${opts.headersFile}')`); process.exitCode = 1; return; }
         if (headersFile && headersFileOpenToOthers(headersFile)) console.error(`warning: ${headersFile} can be read by other users of this machine (chmod 600 ${headersFile})`);
         // Everything linking needs on this machine, said together before anything is sent: the home's attempt is used up by a dial
-        // whose pairing is refused here, and it stays usable until then. A daemon too old to say (no setup) is linked as before.
+        // whose pairing is refused here. The check only advises: a daemon too old to say (no setup), or a read of it that fails, links as
+        // before, and a check that couldn't tell is said and doesn't stop the link (the pairing's approval here still decides).
         const auth = operatorAuthHeaders(opts.bearer);
-        type Setup = { operatorToken?: string; tokenRemedy?: string; approver?: { message?: string } | null; unspent?: string };
-        const before = await client.get<State & { setup?: Setup }>("/api/hosts/dial-home");
-        const setup = before.status === 200 ? before.data?.setup : undefined;
-        const unspent = setup?.unspent ?? "Nothing was sent to the home; the link command stays usable until it expires (10 minutes after the home made it).";
+        type Setup = { operatorToken?: string; tokenRemedy?: string; approver?: { message?: string } | null; approverUnknown?: string; unspent?: string };
+        let setup: Setup | undefined;
+        try { const before = await client.get<State & { setup?: Setup }>("/api/hosts/dial-home"); setup = before.status === 200 ? before.data?.setup : undefined; }
+        catch { setup = undefined; }
+        const unspent = setup?.unspent ?? "This run sent nothing to the home, so it didn't use the link command. Once that's done, run the same command again if it's still unused and under 10 minutes old; otherwise make a new one on the home.";
         if (setup) {
           const steps = [
             ...(setup.operatorToken === "absent" ? [setup.tokenRemedy ?? "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN); start it with one."]
@@ -1265,6 +1267,7 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
             process.exitCode = 1; return;
           }
         }
+        if (setup?.approverUnknown && !opts.json) console.error(`${setup.approverUnknown} Linking anyway: approve the code here when it shows.`);
         // The attempt identifies this link; client and daemon clocks need not agree.
         const started = await client.post<State>("/api/hosts/dial-home", { homeUrl: homeUrl.trim(), attempt: opts.attempt.trim(), ...(headersFile ? { headersFile } : {}) }, { headers: auth });
         if (started.status === 401) { console.error(DIAL_HOME_TERMINAL_TOKEN); console.error(unspent); process.exitCode = 1; return; }

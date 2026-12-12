@@ -242,7 +242,9 @@ export function updateParticipantsFile(
 
 export type DefaultPerson<T extends Pick<HumanFragment, "entityId"> = HumanFragment> =
   | { person: T; source: "chosen" | "only-person" }
-  | { person: null; source: "none"; reason: string };
+  /** unknown: several people are registered and the side file that names the default couldn't be read, so whether one is the
+   *  default isn't known (a caller that only advises can say so instead of treating it as "none is"). */
+  | { person: null; source: "none"; reason: string; unknown?: true };
 
 /** The person for anything that needs one without naming one (an escalation, the notice digest, Mission Control's
  *  my-queue, a workflow's human step, a pairing approval): the side file's default, else the only registered person,
@@ -258,6 +260,7 @@ export function resolveDefaultPerson<T extends Pick<HumanFragment, "entityId">>(
     reason: side.ok
       ? "several people are registered and none is the default; choose one with `rig gateway default <id>`"
       : `several people are registered and the default can't be read (${side.error})`,
+    ...(side.ok ? {} : { unknown: true as const }),
   };
 }
 
