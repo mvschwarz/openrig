@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import { PiResumeAdapter } from "../src/adapters/pi-resume.js";
 import { buildPiChildEnv, piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
@@ -136,7 +137,11 @@ it.runIf(process.platform === "win32")("resolves npm's pi.cmd to its Node and de
   const pkg = path.join(npm, "node_modules", "@earendil-works", "pi-coding-agent");
   fs.mkdirSync(path.join(pkg, "dist"), { recursive: true });
   fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: "dist/cli.js" } }));
-  fs.writeFileSync(path.join(pkg, "dist", "cli.js"), "");
+  fs.writeFileSync(path.join(pkg, "dist", "cli.js"), `
+    if (process.argv.includes("--version")) { console.error("0.73.1"); process.exit(0); }
+    console.error("Error: Unknown options: --name, --no-approve");
+    process.exit(1);
+  `);
   // npm's own launcher text, as `npm install -g` writes it.
   fs.writeFileSync(path.join(npm, "pi.cmd"), `@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\n`
     + `IF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n`
@@ -146,6 +151,14 @@ it.runIf(process.platform === "win32")("resolves npm's pi.cmd to its Node and de
   expect(resolveWindowsPiCommand("pi", env, root)).toEqual({ ok: true, path: fs.realpathSync.native(process.execPath),
     prefix: [fs.realpathSync.native(path.join(pkg, "dist", "cli.js"))] });
   expect(resolveWindowsPiCommand("pi", { Path: path.join(root, "nowhere"), PathExt: ".EXE;.CMD" }, root)).toMatchObject({ ok: false });
+  // An older npm-installed Pi must report its own version, not the Node host's.
+  const runner = fileURLToPath(new URL("../src/adapters/pi-runner.ts", import.meta.url));
+  const result = spawnSync(process.execPath, ["--import", "tsx", runner, "--session-name", "fixture",
+    "--state-root", path.join(root, "state"), "--cwd", root, "--launch-id", "fixture", "--no-approve"], {
+    env: { ...env, SystemRoot: process.env.SystemRoot, HOME: root, USERPROFILE: root, OPENRIG_HOME: path.join(root, "home") },
+    encoding: "utf8", timeout: 10000,
+  });
+  expect(result.stdout + result.stderr).toContain("0.73.1");
   // A batch file is not a launcher the resolver starts.
   fs.writeFileSync(path.join(npm, "pi.bat"), "@echo off\r\n");
   expect(resolveWindowsPiCommand("pi", { Path: npm, PathExt: ".BAT;.CMD" }, root)).toMatchObject({ ok: false });

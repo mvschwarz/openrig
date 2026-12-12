@@ -3562,7 +3562,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (runtime === "pi" && !core.isReady() && !reportedPiCapability) {
       const detail = piLaunchCapabilityError(command, args.trust, line, () => {
         if (args.launchWrapper?.length) return "";
-        const version = spawnSync(command, ["--version"], { cwd: args.cwd, env: childEnv, encoding: "utf8",
+        const version = spawnSync(command, [...commandPrefix, "--version"], { cwd: args.cwd, env: childEnv, encoding: "utf8",
           timeout: 3000, killSignal: "SIGKILL", maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] });
         if (version.error || version.status !== 0) return "";
         // Older Pi redirects even --version to stderr when stdout is a pipe.
