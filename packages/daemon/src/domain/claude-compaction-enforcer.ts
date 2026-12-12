@@ -1220,6 +1220,10 @@ export class ClaudeCompactionEnforcer {
         this.stopPreparation(input.sessionName, "below_threshold_while_prepared", attempt);
         return { triggered: false, reason: "preparation_stopped" };
       }
+      const contrary = input.conversationChangeOnly === true
+        || (!input.sessionId && !!attempt.sessionId && !!fallbackSessionId && fallbackSessionId !== attempt.sessionId);
+      // Reconcile accepted identity even when a low-usage return keeps this attempt alive.
+      const identityHeld = this.conversationIdentityHeld(input.conversationChangeOnly ? { ...input, sessionId: null } : input, contrary);
       const dropped = !input.conversationChangeOnly && lastUsedPercentage != null && lastUsedPercentage < threshold;
       if (dropped && !attempt.compactInFlight && this.mapReady(attempt)) {
         // A held map ends, as on a fresh dip. An attempt not held keeps its deadline (and a later fresh sample above may
@@ -1230,9 +1234,7 @@ export class ClaudeCompactionEnforcer {
         }
         return { triggered: false, reason: "below_threshold" };
       }
-      const contrary = input.conversationChangeOnly === true
-        || (!input.sessionId && !!attempt.sessionId && !!fallbackSessionId && fallbackSessionId !== attempt.sessionId);
-      if (this.conversationIdentityHeld(input.conversationChangeOnly ? { ...input, sessionId: null } : input, contrary)) {
+      if (identityHeld) {
         return { triggered: false, reason: "conversation_identity_unknown" };
       }
       return undefined;
@@ -1614,6 +1616,9 @@ export class ClaudeCompactionEnforcer {
     if (!contrary && conversation && input.sessionId && input.sessionId !== conversation) {
       // Leave the old conflict recorded until the old attempt is ended; never publish a resolved-but-owed A for B.
       this.cancelPreparation(input.sessionName);
+      // The ended A record remains inspectable, but must not be the current attempt for B.
+      // Explicit operator cancellation still keeps its normal stopped-attempt behavior.
+      this.pendingPreCompactPrep.delete(input.sessionName);
       return { triggered: false, reason: "preparation_stopped" };
     }
     if (this.conversationIdentityHeld(input, contrary)) return { triggered: false, reason: "conversation_identity_unknown" };
@@ -1651,6 +1656,8 @@ export class ClaudeCompactionEnforcer {
       this.stopPreparation(input.sessionName, "below_threshold_while_prepared", armed);
       return { triggered: false, reason: "preparation_stopped" };
     }
+    // Identity and usage are independent: a matching low sample resolves its own live conflict too.
+    const identityHeld = armed ? this.conversationIdentityHeld(input) : false;
     if (input.usedPercentage < policy.thresholdPercent) {
       this.triggeredAboveThreshold.delete(input.sessionName);
       const preparation = this.pendingPreCompactPrep.get(input.sessionName);
@@ -1669,7 +1676,7 @@ export class ClaudeCompactionEnforcer {
       }
       return { triggered: false, reason: "below_threshold" };
     }
-    if (armed && this.conversationIdentityHeld(input)) return { triggered: false, reason: "conversation_identity_unknown" };
+    if (identityHeld) return { triggered: false, reason: "conversation_identity_unknown" };
     // A climb back above the threshold keeps the dip's mark (belowSince): the attempt that dipped is never held (#2682).
 
     return undefined;

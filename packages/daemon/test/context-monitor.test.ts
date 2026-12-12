@@ -516,7 +516,7 @@ describe("ContextMonitor", () => {
     expect(store.getForNode(node.id, sessionName).sessionId).toBe("conversation-B");
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
-    expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+    expect(send.enforcer.getPreparationState(sessionName)).toBeNull(); // Ended A is no longer current.
   });
 
   it.each([
@@ -541,7 +541,7 @@ describe("ContextMonitor", () => {
     expect(store.getForNode(node.id, sessionName).sessionId).toBe("conversation-B");
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.enforcer.hasPendingPostCompactStage(sessionName)).toBe(false);
-    expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+    expect(send.enforcer.getPreparationState(sessionName)).toBeNull(); // Ended A is no longer current.
   });
 
   it.each(["fresh", "stale"])("keeps an owed restore with %s retained A when the hook still names older X", async (freshness) => {
@@ -613,7 +613,7 @@ describe("ContextMonitor", () => {
         expect(completion).toHaveBeenCalledTimes(1);
       } else {
         expect(send).toHaveBeenCalledTimes(2);
-        expect(send.enforcer.getPreparationState(sessionName)?.status).toBe("stopped");
+        expect(send.enforcer.getPreparationState(sessionName)).toBeNull(); // Ended A is no longer current.
         expect(completion).not.toHaveBeenCalled();
       }
     });
