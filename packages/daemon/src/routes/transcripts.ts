@@ -213,7 +213,7 @@ export function transcriptRoutes(): Hono {
     let sessionName = c.req.param("session");
     const pattern = c.req.query("pattern");
 
-    if (!pattern) {
+    if (pattern === undefined) {
       return c.json({ error: "Missing required query parameter: pattern" }, 400);
     }
 

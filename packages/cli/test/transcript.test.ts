@@ -74,6 +74,9 @@ describe("Transcript CLI", () => {
       } else if (url.startsWith("/api/transcripts/dev-impl@paragraph-rig/tail")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ content: "\n# Result\n\nFirst paragraph.\n\n\nSecond paragraph.\n```python\nx = 1\n\nprint(x)\n```\nDone.\n" }));
+      } else if (url === "/api/transcripts/dev-impl@my-rig/grep?pattern=") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Missing required query parameter: pattern" }));
       } else if (url.startsWith("/api/transcripts/dev-impl@my-rig/grep")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ session: "dev-impl@my-rig", pattern: "decision", matches: ["decision made", "decision final"] }));
@@ -178,6 +181,14 @@ describe("Transcript CLI", () => {
       await makeCmd().parseAsync(["node", "rig", "transcript", "dev-impl@my-rig"]);
     });
     expect(logs.join("\n")).toContain("only 3 line(s) captured");
+  });
+
+  it("reports an explicitly empty grep pattern even when --tail is set", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["transcript", "dev-impl@my-rig", "--grep", "", "--tail", "10"], { from: "user" });
+    });
+    expect(exitCode).toBe(1);
+    expect(logs).toEqual(["Missing required query parameter: pattern"]);
   });
 
   it("--grep prints matching lines", async () => {
