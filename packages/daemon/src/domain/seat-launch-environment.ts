@@ -316,6 +316,10 @@ export class SeatLaunchEnvironment {
     failClosed?: true;
     /** A pinned Claude command already names its executable. */
     claudeShellLookup?: false;
+    /** Classic Claude only: a file the pane shell writes what its `claude` lookup found to, before Claude starts: the file's
+     *  path, or `alias` or `function` (never an alias's text). The launch's record reads it, so it names the start path
+     *  the shell actually used rather than a `claude` looked up again on Claude's own PATH. */
+    claudeLookupFile?: string;
     /** In-place restart only: the shell that will run this command. The pane foreground is the running agent, so it is not probed. Set => a refusal throws. */
     launchShell?: string;
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
@@ -446,6 +450,13 @@ export class SeatLaunchEnvironment {
         // Claude as the foreground process. Keep aliases/functions intact and
         // pass the original leading assignments through a subshell-local function.
         // The constant eval defers function-name parsing until alias lookup is ruled out.
+        // What the shell's lookup found, by the shape of `command -v`'s answer and never its text, for the launch's record.
+        // An alias is matched first: its text can hold a slash (`alias claude='/opt/bin/claude --flag'`) without being a path.
+        const lookupRecord = target.claudeLookupFile ? [
+          "case \"$_openrig_claude_executable\" in 'alias '*) _openrig_claude_lookup=alias ;; " +
+            "*/*) _openrig_claude_lookup=\"$_openrig_claude_executable\" ;; '') _openrig_claude_lookup=none ;; *) _openrig_claude_lookup=function ;; esac",
+          `printf '%s\\n' "$_openrig_claude_lookup" > ${shellQuote(target.claudeLookupFile)} 2>/dev/null || :`,
+        ] : [];
         return [
           `if _openrig_claude_executable=$(command -v claude) && ${wrapped ? '[ "$_openrig_claude_executable" != claude ] && ' : ''}[ -f "$_openrig_claude_executable" ] && [ -x "$_openrig_claude_executable" ]; then`,
           '  case "$_openrig_claude_executable" in',
@@ -454,12 +465,12 @@ export class SeatLaunchEnvironment {
           '  esac',
           // A launch_wrapper needs claude's executable file. A function or alias named claude may carry the person's settings,
           // so it isn't looked past; the refusal names which it is, by the shape of `command -v`'s answer, never its text.
-          ...(wrapped ? [...token, launch, 'else', '  case "$_openrig_claude_executable" in',
+          ...(wrapped ? [...lookupRecord, ...token, launch, 'else', '  case "$_openrig_claude_executable" in',
             `    'alias '*) printf '%s\\n' '${WRAPPED_CLAUDE_LOOKUP_REFUSAL("alias")}' >&2 ;;`,
             "    */*|'') printf '%s\\n' 'OpenRig: launch_wrapper unavailable; no agent started.' >&2 ;;",
             `    *) printf '%s\\n' '${WRAPPED_CLAUDE_LOOKUP_REFUSAL("function")}' >&2 ;;`,
             '  esac', '  false', 'fi']
-            : ['fi', ...token, launch]),
+            : ['fi', ...lookupRecord, ...token, launch]),
         ].join("\n");
       }
       // A clear's configured Codex home, which the account step's export would set, is an assignment for the env form below.

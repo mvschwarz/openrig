@@ -220,6 +220,21 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     expect(() => plan(seat("codex"), "codex", "claude-code")).toThrow(/agent spec \(impl\) wasn't found where its last launch read it/);
   });
 
+  // #2341: each place looked, with what failed there, so a refusal on a long-lived seat can be read rather than guessed at.
+  it.each([
+    ["no agent.yaml", () => rmSync(nodePath.join(agentDir, "agent.yaml")), "(no agent.yaml)"],
+    ["no such folder", () => rmSync(agentDir, { recursive: true, force: true }), "(no such folder)"],
+    ["a spec with another name", () => writeFileSync(nodePath.join(agentDir, "agent.yaml"), AGENT_YAML.replace(/^name: impl$/m, "name: reviewer")),
+      "(its agent.yaml is the spec reviewer)"],
+    ["a spec that doesn't resolve", () => writeFileSync(nodePath.join(agentDir, "agent.yaml"), "name: [impl\n"), "(its agent.yaml didn't resolve: "],
+  ] as const)("a refusal names the place it looked and what failed there: %s", (_label, change, why) => {
+    change();
+    let message = "";
+    try { plan(seat("codex"), "codex", "claude-code"); } catch (error) { message = (error as Error).message; }
+    expect(message).toMatch(/agent spec \(impl\) wasn't found where its last launch read it\. Where it looked: /);
+    expect(message).toContain(`${agentDir} ${why}`);
+  });
+
   // A seat's `local:` ref names its spec by the rig root, which isn't recorded. The seat's saved startup context is the
   // only other witness, and it doesn't carry the owner root of every file — an agent with no startup files leaves none.
   // These read the `local:` ref itself: absolute remainders directly, relative ones against the rig root a launch found.

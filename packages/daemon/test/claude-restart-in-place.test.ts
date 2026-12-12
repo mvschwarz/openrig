@@ -966,6 +966,24 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(managed.launcherInputs.map((input) => [input.typed, input.lookedUpBy])).toEqual([["claude", "managed"]]);
   });
 
+  // #4488: with no record of this very process (a move's successor, a launch OpenRig didn't record), the seat's most
+  // recent record is its start path, before any reconstruction; its version belongs to another process.
+  it("with no record of this process, the seat's latest record is the launcher it restarts through", async () => {
+    const WRAP = "/opt/seat-wrapper/claude";
+    const w = world({ launcherNow: { [WRAP]: { target: CLAUDE, customScript: true } } });
+    w.sessionRegistry.recordClaudeLaunch(w.session.id, { pid: 999, startedAt: LSTART, launcher: WRAP, launcherHow: "the pane shell's `claude`, as it resolved it at this launch",
+      paneShell: "path", executable: WRAP, version: "2.1.299", by: "startup", recordedAt: "2026-10-12T18:00:00.000Z" });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan, JSON.stringify(plan)).toMatchObject({ launcher: { launcher: WRAP, customScript: true }, versions: { runningBefore: { value: null } } });
+    expect(w.launcherInputs, "no lookup on the running Claude's PATH").toEqual([]);
+  });
+
+  it.each(["alias", "function"] as const)("a seat whose pane shell's `claude` was a shell %s: the plan says a restart relaunches the file instead", async (kind) => {
+    const w = world({ launchRecord: { launcher: null, launcherHow: `the pane shell's \`claude\` is an ${kind}; only that shell can run it again`, paneShell: kind } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan.change.unknown.join(" | "), JSON.stringify(plan.change)).toContain(`a shell ${kind} in its pane, which a restart in place doesn't run`);
+  });
+
   it("--verify credits only the replacement's own record, not one for another process or another launch", async () => {
     const w = world({ launchRecord: { executable: CLI }, launcherNow: { [CLAUDE]: { target: CLI, customScript: false } }, versions: { [CLI]: "2.1.301" },
       replacementExecutable: "/usr/local/bin/node" });

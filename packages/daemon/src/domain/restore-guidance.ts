@@ -66,6 +66,13 @@ export function seatGuidanceFile(
   return fileName ? nodePath.join(cwd, fileName) : null;
 }
 
+/** #4547: the guidance file a Claude startup context records: the destination its launch selected, or null (follow the rig
+ *  setting) when the rig setting names that same file at the write. A start and a seat move both record it this way. */
+export function claudeContextGuidanceFile(cwd: string, selected: string | undefined, rigSetting: string | null): string | null {
+  const file = seatGuidanceFile("claude-code", cwd, selected)!;
+  return file === seatGuidanceFile("claude-code", cwd, rigSetting) ? null : file;
+}
+
 export type LinkInfo = (path: string) => { link: boolean; nlink: number } | null;
 
 /** An lstat of a path: whether it's a symlink and its hard-link count, or null when it doesn't exist. */

@@ -2257,7 +2257,10 @@ bridge, status-line throttle).
              nothing.
 
 It keeps the running options, config directory, folder and launch wrapper (and a
-wrapper's own choice of Claude). It doesn't choose an account: the relaunch uses
+wrapper's own choice of Claude), and starts through the seat's recorded start
+path: the claude its launch went through, a wrapper or shim the pane's shell found
+first included. A claude that is a shell alias or function can't be run this way;
+the plan says so. It doesn't choose an account: the relaunch uses
 the seat's current auth reference, shown in the plan by name. It never installs an
 update, changes the model or retries. Afterwards only the new Claude's hooks are
 accepted for the seat. Linux and macOS.

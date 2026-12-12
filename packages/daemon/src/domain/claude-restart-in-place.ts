@@ -639,9 +639,15 @@ export class ClaudeInPlaceRestart {
     let recorded: ClaudeLaunchRecord | null = null;
     try { recorded = this.deps.sessionRegistry.claudeLaunch(target.sessionId); } catch { /* unread: reconstructed */ }
     if (recorded && (recorded.pid !== process.pid || recorded.startedAt !== process.startedAt)) recorded = null;
+    // #4488: with no record of this very launch (a move's successor, or a launch from before records), the seat's own
+    // most recent recorded start path comes next, before any reconstruction: it is how the seat was started, a wrapper or a
+    // shim the pane's shell found included. Its version belongs to another process, so it isn't the running version.
+    let seatRecord: ClaudeLaunchRecord | null = null;
+    if (!recorded) { try { seatRecord = this.deps.sessionRegistry.latestClaudeLaunch(target.seat.nodeId); } catch { /* unread: reconstructed */ } }
+    const startPath = recorded ?? (seatRecord?.launcher && !isVersionFile(seatRecord.launcher) ? seatRecord : null);
     // A record that names only a version-specific file has no launcher to keep (a backstop: every writer now records no
     // launcher when only the running file is named).
-    const launcher = recorded?.launcher && !isVersionFile(recorded.launcher) ? this.recordedLauncher(recorded)
+    const launcher = startPath?.launcher && !isVersionFile(startPath.launcher) ? this.recordedLauncher(startPath)
       // With no record of this launch, it found `claude` on a PATH: a classic launch typed it into its shell, and a managed
       // one looked it up on the PATH it gave Claude. That lookup, on the running Claude's own PATH, comes first. A record
       // that names no launcher (a kept pane's relaunch of its file looked nothing up) stays unknown: it isn't looked up.
@@ -718,6 +724,12 @@ export class ClaudeInPlaceRestart {
     const runningBefore = recorded?.version ?? null;
     const unknown: string[] = [];
     const reasons: string[] = [];
+    // A pane shell alias or function was this seat's `claude`: only that shell runs it, and a restart in place relaunches the
+    // file instead. Said, never refused (`--restart-anyway` is the person's confirmation).
+    const shellOnly = (recorded ?? seatRecord)?.paneShell;
+    if (shellOnly === "alias" || shellOnly === "function") {
+      unknown.push(`the seat's \`claude\` is a shell ${shellOnly} in its pane, which a restart in place doesn't run; it relaunches the file the running Claude runs`);
+    }
     if (!launcher.launcher) {
       unknown.push(`the installation's launcher (${launcher.detail})`);
     } else if (launcher.customScript && !seatEnv) {
@@ -807,10 +819,11 @@ export class ClaudeInPlaceRestart {
     return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: captured.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
       ...(launchShell ? { launchShell } : {}),
       launchRecord: { launcher: launcher.launcher,
-        launcherHow: !launcher.launcher ? `no launcher: ${launcher.detail}` : recorded?.launcher === launcher.launcher ? recorded.launcherHow
+        // The seat's start path (this Claude's record, else the seat's latest) keeps its own account of where it came from.
+        launcherHow: !launcher.launcher ? `no launcher: ${launcher.detail}` : startPath?.launcher === launcher.launcher ? startPath.launcherHow
           : "reconstructed by the in-place restart from the previous Claude's command line and PATH",
         // A launcher that came from a reconstruction stays one, through every later relaunch's record.
-        launcherReconstructed: !!launcher.launcher && (recorded?.launcher === launcher.launcher ? recorded.launcherReconstructed === true : true),
+        launcherReconstructed: !!launcher.launcher && (startPath?.launcher === launcher.launcher ? startPath.launcherReconstructed === true : true),
         executable: launcher.target, version: targetVersion, stamp: targetStamp, customScript: launcher.customScript === true } };
   }
 
