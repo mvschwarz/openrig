@@ -53,11 +53,12 @@ the reply route, because your address has no terminal and `rig send` can't reach
 > give this work to another seat, copy this paragraph into the new item. When you finish, put the outcome in this
 > item's resolution, with what the latest review found, and any file in its evidence ref.
 
-Write the body to a file first, so quotes and newlines survive the shell.
+Write the body to a file first, so quotes and newlines survive the shell. Put any other text in a command (a summary,
+the person's words, your reason) in single quotes, writing a `'` inside it as `'\''`, so the shell passes it exactly.
 
 ```sh
 OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --return-route <address> \
-  --summary "<one line>" --body-file <file>
+  --summary '<one line>' --body-file <file>
 ```
 
 - `--return-route <address>` makes the work carry your address through every handoff, so the team's questions about it,
@@ -89,20 +90,21 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --r
   `OPENRIG_SESSION_NAME=<address> rig queue list --owned --state pending,in-progress`.
 - Read each one in full (`rig queue show <qitemId> --full`). Show the person the question, in the team's words where
   the item gives them. Then ask for their answer.
-- Record only what the person actually tells you. A permission ask (`qitem-runner-permission-…`) isn't closed this way:
-  record its answer only with `rig seat decide-permission`, as below. For any other item, claim it, then close it with
-  exactly what they typed, nothing else: no label such as "The person's answer:", no quotation marks, and no notes of
-  your own.
+- Record only what the person actually tells you. A permission ask (`qitem-runner-permission-…`, not `-passed-…` or
+  `-kept-…`) isn't closed this way: record its answer only with `rig seat decide-permission`, as below. A passed or kept
+  item is an update about an answer: show it to the person, then claim it and close it with no resolution. For any other
+  item, claim it, then close it with exactly what they typed, nothing else: no label such as "The person's answer:", no
+  quotation marks, and no notes of your own.
 
   ```sh
   OPENRIG_SESSION_NAME=<address> rig queue claim <qitemId>
   OPENRIG_SESSION_NAME=<address> rig queue update <qitemId> --state done \
-    --closure-reason no-follow-on --resolution "<the person's words>"
+    --closure-reason no-follow-on --resolution '<their exact words>'
   ```
 
 - Then check the work item the question was about. If it's still `blocked` on a gate such as `external:...` rather
   than on the question's id, your answer won't wake its seat. Release it with the person's words:
-  `OPENRIG_SESSION_NAME=<address> rig queue resolve <work qitemId> --decision "Answered in <question qitemId>: <the person's words>"`.
+  `OPENRIG_SESSION_NAME=<address> rig queue resolve <work qitemId> --decision 'Answered in <question qitemId>: <their exact words>'`.
 - If the person isn't there to answer, leave the item open and tell them it's waiting. Never choose an answer for them.
 - If a work item is blocked waiting on the person but no question reached your address, its transitions
   (`rig queue transitions <qitemId> --full`) usually say what it needs. Show the person, and send their answer as a new
@@ -111,19 +113,20 @@ OPENRIG_SESSION_NAME=<address> rig queue create --destination <lead session> --r
   exact action and the choices it offers, and record the person's words the same way. The agent that sent it passes
   their answer to the seat, so don't send that prompt's answer yourself as well.
 - A Claude seat's own permission prompt in your work comes to your address by itself, as its own ask
-  (`qitem-runner-permission-…`). Answer that ask, not the seat. Show the person its exact action and its options
-  (`rig queue show <qitemId> --full`). If the ask says the action was cut ("cut at 4000 characters"), tell them
-  they're seeing only part of it and that an allow lets the whole action run; to see all of it, they can answer the
-  prompt in the seat's own terminal, or say no. Then record their answer with one of the options it offers:
+  (`qitem-runner-permission-…`; a `-passed-` or `-kept-` one is an update, as above). Answer that ask, not the seat.
+  Show the person its exact action and its options (`rig queue show <qitemId> --full`). If the ask says the action was
+  cut ("cut at 4000 characters") or shows text as `[REDACTED]`, tell them they're seeing only part of it and that an
+  allow lets the whole action run; to see all of it, they can answer the prompt in the seat's own terminal, or say no.
+  Then record their answer with one of the options it offers:
 
   ```sh
   OPENRIG_SESSION_NAME=<address> rig seat decide-permission <qitemId> --option <option id> \
-    --relay --person-said "<the person's words>"
+    --relay --person-said '<their exact words>'
   ```
 
   A plain yes or no is the person's own answer: pass it on exactly, with `--relay` and their words. Pick the option
   that matches it, and never one that also approves later actions (such as "don't ask again") unless they chose that.
-  For words or a condition, decide whether this exact action meets them, and give `--reason "<why>"` with
+  For words or a condition, decide whether this exact action meets them, and give `--reason '<why>'` with
   `--person-said` in place of `--relay`: the allow option when it plainly does, the deny option when it plainly doesn't
   (their words go back to the seat). If you can't tell what they meant, or whether the action meets them, ask them
   again. An answer after the prompt was answered in the seat's
