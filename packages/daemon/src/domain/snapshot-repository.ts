@@ -289,6 +289,10 @@ export class SnapshotRepository {
     };
   }
 
+  hasSnapshot(rigId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM snapshots WHERE rig_id = ? LIMIT 1").get(rigId) !== undefined;
+  }
+
   getLatestSnapshot(rigId: string): Snapshot | null {
     const row = this.db
       .prepare(
