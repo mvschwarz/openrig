@@ -789,7 +789,6 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           console.error(`Recovery is still pending for ${opts.seat}; the account-home switch is not complete.`);
           if (typeof result.data["message"] === "string") console.error(result.data["message"]);
           if (typeof result.data["guidance"] === "string") console.error(result.data["guidance"]);
-          for (const warning of (result.data["warnings"] as string[] | undefined) ?? []) console.error(`Warning: ${warning}`);
         }
         else if (result.data["ok"] === true) {
           console.log(`Account-home switch for ${opts.seat}: ${opts.accountHome ?? "configured defaults"}.`);
@@ -798,6 +797,9 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           for (const line of switchOutcomeLines(result.data)) console.log(line);
         }
         else console.error(result.data["message"] ?? "The account-home switch did not complete.");
+        if (!opts.json) {
+          for (const warning of (result.data["warnings"] as string[] | undefined) ?? []) console.error(`Warning: ${warning}`);
+        }
         process.exitCode = result.status >= 400 || result.data["ok"] !== true || result.data["recoveryPending"] === true ? 1 : 0;
         return;
       }

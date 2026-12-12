@@ -167,6 +167,16 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
     expect(seen.length).toBe(before);
   });
 
+  it.each(["success", "failure", "recovery", "quiet"].flatMap(outcome =>
+    [false, true].map(clear => ({ outcome, clear }))))("account-home warning is printed once: $outcome, clear=$clear", async ({ outcome, clear }) => {
+    const warning = "Claude Auto is unavailable; this launch uses its normal permission behavior.";
+    const result = await run(["switch", "--seat", "warning-" + outcome + "@rig",
+      ...(clear ? ["--clear-account-home"] : ["--to-account", "work", "--account-home", "/accounts/work"]),
+      "--reason", "Plan limit"], runningDeps(port));
+    expect(result.logs.filter(line => line === "Warning: " + warning)).toHaveLength(outcome === "quiet" ? 0 : 1);
+    expect(result.exitCode).toBe(outcome === "failure" || outcome === "recovery" ? 1 : 0);
+  });
+
   it("reports pending account-home recovery with its instruction instead of success", async () => {
     const result = await run(["switch", "--seat", "dev-a@rig", "--to-account", "recovery-pending", "--account-home", "/accounts/api",
       "--reason", "Plan limit"], runningDeps(port));
@@ -262,6 +272,13 @@ describe("rig provider CLI grammar (daemon-backed)", () => {
         claude: { label: "forecast", tokenFile: "/synthetic/work.token", checked: [], notChecked: [], warnings: [PANE_SESSION_WARNING] } });
       if (path === "/api/provider/precheck") return send(200, { safe: false, reasons: ["target_needs_reauth"] });
       if (path === "/api/provider/switch") {
+        const request = JSON.parse(body);
+        if (request.seat?.startsWith("warning-")) {
+          const outcome = request.seat.slice("warning-".length).split("@")[0];
+          return send(outcome === "failure" ? 409 : 200, { ok: outcome !== "failure", recoveryPending: outcome === "recovery",
+            message: outcome === "failure" ? "The successor did not resume." : undefined,
+            warnings: outcome === "quiet" ? [] : ["Claude Auto is unavailable; this launch uses its normal permission behavior."] });
+        }
         if (body.includes("bad")) return send(400, { error: "invalid target account" });
         if (JSON.parse(body).toAccount === "recovery-refused") return send(409, { ok: false, recoveryPending: true,
           message: "The staged successor could not be retired.", guidance: "Run rig seat set-runtime dev-a@rig --recover." });

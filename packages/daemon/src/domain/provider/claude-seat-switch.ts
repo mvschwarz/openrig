@@ -195,6 +195,8 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
   let relaunched: Awaited<ReturnType<ClaudeSeatRelaunch["relaunchInPane"]>>;
   try { relaunched = await relaunch.relaunchInPane(rigId, logicalId, snapshot.snapshotId, keepEffort ? { effort: keepEffort } : undefined); }
   catch (err) { relaunched = { ok: false, effect: "unknown", code: "relaunch_threw", message: err instanceof Error ? err.message : String(err) }; }
+  // A launch can report a fallback and then need attention without resuming. Keep that report alongside the forecast.
+  if (!relaunched.ok && relaunched.warnings?.length) report.warnings = [...forecast, ...relaunched.warnings];
   if (!relaunched.ok && relaunched.effect === "none") {
     relaunch.setTokenRef(nodeId, before);
     return { outcome: "failed_safely", reasons: [`relaunch_${relaunched.code.replace(/-/g, "_")}`], seat: report,
