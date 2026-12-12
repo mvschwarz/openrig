@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -146,6 +146,111 @@ describe("statement cache", () => {
     const later = db.prepare(sql);
     db.defaultSafeIntegers(false);
     expect(typeof later.pluck().get()).toBe("bigint");
+  });
+
+  it("prepares as the driver does, uncached, when the schema cookies can't be read", () => {
+    // A cookie read can fail where a prepare wouldn't (a busy timeout or an I/O error on the read): injected here at
+    // the driver's Statement.get, which the cache takes at setup for its own reads.
+    const raw = new Database(":memory:");
+    const proto = Object.getPrototypeOf(raw.prepare("SELECT 1")) as { get: (...args: unknown[]) => unknown };
+    let failCookies = false;
+    const original = proto.get;
+    const spy = vi.spyOn(proto, "get").mockImplementation(function (this: Database.Statement, ...args: unknown[]) {
+      if (failCookies && this.source.includes("schema_version")) throw new Error("SQLITE_BUSY: database is locked");
+      return original.apply(this, args);
+    });
+    try {
+      const db = withStatementCache(raw);
+      dbs.push(db);
+      db.exec("CREATE TABLE t (v); INSERT INTO t VALUES ('a')");
+      failCookies = true;
+      expect(db.prepare("SELECT v FROM t").get()).toEqual({ v: "a" });
+      db.exec("DROP TABLE t");
+      expect(() => db.prepare("SELECT v FROM t")).toThrow(/no such table: t/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("drops a cached statement on any failure, so the prepare after it throws as the driver's would", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stmt-cache-"));
+    try {
+      const file = path.join(dir, "db.sqlite");
+      const db = withStatementCache(new Database(file));
+      dbs.push(db);
+      const dropElsewhere = (table: string) => { const other = new Database(file); other.exec(`DROP TABLE ${table}`); other.close(); };
+      // A handle's own statement fails.
+      db.exec("CREATE TABLE a (n); CREATE TABLE b (n)");
+      expect(db.prepare("SELECT n FROM a").all()).toEqual([]);
+      dropElsewhere("a");
+      const plucked = db.prepare("SELECT n FROM a").pluck();
+      expect(() => plucked.all()).toThrow(/no such table: a/);
+      expect(() => db.prepare("SELECT n FROM a")).toThrow(/no such table: a/);
+      // An iteration fails at its first step.
+      expect(db.prepare("SELECT n FROM b").all()).toEqual([]);
+      dropElsewhere("b");
+      const rows = db.prepare("SELECT n FROM b").iterate();
+      expect(() => rows.next()).toThrow(/no such table: b/);
+      expect(() => db.prepare("SELECT n FROM b")).toThrow(/no such table: b/);
+    } finally {
+      for (const db of dbs.splice(0)) db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards the driver's other Statement functions, toString included", () => {
+    const { db } = open();
+    const statement = db.prepare("SELECT v FROM t");
+    expect(statement.toString()).toBe("SELECT v FROM t");
+    const unbound = statement.toString;
+    expect(unbound()).toBe("SELECT v FROM t");
+    expect(`${statement}`).toBe("SELECT v FROM t");
+  });
+
+  it("reports busy for the handle whose iteration is open, not its siblings", () => {
+    const { db } = open();
+    const sql = "SELECT id FROM t ORDER BY id";
+    const iterating = db.prepare(sql);
+    const sibling = db.prepare(sql);
+    const rows = iterating.iterate();
+    rows.next();
+    expect(iterating.busy).toBe(true);
+    expect(sibling.busy).toBe(false);
+    rows.return!();
+    expect(iterating.busy).toBe(false);
+    for (const _ of iterating.iterate()) { /* to the end */ }
+    expect(iterating.busy).toBe(false);
+  });
+
+  it("lets a mode or parameters be set after a drop or close, and fails at the run, as the driver does", () => {
+    const { db } = open();
+    db.exec("CREATE TABLE soon_gone (n)");
+    const sql = "SELECT n FROM soon_gone WHERE n = ?";
+    const handles = [db.prepare(sql), db.prepare(sql), db.prepare(sql)];
+    const raw = Object.getPrototypeOf(db).prepare.call(db, sql) as Database.Statement;
+    db.exec("DROP TABLE soon_gone");
+    expect(() => raw.pluck()).not.toThrow();
+    expect(() => handles[0]!.pluck()).not.toThrow();
+    expect(() => handles[1]!.bind(1)).not.toThrow();
+    expect(() => handles[0]!.get(1)).toThrow(/no such table: soon_gone/);
+    expect(() => handles[1]!.get()).toThrow(/no such table: soon_gone/);
+    expect(() => raw.get(1)).toThrow(/no such table: soon_gone/);
+    dbs.splice(dbs.indexOf(db), 1);
+    db.close();
+    expect(() => handles[2]!.expand()).not.toThrow();
+    expect(() => handles[2]!.get(1)).toThrow(/not open/);
+  });
+
+  it("stops reusing statements once a database is attached, since the cookies cover only main and temp", () => {
+    const { db, compiles } = open();
+    db.exec("ATTACH ':memory:' AS aux; CREATE TABLE aux.x (n)");
+    expect(db.prepare("SELECT n FROM aux.x").all()).toEqual([]);
+    db.exec("DROP TABLE aux.x");
+    expect(() => db.prepare("SELECT n FROM aux.x")).toThrow(/no such table: aux.x/);
+    const before = compiles();
+    db.prepare("SELECT v FROM t");
+    db.prepare("SELECT v FROM t");
+    expect(compiles()).toBe(before + 2);
   });
 
   it("keeps at most STATEMENT_CACHE_MAX texts", () => {
