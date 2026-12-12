@@ -883,35 +883,28 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const input = posted ? relayedInputOf(path) ?? (command ? "send" : null) : null;
     const asked = input ? jsonObjectOf(body!) : null;
     if (input && asked) {
-      // The machine whose seats this input reaches. That machine's transport routes send a body naming another machine (`host`) on
-      // to it, so this relay's choice for the named machine applies there, not this entry's; with no other machine named, it's
-      // this entry. A seat command reaches this entry's seat.
-      // A `host` the dial-home machine resolves as itself (none or empty, "local", or its own id) is this entry: the same local
-      // rule that machine applies (resolvesToLocalHost), with its id as this registry knows it (the entry's id, or its recorded
-      // hostId). Only another machine is onward.
+      // This channel identifies its own machine. An onward name is resolved in that machine's registry: a matching local
+      // alias or hostId doesn't establish its destination, so onward input stays unchanged for the receiving relay's check.
+      // A seat command always reaches this entry; transport can also name it by its entry id, recorded self id or "local".
       const onward = !command && typeof asked.host === "string" ? asked.host.trim() : "";
-      // That machine as every other remote path reaches it (a dial-home machine by its projected address, pairing token and door's
-      // pass), so the seat-name lookup goes the same way. Only a machine with a list here is checked.
       const via = hub.registryVia(() => loaded)();
       let itself = onward === hostId || resolvesToLocalHost(onward, entry.hostId ?? null);
-      // Pairing doesn't record that machine's own id here, so a name no entry here answers to may still be it. That machine says
-      // which id it resolves as itself (its /healthz selfHostId), asked over its channel only when its list could apply. An answer
-      // that can't be read leaves the name onward, as before.
-      if (!itself && via.ok && entry.typing_off?.length && !resolveHost(via.registry, onward).ok) {
+      // Pairing doesn't record the self id. Ask over this channel when the entry's list could apply, even if another local
+      // entry uses the same name. An unreadable answer leaves the name onward; it doesn't establish this machine.
+      if (!itself && via.ok && entry.typing_off?.length) {
         itself = await selfIdOverChannel(hub.fetchVia(undefined), entry.id, headers, c.req.raw.signal) === onward;
       }
-      const targetId = itself ? hostId : onward;
-      const resolved = via.ok ? resolveHost(via.registry, targetId) : null;
+      const resolved = itself && via.ok ? resolveHost(via.registry, hostId) : null;
       const relayed = resolved?.ok && resolved.host.transport === "http" && resolved.host.typing_off?.length ? resolved.host : null;
       const deps = { fetchImpl: hub.fetchVia(undefined) };
       // A seat command's `wake` carries the caller's text to the seat its path names; a send names it in `session`.
       const session = command ? (asked.type === "wake" ? command : null) : typeof asked.session === "string" ? asked.session : null;
       if (relayed && input === "send" && session !== null && await sendIsTypingOff(relayed, session, deps)) {
-        return c.json(typingOffSendRefusal(targetId, session), 403);
+        return c.json(typingOffSendRefusal(hostId, session), 403);
       }
       if (relayed && input === "broadcast") {
         // The target exactly as that machine's broadcast route reads it, whatever `sessions` holds (null, an object, an empty list).
-        const checked = await broadcastTypingOff(relayed, targetId, broadcastTargetOf(asked as { sessions?: string[]; pod?: string; rig?: string }), deps);
+        const checked = await broadcastTypingOff(relayed, hostId, broadcastTargetOf(asked as { sessions?: string[]; pod?: string; rig?: string }), deps);
         if (!checked.send) return c.json(checked.body, checked.status);
         if (checked.leftOut.length > 0) { leftOut = checked.leftOut; forwardBody = JSON.stringify({ ...asked, ...checked.target }); }
       }
@@ -930,16 +923,18 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       // Seats this relay left out of a broadcast are added to its answer, each as not sent, as Talk's relayed broadcast adds them.
       const text = await r.text();
       const remote = jsonObjectOf(text);
-      // An answer that can't be read doesn't confirm the rest, but the seats this relay left out weren't sent: both are said, as
-      // Talk's relayed broadcast says them. A refusal before that machine's fan-out sent nothing there.
-      if (!remote) {
+      const hasResult = remote && Array.isArray(remote.results) && typeof remote.sent === "number";
+      const hasOutcome = remote && typeof remote.outcome === "string" && remote.outcome.trim().length > 0;
+      // An unreadable or unclassified successful answer doesn't confirm the rest. Keep an explicit upstream outcome and its
+      // guidance; the seats this relay left out weren't sent either way. A 4xx refusal sent nothing at that machine.
+      if (!remote || (r.ok && !hasResult && !hasOutcome)) {
         const refused = r.status >= 400 && r.status < 500;
         return c.json({ ok: false, outcome: refused ? "refused" : "unconfirmed", leftOut, remoteStatus: r.status,
           error: `${hostId}'s answer to the broadcast couldn't be read.`,
           ...(refused ? {} : { guidance: `The broadcast may still be running on ${hostId}, and some seats may have it. Don't send the whole `
             + "broadcast again: that can duplicate it. Look at each seat there before sending to any of them again." }) }, refused ? 502 : 202);
       }
-      const merged = Array.isArray(remote.results) && typeof remote.sent === "number"
+      const merged = hasResult
         ? withLeftOut(remote as Record<string, unknown> & { results: unknown[] }, leftOut) : { ...remote, leftOut };
       return new Response(JSON.stringify(merged), { status: r.status, headers: answer });
     } catch (err) {
