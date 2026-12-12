@@ -423,6 +423,17 @@ Neither is a Google-supported integration.
 - **Quote each `limits:` item in your copy.** An unquoted item containing `: ` is read as a mapping, not text, and
   OpenRig refuses the preset with "limits must be a list of non-empty strings".
 
+### Optional selected MCP servers
+
+The ACP runner accepts `--mcp-config PATH` for one explicitly selected Claude-style
+server map. It leaves out and names unsupported or invalid entries, validates
+transports before helpers, and sends the retained declarations on both fresh and
+resumed sessions. Without the flag its empty list is unchanged. Choosing a file
+permits its commands and helpers to run; the native agent receives any resulting
+credentials. See [the input contract, helper limits and evidence boundaries](community-harness-examples/agy/README.md).
+A successful session response establishes that the list was sent, not that the
+connectors authenticated or connected.
+
 ### The fallback: `agy-plain.yaml` and `openrig-agy-launch`
 
 The plain preset runs agy's own terminal UI and doesn't use `agy acp`. It was checked twice, with agy 1.5.13 and Gemini 4
