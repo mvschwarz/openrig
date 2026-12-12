@@ -195,7 +195,7 @@ commands; if the two ever differ, this step is right.
 
   If the goal is standing or recurring work rather than a change that ends (a weekday morning digest, a weekly report),
   say so in the handoff, with the time and the time zone they mean. The operator sets it up as a service, which shows
-  under its project in Work (its `running-a-service` skill).
+  under its project in Studio's Work (its `running-a-service` skill).
 
   If they want an Oh My Pi (OMP) seat, mention that it can also open OMP's own terminal UI, with approval dialogs
   in the seat's pane. Pass the seat name and mode to the operator. Use `runtime: omp` (RPC) by default. If they ask

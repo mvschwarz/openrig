@@ -1956,7 +1956,7 @@ scheme, and nothing downstream can see it.
   enclosing project's.
 - **A standing service** (recurring work that doesn't end, such as a weekday morning digest) is a mission folder whose
   `SPEC.md` says `workshape: service`, with an owner seat, a runbook and a `periodic-reminder` clock. The
-  `running-a-service` skill sets one up so it shows under its project in Work.
+  `running-a-service` skill sets one up so it shows under its project in Studio's Work.
 - **TUI Feed** — inspect **Human requests** separately from **Updates**, with the scope shown as
   **Instance / All humans**. Explorer lists these categories; their entries appear in the
   content pane. Human destinations and explicit human blockers show the recipient,

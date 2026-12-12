@@ -16,20 +16,23 @@ This "service" is unrelated to a rig spec's `services:` (Docker Compose) and to 
 
 ## Where it lives
 - **A service is a mission folder** whose `SPEC.md` front matter says `workshape: service`. Its areas, where it needs any, are
-  its slices. A mission without the field is ordinary bounded work.
-- **It belongs to a project:** a folder with a `project.yaml`, at `$(rig config get workspace.root)/projects/<project-id>`.
-  That `projects/` folder inside the workspace is Core's default projects root, and it's where Work looks. A projects
-  root moved elsewhere with `workspace.projects_root` isn't one Work finds.
-  The service is `<project>/missions/<service>/`.
+  its slices. Write the field: without it, Studio still counts a mission that names an owner or standby, or has a
+  runbook or policy beside it, as a service, and anything else as bounded work.
+- **It belongs to a project:** a folder with a `project.yaml`. A new one goes at
+  `$(rig config get workspace.root)/projects/<project-id>`, Core's default projects root. Studio's Work finds a project at
+  the workspace's top, in a folder directly inside it, or in a folder of its `projects/`; it doesn't automatically follow
+  a projects root moved with `workspace.projects_root`. The service is `<project>/missions/<service>/`.
 - **Its work is queue rows** tagged `project:<project-id>` and `mission:<service>`. Those tags are what Work counts for the
   service and what refocus traces. A row without them isn't counted.
+- **Work is Studio's view of it.** Core runs a service on its own: the owner, the runbook, the reminder and the tagged
+  rows all work without Studio; only the Work view is missing.
 
 ## Set one up
 Ask the person first: what the service produces and for whom, which seat should own it, and, for a timed duty, the time
 and the time zone they mean ("9 AM where you are: is that Europe/London?"). Then:
 
-1. **The project.** Use the person's existing project when there is one: a folder under
-   `$(rig config get workspace.root)/projects` that holds a `project.yaml`. Otherwise create it:
+1. **The project.** Use the person's existing project when there is one: a `project.yaml` that Work already shows, at
+   the workspace's top, in a folder directly inside it, or under its `projects/`. Only otherwise create one:
    ```bash
    P="$(rig config get workspace.root)/projects/<project-id>"
    mkdir -p "$P"
@@ -72,7 +75,7 @@ and the time zone they mean ("9 AM where you are: is that Europe/London?"). Then
    Tags are added in any state and never removed.
 
 Check it before telling the person it's done: `rig scope --workspace "$P" mission show <service>` reads the folder, and
-`rig watchdog list` shows the clock.
+`rig queue show <row-id>` shows the clock row held with its wake (step 1 below).
 
 ## A duty at a time of day (a weekday 9 AM digest)
 OpenRig's repeating clock is a `periodic-reminder` watchdog: it repeats every `--interval-seconds`, and its first reminder
@@ -86,10 +89,15 @@ So a daily duty at a time of day is built like this:
      --summary "Start <service>'s daily clock at 09:00 <zone>" --body "Register its daily reminder, then close this row."
    rig queue claim <row-id>
    rig queue block <row-id> --on external:<service>-start-time --wake-after <minutes>m \
-     --continuation "Register <service>'s daily reminder now (runbook: <path>/RUNBOOK.md), check rig watchdog list, close this row."
+     --continuation "Register <service>'s daily reminder now, checking first for one already (running-a-service, step 2; runbook: <path>/RUNBOOK.md), then close this row."
    ```
-2. **At that wake, register the daily reminder** on the owner seat, once. First check `rig watchdog list` for one already
-   aimed at this service and owner, so there's never a second. Save `<service>-reminder.yaml` in the service folder:
+2. **At that wake, register the daily reminder** on the owner seat, once. OpenRig doesn't stop a second one, so look
+   first. If the service's `SPEC.md` records a reminder's job id, `rig watchdog show <id>` says whether it's active.
+   Otherwise list the owner's jobs in full, `rig watchdog list --target <owner-session> --state active --full`, and look
+   for a `periodic-reminder` whose message names this service's runbook (your own `--wake-after` timers show as
+   `periodic-reminder` too). If you still can't tell, don't hold the service back: register it, tell the person both job
+   ids, and stop the extra one (`rig watchdog stop <id>`). Do the same before trying again after a `register` whose
+   result you didn't see. Save `<service>-reminder.yaml` in the service folder:
    ```yaml
    policy: periodic-reminder
    target:
@@ -100,9 +108,11 @@ So a daily duty at a time of day is built like this:
    rig watchdog register --spec <path>/<service>-reminder.yaml --policy periodic-reminder \
      --target-session <owner-session> --interval-seconds 86400 --registered-by <your-session>
    ```
-   Register it yourself, aimed at the owner: a reminder can stop when the agent that registered it is replaced, if it
-   wakes that same agent. Write the watchdog id in the service's `SPEC.md` standing duties. Its first reminder comes 24
-   hours after you register it, so the first run is the next day's 9:00, not today's.
+   Register it yourself, aimed at the owner: a reminder that wakes the seat that registered it stops when that seat is
+   replaced (a handover, a fresh launch or a runtime switch). If you are the owner too, check the reminder after your
+   seat is replaced. Write the watchdog id in the service's `SPEC.md` standing duties. Its first reminder comes 24 hours
+   after you register it, so the first run is the next day's 9:00, not today's. If this wake came late (you were busy,
+   or the machine slept), register anyway and tell the person the real daily time, or re-arm step 1 for the next 9:00.
 3. **The runbook skips weekends.** Its first step is `TZ=<zone> date +%u`: 6 or 7 is Saturday or Sunday, so the owner does
    nothing and stops. The reminder still arrives on those days.
 
@@ -111,12 +121,13 @@ weekdays, starting <day>. On Saturday and Sunday the reminder still comes and th
 - **Daylight-saving time:** the clock counts 24 hours, so after a change it lands an hour early or late. Re-start it at
   9:00 with step 1, after stopping the old one (`rig watchdog stop <id>`).
 - **A machine that's off or asleep at 9:00:** the reminder comes when OpenRig runs again, and later ones keep that new time.
-  The runbook's first step can check the time and re-start the clock the same way.
+  When the owner finds the time has drifted, it tells the operator, who re-starts the clock with step 1, aimed at the
+  owner. The owner doesn't re-register its own reminder.
 
 More on reminders: the reference page `keeping-a-watch.md`, "Recurring reminders for agents", in the installed OpenRig
 package's `daemon/docs/reference/` folder.
 
-## What Work shows today
+## What Studio's Work shows today
 Work lists the service under its project, with its open items, what's stuck and what needs the person. It doesn't show a
 schedule. Say where the schedule lives instead: "It runs at 9:00 <zone> on weekdays; that schedule is in the service's
 runbook and its reminder, not in Work." Don't promise a Work version that shows it.
