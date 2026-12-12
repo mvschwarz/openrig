@@ -458,6 +458,12 @@ export class FleetInventoryExporter {
     if (this.inFlight) return this.inFlight;
     this.inFlight = (async () => {
       const at = this.now();
+      // On a Hosted box whose agent has just made its folder: this build's report for the agent, without waiting for a restart.
+      try {
+        this.deps.directory?.ensureHostedCoreReport((this.deps.coreVersion ?? (() => BUILD_INFO.semver))());
+      } catch (error) {
+        this.deps.log?.(`machine directory: couldn't write hosted/core-report.json (${(error as Error).message})`);
+      }
       const installations = this.deps.installations.list();
       for (const id of [...this.due.keys()]) if (!installations.some((i) => i.id === id)) this.due.delete(id);
       // Consume successful enrollment notifications after any older in-flight send has settled. A renewed key resumes its

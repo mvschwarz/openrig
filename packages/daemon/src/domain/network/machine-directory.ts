@@ -3,7 +3,8 @@
 // Hosted box, from the file the box agent writes. It's display and discovery only: a listed machine isn't a route or an
 // authority to act. `/api/hosts` reconciles it onto the machines this daemon already knows (routes/hosts.ts), and lists the
 // others as unrouted, so Studio can show a network's machines through its own Core.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { getDefaultOpenRigPath } from "../../openrig-compat.js";
 import type { NetworkInstallation } from "./network-installations.js";
 
@@ -164,9 +165,21 @@ export class MachineDirectory {
     return out;
   }
 
+  /** The Hosted box's core report (writeHostedCoreReport), written when the agent's folder is there and the report isn't: a new
+   *  box's agent makes the folder after this daemon has started, so a start alone would miss it. Returns whether it wrote. */
+  ensureHostedCoreReport(coreVersion: string | null): boolean {
+    const dir = dirname(this.hostedFile());
+    if (!existsSync(dir) || existsSync(join(dir, "core-report.json"))) return false;
+    return writeHostedCoreReport({ coreVersion, dir });
+  }
+
+  private hostedFile(): string {
+    return this.opts.hostedFile ?? getDefaultOpenRigPath("hosted/machine-directory.json");
+  }
+
   /** The Hosted box's directory: the account's answer as the box agent read it, plus `fetchedAt`. No file is no directory. */
   private hosted(now: number): NetworkDirectory | null {
-    const file = this.opts.hostedFile ?? getDefaultOpenRigPath("hosted/machine-directory.json");
+    const file = this.hostedFile();
     let body: unknown;
     try {
       body = JSON.parse((this.opts.readFile ?? ((p: string) => readFileSync(p, "utf8")))(file));
@@ -184,6 +197,19 @@ export class MachineDirectory {
   private now(): Date {
     return this.opts.now?.() ?? new Date();
   }
+}
+
+/** On a Hosted box (its agent made `<OPENRIG_HOME>/hosted`), this build's report for the agent to carry to the account with its
+ *  directory read: the version and capabilities a self-hosted Core sends in its own read's headers. Written at each start, so an
+ *  upgrade rewrites it, atomically (temp file, then rename). Elsewhere nothing is written. Returns whether it wrote. */
+export function writeHostedCoreReport(opts: { coreVersion: string | null; dir?: string }): boolean {
+  const dir = opts.dir ?? getDefaultOpenRigPath("hosted");
+  if (!existsSync(dir)) return false;
+  const file = join(dir, "core-report.json");
+  const staged = `${file}.${process.pid}.tmp`;
+  writeFileSync(staged, JSON.stringify({ coreVersion: opts.coreVersion, capabilities: [...CORE_CAPABILITIES] }) + "\n", { mode: 0o600 });
+  renameSync(staged, file);
+  return true;
 }
 
 function codeOf(body: unknown): string | null {

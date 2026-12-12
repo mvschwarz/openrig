@@ -3657,7 +3657,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // same records a registered daemon serves over http. Started with the connector once the listener is up.
   {
     const { FleetInventoryExporter, loadInventoryRegistry } = await import("./domain/network/fleet-inventory.js");
-    const { MachineDirectory } = await import("./domain/network/machine-directory.js");
+    const { MachineDirectory, writeHostedCoreReport } = await import("./domain/network/machine-directory.js");
+    // On a Hosted box, this build's version and capabilities for the box agent to carry to the account (it reads the directory there).
+    try {
+      const { BUILD_INFO } = await import("./build-info.js");
+      if (writeHostedCoreReport({ coreVersion: BUILD_INFO.semver })) console.log("[network] wrote hosted/core-report.json for the box agent");
+    } catch (error) {
+      console.log(`[network] couldn't write hosted/core-report.json: ${(error as Error).message}`);
+    }
     const { NetworkInstallationStore } = await import("./domain/network/network-installations.js");
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");

@@ -2,14 +2,14 @@
 // states when the account answers or doesn't, a Hosted box's file, and how /api/hosts reconciles it onto known machines.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, type AccountFetch, type NetworkInstallation } from "../src/domain/network/network-installations.js";
 import { FleetInventoryExporter } from "../src/domain/network/fleet-inventory.js";
-import { CORE_CAPABILITIES, MachineDirectory, parseDirectory, type NetworkDirectory } from "../src/domain/network/machine-directory.js";
+import { CORE_CAPABILITIES, MachineDirectory, parseDirectory, writeHostedCoreReport, type NetworkDirectory } from "../src/domain/network/machine-directory.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "../src/domain/hosts/hosts-registry-reader.js";
 import { hostsRoutes } from "../src/routes/hosts.js";
@@ -150,6 +150,41 @@ describe("MachineDirectory states", () => {
     expect(dir.networks([])[0]).toMatchObject({ state: "stale" });
     writeFileSync(file, "{ not json");
     expect(dir.networks([])).toEqual([]);
+  });
+});
+
+describe("the Hosted box's core report", () => {
+  it("is written for the box agent only where the agent made the hosted folder: this build's version and capabilities, private", () => {
+    const dir = join(home, "hosted");
+    expect(writeHostedCoreReport({ coreVersion: "0.7.53", dir })).toBe(false);
+    expect(existsSync(dir)).toBe(false);
+    mkdirSync(dir);
+    expect(writeHostedCoreReport({ coreVersion: "0.7.53", dir })).toBe(true);
+    const file = join(dir, "core-report.json");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ coreVersion: "0.7.53", capabilities: [...CORE_CAPABILITIES] });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("the exporter's round writes it once the agent has made the folder after start, and leaves an existing report alone", async () => {
+    const dir = join(home, "hosted");
+    const store = new NetworkInstallationStore(db, home, { fetch: new Account().fetch, selfHostId: () => SELF, now, timeoutMs: 1000 });
+    const exp = exporterFor(store, new MachineDirectory({ now, hostedFile: join(dir, "machine-directory.json") }));
+    await exp.round();
+    expect(existsSync(dir)).toBe(false);
+    mkdirSync(dir);
+    await exp.round();
+    expect(JSON.parse(readFileSync(join(dir, "core-report.json"), "utf8"))).toEqual({ coreVersion: "0.7.53", capabilities: [...CORE_CAPABILITIES] });
+    writeFileSync(join(dir, "core-report.json"), "{\"coreVersion\":\"kept\"}\n");
+    await exp.round();
+    expect(readFileSync(join(dir, "core-report.json"), "utf8")).toBe("{\"coreVersion\":\"kept\"}\n");
+  });
+
+  it("a source build with no version stamp reports coreVersion null, and a later start rewrites it", () => {
+    const dir = join(home, "hosted");
+    mkdirSync(dir);
+    writeHostedCoreReport({ coreVersion: "0.7.52", dir });
+    writeHostedCoreReport({ coreVersion: null, dir });
+    expect(JSON.parse(readFileSync(join(dir, "core-report.json"), "utf8"))).toMatchObject({ coreVersion: null });
   });
 });
 
