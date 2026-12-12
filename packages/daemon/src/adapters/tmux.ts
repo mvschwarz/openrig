@@ -120,7 +120,7 @@ export type TmuxResult =
   | { ok: true; warnings?: string[]; stopPhase?: StopPhase;
     /** #3253: a recovery that went ahead without the seat's requested limit. */
     processLimits?: SeatProcessLimitsNotice }
-  | { ok: false; code: string; message: string; stopPhase?: StopPhase; inputReadFailure?: InputReadDiagnostic;
+  | { ok: false; code: string; message: string; stopPhase?: StopPhase; inputReadFailure?: InputReadDiagnostic; inputIssued?: boolean;
     /** #3253: a fresh launch whose limit can't be applied (`process_limits_*`); retryable when unverified. */
     retryable?: boolean; processLimits?: SeatProcessLimitsProblem };
 
@@ -2512,7 +2512,7 @@ export class TmuxAdapter {
   prepareWindowsCodexComposer?(target: string): Promise<TmuxResult>;
 
   /** A host that delivers text to the pane's process itself (Windows console input); null uses tmux buffers. */
-  protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void,
+  protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void, _onDispatch: () => void,
     _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
     return null;
   }
@@ -2522,11 +2522,12 @@ export class TmuxAdapter {
     const path = this.fileOps.tmpName();
     const buffer = this.fileOps.bufferName();
     let bufferLoaded = false;
+    let inputIssued = false;
     let created = false;
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
-      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, policy);
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy);
       if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
         `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);
@@ -2536,6 +2537,7 @@ export class TmuxAdapter {
       // Explicit prompt answers need key input, not bracketed-paste framing.
       // Keep their bytes in the file: tmux command parsing and argv limits must
       // not alter semicolons or reject long answers (#519, #602).
+      inputIssued = true;
       await this.run(["tmux", "paste-buffer", "-t", target, "-b", buffer, "-d", "-r", ...(bracketed ? ["-p"] : [])],
         `tmux paste-buffer -t ${shellQuote(target)} -b ${shellQuote(buffer)} -d -r${bracketed ? " -p" : ""}`);
       if (policy) await policy.afterPaste();
@@ -2549,7 +2551,8 @@ export class TmuxAdapter {
         `tmux delete-buffer -b ${shellQuote(buffer)}`, target);
         } catch { /* best-effort cleanup */ }
       }
-      return classifyWriteError(err);
+      const failure = classifyWriteError(err);
+      return failure.ok ? failure : { ...failure, inputIssued };
     } finally {
       if (created) {
         try {

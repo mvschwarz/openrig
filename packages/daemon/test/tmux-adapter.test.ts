@@ -754,7 +754,7 @@ describe("TmuxAdapter", () => {
       });
       adapter.deliveryGuard = seat as unknown as SeatDeliveryGuard;
       expect(await adapter.sendKeys("dev@rig", ["Enter"]))
-        .toEqual({ ok: false, code: "draft_present", message: "Someone started typing; no input written." });
+        .toEqual({ ok: false, code: "draft_present", message: "Someone started typing; no input written.", inputIssued: false });
       expect(checks).toBe(2);
       expect(tmux.cmds().some(cmd => cmd.startsWith("tmux paste-buffer"))).toBe(false);
       expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
@@ -772,7 +772,7 @@ describe("TmuxAdapter", () => {
       let calls = 0;
       const beforeKeys = vi.fn(async () => { calls += 1; if (calls === 2) composer = "notice PERSONDRAFT-k7"; });
       expect(await adapter.sendKeys("dev@rig", ["Enter"], undefined, { beforeKeys }))
-        .toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent." });
+        .toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent.", inputIssued: false });
       expect(tmux.cmds().some(cmd => cmd.startsWith("tmux paste-buffer"))).toBe(false);
       expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
       expect(seat.noteSubmitted).not.toHaveBeenCalled();

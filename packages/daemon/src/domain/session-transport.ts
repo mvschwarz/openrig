@@ -40,7 +40,7 @@ import {
 export { inspectStartupStagedText } from "./startup-submission-evidence.js";
 import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError } from "./outbox-handler.js";
 import { declaredCapabilities, readSendOutcome, type WrittenFact } from "./connection-contract.js";
-import { DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
+import { confirmedUnwrittenRetry, DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
 import type Database from "better-sqlite3";
 import { reusedStatement } from "../db/reused-statement.js";
 import type { RigRepository } from "./rig-repository.js";
@@ -2167,9 +2167,15 @@ export interface SendOpts {
   /** Internal dedicated native wake, never accepted by the transport HTTP route. */
   nativeWake?: true;
   expectedIdentity?: ExpectedConversation;
+  /** Deliver this request now, without retaining it or retrying its input later. */
+  deliverNowOrNotAtAll?: boolean;
   /** Null means a retained activity condition exists but could not be read. */
   expectedActivity?: ExpectedActivity | null;
   checkExpectedActivity?: (generation: string) => void;
+  /** Internal: activity claims owned by this attempt, including whether each row was already held before admission.
+   *  Never accepted from the public transport route. */
+  activityDeliveryClaims?: ReadonlyMap<string, "retained" | "other">;
+  deliveryStateAtAdmission?: ReadonlyMap<string, "pending" | "retained" | "sending">;
   /** Internal: a message the seat's hook bridge couldn't deliver, typed under its own outbox id (sent as its committed
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
@@ -2295,7 +2301,7 @@ const evidenceOnlyObservers = new WeakSet<NonNullable<SendOpts["onInputEffect"]>
  *  queued message, are typed as today. */
 function bridgeable(text: string, opts?: SendOpts): boolean {
   if (!opts) return !/^\s*\/[A-Za-z]/.test(text);
-  return !opts.hookBridgeFallback && !opts.noHookBridge && !opts.expectedIdentity && !opts.submitOnly && !opts.dangerouslyInteract
+  return !opts.hookBridgeFallback && !opts.noHookBridge && !opts.expectedIdentity && !opts.deliverNowOrNotAtAll && !opts.submitOnly && !opts.dangerouslyInteract
     && !opts.beforeWrite && (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) && !opts.postCompactTurnBoundary && !opts.readinessFromPaneOnly && !opts.preserveInput
     && !opts.allowDraftWhileIdle && !opts.allowUnknownWhileIdle && !opts.typeWithoutChecking && opts.exactText === undefined && !opts.typedExactly
     && opts.expectedStagedText === undefined && !opts.requireFullStagedText && !opts.onStartupMismatch
@@ -2592,6 +2598,8 @@ export class SessionTransport {
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
    *  draft. Process memory only: after a daemon restart, such text is unattributed. */
   private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number }>();
+  // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
+  private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean }>();
 
   constructor(deps: SessionTransportDeps) {
     this.runnerChannel = deps.runnerChannel;
@@ -3104,6 +3112,10 @@ export class SessionTransport {
     return { ...result, urgent: opts.urgent };
   }
 
+  private hasOtherActiveDeliveryAttempt(id: string): boolean {
+    return (this.activeDeliveryAttempts.get(id)?.count ?? 0) > 1;
+  }
+
   private async sendClassified(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
     // Ordinary sends without an input ID have no stored constraint to hydrate.
     if (!opts?.expectedIdentity && !opts?.deliveryId && !opts?.committedOutboxIds?.length) return this.sendClassifiedInput(sessionName, text, opts);
@@ -3111,10 +3123,20 @@ export class SessionTransport {
     const outbox = new OutboxHandler(this.db);
     let ids = opts?.committedOutboxIds ?? (opts?.deliveryId ? [opts.deliveryId] : []);
     let admitted = false;
+    const createdIds = new Set<string>();
+    const activityDeliveryClaims = new Map<string, "retained" | "other">();
+    const deliveryStateAtAdmission = new Map<string, "pending" | "retained" | "sending">();
+    let inputWritten = false;
     let activity = opts?.expectedActivity;
     let activityCondition: ActivityCondition | undefined;
-    const finishInput = (id: string, state: "delivered" | "indeterminate" | "failed") => {
-      if (activity !== undefined) outbox.finalizeDelivery(id, state);
+    const finishInput = (id: string, state: "delivered" | "indeterminate" | "failed", result: SendResult) => {
+      const joinedState = deliveryStateAtAdmission.get(id);
+      if (opts?.deliverNowOrNotAtAll && joinedState && !activityDeliveryClaims.has(id)
+        && (joinedState !== "pending" || outbox.getById(id)?.deliveryState !== "pending")) return;
+      if (state === "failed" && this.hasOtherActiveDeliveryAttempt(id)) return;
+      if (state === "failed" && opts?.deliverNowOrNotAtAll && activityDeliveryClaims.get(id) === "retained"
+        && confirmedUnwrittenRetry(result, inputWritten)) outbox.retainUnwritten(id);
+      else if (activity !== undefined) outbox.finalizeDelivery(id, state);
       else if (state === "delivered") outbox.markDelivered(id);
       else if (state === "indeterminate") outbox.markIndeterminate(id);
       else outbox.markFailed(id);
@@ -3124,6 +3146,29 @@ export class SessionTransport {
       if (activityCondition !== "unchecked") return { ...result, activityCondition };
       const warning = "The activity condition could not be checked. The ordinary conditional-send checks still apply.";
       return { ...result, activityCondition, warning: [result.warning, warning].filter(Boolean).join(" ") };
+    };
+    // A new conditional receipt is only history once input may have started. A before-input refusal under this
+    // option leaves neither a message nor its constraint to re-offer. Existing IDs keep their original history.
+    const forgetUnwritten = (result: SendResult): SendResult => {
+      if (!opts?.deliverNowOrNotAtAll || result.runnerReceipt || result.inputPhase === "attempted" || result.inputPhase === "written"
+        || result.ok || !(result.sent === false || result.inputPhase === "not_reached")) return result;
+      // The final attempt can forget a receipt created by an earlier participant in this same fan-out.
+      if (admitted) for (const id of ids) {
+        const active = this.activeDeliveryAttempts.get(id);
+        if (active?.created && active.count === 1) createdIds.add(id);
+      }
+      const removed = new Set<string>();
+      try {
+        this.db.transaction(() => {
+          for (const id of createdIds) if (!this.hasOtherActiveDeliveryAttempt(id)) {
+            const deleted = this.db.prepare("DELETE FROM outbox_entries WHERE outbox_id=? AND delivery_state='failed'").run(id);
+            if (deleted.changes) removed.add(id);
+          }
+        })();
+      } catch {
+        return { ...result, warning: [result.warning, "The unwritten receipt could not be removed."].filter(Boolean).join(" ") };
+      }
+      return { ...result, outboxIds: result.outboxIds?.filter(id => !removed.has(id)) };
     };
     try {
       let expected = opts?.expectedIdentity ? expectedConversation(opts.expectedIdentity) : undefined;
@@ -3149,17 +3194,29 @@ export class SessionTransport {
       if (!ids.length) ids = [`expected-send-${randomUUID()}`];
       this.db.transaction(() => {
         for (const id of ids) {
+          const existed = outbox.getById(id);
+          // Remember overlapping custody before identity resolution; a fresh receipt remains this request's own.
+          if (opts?.deliverNowOrNotAtAll && (existed?.deliveryState === "pending" || existed?.deliveryState === "retained" || existed?.deliveryState === "sending"))
+            deliveryStateAtAdmission.set(id, existed.deliveryState);
           const prior = opts?.committedOutboxIds ? outbox.getById(id) : null;
           if (opts?.committedOutboxIds && !prior) throw new DeliveryGuardError("delivery_identity_conflict", "Committed input ID is missing.");
           outbox.bindExpectedIdentity(prior ? { ...prior, outboxId: id, tags: prior.tags ?? undefined, auditPointer: prior.auditPointer ?? undefined } : {
             outboxId: id, senderSession: opts?.actorSession ?? "unknown", destinationSession: sessionName, body: text,
             identityProvenance: opts?.identityProvenance, identityPrincipal: opts?.identityPrincipal,
           }, expected!, activity ?? undefined);
-          if (activity !== undefined && !opts?.committedOutboxIds && !outbox.claimExpectedActivityDelivery(id))
-            throw new DeliveryGuardError("delivery_already_attempted", "This activity-bound input may already have been written. Inspect its receipt and the seat before taking further action.");
+          if (activity !== undefined && !opts?.committedOutboxIds) {
+            if (!outbox.claimExpectedActivityDelivery(id))
+              throw new DeliveryGuardError("delivery_already_attempted", "This activity-bound input may already have been written. Inspect its receipt and the seat before taking further action.");
+            activityDeliveryClaims.set(id, existed?.deliveryState === "retained" ? "retained" : "other");
+          }
+          if (!existed) createdIds.add(id);
         }
       })();
       admitted = true;
+      for (const id of ids) {
+        const active = this.activeDeliveryAttempts.get(id);
+        this.activeDeliveryAttempts.set(id, { count: (active?.count ?? 0) + 1, created: active?.created ?? createdIds.has(id) });
+      }
       await resolveExpectedConversation(expected, this.sessionRegistry, this.tmuxAdapter, this.contextUsageStore);
       const checkExpectedActivity = activity === undefined ? undefined : (generation: string) => {
         let check: ActivityCondition | "occupant_changed" = "unchecked";
@@ -3174,37 +3231,51 @@ export class SessionTransport {
         }
         if (activityCondition !== "unchecked") activityCondition = check;
       };
-      const result = await this.sendClassifiedInput(sessionName, text, { ...opts, expectedIdentity: expected, expectedActivity: activity, checkExpectedActivity,
-        ...(opts?.committedOutboxIds ? {} : { deliveryId: ids[0] }) });
+      const inputOpts: SendOpts = { ...opts, expectedIdentity: expected, expectedActivity: activity, checkExpectedActivity,
+        ...(opts?.committedOutboxIds ? {} : { deliveryId: ids[0] }) };
+      if (opts?.deliverNowOrNotAtAll) {
+        inputOpts.activityDeliveryClaims = activityDeliveryClaims;
+        inputOpts.deliveryStateAtAdmission = deliveryStateAtAdmission;
+        if ([...activityDeliveryClaims.values()].includes("retained"))
+          inputOpts.onInputEffect = (phase, written) => { inputWritten = true; opts.onInputEffect?.(phase, written); };
+      }
+      const result = await this.sendClassifiedInput(sessionName, text, inputOpts);
       // A native-channel admission is asynchronous. There is no last tmux input check on that route.
       if (activity !== undefined && result.runnerReceipt) activityCondition = "unchecked";
       if (result.outcome !== "retained" && result.outcome !== "bridged" && !(activity !== undefined && result.runnerReceipt)) {
         try {
           for (const id of ids) {
             if (result.ok) {
-              finishInput(id, result.outcome === "rendered-unconfirmed" || (opts?.verify && result.verified !== true) ? "indeterminate" : "delivered");
-            } else if (result.inputPhase === "attempted" || result.inputPhase === "written") finishInput(id, "indeterminate");
-            else finishInput(id, result.sent === false || result.inputPhase === "not_reached" ? "failed" : "indeterminate");
+              finishInput(id, result.outcome === "rendered-unconfirmed" || (opts?.verify && result.verified !== true) ? "indeterminate" : "delivered", result);
+            } else if (result.inputPhase === "attempted" || result.inputPhase === "written") finishInput(id, "indeterminate", result);
+            else finishInput(id, result.sent === false || result.inputPhase === "not_reached" ? "failed" : "indeterminate", result);
           }
         } catch { result.warning = [result.warning, "Conditional input receipt could not be finalized; inspect before retrying."].filter(Boolean).join(" "); }
       }
-      return withActivity({ ...result, identityContract: 1, outboxIds: result.outboxIds ?? ids });
+      return withActivity(forgetUnwritten({ ...result, identityContract: 1, outboxIds: result.outboxIds ?? ids }));
     } catch (error) {
       // Before-input conditional failures never fall back to an ordinary send.
-      const written = (error as { inputWritten?: boolean }).inputWritten;
+      const written = inputWritten || (error as { inputWritten?: boolean }).inputWritten;
       const attempted = (error as { inputAttempted?: boolean }).inputAttempted;
-      let receiptUnconfirmed = false;
-      if (admitted) for (const id of ids) {
-        try {
-          if (outbox.getById(id)) finishInput(id, written || attempted ? "indeterminate" : "failed");
-        } catch { receiptUnconfirmed = true; }
-      }
-      return withActivity({ ok: false, sessionName, identityContract: 1, outboxIds: ids,
+      const result: SendResult = { ok: false, sessionName, identityContract: 1, outboxIds: ids,
         sent: written ? true : attempted ? undefined : false,
         inputPhase: written ? "written" : attempted ? "attempted" : "not_reached",
         reason: (error as { code?: string }).code ?? "expected_identity_unavailable", error: (error as Error).message,
-        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
-        ...(receiptUnconfirmed ? { warning: "Conditional input receipt could not be finalized; inspect before retrying." } : {}) });
+        ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}) };
+      let receiptUnconfirmed = false;
+      if (admitted) for (const id of ids) {
+        try {
+          if (outbox.getById(id)) finishInput(id, written || attempted ? "indeterminate" : "failed", result);
+        } catch { receiptUnconfirmed = true; }
+      }
+      return withActivity(forgetUnwritten({ ...result,
+        ...(receiptUnconfirmed ? { warning: "Conditional input receipt could not be finalized; inspect before retrying." } : {}) }));
+    } finally {
+      if (admitted) for (const id of ids) {
+        const active = this.activeDeliveryAttempts.get(id)!;
+        active.count--;
+        if (!active.count) this.activeDeliveryAttempts.delete(id);
+      }
     }
   }
 
@@ -3456,7 +3527,7 @@ export class SessionTransport {
         }
       }
       let bridgeWarning: string | undefined;
-      const result = await guard.operation(sessionName, async () => {
+      const result = await guard.operation<SendResult>(sessionName, async () => {
         // A held message's retry re-reads its own admission here, under the lease, before any route is chosen.
         if (opts?.retryAdmission) {
           let admitted = false;
@@ -3480,6 +3551,8 @@ export class SessionTransport {
             original.assertCurrent();
           }
           if (callerSignal(memberOpts)?.aborted) return callerCancelled(sessionName);
+          if (memberOpts?.deliverNowOrNotAtAll) return { ok: false, sessionName, sent: false, inputPhase: "not_reached",
+            reason: "native_input_pending", error: "Native input would have to wait for the runner to take it. No input was offered or retained." };
           return this.admitNative(sessionName, memberText, memberOpts, currentIds);
         }
         // Same-sender order before the hook bridge can take this send: while the sender's earlier message is still owed to
@@ -3544,9 +3617,18 @@ export class SessionTransport {
           return this.guardedDelivery.send(sessionName, memberText, memberOpts ?? {},
             memberOpts?.committedOutboxIds ?? [memberOpts?.expectedIdentity && memberOpts.deliveryId ? memberOpts.deliveryId : `guard-send-${randomUUID()}`]);
         }
+        // An overlapping opted-in retry still checks custody with the guard off. Skip composer checks here;
+        // fresh requests (including this attempt's fresh activity claims) keep the ordinary unguarded path.
+        if (this.guardedDelivery && memberOpts?.deliverNowOrNotAtAll && !guard.needsInputCheck(sessionName) && currentIds.some(id => {
+          const state = outbox.getById(id)?.deliveryState;
+          return memberOpts.deliveryStateAtAdmission?.has(id) || memberOpts.activityDeliveryClaims?.get(id) === "retained" || state === "retained"
+            || state === "sending" && !memberOpts.activityDeliveryClaims?.has(id);
+        })) return this.guardedDelivery.send(sessionName, memberText, memberOpts, currentIds, false);
         return this.sendUnguarded(sessionName, memberText, memberOpts);
       }, async target => {
         if (opts?.submitOnly) return { ok: false, sessionName, sent: false, reason: "typing_guard_enabled", error: "Typing guard prevents submit-only; no Enter was sent." };
+        if (opts?.deliverNowOrNotAtAll) return { ok: false, sessionName, sent: false, inputPhase: "not_reached",
+          reason: "typing_guard_enabled", error: "Typing guard requires this send to wait. No input or expected-identity constraint was retained." };
         // Nothing is retained yet: a caller that went away while this send waited for the lease ends it here.
         if (callerSignal(opts)?.aborted) return callerCancelled(sessionName);
         const taken = this.takeFromHookBridge(sessionName, ids, opts);
@@ -3586,7 +3668,7 @@ export class SessionTransport {
           });
         }
         return retainedResult();
-      }, admission);
+      }, admission, { deliverNowOrNotAtAll: opts?.deliverNowOrNotAtAll });
       if (bridgeWarning) result.warning = [bridgeWarning, result.warning].filter(Boolean).join(" ");
       if (result.ok && result.sent !== false) {
         await this.reconcileStartupReadiness(sessionName).catch(() => {});
@@ -3611,6 +3693,7 @@ export class SessionTransport {
         : error instanceof DeliveryGuardError && error.code === "terminal_seat" ? "terminal_seat" as const : undefined;
       return { ok: false, sessionName, sent: false, reason: (error as { code?: string }).code ?? "guard_unavailable", error: (error as Error).message,
         ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}),
+        ...(opts?.deliverNowOrNotAtAll && error instanceof DeliveryGuardError && error.code === "delivery_in_progress" ? { inputPhase: "not_reached" as const } : {}),
         ...(noInputCode ? { noInputCode, inputPhase: "not_reached" as const } : {}) };
     }
   }
@@ -3744,6 +3827,7 @@ export class SessionTransport {
       allowDraft: opts.allowDraftWhileIdle === true,
       allowUnknown: opts.allowUnknownWhileIdle === true,
       signal: callerSignal(opts), cancelledBy: "caller",
+      deliverNowOrNotAtAll: opts.deliverNowOrNotAtAll,
     });
     if (!preWait.ok) {
       return { ok: false, failure: {
@@ -3790,7 +3874,7 @@ export class SessionTransport {
     const beforeEnter = rotationAdmitted ? () => {
       if (bindingChanged()) throw new DeliveryGuardError("recipient_binding_changed", "the recipient's binding changed");
     } : undefined;
-    const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, reason: "target_runtime_conflict",
+    const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, ...(sent && opts?.deliverNowOrNotAtAll ? { inputPhase: "written" as const } : {}), reason: "target_runtime_conflict",
       error: sent ? "Recipient binding changed after paste; Enter was not sent." : "Recipient binding changed; no text was sent." });
     const checkClaudeTarget = async (): Promise<SendResult | null> => {
       if (runtime !== "claude-code") return null;
@@ -3904,7 +3988,7 @@ export class SessionTransport {
     let ownLeftoverStillStaged = false;
     const submitOwnLeftover = async (): Promise<boolean> => {
       ownLeftoverStillStaged = false;
-      if (opts?.expectedActivity !== undefined) return false;
+      if (opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll) return false;
       const nodeId = sessionMeta.nodeId;
       const left = (runtime === "claude-code" || runtime === "codex") && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
       const cancel = callerSignal(opts);
@@ -4144,6 +4228,7 @@ export class SessionTransport {
         allowDraft: opts?.allowDraftWhileIdle === true,
         allowUnknown: opts?.allowUnknownWhileIdle === true,
         signal: callerSignal(opts), cancelledBy: "caller",
+        deliverNowOrNotAtAll: opts?.deliverNowOrNotAtAll,
       });
       waitEvidence = {
         activity: waitResult.activity,
@@ -4206,6 +4291,7 @@ export class SessionTransport {
           allowDraft: opts.allowDraftWhileIdle === true,
           allowUnknown: opts.allowUnknownWhileIdle === true,
           signal: callerSignal(opts), cancelledBy: "caller",
+          deliverNowOrNotAtAll: opts.deliverNowOrNotAtAll,
         });
         waitEvidence = {
           activity: rewait.activity,
@@ -4542,7 +4628,7 @@ export class SessionTransport {
           beforePaste?.();
         }, { beforeKeys: async () => { await checkOriginal?.(); await preserveInput?.(); } });
         if (checkOriginal) return this.tmuxAdapter.sendText(sessionName, text, () => { beforeOriginalInput(); beforePaste?.(); }, {
-          ...(promptOverride ? { bracketed: false } : {}), ...(opts?.expectedActivity !== undefined ? { noAutomaticResubmit: true } : {}),
+          ...(promptOverride ? { bracketed: false } : {}), ...(opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll ? { noAutomaticResubmit: true } : {}),
           beforePaste: async () => { await overrideBeforePaste?.(); await checkOriginal(); if (preserveInput) await preserveInput(); },
         });
         if (promptOverride) return this.tmuxAdapter.sendText(sessionName, text, beforePaste, { bracketed: false,
@@ -4551,7 +4637,11 @@ export class SessionTransport {
         return beforePaste ? this.tmuxAdapter.sendText(sessionName, text, beforePaste) : this.tmuxAdapter.sendText(sessionName, text);
       },
       (result) => result.ok ? "ok" : "failed",
-    ).catch(error => { inputReceived?.cancel?.(); return tagIssued(error); });
+    ).catch(error => {
+      if (opts?.deliverNowOrNotAtAll && writeIssued) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
+      inputReceived?.cancel?.(); return tagIssued(error);
+    });
+    if (textResult.ok && opts?.deliverNowOrNotAtAll) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
     if (!textResult.ok) inputReceived?.cancel?.();
     if (!textResult.ok && textResult.code === CALLER_CANCELLED && cancel?.aborted) {
       return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
@@ -4561,6 +4651,8 @@ export class SessionTransport {
       // A draft refusal is the guard holding the write before any input; it is not an attempted write.
       const policyRefusal = typeof textResult.code === "string" && (enterWithheld(textResult.code) || textResult.code.startsWith("override_input_")
         || textResult.code === HELD_RETRY_NOT_ADMITTED);
+      if (opts?.deliverNowOrNotAtAll && !policyRefusal && textResult.inputIssued !== false) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
+      const noInput = policyRefusal || textResult.inputIssued === false;
       return observe({
         ok: false,
         sessionName,
@@ -4569,12 +4661,12 @@ export class SessionTransport {
         outcome: "failed",
         // The adapter's draft checks run before the paste (only file/buffer preparation precedes them), and its
         // after-paste observation cannot fail the write, so a draft_* receipt proves the target input was never reached.
-        inputPhase: policyRefusal ? "not_reached" as const : "attempted" as const,
-        error: !policyRefusal && opts?.expectedActivity !== undefined
+        inputPhase: noInput ? "not_reached" as const : "attempted" as const,
+        error: !noInput && (opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll)
           ? `The paste outcome for '${sessionName}' is unconfirmed. Enter was not sent. Inspect the input before taking further action.`
           : `Failed to send ${arrowKey ?? "text"} to '${sessionName}': ${textResult.message}`,
         ...(waitMode ? waitEvidence : {}),
-        ...(policyRefusal || (waitMode && opts?.expectedActivity === undefined) ? { sent: false } : {}),
+        ...(noInput || (waitMode && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll) ? { sent: false } : {}),
       });
     }
     if (arrowKey) return observe({ ok: true, sessionName, sent: true, verified: false,
@@ -4688,14 +4780,14 @@ export class SessionTransport {
     if (promptSubmit) {
       try {
         submission = await this.confirmTypedSubmission({ sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text, pastedAt, watch: promptSubmit,
-          ...(opts?.expectedActivity === undefined ? { enter: guardedEnter } : {}) });
+          ...(opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll ? { enter: guardedEnter } : {}) });
       } catch (error) {
         submission = { state: "unconfirmed", retries: 0, staged: false, reason: `OpenRig couldn't observe it (${error instanceof Error ? error.message : String(error)})` };
       } finally {
         promptSubmit.stop();
       }
-      if (opts?.expectedActivity === undefined) this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission, runtime === "codex" ? "codex" : "claude-code");
-      const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" }, opts?.expectedActivity === undefined);
+      if (opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll) this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission, runtime === "codex" ? "codex" : "claude-code");
+      const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" }, opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll);
       if (note) sendAdvisory = [sendAdvisory, note].filter(Boolean).join(" ");
     }
     if (ownLeftoverSubmitted) sendAdvisory = ["OpenRig first submitted its own earlier message, which was still in the seat's input box; this one went after it.", sendAdvisory].filter(Boolean).join(" ");
@@ -4871,6 +4963,11 @@ export class SessionTransport {
     }
   }
 
+  private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
+    // A partial write can leave the old text visible, and recovery ignores whitespace. Neither proves old ownership.
+    if (nodeId) { this.ownLeftovers.delete(nodeId); this.tmuxAdapter.deliveryGuard?.forgetLeftover(nodeId); }
+  }
+
   /** #14: retain an unconfirmed paste for the next send to this occupant. A Codex read that couldn't identify the box
    *  doesn't prove submission; recovery still requires a later owned-text read and the client-activity check. */
   private noteOwnLeftover(nodeId: string, text: string, pastedAt: number, submission: TypedSubmission,
@@ -4987,6 +5084,7 @@ export class SessionTransport {
     allowUnknown?: boolean;
     /** One observation only: a reading that isn't idle ends the wait at once. */
     singleObservation?: boolean;
+    deliverNowOrNotAtAll?: boolean;
     /** Called with each observation that completes in time, so a caller can report the seat's state while it waits. */
     onObservation?: (activity: AgentActivity) => void;
     // Optional display value for timeout messages. The deadline always comes
@@ -5077,6 +5175,9 @@ export class SessionTransport {
         };
       }
 
+      if (input.deliverNowOrNotAtAll) return { ok: false,
+        reason: activity.state === "unknown" ? "target_activity_unknown" : "mid_work",
+        error: `Delivery would have to wait for idle (${activity.reason}). No text was sent or retained.`, activity, waitedMs, attempts };
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0 || input.singleObservation) return expire();
       await this.sleep(Math.min(this.waitForIdlePollMs, remainingMs));

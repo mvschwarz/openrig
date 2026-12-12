@@ -17,6 +17,19 @@ const draftAwareOn = (guard: SeatDeliveryGuard, nodeId: string): boolean => {
 import { DeliveryGuardError, type GuardTarget, type SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import type { SendOpts, SendResult } from "./session-transport.js";
 
+const PRE_INPUT_REFUSALS = new Set(["draft_input_busy", "draft_input_unknown", "draft_input_changed", "draft_wake_superseded", DRAFT_HELD_BEHIND_EARLIER, HELD_RETRY_NOT_ADMITTED,
+  "target_needs_input", "wait_for_idle_timeout", "target_activity_unknown", "target_runtime_unverified", "target_runtime_not_running", "target_runtime_conflict",
+  "invalid_wait_for_idle", "invalid_dangerously_interact", "dangerously_interact_requires_reason", "prompt_override_audit_unavailable",
+  "transport_unavailable", "session_missing", "tmux_unavailable"]);
+
+/** Only an already-held retry can regain custody after these confirmed pre-input refusals. Ordinary sends keep their
+ *  existing refusal mapping; an attempted or uncertain write must never become eligible for automatic delivery. */
+export function confirmedUnwrittenRetry(result: SendResult, inputWritten = false): boolean {
+  return !result.ok && result.sent === false && result.inputPhase === "not_reached" && !inputWritten
+    && (PRE_INPUT_REFUSALS.has(result.reason ?? "") || ["guard_target_changed", "caller_cancelled", "delivery_in_progress",
+      "mid_work", "send_failed", "typing_guard_enabled", "native_input_pending", "expected_identity_mismatch", "expected_identity_unavailable", "expected_activity_superseded"].includes(result.reason ?? ""));
+}
+
 export interface GuardedDeliverySummary {
   id: string;
   state: "sending" | "held" | "complete" | "failed" | "indeterminate";
@@ -94,16 +107,16 @@ export class DraftAwareDelivery {
   }
 
   /** The existing per-seat lease serializes requests. Each current request gets an attempt, not an old result. */
-  async send(session: string, text: string, opts: SendOpts, ids: string[]): Promise<SendResult> {
+  async send(session: string, text: string, opts: SendOpts, ids: string[], checkInput = true): Promise<SendResult> {
     if (!ids.length || new Set(ids).size !== ids.length) throw new DeliveryGuardError("invalid_delivery_ids", "Distinct delivery IDs are required.");
     const pending = this.attempt(session, text, opts, { ids, inputRoute: "typed", ...(opts.expectedIdentity ? { expectedIdentity: opts.expectedIdentity } : {}),
-      ...(opts.expectedActivity !== undefined ? { expectedActivity: opts.expectedActivity } : {}) });
+      ...(opts.expectedActivity !== undefined ? { expectedActivity: opts.expectedActivity } : {}) }, checkInput);
     this.sends.add(pending);
     try { return await pending; }
     finally { this.sends.delete(pending); }
   }
 
-  private async attempt(session: string, text: string, opts: SendOpts, receipt: Receipt): Promise<SendResult> {
+  private async attempt(session: string, text: string, opts: SendOpts, receipt: Receipt, checkInput: boolean): Promise<SendResult> {
     let result: SendResult;
     let inputWritten = false;
     const target = this.guard.target(session);
@@ -111,8 +124,10 @@ export class DraftAwareDelivery {
       ? receipt.ids.map(id => this.outbox.getById(id)!)
       : [{ outboxId: receipt.ids[0]!, auditPointer: opts.auditPointer ?? null, destinationSession: session }];
     let recorded = false;
+    // The outer activity check can already own a held row. Fresh activity receipts remain the outer layer's to settle.
+    const claimed = opts.deliverNowOrNotAtAll ? receipt.ids.filter(id => opts.activityDeliveryClaims?.get(id) === "retained") : [];
     let quotaFull = false;
-    try {
+    if (!opts.deliverNowOrNotAtAll) try {
       this.db.transaction(() => {
         for (const id of receipt.ids) {
           const entry = opts.committedOutboxIds ? this.outbox.getById(id) : null;
@@ -135,13 +150,47 @@ export class DraftAwareDelivery {
       // it instead of being typed first (a stale request would then follow its correction). It's held, with its own
       // outcome, and typed after the earlier one; nothing is refused. Only a saved message with room in the quota waits,
       // and only while draft-aware delivery is on, the one mode in which the earlier message is typed once the input clears.
-      if (recorded && this.holdsBehindEarlier(target, text, opts, receipt.ids)) {
-        throw new DeliveryGuardError(DRAFT_HELD_BEHIND_EARLIER, "An earlier message from this sender is held for this seat's draft. This one is held behind it and typed after it, in order; nothing was pasted.");
+      if (checkInput && (recorded || opts.deliverNowOrNotAtAll) && this.holdsBehindEarlier(target, text, opts, receipt.ids)) {
+        throw new DeliveryGuardError(DRAFT_HELD_BEHIND_EARLIER, opts.deliverNowOrNotAtAll
+          ? "An earlier message from this sender is held for this seat's draft. This send would have to wait; nothing was pasted or retained."
+          : "An earlier message from this sender is held for this seat's draft. This one is held behind it and typed after it, in order; nothing was pasted.");
+      }
+      // An opted-in retry of a message already held for the draft claims that record before input: a retained row
+      // reopened to pending and claimed for delivery, so the attempt's actual result settles it instead of leaving
+      // it replayable for the idle pass. A failed claim rolls its reopen back and refuses input. Another attempt's
+      // sending row is never typed or settled here; this attempt's outer activity claim is already owned. A pending
+      // record joined before identity resolution may proceed only while it is still pending or can be claimed from held.
+      if (opts.deliverNowOrNotAtAll) {
+        for (const id of receipt.ids) {
+          if (opts.activityDeliveryClaims?.has(id)) continue;
+          try {
+            const claimedRow = this.db.transaction(() => {
+              const state = this.outbox.getById(id)?.deliveryState;
+              if (state === "sending") throw new Error("another attempt holds this record");
+              if (state !== "retained") {
+                const joinedState = opts.deliveryStateAtAdmission?.get(id);
+                if (joinedState && (joinedState !== "pending" || state !== "pending")) throw new Error("overlapping record moved on");
+                return false;
+              }
+              if (!this.outbox.reopenHeld(id) || !this.outbox.claimForDelivery(id)) throw new Error("held record moved on");
+              this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify(receipt), id);
+              return true;
+            })();
+            if (claimedRow) claimed.push(id);
+          } catch {
+            throw new DeliveryGuardError("delivery_in_progress", "The held message could not be claimed for this retry. No input was written.");
+          }
+        }
+      }
+      for (const id of claimed) {
+        const binding = this.outbox.getById(id)?.guardBinding;
+        if (binding && JSON.stringify(binding) !== JSON.stringify(target))
+          throw new DeliveryGuardError("guard_target_changed", "The held message belongs to a different seat binding. No input was written.");
       }
       // A paste the guard left unsubmitted (#2429) is recognized here, to be submitted ahead of this delivery, unless the
       // delivery needs an idle seat: submitting it starts a turn, so that delivery is held as before.
-      await this.guard.beforeInput(session, false, undefined,
-        opts.waitForIdleMs === undefined && !opts.preserveInput && opts.expectedActivity === undefined ? "recognize" : undefined);
+      if (checkInput) await this.guard.beforeInput(session, false, undefined,
+        opts.waitForIdleMs === undefined && !opts.preserveInput && opts.expectedActivity === undefined && !opts.deliverNowOrNotAtAll ? "recognize" : undefined);
       result = await this.deliver(session, text, { ...opts,
         onInputEffect: (phase, written) => { inputWritten = true; opts.onInputEffect?.(phase, written); },
         beforeWrite: () => {
@@ -163,11 +212,29 @@ export class DraftAwareDelivery {
         ...(guardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}) };
     }
     if (inputWritten) result = { ...result, sent: true };
-    const preInputRefusal = ["draft_input_busy", "draft_input_unknown", "draft_input_changed", "draft_wake_superseded", DRAFT_HELD_BEHIND_EARLIER, HELD_RETRY_NOT_ADMITTED,
-      "target_needs_input", "wait_for_idle_timeout", "target_activity_unknown", "target_runtime_unverified", "target_runtime_not_running", "target_runtime_conflict",
-      "invalid_wait_for_idle", "invalid_dangerously_interact", "dangerously_interact_requires_reason", "prompt_override_audit_unavailable",
-      "transport_unavailable", "session_missing", "tmux_unavailable"].includes(result.reason ?? "");
+    const preInputRefusal = PRE_INPUT_REFUSALS.has(result.reason ?? "");
     const noWrite = !result.ok && !inputWritten && preInputRefusal;
+    // This request never enters held custody, even when a last-moment check refuses it. Keep the actual input phase:
+    // a paste may already have happened, in which case this is an incomplete attempt rather than a cancellation.
+    if (opts.deliverNowOrNotAtAll) {
+      // A claimed held record settles by its actual result through the same transitions as a recorded one:
+      // delivered once typed, indeterminate while the paste outcome is unknown, retained again when nothing was
+      // written — so a successful or uncertain retry is never offered again by the idle pass.
+      if (claimed.length) {
+        const state = confirmedUnwrittenRetry(result, inputWritten) ? "retained"
+          : result.inputPhase === "attempted" || result.inputPhase === "written" ? "indeterminate"
+          : result.sent === false ? "failed" : result.ok && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
+        try {
+          this.db.transaction(() => {
+            for (const id of claimed) {
+              this.outbox.finalizeDelivery(id, state);
+              this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result }), id);
+            }
+          })();
+        } catch { /* Left 'sending'; recover() settles it as uncertain, never as replayable. */ }
+      }
+      return result;
+    }
     // A queue wake held without a write is settled by its own row's state, whichever way it was held: refused at the write
     // (draft_wake_superseded), or held first because the input was busy, which comes back before the write's own check (#4419).
     const heldWakes = noWrite && !!opts.queueWake;
@@ -246,12 +313,12 @@ export class DraftAwareDelivery {
 
   /** Same-sender order, one rule for the typed path and for the transport before a hook bridge can take a send: while
    *  this sender's earlier plain message is still owed to the draft (held, or claimed by its retry) at this exact
-   *  occupant, this one waits behind it. Only a plain message, with room in the seat's held quota, while draft-aware
-   *  delivery is on. A read that fails lets the message go as before. */
+   *  occupant, this one waits behind it. Only a plain message while draft-aware delivery is on, with room in the seat's
+   *  held quota unless deliverNowOrNotAtAll refuses without retaining it. A read that fails lets the message go as before. */
   holdsBehindEarlier(target: GuardTarget, text: string, opts: SendOpts, ids: readonly string[]): boolean {
     if (!plainMessage(opts) || !target.nodeId) return false;
     try {
-      return draftAwareOn(this.guard, target.nodeId) && this.outbox.fitsWithoutCoalescing(target.nodeId, text)
+      return draftAwareOn(this.guard, target.nodeId) && (opts.deliverNowOrNotAtAll || this.outbox.fitsWithoutCoalescing(target.nodeId, text))
         && this.outbox.hasEarlierDraftHeld(opts.actorSession, target, ids);
     } catch { return false; }
   }
