@@ -161,6 +161,14 @@ installer tests natively (their Windows-only cases skip on Linux), builds with
 `rig --version`, `scripts/check-abi.mjs` and `rig setup --dry-run`. It installs no psmux and
 starts no daemon or team, so it does not cover runtime behaviour.
 
+`.github/workflows/windows-native-cli-tests.yml` (job `windows-native-cli-tests`) runs a fixed
+set of CLI test files on `windows-latest`: the native local-copy tests for `rig file copy`
+(they skip on Linux), and the Windows Terminal and `rig ui open` tests, whose platform and
+launcher are injected. It runs on manual dispatch and on pull requests that change those
+sources or tests. It builds the daemon package for its imports and then runs the files with
+`npm run test -w packages/cli`. It needs no desktop, psmux download, daemon or team. A new
+Windows-only CLI test file must be added to the job's file list and path filter by hand.
+
 The UI suite is a CI matrix leg even though it is advisory locally. Check your PR's status to
 see whether a red UI leg is treated as blocking. Branch-protection settings are not in the
 repository.

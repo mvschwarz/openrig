@@ -1,0 +1,72 @@
+name: Windows native CLI tests
+
+# Native Windows run of the CLI tests that exercise the Windows-only paths of `rig file copy`
+# (local copy without rsync), `rig terminal open` (Windows Terminal view of psmux seats) and
+# `rig ui open` (default browser). The native local-copy tests skip on Linux, so tests.yml never
+# runs them. This job needs no desktop, psmux download, daemon, team or credentials: the terminal
+# and browser tests inject the platform and the launcher, and the copy tests use temporary
+# directories. WSL2 remains the supported Windows route; this is not a release gate.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-native-cli-tests.yml
+      - package.json
+      - package-lock.json
+      - packages/cli/package.json
+      - packages/cli/vitest.config.ts
+      - packages/cli/test/hermetic-env.setup.ts
+      - packages/cli/src/commands/file.ts
+      - packages/cli/src/commands/ui.ts
+      - packages/cli/src/lib/file-transfer.ts
+      - packages/cli/src/lib/local-entry-move.ts
+      - packages/cli/src/lib/native-local-copy.ts
+      - packages/cli/src/terminal-window.ts
+      - packages/cli/src/tmux-attachment.ts
+      - packages/cli/test/file-command.test.ts
+      - packages/cli/test/file-transfer.test.ts
+      - packages/cli/test/native-local-copy-*.test.ts
+      - packages/cli/test/terminal-window-windows-terminal.test.ts
+      - packages/cli/test/ui.test.ts
+      - packages/cli/test/windows-native-local-copy.test.ts
+      - packages/daemon/package.json
+      - packages/daemon/src/windows-*.ts
+      - packages/daemon/src/adapters/windows-*.ts
+      - packages/daemon/src/domain/windows-*.ts
+      - packages/daemon/src/domain/terminal/view-composer.ts
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-cli-tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-native-cli-tests:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      # The CLI tests import @openrig/daemon through its built output.
+      - name: Build the daemon package
+        run: npm run build -w packages/daemon
+      - name: Run the Windows-path CLI tests natively
+        run: >
+          npm run test -w packages/cli --
+          test/windows-native-local-copy.test.ts
+          test/native-local-copy-identity.test.ts
+          test/native-local-copy-time-range.test.ts
+          test/file-transfer.test.ts
+          test/file-command.test.ts
+          test/terminal-window-windows-terminal.test.ts
+          test/ui.test.ts
