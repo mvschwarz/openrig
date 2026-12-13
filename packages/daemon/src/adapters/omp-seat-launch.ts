@@ -8,6 +8,7 @@ import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
 import type { OmpSeatLocation } from "../domain/omp-seat-location.js";
 import { observeOmpApprovalMode, type AppliedLaunchObservation } from "../domain/permission-drift.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
+import { listNativeProcesses } from "../domain/native-process-lineage.js";
 import {
   OMP_LAUNCH_CONFIG, buildOmpLaunchCommand, buildPendingOmpSeatState, buildWindowsOmpLaunch, ompSeatPaths,
   parseOmpSeatState, type OmpLaunchOpts, type OmpSeatPaths, type OmpSeatState,
@@ -19,6 +20,29 @@ export const OMP_SHELL_COMMANDS: ReadonlySet<string> = new Set(["bash", "fish", 
 
 export function paneAtShell(command: string | null | undefined): boolean {
   return OMP_SHELL_COMMANDS.has((command ?? "").replace(/^-/, "").replace(/\.exe$/i, "").toLowerCase());
+}
+
+/** Every live process under the pane's own process, whatever its depth. */
+export async function paneDescendants(tmux: TmuxAdapter, target: string, listProcesses: typeof listNativeProcesses): Promise<Set<number>> {
+  const found = new Set<number>();
+  const panePid = await tmux.getPanePid(target);
+  if (!panePid) return found;
+  const rows = (await listProcesses()).filter((row) => row.state !== "Z");
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const row of rows) {
+      if (!found.has(row.pid) && (row.ppid === panePid || found.has(row.ppid))) { found.add(row.pid); grew = true; }
+    }
+  }
+  return found;
+}
+
+/** The pane is back at its shell: its foreground command is a shell AND nothing lives under the pane's process but what
+ *  was there before the launch (`idle`, the pane's own shell). A shell-named foreground alone is not enough, because a
+ *  `launch_wrapper` such as `pwsh -File wrap.ps1` is that shell while it is still starting OMP. */
+export async function paneReturnedToShell(tmux: TmuxAdapter, target: string, listProcesses: typeof listNativeProcesses, idle: ReadonlySet<number>): Promise<boolean> {
+  if (!paneAtShell(await tmux.getPaneCommand(target))) return false;
+  return [...await paneDescendants(tmux, target, listProcesses)].every((pid) => idle.has(pid));
 }
 
 function wellFormedPluginName(id: string): boolean {
@@ -46,6 +70,8 @@ export interface OmpSeatLauncherDeps {
   /** Absolute path to the seat extension the daemon ships (assets/omp/openrig-seat.js). */
   seatExtensionPath: string;
   seatLaunchEnvironment?: SeatLaunchEnvironment;
+  /** The process table behind "the pane is back at its shell". Absent: the OS table. */
+  listProcesses?: typeof listNativeProcesses;
   /** `omp` resolved on the daemon's launch PATH, when it is there. Absent: the pane's own PATH finds it. */
   resolveOmpExecutable?: () => string | undefined;
   /** Where the extension writes this seat's context usage, for the context monitor. */
@@ -226,16 +252,18 @@ export class OmpSeatLauncher {
       return { ok: false, reason: "send_failed", message: "OMP launch selection changed before dispatch." };
     }
     this.fs.writeFile(paths.statePath, JSON.stringify(buildPendingOmpSeatState(launchId, now())));
+    const idle = await paneDescendants(this.tmux, sessionName, this.deps.listProcesses ?? listNativeProcesses);
     const sent = await this.tmux.sendShellCommand(sessionName, command, undefined, { execInScript: true });
     if (!sent.ok) return { ok: false, reason: "send_failed", message: `Failed to send launch command: ${sent.message}` };
 
-    const outcome = await this.waitForSeat(sessionName, launchId, appliedLaunch, wanted, priorPane);
+    const outcome = await this.waitForSeat(sessionName, launchId, appliedLaunch, wanted, priorPane, idle);
     return outcome.ok && selection.warning ? { ...outcome, warnings: [selection.warning] } : outcome;
   }
 
-  /** Wait for THIS attempt's sidecar. A pane that returns to its shell first means OMP exited without loading the
+  /** Wait for THIS attempt's sidecar. A pane that returns to its shell first (not one whose shell-named `launch_wrapper`
+   *  is still starting OMP) means OMP exited without loading the
    *  extension: a session it couldn't find, a bad flag, or a binary that isn't there. */
-  private async waitForSeat(sessionName: string, launchId: string, appliedLaunch: AppliedLaunchObservation, wanted: string | undefined, priorPane: string | null): Promise<OmpLaunchOutcome> {
+  private async waitForSeat(sessionName: string, launchId: string, appliedLaunch: AppliedLaunchObservation, wanted: string | undefined, priorPane: string | null, idle: ReadonlySet<number>): Promise<OmpLaunchOutcome> {
     const pollMs = this.deps.pollMs ?? 250;
     const attempts = Math.max(1, Math.floor((this.deps.maxWaitMs ?? 20_000) / Math.max(pollMs, 1)) + 1);
     // The staged script needs a moment to replace the shell; before that a shell in the foreground is expected.
@@ -250,7 +278,7 @@ export class OmpSeatLauncher {
         if (state.ready) return { ok: true, state, appliedLaunch };
       }
       if (attempt >= shellGraceAttempts && attempt % 4 === 0) {
-        shellSeen = paneAtShell(await this.tmux.getPaneCommand(sessionName)) ? shellSeen + 1 : 0;
+        shellSeen = await paneReturnedToShell(this.tmux, sessionName, this.deps.listProcesses ?? listNativeProcesses, idle) ? shellSeen + 1 : 0;
         if (shellSeen >= 2) {
           const pane = (await this.tmux.capturePaneContent(sessionName, 40)) ?? "";
           const evidence = pane.split("\n").filter((line) => line.trim()).slice(-12).join("\n");

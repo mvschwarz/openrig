@@ -2,11 +2,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
-import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
+import { execFileSync, spawn } from "node:child_process";
+import { OmpSeatLauncher, paneDescendants, paneReturnedToShell } from "../src/adapters/omp-seat-launch.js";
 import { OmpTuiResumeAdapter } from "../src/adapters/omp-tui-resume.js";
 import { ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { listNativeProcesses } from "../src/domain/native-process-lineage.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { windowsPowerShell } from "../assets/plugins/openrig/hooks/scripts/windows-runtime.cjs";
 
@@ -48,6 +49,7 @@ describe.runIf(process.platform === "win32")("native Windows omp-tui launch", ()
       isNativeWindows: true,
       getSessionEnv: async (_session: string, key: string) => identity[key],
       getPaneCommand: async () => paneCommand,
+      getPanePid: async () => 4242,
       capturePaneContent: async () => "",
       sendShellCommand: async (_target: string, command: string) => {
         commands.push(command);
@@ -65,6 +67,8 @@ describe.runIf(process.platform === "win32")("native Windows omp-tui launch", ()
       fsOps: { exists: fs.existsSync, readFile: (file) => fs.readFileSync(file, "utf8"), writeFile: (file, text) => fs.writeFileSync(file, text),
         mkdirp: (dir) => { fs.mkdirSync(dir, { recursive: true }); } },
       sleep: async () => {},
+      // The staged script ran to its end, so nothing is alive under the pane's PowerShell.
+      listProcesses: async () => [],
     });
     const read = () => JSON.parse(fs.readFileSync(observed, "utf8")) as Observed;
     return { root, cwd, session, stateRoot, launcher, read, commands };
@@ -109,4 +113,35 @@ describe.runIf(process.platform === "win32")("native Windows omp-tui launch", ()
     const outcome = await launcher.launch({ sessionName: session, cwd, launchPosture: "floor", nodeId: "node-1" });
     expect(outcome).toMatchObject({ ok: false, reason: "exited" });
   });
+
+  // The real Windows process table. Under psmux the pane's own shell is already a process under the pane's process, so
+  // "back at the shell" is what lives there beyond what the pane had before the launch. The pane's process here is a
+  // Node process without a console; it starts the wrapper (a PowerShell) when told to.
+  it("tells a shell-named wrapper that is still starting OMP from a pane that is back at its shell", async () => {
+    const powershell = windowsPowerShell();
+    const pane = spawn(process.execPath, ["-e",
+      "process.stdin.once('data',()=>{require('child_process').spawn(process.argv[1],['-NoProfile','-NonInteractive','-Command','Start-Sleep 120'],{stdio:'ignore'})});setInterval(()=>{},1000)", powershell],
+    { stdio: ["pipe", "ignore", "ignore"], windowsHide: true, detached: true });
+    try {
+      const tmux = { getPaneCommand: async () => "pwsh.exe", getPanePid: async () => pane.pid! } as unknown as TmuxAdapter;
+      const poll = async (until: () => Promise<boolean>) => {
+        for (let attempt = 0; attempt < 30; attempt++) {
+          if (await until()) return true;
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+        return false;
+      };
+      expect(await poll(async () => (await listNativeProcesses()).some(row => row.pid === pane.pid))).toBe(true);
+      const idle = await paneDescendants(tmux, "%1", listNativeProcesses);
+      expect(await paneReturnedToShell(tmux, "%1", listNativeProcesses, idle)).toBe(true);
+      pane.stdin!.write("go\n");
+      let wrapper = 0;
+      expect(await poll(async () => { wrapper = [...await paneDescendants(tmux, "%1", listNativeProcesses)].find(pid => !idle.has(pid)) ?? 0; return wrapper > 0; })).toBe(true);
+      expect(await paneReturnedToShell(tmux, "%1", listNativeProcesses, idle)).toBe(false);
+      process.kill(wrapper);
+      expect(await poll(() => paneReturnedToShell(tmux, "%1", listNativeProcesses, idle))).toBe(true);
+    } finally {
+      execFileSync("taskkill", ["/PID", String(pane.pid), "/T", "/F"], { stdio: "ignore" });
+    }
+  }, 90_000);
 });

@@ -42,11 +42,14 @@ function fakeSeat(files: Record<string, string>, omp: Omp = (launchId) => ({ rea
     },
   };
   let paneCommand = "zsh";
+  // The pane's process (101) has OMP (102) under it; a test that kills OMP empties the table.
+  let processes: Array<{ pid: number; ppid: number; command: string; startedAt?: string }> = [{ pid: 102, ppid: 101, command: "omp", startedAt: "2026-11-10T00:00:00Z" }];
   const tmux = {
     sendShellCommand: vi.fn(async (_session: string, command: string) => {
       const launchId = /OPENRIG_OMP_LAUNCH_ID=([^' ]+)/.exec(command)?.[1] ?? "";
       const written = omp(launchId, command);
       if (written) { files[paths.statePath] = JSON.stringify({ ...written, pid: 102, updatedAt: "2026-11-11T00:00:00Z" }); paneCommand = "omp"; }
+      else processes = []; // OMP did not load the extension: it exited and left the pane at its shell.
       return { ok: true };
     }),
     sendText: vi.fn(async () => ({ ok: true })),
@@ -56,16 +59,17 @@ function fakeSeat(files: Record<string, string>, omp: Omp = (launchId) => ({ rea
     getPaneCommand: vi.fn(async (_target?: string) => paneCommand),
     capturePaneContent: vi.fn(async () => ""),
   };
+  const listProcesses = vi.fn(async () => processes);
   const launcher = new OmpSeatLauncher({
     tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, sleep: async () => {},
-    newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z",
+    newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z", listProcesses,
   });
-  const listProcesses = vi.fn(async () => [{ pid: 102, ppid: 101, command: "omp", startedAt: "2026-11-10T00:00:00Z" }]);
   const boundPaneForSession = vi.fn((_session: string): string | null => null);
   const adapter = new OmpTuiRuntimeAdapter({ tmux: tmux as unknown as TmuxAdapter, fsOps: fs, launcher, sleep: async () => {},
     listProcesses, boundPaneForSession });
   const sent = () => vi.mocked(tmux.sendShellCommand).mock.calls[0]?.[1] ?? "";
-  return { fs, tmux, launcher, adapter, sent, listProcesses, boundPaneForSession, setPaneCommand: (command: string) => { paneCommand = command; } };
+  return { fs, tmux, launcher, adapter, sent, listProcesses, boundPaneForSession, setPaneCommand: (command: string) => { paneCommand = command; },
+    setProcesses: (rows: typeof processes) => { processes = rows; } };
 }
 
 const binding = (extra: Record<string, unknown> = {}) => ({ tmuxSession: seat, cwd: "/work", model: "openrouter/example", launchPosture: "floor", ...extra }) as never;
@@ -285,13 +289,46 @@ describe("OMP exact session tokens", () => {
 
 describe("OMP readiness", () => {
   it("is ready only while OMP holds the pane", async () => {
-    const { adapter, setPaneCommand } = fakeSeat({});
+    const { adapter, setPaneCommand, setProcesses } = fakeSeat({});
     expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
     await adapter.launchHarness(binding(), { name: seat });
     expect(await adapter.checkReady(binding())).toEqual({ ready: true });
     // OMP was killed: its last sidecar still says ready, but the pane is back at the shell.
+    setProcesses([]);
     setPaneCommand("-zsh");
     expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
+  });
+
+  // A `launch_wrapper` such as `pwsh -File wrap.ps1` is the pane's foreground while it starts OMP or runs it as its child.
+  describe("a shell-named launch wrapper", () => {
+    const wrapper = { pid: 103, ppid: 101, command: "pwsh", startedAt: "2026-11-10T00:00:00Z" };
+    const writer = { pid: 102, ppid: 103, command: "omp", startedAt: "2026-11-10T00:00:01Z" };
+    const readySidecar = { [paths.statePath]: JSON.stringify({ ready: true, launchId: "launch", auth: "ok", pid: 102, sessionFile: currentFile, updatedAt: "2026-11-11T00:00:00Z" }) };
+
+    it("reads ready while its OMP writer is verified in the pane", async () => {
+      const { adapter, setPaneCommand, setProcesses } = fakeSeat({ ...readySidecar });
+      setPaneCommand("pwsh.exe");
+      setProcesses([wrapper, writer]);
+      expect(await adapter.checkReady(binding())).toEqual({ ready: true });
+    });
+
+    it.each(["pwsh.exe", "cmd"])("reads exited once %s is the pane's foreground and the OMP writer is gone", async command => {
+      const { adapter, setPaneCommand, setProcesses } = fakeSeat({ ...readySidecar });
+      setPaneCommand(command);
+      setProcesses([]);
+      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
+    });
+
+    it("keeps waiting through a slow wrapper launch and still reports a pane that returned to its shell", async () => {
+      const slow = fakeSeat({}, () => null);
+      slow.setPaneCommand("pwsh.exe");
+      slow.tmux.sendShellCommand.mockImplementation(async () => { slow.setProcesses([wrapper]); return { ok: true }; });
+      expect(await slow.adapter.launchHarness(binding(), { name: seat })).toMatchObject({ ok: false, error: expect.stringContaining("timed out") });
+
+      const gone = fakeSeat({}, () => null);
+      gone.setPaneCommand("pwsh.exe");
+      expect(await gone.adapter.launchHarness(binding(), { name: seat })).toMatchObject({ ok: false, error: expect.stringContaining("exited during startup") });
+    });
   });
 
   it.each(["exited", "replaced"])("refuses the stale identity file after the bound pane's writer is %s", async change => {

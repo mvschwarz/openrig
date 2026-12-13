@@ -456,16 +456,20 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
     if (!binding.tmuxSession) return { ready: false, reason: "No tmux session bound" };
     if (!(await this.tmux.hasSession(binding.tmuxSession))) return { ready: false, reason: "tmux session not responsive" };
 
-    // The sidecar outlives the process that wrote it, so a ready record counts only while the pane's foreground is
-    // not back at a shell: an OMP that was killed leaves the pane there, with its last sidecar still saying ready.
+    // The sidecar outlives the process that wrote it, so a ready record counts only while its writer is alive in the
+    // bound pane. The foreground command alone cannot say: a shell-named `launch_wrapper` is the pane's foreground while
+    // it runs OMP. A shell-named pane with no verified writer is back at its shell: an OMP that was killed leaves the
+    // pane there, with its last sidecar still saying ready.
     const boundPane = binding.tmuxPane ?? this.boundPaneForSession?.(binding.tmuxSession);
     const target = boundPane ?? binding.tmuxSession;
-    const atShell = paneAtShell(await this.tmux.getPaneCommand(target));
-    const recovered = atShell ? null : await this.verifyAdoptedStorage(binding.tmuxSession, boundPane ?? undefined);
+    const shellNamed = paneAtShell(await this.tmux.getPaneCommand(target));
+    const recovered = await this.verifyAdoptedStorage(binding.tmuxSession, boundPane ?? undefined);
     const state = recovered ?? this.launcher.readState(binding.tmuxSession);
     if (state?.exited) {
       return { ready: false, reason: `omp exited (code ${state.exited.code ?? "unknown"})`, code: "runner_exited" };
     }
+    const current = state?.ready ? recovered ?? await this.liveState(binding.tmuxSession, target, "readiness") : null;
+    const atShell = shellNamed && !current;
     if (!state?.ready) {
       return atShell
         ? { ready: false, reason: "omp is not running: the pane is at a shell", code: "runner_exited" }
@@ -474,7 +478,6 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
     if (atShell) {
       return { ready: false, reason: "the seat sidecar says ready but the pane is back at a shell (the omp process is gone)", code: "runner_exited" };
     }
-    const current = recovered ?? await this.liveState(binding.tmuxSession, target, "readiness");
     if (!current) return { ready: false, code: "awaiting_runtime", reason: "the native OMP writer could not be verified in the bound pane" };
     if (current.auth === "missing") {
       // OMP is at its prompt, but it has no credentials for its model and would fail the first message.
