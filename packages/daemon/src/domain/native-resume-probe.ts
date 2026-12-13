@@ -1060,10 +1060,23 @@ function looksLikeCodexTui(paneContent: string, codexProcessVerified: boolean): 
   // A custom row must not make an unresolved trust/update panel disappear.
   const verifiedCustomModelFooter = codexProcessVerified && hasCodexCustomModelFooterAfterComposer(recentLines);
   const activeLegacyTrustPrompt = looksLikeCodexTrustPrompt(current) && !verifiedCustomModelFooter;
-  const hasCustomModelFooter = (hasDelimitedModelFooter || verifiedCustomModelFooter)
+  const verifiedClippedFooter = codexProcessVerified && hasCodexClippedComposerFooter(recentLines);
+  const hasCustomModelFooter = (hasDelimitedModelFooter || verifiedCustomModelFooter || verifiedClippedFooter)
     && !activeLegacyTrustPrompt
     && !hasCodexUpdateHeader(current) && !current.includes("Updating Codex");
   return hasPromptLine && (current.includes("OpenAI Codex (v") || hasDefaultModelFooter || hasCustomModelFooter);
+}
+
+function hasCodexClippedComposerFooter(paneContent: string): boolean {
+  // At narrow widths Codex can replace all trailing status fields with an ellipsis.
+  // Require the bordered composer and its adjacent footer at the end of the capture.
+  const lines = paneContent.split("\n");
+  if (lines.at(-1)?.trimStart() === "← for agents") lines.pop();
+  if (lines.length < 4) return false;
+  const [top, prompt, bottom, footer] = lines.slice(-4) as [string, string, string, string];
+  return /^─+$/.test(top) && bottom === top && hasCodexComposer(prompt)
+    && /^ {2,}/.test(footer) && footer.endsWith(" …")
+    && CODEX_RENDERED_GPT_FIELD.test(footer.trimStart().slice(0, -2));
 }
 
 // Codex prints these messages when its stored OAuth access token can no

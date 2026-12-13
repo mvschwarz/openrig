@@ -249,6 +249,32 @@ describe("native resume probe", () => {
         codexProcessVerified: true,
       }).status).toBe("resumed");
     });
+    const narrowComposer = [
+      "──────────────────────",
+      "› Ask Codex to do any",
+      "──────────────────────",
+      "  GPT-6.2-Sol medium …",
+      "  ← for agents",
+    ].join("\n");
+
+    it("recognizes a clipped model footer under a verified Codex composer", () => {
+      const input = { runtime: "codex", paneCommand: "sh", paneContent: narrowComposer };
+      expect(assessNativeResumeProbe(input).code).toBe("returned_to_shell");
+      expect(assessNativeResumeProbe({ ...input, codexProcessVerified: true })).toMatchObject({
+        status: "resumed", code: "active_runtime",
+      });
+    });
+
+    it.each([
+      [narrowComposer.replace(/^─+$/gm, ""), "returned_to_shell"],
+      [`Do you trust the contents of this directory?\n  Yes, continue\n${narrowComposer}`, "trust_gate"],
+      [`${narrowComposer}\n1 hook needs review before it can run.\nPress t to trust; esc to go back`, "hook_trust_gate"],
+    ])("keeps clipped status text from hiding a gate or creating a composer", (paneContent, code) => {
+      expect(assessNativeResumeProbe({
+        runtime: "codex", paneCommand: "sh", paneContent, codexProcessVerified: true,
+      }).code).toBe(code);
+    });
+
     it.each([
       "• Working (3s • esc to interrupt)\n› Continue\n  Daybreak Blue high · /project · main",
       "› Continue\n  Daybreak Blue medium · /project/subdir…",
