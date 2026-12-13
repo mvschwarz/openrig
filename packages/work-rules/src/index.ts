@@ -4,3 +4,8 @@ export * from "./hot-potato-enforcer.js";
 export * from "./human-route-enforcer.js";
 export * from "./human-questions.js";
 export * from "./queue-blocker.js";
+export * from "./queue-states.js";
+export * from "./queue-decisions.js";
+export * from "./work-queue.js";
+export * from "./reference-store.js";
+export * from "./version.js";
