@@ -10054,6 +10054,11 @@ export class QueueRepository {
   private compactionReader?: PickupCompactionReader;
   attachCompactionReader(reader: PickupCompactionReader): void { this.compactionReader = reader; }
 
+  /** The owner's answered permission-prompt waits between two times (AgentActivityStore.endedPersonWaits), for the pickup
+   *  rule: that time was the person's, not the claimant's. Absent or unreadable, a claim reads as before. */
+  private personWaitReader?: (session: string, sinceMs: number, untilMs: number) => { waitedMs: number; lastEndedAt: string } | null;
+  attachPersonWaitReader(reader: (session: string, sinceMs: number, untilMs: number) => { waitedMs: number; lastEndedAt: string } | null): void { this.personWaitReader = reader; }
+
   private workflowGuidance?: (packetId: string) => string[];
   attachWorkflowGuidance(reader: (packetId: string) => string[]): void { this.workflowGuidance = reader; }
 
@@ -10245,6 +10250,7 @@ export class QueueRepository {
       compaction: isTerminalPickupState(row.state) ? null : readPickupCompaction(this.compactionReader, row.destination_session),
       // Under any of the owner's names, as the hosted check-in status reads it.
       inboxCheckInAt: () => { const checkIn = this.lastInboxCheckIn(row.destination_session); return checkIn.state === "seen" ? checkIn.at : null; },
+      personWait: (sinceMs, untilMs) => this.personWaitReader?.(row.destination_session, sinceMs, untilMs) ?? null,
       claimedAt: row.claimed_at,
       lastHeartbeat: row.last_heartbeat,
       postClaimMotionCount: 0, // this reader supplies the current meaningful timestamp

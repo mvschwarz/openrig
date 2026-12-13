@@ -3373,8 +3373,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const work = deps.queueRepo.getById(stuckId, { waiting: false });
         if (work && deps.queueRepo.claimedWorkWaitsOnPerson(work)) continue;
       }
-      // #2661: a claim working only on a grace (a background shell, a pending managed restore) is not resolved: the
-      // grace stops new detection, and an open stall recovery stays open, so the ceiling's expiry stays actionable.
+      // #2661: a claim working only on a grace (a background shell, a pending managed restore, or only because a person's
+      // answered permission wait isn't counted) is not resolved: the grace stops new detection, and an open stall recovery
+      // stays open, so the ceiling's expiry stays actionable.
       if (kind === "stalled-after-claim" && stuckId && deps.queueRepo.getById(stuckId, { waiting: false })?.pickup?.grace) continue;
       let resolution = "no longer detected";
       if (stuckId && (kind === "undelivered-wake" || kind === "undelivered-human-notice" || kind === "unclaimed-obligation")) {

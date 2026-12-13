@@ -765,10 +765,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
       return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
     },
-    permissionPromptChanged: (sessionName, confirmed, runtime) => {
+    permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
       const latest = agentActivityStore.getLatestForNode({ sessionName });
+      // The record keeps whether the prompt was seen: an unverified confirmation still holds input as needs_input, and isn't a
+      // wait the person answered (AgentActivityStore.endedPersonWaits).
       agentActivityStore.recordHookEvent({ sessionName, runtime, generation: latest?.generation,
-        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared" });
+        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared", ...(confirmed && !verified ? { subtype: "unverified" } : {}) });
     },
     eventBus,
     // S19 — the Claude self-report rung (pid.json), consulted per sweep for seats whose
@@ -1812,6 +1814,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     isOccupantContinuedByAdoption: (nodeId, generation) =>
       sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  // The pickup rule's reading of a person's answered permission-prompt waits: one reader for the queue and every view.
+  const personWaitReader = (sessionName: string, sinceMs: number, untilMs: number) =>
+    agentActivityStore.endedPersonWaits({ sessionName, sinceMs, untilMs });
   // Context usage store — constructed ahead of the refresher + ClaimService so the
   // Claude status-line sidecar reader can be injected into BOTH: FR-3
   // adoption-boundary capture (ClaimService) and FR-4 snapshot null-fill (refresher).
@@ -2581,6 +2586,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // sessions.status, never the parallel AgentActivityStore ingest.
       seatActivity: seatActivityService,
       pickupCompaction,
+      // Not an activity source: the pickup rule's answered-wait reader, the one the queue's own reading uses.
+      personWait: personWaitReader,
     });
     const { SliceIndexer } = await import("./domain/slices/slice-indexer.js");
     const { SliceDetailProjector } = await import("./domain/slices/slice-detail-projector.js");
@@ -2859,6 +2866,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     getCodexPermissionState: (nodeId, raisedAt) => seatActivityService.codexPermissionState(nodeId, raisedAt),
     getSeatState: nodeId => seatActivityService.getSeatState(nodeId),
   }));
+  // The pickup rule's other side of that evidence: a prompt the person has since answered was their time, not the claim's.
+  queueRepoInstance.attachPersonWaitReader(personWaitReader);
   const sessionTransport = deps.sessionTransport;
   let wakeRecovery: WakeRecovery = { start() {}, stop: async () => {} };
   if (sessionTransport) {
