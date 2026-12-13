@@ -177,9 +177,9 @@ Root: `rig`; declared option: `-V, --version`.
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
-the sections that were not read are `null`. `daemon.eventLoop.healthy` describes the moment of the probe, so a stall
-that has already ended leaves it `true`, and `rig status` doesn't include the event loop's ten-minute `recent` window.
-To see a recent stall, read `eventLoop.recent.maxGapMs` from the daemon's `/healthz`
+the sections that were not read are `null`. `daemon.eventLoop.healthy: true` doesn't rule out a recent stall, and
+`rig status` doesn't include the event loop's ten-minute `recent` window. To see recent completed gaps, read
+`eventLoop.recent.maxGapMs` from the daemon's `/healthz`
 (see [Daemon HTTP clients](../reference/daemon-http-clients.md)). On `running` and `unverified`, `daemon.bearerChecks` says what the
 daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
 and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
