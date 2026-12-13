@@ -136,6 +136,11 @@ export class SftpClient {
     try { return (await this.request(17, str(file), 105)).attrs(); }
     catch (error) { if (error instanceof SftpStatusError && error.code === 2) return undefined; throw error; }
   }
+  async realpath(file: string): Promise<string> {
+    const packet = await this.request(16, str(file), 104);
+    if (packet.uint() !== 1) throw new Error("Invalid canonical SFTP path");
+    return packet.text();
+  }
   async readdir(file: string): Promise<string[]> {
     const handle = (await this.request(11, str(file), 102)).bytes(), names: string[] = [];
     try {
@@ -172,12 +177,13 @@ export class SftpClient {
       }
     } finally { await this.request(4, str(handle), 101); }
   }
-  async write(file: string, chunks: AsyncIterable<Buffer>, metadata?: SftpAttrs, modeMask: 0o200 | 0o7777 = 0o7777): Promise<void> {
+  async write(file: string, chunks: AsyncIterable<Buffer>, metadata?: SftpAttrs, modeMask: 0o200 | 0o7777 = 0o7777, onCreated?: () => void): Promise<void> {
     const finalMetadata = metadata && modeTimeAttrs(metadata);
     // Restrict at OPEN, before yielding source bytes. Final source permissions
     // are installed only after the complete staged file has been written.
     const handle = (await this.request(3, Buffer.concat([str(file), u32(2 | 8 | 32), u32(4), u32(0o600)]), 102)).bytes();
     try {
+      onCreated?.();
       let offset = 0;
       for await (const data of chunks) { await this.request(6, Buffer.concat([str(handle), u64(offset), str(data)]), 101); offset += data.length; }
       if (finalMetadata) await this.request(10,Buffer.concat([str(handle),finalMetadata]),101);
@@ -222,7 +228,8 @@ export class SftpClient {
     const referent = path.posix.join(directory, basename), link = referent + "-link";
     let fileCreated = false, linkCreated = false;
     try {
-      await this.write(referent, (async function* () { yield Buffer.from("owned link timestamp probe"); })()); fileCreated = true;
+      await this.write(referent, (async function* () { yield Buffer.from("owned link timestamp probe"); })(),
+        undefined, undefined, () => { fileCreated = true; });
       await this.setTimes(referent, { atime: 1500000000, mtime: 1500000000 });
       await this.symlink(basename, link); linkCreated = true;
       await this.writeLinkTimes(link, { atime: 1400000000, mtime: 1400000000 });

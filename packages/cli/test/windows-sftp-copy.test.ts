@@ -10,6 +10,23 @@ import { planFileCopy } from "../src/lib/file-transfer.js";
 
 const server = process.env.OPENRIG_TEST_SFTP_SERVER ?? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "sftp-server.exe");
 describe.skipIf(process.platform !== "win32" || !existsSync(server))("native recursive SFTP copy", () => {
+  it("downloads into a new directory when the local destination ends in a separator", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-trailing-destination-"));
+    try {
+      const source = path.join(root, "report.txt"), destination = path.join(root, "out");
+      await writeFile(source, "report bytes");
+      const src = { kind: "remote" as const, path: "/" + source.replaceAll("\\", "/"), host: { id: "owned", target: "owned", transport: "ssh" as const } };
+      const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
+      const copyTo = (target: string) => runNativeSftpCopy({ src, dst: { kind: "local", path: target }, dryRun: false }, start);
+      const result = await copyTo(destination + path.sep);
+      expect(result.ok, result.stderr).toBe(true);
+      expect(await readFile(path.join(destination, "report.txt"), "utf8")).toBe("report bytes");
+      const renamed = path.join(root, "renamed");
+      expect((await copyTo(renamed)).ok).toBe(true);
+      expect((await copyTo(renamed + path.sep)).stderr).toContain("Destination must be a directory");
+      expect(await readFile(renamed, "utf8")).toBe("report bytes");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
   it.each(["download", "upload"])("refuses an explicit Windows remote alias before opening transport (%s)", async direction => {
     const root = await mkdtemp(path.join(os.tmpdir(), "sftp-explicit-name-alias-"));
     try {
@@ -23,6 +40,18 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
       expect(result.stderr).toContain("Unqualified Windows SFTP path");
       expect(opened).toBe(false);
       expect(await readFile(ordinary, "utf8")).toBe("retain original bytes");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  it("refuses a trailing-dot name on Windows even when the remote path omits a drive", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-drive-relative-alias-"));
+    try {
+      await writeFile(path.join(root, "ordinary"), "original bytes");
+      const result = await runNativeSftpCopy({
+        src: { kind: "remote", path: "ordinary.", host: { id: "owned", target: "owned", transport: "ssh" } },
+        dst: { kind: "local", path: path.join(root, "download") }, dryRun: false,
+      }, () => spawn(server, [], { cwd: root, stdio: "pipe", windowsHide: true }));
+      expect(result.stderr).toContain("Unqualified Windows SFTP path");
+      expect(await readdir(root)).toEqual(["ordinary"]);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
   it("refuses an unqualified Windows server trailing name before copying aliased bytes", async () => {

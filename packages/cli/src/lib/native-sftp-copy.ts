@@ -4,7 +4,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { CopyPlan, FileCopyResult } from "./file-transfer.js";
-import { SftpClient, type SftpAttrs } from "./sftp-protocol.js";
+import { SftpClient, SftpStatusError, type SftpAttrs } from "./sftp-protocol.js";
 import { looksLikePermissionGate } from "../cross-host-executor.js";
 import { isWindowsDirectoryCaseSensitive, isWindowsDirectoryLink, replaceWindowsCopiedFile, windowsNamesCollide } from "@openrig/daemon/windows-owned-files";
 import { moveLocalEntryNoReplace } from './local-entry-move.js';
@@ -96,7 +96,9 @@ export function spawnSftpTransport(file: string, argv: string[]): ChildProcessWi
 
 export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) => ChildProcessWithoutNullStreams = argv => spawnSftpTransport("ssh", argv)): Promise<FileCopyResult> {
   const remotePlan = plan.src.kind === "remote" ? plan.src : plan.dst;
-  const windowsRemote = /^\/[A-Za-z]:\//.test(remotePlan.path);
+  const hasDrive = (file: string) => /^\/?[A-Za-z]:[\\/]/.test(file);
+  const windowsRemote = hasDrive(remotePlan.path);
+  const hasAliasedComponent = remotePlan.path.split(/[\\/]/).some(name => name !== "." && name !== ".." && windowsSftpAliasesName(name));
   let client: SftpClient | undefined;
   let stderr = "", staged: string | undefined, filesTransferred = 0, bytesTransferred = 0;
   let spawnError: NodeJS.ErrnoException | undefined;
@@ -107,7 +109,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
   let originalMoveAttempted = false;
   const changes: string[] = [];
   try {
-    if (windowsRemote && remotePlan.path.split(/[\\/]/).some(name => name !== "." && name !== ".." && windowsSftpAliasesName(name))) {
+    if (windowsRemote && hasAliasedComponent) {
       throw new Error(`Unqualified Windows SFTP path: ${JSON.stringify(remotePlan.path)}`);
     }
     const child = start(buildSftpArgv(plan));
@@ -117,6 +119,13 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     child.stderr.on("data", (text: string) => { stderr = (stderr + text).slice(-65536); });
     client = new SftpClient(child);
     await client.ready;
+    let remotePathStyle: Promise<boolean> | undefined;
+    const usesWindowsPaths = () => remotePathStyle ??= windowsRemote
+      ? Promise.resolve(true)
+      : client!.realpath(".").then(hasDrive);
+    if (hasAliasedComponent && await usesWindowsPaths()) {
+      throw new Error(`Unqualified Windows SFTP path: ${JSON.stringify(remotePlan.path)}`);
+    }
     const remote: Endpoint = {
       paths: path.posix, stat: file => client!.lstat(file), names: file => client!.readdir(file),
       followsDirectory: async file => { const attrs=await client!.stat(file); return attrs ? kind(attrs) === 0o040000 : undefined; },
@@ -211,7 +220,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
           for (const name of names) {
             // Windows OpenSSH can normalize these names to a different source
             // entry. Namespace-aware local I/O cannot repair a remote alias.
-            if (windowsRemote && windowsSftpAliasesName(name)) {
+            if (windowsSftpAliasesName(name) && await usesWindowsPaths()) {
               throw new Error(`Unqualified Windows SFTP directory entry: ${JSON.stringify(name)}`);
             }
             // A remote directory entry must remain exactly one native filename.
@@ -282,22 +291,45 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
           // advertised more bytes. Refuse before metadata/rename publication.
           if (attrs.size !== undefined && observedBytes !== attrs.size) throw sizeMismatch();
         };
-        // A native Windows source has no POSIX identity to translate. Retain a
-        // known existing regular/empty-directory destination's same-server identity rather than
-        // silently replacing it with the staging creator's owner/group.
         await destination.write(staged, verifiedSource(), destination === remote ? attrs : undefined);
         if (attrs.size === undefined) bytesTransferred += observedBytes;
         if (destination !== remote) await destination.times(staged, attrs);
+        if (destination === remote && !windowsRemote && kind(existing) === 0o100000) {
+          const current = await destination.stat(dst);
+          const stagedAttrs = await destination.stat(staged);
+          if (kind(current) !== 0o100000 || current?.uid === undefined || current.gid === undefined
+            || stagedAttrs?.uid !== current.uid || stagedAttrs.gid !== current.gid) {
+            throw new Error(`Cannot preserve destination owner and group: ${dst}`);
+          }
+        }
       }
       if (replacingDirectory) {
         directoryReplacementAttempted = true;
-        await destination.rmdir(dst);
-        try { await destination.rename(staged, dst, false); }
+        const original = destination.paths.join(destination.paths.dirname(dst), `.openrig-replaced-${randomUUID()}`);
+        retainedOriginal = original;
+        try { await destination.rename(dst, original, false); }
         catch (error) {
-          try { await destination.mkdir(dst); await destination.times(dst, existing!); }
+          if (error instanceof SftpStatusError) retainedOriginal = undefined;
+          throw error;
+        }
+        originalConfirmed = true;
+        let publishing = false;
+        try {
+          if ((await destination.names(original)).length) throw new Error(`Cannot replace nonempty directory with file: ${dst}`);
+          publishing = true;
+          await destination.rename(staged, dst, false);
+          staged = undefined;
+        }
+        catch (error) {
+          if (publishing && destination === remote && !(error instanceof SftpStatusError)) throw error;
+          originalConfirmed = false;
+          try { await destination.rename(original, dst, false); retainedOriginal = undefined; }
           catch (restore) { throw new AggregateError([error, restore], `Replacement failed and empty directory recovery is unconfirmed: ${dst}`); }
           throw error;
         }
+        originalConfirmed = false;
+        await destination.rmdir(original);
+        retainedOriginal = undefined;
       } else await destination.rename(staged, dst, existing !== undefined);
       staged = undefined;
     };
@@ -309,7 +341,16 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     const attrs = await source.stat(src), existing = await destination.stat(dst);
     if (!attrs) throw new Error(`Source not found: ${src}`);
     const contents = /[\\/]$/.test(plan.src.path) && kind(attrs) === 0o040000;
-    await copy(src, kind(existing) === 0o040000 && !contents ? destination.paths.join(dst, source.paths.basename(src)) : dst);
+    const directoryRequested = destination === local && (process.platform === "win32" ? /[\\/]$/ : /\/$/).test(plan.dst.path);
+    if (directoryRequested && existing && kind(existing) !== 0o040000) {
+      throw new Error(`Destination must be a directory: ${dst}`);
+    }
+    if (directoryRequested && !existing && !contents) {
+      changes.push(`cd ${dst}`);
+      if (!plan.dryRun) await destination.mkdir(dst);
+    }
+    await copy(src, (directoryRequested || kind(existing) === 0o040000) && !contents
+      ? destination.paths.join(dst, source.paths.basename(src)) : dst);
     return { ok: true, failedStep: "none", transport: "sftp", exitCode: 0, stdout: changes.join("\n"), stderr, filesTransferred, bytesTransferred };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
