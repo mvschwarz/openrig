@@ -394,9 +394,10 @@ export class SeatLaunchEnvironment {
         if (!searchPath) throw new Error("Launch PATH unavailable");
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
         // Classic Claude prefixes command-scoped assignments (renderer, resume
-        // marker, compaction packet root). Decode every leading assignment word
-        // into the child environment, as a POSIX shell would.
-        if (target.runtime === "claude-code") {
+        // marker, compaction packet root), and the native Pi runner command its
+        // launch PATH. Decode every leading assignment word into the child
+        // environment, as a POSIX shell would.
+        if (target.runtime === "claude-code" || target.runtime === "pi") {
           const words = parseLiteralLaunchWords(command);
           while (words[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
             const assignment = words.shift()!;
@@ -406,8 +407,8 @@ export class SeatLaunchEnvironment {
           // The classic builders pin an executable with POSIX `exec`. Native
           // ProcessStartInfo already starts that executable directly; `exec`
           // is not a Windows executable and must not become FileName.
-          if (words[0] === "exec") words.shift();
-          if (!words[0]) throw new Error("Pinned Claude launch executable unavailable");
+          if (target.runtime === "claude-code" && words[0] === "exec") words.shift();
+          if (!words[0]) throw new Error("Pinned launch executable unavailable");
           command = words.map(shellQuote).join(" ");
         }
         if (clearing && homeVar && configuredHome !== undefined) env[homeVar] = configuredHome;
