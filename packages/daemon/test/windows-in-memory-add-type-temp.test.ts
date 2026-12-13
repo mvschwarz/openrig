@@ -25,13 +25,15 @@ function fixture() {
   const parent = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Temp") : tmpdir();
   const temp = mkdtempSync(join(parent, "openrig-用户 临时-"));
   cleanup.push(temp);
-  const env = { SystemRoot: process.env.SystemRoot, TEMP: temp, TMP: temp };
+  // Keep PowerShell's profile and module lookup paths when overriding the compiler's TEMP.
+  const { SystemRoot, USERPROFILE, APPDATA, LOCALAPPDATA, PSModulePath } = process.env;
+  const env = { SystemRoot, USERPROFILE, APPDATA, LOCALAPPDATA, PSModulePath, TEMP: temp, TMP: temp };
   const usableShortName = execFileSync(windowsPowerShell(), powershellArgs(String.raw`
 $ansi=[Text.Encoding]::Default
 $path=$env:TEMP
 if($ansi.GetString($ansi.GetBytes($path)) -ceq $path){exit}
 $nested=[IO.Directory]::CreateDirectory([IO.Path]::Combine($path,'openrig-test-scratch')).FullName
-$fso=New-Object -ComObject Scripting.FileSystemObject
+$fso=[Activator]::CreateInstance([type]::GetTypeFromProgID('Scripting.FileSystemObject'))
 foreach($dir in @($path,$nested)){
   $short=$fso.GetFolder($dir).ShortPath
   if(!$short -or $ansi.GetString($ansi.GetBytes($short)) -cne $short){exit}
