@@ -136,12 +136,13 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(await refusalOf(() => s.queue.finish("q-a", "d@r", { reason: "no-follow-on" })), "note_append_fields_not_admitted", "again");
     check.equal(await refusalOf(() => s.queue.cancel("q-a", "d@r")), "terminal_reopen_requires_ack", "cancel after done");
   } },
-  { name: "finishing a done item again is a note append that takes no closure fields, before they are judged", async run(s, check) {
+  { name: "finishing a done item again is a note append that takes no closure fields, before they are judged; closing as blocked_on keeps its correction", async run(s, check) {
     await create(s, "q-a");
     await s.queue.finish("q-a", "d@r", { reason: "no-follow-on" });
     const outcomes: string[] = [];
-    for (const reason of ["", "not-a-reason", "handed_off_to"]) outcomes.push(await refusalOf(() => s.queue.finish("q-a", "d@r", { reason })));
-    check.equal(outcomes, Array(3).fill("note_append_fields_not_admitted"), "no reason, an unknown one, a target-needing one without its target");
+    for (const reason of ["", "not-a-reason", "handed_off_to", "blocked_on"]) outcomes.push(await refusalOf(() => s.queue.finish("q-a", "d@r", { reason })));
+    check.equal(outcomes, [...Array(3).fill("note_append_fields_not_admitted"), "invalid_closure_reason"],
+      "no reason, an unknown one, a target-needing one without its target, and blocked_on");
     check.equal(s.item("q-a")?.closureReason, "no-follow-on", "the first close stands");
   } },
   { name: "a canceled item stays canceled: finishing it is a reopen, canceling it again adds a note, and it can be handed on", async run(s, check) {
