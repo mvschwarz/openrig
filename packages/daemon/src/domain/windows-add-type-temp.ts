@@ -18,3 +18,13 @@ foreach($name in 'TEMP','TMP'){
  }
 }
 `;
+
+// On Windows Server, CodeDom's default scratch-directory creation can fail
+// even with a short TEMP. Keep compiler scratch files under the selected path.
+export const ADD_TYPE_IN_MEMORY = ADD_TYPE_TEMP + String.raw`
+$openrigCompiler = New-Object System.CodeDom.Compiler.CompilerParameters
+$null = $openrigCompiler.ReferencedAssemblies.Add('System.dll')
+$null = $openrigCompiler.ReferencedAssemblies.Add('System.Core.dll')
+$openrigCompiler.TempFiles = [System.CodeDom.Compiler.TempFileCollection]::new($env:TEMP, $false)
+$openrigCompiler.GenerateInMemory = $true
+Add-Type -CompilerParameters $openrigCompiler -TypeDefinition @'`;
