@@ -24,7 +24,9 @@ it.runIf(process.platform === "win32")("replaces a text file with a Unicode TEMP
   writeFileSync(target, "old");
   writeFileSync(staging, "new");
 
-  const temp = mkdtempSync(join(tmpdir(), "用户 临时 "));
+  // Hosted Windows runners enable short names on the profile volume but not the workspace volume.
+  const parent = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Temp") : tmpdir();
+  const temp = mkdtempSync(join(parent, "用户 临时 "));
   cleanup.push(() => rmSync(temp, { recursive: true, force: true }));
   process.env.TEMP = temp;
   process.env.TMP = temp;

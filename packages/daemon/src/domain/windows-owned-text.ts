@@ -396,9 +396,17 @@ public static class OpenRigOwnedText {
 `;
 
 const HELPER_NAME = "owned-text.exe";
-// Use the same spelling of the private directory for compiler scratch files and the explicit output.
-const COMPILE_HELPER = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'" + ADD_TYPE_TEMP
-  + `Add-Type -TypeDefinition ([Console]::In.ReadToEnd()) -OutputAssembly ([IO.Path]::Combine($env:TEMP, '${HELPER_NAME}')) -OutputType ConsoleApplication`;
+// CodeDom's default scratch directory creation can fail on Windows Server even
+// with a short TEMP. Use the private directory we already created for both paths.
+const COMPILE_HELPER = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'" + ADD_TYPE_TEMP + `
+$parameters = New-Object System.CodeDom.Compiler.CompilerParameters
+$null = $parameters.ReferencedAssemblies.Add('System.dll')
+$null = $parameters.ReferencedAssemblies.Add('System.Core.dll')
+$parameters.TempFiles = [System.CodeDom.Compiler.TempFileCollection]::new($env:TEMP, $false)
+$parameters.OutputAssembly = [IO.Path]::Combine($env:TEMP, '${HELPER_NAME}')
+$parameters.GenerateExecutable = $true
+Add-Type -TypeDefinition ([Console]::In.ReadToEnd()) -CompilerParameters $parameters
+`;
 let executable: string | undefined;
 let compiling: Promise<string> | undefined;
 function retireFailedCompilation(file: string, directory: string, error: unknown): void {
