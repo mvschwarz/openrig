@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { OmpSeatLauncher, paneDescendants, paneReturnedToShell } from "../src/adapters/omp-seat-launch.js";
+import { OmpSeatLauncher, paneDescendants, paneShellState } from "../src/adapters/omp-seat-launch.js";
 import { OmpTuiResumeAdapter } from "../src/adapters/omp-tui-resume.js";
 import { ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
-import { listNativeProcesses } from "../src/domain/native-process-lineage.js";
+import { listNativeProcessesOrThrow } from "../src/domain/native-process-lineage.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { windowsPowerShell } from "../assets/plugins/openrig/hooks/scripts/windows-runtime.cjs";
 
@@ -131,15 +131,19 @@ describe.runIf(process.platform === "win32")("native Windows omp-tui launch", ()
         }
         return false;
       };
-      expect(await poll(async () => (await listNativeProcesses()).some(row => row.pid === pane.pid))).toBe(true);
-      const idle = await paneDescendants(tmux, "%1", listNativeProcesses);
-      expect(await paneReturnedToShell(tmux, "%1", listNativeProcesses, idle)).toBe(true);
+      expect(await poll(async () => (await listNativeProcessesOrThrow()).some(row => row.pid === pane.pid))).toBe(true);
+      const idle = await paneDescendants(tmux, "%1", listNativeProcessesOrThrow);
+      expect(idle).not.toBeNull();
+      expect(await paneShellState(tmux, "%1", listNativeProcessesOrThrow, idle)).toBe("returned");
       pane.stdin!.write("go\n");
       let wrapper = 0;
-      expect(await poll(async () => { wrapper = [...await paneDescendants(tmux, "%1", listNativeProcesses)].find(pid => !idle.has(pid)) ?? 0; return wrapper > 0; })).toBe(true);
-      expect(await paneReturnedToShell(tmux, "%1", listNativeProcesses, idle)).toBe(false);
+      expect(await poll(async () => { wrapper = [...(await paneDescendants(tmux, "%1", listNativeProcessesOrThrow))!].find(pid => !idle!.has(pid)) ?? 0; return wrapper > 0; })).toBe(true);
+      expect(await paneShellState(tmux, "%1", listNativeProcessesOrThrow, idle)).toBe("running");
       process.kill(wrapper);
-      expect(await poll(() => paneReturnedToShell(tmux, "%1", listNativeProcesses, idle))).toBe(true);
+      expect(await poll(async () => await paneShellState(tmux, "%1", listNativeProcessesOrThrow, idle) === "returned")).toBe(true);
+      // A process table that can't be listed is unknown, not a pane that returned to its shell.
+      const failing = async (): Promise<never> => { throw new Error("process listing failed"); };
+      expect(await paneShellState(tmux, "%1", failing, idle)).toBe("unknown");
     } finally {
       execFileSync("taskkill", ["/PID", String(pane.pid), "/T", "/F"], { stdio: "ignore" });
     }

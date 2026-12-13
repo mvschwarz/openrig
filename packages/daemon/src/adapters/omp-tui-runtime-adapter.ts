@@ -471,7 +471,10 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
     const current = state?.ready ? recovered ?? await this.liveState(binding.tmuxSession, target, "readiness") : null;
     const atShell = shellNamed && !current;
     if (!state?.ready) {
-      return atShell
+      // A launch this daemon sent and OMP hasn't answered yet: a shell-named wrapper may still be starting it. Only a
+      // pane that holds nothing beyond what it held before the launch is back at its shell; a reading that failed isn't.
+      const started = atShell && state?.launchId ? await this.launcher.startingPaneState(binding.tmuxSession, target, state.launchId) : undefined;
+      return atShell && started !== "running" && started !== "unknown"
         ? { ready: false, reason: "omp is not running: the pane is at a shell", code: "runner_exited" }
         : { ready: false, reason: "omp has not reported ready yet", code: "awaiting_runtime" };
     }

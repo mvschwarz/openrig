@@ -8,7 +8,7 @@ import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
 import type { OmpSeatLocation } from "../domain/omp-seat-location.js";
 import { observeOmpApprovalMode, type AppliedLaunchObservation } from "../domain/permission-drift.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
-import { listNativeProcesses } from "../domain/native-process-lineage.js";
+import { listNativeProcesses, listNativeProcessesOrThrow } from "../domain/native-process-lineage.js";
 import {
   OMP_LAUNCH_CONFIG, buildOmpLaunchCommand, buildPendingOmpSeatState, buildWindowsOmpLaunch, ompSeatPaths,
   parseOmpSeatState, type OmpLaunchOpts, type OmpSeatPaths, type OmpSeatState,
@@ -22,12 +22,14 @@ export function paneAtShell(command: string | null | undefined): boolean {
   return OMP_SHELL_COMMANDS.has((command ?? "").replace(/^-/, "").replace(/\.exe$/i, "").toLowerCase());
 }
 
-/** Every live process under the pane's own process, whatever its depth. */
-export async function paneDescendants(tmux: TmuxAdapter, target: string, listProcesses: typeof listNativeProcesses): Promise<Set<number>> {
-  const found = new Set<number>();
+/** Every live process under the pane's own process, whatever its depth. Null when that can't be read: the pane's process
+ *  has no PID, or the process table can't be listed (`listProcesses` rejects). An unread table is not an empty one. */
+export async function paneDescendants(tmux: TmuxAdapter, target: string, listProcesses: typeof listNativeProcesses): Promise<Set<number> | null> {
   const panePid = await tmux.getPanePid(target);
-  if (!panePid) return found;
-  const rows = (await listProcesses()).filter((row) => row.state !== "Z");
+  if (!panePid) return null;
+  let rows: Awaited<ReturnType<typeof listNativeProcesses>>;
+  try { rows = (await listProcesses()).filter((row) => row.state !== "Z"); } catch { return null; }
+  const found = new Set<number>();
   for (let grew = true; grew;) {
     grew = false;
     for (const row of rows) {
@@ -37,12 +39,19 @@ export async function paneDescendants(tmux: TmuxAdapter, target: string, listPro
   return found;
 }
 
+/** Where a pane stands after a launch was sent: `returned` to its shell, still `running` something, or `unknown` because
+ *  the processes under it couldn't be read. */
+export type PaneShellState = "returned" | "running" | "unknown";
+
 /** The pane is back at its shell: its foreground command is a shell AND nothing lives under the pane's process but what
  *  was there before the launch (`idle`, the pane's own shell). A shell-named foreground alone is not enough, because a
- *  `launch_wrapper` such as `pwsh -File wrap.ps1` is that shell while it is still starting OMP. */
-export async function paneReturnedToShell(tmux: TmuxAdapter, target: string, listProcesses: typeof listNativeProcesses, idle: ReadonlySet<number>): Promise<boolean> {
-  if (!paneAtShell(await tmux.getPaneCommand(target))) return false;
-  return [...await paneDescendants(tmux, target, listProcesses)].every((pid) => idle.has(pid));
+ *  `launch_wrapper` such as `pwsh -File wrap.ps1` is that shell while it is still starting OMP. A baseline or a census
+ *  that couldn't be read leaves the answer `unknown`, never `returned`. */
+export async function paneShellState(tmux: TmuxAdapter, target: string, listProcesses: typeof listNativeProcesses, idle: ReadonlySet<number> | null): Promise<PaneShellState> {
+  if (!paneAtShell(await tmux.getPaneCommand(target))) return "running";
+  const now = await paneDescendants(tmux, target, listProcesses);
+  if (!idle || !now) return "unknown";
+  return [...now].every((pid) => idle.has(pid)) ? "returned" : "running";
 }
 
 function wellFormedPluginName(id: string): boolean {
@@ -70,7 +79,8 @@ export interface OmpSeatLauncherDeps {
   /** Absolute path to the seat extension the daemon ships (assets/omp/openrig-seat.js). */
   seatExtensionPath: string;
   seatLaunchEnvironment?: SeatLaunchEnvironment;
-  /** The process table behind "the pane is back at its shell". Absent: the OS table. */
+  /** The process table behind "the pane is back at its shell". Absent: the OS table. A rejection means the table couldn't
+   *  be read, which is not the same as an empty one. */
   listProcesses?: typeof listNativeProcesses;
   /** `omp` resolved on the daemon's launch PATH, when it is there. Absent: the pane's own PATH finds it. */
   resolveOmpExecutable?: () => string | undefined;
@@ -112,6 +122,9 @@ export class OmpSeatLauncher {
   private readonly fs: OmpLaunchFsOps;
   private readonly deps: OmpSeatLauncherDeps;
   private readonly sleep: (ms: number) => Promise<void>;
+  /** The pane's contents before each seat's latest launch command went in, for telling a wrapper that is still starting
+   *  OMP from a pane that is back at its shell. Null: they couldn't be read. */
+  private readonly startingPanes = new Map<string, { launchId: string; idle: ReadonlySet<number> | null }>();
 
   constructor(deps: OmpSeatLauncherDeps) {
     this.deps = deps;
@@ -119,6 +132,18 @@ export class OmpSeatLauncher {
     this.fs = deps.fsOps;
     this.stateRoot = deps.stateRoot;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  private processLister(): typeof listNativeProcesses {
+    return this.deps.listProcesses ?? listNativeProcessesOrThrow;
+  }
+
+  /** Where the pane stands for a launch this launcher sent whose sidecar hasn't reported ready. Undefined when the
+   *  launch (`launchId`) wasn't sent by this launcher, so nothing is known about what the pane held before it. */
+  async startingPaneState(sessionName: string, target: string, launchId: string): Promise<PaneShellState | undefined> {
+    const started = this.startingPanes.get(sessionName);
+    if (started?.launchId !== launchId) return undefined;
+    return paneShellState(this.tmux, target, this.processLister(), started.idle);
   }
 
   location(sessionName: string): OmpSeatLocation {
@@ -248,12 +273,17 @@ export class OmpSeatLauncher {
     // sh; psmux stages it as a PowerShell script.
     const wanted = request.sessionFile ?? request.forkRef;
     const priorPane = wanted ? await this.tmux.capturePaneContent(sessionName, 40).catch(() => null) : null;
-    if (request.beforeNativeDispatch && !request.beforeNativeDispatch()) {
+    // What the pane holds before the launch goes in is read first: the selection can change during that read, and nothing
+    // awaited sits between the last selection check and the first input.
+    const idle = await paneDescendants(this.tmux, sessionName, this.processLister());
+    const beforeInput = request.beforeNativeDispatch;
+    if (beforeInput && !beforeInput()) {
       return { ok: false, reason: "send_failed", message: "OMP launch selection changed before dispatch." };
     }
     this.fs.writeFile(paths.statePath, JSON.stringify(buildPendingOmpSeatState(launchId, now())));
-    const idle = await paneDescendants(this.tmux, sessionName, this.deps.listProcesses ?? listNativeProcesses);
-    const sent = await this.tmux.sendShellCommand(sessionName, command, undefined, { execInScript: true });
+    this.startingPanes.set(sessionName, { launchId, idle });
+    const sent = await this.tmux.sendShellCommand(sessionName, command,
+      beforeInput ? () => { if (!beforeInput()) throw new Error("OMP launch selection changed before input"); } : undefined, { execInScript: true });
     if (!sent.ok) return { ok: false, reason: "send_failed", message: `Failed to send launch command: ${sent.message}` };
 
     const outcome = await this.waitForSeat(sessionName, launchId, appliedLaunch, wanted, priorPane, idle);
@@ -263,7 +293,7 @@ export class OmpSeatLauncher {
   /** Wait for THIS attempt's sidecar. A pane that returns to its shell first (not one whose shell-named `launch_wrapper`
    *  is still starting OMP) means OMP exited without loading the
    *  extension: a session it couldn't find, a bad flag, or a binary that isn't there. */
-  private async waitForSeat(sessionName: string, launchId: string, appliedLaunch: AppliedLaunchObservation, wanted: string | undefined, priorPane: string | null, idle: ReadonlySet<number>): Promise<OmpLaunchOutcome> {
+  private async waitForSeat(sessionName: string, launchId: string, appliedLaunch: AppliedLaunchObservation, wanted: string | undefined, priorPane: string | null, idle: ReadonlySet<number> | null): Promise<OmpLaunchOutcome> {
     const pollMs = this.deps.pollMs ?? 250;
     const attempts = Math.max(1, Math.floor((this.deps.maxWaitMs ?? 20_000) / Math.max(pollMs, 1)) + 1);
     // The staged script needs a moment to replace the shell; before that a shell in the foreground is expected.
@@ -278,7 +308,8 @@ export class OmpSeatLauncher {
         if (state.ready) return { ok: true, state, appliedLaunch };
       }
       if (attempt >= shellGraceAttempts && attempt % 4 === 0) {
-        shellSeen = await paneReturnedToShell(this.tmux, sessionName, this.deps.listProcesses ?? listNativeProcesses, idle) ? shellSeen + 1 : 0;
+        // Only two successful observations of the shell count; a reading that failed confirms nothing.
+        shellSeen = await paneShellState(this.tmux, sessionName, this.processLister(), idle) === "returned" ? shellSeen + 1 : 0;
         if (shellSeen >= 2) {
           const pane = (await this.tmux.capturePaneContent(sessionName, 40)) ?? "";
           const evidence = pane.split("\n").filter((line) => line.trim()).slice(-12).join("\n");

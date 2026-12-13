@@ -7,6 +7,7 @@ import * as nodePath from "node:path";
 import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
 import { OmpTuiResumeAdapter } from "../src/adapters/omp-tui-resume.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
+import { buildPendingOmpSeatState } from "../src/adapters/omp-seat-protocol.js";
 import { ompSeatPaths, OMP_ENV_BASELINE_VARS } from "../src/adapters/omp-seat-protocol.js";
 import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -54,7 +55,7 @@ function fakeSeat(files: Record<string, string>, omp: Omp = (launchId) => ({ rea
     }),
     sendText: vi.fn(async () => ({ ok: true })),
     sendKeys: vi.fn(async () => ({ ok: true })),
-    getPanePid: vi.fn(async () => 101),
+    getPanePid: vi.fn(async (_target?: string): Promise<number | null> => 101),
     hasSession: vi.fn(async () => true),
     getPaneCommand: vi.fn(async (_target?: string) => paneCommand),
     capturePaneContent: vi.fn(async () => ""),
@@ -82,6 +83,37 @@ describe("OMP launches natively", () => {
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining("changed before dispatch") });
     expect(tmux.sendShellCommand).not.toHaveBeenCalled();
     expect(files[paths.statePath]).toBe("previous launch");
+  });
+
+  describe("when the launch selection changes", () => {
+    it("sends nothing when it changes while the pane's processes are being read", async () => {
+      const files = { [paths.statePath]: "previous launch" };
+      const { adapter, tmux, listProcesses } = fakeSeat(files);
+      let selected = true;
+      let release!: () => void;
+      const read = new Promise<void>(resolve => { release = resolve; });
+      listProcesses.mockImplementationOnce(async () => { await read; return []; });
+      const launching = adapter.launchHarness(binding(), { name: seat, beforeNativeDispatch: () => selected });
+      await vi.waitFor(() => expect(listProcesses).toHaveBeenCalled());
+      selected = false;
+      release();
+      expect(await launching).toMatchObject({ ok: false, error: expect.stringContaining("changed before dispatch") });
+      expect(tmux.sendShellCommand).not.toHaveBeenCalled();
+      expect(files[paths.statePath]).toBe("previous launch");
+    });
+
+    it("stops the command at the terminal input when it changes after the last check", async () => {
+      const { adapter, tmux } = fakeSeat({});
+      let selected = true;
+      // The terminal checks before it types, as TmuxAdapter does; a throw there is a failed send.
+      tmux.sendShellCommand.mockImplementationOnce(async (_session: string, _command: string, beforeInput?: () => void) => {
+        selected = false;
+        try { beforeInput?.(); } catch (error) { return { ok: false, message: (error as Error).message } as never; }
+        return { ok: true };
+      });
+      const result = await adapter.launchHarness(binding(), { name: seat, beforeNativeDispatch: () => selected });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("selection changed before input") });
+    });
   });
 
   it("types omp itself, with the seat's own home and the seat extension, and never a runner", async () => {
@@ -328,6 +360,59 @@ describe("OMP readiness", () => {
       const gone = fakeSeat({}, () => null);
       gone.setPaneCommand("pwsh.exe");
       expect(await gone.adapter.launchHarness(binding(), { name: seat })).toMatchObject({ ok: false, error: expect.stringContaining("exited during startup") });
+    });
+  });
+
+  describe("a shell-named launch wrapper that is still starting OMP", () => {
+    const wrapper = { pid: 103, ppid: 101, command: "pwsh", startedAt: "2026-11-10T00:00:00Z" };
+    // The sidecar stays pending: the wrapper is alive, and OMP hasn't reported ready.
+    const starting = async () => {
+      const seatUnderTest = fakeSeat({}, () => null);
+      seatUnderTest.setPaneCommand("pwsh.exe");
+      seatUnderTest.tmux.sendShellCommand.mockImplementation(async () => { seatUnderTest.setProcesses([wrapper]); return { ok: true }; });
+      expect(await seatUnderTest.adapter.launchHarness(binding(), { name: seat })).toMatchObject({ ok: false, error: expect.stringContaining("timed out") });
+      return seatUnderTest;
+    };
+
+    it("stays awaiting_runtime while the wrapper lives under the pane", async () => {
+      const { adapter } = await starting();
+      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    });
+
+    it("reads exited once the wrapper is gone and the pane holds only what it held before the launch", async () => {
+      const { adapter, setProcesses } = await starting();
+      setProcesses([]);
+      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
+    });
+
+    it("does not read exited when the pane's process or the process table can't be read", async () => {
+      const { adapter, setProcesses, tmux, listProcesses } = await starting();
+      setProcesses([]);
+      tmux.getPanePid.mockResolvedValueOnce(null);
+      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "awaiting_runtime" });
+      listProcesses.mockRejectedValueOnce(new Error("process listing failed"));
+      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "awaiting_runtime" });
+      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
+    });
+
+    it("reads exited for a pending record this daemon never launched", async () => {
+      const { adapter, setPaneCommand } = fakeSeat({ [paths.statePath]: JSON.stringify(buildPendingOmpSeatState("earlier", "2026-11-11T00:00:00Z")) });
+      setPaneCommand("pwsh.exe");
+      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
+    });
+
+    // A failed reading is not an empty table: the launch keeps waiting within its limit, and only a pane observed back at
+    // its shell, twice, reads exited.
+    it.each([
+      ["the process table can't be listed", (s: ReturnType<typeof fakeSeat>) => s.listProcesses.mockResolvedValueOnce([]).mockRejectedValue(new Error("process listing failed"))],
+      ["the pane's process has no PID", (s: ReturnType<typeof fakeSeat>) => s.tmux.getPanePid.mockResolvedValueOnce(101).mockResolvedValue(null)],
+      ["the pane was unreadable before the launch", (s: ReturnType<typeof fakeSeat>) => s.tmux.getPanePid.mockResolvedValueOnce(null)],
+    ])("keeps waiting, within its limit, when %s", async (_name, unreadable) => {
+      const unread = fakeSeat({}, () => null);
+      unread.setPaneCommand("pwsh.exe");
+      unread.tmux.sendShellCommand.mockImplementation(async () => { unread.setProcesses([]); return { ok: true }; });
+      unreadable(unread);
+      expect(await unread.adapter.launchHarness(binding(), { name: seat })).toMatchObject({ ok: false, error: expect.stringContaining("timed out") });
     });
   });
 
