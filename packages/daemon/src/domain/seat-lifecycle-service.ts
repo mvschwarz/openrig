@@ -1837,6 +1837,9 @@ export class SeatLifecycleService {
     }
     // Explicit continue keeps its existing contract. A poll must also match the original failed launch and must not
     // undo clear-attention: that is how an operator who already supplied the context stops the automatic retry.
+    const automaticCancelled = () => !!afterSignIn && !!this.db.prepare(
+      "SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1"
+    ).get(node.id, afterSignIn.eventSeq);
     const automaticStillCurrent = () => {
       const current = this.latestSession(node.id);
       const live = this.sessionRegistry.getBindingForNode(node.id);
@@ -1847,7 +1850,7 @@ export class SeatLifecycleService {
         && this.startupOrchestrator?.pendingStartupContext(node.id, session.id)?.eventSeq === afterSignIn.eventSeq
         && this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid === original.generationUuid
         && live?.id === original.bindingId && live.tmuxSession === original.tmuxSession && live.tmuxPane === original.tmuxPane
-        && !this.db.prepare("SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1").get(node.id, afterSignIn.eventSeq);
+        && !automaticCancelled();
     };
     if (afterSignIn && !automaticStillCurrent()) return { ok: false as const, code: "continuation_unavailable",
       message: "The original sign-in failure, occupant and terminal binding are not all current, or attention was cleared manually." };
@@ -1902,9 +1905,12 @@ export class SeatLifecycleService {
       adapter, plan: startup.context.plan, resolvedStartupFiles: startup.context.resolvedStartupFiles,
       ...(afterSignIn && pending.signinContinuation ? { automaticContinuation: {
         original: pending.signinContinuation,
+        cancelled: automaticCancelled,
         beforePaste: async (targetPane: string) => {
           if (targetPane !== binding.tmuxPane) throw new Error("The terminal binding changed before startup input.");
           const reason = await checkAutomaticInput();
+          // startNode has written its own pending event by now; the original failure/status predicate no longer fits.
+          if (automaticCancelled()) throw new Error("Attention was cleared manually; automatic startup retry is stopped");
           if (reason) throw new Error(reason);
         },
       } } : {}),

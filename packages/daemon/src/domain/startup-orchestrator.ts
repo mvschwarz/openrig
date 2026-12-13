@@ -263,7 +263,9 @@ export interface StartupInput {
   /** Continue the same fresh occupant after a prerequisite, without another harness launch. */
   continueFreshStartup?: boolean;
   /** Only the automatic sign-in continuation carries its input condition to the adapter's paste boundary. */
-  automaticContinuation?: { original: SigninContinuation; beforePaste: (pane: string) => Promise<void> };
+  automaticContinuation?: { original: SigninContinuation; beforePaste: (pane: string) => Promise<void>;
+    /** Attention can be cleared without the continuation lease; don't make its refusal automatically eligible again. */
+    cancelled: () => boolean };
   /** Deliberate fresh replacement retains the seat’s durable destination obligations. */
   includeDurableObligations?: boolean;
   /** Readiness timeout in ms (defaults to runtime.readiness_timeout_seconds). */
@@ -1556,7 +1558,8 @@ export class StartupOrchestrator {
         : input.notContinuable
       : undefined;
     // Freeze the original launch's binding, rather than borrowing a later occupant's identity when sign-in finishes.
-    const signinContinuation = input.continuationDeferred && pendingContext === true ? input.automaticContinuation?.original
+    const signinContinuation = input.automaticContinuation?.cancelled() ? undefined
+      : input.continuationDeferred && pendingContext === true ? input.automaticContinuation?.original
       : pendingContext === true && readinessCode === "login_required" && (input.sendOrder ?? 0) <= 1
       && input.adapter.runtime === "claude-code" && !input.isRestore && !input.resumeToken && !input.forkSource
       && !("oneShotSent" in input && input.oneShotSent) && !("refusedWithStagedInput" in input && input.refusedWithStagedInput)
@@ -1564,6 +1567,10 @@ export class StartupOrchestrator {
       ? { generationUuid: input.binding.launchGeneration, bindingId: input.binding.id,
           tmuxSession: input.binding.tmuxSession, tmuxPane: input.binding.tmuxPane } : undefined;
     if (signinContinuation) errors.push(`After sign-in, OpenRig will retry this startup automatically when the same seat is idle and its input box is empty. If you supply the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(signinContinuation.tmuxSession)} --reason "startup context supplied by hand".`);
+    // A first-paste deferral returns before sendPredecessorRecap can retain its source. Nothing has been delivered,
+    // so keep it with the pending context; later-paste failures still cannot replay instructions or a consumed recap.
+    const heldRecap = input.heldRecap ?? (input.continuationDeferred && pendingContext === true && input.predecessorRecap
+      ? { ...input.predecessorRecap, why: input.predecessorRecap.why ?? "requested" } : undefined);
     this.sessionRegistry.updateStartupStatus(input.sessionId, status);
     this.eventBus.emit({
       type: "node.startup_failed",
@@ -1573,7 +1580,7 @@ export class StartupOrchestrator {
       sessionId: input.sessionId,
       // A fresh launch that carried its guidance as developer instructions says so, so its continuation keeps that choice (#875).
       ...(pendingContext === true ? { freshContextPending: true, ...(input.binding.guidanceLaunchInstructions ? { guidanceLaunchInstructions: true } : {}),
-          ...(input.heldRecap ? { heldRecap: input.heldRecap } : {}) }
+          ...(heldRecap ? { heldRecap } : {}) }
         : pendingContext ? { forkContextPending: pendingContext } : {}),
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),

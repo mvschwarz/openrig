@@ -708,17 +708,34 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
   describe("automatic startup after sign-in", () => {
     let stateDir: string;
     let monitor: ContextMonitor;
+    let savedClaudeHome: string | undefined;
     beforeEach(() => {
+      savedClaudeHome = process.env.CLAUDE_CONFIG_DIR;
       stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "startup-signin-"));
       monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir }), undefined, undefined,
         { "claude-code": { checkReady: (...args) => adapter.checkReady(...args) } }, undefined, undefined,
         (seat, expected) => service.continueStartup(seat, { afterSignIn: expected }));
     });
-    afterEach(() => { monitor.stop(); fs.rmSync(stateDir, { recursive: true, force: true }); });
-    async function refusedFirstTurn(laterTurn = false) {
+    afterEach(() => {
+      monitor.stop();
+      if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    });
+    async function refusedFirstTurn(laterTurn = false, recap = false) {
       const seat = seedSeat({ clean: true });
       const actions = normalizeStartupBlock({ actions: [...(laterTurn ? [{ type: "send_text", value: "Earlier accepted instruction", idempotent: true }] : []), { type: "send_text", value: "Read the startup instructions", idempotent: true }] }).actions;
       db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      if (recap) {
+        process.env.CLAUDE_CONFIG_DIR = path.join(stateDir, "claude");
+        const earlier = sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+        db.prepare("UPDATE sessions SET resume_type='claude_id', resume_token='claude-before', status='exited' WHERE id=?").run(earlier.id);
+        const dir = path.join(process.env.CLAUDE_CONFIG_DIR, "projects", "-project");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "claude-before.jsonl"), [
+          { type: "user", sessionId: "claude-before", message: { role: "user", content: "what broke the build?" } },
+          { type: "assistant", sessionId: "claude-before", message: { role: "assistant", content: [{ type: "text", text: "a missing import in the router" }] } },
+        ].map(line => JSON.stringify(line)).join("\n") + "\n");
+      }
       let refused = false;
       let submitted = 0;
       vi.mocked(tmux.sendKeys).mockImplementation(async (_session, keys) => {
@@ -727,7 +744,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       });
       adapter.checkReady = async () => refused
         ? { ready: false, code: "login_required", reason: "Login expired" } : { ready: true };
-      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "test fresh start" })).toMatchObject({ ok: false });
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, recap, reason: "test fresh start" })).toMatchObject({ ok: false });
       const session = sessionRegistry.getSessionsForRig(seat.rig.id).at(-1)!;
       db.prepare("UPDATE sessions SET status='running' WHERE id=?").run(session.id);
       vi.mocked(tmux.sendText).mockClear();
@@ -825,6 +842,82 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       expect(status(seat.session.id)).toBe("ready");
       await monitor.pollOnce();
       expect(pasted).toHaveLength(1);
+    });
+
+    it.each(["projection", "last observation"])("r2 an attention clear during %s cancels this paste and later polls", async when => {
+      const seat = await refusedFirstTurn();
+      const activity = new AgentActivityStore({ db, eventBus });
+      expect(activity.recordHookEvent({ sessionName: seat.sessionName, runtime: "claude-code", hookEvent: "PermissionRequest",
+        generation: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        occurredAt: new Date(Date.now() - 120_000).toISOString() }).ok).toBe(true);
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activity });
+      const clear = async () => {
+        expect(status(seat.session.id)).toBe("pending");
+        expect(await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" }))
+          .toMatchObject({ ok: true, clearedClasses: ["needs_input_hook"] });
+      };
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (when === "projection") await clear();
+        return result;
+      };
+      let observations = 0;
+      vi.mocked(startupTransport.waitUntilIdle).mockImplementation(async () => {
+        // The admission check has two observations; the last paste-boundary observation is the fourth.
+        if (++observations === 4 && when === "last observation") await clear();
+        return { ok: true, activity: { state: "idle" } } as any;
+      });
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(error(seat.node.id)).not.toContain("retry this startup automatically");
+      adapter.project = project;
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
+    it.each(["draft", "busy", "unknown"])("r2 retains an unsent predecessor recap across a first-paste %s deferral", async kind => {
+      const seat = await refusedFirstTurn(false, true);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "unfinished instruction" });
+        if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+        if (kind === "unknown") vi.mocked(startupTransport.claudeComposerEmpty).mockRejectedValue(new Error("capture unavailable"));
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      const failed = JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any).payload);
+      expect(failed.heldRecap).toEqual({ nativeId: "claude-before", runtime: "claude-code", why: "requested" });
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+      await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(pasted).toHaveLength(2);
+      expect(pasted[0]).toBe("Read the startup instructions");
+      expect(pasted[1]).toContain("assistant: a missing import in the router");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(2);
     });
 
     it("a draft before a later paste does not make accepted startup input replayable", async () => {
