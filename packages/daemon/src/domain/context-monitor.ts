@@ -387,7 +387,7 @@ export class ContextMonitor {
         : session.runtime === "codex" ? [{ observationPass: pass }] : []));
       const pending = readiness.ready && claude && isCurrent()
         ? readPendingStartupContext(this.db, session.node_id, session.session_id) : null;
-      if (pending?.mode === "fresh" && this.continueAfterSignIn) {
+      if (pending?.mode === "fresh" && pending.signinContinuation && this.continueAfterSignIn) {
         await this.continueAfterSignIn(session.session_name, { sessionId: session.session_id, eventSeq: pending.eventSeq });
         return; // Continuation owns its status. Never turn a failed/deferred delivery into ready here.
       }

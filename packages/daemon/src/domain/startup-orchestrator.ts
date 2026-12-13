@@ -262,6 +262,8 @@ export interface StartupInput {
   preserveStartupContext?: boolean;
   /** Continue the same fresh occupant after a prerequisite, without another harness launch. */
   continueFreshStartup?: boolean;
+  /** Only the automatic sign-in continuation carries its input condition to the adapter's paste boundary. */
+  automaticContinuation?: { original: SigninContinuation; beforePaste: (pane: string) => Promise<void> };
   /** Deliberate fresh replacement retains the seat’s durable destination obligations. */
   includeDurableObligations?: boolean;
   /** Readiness timeout in ms (defaults to runtime.readiness_timeout_seconds). */
@@ -283,6 +285,8 @@ type StartupDeliveryInput = StartupInput & {
   lastSubmissionUnconfirmedReason?: string;
   /** Claude only: the runtime refused an earlier startup turn (an expired login, say), so later inputs are held. */
   refusedTurn?: ReadinessResult;
+  /** The automatic continuation stopped at beforePaste; that input was never typed. */
+  continuationDeferred?: string;
   /** A later input was pasted before the refusal appeared; its submission is uncertain, so never replay it. */
   refusedWithStagedInput?: boolean;
   /** How many startup inputs were held after that refusal, and so are still owed. */
@@ -1079,8 +1083,9 @@ export class StartupOrchestrator {
     const isFreshLaunch = continuityOutcome === "fresh" && (!input.skipHarnessLaunch || input.continueFreshStartup === true);
     // Once a startup turn was refused, the result says what's owed, whatever error comes later. Continuing replays the
     // whole fresh startup, so don't offer it for a restore, a possibly delivered one-shot, or an uncertain staged input.
-    const owed = (also: string[] = [], refused = deliveryInput.refusedTurn) => refused
-      ? this.owedStartup(deliveryInput, refused, continuityOutcome, isFreshLaunch && !input.isRestore && !deliveryInput.oneShotSent && !deliveryInput.refusedWithStagedInput, also) : null;
+    const owed = (also: string[] = [], refused = deliveryInput.refusedTurn) => deliveryInput.continuationDeferred
+      ? this.fail(deliveryInput, "attention_required", also, undefined, false, undefined, false, "post_delivery_readiness", true)
+      : refused ? this.owedStartup(deliveryInput, refused, continuityOutcome, isFreshLaunch && !input.isRestore && !deliveryInput.oneShotSent && !deliveryInput.refusedWithStagedInput, also) : null;
     const shouldChallenge = isFreshLaunch
       && input.adapter.runtime !== "terminal" && startupProof.mode === "authenticated";
     if (isFreshLaunch && !shouldChallenge) {
@@ -1506,7 +1511,7 @@ export class StartupOrchestrator {
   }
 
   private fail(
-    input: StartupInput & { sendOrder?: number; submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
+    input: StartupInput & { sendOrder?: number; continuationDeferred?: string; submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
     status: "attention_required" | "failed",
     errors: string[],
     evidence?: string,
@@ -1518,6 +1523,15 @@ export class StartupOrchestrator {
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence,
     readinessCode?: string,
   ): Extract<StartupResult, { ok: false }> {
+    if (input.continuationDeferred) {
+      status = "attention_required";
+      // A refused paste cannot make earlier accepted instructions replayable. Before the first paste, the whole
+      // continuation is still owed and keeps the original sign-in failure's identity for the next poll.
+      pendingContext = (input.sendOrder ?? 0) <= 1;
+      hasPendingWork = true;
+      errors = [`Automatic startup input was not pasted: ${input.continuationDeferred}. The startup context is still owed.`];
+      if (!pendingContext) errors.push(`Some startup input was already sent; inspect the terminal and supply the remaining context by hand, then run:\nrig seat clear-attention ${shellQuote(input.binding.tmuxSession ?? "<seat>")} --reason "startup context supplied by hand"`);
+    }
     if (input.inputDeliveryFailure) {
       // An OMP paste or submission may already be in the native composer. Keep the occupant visible for
       // inspection, and never make the whole startup replayable after an uncertain delivery.
@@ -1542,7 +1556,8 @@ export class StartupOrchestrator {
         : input.notContinuable
       : undefined;
     // Freeze the original launch's binding, rather than borrowing a later occupant's identity when sign-in finishes.
-    const signinContinuation = pendingContext === true && readinessCode === "login_required" && (input.sendOrder ?? 0) <= 1
+    const signinContinuation = input.continuationDeferred && pendingContext === true ? input.automaticContinuation?.original
+      : pendingContext === true && readinessCode === "login_required" && (input.sendOrder ?? 0) <= 1
       && input.adapter.runtime === "claude-code" && !input.isRestore && !input.resumeToken && !input.forkSource
       && !("oneShotSent" in input && input.oneShotSent) && !("refusedWithStagedInput" in input && input.refusedWithStagedInput)
       && input.binding.launchGeneration && input.binding.tmuxSession && input.binding.tmuxPane
@@ -1882,6 +1897,10 @@ export class StartupOrchestrator {
     // Contained startup is passed at launch through the verified guest input file. A viewer can exit
     // between any observation and input; never use its host terminal as a fallback destination.
     if (input.adapter.environment) return { error: "Environment startup input was not passed through the guest launch; no host input was sent" };
+    if (input.continuationDeferred) {
+      input.heldInputs = (input.heldInputs ?? 0) + 1;
+      return null;
+    }
     if (input.inputDeliveryFailure) {
       input.heldInputs = (input.heldInputs ?? 0) + 1;
       return { error: `Later startup input was held: ${input.inputDeliveryFailure}` };
@@ -1913,7 +1932,18 @@ export class StartupOrchestrator {
       }
     }
     try {
-      const textResult = await this.tmuxAdapter.sendText(tmuxSession, text);
+      const beforePaste = input.automaticContinuation ? async (pane: string) => {
+          try {
+            await input.automaticContinuation!.beforePaste(pane);
+          } catch (error) {
+            input.continuationDeferred = error instanceof Error ? error.message : String(error);
+            input.heldInputs = (input.heldInputs ?? 0) + 1;
+            throw error; // The adapter has not pasted; its buffer cleanup still runs.
+          }
+      } : undefined;
+      const textResult = beforePaste
+        ? await this.tmuxAdapter.sendText(tmuxSession, text, undefined, { beforePaste })
+        : await this.tmuxAdapter.sendText(tmuxSession, text);
       if (!textResult.ok) {
         const error = (textResult as { message?: string }).message ?? "unknown";
         if (received) input.inputDeliveryFailure = `${error} Input may be staged; inspect it before retrying.`;

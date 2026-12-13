@@ -774,10 +774,14 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         if (kind === "restore" || kind === "one-shot") { delete event.freshContextPending; delete event.signinContinuation; event.notContinuable = kind; }
         db.prepare("UPDATE events SET payload=? WHERE seq=?").run(JSON.stringify(event), row.seq);
       }
+      const originalError = error(seat.node.id);
       await monitor.pollOnce();
       expect(tmux.sendText).not.toHaveBeenCalled();
       expect(status(seat.session.id)).toBe("attention_required");
-      if (kind !== "restore" && kind !== "one-shot") {
+      if (kind === "legacy" || kind === "not login") {
+        expect(error(seat.node.id)).toBe(originalError);
+        expect(startupTransport.claudeComposerEmpty).not.toHaveBeenCalled();
+      } else if (kind !== "restore" && kind !== "one-shot") {
         expect(error(seat.node.id)).toContain("startup context is still owed");
         expect(error(seat.node.id)).toContain("rig seat continue");
       }
@@ -788,6 +792,65 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         expect(status(seat.session.id)).toBe("ready");
         expect(tmux.sendText).toHaveBeenCalledTimes(1);
       }
+    });
+
+    it.each(["draft", "busy", "unknown"])("rechecks a late %s at the paste boundary and delivers once after it clears", async kind => {
+      const seat = await refusedFirstTurn();
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendKeys).mockClear();
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's unfinished instruction" });
+        if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+        if (kind === "unknown") vi.mocked(startupTransport.claudeComposerEmpty).mockRejectedValue(new Error("capture unavailable"));
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("startup context is still owed");
+      expect(error(seat.node.id)).toContain("rig seat continue");
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      expect(status(seat.session.id)).toBe("ready");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it("a draft before a later paste does not make accepted startup input replayable", async () => {
+      const seat = await refusedFirstTurn();
+      const actions = normalizeStartupBlock({ actions: [
+        { type: "send_text", value: "First", idempotent: true },
+        { type: "send_text", value: "Second", idempotent: true },
+      ] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      vi.mocked(tmux.sendKeys).mockImplementation(async () => {
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "new draft after the first instruction" });
+        return { ok: true };
+      });
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["First"]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("already sent");
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(pasted).toEqual(["First"]);
     });
 
     it.each(["clear", "successor", "pane"])("rechecks %s after observing the input box", async change => {
@@ -810,6 +873,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       const result = await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" });
       expect(result).toMatchObject({ ok: true });
       expect(result.detail).toContain("Automatic startup retry is stopped");
+      expect(result.detail).toMatch(/\nrig seat continue 'dev-impl@fresh-rig'$/);
       await monitor.pollOnce();
       expect(tmux.sendText).not.toHaveBeenCalled();
       expect(status(seat.session.id)).toBe("ready");

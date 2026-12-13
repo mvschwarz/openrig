@@ -1862,21 +1862,24 @@ export class SeatLifecycleService {
       ? await adapter.checkReady(currentBinding, evidence)
       : await adapter.checkReady(currentBinding);
     if (!ready.ready) return { ok: false as const, code: "attention_required", message: ready.reason ?? "Resolve the native prerequisite first." };
-    if (afterSignIn) {
+    const checkAutomaticInput = async (): Promise<string | undefined> => {
       const transport = this.startupTransport;
-      if (!transport) return { ok: false as const, code: "continuation_unavailable", message: "The terminal's idle and input-box checks are unavailable." };
-      // Same observation sequence as the fleet's Claude restart: pane idle, empty composer, pane idle again.
+      if (!transport) return "The terminal's idle and input-box checks are unavailable.";
       const idle = () => transport.waitUntilIdle(session.session_name, 5000, undefined, { singleObservation: true, readinessFromPaneOnly: true });
       try {
         const first = await idle();
-        if (!first.ok) return { ok: false as const, code: "attention_required", message: first.error };
+        if (!first.ok) return first.error;
         const box = await transport.claudeComposerEmpty(session.session_name);
-        if (!box.empty) return { ok: false as const, code: "attention_required", message: box.detail };
+        if (!box.empty) return box.detail;
         const last = await idle();
-        if (!last.ok) return { ok: false as const, code: "attention_required", message: last.error };
+        if (!last.ok) return last.error;
       } catch {
-        return { ok: false as const, code: "attention_required", message: "The terminal's idle or input-box observation failed." };
+        return "The terminal's idle or input-box observation failed.";
       }
+    };
+    if (afterSignIn) {
+      const reason = await checkAutomaticInput();
+      if (reason) return { ok: false as const, code: "attention_required", message: reason };
       if (!automaticStillCurrent()) return { ok: false as const, code: "continuation_unavailable", message: "Startup or its terminal binding changed while checking the input box." };
     }
     const startup = this.readStartupContext(node.id, node.cwd ?? ".");
@@ -1897,6 +1900,14 @@ export class SeatLifecycleService {
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
         ...(pending.mode === "fresh" && pending.guidanceLaunchInstructions ? { guidanceFile: null, guidanceLaunchInstructions: true } : {}) },
       adapter, plan: startup.context.plan, resolvedStartupFiles: startup.context.resolvedStartupFiles,
+      ...(afterSignIn && pending.signinContinuation ? { automaticContinuation: {
+        original: pending.signinContinuation,
+        beforePaste: async (targetPane: string) => {
+          if (targetPane !== binding.tmuxPane) throw new Error("The terminal binding changed before startup input.");
+          const reason = await checkAutomaticInput();
+          if (reason) throw new Error(reason);
+        },
+      } } : {}),
       startupActions: startup.context.startupActions, isRestore: pending.mode === "fork" && pending.isRestore,
       sessionName: session.session_name, skipHarnessLaunch: true, continueFreshStartup: pending.mode === "fresh", includeDurableObligations: true, allowFreshFallback: false,
       ...(pending.mode === "fork" ? { forkSource: { kind: "native_id" as const, value: pending.parentToken } } : {}),
@@ -1915,7 +1926,7 @@ export class SeatLifecycleService {
     if (this.db.prepare("SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1").get(nodeId, expected.eventSeq)) return;
     const event = JSON.parse(row.payload);
     if (event.type !== "node.startup_failed" || event.sessionId !== expected.sessionId || !event.freshContextPending) return;
-    const error = `Automatic startup delivery is waiting: ${reason} The startup context is still owed. Inspect the terminal; when it is ready and its input box is empty, run: rig seat continue ${shellQuote(session.session_name)}. If you already supplied the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(session.session_name)} --reason "startup context supplied by hand".`;
+    const error = `Automatic startup delivery is waiting: ${reason} The startup context is still owed. Inspect the terminal; when it is ready and its input box is empty, run:\nrig seat continue ${shellQuote(session.session_name)}\nIf you already supplied the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(session.session_name)} --reason "startup context supplied by hand".`;
     if (event.error !== error) this.eventBus.emit({ ...event, error });
   }
 

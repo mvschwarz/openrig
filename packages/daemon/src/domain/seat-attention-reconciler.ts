@@ -610,7 +610,7 @@ export class SeatAttentionReconciler {
     const result = await this.clearAttentionUnchecked(sessionName, opts);
     const session = result.ok ? this.findLatestSessionByName(sessionName) : null;
     if (session && readPendingStartupContext(this.deps.sessionRegistry.db, session.nodeId, session.id)) {
-      result.detail = `Automatic startup retry is stopped. Clearing attention sent no startup context. If you already supplied it by hand, no further action is needed; otherwise inspect the terminal and run: rig seat continue ${shellQuote(sessionName)}.`;
+      result.detail = `Automatic startup retry is stopped. Clearing attention sent no startup context. If you already supplied it by hand, no further action is needed; otherwise inspect the terminal and run:\nrig seat continue ${shellQuote(sessionName)}`;
     }
     return result;
   }
