@@ -259,7 +259,13 @@ export async function rebindAndVerifyPaneIdentity(input: {
   const claudeVersionLabel = input.runtime === "claude-code"
     && input.requireExactResumeLineage !== true
     && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(normalizedCommand);
-  const claudeProcessProof = claudeWrapper || claudeVersionLabel;
+  // A Node-run Claude (Windows npm's cli.js) labels its pane `node`. When this launch selected that Node and script, the
+  // same exact process verification applies: it accepts only Node running that script, never Node alone.
+  const claudeNodeScript = input.runtime === "claude-code"
+    && input.requireExactResumeLineage !== true
+    && !!input.launchedExecutable?.script
+    && /^node(?:\.exe)?$/.test(normalizedCommand);
+  const claudeProcessProof = claudeWrapper || claudeVersionLabel || claudeNodeScript;
   let processReadFailure: string | undefined;
   const processSamples: NativeProcessRow[][] = [];
   let nativeIdentityChanged = false;
@@ -347,8 +353,9 @@ export async function rebindAndVerifyPaneIdentity(input: {
     // A known token always requires exact proof. Only non-strict, tokenless
     // wrappers and version labels may use runtime occupancy; this never proves resume continuity.
     runtimeMatch = "match";
-    const observation = { target: pane.id, tmux: observationTmux, listProcesses,
-      selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript,
+    // A Windows pane's proof also reads the pane's foreground name (observeNativePaneProcess); without it, none passes.
+    const observation = { target: pane.id, tmux: { ...observationTmux, getPaneCommand: (target: string) => input.tmux.getPaneCommand(target) },
+      listProcesses, selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript,
       selectedScript: input.launchedExecutable?.script };
     const native = expectedResumeToken !== null
       ? await verifyObservedNative(() => observeClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
