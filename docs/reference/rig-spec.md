@@ -1867,8 +1867,10 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   It also acts when tmux still shows the session but the seat's agent has exited into its shell: once the pane is
   proven to hold an empty shell, the seat is relaunched in that same pane, which keeps its scrollback. The pane is
   checked again before the relaunch starts and once more just before it takes the pane, so a program someone started
-  there in the meantime is left alone when one of those checks sees it. The last check and the signal that ends the
-  shell are separate steps, so a program started in the moment between them isn't seen, and the shell is ended anyway.
+  there in the meantime is left alone when one of those checks sees it. The last check runs inside each signal to the
+  pane's shell, before HUP and again before KILL, and a program it finds holds that signal back. Reading the pane and
+  sending the signal are still separate steps, so a program started in the small window between them may not be seen,
+  and that signal can still reach the shell.
   Found at the first of those checks, the attempt isn't counted; found at the last one, it is.
   A retry of a failed relaunch needs the same proof, whatever status that launch left. Anything the check can't settle
   on any of the seat's sessions (a probe that proves nothing, a session tmux still shows, a recorded process still
