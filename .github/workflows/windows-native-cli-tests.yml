@@ -5,7 +5,8 @@ name: Windows native CLI tests
 # `rig ui open` (default browser). The native local-copy tests skip on Linux, so tests.yml never
 # runs them. This job needs no desktop, psmux download, daemon, team or credentials: the terminal
 # and browser tests inject the platform and the launcher, and the copy tests use temporary
-# directories. WSL2 remains the supported Windows route; this is not a release gate.
+# directories. The daemon launch tests use PowerShell, fixture runners and loopback RPC.
+# WSL2 remains the supported Windows route; this is not a release gate.
 
 on:
   pull_request:
@@ -31,6 +32,19 @@ on:
       - packages/cli/test/ui.test.ts
       - packages/cli/test/windows-native-local-copy.test.ts
       - packages/daemon/package.json
+      - packages/daemon/vitest.config.ts
+      - packages/daemon/assets/plugins/openrig/hooks/scripts/windows-runtime.cjs
+      - packages/daemon/src/adapters/pi-recovery-rpc.ts
+      - packages/daemon/src/adapters/pi-resume.ts
+      - packages/daemon/src/adapters/pi-runner.ts
+      - packages/daemon/src/adapters/pi-runner-protocol.ts
+      - packages/daemon/src/adapters/pi-runtime-adapter.ts
+      - packages/daemon/src/adapters/pi-runtime-recovery.ts
+      - packages/daemon/src/adapters/omp-runtime-adapter.ts
+      - packages/daemon/src/domain/seat-launch-environment.ts
+      - packages/daemon/test/omp-runner-native-dispatch.test.ts
+      - packages/daemon/test/pi-runner-native-dispatch.test.ts
+      - packages/daemon/test/windows-scoped-launch-cwd.test.ts
       - packages/daemon/src/windows-*.ts
       - packages/daemon/src/adapters/windows-*.ts
       - packages/daemon/src/domain/windows-*.ts
@@ -70,3 +84,9 @@ jobs:
           test/file-command.test.ts
           test/terminal-window-windows-terminal.test.ts
           test/ui.test.ts
+      - name: Test native seat working directories and Pi and OMP runner launches
+        run: >
+          npm run test -w packages/daemon --
+          test/windows-scoped-launch-cwd.test.ts
+          test/pi-runner-native-dispatch.test.ts
+          test/omp-runner-native-dispatch.test.ts
