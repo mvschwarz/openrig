@@ -166,6 +166,16 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(JSON.parse(out.join("\n")).notesSinceClaim).toEqual({ count: notes.count, latest: notes.latest });
   });
 
+  it("r1 remote alias keeps the resolved local id in its notes command", async () => {
+    remoteRow = { ...remoteRow, qitemId: "qitem-alias-local", hubQitemId: "hub-alias", state: "in-progress",
+      notesSinceClaim: { count: 1, transitionsCommand: "rig queue transitions qitem-alias-local --full" } };
+    await run("show", "hub-alias", "--host", "devbox", "--json", "--full");
+    const shown = JSON.parse(out.join("\\n"));
+    expect(shown).toMatchObject({ qitemId: "qitem-alias-local", hubQitemId: "hub-alias" });
+    expect(shown.notesSinceClaim.transitionsCommand)
+      .toBe("rig queue transitions 'qitem-alias-local' --host 'devbox' --full");
+  });
+
   it("transitions --host reads the remote log", async () => {
     await run("transitions", "qitem-remote-1", "--host", "devbox", "--json", "--full");
     expect(remoteQueueCalls().map((c) => c.path)).toEqual(["/api/queue/qitem-remote-1/transitions"]);

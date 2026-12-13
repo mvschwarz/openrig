@@ -109,6 +109,7 @@ import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, r
 import { withRecoveryIndex } from "./queue-recovery.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
+import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
 export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
 import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat, isTerminalSeat } from "./terminal-seat.js";
@@ -725,7 +726,13 @@ export type RecordDelegatedDecisionResult =
   | { status: "refused"; reason: "schema" | "not-found" | "not-pending" | "not-a-decision" | "permission-prompt" | "person-answering" | "not-the-asking-agent"
       | "no-active-mode" | "mode-changed" | "no-decision-room" | "not-the-persons-mode" | "invalid-choice"; message: string };
 
+function networkRequester(tags: string[] | null): string | undefined {
+  return tags?.find(tag => typeof tag === "string" && tag.startsWith("network-requester:"))?.slice("network-requester:".length).replace(/[\r\n]/g, " ").trim() || undefined;
+}
+
 export interface QueueItem {
+  /** Display attribution from the network hub; sourceSession keeps the local daemon provenance. */
+  networkRequester?: string;
   qitemId: string;
   tsCreated: string;
   tsUpdated: string;
@@ -2313,9 +2320,9 @@ export class QueueRepository {
    *  which records its wake as not retained, so work keeps moving between other seats (#2430). Any other staging
    *  failure rolls the act back. Every close-and-successor writer (queue handoffs, mission control, workflow steps)
    *  stages through it. */
-  stageHandoffWake(successorQitemId: string, fromSession: string, toSession: string, identityProvenance: string | null, nudge: boolean | undefined): void {
+  stageHandoffWake(successorQitemId: string, fromSession: string, toSession: string, identityProvenance: string | null, nudge: boolean | undefined, trigger: WakeTrigger = "agent"): void {
     try {
-      this.db.transaction(() => this.stageWakeIntent(successorQitemId, fromSession, toSession, identityProvenance, nudge))();
+      this.db.transaction(() => this.stageWakeIntent(successorQitemId, fromSession, toSession, identityProvenance, nudge, trigger))();
     } catch (err) {
       if ((err as { code?: string }).code !== "retained_quota_full") throw err;
       this.recordNudgeAttempt(successorQitemId, `${WAKE_NOT_RETAINED}${(err as Error).message}`);
@@ -2349,6 +2356,12 @@ export class QueueRepository {
     }
   }
 
+  private networkRequesterFor(qitemId: string): string | undefined {
+    const row = this.db.prepare("SELECT source_session, tags FROM queue_items WHERE qitem_id=?").get(qitemId) as
+      { source_session: string; tags: string | null } | undefined;
+    return row?.source_session === OPENRIG_SENDER && row.tags ? networkRequester(JSON.parse(row.tags)) : undefined;
+  }
+
   private recordWakeIntent(input: {
     outboxId: string;
     auditPointer: string;
@@ -2369,7 +2382,8 @@ export class QueueRepository {
       input.fromSession,
       input.toSession,
       input.bareBody,
-      { stampISO, genUuid, ...(input.qitemId ? { replyToQitem: input.qitemId } : {}), ...this.senderReach(input.fromSession) },
+      { stampISO, genUuid, ...(input.qitemId ? { replyToQitem: input.qitemId,
+        networkRequester: this.networkRequesterFor(input.qitemId) } : {}), ...this.senderReach(input.fromSession) },
     );
     const admission = this.wakeAdmission(input.auditPointer, input.tags?.includes(WAKE_TRIGGER_OPENRIG_TAG) ? "openrig" : "agent");
     // An urgent wake's frozen body carries the line naming who marked it, so a person reading it held sees it too; the
@@ -2409,15 +2423,23 @@ export class QueueRepository {
     blockerQitemId: string;
     resumeTransitionId: number;
   }): string | null {
-    return this.recordWakeIntent({
-      outboxId: `${WAKE_INTENT_PREFIX}blocker-${input.resumeTransitionId}`,
-      auditPointer: input.qitemId,
-      fromSession: input.fromSession,
-      toSession: input.destinationSession,
-      identityProvenance: input.identityProvenance,
-      bareBody: autoUnparkLine(input.blockerQitemId, input.qitemId),
-      tags: [AUTO_UNPARK_WAKE_TAG, WAKE_TRIGGER_OPENRIG_TAG, `${AUTO_UNPARK_BLOCKER_TAG_PREFIX}${input.blockerQitemId}`, `queue:return:${input.blockerQitemId}`],
-    });
+    try {
+      // As with a handoff, lack of room for a wake must not undo the result or the released work.
+      // Roll back only partial staging; the existing undelivered-work recovery sees the failed nudge.
+      return this.db.transaction(() => this.recordWakeIntent({
+        outboxId: `${WAKE_INTENT_PREFIX}blocker-${input.resumeTransitionId}`,
+        auditPointer: input.qitemId,
+        fromSession: input.fromSession,
+        toSession: input.destinationSession,
+        identityProvenance: input.identityProvenance,
+        bareBody: autoUnparkLine(input.blockerQitemId, input.qitemId),
+        tags: [AUTO_UNPARK_WAKE_TAG, WAKE_TRIGGER_OPENRIG_TAG, `${AUTO_UNPARK_BLOCKER_TAG_PREFIX}${input.blockerQitemId}`, `queue:return:${input.blockerQitemId}`],
+      }))();
+    } catch (err) {
+      if ((err as { code?: string }).code !== "retained_quota_full") throw err;
+      this.recordNudgeAttempt(input.qitemId, `${WAKE_NOT_RETAINED}${(err as Error).message}`);
+      return null;
+    }
   }
 
   get hasWakeIntentStore(): boolean {
@@ -3679,7 +3701,7 @@ export class QueueRepository {
       const genUuid = sourceSession
         ? (this.resolveOccupantGeneration?.(sourceSession) ?? undefined)
         : undefined;
-      text = wrapPaneEnvelope(sourceSession, destinationSession, bareBody, { stampISO, genUuid, replyToQitem: qitemId, ...this.senderReach(sourceSession) });
+      text = wrapPaneEnvelope(sourceSession, destinationSession, bareBody, { stampISO, genUuid, replyToQitem: qitemId, networkRequester: this.networkRequesterFor(qitemId), ...this.senderReach(sourceSession) });
     }
     const deliveryId = `guard-nudge-${qitemId}-${createHash("sha256").update(JSON.stringify([sourceSession, destinationSession, bodyOverride ?? null])).digest("hex")}`;
     const held = !committedOutboxIds ? this.outbox?.getById(deliveryId) : null;
@@ -6692,11 +6714,18 @@ export class QueueRepository {
     ts: string;
   }): PersistedEvent[] {
     const dependentEvents: PersistedEvent[] = [];
+    // Only a recorded network request resolves this generated local gate. Closing a caller id such as
+    // fold:custom must not resolve a literal fold gate with that spelling. Keep the ordinary close transaction
+    // and its wake staging: a disconnected binding or unavailable hub cannot strand a known local cancel.
+    const networkRequest = (typedGateBlockerPrefix(input.qitemId) || input.qitemId.includes("@")) && detectTable(this.db, "network_requests")
+      ? this.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ?").get(input.qitemId) as { hub_qitem_id: string } | undefined
+      : undefined;
+    const dependency = networkRequest ? networkContinuationBlocker(input.qitemId, networkRequest.hub_qitem_id, id => this.isPersonAddress(id)) : input.qitemId;
     const blockedRows = this.db
       .prepare("SELECT qitem_id, destination_session FROM queue_items WHERE blocked_on = ? AND state = 'blocked'")
-      .all(input.qitemId) as Array<{ qitem_id: string; destination_session: string }>;
+      .all(dependency) as Array<{ qitem_id: string; destination_session: string }>;
     // Typed gates and people own their own resolution even when a custom row ID collides.
-    if (blockedRows.length === 0 || isTypedGateBlocker(input.qitemId) || this.isPersonAddress(input.qitemId)) return dependentEvents;
+    if (blockedRows.length === 0 || (dependency === input.qitemId && (isTypedGateBlocker(dependency) || this.isPersonAddress(dependency)))) return dependentEvents;
     for (const r of blockedRows) {
       const closed = this.getById(input.qitemId);
       const successors = input.terminalState === "handed-off" ? this.db.prepare(
@@ -10196,6 +10225,8 @@ export class QueueRepository {
   }
 
   private rowToItem(row: QueueItemRow, includeWaiting = true, listed?: ListedLedger): QueueItem {
+    const tags: string[] | null = row.tags ? JSON.parse(row.tags) : null;
+    const requester = row.source_session === OPENRIG_SENDER ? networkRequester(tags) : undefined;
     // S04 — derive the pickup receipt at the ONE shared projection point (list/show/overdue
     // all flow through here), so the park-vs-strand question is answered by the row face.
     const meaningful = meaningfulFor(this.db, row.qitem_id, listed?.reads);
@@ -10228,11 +10259,12 @@ export class QueueRepository {
       tsCreated: row.ts_created,
       tsUpdated: row.ts_updated,
       sourceSession: row.source_session,
+      ...(requester ? { networkRequester: requester } : {}),
       destinationSession: row.destination_session,
       state: row.state as QueueState,
       priority: row.priority as QueuePriority,
       tier: row.tier,
-      tags: row.tags ? (JSON.parse(row.tags) as string[]) : null,
+      tags,
       blockedOn: row.blocked_on,
       handedOffTo: row.handed_off_to,
       handedOffFrom: row.handed_off_from,

@@ -22,6 +22,13 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
     expect(out).toContain('↩ Reply: rig send driver-3@my-rig "..."');
   });
 
+  it("shows the hub requester without replacing local provenance or changing the body", () => {
+    const out = wrapPaneEnvelope("daemon@kernel", "worker@rig", "Check your queue.", { networkRequester: "alice@network\r\ncontinued" });
+    expect(out).toContain("From: daemon@kernel\n");
+    expect(out).toContain("Requester: alice@network  continued (via network hub)\n");
+    expect(out.split("\n---\n")[1]).toBe("Check your queue.");
+  });
+
   it.each([false, true, undefined])("routes an issued conversation's reply through its queue (reachable=%s)", (senderReachable) => {
     const sender = "conversation-0123456789ab@kernel";
     const body = "Question from the person's conversation.";
