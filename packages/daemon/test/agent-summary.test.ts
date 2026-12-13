@@ -35,10 +35,10 @@ function agentYaml(opts: { summary?: string; description?: string; profileSummar
   ].join("\n");
 }
 
-function rigSpec(name: string): Record<string, unknown> {
+function rigSpec(name: string, label?: string): Record<string, unknown> {
   return {
     version: "0.2", name,
-    pods: [{ id: "dev", label: "Dev", members: [{ id: "builder", agent_ref: "local:agents/builder", profile: "default", runtime: "claude-code", cwd: "." }], edges: [] }],
+    pods: [{ id: "dev", label: "Dev", members: [{ id: "builder", ...(label !== undefined ? { label } : {}), agent_ref: "local:agents/builder", profile: "default", runtime: "claude-code", cwd: "." }], edges: [] }],
     edges: [],
   };
 }
@@ -66,14 +66,14 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(yaml: string) {
+function fixture(yaml: string, opts: { label?: string } = {}) {
   const files: Record<string, string> = { [AGENT]: yaml };
   const fsOps = {
     readFile: (p: string) => { if (p in files) return files[p]!; throw new Error(`Not found: ${p}`); },
     exists: (p: string) => p in files,
   };
   const setup = createTestApp(db, { adapters: { "claude-code": readyAdapter() }, podInstantiatorFsOps: fsOps });
-  const spec = rigSpec("summary-rig");
+  const spec = rigSpec("summary-rig", opts.label);
   const materialize = async () => {
     const outcome = await setup.podInstantiator.materializeStructured(spec, ROOT);
     if (!outcome.ok) throw new Error(`materialize failed: ${JSON.stringify(outcome)}`);
@@ -111,7 +111,23 @@ function fixture(yaml: string) {
     expect(fromDetail["agentSummary"]).toEqual(fromList["agentSummary"]);
     return fromList["agentSummary"] as string | null;
   };
-  return { files, materialize, launch, relaunch, seen };
+  // The member's readable name (label), as the list and the detail give it; they must agree.
+  const seenLabel = async (rigId: string): Promise<string | null> => {
+    const list = await (await setup.app.request(`/api/rigs/${rigId}/nodes`)).json() as Array<Record<string, unknown>>;
+    const fromList = list.find((n) => n["logicalId"] === "dev.builder")!;
+    const fromDetail = await (await setup.app.request(`/api/rigs/${rigId}/nodes/${encodeURIComponent("dev.builder")}`)).json() as Record<string, unknown>;
+    expect(fromList).toHaveProperty("label");
+    expect(fromDetail["label"]).toEqual(fromList["label"]);
+    return fromList["label"] as string | null;
+  };
+  // rig up from the spec (instantiate: its own node creation, separate from materialize's).
+  const up = async () => {
+    const outcome = await setup.podInstantiator.instantiate(JSON.stringify(spec), ROOT);
+    expect(outcome.ok, JSON.stringify(outcome)).toBe(true);
+    const rig = setup.rigRepo.listRigs().find((r) => r.name === "summary-rig")!;
+    return { rigId: rig.id };
+  };
+  return { files, materialize, launch, relaunch, seen, seenLabel, up };
 }
 
 describe("agentSummary: what each agent is for, on the node list and detail", () => {
@@ -193,5 +209,35 @@ describe("agentSummary for older nodes", () => {
       expect(getNodeInventory(older, rig.id)[0]!.agentSummary).toBeNull();
       expect(getNodeDetail(older, rig.id, "dev.builder")!.agentSummary).toBeNull();
     } finally { older.close(); }
+  });
+});
+
+// The member's readable name: a rig spec member's `label:` (for example "Chief of staff"), stored on the node when it's created.
+describe("label: the member's readable name, on the node list and detail", () => {
+  it("a member's label is on the list and the detail as written", async () => {
+    const f = fixture(agentYaml({ summary: "Keeps the team's work moving" }), { label: "Chief of staff" });
+    const seat = await f.materialize();
+    expect(await f.seenLabel(seat.rigId)).toBe("Chief of staff");
+  });
+
+  it("a member without a label reads null", async () => {
+    const f = fixture(agentYaml());
+    const seat = await f.materialize();
+    expect(await f.seenLabel(seat.rigId)).toBeNull();
+  });
+
+  it("rig up from the spec stores it too", async () => {
+    const f = fixture(agentYaml(), { label: "Organizer" });
+    const rig = await f.up();
+    expect(await f.seenLabel(rig.rigId)).toBe("Organizer");
+  });
+
+  it("a launch and a fresh relaunch keep it", async () => {
+    const f = fixture(agentYaml(), { label: "Chief of staff" });
+    const seat = await f.materialize();
+    await f.launch(seat);
+    expect(await f.seenLabel(seat.rigId)).toBe("Chief of staff");
+    await f.relaunch(seat);
+    expect(await f.seenLabel(seat.rigId)).toBe("Chief of staff");
   });
 });

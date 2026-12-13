@@ -427,11 +427,11 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     uses:
       skills: []
 `);
-    db.prepare("UPDATE nodes SET cwd = ?, agent_ref = ?, profile = 'default', resolved_spec_name = 'impl', resolved_spec_hash = 'old-hash', agent_summary = ? WHERE id = ?")
+    db.prepare("UPDATE nodes SET cwd = ?, agent_ref = ?, profile = 'default', resolved_spec_name = 'impl', resolved_spec_hash = 'old-hash', agent_summary = ?, label = 'Chief of staff' WHERE id = ?")
       .run(project, `path:${agentDir}`, stored, nodeId);
     db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'codex')").run(nodeId);
   };
-  const summaryRow = () => db.prepare("SELECT agent_summary AS summary, resolved_spec_hash AS hash FROM nodes WHERE id = ?").get(nodeId) as { summary: string | null; hash: string | null };
+  const summaryRow = () => db.prepare("SELECT agent_summary AS summary, resolved_spec_hash AS hash, label FROM nodes WHERE id = ?").get(nodeId) as { summary: string | null; hash: string | null; label: string | null };
 
   it.each([
     { name: "a runtime switch replaces the seat's summary", runtime: "claude-code", account: false, spec: "New purpose", stored: "Old purpose", expected: "New purpose" },
@@ -448,6 +448,8 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     const row = summaryRow();
     expect(row.summary).toBe(expected);
     expect(row.hash).not.toBe("old-hash");
+    // The member's readable name isn't the spec's: the switch keeps it.
+    expect(row.label).toBe("Chief of staff");
   });
 
   it("a switch that doesn't commit leaves the seat's summary and the spec's hash as they were", async () => {
@@ -455,7 +457,7 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
     const result = await service().setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome, confirmTimeoutMs: 1000 });
     expect(result).toMatchObject({ ok: false, committed: false });
-    expect(summaryRow()).toEqual({ summary: "Old purpose", hash: "old-hash" });
+    expect(summaryRow()).toEqual({ summary: "Old purpose", hash: "old-hash", label: "Chief of staff" });
   });
 
   it.each(["pi", "codex", "claude-code"])("switches %s to Pi only after confirmation and selects durable isolated state", async from => {

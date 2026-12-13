@@ -1046,6 +1046,8 @@ export interface NodeInventoryEntry {
   /** What the agent is for, in one person-facing line (its spec's summary, else its profile's); null when neither declares one
    *  or the seat predates it. */
   agentSummary: string | null;
+  /** The member's readable name, its rig spec's member `label:` (stored when the node is created); null when it has none. */
+  label: string | null;
   cwd: string | null;
   restorePolicy: string | null;
   resumeType: string | null;
