@@ -2655,7 +2655,7 @@ export class TmuxAdapter {
   }
 
   /** The launch invocation was typed into `target` and its Enter did not go (`failure`; `beforeInput` refusing it is one
-   *  such failure). Its script is removed by the caller, so the line must not stay for a later Enter to run. It is cleared
+   *  such failure). A later Enter could run the line, even if the caller tried to remove a staged script. It is cleared
    *  with C-c while `beforeInput` still allows input; when `beforeInput` refuses, it is cleared only if the pane's input
    *  still ends with exactly this invocation, and the delivery guard's own pane and input checks still apply to the key.
    *  A line that stays is reported in the returned error. */
@@ -2669,7 +2669,7 @@ export class TmuxAdapter {
       else cleared = { ok: false, code: "guard_target_changed", message: "the pane's input is no longer exactly this launch's invocation" };
     } catch (error) { cleared = classifyWriteError(error); }
     return cleared.ok ? failure : { ...failure,
-      message: `${failure.message}. The launch invocation was typed into the pane but not submitted, and it could not be cleared (${cleared.message}): it remains in the pane's input, and the script it names was removed.` };
+      message: `${failure.message}. The launch invocation was typed into the pane but not submitted, and it could not be cleared (${cleared.message}): it remains in the pane's input. Pressing Enter may run it.` };
   }
 
   /** Whether the pane's input line ends with exactly `typed`. A shell echoes a paste a moment after the terminal accepted

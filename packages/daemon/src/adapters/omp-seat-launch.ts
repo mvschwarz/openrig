@@ -322,7 +322,8 @@ export class OmpSeatLauncher {
         if (state.ready) return { ok: true, state, appliedLaunch };
       }
       const elapsed = clock() - startedAt;
-      if (elapsed >= shellGraceMs && elapsed < maxWaitMs && (lastShellRead === null || elapsed - lastShellRead >= shellReadEveryMs)) {
+      if (elapsed >= maxWaitMs) return { ok: false, reason: "timeout", message: "timed out waiting for OMP to report ready" };
+      if (elapsed >= shellGraceMs && (lastShellRead === null || elapsed - lastShellRead >= shellReadEveryMs)) {
         lastShellRead = elapsed;
         // Only two successful observations of the shell count. A reading that failed, or that didn't finish in the time
         // left, confirms nothing.
@@ -338,8 +339,8 @@ export class OmpSeatLauncher {
         }
       }
       const left = maxWaitMs - (clock() - startedAt);
-      if (left <= 0) return { ok: false, reason: "timeout", message: "timed out waiting for OMP to report ready" };
-      await this.sleep(Math.min(pollMs, left));
+      // A process read can consume the remaining budget. Check the sidecar once more before timing out.
+      if (left > 0) await this.sleep(Math.min(pollMs, left));
     }
   }
 

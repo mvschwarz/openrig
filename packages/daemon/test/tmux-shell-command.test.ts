@@ -297,6 +297,19 @@ describe("shell launch transport", () => {
       expect(f.files.size).toBe(0);
     });
 
+    it.each([true, false])("warns about a remaining command without claiming removal (inline: %s)", async (inline) => {
+      const f = fixture("'C-c'", undefined, typed => `$ ${inline ? "inert launch" : typed}\n`);
+      if (!inline) vi.mocked(f.fileOps.unlink).mockImplementation(async path => {
+        if (path === f.scriptPath) throw new Error("busy");
+        f.files.delete(path);
+      });
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste(), { stageIfLong: inline });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane's input") });
+      expect(result).not.toMatchObject({ message: expect.stringContaining("was removed") });
+      expect(result).toMatchObject({ message: expect.stringContaining("Pressing Enter may run it") });
+      expect(f.files.has(f.scriptPath)).toBe(!inline);
+    });
+
     it("clears an invocation the pane wrapped over two lines", async () => {
       const f = fixture(undefined, undefined, typed => `$ ${typed.slice(0, 20)}\n${typed.slice(20)}\n`);
       await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());

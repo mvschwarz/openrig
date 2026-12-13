@@ -111,6 +111,21 @@ describe("OMP launches natively", () => {
       expect(slow.time.monotonicMs()).toBeLessThan(20_000 + 6_000);
     });
 
+    it("accepts readiness reported during the final process read", async () => {
+      const files: Record<string, string> = {};
+      const { launcher, setPaneCommand, listProcesses, time } = fakeSeat(files, () => null);
+      setPaneCommand("pwsh.exe");
+      listProcesses.mockResolvedValueOnce([]).mockImplementation(async () => {
+        time.spend(20_000 - time.monotonicMs());
+        files[paths.statePath] = JSON.stringify({
+          ready: true, launchId: "attempt-1", pid: 102, sessionFile: currentFile, auth: "ok", updatedAt: "2026-11-11T00:00:00Z",
+        });
+        return [wrapper];
+      });
+      expect(await launcher.launch({ sessionName: seat, cwd: "/work", model: "anthropic/claude-example" })).toMatchObject({ ok: true });
+      expect(time.monotonicMs()).toBe(20_000);
+    });
+
     it("stops a process read that is still running when the limit is reached", async () => {
       vi.useFakeTimers();
       try {
