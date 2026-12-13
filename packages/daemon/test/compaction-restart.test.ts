@@ -309,6 +309,17 @@ it('#4839: a restart after the restore audit keeps the post-restore cooldown: a 
  expect(prepPrompts(f)).toHaveLength(2);
 });
 
+it('#4839: a string doneAt cannot extend the cooldown after restart',async()=>{
+ const f=fixture();const first=await compactedBy(f);
+ const path=recordFile(first);
+ for(let i=0;i<3;i++)await staleTick(first);
+ const record=JSON.parse(readFileSync(path,'utf8'));
+ expect(typeof record.doneAt).toBe('number');
+ writeFileSync(path,JSON.stringify({...record,doneAt:String(record.doneAt)}));
+ expect(await f.daemon().maybeAutoCompact(high)).toEqual({triggered:true});
+ expect(prepPrompts(f)).toHaveLength(2);
+});
+
 it("a record in a shape this daemon doesn't write is ignored, so it can't hold up the seat's compaction",async()=>{
  const f=fixture();const first=f.daemon();await first.maybeAutoCompact(high);
  const record=recordFile(first);
