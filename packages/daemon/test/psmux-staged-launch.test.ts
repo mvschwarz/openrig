@@ -30,7 +30,7 @@ describe("PsmuxAdapter staged launch", () => {
   describe("when the caller's check refuses the Enter after the invocation was pasted", () => {
     // `screen` is what the pane shows once the invocation is typed; `failKey` makes that key's send fail; `refuses` is
     // whether the caller's check refuses the Enter.
-    const attempt = async (screen: (typed: string) => string, failKey?: string, refuses = true, duringLookup?: () => void) => {
+    const attempt = async (screen: (typed: string) => string, failKey?: string, refuses = true, duringLookup?: () => void, baseline = "PS C:\\work>") => {
       dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));
       const names: string[] = [];
       const pasted: string[] = [];
@@ -42,7 +42,7 @@ describe("PsmuxAdapter staged launch", () => {
       }, async argv => {
         if (argv.includes("#{pane_current_command}")) return "pwsh\n";
         // psmux omits the empty prompt's trailing space, but the cursor includes it.
-        if (argv.includes("capture-pane")) return pasted.length ? screen(pasted[0]!) : "PS C:\\work>\n";
+        if (argv.includes("capture-pane")) return pasted.length ? screen(pasted[0]!) : baseline + "\n";
         if (argv.some(arg => arg.includes("#{cursor_x}"))) return "12|0|80|24\n";
         if (argv.includes("send-keys")) {
           keys.push(argv.at(-1)!);
@@ -64,6 +64,19 @@ describe("PsmuxAdapter staged launch", () => {
       });
       expect(keys).toEqual(scenario === "unchanged" ? ["C-c"] : []);
       expect(result).toMatchObject({ ok: false, message: scenario === "unchanged" ? "selection changed" : expect.stringContaining("remains in the pane") });
+    });
+
+    it.each(["PS C:\\work> mine ", "PS C:\\work> mine > "])("preserves a draft present before the paste: %s", async baseline => {
+      const { result, keys } = await attempt(typed => baseline + typed + "\n", undefined, true, undefined, baseline);
+      expect(keys).toEqual([]);
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane") });
+    });
+
+    it("waits for a partial PowerShell echo before clearing the unchanged invocation", async () => {
+      let reads = 0;
+      const { keys } = await attempt(typed => "PS C:\\work> " + (++reads === 1 ? "&" : typed) + "\n");
+      expect(keys).toEqual(["C-c"]);
+      expect(reads).toBe(2);
     });
 
     it("clears the typed invocation while the pane's input is still exactly it", async () => {

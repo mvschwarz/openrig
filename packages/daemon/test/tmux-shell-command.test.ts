@@ -8,7 +8,7 @@ import { shellQuote } from "../src/adapters/shell-quote.js";
 import { TmuxAdapter, defaultTmuxFileOps, type TmuxFileOps } from "../src/adapters/tmux.js";
 
 /** Capture staged scripts and tmux requests without writing into a live pane. */
-function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh", screen?: (typed: string) => string) {
+function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh", screen?: (typed: string) => string, baseline = "$ ") {
   const files = new Map<string, string>();
   let names = 0;
   const fileOps: TmuxFileOps = {
@@ -24,7 +24,7 @@ function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh", screen?:
     if (command.includes("#{pane_current_command}")) return "bash";
     if (command.includes("capture-pane")) {
       const typed = vi.mocked(fileOps.writeFile).mock.calls.at(-1)?.[1];
-      if (!typed || typed.startsWith("/bin/rm ")) return "$ \n";
+      if (!typed || typed.startsWith("/bin/rm ")) return baseline + "\n";
       return screen?.(typed) ?? `$ ${typed}\n`;
     }
     return "";
@@ -301,6 +301,13 @@ describe("shell launch transport", () => {
       const result = await f.adapter.sendShellCommand("pane", "inert launch", check);
       expect(withdrawn(f)).toBe(scenario === "unchanged");
       expect(result).toMatchObject({ ok: false, message: scenario === "unchanged" ? "selection changed" : expect.stringContaining("remains in the pane") });
+    });
+
+    it.each(["$ mine ", "$ mine $ ", "custom> "])("leaves an unverified pre-paste line alone: %s", async baseline => {
+      const f = fixture(undefined, undefined, typed => baseline + typed + "\n", baseline);
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(withdrawn(f)).toBe(false);
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane") });
     });
 
     it("clears the typed invocation while the pane's input is still exactly it", async () => {

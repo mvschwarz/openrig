@@ -2656,11 +2656,15 @@ export class TmuxAdapter {
     }
   }
 
-  /** Record the prompt before pasting, so a person's prefix edit cannot be mistaken for part of the prompt. */
+  /** Only a known empty shell prompt can authorize withdrawal. A custom prompt or a draft already
+   *  present at paste time must not become a prefix we later clear with C-c. */
   protected async launchPrompt(pane: string): Promise<string | undefined> {
     const screen = await this.capturePaneContent(pane, 12, { joinWrappedLines: true });
     const row = screen?.split(/\r?\n/).filter(line => line.trim()).at(-1);
-    if (!row || row.endsWith(" ")) return row;
+    if (!row) return undefined;
+    // Bare POSIX prompts, the default bash prompt, and drive-rooted PowerShell and cmd prompts.
+    if (!/^(?:[$#%]|bash-\d+\.\d+[$#]|(?:PS )?[A-Za-z]:\\[^<>]*>) ?$/.test(row)) return undefined;
+    if (row.endsWith(" ")) return row;
     // psmux drops the trailing prompt space on an empty line. Restore it only when the cursor confirms it.
     const cursor = await this.getPaneCursorPosition(pane);
     return cursor?.x === stringWidth(row) + 1 ? row + " " : row;
@@ -2687,16 +2691,19 @@ export class TmuxAdapter {
 
   /** Allow a delayed echo at the original prompt. Never discard a prefix on the first row of a wrapped command. */
   private async paneInputIs(target: string, prompt: string, typed: string): Promise<boolean> {
+    const expected = prompt + typed;
     for (let waited = 0; ; waited += 100) {
       const pane = await this.capturePaneContent(target, 12, { joinWrappedLines: true });
       if (!pane) return false;
       const rows = pane.split(/\r?\n/);
       let line = rows.pop() ?? "";
       while (!line && rows.length) line = rows.pop()!;
-      if (line !== prompt && line !== prompt.trimEnd()) {
-        while (line.length < prompt.length + typed.length && rows.length) line = rows.pop()! + line;
-        return line === prompt + typed;
+      while (!line.startsWith(prompt) && line !== prompt.trimEnd() && line.length < expected.length && rows.length) {
+        line = rows.pop()! + line;
       }
+      if (line === expected) return true;
+      // PowerShell can echo just the leading "&" first. Wait only for a prefix of our own line.
+      if (!expected.startsWith(line)) return false;
       if (waited >= 1_000) return false;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
