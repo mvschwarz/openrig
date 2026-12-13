@@ -37,7 +37,7 @@ export interface RuntimeSwitchMaterials {
   /** Source-runtime settings the switch clears instead of mapping. */
   dropped: Array<{ setting: string; value: string }>;
   /** The seat's own agent spec, re-resolved for the target; null for a seat launched without one. */
-  resolvedSpec: { name: string; version: string; hash: string; restorePolicy: string } | null;
+  resolvedSpec: { name: string; version: string; hash: string; restorePolicy: string; agentSummary: string | null } | null;
   plan: ProjectionPlan;
   files: ResolvedStartupFile[];
   actions: StartupAction[];
@@ -113,7 +113,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     // The node holds a resolved value, not a member override: keep the narrower policy without rejecting a newly narrowed spec.
     const restorePolicy = node.restorePolicy && (RESTORE_POLICY_LEVEL[node.restorePolicy] ?? -1) > (RESTORE_POLICY_LEVEL[config.restorePolicy] ?? 0)
       ? node.restorePolicy : config.restorePolicy;
-    resolvedSpec = { name: config.resolvedSpecName, version: config.resolvedSpecVersion, hash: config.resolvedSpecHash, restorePolicy };
+    resolvedSpec = { name: config.resolvedSpecName, version: config.resolvedSpecVersion, hash: config.resolvedSpecHash, restorePolicy, agentSummary: config.agentSummary };
     const declared = specSettingsForRuntime(source.resolved.spec, member.profile, runtime);
     specModel = declared.model;
     specEffort = declared.effort;
