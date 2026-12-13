@@ -2423,15 +2423,23 @@ export class QueueRepository {
     blockerQitemId: string;
     resumeTransitionId: number;
   }): string | null {
-    return this.recordWakeIntent({
-      outboxId: `${WAKE_INTENT_PREFIX}blocker-${input.resumeTransitionId}`,
-      auditPointer: input.qitemId,
-      fromSession: input.fromSession,
-      toSession: input.destinationSession,
-      identityProvenance: input.identityProvenance,
-      bareBody: autoUnparkLine(input.blockerQitemId, input.qitemId),
-      tags: [AUTO_UNPARK_WAKE_TAG, WAKE_TRIGGER_OPENRIG_TAG, `${AUTO_UNPARK_BLOCKER_TAG_PREFIX}${input.blockerQitemId}`, `queue:return:${input.blockerQitemId}`],
-    });
+    try {
+      // As with a handoff, lack of room for a wake must not undo the result or the released work.
+      // Roll back only partial staging; the existing undelivered-work recovery sees the failed nudge.
+      return this.db.transaction(() => this.recordWakeIntent({
+        outboxId: `${WAKE_INTENT_PREFIX}blocker-${input.resumeTransitionId}`,
+        auditPointer: input.qitemId,
+        fromSession: input.fromSession,
+        toSession: input.destinationSession,
+        identityProvenance: input.identityProvenance,
+        bareBody: autoUnparkLine(input.blockerQitemId, input.qitemId),
+        tags: [AUTO_UNPARK_WAKE_TAG, WAKE_TRIGGER_OPENRIG_TAG, `${AUTO_UNPARK_BLOCKER_TAG_PREFIX}${input.blockerQitemId}`, `queue:return:${input.blockerQitemId}`],
+      }))();
+    } catch (err) {
+      if ((err as { code?: string }).code !== "retained_quota_full") throw err;
+      this.recordNudgeAttempt(input.qitemId, `${WAKE_NOT_RETAINED}${(err as Error).message}`);
+      return null;
+    }
   }
 
   get hasWakeIntentStore(): boolean {

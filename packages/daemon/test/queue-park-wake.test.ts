@@ -14,7 +14,7 @@ import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history
 import { queueItemSummarySchema } from "../src/db/migrations/044_queue_item_summary.js";
 import { queueItemEvidenceRefSchema } from "../src/db/migrations/048_queue_item_evidence_ref.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository, type QueueNudgeTransport } from "../src/domain/queue-repository.js";
 import { QueueWakeRepository, USAGE_LIMIT_BLOCKER_TAG } from "../src/domain/queue-wake-repository.js";
 import { NO_TIMED_BACKSTOP, readWaitingView } from "../src/domain/queue-waiting.js";
@@ -1244,6 +1244,61 @@ describe("S03 R25 — a park records its wake on the append-only transition", ()
     expect((db.prepare("SELECT COUNT(*) AS n FROM watchdog_jobs").get() as { n: number }).n).toBe(before);
     expect(repo.getById(row.qitemId)?.state).toBe("pending");
     expect(wakes(row.qitemId)).toEqual([]);
+  });
+
+  it("a full held-message quota preserves ordinary blocker completion and exposes its missing wake", async () => {
+    const blocker = await item("gate@rig"), row = await item();
+    repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked",
+      blockedOn: blocker.qitemId, wakeAfterSeconds: 60, transitionNote: "wait for the result" });
+    const outbox = new OutboxHandler(db);
+    repo.attachOutbox(outbox);
+    const target = { nodeId: "held-node", session: "worker@rig", occupant: "gen-1", pane: null };
+    for (let i = 0; i < HELD_QUOTA_COUNT; i++) outbox.retain({
+      outboxId: "full-" + i, senderSession: "sender-" + i + "@rig",
+      destinationSession: "worker@rig", body: "Earlier message " + i,
+    }, target);
+    const write = vi.fn(async () => ({ ok: true, verified: true }));
+    repo.attachTransport({ retentionTarget: () => target, send: write });
+    const received: PersistedEvent[] = [];
+    bus.subscribe(event => received.push(event));
+    repo.update({ qitemId: blocker.qitemId, actorSession: "gate@rig", state: "done",
+      closureReason: "no-follow-on", resolution: "Result stands" });
+    expect(repo.getById(blocker.qitemId)).toMatchObject({ state: "done", resolution: "Result stands" });
+    expect(repo.getById(row.qitemId)).toMatchObject({ state: "pending", blockedOn: null,
+      lastNudgeResult: expect.stringMatching(/^failed:wake not retained:/) });
+    expect(repo.findUndelivered({ qitemId: row.qitemId })).toHaveLength(1);
+    expect(repo.getParkWakeStatus(row.qitemId)?.live).toBe(false);
+    expect(new Set(received.filter(e => e.type === "queue.updated").map(e => e.qitemId)))
+      .toEqual(new Set([row.qitemId, blocker.qitemId]));
+    expect(db.prepare("SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ?").all(row.qitemId)).toEqual([]);
+    expect(write).not.toHaveBeenCalled();
+    expect(outbox.heldCount(target.nodeId)).toBe(HELD_QUOTA_COUNT);
+    // The usual staging/retry path still obeys retention, even after capacity becomes available.
+    outbox.retire("full-0", "worker@rig", "Read this held message");
+    repo.stageHandoffWake(row.qitemId, "gate@rig", "worker@rig", null, true, "openrig");
+    await repo.deliverWakeForSuccessor(row.qitemId, "worker@rig", true, "gate@rig");
+    expect(write).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT delivery_state, delivered_at FROM outbox_entries WHERE audit_pointer = ?")
+      .get(row.qitemId)).toMatchObject({ delivery_state: "retained", delivered_at: null });
+  });
+
+  it("a non-quota staging failure still rolls back ordinary blocker completion and its partial intent", async () => {
+    const blocker = await item("gate@rig"), row = await item();
+    repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "blocked",
+      blockedOn: blocker.qitemId, transitionNote: "wait for the result" });
+    const outbox = new OutboxHandler(db);
+    repo.attachOutbox(outbox);
+    repo.attachTransport({ retentionTarget: () => ({ nodeId: "held-node", session: "worker@rig", occupant: "gen-1", pane: null }),
+      send: async () => ({ ok: true, verified: true }) });
+    vi.spyOn(outbox, "retain").mockImplementation(input => {
+      outbox.record(input);
+      throw Object.assign(new Error("storage unavailable"), { code: "storage_failure" });
+    });
+    expect(() => repo.update({ qitemId: blocker.qitemId, actorSession: "gate@rig", state: "done",
+      closureReason: "no-follow-on" })).toThrow("storage unavailable");
+    expect(repo.getById(blocker.qitemId)?.state).toBe("pending");
+    expect(repo.getById(row.qitemId)).toMatchObject({ state: "blocked", blockedOn: blocker.qitemId });
+    expect(db.prepare("SELECT outbox_id FROM outbox_entries WHERE audit_pointer = ?").all(row.qitemId)).toEqual([]);
   });
 
   it("auto-unpark publishes the dependent event and records the real post-commit delivery outcome", async () => {

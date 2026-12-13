@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
-import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { NetworkBindingStore, networkCredentialFile } from "../src/domain/network/network-bindings.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -2134,6 +2134,56 @@ describe("network connector", () => {
         expect(repo.getById(waiting.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
         expect(repo.getById(waiting.qitemId)?.lastNudgeResult).toMatch(/^failed:wake not retained:/);
         expect(hub.creates).toBe(1);
+      });
+
+      it.each([
+        ["held", "answer"], ["draft-aware", "answer"],
+        ["held", "remote-cancel"], ["draft-aware", "remote-cancel"],
+        ["held", "local-cancel"], ["draft-aware", "local-cancel"],
+      ] as const)("a full held-message quota keeps a confirmed %s %s and its continuation", async (guard, close) => {
+        const b = bind(), id = "quota-" + guard + "-" + close;
+        const sent = await send(b.id, id);
+        const waiting = continuations(id)[0];
+        const outbox = new OutboxHandler(db);
+        repo.attachOutbox(outbox);
+        const target = { nodeId: b.nodeId, session: b.localSession, occupant: "gen-1", pane: null };
+        // Real capacity, with distinct senders: no same-sender coalescing can make room.
+        for (let i = 0; i < HELD_QUOTA_COUNT; i++) outbox.retain({
+          outboxId: "full-" + i, senderSession: "sender-" + i + "@lab",
+          destinationSession: b.localSession, body: "Previously held message " + i,
+        }, target);
+        const write = vi.fn(async () => ({ ok: true, verified: true }));
+        repo.attachTransport({
+          ...(guard === "held" ? { retentionTarget: () => target } : { draftAwareTarget: () => target }),
+          send: write,
+        });
+        expect(outbox.heldCount(b.nodeId)).toBe(HELD_QUOTA_COUNT);
+        if (close === "local-cancel") {
+          repo.update({ qitemId: id, actorSession: b.localSession, state: "done",
+            closureReason: "canceled", resolution: "No longer needed" });
+        } else {
+          answer(sent.hubQitemId, close === "answer"
+            ? { state: "done", closureReason: "no-follow-on", resolution: "Confirmed answer" }
+            : { state: "canceled", closureReason: "canceled", resolution: "Peer declined" });
+          await pass(b.id);
+        }
+        expect(repo.getById(id)).toMatchObject({ state: "done",
+          closureReason: close === "answer" ? "no-follow-on" : "canceled",
+          resolution: close === "answer" ? "Confirmed answer" : close === "local-cancel" ? "No longer needed" : "Peer declined" });
+        expect(repo.getById(waiting.qitemId)).toMatchObject({ state: "pending", blockedOn: null,
+          lastNudgeResult: expect.stringMatching(/^failed:wake not retained:/) });
+        expect(repo.findUndelivered({ qitemId: waiting.qitemId })).toHaveLength(1);
+        expect(wakes(waiting.qitemId)).toBe(0);
+        expect(write).not.toHaveBeenCalled();
+        expect(outbox.heldCount(b.nodeId)).toBe(HELD_QUOTA_COUNT);
+        // Reconciliation and same-id retry cannot lose the result or invent another continuation/wake.
+        await pass(b.id);
+        await send(b.id, id);
+        expect(continuations(id)).toHaveLength(1);
+        expect(repo.getById(waiting.qitemId)?.state).toBe("pending");
+        expect(wakes(waiting.qitemId)).toBe(0);
+        expect(hub.creates).toBe(1);
+        if (close !== "local-cancel") expect(outcome(id)).toEqual({ outcome: close === "answer" ? "done" : "canceled" });
       });
 
       it.each(["revoked", "disconnected", "unreadable-handoff"] as const)("keeps the continuation blocked when the outcome is %s", async mode => {
