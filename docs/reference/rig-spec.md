@@ -1148,9 +1148,8 @@ to set or clear) and what is `unknown`.
   go ahead.
 
 **Applying a saved permission mode.** A Claude mode saved with `rig seat set-permissions <seat> --mode <mode>`
-applies at the next managed launch, including a restore that resumes the conversation. This in-place restart
-reuses the launch-time permission selection, even with `--restart-anyway`; mode changes made inside Claude
-(for example with Shift+Tab) are not carried over. For a stopped seat, `rig launch <rig> <node> --plan` previews
+applies at the next managed launch, including a restore that resumes the conversation. An in-place restart uses the launch-time
+arguments, even with `--restart-anyway`: permission flags apply again; with none, Claude’s own resume decides the mode. For a stopped seat, `rig launch <rig> <node> --plan` previews
 restore selection without changes (requires a snapshot). Read its selected snapshot ID and effects on other seats,
 then run `rig launch <rig> <node> --snapshot-id <id>` to use that snapshot. The explicit ID is required for a
 non-pod seat: without it, `rig launch <rig> <node>` starts a new session. A running seat is left unchanged.

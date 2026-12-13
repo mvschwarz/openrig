@@ -535,7 +535,7 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
   it("names a saved permission selection that differs from the launch-time mode, and doesn't apply it", async () => {
     // The seat's saved selection is its rig's default posture, which launches in acceptEdits; the running Claude is on auto.
     const plan = await world().service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
-    expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; restart reuses the launch-time permission selection (auto). Mode changes made inside Claude are not carried over. The saved mode applies on the next managed launch, including a restore that resumes this conversation. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan."]);
+    expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; restart uses the launch-time arguments: permission flags apply again; with none, Claude's own resume decides the mode. The saved mode applies on the next managed launch, including a restore that resumes this conversation. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan."]);
     const same = await world({ runningOptions: ["--model", "opus", "--permission-mode", "acceptEdits"] }).service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(same).toMatchObject({ savedNotApplied: [] });
   });
