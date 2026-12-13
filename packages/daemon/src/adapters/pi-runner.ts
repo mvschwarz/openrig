@@ -3024,14 +3024,16 @@ export function resolveWindowsPiCommand(
   cwd: string,
 ): { ok: true; path: string; prefix: string[] } | { ok: false; error: string } {
   const searchPath = readPlatformEnv(env, "PATH", "win32") ?? "";
+  const words = [name];
   let selected: string[];
   try {
-    selected = resolveWindowsCommand([name], searchPath, readPlatformEnv(env, "PATHEXT", "win32"), cwd);
+    selected = resolveWindowsCommand(words, searchPath, readPlatformEnv(env, "PATHEXT", "win32"), cwd);
   } catch (err) {
     return { ok: false, error: `could not resolve ${name}: ${(err as Error).message}` };
   }
+  // A miss returns the original array. A hit can preserve the spelling of an absolute executable.
+  if (selected === words) return { ok: false, error: `'${name}' was not found on PATH (${searchPath})` };
   const [file, ...prefix] = selected;
-  if (file === name) return { ok: false, error: `'${name}' was not found on PATH (${searchPath})` };
   return { ok: true, path: file!, prefix };
 }
 

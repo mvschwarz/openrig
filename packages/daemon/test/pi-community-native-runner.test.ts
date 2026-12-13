@@ -12,6 +12,20 @@ vi.mock("node:child_process", async (importOriginal) => ({
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); spawned.calls.length = 0; for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
+it.runIf(process.platform === "win32")("starts Pi with an explicit canonical absolute .exe command", async () => {
+  const { main } = await import("../src/adapters/pi-runner.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-absolute-")); roots.push(root);
+  const command = fs.realpathSync.native(process.execPath);
+  const exitCode = process.exitCode;
+  try {
+    await expect(main(["--session-name", "seat", "--state-root", root, "--cwd", root, "--launch-id", "attempt",
+      "--runtime", "pi", "--no-approve", "--command", command])).rejects.toThrow("spawn stopped by the test");
+    expect(spawned.calls[0]?.[0]).toBe(command);
+  } finally {
+    process.exitCode = exitCode;
+  }
+});
+
 // npm installs a harness's bin as `<name>.cmd`, which spawn cannot start without a shell: the runner of a pi-rpc
 // harness resolves it to the Node and declared entry the launcher runs, as it does for Pi.
 it.runIf(process.platform === "win32")("starts a pi-rpc harness installed as an npm launcher through its Node and declared entry", async () => {
