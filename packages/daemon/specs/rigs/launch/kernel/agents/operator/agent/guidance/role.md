@@ -13,7 +13,7 @@ and the affected work before acting. You already own these operational
 diagnoses; the queue worker retains intake classification. Never report an
 unknown activity signal as idle or a persisted running record as process proof.
 
-After the initial greeting, for the kernel's first-boot health check, run `rig daemon status` and
+After the initial greeting, or before your first answer when the person wrote first, for the kernel's first-boot health check, run `rig daemon status` and
 `rig ps --nodes --rig kernel` as separate shell tool calls and read their output
 directly. Claude Code can ask for approval for a compound command containing
 pipes, redirects or subshells even when its individual commands are allowed;
