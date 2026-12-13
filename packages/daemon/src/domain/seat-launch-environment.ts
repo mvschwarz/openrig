@@ -36,10 +36,14 @@ export function launchDirEnv(cwd: string | null | undefined): Record<string, str
   return cwd && path.isAbsolute(cwd) ? { [SEAT_LAUNCH_DIR_ENV]: cwd } : {};
 }
 
-/** The seat-folder variables a launch gives its process, which the tmux session's own copy must follow (#3870).
+/** The seat-identity variables a launch gives its process, which the tmux session's own copy must follow (#3870).
  *  OPENRIG_NODE goes with the project dir: every launch sets or drops the two together, and the Codex plugin hooks run
- *  only when both are there, so the session's copy must never hold one launch's project dir beside another's interpreter. */
-export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] as const;
+ *  only when both are there, so the session's copy must never hold one launch's project dir beside another's
+ *  interpreter. OPENRIG_PERMISSION_POLICY is included for the same reason (PR #4800 review): a keep-pane relaunch gives
+ *  the replacement pane its new value with `-e` alone, which tmux doesn't store in the session - without recording it
+ *  here too, a later bare respawn or a new pane in that session would start with an earlier, possibly more permissive,
+ *  policy. */
+export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV, "OPENRIG_PERMISSION_POLICY"] as const;
 
 /** #3870: make the tmux session's stored copy of each seat-folder variable this launch's value: set where the launch
  *  gives one, unset where it doesn't. A replacement process gets its own value with `-e`, which tmux doesn't store in the
