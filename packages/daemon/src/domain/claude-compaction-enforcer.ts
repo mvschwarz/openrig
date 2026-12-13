@@ -1596,7 +1596,8 @@ export class ClaudeCompactionEnforcer {
       if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
       this.pendingPostCompactRestore.delete(input.sessionName);
       this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery("compliance_prompt", compliance));
-      this.persistStageFields(input.sessionName, { doneAt: this.now() });
+      const doneAt = this.now();
+      this.persistStageFields(input.sessionName, { doneAt });
       this.watchRestoreUptake(input.sessionName, this.records.get(input.sessionName)?.record);
       this.records.delete(input.sessionName);
       this.afterUncertainCompact.delete(input.sessionName);
@@ -1607,7 +1608,7 @@ export class ClaudeCompactionEnforcer {
       this.pendingStageGeneration.delete(input.sessionName); // GHOST-STAGE (b): stage completed → drop its gen
       this.postCompactRestoreCooldownUntil.set(
         input.sessionName,
-        Date.now() + this.postCompactRestoreCooldownMs,
+        doneAt + this.postCompactRestoreCooldownMs,
       );
       // A high sample may now finish the audit, but must not re-arm automatic compaction.
       if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
@@ -2583,6 +2584,11 @@ export class ClaudeCompactionEnforcer {
         if (record.mode === "manual" && this.lateCompactSignal.has(session)) this.setManualStage(session, "audit-sent", undefined, record.operatorInitiated);
         // Not bounded by the restart window: it sends no input, and the notice's id keeps it to one per attempt.
         this.watchRestoreUptake(session, record);
+        // The post-restore cooldown runs from the audit, as in memory: a restart must not let restore work compact again.
+        if (typeof record.doneAt === "number" && Number.isFinite(record.doneAt)) {
+          const deadline = record.doneAt + this.postCompactRestoreCooldownMs;
+          if (this.now() < deadline) this.postCompactRestoreCooldownUntil.set(session, deadline);
+        }
       }
       return;
     }
