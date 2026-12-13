@@ -5,20 +5,24 @@
 import { describe, it, expect, afterEach } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { AgentActivityStore, permissionPromptHook } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { derivePickup } from "../src/domain/queue-pickup.js";
 import { runStuckSweep, createStuckSweepStatus } from "../src/domain/queue-stuck-sweep.js";
+import { ViewProjector } from "../src/domain/view-projector.js";
+import { buildExecutionView } from "../src/domain/execution-view.js";
 
 const MIN = 60_000;
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
-function seat(runtime = "claude-code") {
-  const db = createFullTestDb(); databases.push(db);
+function seat(runtime = "claude-code", allMigrations = false) {
+  // The execution view reads queue columns the slimmer fixture leaves out (summary), so its case takes every migration.
+  const db = allMigrations ? cloneAllMigrationsTestDb() : createFullTestDb(); databases.push(db);
   const rigRepo = new RigRepository(db), sessions = new SessionRegistry(db), bus = new EventBus(db);
   const rig = rigRepo.createRig("review-team"), node = rigRepo.addNode(rig.id, "dev.review", { role: "worker", runtime });
   const name = "dev-review@review-team", session = sessions.registerSession(node.id, name);
@@ -85,6 +89,44 @@ describe("the store reads the waits the person answered", () => {
     f.hook("Stop", 2);
     expect(f.waits(8)!.waitedMs).toBe(4 * MIN);
   });
+
+  it("reads again once the seat records more: a prompt read while open, then answered", () => {
+    const f = seat();
+    f.hook("PermissionRequest", 7);
+    expect(f.waits(8)).toBeNull();
+    f.hook("PreToolUse", 2);
+    expect(f.waits(8)!.waitedMs).toBe(5 * MIN);
+  });
+});
+
+describe("an answered wait counts for as long as the claim's anchor stays put", () => {
+  const pickup = (f: ReturnType<typeof seat>, claimedMinutesAgo: number) => {
+    const anchor = new Date(f.now - claimedMinutesAgo * MIN).toISOString();
+    return derivePickup({ state: "in-progress", claimedAt: anchor, lastMeaningfulAt: anchor, lastHeartbeat: null, postClaimMotionCount: 0,
+      activity: "idle", now: new Date(f.now), thresholdMinutes: 3,
+      personWait: (sinceMs, untilMs) => f.store.endedPersonWaits({ sessionName: f.name, sinceMs, untilMs }) });
+  };
+
+  it("still counts after 200 later hooks push the prompt out of the recent records", () => {
+    const f = seat();
+    f.hook("PermissionRequest", 7);
+    f.hook("PreToolUse", 1.3);
+    expect(pickup(f, 7).state).toBe("working");
+    for (let i = 0; i < 200; i++) f.hook("PreToolUse", 1.2 - i * 0.005);
+    f.hook("Stop", 0.1);
+    expect(f.waits(7)!.waitedMs).toBe(Math.round(5.7 * MIN));
+    expect(pickup(f, 7).state).toBe("working");
+  });
+
+  it("and a seat that really stopped after those hooks is still found stalled, with the wait named", () => {
+    const f = seat();
+    f.hook("PermissionRequest", 29);
+    f.hook("PreToolUse", 23.3);
+    for (let i = 0; i < 200; i++) f.hook("PreToolUse", 23.2 - i * 0.005);
+    f.hook("Stop", 22);
+    expect(pickup(f, 30)).toMatchObject({ state: "stalled-after-claim",
+      evidence: expect.stringContaining("5 min of it waiting on the person at a permission prompt") });
+  });
 });
 
 describe("the pickup rule doesn't count the person's answered wait against the claim", () => {
@@ -98,7 +140,7 @@ describe("the pickup rule doesn't count the person's answered wait against the c
     const answeredAt = new Date(now.getTime() - 1.3 * MIN).toISOString();
     const receipt = derivePickup({ ...facts, personWait: () => ({ waitedMs: 5.7 * MIN, lastEndedAt: answeredAt }) });
     expect(receipt.state).toBe("working");
-    expect(receipt.evidence).toBe(`no meaningful queue change for 7 min; 5 min of it waiting on the person at a permission prompt, answered by ${answeredAt}, not counted`);
+    expect(receipt.evidence).toBe(`no meaningful queue change for 7 min; 5 min of it waiting on the person at a permission prompt, answered by ${answeredAt}, not counted (1 min counted)`);
   });
 
   it("a seat that really stopped after the answer is still stalled, and the evidence names the wait", () => {
@@ -135,6 +177,58 @@ describe("the pickup rule doesn't count the person's answered wait against the c
     const shell = { ...base, backgroundWork: { observedAt: claim(1) }, claimedAt: claim(70), lastMeaningfulAt: claim(70), backgroundShellGraceMinutes: 60 };
     expect(derivePickup(shell).state).toBe("stalled-after-claim");
     expect(derivePickup({ ...shell, personWait: wait })).toMatchObject({ state: "working", grace: "background-shell" });
+  });
+
+  it("names the wait where it keeps a claim working, with the wall time and the counted time each as they are", () => {
+    const answeredAt = claim(10);
+    const wait = () => ({ waitedMs: 30 * MIN, lastEndedAt: answeredAt });
+    const working = derivePickup({ ...base, activity: "working", claimedAt: claim(70), lastMeaningfulAt: claim(70), workingCeilingMinutes: 60, personWait: wait });
+    expect(working.state).toBe("working");
+    expect(working.evidence).toContain("no meaningful queue change for 70 min");
+    expect(working.evidence).toContain("30 min of it waiting on the person at a permission prompt");
+    expect(working.evidence).toContain("(40 min counted)");
+    const shell = derivePickup({ ...base, backgroundWork: { observedAt: claim(1) }, claimedAt: claim(70), lastMeaningfulAt: claim(70),
+      backgroundShellGraceMinutes: 60, personWait: wait });
+    expect(shell.evidence).toContain("no queue change for 70 min");
+    expect(shell.evidence).toContain("(40 min counted)");
+  });
+});
+
+describe("every surface that reads pickup reads the same answered wait", () => {
+  it("the queue, the pickup view and the execution view agree on a claim whose minutes were mostly the person's", async () => {
+    const f = seat("claude-code", true);
+    f.hook("PermissionRequest", 6.9);
+    f.hook("PreToolUse", 1.2);
+    const reader = (session: string, sinceMs: number, untilMs: number) => f.store.endedPersonWaits({ sessionName: session, sinceMs, untilMs });
+    const activity = () => ({ activity: "idle-at-prompt" as const, needsInput: { count: 0, reason: null }, decidedBy: "self-report",
+      changedAt: new Date(f.now).toISOString() });
+    const repo = new QueueRepository(f.db, f.bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    repo.attachActivityReader(activity as never);
+    repo.attachPersonWaitReader(reader);
+    const row = await repo.create({ sourceSession: "dev-build@review-team", destinationSession: f.name, body: "review the change", nudge: false });
+    repo.claim({ qitemId: row.qitemId, destinationSession: f.name });
+    const claimed = new Date(f.now - 7 * MIN).toISOString();
+    f.db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(claimed, claimed, row.qitemId);
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(claimed, row.qitemId);
+    const deps = { db: f.db, slicesRoot: () => null, seatActivity: { getSeatStateBySession: activity }, personWait: reader, now: () => new Date(f.now) };
+    const view = new ViewProjector(f.db, f.bus);
+    view.setExecutionDeps(deps);
+    const viaView = (view.show("pickup").rows as Array<Record<string, unknown>>).find(r => r.qitem_id === row.qitemId)?.pickup_state;
+    const execution = await buildExecutionView(deps) as unknown as { q5_park: Array<Record<string, unknown>> };
+    const viaExecution = execution.q5_park.find(r => r.qitem_id === row.qitemId)?.pickup_state;
+    expect(repo.getById(row.qitemId)!.pickup!.state).toBe("working");
+    expect({ viaView, viaExecution }).toEqual({ viaView: "working", viaExecution: "working" });
+  });
+});
+
+describe("one reading of a permission-prompt hook", () => {
+  it("is what the ladder's blocked reading, the prompt's start and the answered waits all use", () => {
+    expect(permissionPromptHook({ rawEvent: "Notification", rawSubtype: "permission_prompt" }, "claude-code")).toBe("prompt");
+    expect(permissionPromptHook({ rawEvent: "PermissionPromptConfirmed", rawSubtype: null }, "codex")).toBe("prompt");
+    expect(permissionPromptHook({ rawEvent: "PermissionRequest", rawSubtype: null }, "claude-code")).toBe("prompt");
+    expect(permissionPromptHook({ rawEvent: "PermissionRequest", rawSubtype: null }, "codex")).toBe("request");
+    expect(permissionPromptHook({ rawEvent: "PreToolUse", rawSubtype: null }, "claude-code")).toBeNull();
+    expect(permissionPromptHook({ rawEvent: "Notification", rawSubtype: "idle_prompt" }, "claude-code")).toBeNull();
   });
 });
 

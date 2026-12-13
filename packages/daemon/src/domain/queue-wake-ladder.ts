@@ -6,7 +6,7 @@ import { seatRuntimeHomeBySession } from "./seat-runtime-home.js";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
 import { quietHoldCustody } from "./quiet-hold-custody.js";
-import { latestHookState, latestHookMovedOn, latestHookPermissionPending, latestHookWaitsOnPerson } from "./agent-activity-store.js";
+import { latestHookState, latestHookMovedOn, latestHookPermissionPending, latestHookWaitsOnPerson, permissionPromptHook } from "./agent-activity-store.js";
 import { PERMISSION_REQUEST_GRACE_MS } from "./seat-activity-service.js";
 import type { AgentActivity } from "./types.js";
 import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.js";
@@ -675,6 +675,12 @@ function appendMarker(repo: QueueRepository, row: QueueItem, note: string, admit
   });
 }
 
+/** A ladder note that records a disposition (a superseded relay, a removal kept beside an owner's hold), not a delivery:
+ *  a drain defers admission to a seat, so it doesn't hold this back. */
+function appendDisposition(repo: QueueRepository, row: QueueItem, note: string): void {
+  appendMarker(repo, row, note, true);
+}
+
 interface HeldSenderNotice { sender: string; body: string; outboxId: string | null }
 
 /** #48: a held row's sender is told once per held episode, beside the recovery row to its owner, that the row is held
@@ -1336,8 +1342,7 @@ export function makePermissionPromptReader(deps: {
       const current = hook?.evidenceSource === "runtime_hook" && hook.generationProvenance === "resolved"
         && (hook.stale !== true || hook.reason === "stale_runtime_hook");
       const retainedState = current ? latestHookState(hook, runtime) : "unknown";
-      const permission = hook?.rawSubtype === "permission_prompt" || hook?.rawEvent === "PermissionPromptConfirmed"
-        || runtime === "claude-code" && hook?.rawEvent === "PermissionRequest";
+      const permission = permissionPromptHook(hook, runtime) === "prompt";
       const permissionPending = current && latestHookPermissionPending(hook, runtime);
       const checked = permissionPending ? deps.getCodexPermissionState?.(nodeId, hook!.eventAt) : null;
       // A request the oracle doesn't track (it was rebuilt after the request): its own pane read, past the request's grace,
@@ -1372,41 +1377,35 @@ function promptAlertDestination(tags: unknown): string | undefined {
   return tag?.slice(tag.startsWith("consumed-") ? "consumed-prompt-destination:".length : "prompt-destination:".length);
 }
 
-/** A prompt alert whose seat's rig is gone can never read clear: the ladder reads only live seats, so it would keep the
- *  alert pending for good ("original episode ended; prompt unknown"). `gone` names why a rig is gone (deleted, or archived
- *  with no live rig of that name left), or null while it isn't. Such an alert is retired with that removal as its own
- *  reason, never as an answer to its prompt, and the relays for its prompt are superseded. An owner's explicit hold (a
- *  blocked alert) is kept with the removal noted, as on a clear. Returns how many alerts were retired. */
-export async function retireRemovedSeatPromptAlerts(deps: Pick<WakeLadderDeps, "db" | "queueRepo" | "log">,
-  gone: (rigName: string) => "rig deleted" | "rig archived" | null): Promise<number> {
-  const rows = deps.db.prepare(`SELECT qitem_id, tags FROM queue_items WHERE state IN ('pending','in-progress','blocked')
-    AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(PROMPT_ALERT_TAG) as Array<{ qitem_id: string; tags: string }>;
-  let retired = 0;
-  for (const { qitem_id, tags } of rows) {
-    try {
-      const dest = promptAlertDestination(JSON.parse(tags));
-      const rigName = dest?.slice(dest.lastIndexOf("@") + 1);
-      const reason = dest?.includes("@") && rigName ? gone(rigName) : null;
-      if (!dest || !reason) continue;
-      const alert = deps.queueRepo.getById(qitem_id);
-      if (!alert || !["pending", "in-progress", "blocked"].includes(alert.state)) continue;
-      const why = `${dest}'s rig was ${reason === "rig deleted" ? "deleted" : "archived"}`;
-      await supersedeRelays(deps as WakeLadderDeps, qitem_id, why);
-      if (alert.state === "blocked") {
-        const note = `prompt escalation retained: ${why}; owner hold and wake retained`;
-        if (!deps.queueRepo.listTransitions(qitem_id).some(t => t.actorSession === LADDER_ACTOR && t.transitionNote === note)) {
-          appendMarker(deps.queueRepo, alert, note);
-        }
-        continue;
-      }
-      await deps.queueRepo.update({ qitemId: qitem_id, actorSession: alert.sourceSession, state: "done", closureReason: "no-follow-on",
-        transitionNote: `prompt escalation retired: ${why}; not an answer to its prompt` });
-      retired++;
-    } catch (err) {
-      (deps.log ?? console.error)(`[wake-ladder] prompt alert ${qitem_id} not retired after its rig went away: ${err instanceof Error ? err.message : String(err)}`);
-    }
+/** A prompt alert's record of its seat's rig, written when the alert is raised: an adopted session name doesn't say its
+ *  rig, and a rig's sessions go with it when it's deleted. */
+export const PROMPT_RIG_TAG = "prompt-rig:";
+
+/** The prompt-rig tag for a seat on this host, read from its latest session; none when no session has that name. */
+export function promptRigTags(db: Database.Database, dest: string): string[] {
+  const row = db.prepare(`SELECT n.rig_id AS rigId FROM sessions s JOIN nodes n ON n.id = s.node_id
+    WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(dest) as { rigId: string } | undefined;
+  return row?.rigId ? [`${PROMPT_RIG_TAG}${row.rigId}`] : [];
+}
+
+/** Why a prompt alert's seat is gone for good, or null while its prompt may still read clear. Gone: no session of that
+ *  name is running or in a rig that isn't archived, no rig of the address's name is live (one re-created, restored or
+ *  left by a rolled-back removal keeps the alert), and there's a positive record of the seat's rig going: the rig the
+ *  alert recorded when raised (PROMPT_RIG_TAG) is deleted or archived, or, for an alert raised before that record, a rig
+ *  of the address's name is there, archived. A rig this daemon has no record of is unknown, not deleted. The ladder reads
+ *  this at the moment it decides, never from an earlier snapshot. */
+export function promptSeatRemoval(db: Database.Database, dest: string, tags: readonly string[]): "rig deleted" | "rig archived" | null {
+  if (db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+    WHERE s.session_name = ? AND (r.archived_at IS NULL OR s.status = 'running') LIMIT 1`).get(dest)) return null;
+  const at = dest.lastIndexOf("@");
+  const named = at > 0 ? db.prepare("SELECT archived_at FROM rigs WHERE name = ?").all(dest.slice(at + 1)) as Array<{ archived_at: string | null }> : [];
+  if (named.some(rig => !rig.archived_at)) return null;
+  const rigId = tags.find(t => t.startsWith(PROMPT_RIG_TAG))?.slice(PROMPT_RIG_TAG.length);
+  if (rigId) {
+    const rig = db.prepare("SELECT archived_at FROM rigs WHERE id = ?").get(rigId) as { archived_at: string | null } | undefined;
+    return !rig ? "rig deleted" : rig.archived_at ? "rig archived" : null;
   }
-  return retired;
+  return named.length ? "rig archived" : null;
 }
 const LEGACY_PROMPT_RETIRED_NOTE = "prompt escalation retired: prompt cleared or original episode ended; not a delivery receipt";
 const PROMPT_RETIRED_NOTE = "prompt escalation retired: the seat's prompt read clear; not a delivery receipt";
@@ -1858,8 +1857,46 @@ async function advancePromptRefusals(
     if (!dest) continue;
     // Incomplete membership is not evidence that an episode ended.
     if (unreadableDestinations.has(dest)) continue;
+    // An alert raised before it carried its seat's rig gets that record while the seat is still here to read it.
+    let alertTags: string[] = aggregate.tags;
+    if (!alertTags.some(t => t.startsWith(PROMPT_RIG_TAG))) {
+      try {
+        const rigTags = promptRigTags(deps.db, dest);
+        if (rigTags.length) {
+          deps.db.prepare("UPDATE queue_items SET tags=? WHERE qitem_id=?").run(JSON.stringify([...alertTags, ...rigTags]), qitem_id);
+          alertTags = [...alertTags, ...rigTags];
+        }
+      } catch (err) {
+        (deps.log ?? console.error)(`[wake-ladder] prompt alert ${qitem_id}: its seat's rig not recorded: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    // A seat whose rig is gone can never read clear: the ladder reads only live seats. Its alert is retired with that
+    // removal as its reason, never as an answer to its prompt; an owner's explicit hold is kept with the removal noted, as
+    // on a clear. The removal and the alert's custody are read here and written in the same step, with nothing awaited
+    // between, so a hold, a re-created rig or a rolled-back removal recorded before this moment is what's acted on.
+    let removal: "rig deleted" | "rig archived" | null = null;
+    try {
+      removal = promptSeatRemoval(deps.db, dest, alertTags);
+      if (removal) {
+        const why = `${dest}'s rig was ${removal === "rig deleted" ? "deleted" : "archived"}`;
+        if (aggregate.state === "blocked") {
+          const note = `prompt escalation retained: ${why}; owner hold and wake retained`;
+          if (!deps.queueRepo.listTransitions(qitem_id).some(t => t.actorSession === LADDER_ACTOR && t.transitionNote === note)) {
+            appendDisposition(deps.queueRepo, aggregate, note);
+          }
+        } else {
+          deps.queueRepo.update({ qitemId: qitem_id, actorSession: aggregate.sourceSession, state: "done", closureReason: "no-follow-on",
+            transitionNote: `prompt escalation retired: ${why}; not an answer to its prompt` });
+        }
+        await supersedeRelays(deps, qitem_id, why);
+      }
+    } catch (err) {
+      (deps.log ?? console.error)(`[wake-ladder] prompt alert ${qitem_id} not retired after its seat's rig went away: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    if (removal) continue;
     const group = groups.get(dest);
-    const tags = aggregate.tags;
+    const tags = alertTags;
     if (tags.some(t => t.startsWith(`${PROMPT_EPISODE_TAG}${dest}|hook-review:`))
       && (!hookObservations.has(dest) || hookObservations.get(dest)?.state === "unknown")) continue;
     const sameEpisode = group?.keys.some(key => tags.includes(key));
@@ -1947,7 +1984,7 @@ async function advancePromptRefusals(
         const reason = "interactive prompt blocks recovery; escalates_to one-hop delivery already used; existing fallback retained";
         const choiceOnly = Boolean(group.choice && !group.other);
         const promptTags = choiceOnly ? [PROMPT_ALERT_TAG, PROMPT_CHOICE_TAG, `consumed-prompt-destination:${dest}`,
-          ...(group.rowKeys.get(member.row.qitemId) ?? [])] : [];
+          ...promptRigTags(deps.db, dest), ...(group.rowKeys.get(member.row.qitemId) ?? [])] : [];
         const continuation = await ensureEscalationRow(deps, dest, humanAlertCarrier(deps, dest, member.row.sourceSession),
           [{ row: member.row, reason }], reason, `consumed-hop:${member.row.qitemId}`, [ESCALATION_HOP_TAG, ...promptTags]);
         if (!continuation || deliveryHeld(deps.queueRepo, member.row)) continue;
@@ -2003,7 +2040,7 @@ async function advancePromptRefusals(
     const waiting = [...(group.waiters?.values() ?? [])];
     const aggregate = await ensureEscalationRow(deps, dest,
       toOperator ? humanAlertCarrier(deps, dest, members[0]?.row.sourceSession ?? [...group.jobs.values()][0] ?? waiting[0]?.sourceSession, Boolean(group.permissionHook)) : orch!, members, reason,
-      `prompt-destination:${dest}`, [PROMPT_ALERT_TAG, ...kindTags, ...keys, ...waiterTags], group.jobs, waiting,
+      `prompt-destination:${dest}`, [PROMPT_ALERT_TAG, ...kindTags, ...promptRigTags(deps.db, dest), ...keys, ...waiterTags], group.jobs, waiting,
       group.permissionHook ? permissionObservations.get(dest)?.evidenceRef : undefined);
     if (!aggregate || deps.queueRepo.deliveryDrains.holds(dest) || members.some(m => deliveryHeld(deps.queueRepo, m.row))) continue;
     const row = deps.queueRepo.getById(aggregate.qitemId);
@@ -2259,7 +2296,7 @@ async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: strin
       if (relay.state === "pending") {
         await deps.queueRepo.update({ qitemId: qitem_id, actorSession: relay.sourceSession, state: "done", closureReason: "canceled",
           closureTarget: "prompt-cleared", transitionNote: note });
-      } else appendMarker(deps.queueRepo, relay, note);
+      } else appendDisposition(deps.queueRepo, relay, note);
     } catch (err) {
       (deps.log ?? console.error)(`[wake-ladder] relay ${qitem_id} not superseded: ${err instanceof Error ? err.message : String(err)}`);
     }

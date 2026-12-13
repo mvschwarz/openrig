@@ -225,6 +225,7 @@ export class ViewProjector {
           backgroundWork: activity?.backgroundWork ?? null,
           compaction: readPickupCompaction(this.executionDeps?.pickupCompaction, String(r.destination_session)),
           inboxCheckInAt: () => lastInboxCheckInAt(this.db, String(r.destination_session)),
+          personWait: (sinceMs, untilMs) => this.executionDeps?.personWait?.(String(r.destination_session), sinceMs, untilMs) ?? null,
           state: String(r.state),
           claimedAt: (r.claimed_at as string | null) ?? null,
           lastHeartbeat: (r.last_heartbeat as string | null) ?? null,

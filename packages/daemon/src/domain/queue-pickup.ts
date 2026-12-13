@@ -107,8 +107,9 @@ export interface PickupFacts {
    *  network hub, whose connector lists that queue every pass. Absent, nothing changes. */
   inboxCheckInAt?: () => string | null | undefined;
   /** How long the owner waited at permission prompts the person has since answered, between two times, and when the latest
-   *  of those waits ended (AgentActivityStore.endedPersonWaits). Read only when it's needed: the claim is past its
-   *  threshold. That time was the person's to spend, so it isn't counted as the claimant's. Absent, nothing changes. */
+   *  of those waits ended (AgentActivityStore.endedPersonWaits). Read only when it can change the reading: the claim reads
+   *  stalled without it. That time was the person's to spend, so it isn't counted as the claimant's. Absent, nothing
+   *  changes. Every surface that derives pickup state passes the same reader. */
   personWait?: (sinceMs: number, untilMs: number) => { waitedMs: number; lastEndedAt: string } | null | undefined;
   now?: Date;
   thresholdMinutes?: number;
@@ -131,7 +132,27 @@ export function derivePickup(facts: PickupFacts): PickupReceipt {
   };
 }
 
+type AnsweredWait = { waitedMs: number; lastEndedAt: string };
+
+/** The claim's anchor: the latest of the claim, its last meaningful change and a heartbeat after the claim. */
+function claimAnchor(facts: PickupFacts): number {
+  const claimedMs = Date.parse(facts.claimedAt!);
+  const heartbeatAfterClaim = !!facts.lastHeartbeat && Date.parse(facts.lastHeartbeat) > claimedMs;
+  return Math.max(claimedMs, Date.parse(facts.lastMeaningfulAt ?? facts.claimedAt!), heartbeatAfterClaim ? Date.parse(facts.lastHeartbeat!) : claimedMs);
+}
+
 function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
+  // Time the owner spent at a permission prompt the person has since answered was the person's, so it isn't counted
+  // against the claim. It's read only where it can change the reading: a claim that reads stalled without it. A prompt
+  // still open is needs-input (derivePickup); an unreadable or unknown wait counts as none, as before.
+  const without = claimPickup(facts, null);
+  if (without.state !== "stalled-after-claim" || !facts.personWait) return without;
+  let answered: AnsweredWait | null = null;
+  try { answered = facts.personWait(claimAnchor(facts), (facts.now ?? new Date()).getTime()) ?? null; } catch { answered = null; }
+  return answered && answered.waitedMs > 0 ? claimPickup(facts, answered) : without;
+}
+
+function claimPickup(facts: PickupFacts, answered: AnsweredWait | null): PickupReceipt {
   if (facts.state === "blocked") return { state: "parked" };
   if (isTerminalPickupState(facts.state)) {
     return { state: "terminal", evidence: `closed (${facts.state})` };
@@ -147,29 +168,28 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   // Legacy callers without a timestamp retain their historical count contract, working activity included.
   if (facts.lastMeaningfulAt === undefined && (working || facts.postClaimMotionCount > 0 || heartbeatAfterClaim)) return { state: "working" };
   const thresholdMs = (facts.thresholdMinutes ?? resolvePickupThresholdMinutes()) * 60_000;
-  const anchor = Math.max(claimedMs, Date.parse(facts.lastMeaningfulAt ?? facts.claimedAt), heartbeatAfterClaim ? Date.parse(facts.lastHeartbeat!) : claimedMs);
+  const anchor = claimAnchor(facts);
   const ageMs = now.getTime() - anchor;
   if (ageMs <= thresholdMs) return { state: "working" };
-  // Time the owner spent at a permission prompt the person has since answered was the person's, so it isn't counted
-  // against the claim: the threshold, and every ceiling counted from the claim's anchor, see only the rest. The anchor
-  // itself doesn't move (nothing here claims progress), and the evidence names the wait. A prompt still open is
-  // needs-input (derivePickup); an unreadable or unknown wait counts as none, as before.
-  let answered: { waitedMs: number; lastEndedAt: string } | null = null;
-  try { answered = facts.personWait?.(anchor, now.getTime()) ?? null; } catch { answered = null; }
+  // The threshold, and every ceiling counted from the claim's anchor, see only the time that wasn't the person's answered
+  // wait. The anchor itself doesn't move (nothing here claims progress), and the evidence names both times: the wall time
+  // since the claim's last queue change, and how much of it counted.
   const waitedMs = Math.min(Math.max(answered?.waitedMs ?? 0, 0), ageMs);
   const chargedMs = ageMs - waitedMs;
+  const wallMinutes = Math.floor(ageMs / 60_000);
   const waitedNote = answered && waitedMs > 0
-    ? `${Math.floor(waitedMs / 60_000)} min of it waiting on the person at a permission prompt, answered by ${answered.lastEndedAt}, not counted`
+    ? `${Math.floor(waitedMs / 60_000)} min of it waiting on the person at a permission prompt, answered by ${answered.lastEndedAt}, not counted (${Math.floor(chargedMs / 60_000)} min counted)`
     : null;
-  if (chargedMs <= thresholdMs) {
-    return { state: "working", evidence: `no meaningful queue change for ${Math.floor(ageMs / 60_000)} min; ${waitedNote}` };
-  }
+  const withWait = (text: string) => waitedNote ? `${text}; ${waitedNote}` : text;
+  if (chargedMs <= thresholdMs) return { state: "working", evidence: withWait(`no meaningful queue change for ${wallMinutes} min`) };
   const past: string[] = [];
   // #331: working activity is life past the threshold up to its ceiling, counted from the same anchor, so a seat that
   // is busy on other work (or on a long turn) can't keep this claim from ever reading stalled.
   if (working) {
     const ceiling = facts.workingCeilingMinutes ?? WORKING_ACTIVITY_CEILING_MINUTES;
-    if (chargedMs <= ceiling * 60_000) return { state: "working" };
+    if (chargedMs <= ceiling * 60_000) {
+      return waitedNote ? { state: "working", evidence: withWait(`working activity; no meaningful queue change for ${wallMinutes} min`) } : { state: "working" };
+    }
     past.push(`working activity past its ${ceiling} min ceiling`);
   }
   // #2661: two signals the daemon owns are life past the threshold, each up to its ceiling. A pending input keeps
@@ -190,15 +210,15 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   if (!facts.needsInput) {
     const preparing = facts.compaction?.stage === "compaction-preparing";
     for (const g of [
-      { on: checkedInNow, sinceMs: anchor + waitedMs, grace: "polling-check-in" as const,
+      { on: checkedInNow, sinceMs: anchor + waitedMs, claim: true, grace: "polling-check-in" as const,
         ceiling: facts.workingCeilingMinutes ?? WORKING_ACTIVITY_CEILING_MINUTES,
         live: (m: number) => `owner checked its queue at ${checkIn} (it picks up its work by polling; its activity isn't observed here); no queue change for ${m} min`,
         over: (m: number, c: number) => `owner still checks its queue (last at ${checkIn}), past its ${c} min ceiling (${m} min since the claim's last queue change)` },
-      { on: !!facts.backgroundWork, sinceMs: anchor + waitedMs, grace: "background-shell" as const,
+      { on: !!facts.backgroundWork, sinceMs: anchor + waitedMs, claim: true, grace: "background-shell" as const,
         ceiling: facts.backgroundShellGraceMinutes ?? BACKGROUND_SHELL_GRACE_MINUTES,
         live: (m: number) => `owner idle at prompt with a live background shell; no queue change for ${m} min`,
         over: (m: number, c: number) => `background shell live, past its ${c} min ceiling (${m} min since the claim's last queue change)` },
-      { on: !!facts.compaction, sinceMs: facts.compaction?.since ?? NaN,
+      { on: !!facts.compaction, sinceMs: facts.compaction?.since ?? NaN, claim: false,
         grace: facts.compaction?.stage,
         ceiling: facts.compactionRestoreGraceMinutes ?? COMPACTION_RESTORE_GRACE_MINUTES,
         live: (m: number) => preparing
@@ -207,18 +227,20 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
           ? `managed preparation underway ${m} min, past its ${c} min ceiling` : `managed restore owed ${m} min, past its ${c} min ceiling` },
     ]) {
       if (!g.on || !Number.isFinite(g.sinceMs)) continue;
-      const m = Math.max(0, Math.floor((now.getTime() - g.sinceMs) / 60_000));
+      // A claim's grace counts without the answered wait (sinceMs), and its words give the wall time since the claim's
+      // last queue change, with the wait named.
+      const m = g.claim ? wallMinutes : Math.max(0, Math.floor((now.getTime() - g.sinceMs) / 60_000));
       if (now.getTime() - g.sinceMs <= g.ceiling * 60_000) {
-        return { state: "working", evidence: `${g.live(m)} (grace ${g.ceiling} min)`, grace: g.grace };
+        const live = `${g.live(m)} (grace ${g.ceiling} min)`;
+        return { state: "working", evidence: g.claim ? withWait(live) : live, grace: g.grace };
       }
       past.push(g.over(m, g.ceiling));
     }
     if (Number.isFinite(checkInMs) && !checkedInNow) past.push(`owner last checked its queue at ${checkIn}`);
   }
-  const minutes = Math.floor(ageMs / 60_000);
   const base = facts.lastMeaningfulAt === undefined
-    ? `claimed ${minutes} min ago, zero substantive transitions since`
-    : `no meaningful queue change for ${minutes} min; owner activity ${facts.activity ?? "unknown"} (queue age does not prove idle)`;
+    ? `claimed ${wallMinutes} min ago, zero substantive transitions since`
+    : `no meaningful queue change for ${wallMinutes} min; owner activity ${facts.activity ?? "unknown"} (queue age does not prove idle)`;
   return { state: "stalled-after-claim", evidence: [base, ...(waitedNote ? [waitedNote] : []), ...past].join("; ") };
 }
 
