@@ -310,8 +310,9 @@ describe.runIf(available())("Claude installed version, native (private tmux sock
 
   it("npm's node-run cli.js (observation only): what the launch records and what the plan answers", async () => {
     writeNpm("2.1.300");
-    // npm's Claude names its process `claude`, which on Linux also replaces its command line: the process runs node, and the
-    // script node runs can no longer be read from it. This stub does so once the launch is up (the marker), as a running one is.
+    // npm's Claude names its process `claude`, which replaces its command line: the process runs node, and the script node
+    // runs can no longer be read from it. This stub does so once the launch is up (the marker), as a running one is. Linux
+    // also renames the process, which is the name tmux reports for the pane; macOS keeps `node` there.
     const titled = nodePath.join(root, "npm-title-now");
     fs.writeFileSync(npmScript, npmCli("2.1.300").replace('const fs = require("fs");',
       `const fs = require("fs");\nsetInterval(() => { if (fs.existsSync(${JSON.stringify(titled)})) process.title = "claude"; }, 50);`), { mode: 0o755 });
@@ -334,6 +335,12 @@ describe.runIf(available())("Claude installed version, native (private tmux sock
     fs.writeFileSync(lookup, "alias\n");
     await (ctx.app.startupOrchestrator as unknown as { recordClaudeLaunch(sessionId: string, target: string, cwd: string, launched: unknown,
       pinned: unknown, freshToken: unknown, lookupFile: string): Promise<void> }).recordClaudeLaunch(ctx.sessionId, ctx.pane, work, undefined, undefined, undefined, lookup);
+    if (process.platform === "darwin") {
+      // macOS: tmux reports the pane as `node`, and the pane identity check doesn't take a bare Node for Claude, so a classic
+      // launch of npm's Claude records nothing, as before; its next launch looks `claude` up again.
+      expect(record(), JSON.stringify(record())).toBeNull();
+      return;
+    }
     expect(record(), JSON.stringify(record())).toMatchObject({ pid: first.pid, paneShell: "alias", executable: null, version: null,
       versionNote: expect.any(String) });
   }, 90_000);
