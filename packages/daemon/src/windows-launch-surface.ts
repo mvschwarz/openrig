@@ -9,4 +9,5 @@ export { spawnWindowsJobProcess } from "./domain/windows-job-process.js";
 
 export { resolveWindowsCommand } from "./domain/windows-command.js";
 export { windowsPowerShell } from "./domain/windows-executables.js";
+export { ADD_TYPE_TEMP } from "./domain/windows-add-type-temp.js";
 export { readWindowsProcessStartToken } from "./domain/windows-process-table.js";
