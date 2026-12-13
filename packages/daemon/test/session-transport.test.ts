@@ -2999,6 +2999,19 @@ describe("SessionTransport", () => {
       expect(evidence()).toMatchObject([{ admitted: { outboxIds: [row.outboxId] }, messageId: row.outboxId }]);
     });
 
+    it("admits only the members a combined wake wrote, not one its recheck dropped before writing (#4839)", async () => {
+      seedCanonicalRig();
+      db.exec(outboxEntriesSchema.sql);
+      const outbox = new OutboxHandler(db);
+      const kept = outbox.record({ senderSession: "sender@my-rig", destinationSession: "dev-impl@my-rig", body: "hello" });
+      const dropped = outbox.record({ senderSession: "alice@external", destinationSession: "dev-impl@my-rig", body: "later" });
+      await createTransport(typing(), { eventBus: new EventBus(db) }).send("dev-impl@my-rig", "hello\nlater", {
+        committedOutboxIds: [kept.outboxId, dropped.outboxId],
+        recheckMembers: () => ({ text: "hello", outboxIds: [kept.outboxId] }),
+      });
+      expect(evidence()).toMatchObject([{ admitted: { outboxIds: [kept.outboxId] } }]);
+    });
+
     it("names the occupant the send was for, even when a new one takes the seat while it runs", async () => {
       const { node } = seedCanonicalRig();
       const ordinal = (db.prepare("SELECT MAX(generation_ordinal) AS m FROM occupant_tenures WHERE node_id = ?").get(node.id) as { m: number | null }).m ?? 0;
