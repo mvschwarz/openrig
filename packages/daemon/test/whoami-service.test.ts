@@ -334,7 +334,8 @@ describe("WhoamiService", () => {
     bind(nodeA.id, "netb-00000000000000000001", "disconnected");
     bind(nodeA.id, "netb-00000000000000000002", "active");
     expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toEqual({
-      id: "netb-00000000000000000002", hubSeat: "alex@team", hubUrl: "https://hub.example/mcp (query hidden)" });
+      id: "netb-00000000000000000002", hubSeat: "alex@team", hubUrl: "https://hub.example/mcp (query hidden)",
+      requestExample: "rig network request <peer> --id <request-id> --body-file <file>" });
     // A seat with no binding, or only an ended one, has no networkBinding key at all.
     expect(svc.resolve({ nodeId: nodeB.id })!.identity).not.toHaveProperty("networkBinding");
     db.prepare("UPDATE network_bindings SET state = 'revoked' WHERE id = 'netb-00000000000000000002'").run();

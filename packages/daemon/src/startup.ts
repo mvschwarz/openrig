@@ -73,6 +73,7 @@ import { SnapshotCapture } from "./domain/snapshot-capture.js";
 import { RestoreOrchestrator, type RestoreOrchestratorDeps } from "./domain/restore-orchestrator.js";
 import { createDesiredClaudeActivityHooksReader } from "./domain/desired-claude-activity-hooks.js";
 import { ClaudeManagedLaunch } from "./domain/claude-managed-launch.js";
+import { seatStartExecutable } from "./domain/claude-launch-record.js";
 import { folderPresent } from "./domain/cwd-resolution.js";
 import { ClaudeResumeAdapter } from "./adapters/claude-resume.js";
 import { CodexResumeAdapter } from "./adapters/codex-resume.js";
@@ -765,10 +766,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
       return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
     },
-    permissionPromptChanged: (sessionName, confirmed, runtime) => {
+    permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
       const latest = agentActivityStore.getLatestForNode({ sessionName });
+      // The record keeps whether the prompt was seen: an unverified confirmation still holds input as needs_input, and isn't a
+      // wait the person answered (AgentActivityStore.endedPersonWaits).
       agentActivityStore.recordHookEvent({ sessionName, runtime, generation: latest?.generation,
-        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared" });
+        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared", ...(confirmed && !verified ? { subtype: "unverified" } : {}) });
     },
     eventBus,
     // S19 — the Claude self-report rung (pid.json), consulted per sweep for seats whose
@@ -978,6 +981,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN: process.env.OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN,
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
+  // The executable a seat's next launch reuses (claude-code-adapter's seatStartPath): capability checks ask that one too.
+  claudeManagedLaunch.seatStartExecutable = (nodeId) => {
+    const start = seatStartExecutable(sessionRegistry.latestClaudeLaunch(nodeId));
+    return start ? { executable: start.executable, ...(start.script ? { script: start.script } : {}) } : undefined;
+  };
   const claudeCollectorAssetPath = nodePath.resolve(import.meta.dirname, "../assets/claude-statusline-context.cjs");
   const claudeHooksManifestPath = nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json");
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
@@ -1405,7 +1413,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       }
     }));
   };
-  const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
+  const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, seatStartPath: (nodeId: string) => sessionRegistry.latestClaudeLaunch(nodeId), collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
   const codexConfigChanges = new CodexConfigChanges();
   const codexAdapter = new CodexRuntimeAdapter({ configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
@@ -1812,6 +1820,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     isOccupantContinuedByAdoption: (nodeId, generation) =>
       sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  // The pickup rule's reading of a person's answered permission-prompt waits: one reader for the queue and every view.
+  const personWaitReader = (sessionName: string, sinceMs: number, untilMs: number) =>
+    agentActivityStore.endedPersonWaits({ sessionName, sinceMs, untilMs });
   // Context usage store — constructed ahead of the refresher + ClaimService so the
   // Claude status-line sidecar reader can be injected into BOTH: FR-3
   // adoption-boundary capture (ClaimService) and FR-4 snapshot null-fill (refresher).
@@ -2581,6 +2592,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // sessions.status, never the parallel AgentActivityStore ingest.
       seatActivity: seatActivityService,
       pickupCompaction,
+      // Not an activity source: the pickup rule's answered-wait reader, the one the queue's own reading uses.
+      personWait: personWaitReader,
     });
     const { SliceIndexer } = await import("./domain/slices/slice-indexer.js");
     const { SliceDetailProjector } = await import("./domain/slices/slice-detail-projector.js");
@@ -2690,6 +2703,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       rex: new RexAdapter({
         transport: createRexCliTransport(opts?.rexRun ? { run: opts.rexRun, binary: () => "rex" } : {}),
         tilesOpened: (seats) => rexStatusRelay.tilesOpened(seats),
+        tileDir: nodePath.join(OPENRIG_HOME, "run", "rex-tiles"),
+        exec: (file, args, timeoutMs) => execArgvCommand([file, ...args], timeoutMs === undefined ? undefined : { timeoutMs }),
       }),
     };
 
@@ -2859,6 +2874,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     getCodexPermissionState: (nodeId, raisedAt) => seatActivityService.codexPermissionState(nodeId, raisedAt),
     getSeatState: nodeId => seatActivityService.getSeatState(nodeId),
   }));
+  // The pickup rule's other side of that evidence: a prompt the person has since answered was their time, not the claim's.
+  queueRepoInstance.attachPersonWaitReader(personWaitReader);
   const sessionTransport = deps.sessionTransport;
   let wakeRecovery: WakeRecovery = { start() {}, stop: async () => {} };
   if (sessionTransport) {

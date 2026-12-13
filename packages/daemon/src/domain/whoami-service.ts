@@ -31,7 +31,7 @@ export interface WhoamiResult {
     /** The seat's active network binding (`rig network connect`), present only while it has one: the binding id, the
      *  seat's address on the hub, and the hub, with any query hidden as `rig network status` shows it. The peers it can
      *  ask are `rig network peers`'. */
-    networkBinding?: { id: string; hubSeat: string; hubUrl: string };
+    networkBinding?: { id: string; hubSeat: string; hubUrl: string; requestExample?: string };
   };
   peers: Array<{
     logicalId: string;
@@ -176,7 +176,8 @@ export class WhoamiService {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'network_bindings'").get()) return undefined;
     const row = this.db.prepare("SELECT id, hub_seat AS hubSeat, hub_url AS hubUrl FROM network_bindings WHERE node_id = ? AND state = 'active'")
       .get(nodeId) as { id: string; hubSeat: string; hubUrl: string } | undefined;
-    return row && { id: row.id, hubSeat: row.hubSeat, hubUrl: shownHubUrl(row.hubUrl) };
+    return row && { id: row.id, hubSeat: row.hubSeat, hubUrl: shownHubUrl(row.hubUrl),
+      requestExample: "rig network request <peer> --id <request-id> --body-file <file>" };
   }
 
   private senderAddress(sessionName: string, nodeId: string): string {

@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, openRigUrlEntranceProblem, openRigUrlHeaders, type DaemonResponse } from "../client.js";
+import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders, type DaemonResponse } from "../client.js";
 import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { daemonFetch } from "../daemon-transport.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -43,6 +43,9 @@ interface RigSummary {
 
 async function resolveRigId(client: DaemonClient, rigName: string): Promise<string> {
   const res = await client.get<RigSummary[]>("/api/rigs/summary");
+  if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data)) {
+    throw new Error(`Cannot list rigs (HTTP ${res.status}): expected a rig list from /api/rigs/summary.`);
+  }
   const matches = res.data.filter((r) => r.name === rigName);
 
   if (matches.length === 0) {
@@ -231,7 +234,8 @@ export function chatroomCommand(depsOverride?: StatusDeps): Command {
         });
 
         if (!res.ok || !res.body) {
-          const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
+          const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true, body: await readOpenRigUrlRefusalBody(door, res) });
+          void res.body?.cancel().catch(() => {});
           console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
           process.exitCode = 1;
           return;

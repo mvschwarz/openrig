@@ -1123,7 +1123,8 @@ export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed
 /**
  * What a saved daemon.allowed_origins value holds that the browser boundary will ignore (twin of the daemon store's). The boundary
  * reads an http(s) entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it, so an entry
- * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten (decision-20261208-0053).
+ * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten: it's a likely typo, not a
+ * reason to stop the save, since the list's other entries still apply and OPENRIG_ALLOWED_ORIGINS can replace the setting.
  */
 export function ignoredOriginEntries(raw: string): string[] {
   return raw.split(",").map((item) => item.trim())

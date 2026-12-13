@@ -92,6 +92,20 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     };
   }
 
+  it.each([undefined, 1])("r1 a hub alias reads transitions under the resolved local id (waitSeconds=%s)", async waitSeconds => {
+    const desk = await connectAs(DESK);
+    const created = await desk("rig_queue_create", { qitemId: "qitem-alias-local", destination: IMPL, body: "The local task." });
+    expect(created.isError).toBe(false);
+    db.prepare("UPDATE queue_items SET tags=? WHERE qitem_id=?")
+      .run(JSON.stringify(["network-hub-item:hub-alias"]), "qitem-alias-local");
+    const shown = await desk("rig_queue_show", { qitemId: "hub-alias", ...(waitSeconds ? { waitSeconds } : {}) });
+    expect(shown.isError).toBe(false);
+    expect(shown.data.item).toMatchObject({ qitemId: "qitem-alias-local", hubQitemId: "hub-alias" });
+    if (waitSeconds) expect(shown.data.waited).toBeDefined();
+    expect(shown.data.transitions.length).toBeGreaterThan(0);
+    expect(shown.data.transitions.every((t: { qitemId: string }) => t.qitemId === "qitem-alias-local")).toBe(true);
+  });
+
   it.each(["pending", "canceled"])("identifies an existing %s request without creating or waking it again", async (state) => {
     const desk = await connectAs(DESK);
     const impl = await connectAs(IMPL);

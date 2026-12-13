@@ -172,6 +172,11 @@ the seat shell's working directory and
 Pi and OMP runner launch, resume and recovery with PowerShell, fixtures and loopback RPC.
 The OMP TUI tests use a fixture pane and OMP launcher entry with real PowerShell and the
 Windows process table to verify launch, resume, early exit and pane process detection.
+A separate step tests in-memory PowerShell compilation for job probes and Claude launch
+with a Unicode `TEMP` and a synthetic key file. The Windows PowerShell 5.1 cases
+require a non-ANSI path with a usable short name. The API-key launch also runs in
+PowerShell 7 without that requirement. Local runs skip this case if `pwsh.exe`
+is absent from PATH.
 The job needs no desktop, psmux download, running daemon or team. Add new Windows test
 files to both the job's file list and its path filter.
 

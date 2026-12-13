@@ -3,6 +3,9 @@ import { piAccountStateRoot, piAccountSwitchStateRoot } from "../src/domain/pi-a
 import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
+import { locatedGuidanceContext } from "../src/domain/restore-guidance.js";
+import type { NodeStartupSnapshot } from "../src/domain/types.js";
+import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
 import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
@@ -266,6 +269,13 @@ describe("live seat runtime switch", () => {
         launcher: restartedLauncher, sleep: async () => {}, listProcesses: processes,
         boundPaneForSession: session => session === SEAT ? sessionRegistry.getBindingForNode(nodeId)?.tmuxPane ?? null : null });
       expect(restartedLauncher.paths(SEAT)).toEqual(launcher.paths(staging));
+      // The successor's own guidance file rides with its saved context, as a start records it, so a restore looks there.
+      expect((db.prepare("SELECT guidance_file FROM node_startup_context WHERE node_id = ?").get(nodeId) as { guidance_file: string | null } | undefined)
+        ?.guidance_file).toBe(path.join(launcher.paths(staging).agentDir, "AGENTS.md"));
+      // While the successor is current, a restore's reconciliation keeps that staging file (its teardown reads it).
+      const savedGuidance: NodeStartupSnapshot = { projectionEntries: [], resolvedStartupFiles: [], startupActions: [], runtime: "omp-tui",
+        guidanceFile: path.join(launcher.paths(staging).agentDir, "AGENTS.md") };
+      expect((await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding))?.guidanceFile).toBe(savedGuidance.guidanceFile);
       expect(restarted.readSessionFile(SEAT)).toMatchObject({ ok: true, sessionFile: expect.stringContaining(staging) });
       if (scenario === "success") {
         const received = restarted.prepareInput(SEAT, "Next operator message");
@@ -303,6 +313,23 @@ describe("live seat runtime switch", () => {
         expect(restartedLauncher.paths(SEAT)).toEqual(originalPaths);
         sessionRegistry.registerSession(nodeId, SEAT);
         expect(ompSeatLocation(db, SEAT).storageSession).toBe(SEAT);
+        // Down, then a restore: its launch registers this new tenure, which runs in the canonical folder, so the saved
+        // guidance file is reconciled with that folder's AGENTS.md for the restore's repair, replay and check.
+        expect((await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding))?.guidanceFile)
+          .toBe(path.join(originalPaths.agentDir, "AGENTS.md"));
+        // When the canonical AGENTS.md is a link, the adapter answers with no file: the repository's AGENTS.md, so the
+        // saved staging file is dropped. Only an answer that fails keeps the saved choice.
+        const canonical = path.join(originalPaths.agentDir, "AGENTS.md"), shared = path.join(home, "shared-guidance.md");
+        fs.mkdirSync(originalPaths.agentDir, { recursive: true });
+        fs.rmSync(canonical, { force: true });
+        fs.writeFileSync(shared, "Shared guidance");
+        fs.symlinkSync(shared, canonical);
+        expect(restarted.guidanceFileFor({ tmuxSession: SEAT } as NodeBinding)).toMatchObject({ file: null });
+        const located = await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding);
+        expect(located).not.toHaveProperty("guidanceFile");
+        expect(located).toMatchObject({ runtime: "omp-tui", projectionEntries: [] });
+        vi.spyOn(restarted, "guidanceFileFor").mockImplementationOnce(() => { throw new Error("unreadable"); });
+        expect((await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding))?.guidanceFile).toBe(savedGuidance.guidanceFile);
       }
     });
 
@@ -1657,6 +1684,26 @@ profiles:
     expect(nodeRow()).toMatchObject({ effort: "high", effort_choice: null });
     // What the seat's next handover or restore launches with.
     expect(readSeatEffort(db, nodeId)?.effective).toBe("high");
+  });
+
+  // A move records where its successor's projection put the seat's managed blocks, as a start does, never the predecessor's
+  // pin: the rig's file is recorded as null (follow the setting) while the setting still names it.
+  it.each([
+    ["the rig's file, which the setting still names: null", null, null],
+    ["the rig's file, after the setting moved while the successor confirmed: that file", "CLAUDE.local.md", "CLAUDE.md"],
+  ] as const)("a Claude move records the successor's guidance file, not the predecessor's pin: %s", async (_label, settingDuringConfirm, recordedName) => {
+    const { svc, move } = claudeSpecEffortSeat();
+    const project = (db.prepare("SELECT cwd FROM nodes WHERE id = ?").get(nodeId) as { cwd: string }).cwd;
+    const rigId = (db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string }).rig_id;
+    db.prepare("UPDATE node_startup_context SET guidance_file = ? WHERE node_id = ?").run(path.join(project, "CLAUDE.local.md"), nodeId);
+    successorConfirms(svc);
+    if (settingDuringConfirm) {
+      const confirm = onSleep;
+      onSleep = () => { if (openSwitch()?.phase === "preparing") rigRepo.setRigClaudeManagedBlockFile(rigId, settingDuringConfirm); return confirm?.(); };
+    }
+    expect(await svc.setRuntime(move)).toMatchObject({ ok: true, recoveryPending: false });
+    expect((db.prepare("SELECT guidance_file FROM node_startup_context WHERE node_id = ?").get(nodeId) as { guidance_file: string | null }).guidance_file)
+      .toBe(recordedName ? path.join(project, recordedName) : null);
   });
 
   it("a Claude account move keeps an effort choice made while the successor confirms, beside the spec's effort", async () => {

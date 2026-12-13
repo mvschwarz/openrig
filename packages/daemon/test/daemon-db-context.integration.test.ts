@@ -115,3 +115,21 @@ it("explains a --db override without promising that unsetting OPENRIG_DB resets 
     expect(result.stderr).not.toContain("Unset OPENRIG_DB to use");
   } finally { await stop(home); }
 }, 120_000);
+
+
+it("starts with a configured database in a missing folder under OpenRig home", async () => {
+  const home = fixture();
+  const db = join(home.openrigHome, "custom", "nested", "openrig.sqlite");
+  delete home.env.OPENRIG_DB;
+  delete home.env.RIGGED_DB;
+  writeFileSync(join(home.openrigHome, "config.json"), JSON.stringify({ db: { path: db } }));
+  try {
+    expect(existsSync(dirname(db))).toBe(false);
+    const result = await runRig(["daemon", "start", "--port", String(await portFor(home)), "--no-kernel"], home.env, rigBin, 60_000);
+    const log = join(home.openrigHome, "daemon.log");
+    const detail = result.stdout + result.stderr + (result.code !== 0 && existsSync(log) ? readFileSync(log, "utf8") : "");
+    expect(result.code, detail).toBe(0);
+    expect(existsSync(db)).toBe(true);
+    expect((await fetch(`${urls.get(home)}/healthz`)).ok).toBe(true);
+  } finally { await stop(home); }
+}, 120_000);
