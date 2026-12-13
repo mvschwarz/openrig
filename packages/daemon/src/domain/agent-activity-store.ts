@@ -542,21 +542,32 @@ export class AgentActivityStore {
     // In the emitter's order: its time, then its own sequence, then arrival.
     hooks.sort((a, b) => a.at - b.at || a.order - b.order || a.seq - b.seq);
     const waits: Array<{ startMs: number; endMs: number; endedAt: string }> = [];
-    let open: { at: number; generation: string } | null = null;
+    // An open wait: the segments the pane showed, and the one still accruing (`since`, null while the pane can't be read).
+    // It's an answered wait only once the same occupant's clear, running or idle hook ends it; that hook is when it was answered.
+    let open: { generation: string; segments: Array<[number, number]>; since: number | null } | null = null;
     for (const { activity, generation, at } of hooks) {
       const state = hookEventState(activity.rawEvent, activity.rawSubtype, runtime, activity.communityRunner === true, activity.piRpc === true);
       // A Codex request confirmed only because its pane couldn't be read (subtype "unverified") still reads "blocked" to the
-      // ladder, which holds input on unknown; for credit, unknown counts as no wait: it never opens one, and it ends one the
-      // pane had shown (the seen part is credited, the unknown part isn't). A later shown confirmation opens a new one.
+      // ladder, which holds input on unknown. For credit, unknown counts as no wait: it never opens one, and in an open one it
+      // stops the credit without answering it (the seen part counts, the unknown part doesn't). A later shown confirmation
+      // resumes the credit in the same wait.
       const unverified = activity.rawEvent === "PermissionPromptConfirmed" && activity.rawSubtype === "unverified";
       if (state === "needs_input" && permissionPromptHook(activity, runtime) === "prompt" && !unverified) {
-        if (!open || open.generation !== generation) open = { at, generation };
+        if (!open || open.generation !== generation) open = { generation, segments: [], since: at };
+        else if (open.since === null) open.since = at;
         continue;
       }
       if (!open) continue;
       if (generation !== open.generation) { open = null; continue; }
-      if (!unverified && activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
-      if (at > sinceMs) waits.push({ startMs: open.at, endMs: at, endedAt: activity.eventAt! });
+      if (unverified) {
+        if (open.since !== null) { open.segments.push([open.since, at]); open.since = null; }
+        continue;
+      }
+      if (activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
+      if (open.since !== null) open.segments.push([open.since, at]);
+      if (at > sinceMs) {
+        for (const [startMs, endMs] of open.segments) if (endMs > startMs) waits.push({ startMs, endMs, endedAt: activity.eventAt! });
+      }
       open = null;
     }
     return waits;

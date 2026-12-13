@@ -343,28 +343,44 @@ describe("only a wait the pane showed is credited, and the credit alone never se
     service.declareRungInventory({ seatNodeId: "seat", sessionName: f.name }, CODEX_ACTIVITY_RUNG_INVENTORY);
     service.reportEvidence({ seatNodeId: "seat", sessionName: f.name, rung: "lifecycle-hooks", sourceId: "codex:hooks",
       seq: 1, observedAt: at(), permissionRequest: { id: "turn" } });
-    for (let i = 0; i < reads.length; i++) { nowMs = 3_000 + i * 60_000; await service.pollSeat(f.name); }
+    // What the store says after each read: the answered waits inside the whole sequence.
+    const answered = () => f.store.endedPersonWaits({ sessionName: f.name, sinceMs: base, untilMs: base + 10 * MIN });
+    const afterEachRead: Array<ReturnType<typeof answered>> = [];
+    for (let i = 0; i < reads.length; i++) { nowMs = 3_000 + i * 60_000; await service.pollSeat(f.name); afterEachRead.push(answered()); }
     expect(read).toBe(reads.length);
     if (stopAfter) {
       nowMs += 60_000;
       expect(f.store.recordHookEvent({ sessionName: f.name, runtime: "codex", generation: f.generation, hookEvent: "Stop", occurredAt: at() }).ok).toBe(true);
     }
-    return { recorded, credited: f.waits(11)?.waitedMs ?? 0 };
+    return { recorded, credited: f.waits(11)?.waitedMs ?? 0, afterEachRead, f, base };
   }
 
   it("unreadable, then shown, then answered: the wait is recorded from when the pane showed it, and that minute is credited", async () => {
-    expect(await paneReads([null, true, false])).toEqual({
+    expect(await paneReads([null, true, false])).toMatchObject({
       recorded: ["PermissionPromptConfirmed:unverified", "PermissionPromptConfirmed", "PermissionPromptCleared"], credited: MIN });
   });
 
   it("shown, answered, then an unreadable read of the same request: only the shown minute is credited, not the unknown one after", async () => {
-    expect(await paneReads([true, false, null], { stopAfter: true })).toEqual({
+    expect(await paneReads([true, false, null], { stopAfter: true })).toMatchObject({
       recorded: ["PermissionPromptConfirmed", "PermissionPromptCleared", "PermissionPromptConfirmed:unverified"], credited: MIN });
   });
 
-  it("shown, then unreadable while still held, then answered: the credit ends where the pane stopped showing it", async () => {
-    expect(await paneReads([true, null, false])).toEqual({
+  it("shown, then unreadable while still held, then answered: the credit stops at the unreadable read, and the answer is the clear", async () => {
+    const run = await paneReads([true, null, false]);
+    expect(run).toMatchObject({
       recorded: ["PermissionPromptConfirmed", "PermissionPromptConfirmed:unverified", "PermissionPromptCleared"], credited: MIN });
+    const shown = run.base + 3_000, unreadable = shown + MIN, cleared = unreadable + MIN;
+    // Between the unreadable read and the clear, nobody has answered: no answered wait yet.
+    expect(run.afterEachRead[1]).toBeNull();
+    // After the clear: the shown minute, answered at the clear (never at the unreadable read).
+    expect(run.afterEachRead[2]).toEqual({ waitedMs: MIN, lastEndedAt: new Date(cleared).toISOString() });
+    // The pickup names the clear as the answer: 4 minutes on the claim, the shown minute not counted.
+    const pickup = derivePickup({ state: "in-progress", claimedAt: new Date(run.base).toISOString(), lastMeaningfulAt: new Date(run.base).toISOString(),
+      lastHeartbeat: null, postClaimMotionCount: 0, activity: "idle", now: new Date(run.base + 4 * MIN), thresholdMinutes: 3,
+      personWait: (sinceMs: number, untilMs: number) => run.f.store.endedPersonWaits({ sessionName: run.f.name, sinceMs, untilMs }) });
+    expect(pickup).toMatchObject({ state: "working", grace: "answered-wait" });
+    expect(pickup.evidence).toContain(`answered by ${new Date(cleared).toISOString()}`);
+    expect(pickup.evidence).not.toContain(new Date(unreadable).toISOString());
   });
 
   it("marks a claim working only by the answered wait, and not one its own activity keeps working", () => {
