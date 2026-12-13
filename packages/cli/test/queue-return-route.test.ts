@@ -1,14 +1,18 @@
+import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queueCommand, type QueueDeps } from "../src/commands/queue.js";
 
 // `rig queue create --return-route`: a session with no address of its own can hand over a goal with `auto`, and the CLI prints
 // the address OpenRig issued and how to read the team's questions there. Without the flag, create is unchanged.
 describe("queue create --return-route", () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   const saved = { session: process.env.OPENRIG_SESSION_NAME, rigged: process.env.RIGGED_SESSION_NAME, pane: process.env.TMUX_PANE };
   let posted: Array<Record<string, unknown>>;
   let stderr: string[];
   let exit: typeof process.exitCode;
   beforeEach(() => {
+    // Keep asserting the exact POSIX receipt on all test hosts.
+    Object.defineProperty(process, "platform", { value: "linux" });
     delete process.env.OPENRIG_SESSION_NAME; delete process.env.RIGGED_SESSION_NAME; delete process.env.TMUX_PANE;
     posted = []; stderr = []; exit = process.exitCode;
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { stderr.push(args.join(" ")); });
@@ -16,6 +20,7 @@ describe("queue create --return-route", () => {
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
   });
   afterEach(() => {
+    Object.defineProperty(process, "platform", platform);
     vi.restoreAllMocks();
     process.exitCode = exit;
     for (const [key, value] of [["OPENRIG_SESSION_NAME", saved.session], ["RIGGED_SESSION_NAME", saved.rigged], ["TMUX_PANE", saved.pane]] as const) {
@@ -69,6 +74,50 @@ describe("queue create --return-route", () => {
       + "too (its hooks check only for two hours after each Claude Code turn): until "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
     expect(routeLines().at(-1)).toBe(answerLine);
+  });
+
+  it.runIf(platform.value === "win32")("runs the receipt's commands in Windows PowerShell and restores the session", async () => {
+    Object.defineProperty(process, "platform", platform);
+    const route = "conversation-3f2a9c1b7e44@kernel";
+    await create(deps(route), ["--return-route", "auto"]);
+    const [routeLine, closeLine] = routeLines();
+    const check = routeLine!.split("check that address first: ")[1]!.split(". Use the same PowerShell wrapper")[0]!;
+    const wait = routeLine!.split("after each Claude Code turn): ")[1]!;
+    const close = closeLine!.split("instead): ")[1]!.replace("<id>", "qitem-answer").replace("<their words>", "Yes, proceed");
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
+      "$script:polls = 0",
+      "function rig {",
+      "  [Console]::WriteLine((ConvertTo-Json -InputObject (@($env:OPENRIG_SESSION_NAME) + $args) -Compress))",
+      "  if ($args -contains '--json') {",
+      "    if (++$script:polls -eq 1) { '[]' } else { '[{\"qitemId\":\"qitem-ready\"}]' }",
+      "  }",
+      "}",
+      "function Start-Sleep { param([int]$Seconds) if ($Seconds -ne 20) { throw 'Unexpected polling interval' }; '[sleep]' | Write-Host }",
+      check,
+      "$env:OPENRIG_SESSION_NAME",
+      "Remove-Item Env:OPENRIG_SESSION_NAME",
+      wait,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Wait leaked its route' }",
+      close,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Close leaked its route' }",
+      "function rig { throw 'Rig failed' }",
+      `try { ${check} } catch { if ($_.Exception.Message -ne 'Rig failed') { throw } }`,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Failed check leaked its route' }",
+    ].join("\n");
+    const lines = execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+    ], { encoding: "utf8", timeout: 15000 }).trim().split(/\r?\n/);
+    const poll = JSON.stringify([route, "queue", "list", "--owned", "--state", "pending", "--json"]);
+    expect(lines).toEqual([
+      JSON.stringify([route, "queue", "list", "--owned", "--state", "pending,in-progress"]),
+      "original@kernel",
+      poll,
+      "[sleep]",
+      poll,
+      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
+    ]);
   });
 
   // Slice 15: the record the openrig plugin's hooks read. Only an issued address on this host's daemon is recorded with the
