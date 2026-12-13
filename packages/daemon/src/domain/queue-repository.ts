@@ -6327,11 +6327,15 @@ export class QueueRepository {
     //   qitem-ref ("qitem-…")        → must EXIST and be LIVE (1b-ii); a ghost or dead blocker never lifts.
     //   typed gate (fold:/auth:/…)   → first-class (1a), but a bare prefix with no gate body is malformed
     //                                   (a typo must not masquerade as a gate).
-    //   anything else (legacy gate-name) → left as-is; out of this slice.
+    //   anything else                → looked up by its full id, whatever its prefix (#4868): a row created with a
+    //                                   custom id is a queue item, so one found here must be LIVE, as above. With no
+    //                                   row here, the name is kept as a legacy gate name, and the update route warns
+    //                                   that no local item will resume the wait.
     // Human-seat parks (isHumanPark) enforce their own FR-6 contract above.
     if (input.state === "blocked" && !isHumanPark && typeof effectiveBlockedOn === "string") {
-      if (effectiveBlockedOn.startsWith("qitem-")) {
-        const blocker = this.getById(effectiveBlockedOn);
+      // Typed gates take precedence over custom queue ids (queue-blocker.ts), so a typed gate is never looked up.
+      const blocker = typedGateBlockerPrefix(effectiveBlockedOn) ? undefined : this.getById(effectiveBlockedOn);
+      if (blocker || effectiveBlockedOn.startsWith("qitem-")) {
         if (!blocker) {
           throw new QueueRepositoryError(
             "blocker_not_found",

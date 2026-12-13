@@ -1,6 +1,8 @@
 // Observation only, for the macOS CI daemon job: what the running invocation had (CPU, Node, Vitest, worker settings)
 // and how many test files its workers actually held at once. It prints an allowlist of facts, no environment dump,
 // token or path, and never changes the run: every hook catches its own errors.
+import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
 import type { Reporter, TestModule, Vitest } from "vitest/node";
@@ -9,9 +11,21 @@ const log = (what: string, facts: Record<string, unknown>): void => {
   try { process.stdout.write(`[openrig-ci-observe] ${what} ${JSON.stringify(facts)}\n`); } catch { /* observation only */ }
 };
 
+/** macOS ptys in use (the /dev/ttysNNN nodes its allocator makes), which the real-tmux files consume; null elsewhere. */
+const ptysInUse = (): number | null => {
+  try { return os.platform() === "darwin" ? readdirSync("/dev").filter(name => /^ttys\d{3}$/.test(name)).length : null; }
+  catch { return null; }
+};
+
 export default class CiWorkerObserver implements Reporter {
   private readonly started = new Map<string, number>();
   private readonly spans: Array<[number, number]> = [];
+  private readonly ptys = { start: ptysInUse(), peak: ptysInUse() };
+
+  private samplePtys(): void {
+    const now = ptysInUse();
+    if (now !== null && (this.ptys.peak === null || now > this.ptys.peak)) this.ptys.peak = now;
+  }
 
   onInit(vitest: Vitest): void {
     try {
@@ -41,13 +55,14 @@ export default class CiWorkerObserver implements Reporter {
   // Vitest reports a module as queued when a worker begins it (before its import) and ended when its tests finish, so
   // the time between is a worker holding that file.
   onTestModuleQueued(testModule: TestModule): void {
-    try { this.started.set(testModule.id, performance.now()); } catch { /* observation only */ }
+    try { this.started.set(testModule.id, performance.now()); this.samplePtys(); } catch { /* observation only */ }
   }
 
   onTestModuleEnd(testModule: TestModule): void {
     try {
       const start = this.started.get(testModule.id);
       if (start !== undefined) this.spans.push([start, performance.now()]);
+      this.samplePtys();
     } catch { /* observation only */ }
   }
 
@@ -62,7 +77,13 @@ export default class CiWorkerObserver implements Reporter {
         last = at; current += step; peak = Math.max(peak, current);
       }
       const rounded = Object.fromEntries(Object.entries(seconds).map(([k, v]) => [k, Math.round(v)]));
-      log("observed", { files: this.spans.length, peakFilesHeldAtOnce: peak, secondsAtFilesHeld: rounded });
+      let ptyLimit: number | null = null;
+      try { if (os.platform() === "darwin") ptyLimit = Number(execFileSync("sysctl", ["-n", "kern.tty.ptmx_max"], { encoding: "utf8", timeout: 5000 }).trim()); }
+      catch { /* observation only */ }
+      log("observed", { files: this.spans.length, peakFilesHeldAtOnce: peak, secondsAtFilesHeld: rounded,
+        // Ptys in use this run, read only as each file starts and ends: the highest count seen at those moments, against
+        // the limit. A brief rise between two readings isn't in it, and it says nothing about earlier runs.
+        ptys: { atStart: this.ptys.start, peakSampled: this.ptys.peak, atEnd: ptysInUse(), limit: ptyLimit } });
     } catch (error) {
       log("observed-unavailable", { error: String(error).slice(0, 160) });
     }

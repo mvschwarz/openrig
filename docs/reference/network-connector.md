@@ -369,10 +369,17 @@ rig queue claim <request-id>-wait
 rig queue block <request-id>-wait --on <request-id>
 ```
 
-Check `rig queue show <request-id>` once after blocking. If the request is already closed, read its outcome
-and close your wait. If it is missing, its outcome is unknown; close your wait and resume with that limit. For this manual path, use a request id starting `qitem-`: `fold:`, `auth:`
-and `external:` name gates instead of request items. You may add `--wake-after 4h` (your choice) to a manual
-block as a backstop for a request that never closes.
+Check `rig queue show <request-id>` once after attempting the block. If the request is already closed,
+read its outcome and close your wait. If it is missing, its outcome is unknown; close your wait and resume
+with that limit. For an ordinary item id, `block` checks the full id: it refuses a closed item
+(`blocker_not_live`) and a missing id starting `qitem-` (`blocker_not_found`). A missing item with any
+other untyped id is accepted with a warning that no local item will resume the wait automatically.
+
+For this manual path, a request id starting `fold:`, `auth:` or `external:`, or one that is a person
+address, is read as a gate or a person instead of the request item. `block` does not check it as an item
+or give the missing-item warning, and the request closing does not wake the wait. Use another request
+id for a manual wait. You may add `--wake-after 4h` (your choice) to a manual block as a
+backstop for a request that never closes.
 
 `rig whoami` names the active connection and shows the short request form. The binding id remains available
 for explicit selection.

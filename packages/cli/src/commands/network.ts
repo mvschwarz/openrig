@@ -491,10 +491,16 @@ Older requests have no automatic continuation. To wait deliberately on one:
   rig queue create --id <request-id>-wait --destination <your seat> --summary "Resume <request-id>" --body "Read its actual disposition, then resume the original purpose."
   rig queue claim <request-id>-wait
   rig queue block <request-id>-wait --on <request-id>
-Check rig queue show <request-id> once after blocking. If it is closed, read its
-outcome and close your wait. If it is missing, the outcome is unknown; close your
-wait and resume with that limit. For this manual path, use a request id
-starting qitem-; fold:, auth: and external: are read as gates instead.
+Check rig queue show <request-id> once after attempting the block. If it is closed,
+read its outcome and close your wait. If it is missing, the outcome is unknown;
+close your wait and resume with that limit. For an ordinary item id, block checks
+the full id: it refuses a closed item and a missing id starting qitem-, and warns
+when another untyped id names no local item to resume the wait automatically.
+For this manual path, fold:, auth: and external: ids, or a person address, are read
+as gates or people instead: block does not check them as items or give that warning,
+and the request closing does not wake the wait. Use another id for a manual wait.
+Add --wake-after 4h (your choice) to the block as a backstop for a request that never
+closes.
 rig whoami names your connection.`)
     .addHelpText("after", `
 For a question about imported work:

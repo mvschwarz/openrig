@@ -2700,12 +2700,12 @@ describe("network connector", () => {
       const again = await send(b.id, "req-9");
       expect(again).toMatchObject({ state: "sent", message: expect.stringContaining("It has closed; read its actual disposition with rig queue show req-9.") });
       expect(again.message).not.toContain("park a row");
-      // Parked too late: block takes an id that isn't qitem-shaped unchecked, and the completion has already passed.
+      // Parked too late: the completion has already passed, and block refuses the closed request item whatever its id.
       await waitRow("req-9-wait");
-      park("req-9-wait", "req-9");
+      expect(() => park("req-9-wait", "req-9")).toThrow(expect.objectContaining({ code: "blocker_not_live" }));
       await pass(b.id);
-      expect(repo.getById("req-9-wait")).toMatchObject({ state: "blocked", blockedOn: "req-9" });
-      // A qitem-shaped request id makes block refuse a closed item outright.
+      expect(repo.getById("req-9-wait")).toMatchObject({ state: "pending", blockedOn: null });
+      // A qitem-shaped request id is refused the same way.
       const shaped = "qitem-20000101000000-00000009";
       expect((await send(b.id, shaped)).state).toBe("sent");
       answer(networkHubRequestId(b, shaped), { state: "done", closureReason: "no-follow-on", resolution: "Looks fine." });

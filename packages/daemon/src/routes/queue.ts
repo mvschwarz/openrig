@@ -14,7 +14,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, typedGateBlockerPrefix, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
@@ -422,6 +422,23 @@ export function queueRoutes(): Hono {
       qitemId: item.qitemId,
       blockedOn: item.blockedOn,
       message: `${item.qitemId} is parked on a blank blocker, which names nothing that can clear it. ${wake} To name what it waits on, park it again with --on <blocker>.`,
+    };
+  }
+  /** #4868: a park on an untyped name that is not a person and names no queue item on this daemon. The name is kept as a
+   *  legacy gate name, as before, so nothing here resumes the row when that wait ends; a task on another machine has a
+   *  typed gate for it. Context, not a refusal: the park and any timer stand. A missing "qitem-…" id is refused before
+   *  this (blocker_not_found), and a typed gate, a blank blocker or a person keeps its own handling. The update has
+   *  already committed when this reads the blocker, so a failed read leaves the advice out rather than failing the park. */
+  function blockerNoLocalItemAdvisory(repo: QueueRepository, item: QueueItem) {
+    const blockedOn = item.blockedOn;
+    if (item.state !== "blocked" || typeof blockedOn !== "string" || blockedOn.trim().length === 0
+      || typedGateBlockerPrefix(blockedOn)) return null;
+    try { if (repo.isPersonAddress(blockedOn) || repo.getById(blockedOn)) return null; } catch { return null; }
+    return {
+      code: "blocker_no_local_item",
+      qitemId: item.qitemId,
+      blockedOn,
+      message: `No queue item named ${blockedOn} was found on this daemon, so no local task will resume ${item.qitemId} automatically when that wait ends; the park keeps ${blockedOn} as a gate name. If ${blockedOn} is a task on another machine, park on external:<host>/<id> with --wake-after <duration> or --wake-watchdog <job-id>: the wake is a reminder to check the remote task, not an automatic watch of it.`,
     };
   }
   /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
@@ -2383,7 +2400,7 @@ export function queueRoutes(): Hono {
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
       const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
-        body.state === "blocked" ? blankBlockerAdvisory(item) : null,
+        body.state === "blocked" ? blankBlockerAdvisory(item) : null, body.state === "blocked" ? blockerNoLocalItemAdvisory(getRepo(c), item) : null,
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),
         codexConfigAdvisory(c, () => getRepo(c).isIssuedConversation(actorSession) || getRepo(c).isSelfRoutedConversation(actorSession)),
         conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution)]

@@ -314,6 +314,9 @@ export class SeatLaunchEnvironment {
     launcherPrefix?: string;
     /** A runner may wrap its child while still requiring a verified launch environment itself. */
     failClosed?: true;
+    /** The command is an OpenRig Pi-protocol runner launch (Pi or a pi-rpc harness): on Windows its leading
+     *  assignments are the runner's environment, as for Pi. */
+    runnerLaunch?: true;
     /** A pinned Claude command already names its executable. */
     claudeShellLookup?: false;
     /** In-place restart only: the shell that will run this command. The pane foreground is the running agent, so it is not probed. Set => a refusal throws. */
@@ -397,7 +400,7 @@ export class SeatLaunchEnvironment {
         // marker, compaction packet root), and the native Pi runner command its
         // launch PATH. Decode every leading assignment word into the child
         // environment, as a POSIX shell would.
-        if (target.runtime === "claude-code" || target.runtime === "pi") {
+        if (target.runtime === "claude-code" || target.runtime === "pi" || target.runnerLaunch) {
           const words = parseLiteralLaunchWords(command);
           while (words[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
             const assignment = words.shift()!;
