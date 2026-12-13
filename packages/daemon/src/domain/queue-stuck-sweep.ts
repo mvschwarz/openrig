@@ -717,7 +717,7 @@ function custodyFindingRoute(db: Database.Database, queueRepo: QueueRepository, 
   return row.destinationSession;
 }
 
-function hasLiveLadder(db: Database.Database, qitemId: string, now: Date, suppressionMinutes: number): boolean {
+function hasLiveLadder(db: Database.Database, qitemId: string, now: Date | undefined, suppressionMinutes: number): boolean {
   const notes = db
     .prepare("SELECT ts, transition_note FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id DESC")
     .all(qitemId) as Array<{ ts: string | null; transition_note: string | null }>;
@@ -729,8 +729,11 @@ function hasLiveLadder(db: Database.Database, qitemId: string, now: Date, suppre
       // unparsable or future timestamp fails open for reporting instead of suppressing
       // forever.
       const tsMs = Date.parse(ts ?? "");
-      const ageMs = now.getTime() - tsMs;
-      return !Number.isNaN(tsMs) && tsMs <= now.getTime() && ageMs <= suppressionMinutes * 60_000;
+      // A dispatcher may write this marker after the pass starts. Judge it at the read, not against the
+      // pass-start snapshot; an injected clock still supplies the exact time for deterministic callers.
+      const nowMs = now?.getTime() ?? Date.now();
+      const ageMs = nowMs - tsMs;
+      return !Number.isNaN(tsMs) && tsMs <= nowMs && ageMs <= suppressionMinutes * 60_000;
     }
   }
   return false;
@@ -1408,7 +1411,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // is reported then. A row with a live retry ladder is left to the ladder.
     // The rule is shared with the reachable-seat retry; a live retry ladder is this sweep's own check.
     const wakeToRetry = (row: QueueItem): boolean => deps.queueRepo.unroutableWakeRetryable(row, now)
-      && !hasLiveLadder(deps.db, row.qitemId, now, suppressionMinutes);
+      && !hasLiveLadder(deps.db, row.qitemId, deps.now, suppressionMinutes);
     const isHumanNotice = (row: QueueItem): boolean => row.deliveryOutcome === "never-posted" || row.deliveryOutcome === "transport-failed";
     // A hosted member with no wake trigger picks up its work by reading the queue: nothing can push work to it, by design.
     // So does a person's own conversation at the address OpenRig issued it (#3964), through the openrig plugin's hooks or
@@ -1474,7 +1477,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // The ladder check runs LAST, so only a row the ladder ALONE would have stopped counts
       // as ladder-suppressed (#1419). Agent wake retries do not own the separate notice to a
       // person: a human notice is never the ladder's to suppress.
-      if (!humanNotice && hasLiveLadder(deps.db, row.qitemId, now, suppressionMinutes)) {
+      if (!humanNotice && hasLiveLadder(deps.db, row.qitemId, deps.now, suppressionMinutes)) {
         if (recordSuppression) suppressedTags.add(findingDedupTag("undelivered-wake", row.qitemId));
         return null;
       }
@@ -1536,7 +1539,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (row.sourceSession === "watchdog@system" && row.tags?.includes("watchdog") && row.tags.includes("queue-only")) return null;
       // The ladder check runs LAST here too: a row the ladder alone would have stopped is
       // ladder-suppressed, and its finding stays open (#1419).
-      if (hasLiveLadder(deps.db, row.qitemId, now, suppressionMinutes)) {
+      if (hasLiveLadder(deps.db, row.qitemId, deps.now, suppressionMinutes)) {
         if (recordSuppression) suppressedTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
         return null;
       }
