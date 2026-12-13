@@ -2703,6 +2703,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       rex: new RexAdapter({
         transport: createRexCliTransport(opts?.rexRun ? { run: opts.rexRun, binary: () => "rex" } : {}),
         tilesOpened: (seats) => rexStatusRelay.tilesOpened(seats),
+        tileDir: nodePath.join(OPENRIG_HOME, "run", "rex-tiles"),
+        exec: (file, args, timeoutMs) => execArgvCommand([file, ...args], timeoutMs === undefined ? undefined : { timeoutMs }),
       }),
     };
 
