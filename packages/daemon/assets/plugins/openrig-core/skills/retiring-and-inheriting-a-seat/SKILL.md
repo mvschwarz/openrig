@@ -61,6 +61,12 @@ threshold you can see coming; fall back to compaction only when a transition was
    cadence, on which surface, and who will hold it after cutover. Carry each duty both in this
    packet and in durable seat state, because recurring duties are the content most often lost at
    a generation boundary while urgent one-off work carries cleanly.
+   **Check outbound reviews and decisions before finalizing the packet and recap.**
+   Use `rig queue list --source <seat@rig> --all --limit 20` to find recent requests,
+   including closed ones. Read each request you cite with `rig queue show <id> --full`,
+   even if it fell outside that list. Check the closure note and carry the latest verdict,
+   the exact candidate it covers, and who acts next into both documents. For example,
+   a review closed with `REQUEST_CHANGES` leaves the author with revisions to make.
    **Write the seat's recap too:** run `rig context recap-write --file <draft>`
    alongside updating `LEARNED.md`. A `rebuild` reads `RECAP.md` before anything else. The format
    the store checks is in `seat-continuity-and-handover`, "Write the seat's recap before a handover".
