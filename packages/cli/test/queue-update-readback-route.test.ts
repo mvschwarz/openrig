@@ -147,6 +147,35 @@ describe("#4541: a park on a blank blocker succeeds and warns", () => {
   });
 });
 
+describe("#4868: rig queue block on an untyped name with no local item succeeds and warns", () => {
+  it.each([["JSON", ["--json"]], ["text", []]] as const)("in the %s receipt", async (_label, flags) => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await claimedRow();
+    const { out, err, exit } = await runCli(["block", id, "--on", "fc-4868-cli-remote", "--wake-after", "30m", "--note", "parked", ...flags]);
+
+    expect(exit, err).toBeFalsy();
+    expect(repo.getByIdOrThrow(id)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-cli-remote" });
+    if (flags.length > 0) {
+      const printed = JSON.parse(out) as { advisories?: Array<{ code?: string; message?: string }> };
+      const advisory = printed.advisories?.find((entry) => entry.code === "blocker_no_local_item");
+      expect(advisory?.message).toMatch(/external:<host>\/<id> with --wake-after <duration> or --wake-watchdog <job-id>/);
+    } else {
+      expect(out).toMatch(/advisory: .*fc-4868-cli-remote.*external:<host>\/<id>/);
+    }
+  });
+
+  it("a block on a live local custom-id row prints no such warning", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    await repo.create({ qitemId: "fc-4868-cli-live", sourceSession: "orch@rig", destinationSession: "dev-y@rig", body: "upstream", nudge: false });
+    const id = await claimedRow();
+    const { out, err, exit } = await runCli(["block", id, "--on", "fc-4868-cli-live", "--note", "parked", "--json"]);
+
+    expect(exit, err).toBeFalsy();
+    const printed = JSON.parse(out) as { advisories?: Array<{ code?: string }> };
+    expect(printed.advisories?.find((entry) => entry.code === "blocker_no_local_item")).toBeUndefined();
+  });
+});
+
 describe("a conversation's close of a question prints the plugin offer's cue first, on stderr", () => {
   // A front-door conversation: it handed its goal over naming itself as the return route.
   const CONVERSATION = "conversation-5d1e8a2c9b30@team";
