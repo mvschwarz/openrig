@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { observeCodexPaneProcess } from "../domain/native-process-lineage.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
 import { createPrivateTextFileAsync } from "../domain/private-text-file.js";
-import { bindNativeSessionName, isEncodedNativeSessionName, logicalNameFromNativeBinding, nativeSessionNameMayBeLegacy, NATIVE_LOGICAL_SESSION_OPTION } from "../domain/terminal/native-session-name.js";
+import { bindNativeSessionName, isEncodedNativeSessionName, logicalNameFromNativeBinding, nativeSessionNameMayBeLegacy, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "../domain/terminal/native-session-name.js";
 import { parentSessionEnvKeys } from "../domain/parent-session-env.js";
 import { windowsCmdBridgeInvocation, windowsPosixBridgeInvocation } from "../domain/windows-cmd-bridge.js";
 import { windowsPowerShell } from "../domain/windows-executables.js";
@@ -109,18 +109,10 @@ export class PsmuxAdapter extends TmuxAdapter {
   }
 
   private async nativeBoundName(logical: string): Promise<string> {
-    const binding = bindNativeSessionName(logical);
-    if (!binding.marker) return logical;
-    const present = await this.nativeSessionExists(binding.physical);
-    const marker = present ? (await this.nativeRaw(["tmux", "show-options", "-qv", "-t", `=${binding.physical}:`, NATIVE_LOGICAL_SESSION_OPTION])).trim() : undefined;
-    const legacy = await this.nativeLegacyName(logical);
-    if (logicalNameFromNativeBinding(binding.physical, marker) === logical) {
-      if (legacy) throw new Error("Ambiguous native logical session name; legacy and mapped sessions both exist");
-      return binding.physical;
-    }
-    if (legacy) return logical;
-    if (!present) throw new Error(`can't find session: ${logical}`);
-    throw new Error("Native session name has no matching logical identity marker");
+    return resolveNativeSessionName(logical, {
+      exists: name => this.nativeSessionExists(name),
+      marker: async name => (await this.nativeRaw(["tmux", "show-options", "-qv", "-t", `=${name}:`, NATIVE_LOGICAL_SESSION_OPTION])).trim(),
+    });
   }
 
   protected override async observedSessionName(physical: string): Promise<string> {

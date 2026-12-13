@@ -13,6 +13,8 @@ function setup(composed: ReturnType<typeof composeView>, env: NodeJS.ProcessEnv 
   const launch = vi.fn(async (_file: string, _args: string[]) => {});
   const exec = vi.fn(async (file: string, args: string[]) => {
     if (file === "C:\\Windows\\System32\\where.exe" && args[0] === "wt.exe") return `${wt}\r\n`;
+    if (file === psmux && args.includes("has-session")) return "";
+    if (file === psmux && args.includes("show-options")) return bindNativeSessionName("five|logical").marker!;
     throw new Error(`unexpected ${file}`);
   });
   const deps = { platform: "win32", env, exists: () => false, exec, launch, sleep: async () => {}, id: () => "id", herdrConfig: () => "", columns: async () => 120 } as WindowDeps;

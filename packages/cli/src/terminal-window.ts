@@ -9,7 +9,7 @@ import { encodeTmuxViewerProof, parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, 
 import { DaemonTimeoutError, terminalAuthHeaders, type DaemonClient } from "./client.js";
 import { shellQuote } from "./cross-host-executor.js";
 import { prepareHerdrLaunchConfig } from "./herdr-launch-config.js";
-import { assertLocalTmux, isLocalTmuxHost, readTmuxServerArgs, tmuxAttachArgv } from "./tmux-attachment.js";
+import { assertLocalTmux, isLocalTmuxHost, readTmuxServerArgs, tmuxAttachArgv, resolveNativeAttachment } from "./tmux-attachment.js";
 import { openRexView } from "./terminal-window-rex.js";
 import { findLiveHerdrWorkspace, fixedSizeWorkspaceNote, type HerdrTab, type LiveWorkspaceSearch } from "@openrig/daemon/herdr-live-workspace";
 import type { FollowControls, OpenAllResult, OpenAllRigResult, OpenViewResult } from "./commands/terminal.js";
@@ -238,11 +238,11 @@ async function windowsTerminal(deps: WindowDeps): Promise<string | { terminal: s
 }
 
 /** wt.exe arguments for one new window: a tab per composed page, a pane per local seat attached in place with psmux. */
-function windowsTerminalWindow(composed: Preview["composed"]) {
+async function windowsTerminalWindow(composed: Preview["composed"], deps: WindowDeps) {
   const server = readTmuxServerArgs(composed.localTmuxServer);
   const degraded = [...composed.degraded];
   const opened: string[] = [];
-  const pages = composed.pages.map(page => page.flatMap(pane => {
+  const pages = (await Promise.all(composed.pages.map(async page => (await Promise.all(page.map(async pane => {
     if (pane.host) {
       degraded.push({ seat: pane.seat, host: pane.host, reason: "Windows Terminal views attach local seats only; open this seat on its own host." });
       return [];
@@ -250,8 +250,9 @@ function windowsTerminalWindow(composed: Preview["composed"]) {
     opened.push(pane.seat);
     // A local tile's argv carries its session and the daemon's tmux (tile-attach.ts: sh,-c,script,name,session,tmux,...server).
     const argv = pane.attachArgv!;
-    return [{ title: pane.label, argv: tmuxAttachArgv({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, "win32") }];
-  })).filter(page => page.length);
+    const target = await resolveNativeAttachment({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, deps.exec);
+    return [{ title: pane.label, argv: tmuxAttachArgv(target, "win32") }];
+  }))).flat()))).filter(page => page.length);
   // wt.exe splits its command line at every unescaped ';'.
   const literal = (word: string) => word.replaceAll(";", "\\;");
   const pane = (tile: { title: string; argv: string[] }) => ["--title", literal(tile.title.replace(/[\0-\x1f]/g, " ")), "--suppressApplicationTitle", ...tile.argv.map(literal)];
@@ -285,7 +286,7 @@ async function openWindowsTerminalView(client: DaemonClient, view: string, deps:
   const { composed, planId } = preview.data;
   if (expectedPlan !== undefined && expectedPlan !== planId) return failure("tmux", "The terminal view changed since preview. Refresh the preview before opening.");
   await assertLocalTmux(client, preview.data.tmux?.mode, "The window launcher must run on the daemon's own desktop; its instance identity could not be confirmed locally.");
-  const { args, opened, degraded, pages } = windowsTerminalWindow(composed);
+  const { args, opened, degraded, pages } = await windowsTerminalWindow(composed, deps);
   if (!pages) return { ...refused("No conversations are attachable."), absent: composed.absent, degraded };
   try {
     await deps.launch(host.terminal, args);
@@ -340,7 +341,7 @@ async function openAllWindowsTerminalWindows(client: DaemonClient, deps: WindowD
       continue;
     }
     const { composed, skipped = [] } = previewRes.data;
-    const { args, opened, degraded, pages } = windowsTerminalWindow(composed);
+    const { args, opened, degraded, pages } = await windowsTerminalWindow(composed, deps);
     if (!pages) {
       const outcome = skipped.length > 0 && composed.absent.length === 0 ? "skipped" : "absent";
       rigs.push({ rig, rigId: identity.id, view, outcome, opened: [], absent: composed.absent, degraded, skipped });
