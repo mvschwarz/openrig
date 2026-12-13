@@ -72,18 +72,18 @@ name replaces it with a new team. Don't run them unless the person asked; check 
 ## Publish the team's roster
 
 A roster tells anyone who uses `rig roster find` who to ask on this team and why. Write one the first time you start,
-after you've claimed the person's goal row and while it's still open, and never replace one that exists. The file is
-outside the project folder, so writing it may stop for the person's approval. If someone is set to answer this seat's
-permission requests (`rig seat set-permissions-to`), the question goes to them first. Otherwise OpenRig uses the one
+after you've claimed the person's goal row and while it's still in progress (not blocked), and never replace one that
+exists. The file is outside the project folder, so writing it may stop for the person's approval. If someone is set to
+answer this seat's permission requests (`rig seat set-permissions-to`), the question goes to them first. Otherwise OpenRig uses the one
 usable return route shared by all your in-progress tasks, including this goal. A missing route, your own address, or
 conflicting active routes means no conversation is selected. Pending or blocked tasks alone do not select one.
 The separate recent-handoff fallback lasts up to an hour, only with no open routed work and nothing in progress.
 A route on another host, or no selected local route, leaves the prompt on its usual escalation path.
 `rig queue show <id> --json` shows a task's recorded `returnRoute`. It can come from the sender's
 `rig queue create --return-route`, or from the openrig plugin when it has this conversation's session key, or a handoff
-that keeps the work's route. Codex MCP without that key creates work without a route; use
-`rig queue create --return-route auto` from that conversation's shell instead.
-So write the roster before you close the goal. A goal the person gives you in your own
+that keeps the work's route. Codex MCP without that key makes no automatic route request; to name this conversation,
+use `rig queue create --return-route auto` from that conversation's shell instead.
+Write the roster before you block or close the goal. A goal the person gives you in your own
 pane has no row; write the roster then, while they're there to answer. If no goal has reached you yet, do this after
 it does:
 
