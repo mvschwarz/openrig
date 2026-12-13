@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { powershellQuote } from "../src/adapters/windows-launch.js";
 import { OmpSeatLauncher, paneDescendants, paneShellState } from "../src/adapters/omp-seat-launch.js";
 import { OmpTuiResumeAdapter } from "../src/adapters/omp-tui-resume.js";
 import { ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
@@ -21,7 +22,7 @@ interface Observed { node: string; args: string[]; cwd: string; env: Record<stri
 describe.runIf(process.platform === "win32")("native Windows omp-tui launch", () => {
   // Each launch runs a real PowerShell process. Allow its full timeout plus
   // fixture setup and cleanup on hosted Windows runners.
-  const shellTimeoutMs = 30_000;
+  const shellTimeoutMs = 60_000;
   const fixtureOverheadMs = 15_000;
   function fixture(exitBeforeReady = false) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tui-native-")); roots.push(root);
@@ -57,10 +58,15 @@ describe.runIf(process.platform === "win32")("native Windows omp-tui launch", ()
       capturePaneContent: async () => "",
       sendShellCommand: async (_target: string, command: string) => {
         commands.push(command);
-        try {
-          execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")],
-            { encoding: "utf8", windowsHide: true, timeout: shellTimeoutMs, env: paneEnv, stdio: "pipe" });
-        } catch { /* The pane shows a failed start; the launcher reads the outcome from the sidecar and the pane. */ }
+        // Like psmux, pass the pane a short invocation of a staged UTF-8 script.
+        const script = path.join(root, `launch-${commands.length}.ps1`);
+        fs.writeFileSync(script, command);
+        const shell = spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command",
+          `& ([scriptblock]::Create([IO.File]::ReadAllText(${powershellQuote(script)})))`],
+          { encoding: "utf8", windowsHide: true, timeout: shellTimeoutMs, env: paneEnv });
+        // A nonzero exit can be intentional. A missing or timed-out shell cannot.
+        if (shell.error) throw shell.error;
+        if (shell.status !== 0 && !exitBeforeReady) throw new Error(`PowerShell exited ${shell.status}: ${shell.stderr}`);
         paneCommand = "pwsh.exe";
         return { ok: true };
       },
