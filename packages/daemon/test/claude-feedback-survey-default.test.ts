@@ -61,11 +61,12 @@ describe.skipIf(process.platform === "win32")("Claude's session-quality survey i
       expect(await f.run(await managedCommand(f), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("1");
     });
 
-    it("keeps a value the rig or member declares, 0 and empty included", async () => {
+    // A spec's env: refuses empty values, so 0 is the declared opt-back-in. The pane holds the member's value over the rig's.
+    it("keeps a value the rig or member declares, 0 included", async () => {
       const rig = fixture({ rigEnv: { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" } });
       expect(await rig.run(await managedCommand(rig), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("0");
-      const member = fixture({ rigEnv: { [CLAUDE_FEEDBACK_SURVEY_ENV]: "1" }, memberEnv: { [CLAUDE_FEEDBACK_SURVEY_ENV]: "" } });
-      expect(await member.run(await managedCommand(member), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "" })).toBe("");
+      const member = fixture({ rigEnv: { [CLAUDE_FEEDBACK_SURVEY_ENV]: "1" }, memberEnv: { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" } });
+      expect(await member.run(await managedCommand(member), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("0");
     });
 
     it("keeps a one-off name recorded on the session", async () => {
@@ -130,7 +131,7 @@ describe.skipIf(process.platform === "win32")("Claude's session-quality survey i
       const plain = fixture();
       expect(await plain.run(await resume(plain), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("1");
       const oneOff = fixture({ sessionMarker: CLAUDE_FEEDBACK_SURVEY_ENV });
-      expect(await oneOff.run(await resume(oneOff), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "" })).toBe("");
+      expect(await oneOff.run(await resume(oneOff), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("0");
     });
 
     it("without the managed launch wiring, the classic command is unchanged", async () => {

@@ -83,7 +83,7 @@ const MANAGED_LAUNCH_KEYS = ["PATH", "HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_D
 /** Claude Code's optional session-quality survey asks for a rating in the terminal, where it can take input meant for an
  *  unattended seat. OpenRig starts Claude with it off (`1`) unless the seat's own environment names this variable: its
  *  rig or member `env:`, a one-off `rig up --env` name, or the daemon's launch environment. A named value is the seat's
- *  choice and is passed as any other, `0` or empty included. */
+ *  choice and is passed as any other, `0` included (Claude Code reads only 1, true, yes and on as turning it off). */
 export const CLAUDE_FEEDBACK_SURVEY_ENV = "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY";
 
 const PANE_TERMINAL_KEYS = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
