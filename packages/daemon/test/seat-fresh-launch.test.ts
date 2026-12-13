@@ -717,6 +717,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         (seat, expected) => service.continueStartup(seat, { afterSignIn: expected }));
     });
     afterEach(() => {
+      vi.restoreAllMocks();
       monitor.stop();
       if (savedClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeHome;
       fs.rmSync(stateDir, { recursive: true, force: true });
@@ -844,7 +845,83 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       expect(pasted).toHaveLength(1);
     });
 
-    it.each(["projection", "last observation"])("r2 an attention clear during %s cancels this paste and later polls", async when => {
+    it.each(["paste", "failure writer"])("r3 a cancellation-read error at the %s delivers or remains recoverable", async when => {
+      const seat = await refusedFirstTurn();
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const prepare = db.prepare.bind(db);
+      let reads = 0;
+      const fault = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (++reads === (when === "paste" ? 3 : 4)) throw new Error("fixture cancellation read unavailable");
+            return get(...args);
+          });
+        }
+        return statement;
+      }) as any);
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        if (when === "failure writer") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe(when === "paste" ? "ready" : "attention_required");
+      expect(warning.mock.calls.flat().join(" ")).toContain("Could not read startup cancellation");
+      expect(pasted).toEqual(when === "paste" ? ["Read the startup instructions"] : []);
+      fault.mockRestore();
+      warning.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("ready");
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it("r3 a throwing cancellation callback cannot bypass the startup failure writer", async () => {
+      const seat = await refusedFirstTurn();
+      const startNode = StartupOrchestrator.prototype.startNode;
+      const fault = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockImplementation(function (input) {
+        if (input.automaticContinuation) input.automaticContinuation.cancelled = () => { throw new Error("fixture callback read unavailable"); };
+        return startNode.call(this, input);
+      });
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text);
+        return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("Could not read startup cancellation");
+      expect(pasted).toEqual([]);
+      fault.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      expect(status(seat.session.id)).toBe("ready");
+      expect(pasted).toEqual(["Read the startup instructions"]);
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(1);
+    });
+
+    it.each(["projection", "last observation", "confirmed then unreadable"])("r2 an attention clear during %s cancels this paste and later polls", async when => {
       const seat = await refusedFirstTurn();
       const activity = new AgentActivityStore({ db, eventBus });
       expect(activity.recordHookEvent({ sessionName: seat.sessionName, runtime: "claude-code", hookEvent: "PermissionRequest",
@@ -866,7 +943,7 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       const project = adapter.project;
       adapter.project = async (...args) => {
         const result = await project(...args);
-        if (when === "projection") await clear();
+        if (when !== "last observation") await clear();
         return result;
       };
       let observations = 0;
@@ -875,10 +952,34 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         if (++observations === 4 && when === "last observation") await clear();
         return { ok: true, activity: { state: "idle" } } as any;
       });
+      let confirmed = false;
+      const prepare = db.prepare.bind(db);
+      const cancellationRead = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (when === "confirmed then unreadable" && sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (confirmed) throw new Error("fixture later cancellation read unavailable");
+            const result = get(...args);
+            confirmed ||= !!result;
+            return result;
+          });
+        }
+        return statement;
+      }) as any);
       await monitor.pollOnce();
       expect(pasted).toEqual([]);
       expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
       expect(error(seat.node.id)).not.toContain("retry this startup automatically");
+      expect(error(seat.node.id)).not.toContain("startup context is still owed");
+      expect(error(seat.node.id)).toContain("If you already supplied the context by hand");
+      expect(error(seat.node.id)).toContain("no further context needs to be sent");
+      expect(error(seat.node.id).split("\n").filter(line => line.startsWith("rig seat "))).toEqual([
+        "rig seat clear-attention '" + seat.sessionName + "' --reason \"startup context supplied by hand\"",
+        "rig seat continue '" + seat.sessionName + "'",
+      ]);
+      cancellationRead.mockRestore();
       adapter.project = project;
       await monitor.pollOnce();
       await monitor.pollOnce();

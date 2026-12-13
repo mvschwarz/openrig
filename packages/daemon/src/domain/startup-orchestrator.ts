@@ -1525,14 +1525,21 @@ export class StartupOrchestrator {
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence,
     readinessCode?: string,
   ): Extract<StartupResult, { ok: false }> {
+    let automaticCancelled = false;
+    let cancellationReadError: string | undefined;
+    try { automaticCancelled = input.automaticContinuation?.cancelled() ?? false; }
+    catch (error) {
+      // Observation failure must never skip the recoverable status/event write below.
+      cancellationReadError = `Could not read startup cancellation; no cancellation confirmed: ${error instanceof Error ? error.message : String(error)}`;
+    }
     if (input.continuationDeferred) {
       status = "attention_required";
       // A refused paste cannot make earlier accepted instructions replayable. Before the first paste, the whole
       // continuation is still owed and keeps the original sign-in failure's identity for the next poll.
       pendingContext = (input.sendOrder ?? 0) <= 1;
       hasPendingWork = true;
-      errors = [`Automatic startup input was not pasted: ${input.continuationDeferred}. The startup context is still owed.`];
-      if (!pendingContext) errors.push(`Some startup input was already sent; inspect the terminal and supply the remaining context by hand, then run:\nrig seat clear-attention ${shellQuote(input.binding.tmuxSession ?? "<seat>")} --reason "startup context supplied by hand"`);
+      errors = [`Automatic startup input was not pasted: ${input.continuationDeferred}.${automaticCancelled ? "" : " The startup context is still owed."}`];
+      if (!pendingContext && !automaticCancelled) errors.push(`Some startup input was already sent; inspect the terminal and supply the remaining context by hand, then run:\nrig seat clear-attention ${shellQuote(input.binding.tmuxSession ?? "<seat>")} --reason "startup context supplied by hand"`);
     }
     if (input.inputDeliveryFailure) {
       // An OMP paste or submission may already be in the native composer. Keep the occupant visible for
@@ -1548,9 +1555,14 @@ export class StartupOrchestrator {
       // The reasons above stay visible; this only says what the status means for the fork.
       errors.push("The fork's startup context is waiting to be sent: this attention status doesn't mean the forked conversation is healthy");
     }
-    if (status === "attention_required" && pendingContext && input.binding.tmuxSession) {
-      errors.push(`After resolving it in ${input.binding.tmuxSession}, run: rig seat continue ${shellQuote(input.binding.tmuxSession)}`);
+    if (status === "attention_required" && input.binding.tmuxSession) {
+      const seat = shellQuote(input.binding.tmuxSession);
+      if (automaticCancelled) errors.push(`Automatic startup retry is stopped. If you already supplied the context by hand, no further context needs to be sent. Clear this attention with:\nrig seat clear-attention ${seat} --reason "startup context supplied by hand"\nOtherwise, ${pendingContext
+        ? `after resolving the terminal's prerequisite, run:\nrig seat continue ${seat}`
+        : "inspect the terminal and supply only the remaining context by hand."}`);
+      else if (pendingContext) errors.push(`After resolving it in ${input.binding.tmuxSession}, run: rig seat continue ${seat}`);
     }
+    if (cancellationReadError) errors.push(cancellationReadError);
     // Why continuing isn't offered, when it's known, for readers that show the choice (node inventory's startupContinuableReason).
     const notContinuable = status === "attention_required" && !pendingContext
       ? input.inputDeliveryFailure ? "a startup input may already be in the input box, so the startup isn't sent again"
@@ -1558,7 +1570,7 @@ export class StartupOrchestrator {
         : input.notContinuable
       : undefined;
     // Freeze the original launch's binding, rather than borrowing a later occupant's identity when sign-in finishes.
-    const signinContinuation = input.automaticContinuation?.cancelled() ? undefined
+    const signinContinuation = automaticCancelled ? undefined
       : input.continuationDeferred && pendingContext === true ? input.automaticContinuation?.original
       : pendingContext === true && readinessCode === "login_required" && (input.sendOrder ?? 0) <= 1
       && input.adapter.runtime === "claude-code" && !input.isRestore && !input.resumeToken && !input.forkSource

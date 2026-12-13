@@ -1837,9 +1837,19 @@ export class SeatLifecycleService {
     }
     // Explicit continue keeps its existing contract. A poll must also match the original failed launch and must not
     // undo clear-attention: that is how an operator who already supplied the context stops the automatic retry.
-    const automaticCancelled = () => !!afterSignIn && !!this.db.prepare(
-      "SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1"
-    ).get(node.id, afterSignIn.eventSeq);
+    let cancellationObserved = false;
+    const automaticCancelled = () => {
+      if (!afterSignIn || cancellationObserved) return cancellationObserved;
+      try {
+        cancellationObserved = !!this.db.prepare(
+          "SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1"
+        ).get(node.id, afterSignIn.eventSeq);
+      } catch (error) {
+        // Unreadable is not a clear. Keep delivering under the idle/empty-box checks, and retain a clear once seen.
+        console.warn(`[startup] Could not read startup cancellation for ${session.session_name}; no cancellation confirmed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return cancellationObserved;
+    };
     const automaticStillCurrent = () => {
       const current = this.latestSession(node.id);
       const live = this.sessionRegistry.getBindingForNode(node.id);
