@@ -203,3 +203,28 @@ it("a retained config selector and settings reach the actual script without unre
   expect(managed.configDir).toBe(configDir);
   expect(output.trimEnd().split("\n")).toEqual([configDir, ...args]);
 });
+
+// #4488: a seat's next launch reuses its recorded start path, so the checks of what that launch can run (a permission
+// mode's capability for `rig seat set-permissions`, a switch preview) ask that Claude, not the one on OpenRig's PATH.
+it("capability checks ask the executable the seat's next launch reuses, not the one on OpenRig's PATH", async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-start-path-check-")));
+  try {
+    const cwd = path.join(root, "seat"), bin = path.join(root, "bin"), recorded = path.join(root, "recorded-claude");
+    for (const dir of [cwd, bin, path.join(root, "home")]) mkdirSync(dir);
+    const noAuto = '  --permission-mode <mode>   Permission mode to use for the session (choices: "acceptEdits", "default", "plan")';
+    writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nprintf '%s\\n' '${noAuto}'\n`, { mode: 0o755 });
+    writeFileSync(recorded, `#!/bin/sh\n${printsHelp}`, { mode: 0o755 });
+    const db = new Database(":memory:"); open.push(db);
+    db.exec(`CREATE TABLE nodes(id TEXT, runtime TEXT, cwd TEXT);
+      CREATE TABLE bindings(id TEXT, node_id TEXT, tmux_session TEXT, tmux_pane TEXT);
+      CREATE TABLE occupant_tenures(node_id TEXT, generation_uuid TEXT, generation_ordinal INTEGER);`);
+    db.prepare("INSERT INTO nodes VALUES ('node','claude-code',?)").run(cwd);
+    db.exec("INSERT INTO bindings VALUES ('binding','node','seat','%1'); INSERT INTO occupant_tenures VALUES ('node','generation-1',1)");
+    const managed = new ClaudeManagedLaunch(db, { PATH: bin, HOME: path.join(root, "home") }, {});
+    // With no start path to reuse, the Claude on OpenRig's PATH answers, and it has no auto mode.
+    await expect(managed.prepare({ nodeId: "node" }, "auto")).rejects.toThrow();
+    managed.seatStartExecutable = () => recorded;
+    await expect(managed.prepare({ nodeId: "node" }, "auto")).resolves.toMatchObject({ executable: recorded });
+    expect(await managed.runtimeSwitchPermissionModes("node", "claude-code")).toContain("auto");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

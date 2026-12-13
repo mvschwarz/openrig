@@ -647,7 +647,10 @@ export class ClaudeInPlaceRestart {
     const startPath = recorded ?? (seatRecord?.launcher && !isVersionFile(seatRecord.launcher) ? seatRecord : null);
     // A record that names only a version-specific file has no launcher to keep (a backstop: every writer now records no
     // launcher when only the running file is named).
-    const launcher = startPath?.launcher && !isVersionFile(startPath.launcher) ? this.recordedLauncher(startPath)
+    const fromRecord = startPath?.launcher && !isVersionFile(startPath.launcher) ? this.recordedLauncher(startPath) : null;
+    // The seat's earlier record counts only while its launcher still resolves: one since removed isn't how this process
+    // started, so reconstruction stands, as before records. This process's own record keeps its refusal.
+    const launcher = fromRecord && (fromRecord.target || recorded) ? fromRecord
       // With no record of this launch, it found `claude` on a PATH: a classic launch typed it into its shell, and a managed
       // one looked it up on the PATH it gave Claude. That lookup, on the running Claude's own PATH, comes first. A record
       // that names no launcher (a kept pane's relaunch of its file looked nothing up) stays unknown: it isn't looked up.
@@ -728,7 +731,7 @@ export class ClaudeInPlaceRestart {
     // file instead. Said, never refused (`--restart-anyway` is the person's confirmation).
     const shellOnly = (recorded ?? seatRecord)?.paneShell;
     if (shellOnly === "alias" || shellOnly === "function") {
-      unknown.push(`the seat's \`claude\` is a shell ${shellOnly} in its pane, which a restart in place doesn't run; it relaunches the file the running Claude runs`);
+      unknown.push(`the seat's \`claude\` is a shell ${shellOnly} in its pane, which a restart in place doesn't run; it relaunches ${launcher.target} instead`);
     }
     if (!launcher.launcher) {
       unknown.push(`the installation's launcher (${launcher.detail})`);

@@ -27,7 +27,7 @@ import {
   isPerSeatRoleStartupFile,
 } from "./managed-blocks.js";
 import { decideManagedBlock, pruneKeptManagedBlock, recordManagedBlockWrite, type ManagedBlockRecords } from "./managed-block-records.js";
-import { resolveConcreteHint } from "./runtime-adapter.js";
+import { resolveConcreteHint, type NodeBinding, type RuntimeAdapter } from "./runtime-adapter.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
 import type { NodeStartupSnapshot } from "./types.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "./seat-skill-storage.js";
@@ -108,6 +108,21 @@ export function hasCompleteGuidanceBlock(content: string, blockId: string): bool
 }
 
 /** The guidance file a seat's managed blocks live in, and the blocks it should hold on restore. */
+/** An OMP seat's managed guidance is its own agent folder's AGENTS.md, and which folder follows the seat's storage
+ *  (omp-seat-location.ts): a switch's successor writes into its staging folder, and a later restore's new tenure runs in
+ *  the canonical one. The saved choice is reconciled with the folder the restored launch runs in, by the adapter's own
+ *  answer for its binding once that tenure is registered, so the repair before a resume, the startup replay and the check
+ *  after the launch use the file the process reads. Another runtime, a saved repository choice, or no answer keeps the
+ *  saved choice; while the successor is still current the answer is its staging file, which its teardown uses. */
+export async function locatedGuidanceContext(ctx: NodeStartupSnapshot | null, adapter: Pick<RuntimeAdapter, "guidanceFileFor"> | undefined,
+  binding: NodeBinding | undefined): Promise<NodeStartupSnapshot | null> {
+  if (!ctx?.guidanceFile || ctx.runtime !== "omp-tui" || !binding || !adapter?.guidanceFileFor) return ctx;
+  try {
+    const file = (await adapter.guidanceFileFor(binding)).file;
+    return file && file !== ctx.guidanceFile ? { ...ctx, guidanceFile: file } : ctx;
+  } catch { return ctx; }
+}
+
 export function seatGuidance(
   startupCtx: NodeStartupSnapshot | null,
   cwd: string | null | undefined,

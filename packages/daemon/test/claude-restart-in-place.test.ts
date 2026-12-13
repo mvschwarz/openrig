@@ -978,10 +978,25 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(w.launcherInputs, "no lookup on the running Claude's PATH").toEqual([]);
   });
 
-  it.each(["alias", "function"] as const)("a seat whose pane shell's `claude` was a shell %s: the plan says a restart relaunches the file instead", async (kind) => {
+  // A seat record whose launcher was since removed isn't how this process started: the restart reconstructs, as before
+  // records. This process's own record still refuses when its launcher is gone.
+  it("a seat record whose launcher no longer resolves falls back to reconstruction; this process's own record still refuses", async () => {
+    const GONE = "/opt/removed-wrapper/claude";
+    const w = world({ launcherNow: { [GONE]: null } });
+    w.sessionRegistry.recordClaudeLaunch(w.session.id, { pid: 999, startedAt: LSTART, launcher: GONE, launcherHow: "the pane shell's `claude`, as it resolved it at this launch",
+      paneShell: "path", executable: GONE, version: "2.1.299", by: "startup", recordedAt: "2026-10-12T18:00:00.000Z" });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan, JSON.stringify(plan)).toMatchObject({ launcher: { launcher: CLAUDE, retained: false } });
+    expect(w.launcherInputs.map((input) => input.typed)).toEqual(["claude"]);
+    const own = world({ launchRecord: { launcher: GONE }, launcherNow: { [GONE]: null } });
+    expect(await own.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "launch_unreadable" });
+  });
+
+  it.each(["alias", "function"] as const)("a seat whose pane shell's `claude` was a shell %s: the plan names the file a restart relaunches instead", async (kind) => {
     const w = world({ launchRecord: { launcher: null, launcherHow: `the pane shell's \`claude\` is an ${kind}; only that shell can run it again`, paneShell: kind } });
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
-    expect(plan.change.unknown.join(" | "), JSON.stringify(plan.change)).toContain(`a shell ${kind} in its pane, which a restart in place doesn't run`);
+    expect(plan.change.unknown.join(" | "), JSON.stringify(plan.change))
+      .toContain(`a shell ${kind} in its pane, which a restart in place doesn't run; it relaunches ${plan.launcher.target} instead`);
   });
 
   it("--verify credits only the replacement's own record, not one for another process or another launch", async () => {

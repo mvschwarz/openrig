@@ -37,7 +37,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
-import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, versionOfRunningFile } from "./claude-launch-record.js";
+import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runningClaudeFile, versionOfRunningFile } from "./claude-launch-record.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
@@ -463,7 +463,8 @@ export class StartupOrchestrator {
       } else if (lookedUp) {
         launcher = null;
         how = `the pane shell's \`claude\` is an ${lookedUp.kind}; only that shell can run it again`;
-        executable = process.executablePath;
+        // The file it runs: an npm install's Claude runs as node's script, and node's version isn't Claude's.
+        executable = runningClaudeFile(process.executablePath, processArgv(observed.process.command));
         paneShell = lookedUp.kind;
       } else if (launched) {
         // A launch that names only its executable (a kept pane's resolved file) names no launcher: never take the file for one.

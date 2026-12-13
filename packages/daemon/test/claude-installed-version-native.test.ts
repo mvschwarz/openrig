@@ -310,15 +310,32 @@ describe.runIf(available())("Claude installed version, native (private tmux sock
 
   it("npm's node-run cli.js (observation only): what the launch records and what the plan answers", async () => {
     writeNpm("2.1.300");
+    // npm's Claude names its process `claude`, which on Linux also replaces its command line: the process runs node, and the
+    // script node runs can no longer be read from it. This stub does so once the launch is up (the marker), as a running one is.
+    const titled = nodePath.join(root, "npm-title-now");
+    fs.writeFileSync(npmScript, npmCli("2.1.300").replace('const fs = require("fs");',
+      `const fs = require("fs");\nsetInterval(() => { if (fs.existsSync(${JSON.stringify(titled)})) process.title = "claude"; }, 50);`), { mode: 0o755 });
     const link = nodePath.join(npm, "bin", "claude");
     fs.mkdirSync(nodePath.dirname(link), { recursive: true });
     fs.rmSync(link, { force: true });
     fs.symlinkSync("../lib/node_modules/@anthropic-ai/claude-code/cli.js", link);
-    const { first, record, post } = await setup("npm-node", { seatPath: `${nodePath.join(npm, "bin")}:${toolBin}:/usr/bin:/bin`, command: "claude" });
+    const ctx = await setup("npm-node", { seatPath: `${nodePath.join(npm, "bin")}:${toolBin}:/usr/bin:/bin`, command: "claude" });
+    const { first, record, post } = ctx;
     const plan = await post("restart-plan");
     fs.writeFileSync(nodePath.join(process.env["QA_DUMP"] ?? root, "npm-node.json"), JSON.stringify({ argv01: first.args.split(" ").slice(0, 2).map((a) => a.replace(root, "<root>")),
       record: record(), planStatus: plan.status, planCode: plan.body.code ?? null, planMessage: plan.body.message ?? null }, null, 1));
     expect(plan.status).toBeGreaterThanOrEqual(200);
+    // The pane shell's `claude` was an alias: the file it runs is node's script, which its command line no longer names, so
+    // the record names no file and no version, with a note, never node's own version.
+    fs.writeFileSync(titled, "");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const lookup = nodePath.join(root, "run", "claude-lookup", "npm-node");
+    fs.mkdirSync(nodePath.dirname(lookup), { recursive: true });
+    fs.writeFileSync(lookup, "alias\n");
+    await (ctx.app.startupOrchestrator as unknown as { recordClaudeLaunch(sessionId: string, target: string, cwd: string, launched: unknown,
+      pinned: unknown, freshToken: unknown, lookupFile: string): Promise<void> }).recordClaudeLaunch(ctx.sessionId, ctx.pane, work, undefined, undefined, undefined, lookup);
+    expect(record(), JSON.stringify(record())).toMatchObject({ pid: first.pid, paneShell: "alias", executable: null, version: null,
+      versionNote: expect.any(String) });
   }, 90_000);
 
   it("native: the launcher symlink repointed to a new version while the old file stays — the relaunch runs the new one", async () => {

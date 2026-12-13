@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { isCustomLauncherScript, isRunningFileItself, isVersionFile, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher, runsUnchangedFile } from "../src/domain/claude-launch-record.js";
+import { isCustomLauncherScript, isRunningFileItself, isVersionFile, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher, runningClaudeFile, runsUnchangedFile } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 import { readClassicLookup } from "../src/domain/startup-orchestrator.js";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -163,6 +163,20 @@ describe("parseClaudeLaunchRecord", () => {
     expect(parseClaudeLaunchRecord(JSON.stringify({ launcher: "/l" }))).toBeNull();
     expect(parseClaudeLaunchRecord("not json")).toBeNull();
     expect(parseClaudeLaunchRecord(null)).toBeNull();
+  });
+});
+
+// The file a running Claude runs, for its version: never a script runtime, whose version is the runtime's, not Claude's.
+describe("runningClaudeFile", () => {
+  it.each([
+    ["a native executable", "/home/u/.local/share/claude/versions/2.1.330", ["claude", "--resume", "x"], "/home/u/.local/share/claude/versions/2.1.330"],
+    ["node running npm's script", "/usr/bin/node", ["node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js", "--resume", "x"], "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"],
+    ["node whose command line was renamed", "/usr/bin/node", ["claude"], null],
+    ["node with a relative script", "/usr/bin/node", ["node", "cli.js"], null],
+    ["bun", "/opt/bun/bin/bun", ["bun", "/opt/claude/cli.js"], "/opt/claude/cli.js"],
+    ["nothing read", null, ["claude"], null],
+  ] as const)("%s", (_label, executable, argv, expected) => {
+    expect(runningClaudeFile(executable, argv)).toBe(expected);
   });
 });
 

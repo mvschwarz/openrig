@@ -219,6 +219,12 @@ export class ClaudeManagedLaunch {
 
   /** Where a launch that didn't apply the seat's token is recorded (the daemon's event log); unset, it's only reported. */
   onTokenNotApplied?: (event: Extract<RigEvent, { type: "seat.claude_token_not_applied" }>) => void;
+  /** The executable the seat's next launch reuses from its recorded start path (#4488; startup wires seatStartExecutable):
+   *  a capability check that names no executable checks that one, so it answers for the Claude the launch will run. */
+  seatStartExecutable?: (nodeId: string) => string | undefined;
+  private seatStart(nodeId: string): string | undefined {
+    try { return this.seatStartExecutable?.(nodeId); } catch { return undefined; }
+  }
 
   /** A launch is starting Claude without the seat's own token: record it, and return what the launch reports. */
   tokenNotApplied(nodeId: string, ref: ClaudeSeatTokenRef, reason: string): string {
@@ -401,7 +407,8 @@ export class ClaudeManagedLaunch {
   async runtimeSwitchPermissionModes(nodeId: string, fromRuntime: string, accountHome?: string | null): Promise<string[] | null> {
     const before = this.target(nodeId, fromRuntime);
     const cwd = before.cwd!;
-    const context = () => this.context(cwd, nodeId, accountHome === undefined ? this.accountHome(nodeId) : accountHome);
+    const executable = this.seatStart(nodeId);
+    const context = () => this.context(cwd, nodeId, accountHome === undefined ? this.accountHome(nodeId) : accountHome, executable);
     const launch = context();
     const modes = await this.readPermissionModes(cwd, launch);
     if (JSON.stringify(this.target(nodeId, fromRuntime)) !== JSON.stringify(before)
@@ -443,7 +450,9 @@ export class ClaudeManagedLaunch {
     if (accountHome) this.assertAccountHome(target.nodeId, accountHome, target.accountHome ? target.accountToken ?? null : undefined);
     const credentialKeys: readonly string[] = accountHome ? ACCOUNT_HOME_PROVIDER_ENV : [];
     const isCredentialKey = (key: string) => credentialKeys.includes(this.platform === "win32" ? key.toUpperCase() : key);
-    const context = this.context(cwd, target.nodeId, accountHome, target.executable, target.script, target.continuationConfigDir);
+    // A target that names no executable (a permission-mode check) gets the one the seat's next launch runs.
+    const executable = target.executable ?? (target.script ? undefined : this.seatStart(target.nodeId));
+    const context = this.context(cwd, target.nodeId, accountHome, executable, target.script, target.continuationConfigDir);
     // Resolved as the classic launch and preflight do (daemon PATH and daemon cwd). A missing or invalid wrapper refuses the launch; there is no unwrapped fallback.
     let wrapper: string[] = [];
     if (target.launchWrapper?.length) {
@@ -462,7 +471,7 @@ export class ClaudeManagedLaunch {
     const assertCurrent = () => {
       if (accountHome) this.assertAccountHome(target.nodeId, accountHome, target.accountHome ? target.accountToken ?? null : undefined);
       if (JSON.stringify(this.target(target.nodeId, switching?.fromRuntime)) !== JSON.stringify(before)
-        || JSON.stringify(this.context(cwd, target.nodeId, accountHome, target.executable, target.script, target.continuationConfigDir)) !== JSON.stringify(context)
+        || JSON.stringify(this.context(cwd, target.nodeId, accountHome, executable, target.script, target.continuationConfigDir)) !== JSON.stringify(context)
         || JSON.stringify(inheritedKeys()) !== JSON.stringify(inherited)) {
         throw new Error("Claude managed launch context changed during capability discovery/input; retry explicitly.");
       }

@@ -72,6 +72,16 @@ export function launcherTarget(launcher: string): string | null {
   } catch { return null; }
 }
 
+/** The seat's recorded start path as its next launch reuses it (#4488): the record's launcher and the file it selects
+ *  now (an update since is the Claude that starts), or null when the record names no launcher (a shell alias or function,
+ *  or only a version file) or that launcher no longer resolves. The launch and every check of what it can run (a
+ *  permission mode's capability, a switch preview) share this one selection. */
+export function seatStartExecutable(record: ClaudeLaunchRecord | null | undefined): { executable: string; launcher: string } | null {
+  if (!record?.launcher || isVersionFile(record.launcher)) return null;
+  const executable = launcherTarget(record.launcher);
+  return executable ? { executable, launcher: record.launcher } : null;
+}
+
 export const SCRIPT_RUNTIMES = /^(?:node|nodejs|bun)(?:\.exe)?$/i;
 
 /** A native installer's version-specific file (`…/claude/versions/2.1.300`): what a launcher selects, never the
@@ -180,6 +190,15 @@ export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Rea
     return { launcher: null, file: input.executablePath, how: "only the OS's name for its executable (the resolved file, not a launcher) was found" };
   }
   return { launcher: null, file: null, how: "neither its command line, its PATH nor the OS names it" };
+}
+
+/** The file a running Claude runs, from its executable and command line: the executable, or, when that is a script
+ *  runtime (an npm install's Claude run by node), the absolute script it runs; null when that script isn't named. Never
+ *  the runtime, whose version isn't Claude's. */
+export function runningClaudeFile(executablePath: string | null, argv: readonly string[]): string | null {
+  if (!executablePath || !SCRIPT_RUNTIMES.test(nodePath.basename(executablePath))) return executablePath;
+  const script = argv[1];
+  return script && nodePath.isAbsolute(script) ? script : null;
 }
 
 /** `name` looked up on a process's own PATH (relative entries against its folder), as its shell would. */

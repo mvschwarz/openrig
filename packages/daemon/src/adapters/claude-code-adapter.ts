@@ -44,7 +44,7 @@ import { observeClaudePermission } from "../domain/permission-drift.js";
 import { claudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
 import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
 import { fileStartsWithShebang, type ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
-import { isVersionFile, launcherTarget, type ClaudeLaunchRecord } from "../domain/claude-launch-record.js";
+import { seatStartExecutable, type ClaudeLaunchRecord } from "../domain/claude-launch-record.js";
 import type { OwnedSettingSelection } from "../domain/claude-restart-compose.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
@@ -496,10 +496,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       try { recorded = this.seatStartPath?.(binding.nodeId) ?? null; } catch { recorded = null; }
       // The launcher is resolved now, at this launch, as the kept pane's and the managed launch's are: an update the
       // installation made since (its launcher repointed) is the Claude that starts, and the record names both.
-      const selected = recorded?.launcher && !isVersionFile(recorded.launcher) ? launcherTarget(recorded.launcher) : null;
-      if (recorded?.launcher && selected) {
-        binding.claudeExecutable = selected;
-        binding.claudeLauncher = { path: recorded.launcher, how: "the seat's recorded start path, reused", reconstructed: false };
+      const selected = seatStartExecutable(recorded);
+      if (selected) {
+        binding.claudeExecutable = selected.executable;
+        binding.claudeLauncher = { path: selected.launcher, how: "the seat's recorded start path, reused", reconstructed: false };
       } else if ((recorded?.paneShell === "alias" || recorded?.paneShell === "function") && binding.permissionMode !== undefined) {
         startPathWarning = `This seat's \`claude\` is a shell ${recorded.paneShell} in its pane, which a launch with a permission mode can't run; it started the \`claude\` on OpenRig's PATH instead.`;
       }
@@ -710,7 +710,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       });
       // As with a fresh launch, nothing is read back from Claude's session files: a same-name
       // file can belong to an earlier occupant or another seat sharing the config directory.
-      return { ok: true, resumeToken: forkSessionId, resumeType: "claude_id", appliedLaunch: appliedWith(autoMode.block ?? null), ...launchedExecutable, ...launchNotes() };
+      return { ok: true, resumeToken: forkSessionId, resumeType: "claude_id", appliedLaunch: appliedWith(autoMode.block ?? null), ...launchedExecutable, ...lookupResult, ...launchNotes() };
     }
 
     const generatedSessionId = opts.resumeToken ? null : this.sessionIdFactory();

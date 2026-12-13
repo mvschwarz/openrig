@@ -3,6 +3,9 @@ import { piAccountStateRoot, piAccountSwitchStateRoot } from "../src/domain/pi-a
 import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
+import { locatedGuidanceContext } from "../src/domain/restore-guidance.js";
+import type { NodeStartupSnapshot } from "../src/domain/types.js";
+import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
 import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
 import { ompFiles } from "./helpers/omp-files.js";
@@ -269,6 +272,10 @@ describe("live seat runtime switch", () => {
       // The successor's own guidance file rides with its saved context, as a start records it, so a restore looks there.
       expect((db.prepare("SELECT guidance_file FROM node_startup_context WHERE node_id = ?").get(nodeId) as { guidance_file: string | null } | undefined)
         ?.guidance_file).toBe(path.join(launcher.paths(staging).agentDir, "AGENTS.md"));
+      // While the successor is current, a restore's reconciliation keeps that staging file (its teardown reads it).
+      const savedGuidance: NodeStartupSnapshot = { projectionEntries: [], resolvedStartupFiles: [], startupActions: [], runtime: "omp-tui",
+        guidanceFile: path.join(launcher.paths(staging).agentDir, "AGENTS.md") };
+      expect((await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding))?.guidanceFile).toBe(savedGuidance.guidanceFile);
       expect(restarted.readSessionFile(SEAT)).toMatchObject({ ok: true, sessionFile: expect.stringContaining(staging) });
       if (scenario === "success") {
         const received = restarted.prepareInput(SEAT, "Next operator message");
@@ -306,6 +313,10 @@ describe("live seat runtime switch", () => {
         expect(restartedLauncher.paths(SEAT)).toEqual(originalPaths);
         sessionRegistry.registerSession(nodeId, SEAT);
         expect(ompSeatLocation(db, SEAT).storageSession).toBe(SEAT);
+        // Down, then a restore: its launch registers this new tenure, which runs in the canonical folder, so the saved
+        // guidance file is reconciled with that folder's AGENTS.md for the restore's repair, replay and check.
+        expect((await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding))?.guidanceFile)
+          .toBe(path.join(originalPaths.agentDir, "AGENTS.md"));
       }
     });
 

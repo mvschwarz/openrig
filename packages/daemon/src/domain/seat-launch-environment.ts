@@ -440,23 +440,29 @@ export class SeatLaunchEnvironment {
         const token = !accountHome && target.claudeTokenStep && shell !== "fish" ? [target.claudeTokenStep] : [];
         if (!accountHome && target.claudeTokenStep && !token.length) target.onClaudeTokenOmitted?.(shellCantRunTokenStep(shell));
         if (target.claudeShellLookup === false) return [...token, launch].join("\n");
+        // What the shell's lookup found, by the shape of `command -v`'s answer and never its text, for the launch's record.
+        // An alias is matched first: its text can hold a slash (`alias claude='/opt/bin/claude --flag'`) without being a
+        // path, and ksh93 answers with the alias's quoted text alone ('…', or $'…' when it holds a quote). A relative answer
+        // (a relative PATH entry, in bash) is made absolute against the pane's directory, where it was looked up.
+        const lookupRecord = target.claudeLookupFile ? [
+          "case \"$_openrig_claude_executable\" in 'alias '*|\\'*|\\$\\'*) _openrig_claude_lookup=alias ;; " +
+            "/*) _openrig_claude_lookup=\"$_openrig_claude_executable\" ;; */*) _openrig_claude_lookup=\"$PWD/$_openrig_claude_executable\" ;; " +
+            "'') _openrig_claude_lookup=none ;; *) _openrig_claude_lookup=function ;; esac",
+          `printf '%s\\n' "$_openrig_claude_lookup" > ${shellQuote(target.claudeLookupFile)} 2>/dev/null || :`,
+        ] : [];
         // ksh calls a function without exporting a leading assignment that isn't already
-        // exported, so it keeps the form above, where every assignment reaches Claude.
+        // exported, so it keeps the form above, where every assignment reaches Claude. ksh and mksh, which source the
+        // launch as bash does, record their lookup first.
         if (!["bash", "zsh", "sh", "dash"].includes(shell)) {
           if (wrapped) throw new Error("Non-POSIX pane");
-          return [...token, launch].join("\n");
+          const kshLookup = ["ksh", "mksh"].includes(shell) && lookupRecord.length
+            ? ["_openrig_claude_executable=$(command -v claude) || _openrig_claude_executable=", ...lookupRecord] : [];
+          return [...kshLookup, ...token, launch].join("\n");
         }
         // A file command must replace the staging subshell so tmux observes
         // Claude as the foreground process. Keep aliases/functions intact and
         // pass the original leading assignments through a subshell-local function.
         // The constant eval defers function-name parsing until alias lookup is ruled out.
-        // What the shell's lookup found, by the shape of `command -v`'s answer and never its text, for the launch's record.
-        // An alias is matched first: its text can hold a slash (`alias claude='/opt/bin/claude --flag'`) without being a path.
-        const lookupRecord = target.claudeLookupFile ? [
-          "case \"$_openrig_claude_executable\" in 'alias '*) _openrig_claude_lookup=alias ;; " +
-            "*/*) _openrig_claude_lookup=\"$_openrig_claude_executable\" ;; '') _openrig_claude_lookup=none ;; *) _openrig_claude_lookup=function ;; esac",
-          `printf '%s\\n' "$_openrig_claude_lookup" > ${shellQuote(target.claudeLookupFile)} 2>/dev/null || :`,
-        ] : [];
         return [
           `if _openrig_claude_executable=$(command -v claude) && ${wrapped ? '[ "$_openrig_claude_executable" != claude ] && ' : ''}[ -f "$_openrig_claude_executable" ] && [ -x "$_openrig_claude_executable" ]; then`,
           '  case "$_openrig_claude_executable" in',

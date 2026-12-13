@@ -93,6 +93,18 @@ it.each(["fresh", "resume", "fork"] as const)("delivers oversized composed Claud
   } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
 });
 
+// A classic launch that types `claude` names the file its pane shell writes the lookup to, on every route, so startup
+// records the start path the shell found (an alias or function included) rather than reconstructing it.
+it.each(["fresh", "resume", "fork"] as const)("a classic %s launch returns its lookup file", async kind => {
+  const stateDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-lookup-"));
+  try {
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(), stateDir, sleep: async () => {} });
+    const result = await adapter.launchHarness(makeBinding(), { name: "seat", ...(kind === "resume" ? { resumeToken: "previous" } : {}),
+      ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
+    expect(result).toMatchObject({ ok: true, classicLookupFile: expect.stringContaining(nodePath.join(stateDir, "run", "claude-lookup", "n1-")) });
+  } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+});
+
 it("checks the captured settings actually sent on a provider continuation", async () => {
   const tmux = mockTmux();
   const stateDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "claude-settings-"));
