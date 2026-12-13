@@ -116,11 +116,11 @@ export const QUEUE_CASES: readonly QueueCase[] = [
   } },
   { name: "one answer per question; a complete set doesn't change", async run(s, check) {
     await s.queue.create({ id: "q-ask", source: "s@r", destination: s.person, body: "two questions", questions: QUESTIONS });
-    check.equal((await s.queue.answer("q-ask", s.person, "ship", "no")).decision.kind, "record", "first choice");
-    check.equal((await s.queue.answer("q-ask", s.person, "ship", "yes")).decision.kind, "record", "a changed choice");
+    check.equal((await s.queue.answer("q-ask", s.person, "ship", "no")).decision, { kind: "record", answers: { ship: "no" }, complete: false }, "first choice");
+    check.equal((await s.queue.answer("q-ask", s.person, "ship", "yes")).decision, { kind: "record", answers: { ship: "yes" }, complete: false }, "a changed choice");
     check.equal((await s.queue.answer("q-ask", s.person, "ship", "yes")).decision.kind, "unchanged", "the same choice again");
     check.equal((await s.queue.answer("q-ask", s.person, "when", "now")).decision, { kind: "record", answers: { ship: "yes", when: "now" }, complete: true }, "the set completes");
-    check.equal((await s.queue.answer("q-ask", s.person, "when", "later")).decision.kind, "unchanged", "a late click");
+    check.equal((await s.queue.answer("q-ask", s.person, "when", "later")).decision, { kind: "unchanged", answers: { ship: "yes", when: "now" }, complete: true }, "a late click");
     check.equal(s.notes("q-ask").filter((n) => n.startsWith("human-answer-recorded")).length, 3, "three recorded answers");
   } },
   { name: "an unknown question or option is refused", async run(s, check) {
@@ -131,7 +131,8 @@ export const QUEUE_CASES: readonly QueueCase[] = [
   { name: "done needs a closure reason, and closes once", async run(s, check) {
     await create(s, "q-a");
     check.equal(await refusalOf(() => s.queue.finish("q-a", "d@r", { reason: "" })), "missing_closure_reason", "no reason");
-    check.equal((await s.queue.finish("q-a", "d@r", { reason: "no-follow-on" })).item.state, "done", "closed");
+    const closed = (await s.queue.finish("q-a", "d@r", { reason: "no-follow-on" })).item;
+    check.equal([closed.state, closed.closureReason], ["done", "no-follow-on"], "closed, with its reason");
     check.equal(await refusalOf(() => s.queue.finish("q-a", "d@r", { reason: "no-follow-on" })), "note_append_fields_not_admitted", "again");
     check.equal(await refusalOf(() => s.queue.cancel("q-a", "d@r")), "terminal_reopen_requires_ack", "cancel after done");
   } },
@@ -194,7 +195,7 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     const moved = await s.queue.handoff("q-a", "a@r", "t@r", { successorId: "q-a2" });
     const next = moved.successor.id;
     check.equal(next === "q-a2", s.takesSuccessorIds, "the successor's id is the caller's where the host takes it");
-    check.equal([moved.item.state, moved.item.handedOffTo], ["handed-off", "t@r"], "the source");
+    check.equal([moved.item.state, moved.item.handedOffTo, moved.item.closureReason], ["handed-off", "t@r", "handed_off_to"], "the source");
     check.equal([moved.successor.state, moved.successor.destination, moved.successor.handedOffFrom, moved.successor.body],
       ["pending", "t@r", "q-a", "do it"], "the successor");
     check.equal([s.item("q-w")?.state, s.item("q-w")?.blockedOn], ["blocked", next], "w's wait follows the work");
