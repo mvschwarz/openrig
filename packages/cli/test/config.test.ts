@@ -296,7 +296,7 @@ describe("Config CLI", () => {
     expect(parsed.health.contextPressure).toEqual({ warningPercent: 95, criticalPercent: 99 });
   });
 
-  // decision-20261208-0053: an origin the browser boundary reads as written and ignores is saved as written, and the set says so.
+  // An origin the browser boundary reads as written and ignores is saved as written, and the set says so.
   it("rig config set daemon.allowed_origins saves an entry the browser check ignores, and warns with the entry and the expected form", async () => {
     const prev = process.env.OPENRIG_ALLOWED_ORIGINS; delete process.env.OPENRIG_ALLOWED_ORIGINS;
     try {

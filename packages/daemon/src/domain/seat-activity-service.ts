@@ -110,7 +110,9 @@ export interface SeatActivityServiceDeps {
   now?: () => Date;
   /** Visible prompt observation: null means capture could not establish a state. */
   permissionPromptReader?: (sessionName: string, runtime: string) => Promise<boolean | null>;
-  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string) => void;
+  /** `verified`: a confirmed prompt was seen on the pane, or the runtime's own request is its prompt (Claude). A Codex request
+   *  confirmed only because its pane couldn't be read (permission_request_unverified) is unverified. */
+  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
   /** Claude pid.json, consulted for seats declaring self-report. */
   selfReportReader?: (sessionName: string, seatNodeId: string) => ActivityEvidence | null;
   /** Existing bounded pane observations; only a fresh Codex working frame contributes activity. */
@@ -330,6 +332,21 @@ export class SeatActivityService {
     else if (seat.selfReportUnread >= 2 && seat.sources.delete(CLAUDE_SELF_REPORT_SOURCE)) this.arbitrate(seat);
   }
 
+  /** Whether the seat's confirmed permission prompt is verified now: Claude's request is its prompt (another runtime that
+   *  verifies its own requests would read as unverified here, which under-credits its waits: the safe direction); a Codex request
+   *  counts only while its pane's latest read shows it. A pane that couldn't be read confirms it as permission_request_unverified,
+   *  and an earlier sighting doesn't verify a later unreadable read. */
+  private permissionVerified(seat: { permissions: Map<string, { confirmed: boolean; showing: boolean }> }, runtime: string): boolean {
+    return runtime === "claude-code" || [...seat.permissions.values()].some(request => request.confirmed && request.showing);
+  }
+
+  /** Records the held prompt's change for the activity record (permissionPromptChanged), and the verification it was recorded with. */
+  private recordPermissionPrompt(seat: SeatLadderState, confirmed: boolean, runtime: string): void {
+    const verified = this.permissionVerified(seat, runtime);
+    this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
+    seat.permissionVerifiedRecorded = confirmed ? verified : undefined;
+  }
+
   private async pollPermissionPrompt(sessionName: string, canCapture = true): Promise<void> {
     const seatNodeId = this.sessionToSeat.get(sessionName);
     const seat = seatNodeId ? this.ladder.get(seatNodeId) : undefined;
@@ -356,6 +373,7 @@ export class SeatActivityService {
         // A screen does not identify which Claude actor owns a dialog. With overlapping actors, only a
         // scoped batch or turn boundary can settle their unseen notifications.
         request.seen ||= visible === true && (!claude || seat.permissions.size === 1);
+        request.showing = visible === true;
         request.confirmed = visible !== false || (claude && !request.seen);
         request.nextCheckMs = this.now().getTime()
           + (visible === false && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
@@ -660,7 +678,7 @@ export class SeatActivityService {
       seat.permissionRevision++;
       if (claude || !seat.permissions.has(request.id)) {
         seat.permissions.set(request.id, { sinceMs: this.now().getTime(), observedAt: evidence.observedAt,
-          hookAgentId: request.hookAgentId, confirmed: claude, seen: false, nextCheckMs: 0 });
+          hookAgentId: request.hookAgentId, confirmed: claude, seen: false, showing: false, nextCheckMs: 0 });
       }
     } else if ((evidence.rung === "lifecycle-hooks" && (evidence.activity === "idle-at-prompt" || evidence.permissionResolved
         || (claude && evidence.needsInput?.count && evidence.needsInput.reason !== "permission_prompt")))
@@ -695,7 +713,7 @@ export class SeatActivityService {
     if (wasConfirmed && (evidence.permissionRequest || (claude && seat.permissions.size > 0 && evidence.rung === "lifecycle-hooks"
         && evidence.activity === "working" && !evidence.permissionResolved))
         && seat.arbitrated.needsInput.count > 0) {
-      this.permissionPromptChanged?.(seat.sessionName, true, runtime);
+      this.recordPermissionPrompt(seat, true, runtime);
     }
     if (claude && evidence.permissionRequest) void this.pollPermissionPrompt(seat.sessionName).catch(() => {});
   }
@@ -1209,8 +1227,14 @@ export class SeatActivityService {
     const needsInput: NeedsInputShape = permissionTracked
       ? { count: confirmedCount, reason: confirmedCount ? chrome?.needsInput?.reason ?? "permission_prompt" : null }
       : decider?.needsInput ?? { count: 0, reason: null };
-    if (permissionTracked && Boolean(confirmedCount) !== Boolean(seat.arbitrated.needsInput.count)) {
-      this.permissionPromptChanged?.(seat.sessionName, Boolean(confirmedCount), seat.inventory!.runtime);
+    // A held prompt is recorded again when its verification changes (an unreadable pane that later shows it, or a shown prompt
+    // the next read can't confirm), so the record says from when, and until when, the person's wait was seen. The hold itself
+    // doesn't change.
+    if (permissionTracked && (Boolean(confirmedCount) !== Boolean(seat.arbitrated.needsInput.count)
+        || (confirmedCount > 0 && seat.arbitrated.needsInput.count > 0
+          && seat.permissionVerifiedRecorded !== undefined
+          && this.permissionVerified(seat, seat.inventory!.runtime) !== seat.permissionVerifiedRecorded))) {
+      this.recordPermissionPrompt(seat, Boolean(confirmedCount), seat.inventory!.runtime);
     }
     const needsInputEvidence = permissionTracked ? seat.permissionEvidence : decider ? { rung: decider.rung, observedAt: decider.observedAt } : null;
     // #2661 (b): the latest self-report says a background shell outlives the turn. Kept beside activity (never an
@@ -1317,8 +1341,12 @@ interface PromotionRun {
 }
 
 interface SeatLadderState {
+  /** `seen`: the pane has shown this request's prompt at some read (the tracker's latch). `showing`: the latest read showed it,
+   *  which is what makes a confirmation verified now (permissionVerified). */
   permissions: Map<string, { sinceMs: number; observedAt: string; hookAgentId?: string | null;
-    confirmed: boolean; seen: boolean; nextCheckMs: number }>;
+    confirmed: boolean; seen: boolean; showing: boolean; nextCheckMs: number }>;
+  /** The `verified` last recorded with a held prompt (permissionPromptChanged); undefined while none is held. */
+  permissionVerifiedRecorded?: boolean;
   claudeToolBatches: Map<string | null, number>;
   permissionRevision: number;
   permissionPolling: boolean;

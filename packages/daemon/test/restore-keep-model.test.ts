@@ -84,7 +84,7 @@ describe("A launch from an exact snapshot keeps a given model for that launch on
     expect(result.ok).toBe(true);
     expect(launchedModel).toBe(s.c.kept);
     expect(result.ok && result.launched[0]).toMatchObject({ keptModel: { model: s.c.kept, insteadOf: null } });
-    expect(text).toContain(`selected ${s.c.kept} for this launch (--keep-model) in place of the runtime's default model`);
+    expect(text).toContain(`selected ${s.c.kept} for this launch (--keep-model) in place of the model it would otherwise resolve (none is recorded on the seat)`);
     expect(s.savedModel()).toBeNull();
     s.db.close();
   });
