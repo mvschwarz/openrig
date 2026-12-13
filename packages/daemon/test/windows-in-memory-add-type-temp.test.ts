@@ -81,7 +81,10 @@ $acl=New-Object Security.AccessControl.FileSecurity
 $acl.SetOwner($sid)
 $acl.SetAccessRuleProtection($true,$false)
 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
-Set-Acl -LiteralPath $env:OPENRIG_TEST_KEY_FILE -AclObject $acl
+# Avoid loading the pane's Microsoft.PowerShell.Security module in a different shell.
+$file=[IO.FileInfo]::new($env:OPENRIG_TEST_KEY_FILE)
+if($file.PSObject.Methods['SetAccessControl']){$file.SetAccessControl($acl)}
+else{[IO.FileSystemAclExtensions]::SetAccessControl($file,$acl)}
 $originalTemp=$env:TEMP
 $originalTmp=$env:TMP
 ${launch}
