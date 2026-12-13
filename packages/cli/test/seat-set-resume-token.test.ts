@@ -69,7 +69,7 @@ describe("rig seat set-resume-token", () => {
     expect(postCalls.length).toBe(0);
     expect(errors.join(" ")).toMatch(/--token-stdin/);
     if (process.platform === "win32") {
-      expect(errors.join(" ")).toContain("$RESUME_TOKEN | rig seat set-resume-token '<session>'");
+      expect(errors[1]).toMatch(/^Pipe it in PowerShell: .*\$RESUME_TOKEN \| rig seat set-resume-token '<session>'/);
     }
   });
 

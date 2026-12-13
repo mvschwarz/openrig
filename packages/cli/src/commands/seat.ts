@@ -2589,8 +2589,8 @@ ${process.platform === "win32" ? "In PowerShell:" : "Examples:"}
       const deps = getDeps();
       if (!opts.tokenStdin) {
         console.error("set-resume-token requires --token-stdin: the token is read from stdin, never passed as an argument (it would leak via shell history / ps).");
-        const shell = process.platform === "win32" ? " in PowerShell" : "";
-        console.error(`Pipe it in${shell}: ${resumeTokenStdinExample("'<session>'", "...")}`);
+        const hint = process.platform === "win32" ? "Pipe it in PowerShell" : "Pipe it in";
+        console.error(`${hint}: ${resumeTokenStdinExample("'<session>'", "...")}`);
         process.exitCode = 2;
         return;
       }
