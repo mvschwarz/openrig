@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -24,5 +24,58 @@ describe("PsmuxAdapter staged launch", () => {
     expect(adapter.stagedLaunchTypedLine("owned-session")).toBe(`& ([scriptblock]::Create([IO.File]::ReadAllText('${script}')))`);
     rmSync(script);
     expect(adapter.stagedLaunchUnread("owned-session")).toBe(false);
+  });
+
+  describe("when the caller's check refuses the Enter after the invocation was pasted", () => {
+    // `screen` is what the pane shows once the invocation is typed; `failKey` makes that key's send fail; `refuses` is
+    // whether the caller's check refuses the Enter.
+    const attempt = async (screen: (typed: string) => string, failKey?: string, refuses = true) => {
+      dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));
+      const names: string[] = [];
+      const pasted: string[] = [];
+      const keys: string[] = [];
+      const adapter = new PsmuxAdapter(async () => { throw new Error("no shell"); }, {
+        ...defaultPsmuxFileOps(),
+        tmpName: () => { names.push(join(dir!, `staged-${names.length}`)); return names.at(-1)!; },
+        writeFile: async (path, content) => { if (names.length > 1 && path === names[1]) pasted.push(String(content)); writeFileSync(path, content, { flag: "wx" }); },
+      }, async argv => {
+        if (argv.includes("#{pane_current_command}")) return "pwsh\n";
+        if (argv.includes("capture-pane")) return screen(pasted[0] ?? "");
+        if (argv.includes("send-keys")) {
+          keys.push(argv.at(-1)!);
+          if (argv.at(-1) === failKey) throw new Error("transport refused");
+        }
+        return "";
+      });
+      // The check passes for the paste and refuses the Enter that follows it, as a selection that changed in between does.
+      let calls = 0;
+      const result = await adapter.sendShellCommand("owned-session", "codex", () => { if (++calls > 1 && refuses) throw new Error("selection changed"); });
+      return { result, keys, script: names[0]! };
+    };
+
+    it("clears the typed invocation while the pane's input is still exactly it", async () => {
+      const { result, keys, script } = await attempt(typed => `PS C:\\work> ${typed}\n`);
+      expect(result).toMatchObject({ ok: false, message: "selection changed" });
+      expect(keys).toEqual(["C-c"]);
+      expect(existsSync(script)).toBe(false);
+    });
+
+    it.each([
+      ["the pane's input is not exactly it any more", undefined, (typed: string) => `PS C:\\work> ${typed} && calc\n`, "no longer exactly"],
+      ["the clearing key is refused", "C-c", (typed: string) => `PS C:\\work> ${typed}\n`, "transport refused"],
+    ])("reports that the invocation remains when %s", async (_name, failKey, screen, why) => {
+      const { result, keys, script } = await attempt(screen, failKey);
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("selection changed") });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining(why) });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane's input") });
+      expect(keys).toEqual(failKey ? ["C-c"] : []);
+      expect(existsSync(script)).toBe(false);
+    });
+
+    it("clears it too when the Enter itself fails while the check still allows input", async () => {
+      const { result, keys } = await attempt(typed => `PS C:\\work> ${typed}\n`, "Enter", false);
+      expect(result).toMatchObject({ ok: false });
+      expect(keys).toEqual(["Enter", "C-c"]);
+    });
   });
 });

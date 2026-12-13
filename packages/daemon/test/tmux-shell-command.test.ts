@@ -7,7 +7,7 @@ import { shellQuote } from "../src/adapters/shell-quote.js";
 import { TmuxAdapter, defaultTmuxFileOps, type TmuxFileOps } from "../src/adapters/tmux.js";
 
 /** Capture staged scripts and tmux requests without writing into a live pane. */
-function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh") {
+function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh", screen?: (typed: string) => string) {
   const files = new Map<string, string>();
   let names = 0;
   const fileOps: TmuxFileOps = {
@@ -21,6 +21,8 @@ function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh") {
     commands.push(command);
     if (fail && command.includes(fail)) throw new Error("transport refused");
     if (command.includes("#{pane_current_command}")) return "bash";
+    // The invocation is the second file written: the script first, then the text pasted to run it.
+    if (command.includes("capture-pane")) return screen?.(vi.mocked(fileOps.writeFile).mock.calls[1]?.[1] ?? "") ?? "";
     return "";
   });
   return { adapter: new TmuxAdapter(exec, fileOps), fileOps, files, commands, scriptPath };
@@ -278,6 +280,43 @@ describe("shell launch transport", () => {
     expect(f.files.size).toBe(0);
     expect(f.commands.some(command => command.endsWith("'C-c'"))).toBe(failure === "'Enter'");
     expect(f.commands.some(command => command.endsWith("'Enter'"))).toBe(failure === "'Enter'");
+  });
+
+  describe("when the caller's check refuses the Enter after the invocation was pasted", () => {
+    // The check passes for the paste and refuses the Enter that follows it, as a selection that changed in between does.
+    const refusingAfterPaste = () => { let calls = 0; return () => { if (++calls > 1) throw new Error("selection changed"); }; };
+    const withdrawn = (f: ReturnType<typeof fixture>) => f.commands.some(command => command.endsWith("'C-c'"));
+    const entered = (f: ReturnType<typeof fixture>) => f.commands.some(command => command.endsWith("'Enter'"));
+
+    it("clears the typed invocation while the pane's input is still exactly it", async () => {
+      const f = fixture(undefined, undefined, typed => `$ ${typed}\n`);
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(result).toMatchObject({ ok: false, message: "selection changed" });
+      expect(withdrawn(f)).toBe(true);
+      expect(entered(f)).toBe(false);
+      expect(f.files.size).toBe(0);
+    });
+
+    it("clears an invocation the pane wrapped over two lines", async () => {
+      const f = fixture(undefined, undefined, typed => `$ ${typed.slice(0, 20)}\n${typed.slice(20)}\n`);
+      await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(withdrawn(f)).toBe(true);
+    });
+
+    it.each([
+      ["the pane's input is not exactly it any more", undefined, (typed: string) => `$ ${typed} and more\n`, "no longer exactly"],
+      ["the pane can't be read", undefined, () => "", "no longer exactly"],
+      ["the clearing key is refused", "'C-c'", (typed: string) => `$ ${typed}\n`, "transport refused"],
+    ])("sends no further key and reports that the invocation remains when %s", async (_name, fail, screen, why) => {
+      const f = fixture(fail, undefined, screen);
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", refusingAfterPaste());
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("selection changed") });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining(why) });
+      expect(result).toMatchObject({ ok: false, message: expect.stringContaining("remains in the pane's input") });
+      expect(withdrawn(f)).toBe(fail === "'C-c'");
+      expect(entered(f)).toBe(false);
+      expect(f.files.size).toBe(0);
+    });
   });
 
   it("refuses an oversized bootstrap path before writing or sending", async () => {

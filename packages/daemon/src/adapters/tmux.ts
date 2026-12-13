@@ -2638,15 +2638,9 @@ export class TmuxAdapter {
       options.onInvocation?.(invocation);
       const text = await this.sendText(target, invocation, beforeInput);
       if (!text.ok) return text;
-      const enter = await this.sendKeys(target, ["Enter"], beforeInput);
-      if (!enter.ok) {
-        if (!beforeInput) await this.sendKeys(target, ["C-c"]);
-        else {
-          try { beforeInput(); await this.sendKeys(target, ["C-c"], beforeInput); }
-          catch { /* The target changed; do not clear another occupant's input. */ }
-        }
-        return enter;
-      }
+      // A check that refuses throws inside the key send when no delivery guard wraps it, and returns a failure with one.
+      const enter = await this.sendKeys(target, ["Enter"], beforeInput).catch(classifyWriteError);
+      if (!enter.ok) return this.withdrawInvocation(target, invocation, enter, beforeInput);
       // The receiver now owns removal. Unlinking here races shell startup.
       created = false;
       if (path) this.stagedLaunches.set(target, { path, typed: invocation, read: false }); else this.stagedLaunches.delete(target);
@@ -2657,6 +2651,36 @@ export class TmuxAdapter {
       if (created && path) {
         try { await this.fileOps.unlink(path); } catch { /* best-effort cleanup */ }
       }
+    }
+  }
+
+  /** The launch invocation was typed into `target` and its Enter did not go (`failure`; `beforeInput` refusing it is one
+   *  such failure). Its script is removed by the caller, so the line must not stay for a later Enter to run. It is cleared
+   *  with C-c while `beforeInput` still allows input; when `beforeInput` refuses, it is cleared only if the pane's input
+   *  still ends with exactly this invocation, and the delivery guard's own pane and input checks still apply to the key.
+   *  A line that stays is reported in the returned error. */
+  protected async withdrawInvocation(target: string, invocation: string, failure: Extract<TmuxResult, { ok: false }>, beforeInput?: () => void): Promise<TmuxResult> {
+    let cleared: TmuxResult;
+    try {
+      let allowed = true;
+      try { beforeInput?.(); } catch { allowed = false; }
+      if (allowed) cleared = await this.sendKeys(target, ["C-c"], beforeInput);
+      else if (await this.paneInputIs(target, invocation)) cleared = await this.sendKeys(target, ["C-c"]);
+      else cleared = { ok: false, code: "guard_target_changed", message: "the pane's input is no longer exactly this launch's invocation" };
+    } catch (error) { cleared = classifyWriteError(error); }
+    return cleared.ok ? failure : { ...failure,
+      message: `${failure.message}. The launch invocation was typed into the pane but not submitted, and it could not be cleared (${cleared.message}): it remains in the pane's input, and the script it names was removed.` };
+  }
+
+  /** Whether the pane's input line ends with exactly `typed`. A shell echoes a paste a moment after the terminal accepted
+   *  it, so a capture that doesn't show it yet is read again for up to a second. */
+  private async paneInputIs(target: string, typed: string): Promise<boolean> {
+    for (let waited = 0; ; waited += 100) {
+      const pane = await this.capturePaneContent(target, 12, { joinWrappedLines: true });
+      // A terminal that wraps the line leaves the break in the capture; the invocation has none.
+      if (pane?.replace(/\r?\n/g, "").trimEnd().endsWith(typed)) return true;
+      if (waited >= 1_000) return false;
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
   }
 

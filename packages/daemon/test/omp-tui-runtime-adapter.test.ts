@@ -25,7 +25,13 @@ const extension = "/daemon/assets/omp/openrig-seat.js";
 
 type Omp = (launchId: string, command: string) => Record<string, unknown> | null;
 
-function fakeSeat(files: Record<string, string>, omp: Omp = (launchId) => ({ ready: true, launchId, sessionFile: currentFile, auth: "ok", updatedAt: "t" })) {
+/** Time that passes only while the launcher sleeps, so a launch that waits out its limit does so at once. */
+const virtualTime = () => {
+  let now = 0;
+  return { monotonicMs: () => now, sleep: async (ms: number) => { now += ms; }, spend: (ms: number) => { now += ms; } };
+};
+
+function fakeSeat(files: Record<string, string>, omp: Omp = (launchId) => ({ ready: true, launchId, sessionFile: currentFile, auth: "ok", updatedAt: "t" }), time = virtualTime()) {
   const fs = {
     ...memoryProjectionFiles(files),
     copyFile: (source: string, dest: string) => { files[dest] = files[source]!; },
@@ -62,14 +68,14 @@ function fakeSeat(files: Record<string, string>, omp: Omp = (launchId) => ({ rea
   };
   const listProcesses = vi.fn(async () => processes);
   const launcher = new OmpSeatLauncher({
-    tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, sleep: async () => {},
+    tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, monotonicMs: time.monotonicMs, sleep: time.sleep,
     newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z", listProcesses,
   });
   const boundPaneForSession = vi.fn((_session: string): string | null => null);
   const adapter = new OmpTuiRuntimeAdapter({ tmux: tmux as unknown as TmuxAdapter, fsOps: fs, launcher, sleep: async () => {},
     listProcesses, boundPaneForSession });
   const sent = () => vi.mocked(tmux.sendShellCommand).mock.calls[0]?.[1] ?? "";
-  return { fs, tmux, launcher, adapter, sent, listProcesses, boundPaneForSession, setPaneCommand: (command: string) => { paneCommand = command; },
+  return { fs, tmux, launcher, adapter, sent, listProcesses, boundPaneForSession, time, setPaneCommand: (command: string) => { paneCommand = command; },
     setProcesses: (rows: typeof processes) => { processes = rows; } };
 }
 
@@ -83,6 +89,43 @@ describe("OMP launches natively", () => {
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining("changed before dispatch") });
     expect(tmux.sendShellCommand).not.toHaveBeenCalled();
     expect(files[paths.statePath]).toBe("previous launch");
+  });
+
+  describe("the startup limit", () => {
+    const wrapper = { pid: 103, ppid: 101, command: "pwsh", startedAt: "2026-11-10T00:00:00Z" };
+    // A shell-named wrapper that never brings OMP up: the sidecar stays pending while the wrapper lives.
+    const stalled = (...extra: [] | [ReturnType<typeof virtualTime>]) => {
+      const seatUnderTest = fakeSeat({}, () => null, ...extra);
+      seatUnderTest.setPaneCommand("pwsh.exe");
+      seatUnderTest.tmux.sendShellCommand.mockImplementation(async () => { seatUnderTest.setProcesses([wrapper]); return { ok: true }; });
+      return seatUnderTest;
+    };
+
+    it("counts the time spent reading the pane's processes, and reads a failed read as unknown, not exited", async () => {
+      const slow = stalled();
+      // The read before the launch is quick; every later one takes 6 seconds and fails.
+      slow.listProcesses.mockResolvedValueOnce([]).mockImplementation(async () => { slow.time.spend(6_000); throw new Error("process listing failed"); });
+      expect(await slow.adapter.launchHarness(binding(), { name: seat })).toMatchObject({ ok: false, error: expect.stringContaining("timed out") });
+      // Counting only its sleeps, the launch would have read the table every second for the whole 20 seconds.
+      expect(slow.listProcesses.mock.calls.length).toBeLessThanOrEqual(4);
+      expect(slow.time.monotonicMs()).toBeLessThan(20_000 + 6_000);
+    });
+
+    it("stops a process read that is still running when the limit is reached", async () => {
+      vi.useFakeTimers();
+      try {
+        const hung = stalled();
+        const never = vi.fn().mockResolvedValueOnce([]).mockImplementation(() => new Promise(() => {}));
+        const launcher = new OmpSeatLauncher({
+          tmux: hung.tmux as unknown as TmuxAdapter, fsOps: hung.fs, stateRoot, seatExtensionPath: extension,
+          newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z", monotonicMs: () => Date.now(), listProcesses: never as never,
+        });
+        const launching = launcher.launch({ sessionName: seat, cwd: "/work", model: "anthropic/claude-example" });
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(await launching).toMatchObject({ ok: false, reason: "timeout" });
+        expect(never).toHaveBeenCalledTimes(2);
+      } finally { vi.useRealTimers(); }
+    });
   });
 
   describe("when the launch selection changes", () => {
@@ -160,7 +203,7 @@ describe("OMP launches natively", () => {
       key === SEAT_ENV_KEYS_VAR ? "ONE_OFF_VAR,OPENRIG_ACTIVITY_HOOK_TOKEN,HOME,bad-key" : undefined);
     Object.assign(tmux, { getSessionEnv });
     const launcher = new OmpSeatLauncher({
-      tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, sleep: async () => {},
+      tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, ...virtualTime(),
       newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z",
       seatEnvKeys: () => ["RIG_VAR", "PI_CODING_AGENT_DIR", "OMP_SKIP_SETUP", "OPENRIG_RUN_ID"],
     });
@@ -179,7 +222,7 @@ describe("OMP launches natively", () => {
     const { tmux, fs } = fakeSeat({ [currentFile]: "session" });
     Object.assign(tmux, { getSessionEnv: vi.fn(async () => { throw new Error("session unreadable"); }) });
     const launcher = new OmpSeatLauncher({
-      tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, sleep: async () => {},
+      tmux: tmux as unknown as TmuxAdapter, fsOps: fs, stateRoot, seatExtensionPath: extension, ...virtualTime(),
       newLaunchId: () => "attempt-1", now: () => "2026-11-11T00:00:00.000Z",
       seatEnvKeys: () => ["RIG_ONLY_VAR"],
     });
@@ -351,6 +394,19 @@ describe("OMP readiness", () => {
       expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
     });
 
+    // Evidence that couldn't be read is not a writer that is gone: only a successful check that finds none reads exited.
+    it.each([
+      ["the pane's process has no PID", (s: ReturnType<typeof fakeSeat>) => s.tmux.getPanePid.mockResolvedValue(null)],
+      ["the process table can't be listed", (s: ReturnType<typeof fakeSeat>) => s.listProcesses.mockRejectedValue(new Error("process listing failed"))],
+      ["the pane's process stops having a PID while it is checked", (s: ReturnType<typeof fakeSeat>) => s.tmux.getPanePid.mockResolvedValueOnce(101).mockResolvedValue(null)],
+    ])("stays awaiting_runtime, not exited, when %s", async (_what, unreadable) => {
+      const seatUnderTest = fakeSeat({ ...readySidecar });
+      seatUnderTest.setPaneCommand("pwsh.exe");
+      seatUnderTest.setProcesses([wrapper, writer]);
+      unreadable(seatUnderTest);
+      expect(await seatUnderTest.adapter.checkReady(binding())).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    });
+
     it("keeps waiting through a slow wrapper launch and still reports a pane that returned to its shell", async () => {
       const slow = fakeSeat({}, () => null);
       slow.setPaneCommand("pwsh.exe");
@@ -395,10 +451,23 @@ describe("OMP readiness", () => {
       expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
     });
 
-    it("reads exited for a pending record this daemon never launched", async () => {
-      const { adapter, setPaneCommand } = fakeSeat({ [paths.statePath]: JSON.stringify(buildPendingOmpSeatState("earlier", "2026-11-11T00:00:00Z")) });
-      setPaneCommand("pwsh.exe");
-      expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
+    // A daemon that restarted has no record of what the pane held before the launch command it never sent.
+    describe("a pending launch this daemon didn't send", () => {
+      const pending = { [paths.statePath]: JSON.stringify(buildPendingOmpSeatState("earlier", "2026-11-11T00:00:00Z")) };
+
+      it.each([["only the pane's own shell", []], ["a wrapper", [wrapper]]])("stays awaiting_runtime while the pane holds %s", async (_what, processes) => {
+        const { adapter, setPaneCommand, setProcesses } = fakeSeat({ ...pending });
+        setPaneCommand("pwsh.exe");
+        setProcesses(processes);
+        expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "awaiting_runtime" });
+      });
+
+      it("reads exited once the sidecar says OMP exited", async () => {
+        const exited = { [paths.statePath]: JSON.stringify({ ...JSON.parse(pending[paths.statePath]), exited: { code: 1 } }) };
+        const { adapter, setPaneCommand } = fakeSeat(exited);
+        setPaneCommand("pwsh.exe");
+        expect(await adapter.checkReady(binding())).toMatchObject({ ready: false, code: "runner_exited" });
+      });
     });
 
     // A failed reading is not an empty table: the launch keeps waiting within its limit, and only a pane observed back at

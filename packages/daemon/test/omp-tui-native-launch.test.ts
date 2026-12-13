@@ -66,7 +66,8 @@ describe.runIf(process.platform === "win32")("native Windows omp-tui launch", ()
       tmux, stateRoot, seatExtensionPath: path.join(root, "openrig seat.js"), seatLaunchEnvironment: launchEnvironment,
       fsOps: { exists: fs.existsSync, readFile: (file) => fs.readFileSync(file, "utf8"), writeFile: (file, text) => fs.writeFileSync(file, text),
         mkdirp: (dir) => { fs.mkdirSync(dir, { recursive: true }); } },
-      sleep: async () => {},
+      // Time passes only while the launcher sleeps.
+      ...(() => { let now = 0; return { monotonicMs: () => now, sleep: async (ms: number) => { now += ms; } }; })(),
       // The staged script ran to its end, so nothing is alive under the pane's PowerShell.
       listProcesses: async () => [],
     });

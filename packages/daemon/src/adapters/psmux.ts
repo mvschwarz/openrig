@@ -475,10 +475,10 @@ export class PsmuxAdapter extends TmuxAdapter {
         () => { check(); beforeInput?.(); }, paneShell !== "cmd"));
       if (!text.ok) return text;
       // The actual consumer deletes the script. Successful paste alone is not consumption.
-      const enter = beforeInput
-        ? await this.guardedInput(target, pane => { beforeInput(); return this.sendKeysUnchecked(pane, ["Enter"]); })
-        : await this.sendKeys(target, ["Enter"]);
-      if (!enter.ok) return enter;
+      const enter = await (beforeInput
+        ? this.guardedInput(target, pane => { beforeInput(); return this.sendKeysUnchecked(pane, ["Enter"]); })
+        : this.sendKeys(target, ["Enter"])).catch(classifyWriteError);
+      if (!enter.ok) return this.withdrawInvocation(target, invocation, enter, beforeInput);
       created = false;
       this.stagedLaunches.set(target, { path: script, typed: invocation, read: false });
       return enter;

@@ -54,6 +54,14 @@ export async function paneShellState(tmux: TmuxAdapter, target: string, listProc
   return [...now].every((pid) => idle.has(pid)) ? "returned" : "running";
 }
 
+/** `read`'s result, or `fallback` when it hasn't finished within `ms`. */
+async function withinMs<T>(read: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read, new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), ms); })]);
+  } finally { clearTimeout(timer); }
+}
+
 function wellFormedPluginName(id: string): boolean {
   try { return encodeURIComponent(decodeURIComponent(id)) === id; } catch { return false; }
 }
@@ -89,6 +97,8 @@ export interface OmpSeatLauncherDeps {
   /** The interpreter a selected plugin's hook scripts run with. Absent: `node` on the seat's PATH. */
   nodeExecutable?: string;
   sleep?: (ms: number) => Promise<void>;
+  /** The monotonic clock behind the startup limit. Absent: `performance.now`. */
+  monotonicMs?: () => number;
   newLaunchId?: () => string;
   now?: () => string;
   pollMs?: number;
@@ -290,16 +300,20 @@ export class OmpSeatLauncher {
     return outcome.ok && selection.warning ? { ...outcome, warnings: [selection.warning] } : outcome;
   }
 
-  /** Wait for THIS attempt's sidecar. A pane that returns to its shell first (not one whose shell-named `launch_wrapper`
-   *  is still starting OMP) means OMP exited without loading the
-   *  extension: a session it couldn't find, a bad flag, or a binary that isn't there. */
+  /** Wait for THIS attempt's sidecar, for at most `maxWaitMs` of elapsed time, the pane's process reads included. A pane
+   *  that returns to its shell first (not one whose shell-named `launch_wrapper` is still starting OMP) means OMP exited
+   *  without loading the extension: a session it couldn't find, a bad flag, or a binary that isn't there. */
   private async waitForSeat(sessionName: string, launchId: string, appliedLaunch: AppliedLaunchObservation, wanted: string | undefined, priorPane: string | null, idle: ReadonlySet<number> | null): Promise<OmpLaunchOutcome> {
-    const pollMs = this.deps.pollMs ?? 250;
-    const attempts = Math.max(1, Math.floor((this.deps.maxWaitMs ?? 20_000) / Math.max(pollMs, 1)) + 1);
+    const pollMs = Math.max(this.deps.pollMs ?? 250, 1);
+    const maxWaitMs = this.deps.maxWaitMs ?? 20_000;
+    const clock = this.deps.monotonicMs ?? (() => performance.now());
+    const startedAt = clock();
     // The staged script needs a moment to replace the shell; before that a shell in the foreground is expected.
-    const shellGraceAttempts = Math.max(1, Math.ceil(3_000 / Math.max(pollMs, 1)));
+    const shellGraceMs = 3_000;
+    const shellReadEveryMs = 4 * pollMs;
+    let lastShellRead: number | null = null;
     let shellSeen = 0;
-    for (let attempt = 0; attempt < attempts; attempt++) {
+    for (;;) {
       const state = this.readState(sessionName);
       if (state?.launchId === launchId) {
         if (state.exited) {
@@ -307,9 +321,13 @@ export class OmpSeatLauncher {
         }
         if (state.ready) return { ok: true, state, appliedLaunch };
       }
-      if (attempt >= shellGraceAttempts && attempt % 4 === 0) {
-        // Only two successful observations of the shell count; a reading that failed confirms nothing.
-        shellSeen = await paneShellState(this.tmux, sessionName, this.processLister(), idle) === "returned" ? shellSeen + 1 : 0;
+      const elapsed = clock() - startedAt;
+      if (elapsed >= shellGraceMs && elapsed < maxWaitMs && (lastShellRead === null || elapsed - lastShellRead >= shellReadEveryMs)) {
+        lastShellRead = elapsed;
+        // Only two successful observations of the shell count. A reading that failed, or that didn't finish in the time
+        // left, confirms nothing.
+        const observed = await withinMs(paneShellState(this.tmux, sessionName, this.processLister(), idle), maxWaitMs - elapsed, "unknown");
+        shellSeen = observed === "returned" ? shellSeen + 1 : 0;
         if (shellSeen >= 2) {
           const pane = (await this.tmux.capturePaneContent(sessionName, 40)) ?? "";
           const evidence = pane.split("\n").filter((line) => line.trim()).slice(-12).join("\n");
@@ -319,9 +337,10 @@ export class OmpSeatLauncher {
             : { ok: false, reason: "exited", message: "OMP exited during startup, before it reported ready", evidence };
         }
       }
-      if (attempt < attempts - 1) await this.sleep(pollMs);
+      const left = maxWaitMs - (clock() - startedAt);
+      if (left <= 0) return { ok: false, reason: "timeout", message: "timed out waiting for OMP to report ready" };
+      await this.sleep(Math.min(pollMs, left));
     }
-    return { ok: false, reason: "timeout", message: "timed out waiting for OMP to report ready" };
   }
 
   private async paneTail(sessionName: string): Promise<string> {
