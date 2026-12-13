@@ -65,28 +65,33 @@ it.runIf(process.platform === "win32")("runs a Windows job probe with its origin
   }
 }, 30000);
 
-it.runIf(process.platform === "win32")("applies a private key file with Unicode TEMP and preserves the launched child's TEMP", ctx => {
+it.runIf(process.platform === "win32").for(["powershell.exe", "pwsh.exe"])("%s applies a private key file with Unicode TEMP and preserves the launched child's TEMP", (shell, ctx) => {
+  const desktop = shell === "powershell.exe";
   const { temp, env, usableShortName } = fixture();
-  if (!usableShortName) { ctx.skip("Requires a non-ANSI TEMP with an ANSI-compatible short name"); return; }
+  if (desktop && !usableShortName) { ctx.skip("Requires a non-ANSI TEMP with an ANSI-compatible short name"); return; }
   const tokenFile = join(temp, "synthetic-key.txt");
   writeFileSync(tokenFile, "synthetic-test-key\r\n");
   const tokenStep = claudeSeatTokenStep({ label: "synthetic", tokenFile, kind: "api-key" }, powershellQuote, { platform: "win32" });
   const launch = renderWindowsManagedLaunch(process.execPath, ["-e", `process.exit(
     process.env.ANTHROPIC_API_KEY === 'synthetic-test-key' && process.env.TEMP === process.cwd() &&
     process.env.TMP === process.cwd() ? 0 : 42)`], temp, {}, ["TEMP", "TMP", "SystemRoot"], tokenStep);
-  const result = spawnSync(windowsPowerShell(), powershellArgs(String.raw`
+  const result = spawnSync(desktop ? windowsPowerShell() : shell, powershellArgs(String.raw`
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
 $acl=New-Object Security.AccessControl.FileSecurity
 $acl.SetOwner($sid)
 $acl.SetAccessRuleProtection($true,$false)
 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
-[IO.File]::SetAccessControl($env:OPENRIG_TEST_KEY_FILE,$acl)
+Set-Acl -LiteralPath $env:OPENRIG_TEST_KEY_FILE -AclObject $acl
 $originalTemp=$env:TEMP
 $originalTmp=$env:TMP
 ${launch}
 if($env:TEMP -cne $originalTemp -or $env:TMP -cne $originalTmp){throw 'Compiler TEMP escaped into the launch shell'}
 exit $LASTEXITCODE
 `), { env: { ...env, OPENRIG_TEST_KEY_FILE: tokenFile }, encoding: "utf8", timeout: 15000, windowsHide: true });
+  if (!desktop && !process.env.CI && (result.error as NodeJS.ErrnoException)?.code === "ENOENT") {
+    ctx.skip("PowerShell 7 is not installed");
+    return;
+  }
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
 }, 30000);
