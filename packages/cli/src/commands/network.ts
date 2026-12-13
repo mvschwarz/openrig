@@ -477,8 +477,9 @@ wakes you when it closes. To be woken, park a row of your own on it:
   rig queue block <request-id>-wait --on <request-id> --continuation "read <request-id> and report its answer"
 Then check once: rig queue show <request-id>. If it already reads closed (done, failed,
 canceled or denied), or isn't found, nothing will wake you for it: read the answer now
-and close your own row. (block itself refuses a closed item, and warns when no
-local item has that id.) Otherwise, when <request-id> closes, your row returns to pending and
+and close your own row. (block itself refuses a closed item and a missing id starting
+qitem-, and warns when any other id names no local item.) Otherwise, when <request-id>
+closes, your row returns to pending and
 you're woken. A request whose binding ends, or that the hub never answers, stays open:
 add --wake-after 4h (your choice) to the block to be woken anyway.
 A request id starting fold:, auth: or external: is read by block as a gate, not as

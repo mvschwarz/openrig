@@ -355,9 +355,10 @@ rig queue block <request-id>-wait --on <request-id> --continuation "read <reques
 
 Then check once: `rig queue show <request-id>`. If it already reads closed (done, failed, canceled or denied), or isn't
 found, nothing will wake you for it: read the answer now and close your own row. The answer can land before the park,
-and then `block` refuses it (`blocker_not_live`). A mistyped id names no local item, so `block` accepts that park with
-a warning, and it never wakes. Checking after the park covers both: a close before it shows in the check, a missing
-item shows as not found, and a close after it unparks the row.
+and then `block` refuses it (`blocker_not_live`). A mistyped id names no local item: if it starts `qitem-`, `block`
+refuses it (`blocker_not_found`) and doesn't park the row; any other id is accepted with a warning, and that park never
+wakes. Checking after the park covers both: a close before it shows in the check, a missing item shows as not found,
+and a close after it unparks the row.
 
 - **No answer coming:** a request whose binding ends, or that the hub never answers, stays open as unknown. Add
   `--wake-after 4h` (your choice) to the `block` to be woken anyway; the item's notes say why it's still open.
