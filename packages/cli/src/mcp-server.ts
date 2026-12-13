@@ -2069,10 +2069,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_network_request")) server.registerTool(
     "rig_network_request",
     {
-      description: "Send a request to a peer through a connected seat's network binding. Omit binding to use your own seat; rig_whoami names its binding. Choose requestId once and retry only with that same id, never a new one. The peer's answer closes that same local queue item, owned by OpenRig: read it with rig_queue_show and qitemId=requestId. To wait, claim a separate row addressed to you, then rig_queue_update it with state blocked and blockedOn=requestId; wakeAfterSeconds is an optional backstop. Check the request once after parking: if already closed or missing, read it now and close your wait row. Use a qitem- id, not a fold:, auth: or external: gate. Only terminal seats can be woken; an external MCP client must check again, with no promised wake.",
+      description: "Send a request to a peer through a connected seat's network binding. Use a short peer name or full network address; the hub resolves it inside that network. Omit binding to use your own seat. Choose requestId once and retry only with that id. The answer closes the daemon-owned local item: read it with rig_queue_show and qitemId=requestId. Before dispatching a new request, OpenRig creates one ordinary waiting task for the recorded bound local seat, returned as continuationQitemId. When the request finishes, its usual queue wake tells that seat to read the actual outcome and resume its purpose. A wake may mean failure or local cancellation, not an answer; local cancellation does not cancel the hub task. Unknown or unreadable requests stay open. A closed continuation is never reopened. An external MCP conversation is not promised a wake.",
       inputSchema: z.object({
         binding: z.string().optional().describe("Binding id or connected local seat's address; default: this caller's seat"),
-        peer: z.string().describe("The peer's address on the binding's hub"),
+        peer: z.string().describe("The peer's short name or full address in the binding's network"),
         requestId: z.string().describe("Your unique id for this request and its local answer item; retry only with this same id"),
         body: z.string().describe("What to do and what to return"),
         summary: z.string().optional().describe("One-line summary"),
@@ -2104,9 +2104,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const data = (res.data ?? {}) as Record<string, unknown>;
         if (options.conversationKey && conversation && typeof data.returnRoute === "string"
           && (data.returnRouteBasis === "issued" || data.returnRouteBasis === "issued-actor")) issuedToThisServer.add(data.returnRoute);
-        const followUp = "Read the answer with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that item; the peer's answer closes it in place. "
-          + "To wait, claim a separate row addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId; wakeAfterSeconds is an optional backstop. "
-          + "Check the request once after parking: if already closed or missing, read it now and close your wait row. Only terminal seats can be woken; an external MCP client must check again, with no promised wake.";
+        const followUp = "Read the actual disposition, result and closing note with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that request. "
+          + (typeof data.continuationQitemId === "string"
+            ? `The bound local seat's waiting task is ${data.continuationQitemId}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
+            : "No automatic waiting task is recorded. To wait manually, create and claim a separate task addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId. Check the request once after blocking; if closed, read the outcome and close your wait. If missing, close your wait and report the outcome as unknown. ")
+          + "Existing delivery rules apply; an external MCP client must check again, with no promised wake.";
         return mapResult({ ...res, data: { ...data, followUp } }, (value) => value.state === "refused",
           { structured: true, structuralCode: "network_request_refused" });
       } catch (err) {

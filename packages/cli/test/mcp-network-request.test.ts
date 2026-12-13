@@ -109,23 +109,21 @@ describe("MCP network request through the existing daemon route", () => {
     const tools = (await client.listTools()).tools;
     const tool = tools.find((t) => t.name === "rig_network_request")!;
     expect(tool.inputSchema.required).toEqual(expect.arrayContaining(["peer", "requestId", "body"]));
-    expect(tool.description).toContain("rig_queue_update");
-    expect(tool.description).toContain("external MCP client must check");
+    expect(tool.description).toContain("continuationQitemId");
+    expect(tool.description).toContain("external MCP conversation is not promised a wake");
     const sent = await call("rig_network_request", request);
     expect(sent.error).toBe(false);
     expect(sent.data).toMatchObject({ localQitemId: request.requestId, state: "sent", sourceSession: SEAT });
-    expect(sent.data.followUp).toContain("blockedOn");
+    expect(sent.data.followUp).toContain(sent.data.continuationQitemId);
+    expect(sent.data.followUp).not.toContain("claim a separate");
+    expect(queue.getById(sent.data.continuationQitemId)).toMatchObject({ destinationSession: SEAT, state: "blocked", blockedOn: request.requestId });
     expect(queue.getById(request.requestId)).toMatchObject({ sourceSession: SEAT, destinationSession: "daemon@kernel", state: "blocked" });
     expect(queue.listTransitions(request.requestId)[0]).toMatchObject({ identityProvenance: "transport:v1" });
     expect((await call("rig_network_request", request)).data.hubQitemId).toBe(sent.data.hubQitemId);
     expect(creates).toBe(1); expect(items.size).toBe(1);
-    expect((await call("rig_queue_create", { qitemId: "qitem-wait", destination: SEAT, body: "Report the peer answer" })).error).toBe(false);
-    expect((await call("rig_queue_claim", { qitemId: "qitem-wait" })).error).toBe(false);
-    expect((await call("rig_queue_update", { qitemId: "qitem-wait", state: "blocked", blockedOn: request.requestId, wakeAfterSeconds: 3600 })).error).toBe(false);
-    expect(queue.getById("qitem-wait")?.state).toBe("blocked");
     Object.assign(items.get(sent.data.hubQitemId)!, { state: "done", resolution: "The release notes are accurate.", closureReason: "no-follow-on" });
     await reconcileNetworkRequests({ db, queueRepo: queue, bindings, home }, binding, hub);
-    expect(queue.getById("qitem-wait")).toMatchObject({ state: "pending", blockedOn: null });
+    expect(queue.getById(sent.data.continuationQitemId)).toMatchObject({ state: "pending", blockedOn: null });
     const read = await call("rig_queue_show", { qitemId: request.requestId });
     expect(read.error).toBe(false);
     expect(read.data.item).toMatchObject({ state: "done", resolution: "The release notes are accurate.", destinationSession: "daemon@kernel" });
@@ -140,6 +138,7 @@ describe("MCP network request through the existing daemon route", () => {
     const result = await call("rig_network_request", { ...request, binding: binding.id });
     expect(result.error).toBe(false);
     expect(queue.getById(request.requestId)?.sourceSession).toBe("caller@lab");
+    expect(queue.getById(result.data.continuationQitemId)?.destinationSession).toBe(SEAT);
   });
 
   it("reuses an issued conversation address and lets that conversation claim a question sent there (#4059)", async () => {

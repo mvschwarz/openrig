@@ -463,27 +463,39 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     // and one argument given is the peer.
     .usage("[options] [binding-or-seat] [peer]")
     .argument("[binding-or-seat]", "The binding id, or the connected seat's address. Left out, your own seat")
-    .argument("[peer]", "The peer's address in the hub, as rig network peers lists it")
+    .argument("[peer]", "The peer's short name or full address in your network; rig network peers lists them")
     .requiredOption("--id <request-id>", "Your own id for this request, unique to it: the local item's id. Retry only with the same id")
     .requiredOption("--body-file <path>", "A file holding the request: what to do and what to return")
     .option("--summary <text>", "One-line summary")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
     .option("--json", "Print JSON")
     .addHelpText("after", `
-Waiting for the answer: the local item <request-id> belongs to OpenRig, so nothing
-wakes you when it closes. To be woken, park a row of your own on it:
-  rig queue create --id <request-id>-wait --destination <your seat> --summary "Report <request-id>'s answer" --body "..."
+From a connected seat:
+  rig network peers
+  rig network request <peer> --id <request-id> --body-file <file>
+The hub resolves a short peer name inside your network. Use the full address when
+names match more than one peer. The binding defaults to your own seat; name
+[binding-or-seat] before the peer to select it explicitly, or when outside a seat.
+
+Before sending a new request, OpenRig creates one waiting task for the local seat
+selected by the binding. Its id is continuationQitemId in JSON. That seat can end
+its turn: when the local request finishes, the ordinary queue wake tells it to read
+rig queue show <request-id> and resume its purpose. Retry with the same request id;
+the same continuation is reused, and a closed one is never reopened.
+A wake can mean an answer, failure or local cancellation. Local cancellation does
+not cancel the hub task. A disconnected or unreadable hub stays unknown and open.
+The continuation keeps the seat address recorded when you asked; a later rename
+does not move it. Existing delivery holds and seat activation rules still apply.
+
+Older requests have no automatic continuation. To wait deliberately on one:
+  rig queue create --id <request-id>-wait --destination <your seat> --summary "Resume <request-id>" --body "Read its actual disposition, then resume the original purpose."
   rig queue claim <request-id>-wait
-  rig queue block <request-id>-wait --on <request-id> --continuation "read <request-id> and report its answer"
-Then check once: rig queue show <request-id>. If it already reads closed (done, failed,
-canceled or denied), or isn't found, nothing will wake you for it: read the answer now
-and close your own row. (For a request id starting qitem-, block itself refuses a
-closed item.) Otherwise, when <request-id> closes, your row returns to pending and
-you're woken. A request whose binding ends, or that the hub never answers, stays open:
-add --wake-after 4h (your choice) to the block to be woken anyway.
-A request id starting fold:, auth: or external: is read by block as a gate, not as
-this item, so nothing wakes the row for it: give a request you'll wait on another id.
-rig whoami names your binding.`)
+  rig queue block <request-id>-wait --on <request-id>
+Check rig queue show <request-id> once after blocking. If it is closed, read its
+outcome and close your wait. If it is missing, the outcome is unknown; close your
+wait and resume with that limit. For this manual path, use a request id
+starting qitem-; fold:, auth: and external: are read as gates instead.
+rig whoami names your connection.`)
     .addHelpText("after", `
 For a question about imported work:
   rig network request --requester-of <work-id> --id <question-id> --body-file <question-file>
