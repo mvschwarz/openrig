@@ -111,6 +111,14 @@ export function connectionErrorCode(err: unknown): string | undefined {
   return typeof code === "string" && code ? code : undefined;
 }
 
+/** A complete, identified entrance refusal: the request did not reach the daemon. */
+export class DaemonHttpRefusalError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "DaemonHttpRefusalError";
+  }
+}
+
 export class DaemonConnectionError extends Error {
   /** A write caller cannot infer nondelivery from losing the response. */
   writeOutcome?: "unknown";
@@ -144,6 +152,7 @@ const NOT_CONNECTED_CODES = new Set([
 ]);
 
 export function requestMayHaveArrived(err: unknown): boolean {
+  if (err instanceof DaemonHttpRefusalError) return false;
   if (err instanceof DaemonTimeoutError) return true;
   if (err instanceof DaemonConnectionError) return err.causeCode === undefined || !NOT_CONNECTED_CODES.has(err.causeCode);
   return true;
@@ -749,7 +758,12 @@ export class DaemonClient {
     // failing. Any other 401 is the daemon's own and goes to the caller as before, with the daemon's reason and repair.
     const door = headers?.has("x-openrig-front-door") === true;
     const refused = this.headersFile && (status !== 401 || door || !daemonRefusal(body)) ? refusedBy(door, body, status) : undefined;
-    if (refused) throw new DaemonConnectionError(`A request to the OpenRig daemon at ${this.baseUrl} was ${refused}`);
+    if (refused) {
+      const message = `A request to the OpenRig daemon at ${this.baseUrl} was ${refused}`;
+      // Only the exact expired-pass 403 identifies a definite refusal here; keep the existing 401 handling.
+      if (status === 403) throw new DaemonHttpRefusalError(status, message);
+      throw new DaemonConnectionError(message);
+    }
   }
 
   private async requestJson<T>(path: string, init: RequestInit, options?: DaemonRequestOptions): Promise<DaemonResponse<T>> {

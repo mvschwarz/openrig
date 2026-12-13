@@ -7,12 +7,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonResponseError } from "../src/client.js";
+import { DaemonClient, DaemonConnectionError, DaemonResponseError, requestMayHaveArrived } from "../src/client.js";
 import { waitForKernelReady, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { chatroomCommand } from "../src/commands/chatroom.js";
 import { streamCommand, type StreamDeps } from "../src/commands/stream.js";
 import { daemonCommand } from "../src/commands/daemon.js";
 import { startCommand } from "../src/commands/start.js";
+import { broadcastCommand } from "../src/commands/broadcast.js";
+import { runFleetRestart } from "../src/commands/seat-fleet-restart.js";
+import { runRemoteHttpOp } from "../src/remote-host-ops.js";
+import { runProgram } from "../src/cli-error.js";
 
 let server: http.Server;
 let base = "";
@@ -369,5 +373,74 @@ describe("a naturally expired sign-in pass (unmarked HTTP 403)", () => {
     expect(out).not.toMatch(/expired|renew|sign-in door/i);
     const kernel = await waitForKernelReady(base, 100, 20);
     expect(kernel).not.toHaveProperty("entrance");
+  });
+});
+
+
+// A complete expired-pass refusal is different from losing a response after a write.
+describe("a received door 403 has a definite outcome", () => {
+  async function runWithErrors(cmd: Command, args: string[]) {
+    const out: string[] = []; const err: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { out.push(a.join(" ")); });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { err.push(a.join(" ")); });
+    const program = new Command().addCommand(cmd);
+    const status = await runProgram(program, ["node", "rig", ...args], {
+      out: line => { out.push(line); }, err: line => { err.push(line); }, exit: vi.fn(),
+    });
+    return { out, err, status };
+  }
+
+  it.each(["get", "post", "getText"] as const)("%s keeps refusal separate from connection loss", async (method) => {
+    door(); forbidden = { body: EXPIRED_403 };
+    const client = new DaemonClient(base);
+    const error = await (method === "post" ? client.post("/api/door-test", {}) : client[method]("/api/door-test"))
+      .catch((error: unknown) => error);
+    expect(error).not.toBeInstanceOf(DaemonConnectionError);
+    expect(error).toMatchObject({ name: "DaemonHttpRefusalError", status: 403 });
+    expect(requestMayHaveArrived(error)).toBe(false);
+    expect((error as Error).message).toMatch(/HTTP 403.*sign-in door.*expired.*renew/);
+    expect(passOn("/api/door-test")).toEqual(["p1"]);
+  });
+
+  it.each([false, true])("broadcast reports refusal, with renewal advice, json=%s", async (json) => {
+    door(); forbidden = { body: EXPIRED_403 };
+    const result = await runWithErrors(broadcastCommand(deps()), ["broadcast", "hello", ...(json ? ["--json"] : [])]);
+    expect(result.status).toBe(1);
+    const text = [...result.out, ...result.err].join("\n");
+    expect(text).toMatch(/HTTP 403.*sign-in door.*expired.*renew/);
+    expect(text).not.toMatch(/UNKNOWN|may still|unconfirmed|lost connection|retry the whole|outbox|daemon start/i);
+    if (json) expect(JSON.parse(result.out[0]!)).toMatchObject({
+      ok: false, error: { code: "daemon_http_refused", outcome: "not_delivered" },
+    });
+    else expect(text).toContain("before it reached the daemon");
+    expect(passOn("/api/transport/broadcast")).toEqual(["p1"]);
+  });
+
+  it.each([false, true])("fleet apply does not reconcile a lost answer after a definite refusal, json=%s", async (json) => {
+    door(); forbidden = { body: EXPIRED_403 };
+    const command = new Command("fleet-check").option("--json").action(async () => {
+      await runFleetRestart({ rig: ["fixture"], apply: "test-digest", reason: "test", json }, {
+        client: new DaemonClient(base), caller: "test@fixture",
+      });
+    });
+    const result = await runWithErrors(command, ["fleet-check", ...(json ? ["--json"] : [])]);
+    expect(result.status).toBe(1);
+    expect([...result.out, ...result.err].join("\n")).not.toMatch(/unknown|may have been accepted|answer was lost/i);
+    expect(seen.map(row => row.path)).toEqual(["/api/seat/restart-fleet"]);
+    if (json) expect(JSON.parse(result.out[0]!)).toMatchObject({
+      ok: false, error: { code: "daemon_http_refused", outcome: "not_delivered" },
+    });
+  });
+
+  it("remote request reports the permission refusal without an unknown-outcome flag", async () => {
+    door(); forbidden = { body: EXPIRED_403 };
+    const result = await runRemoteHttpOp("test-door", "POST", "/api/transport/broadcast", { text: "hello" }, {
+      clientFactory: url => new DaemonClient(url),
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "test-door", transport: "http", url: base }] } }),
+    }, {});
+    expect(result).toMatchObject({ ok: false, failedStep: "permission-gate" });
+    expect(result).not.toHaveProperty("outcomeUnknown");
+    expect(result.error).toMatch(/HTTP 403.*sign-in door.*expired.*renew/);
+    expect(seen.map(row => row.path)).toEqual(["/api/transport/broadcast"]);
   });
 });
