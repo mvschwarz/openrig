@@ -107,6 +107,17 @@ locations (`SystemRoot`, `WINDIR`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`). Its
 `HOME` and `USERPROFILE` both point at the seat's folder, and the paired `rig`
 comes first on its PATH. A resume reopens the seat's recorded session file.
 
+## Pi RPC runner seats
+
+A member with `runtime: pi` starts in a psmux PowerShell pane too, through the
+same seat launch environment as on Linux and macOS, so the runner gets the
+seat's OpenRig identity and the `rig` command. The runner looks up `pi` on the
+daemon's PATH, then the pane's. npm installs Pi as `pi.cmd`; the runner reads
+the package entry that launcher names and starts it with Node, never the batch
+file itself. Pi keeps its agent folder and sessions in the seat's folder, as
+on other platforms, and keeps your own home through `USERPROFILE`, as `HOME`
+does elsewhere. Resuming a seat continues its recorded session file.
+
 The native path uses one command and npm shim resolver shared by the daemon
 and the standalone hook. Launch and observation share Windows environment
 and process identity handling. The psmux adapter binds logical session names

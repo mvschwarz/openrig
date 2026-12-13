@@ -18,29 +18,44 @@ OpenRig operating posture, native command rules, sandbox access and launch flags
 are separate controls. A command rule grants execution capability, not authority
 to invent tasks, publish work or change another host.
 
-## Ask once before team launch
+## New teams and existing choices
 
 Reuse an existing explicit choice for these harnesses and this scope from the
 user's onboarding context; do not ask again. Existing rules are configuration,
 not evidence of consent to expand their scope. Preserve them without expansion.
 
-For a team with no explicit policy, recommend keeping the team default. Claude
-already allows ordinary `rig` commands, project reads and common tests, while
-lifecycle commands ask. Codex already has writable workspace and pod state;
-its `on-request` policy does **not** guarantee lifecycle prompts. Explicit
-policies, seat choices and named Codex profiles keep their existing meaning.
+For a newly created Claude team with no declared permission policy, native
+rules or saved seat choice, keep the default: OpenRig records native Auto and
+passes `--permission-mode auto`. Starter and factory use this same path. Explain
+that Auto lets Claude decide which actions can proceed; it is not bypass and
+can still prompt. Do not ask the person to choose a permission mode before an
+otherwise authorized launch. Existing teams, explicit Manual/custom choices,
+the kernel and other runtimes keep their current settings.
 
-Native restrictions can still prompt for installs, commits, other shell
-commands and writes outside writable roots. With the Claude team default, an
-allow does **not** override lifecycle ask rules: `rig up`, `rig down` and the other listed
-lifecycle commands still ask even after Yes. Do not promise prompt-free operation.
+Explain how to choose Manual: `rig seat set-permissions <seat> --mode manual
+--reason "Prefer Manual"` records it for the next managed launch without
+changing a running process. If Manual was chosen before a new team's first
+launch of a pod-aware spec, use `rig import <rig.yaml> --materialize-only`, set
+Manual on each Claude seat, then `rig launch <rig> <node>` for each seat within
+the existing launch authorization. Here `<node>` is its logical ID, such as
+`dev.worker`. `rig seat launch --fresh` is for a seat that has already launched;
+it does not perform this first start. Outside a managed seat, add
+`--operator <your-name>` to `set-permissions` to record who made the choice. Do not start in Auto first or answer
+a native prompt to get there. Inspect `rig seat status <seat>` and distinguish
+its launch plan from observed native behavior.
+
+Older Claude teams with the allowance-based default allow ordinary `rig`
+commands, project reads and common tests, while lifecycle commands ask.
+Codex keeps its writable workspace and pod state; its `on-request` policy does
+not guarantee lifecycle prompts. Native restrictions can still prompt. An
+allow does not override ask/deny rules; do not promise prompt-free operation.
 
 Only offer additional persistent allowances when wanted, for the selected
 project or explicitly user-wide scope, or to adjust an explicit seat policy:
 
 > Remember these selected OpenRig commands in your native settings for this
 > project? This is separate from the team launch default; stricter rules and
-> Claude lifecycle asks remain. **Yes / No — keep the team default**
+> any existing lifecycle asks remain. **Yes / No — keep the team default**
 
 - **Yes:** require an affirmative answer, then apply the procedure below only
   at the agreed scope. Do not replace ask/deny rules or substitute user-wide
@@ -61,14 +76,16 @@ explicit opt-in; the setup question does not select a builtin policy or mode.
 
 ## Choose the intended scope
 
-Outside the setup question above, use an existing explicit choice; otherwise
-explain these options and ask which the user wants. Do not reopen the menu after
+When the person asks to change permissions, apply their explicit choice. If they
+have not specified the change they want, explain the relevant options and ask.
+Do not reopen the menu after
 an answered setup question or ask again for routine steps already authorized.
 
 | Choice | What the agent configures |
 | --- | --- |
-| Keep the team default | Leave an unset policy unset and preserve current native settings; Claude lifecycle asks and other native restrictions remain. Preserve any existing explicit choice. |
+| Keep the team default | Leave the policy unset: new Claude teams record native Auto; existing teams and other runtimes keep their defaults. Preserve explicit choices and native settings. |
 | “Prompt for everything” (`none`) | Only on an explicit request, opt out of the team allowances. Native rules still decide each prompt; `none` does not guarantee a prompt for every command. |
+| Manual for a Claude seat | Record `--mode manual` with `rig seat set-permissions` for the next authorized managed launch; leave the running process unchanged. |
 | Remember selected commands | Add native allow rules for the chosen family or narrower verbs, leaving other rules and sandbox settings intact. |
 | Broader permissive operation | Explain filesystem/network exposure and configure only the explicitly selected native mode and compatible launch settings. |
 

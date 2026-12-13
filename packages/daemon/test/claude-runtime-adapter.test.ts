@@ -1,3 +1,4 @@
+import { NativePermissionSupportUnavailable } from "../src/domain/native-permission-selection.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -5,7 +6,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
-import { WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
+import { SeatLaunchEnvironment, WRAPPED_CLAUDE_LOOKUP_REFUSAL } from "../src/domain/seat-launch-environment.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
 import { isAttentionRequiredReadinessCode } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan, ProjectionEntry } from "../src/domain/projection-planner.js";
@@ -90,6 +91,131 @@ it.each(["fresh", "resume", "fork"] as const)("delivers oversized composed Claud
     expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
     expect(command).not.toContain(deny[0]);
   } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+});
+
+describe("automatic new-team Auto availability", () => {
+  const fallback = { kernelAuthority: false, teamPermissionDefault: true };
+  it.each(["missing", "context", "capability"] as const)("reports %s support and sends the prior launch arguments", async kind => {
+    const tmux = mockTmux();
+    const prepare = vi.fn(async () => { throw new NativePermissionSupportUnavailable(kind + " unavailable"); });
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      ...(kind === "missing" ? {} : { claudeManagedLaunch: { prepare } as never }) });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(result.warnings?.join(" ")).toMatch(/Native Auto default unavailable/);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain("--permission-mode acceptEdits");
+    expect(command).not.toContain("--permission-mode auto");
+  });
+  it.each(["manual", "auto"])("keeps an explicit %s choice when support is unavailable", async mode => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs() });
+    expect(await adapter.launchHarness({ ...makeBinding(), permissionMode: mode }, { name: "seat" })).toMatchObject({ ok: false });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+  it("does not treat a conflicting target as unavailable support", async () => {
+    const tmux = mockTmux();
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), claudeManagedLaunch: {
+      prepare: async () => { throw new Error("Claude managed launch target disagrees with the current binding"); },
+    } as never });
+    expect(await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("disagrees") });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+  it("still sends native Auto when the managed launch is available", async () => {
+    const tmux = mockTmux(); tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const command = vi.fn((_args: string[]) => "managed-launch");
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), claudeManagedLaunch: {
+      prepare: async () => ({ command, warnings: [], assertCurrent: () => {} }),
+    } as never });
+    const result = await adapter.launchHarness({ ...makeBinding(), permissionMode: "auto", automaticPermissionFallback: fallback }, { name: "seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(command.mock.calls[0]![0]).toEqual(expect.arrayContaining(["--permission-mode", "auto"]));
+    expect(result.warnings?.join(" ") ?? "").not.toContain("Auto default unavailable");
+  });
+  it("does not put a POSIX folder guard around a Windows restart fallback", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const command = vi.fn(async () => "WINDOWS_RENDERED_LAUNCH");
+      const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: mockFs(),
+        seatLaunchEnvironment: { command } as unknown as SeatLaunchEnvironment });
+      const result = await adapter.buildRestartCommand({ ...makeBinding("C:\\work"), permissionMode: "auto", automaticPermissionFallback: fallback },
+        { resumeToken: "11111111-2222-4333-8444-555555555555", executable: "claude", args: [], configDir: null });
+      expect(result).toMatchObject({ ok: true, command: "WINDOWS_RENDERED_LAUNCH", posix: false });
+      expect(command).toHaveBeenCalledTimes(1);
+    } finally { Object.defineProperty(process, "platform", platform); }
+  });
+  it.each([true, false].flatMap(hasCwd => ["plain", "token", "account", "account-token-wrapper", "fish", "no-envelope"].map(prefix => ({ hasCwd, prefix }))))(
+    "rebuilds a restart with the prior mode, restore reads and cwd ($hasCwd, $prefix)", async ({ hasCwd, prefix }) => {
+    const tmux = mockTmux();
+    const stateDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "restart-fallback-"));
+    try {
+      const cwd = nodePath.join(stateDir, "project's folder"); fs.mkdirSync(cwd);
+      const account = prefix.startsWith("account"), tokenStep = prefix.includes("token"), wrapped = prefix.includes("wrapper");
+      const identity = { OPENRIG_NODE_ID: "n1", OPENRIG_SESSION_NAME: "r01-impl", OPENRIG_RUNTIME: "claude-code", OPENRIG_OCCUPANT_GENERATION: "old-generation" };
+      tmux.getSessionEnv = vi.fn(async (_session, key) => identity[key as keyof typeof identity] ?? null);
+      tmux.getPaneCommand = vi.fn(async () => prefix === "fish" ? "fish" : "sh");
+      const rig = nodePath.join(stateDir, "rig"); fs.writeFileSync(rig, "#!/bin/sh\nprintf paired-rig\n", { mode: 0o700 });
+      const wrapper = nodePath.join(stateDir, "wrapper");
+      fs.writeFileSync(wrapper, '#!/bin/sh\nexport WRAPPER_CWD="$PWD"\nexec "$@"\n', { mode: 0o700 });
+      const launch = new SeatLaunchEnvironment(tmux, { OPENRIG_HOME: stateDir, OPENRIG_URL: "http://127.0.0.1:1", PATH: process.env.PATH }, stateDir, rig,
+        undefined, () => account ? nodePath.join(stateDir, "account") : undefined);
+      const managed = { prepare: async () => { throw new NativePermissionSupportUnavailable("fixture support unavailable"); },
+        seatTokenLaunch: () => tokenStep ? { step: 'export TOKEN_STEP_CWD="$PWD"', warnings: [], ref: { kind: "api-key" } } : null };
+      const executable = nodePath.join(stateDir, "claude");
+      fs.writeFileSync(executable, `#!${process.execPath}\nconsole.log(JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2),packetRoot:process.env.OPENRIG_COMPACTION_PACKET_ROOT,node:process.env.OPENRIG_NODE_ID,session:process.env.OPENRIG_SESSION_NAME,runtime:process.env.OPENRIG_RUNTIME,generation:process.env.OPENRIG_OCCUPANT_GENERATION,path:process.env.PATH,config:process.env.CLAUDE_CONFIG_DIR,resume:process.env.OPENRIG_RESUME_LAUNCH,tokenCwd:process.env.TOKEN_STEP_CWD,wrapperCwd:process.env.WRAPPER_CWD,providerPresent:!!process.env.ANTHROPIC_API_KEY}));\n`, { mode: 0o700 });
+      const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), stateDir, restoreReadPolicy: () => ({ workspaceRoot: "/team" }),
+        ...(prefix === "no-envelope" ? {} : { seatLaunchEnvironment: launch, claudeManagedLaunch: managed as never }) });
+      const token = "11111111-1111-4111-8111-111111111111";
+      const result = await adapter.buildRestartCommand({ ...makeBinding(hasCwd ? cwd : ""), launchGeneration: "current-generation", ...(wrapped ? { launchWrapper: [wrapper] } : {}), permissionMode: "auto", automaticPermissionFallback: fallback }, {
+        resumeToken: token, executable, configDir: prefix === "no-envelope" ? null : nodePath.join(stateDir, "running config"),
+        args: ["--permission-mode", "auto", "--model", "sonnet", "--settings", JSON.stringify({ custom: "kept", permissions: { allow: ["Read(/old-restore)"] } })],
+      });
+      expect(result.ok).toBe(true); if (!result.ok) return;
+      expect(result.command).toContain("'--permission-mode' 'acceptEdits'");
+      expect(result.command).not.toContain("'auto'");
+      expect(result.command).toContain("'--model' 'sonnet'");
+      // Execute the exact built command from a different directory; the stand-in only reports its own argv/env/cwd.
+      const inherited = { PATH: "/usr/bin:/bin", OPENRIG_NODE_ID: "inherited-node", OPENRIG_SESSION_NAME: "inherited-session", OPENRIG_RUNTIME: "inherited-runtime", OPENRIG_OCCUPANT_GENERATION: "inherited-generation", ANTHROPIC_API_KEY: "fixture-only" };
+      // Exercise fish itself when installed, as well as its command-composer branch on every platform.
+      const shell = prefix === "fish" && fs.existsSync("/usr/bin/fish") ? "/usr/bin/fish" : "/bin/sh";
+      const shellArgs = shell.endsWith("/fish") ? ["--no-config", "-c"] : ["-c"];
+      const sent = JSON.parse(execFileSync(shell, [...shellArgs, result.command], { cwd: stateDir, env: inherited, encoding: "utf8" }));
+      expect(sent.cwd).toBe(hasCwd ? cwd : stateDir);
+      if (prefix !== "no-envelope") {
+        expect(sent).toMatchObject({ node: "n1", session: "r01-impl", runtime: "claude-code", generation: "current-generation", config: nodePath.join(stateDir, "running config") });
+        const [owned, ...rest] = sent.path.split(":");
+        expect(rest.join(":")).toBe(inherited.PATH);
+        expect(fs.realpathSync(nodePath.join(owned, "rig"))).toBe(fs.realpathSync(rig));
+        expect(sent.providerPresent).toBe(!account);
+      }
+      expect(sent.resume).toBe(token);
+      expect(sent.tokenCwd).toBe(tokenStep ? sent.cwd : undefined);
+      expect(sent.wrapperCwd).toBe(wrapped ? sent.cwd : undefined);
+      expect(result.posix).toBe(hasCwd || tokenStep);
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      vi.spyOn(adapter, "verifyRestartInPane").mockResolvedValue({ ok: true });
+      await adapter.sendRestartCommand(makeBinding(hasCwd ? cwd : ""), result, { resumeToken: token, executable });
+      expect(tmux.sendShellCommand).toHaveBeenCalledWith("r01-impl", result.command, undefined,
+        { sourceInPane: true, ...(hasCwd || tokenStep ? { posix: true } : {}) });
+      // The cwd guard must also stop every setup statement when the folder is gone.
+      if (hasCwd) {
+        fs.rmdirSync(cwd);
+        expect(() => execFileSync(shell, [...shellArgs, result.command], { cwd: stateDir, env: inherited, stdio: "pipe" })).toThrow();
+      }
+      expect(sent.args[sent.args.indexOf("--permission-mode") + 1]).toBe("acceptEdits");
+      expect(sent.args[sent.args.indexOf("--model") + 1]).toBe("sonnet");
+      expect(sent.args.slice(-2)).toEqual(["--resume", token]);
+      const settings = JSON.parse(sent.args[sent.args.indexOf("--settings") + 1]);
+      expect(settings.custom).toBe("kept");
+      expect(sent.packetRoot).toEqual(expect.any(String));
+      expect(settings.permissions.allow).toContain(`Read(/${sent.packetRoot}/${token}-*/restore-instructions.md)`);
+      expect(settings.permissions.allow).toContain(`Read(/${stateDir}/compaction/restore-pending/r01-impl.json)`);
+      expect(result.warnings.join(" ")).toContain("Native Auto default unavailable");
+      expect(result).toMatchObject({ appliedLaunch: { value: "acceptEdits", state: "observed", claudeAutoMode: null } });
+    } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+  });
 });
 
 it("checks the captured settings actually sent on a provider continuation", async () => {

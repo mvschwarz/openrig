@@ -442,7 +442,7 @@ export class StartupOrchestrator {
       if (pinned && (observed.process.pid !== pinned.pid || observed.process.startedAt !== pinned.startedAt)) return;
       // A fresh launch's process, when its argv names the --session-id this launch gave it: kept as a resume launch keeps
       // its process, so a later /clear in it re-anchors the rotation instead of reading as another conversation.
-      if (freshToken && claudeCommandSessionToken(observed.process.command) === freshToken) {
+      if (freshToken && claudeCommandSessionToken(observed.process) === freshToken) {
         this.sessionRegistry.recordFreshLaunchConversation(sessionId, freshToken, { pid: observed.process.pid, startedAt: observed.process.startedAt });
       }
       const process = { pid: observed.process.pid, startedAt: observed.process.startedAt,

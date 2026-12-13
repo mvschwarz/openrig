@@ -39,7 +39,7 @@ import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { createHash, randomUUID } from "node:crypto";
-import { NativePermissionStore } from "./native-permission-store.js";
+import { isNewTeamAutoDefault, NativePermissionStore } from "./native-permission-store.js";
 import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
@@ -1252,7 +1252,7 @@ export class SeatLifecycleService {
       const sidecar = this.transcripts.readSidecar(session.session_name);
       if (!sidecar.ok) return { detail: "Claude's status sidecar for this session isn't available, so its transcript isn't known." };
       const recorded = sidecar.data.session_id ?? null;
-      const own = claudeCommandSessionToken(process.command);
+      const own = claudeCommandSessionToken(process);
       // A resumed Claude can rotate to a new session id; the registry's recorded rotation from the
       // launched id to the sidecar's joins them too.
       const rotated = this.db.prepare("SELECT 1 FROM sessions WHERE id = ? AND resume_token = ? AND resume_rotated_from = ?")
@@ -1357,7 +1357,8 @@ export class SeatLifecycleService {
         const from = store.read(seat.nodeId);
         // One explicit Codex choice: a mode replaces the seat's envelope, in this same write, and says so.
         const replaced = runtime === "codex" ? clearCodexMemberPermissions(this.db, seat.nodeId) : undefined;
-        const changed = from?.runtime !== to?.runtime || from?.mode !== to?.mode || replaced !== undefined;
+        const changed = from?.runtime !== to?.runtime || from?.mode !== to?.mode || replaced !== undefined
+          || (to !== null && isNewTeamAutoDefault(from));
         // A Codex re-selection is intent for its next rebuild, even when the saved value is
         // unchanged. Audit inherit too: a cleared selection has no row to carry its timestamp.
         if (changed || runtime === "codex") {
@@ -1554,7 +1555,10 @@ export class SeatLifecycleService {
     }
     let selection = false;
     // An unreadable selection refuses the launch by itself (NativePermissionStore.read); nothing to add here.
-    try { selection = new NativePermissionStore(this.db).read(seat.nodeId) !== null; } catch { /* see above */ }
+    try {
+      const saved = new NativePermissionStore(this.db).read(seat.nodeId);
+      selection = saved !== null && !isNewTeamAutoDefault(saved);
+    } catch { /* see above */ }
     const effect = "Restore, resume and launches that read this seat's stored state use this policy, unless an explicit native selection (rig seat set-permissions) takes precedence. "
       + "`rig up <rig name>` uses it; a launch from a spec that declares a policy replaces it with the spec's policy, which later restores then use. "
       + "The running process and the rig spec file are unchanged; nothing was restarted."

@@ -234,6 +234,12 @@ describe("provider routes", () => {
       expect(launchSingleNode).toHaveBeenLastCalledWith(rig.id, "dev.a", expect.objectContaining({ snapshotId: "snap-1", keepPane: true, keepEffort: "high",
         onLaunchEffort: expect.any(Function) }));
       expect(tmux.killSession).not.toHaveBeenCalled();
+      // A launch can fall back and then stop at a native prompt without reporting a resumed seat.
+      for (const warnings of [["Claude Auto is unavailable; this launch uses its normal permission behavior."], []]) {
+        launched = { ok: true, launched: [{ logicalId: "dev.a", status: "attention_required", error: "Permission prompt" }], warnings };
+        expect(await lent.relaunchInPane(rig.id, "dev.a", "snap-1"))
+          .toMatchObject({ ok: false, effect: "unknown", code: "attention_required", warnings });
+      }
       // Restore's stops before it touches the seat leave it unchanged; anything else after the launch began is unknown.
       launched = { ok: true, launched: [{ logicalId: "dev.a", status: "awaiting-decision", error: "decide first" }] };
       expect(await lent.relaunchInPane(rig.id, "dev.a", "snap-1")).toMatchObject({ ok: false, effect: "none", code: "awaiting-decision" });

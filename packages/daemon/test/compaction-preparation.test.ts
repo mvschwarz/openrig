@@ -532,7 +532,7 @@ it('registered cwd: automatic monitor forwards the launch workspace and isolates
  const f=fixture();const cwd=join(f.home,'code repo');mkdirSync(cwd);
  const usage={availability:'known',fresh:true,usedPercentage:90};
  const db={prepare:()=>({all:()=>[{node_id:'node-one',session_id:1,session_name:seat,runtime:'claude-code',cwd,startup_status:'ready'}]})};
- const store={readAndNormalize:()=>usage,persist:()=>{}};
+ const store={readAndNormalize:()=>usage,persist:(_node: unknown, accepted: unknown)=>accepted};
  const monitor=new ContextMonitor(db as any,store as any,undefined,f.e);
  await monitor.pollOnce();
  const a=f.e.getPreparationState(seat)!;
@@ -979,7 +979,7 @@ for(const fresh of [false,null,"below","high"] as const)it(`an armed completed m
  f.advance(AUTO_PREP_WAIT_MS_DEFAULT+1);f.activity('running');
  const row={node_id:'node-one',session_id:1,session_name:seat,runtime:'claude-code',cwd:null,startup_status:'ready'};
  const db={prepare:()=>({all:()=>[row]})};
- const store={readAndNormalize:()=>fresh===null?null:{availability:'known',fresh:typeof fresh==='string',usedPercentage:fresh==='below'?20:90},persist:()=>{}};
+ const store={readAndNormalize:()=>fresh===null?null:{availability:'known',fresh:typeof fresh==='string',usedPercentage:fresh==='below'?20:90},persist:(_node: unknown, accepted: unknown)=>accepted};
  const monitor=new ContextMonitor(db as any,store as any,undefined,f.e);
  const beforeBusyPoll=f.clock();
  await monitor.pollOnce();expect(compacts(f)).toHaveLength(0);

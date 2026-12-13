@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 
@@ -20,6 +21,7 @@ function setup() {
   migrate(db, ALL_MIGRATIONS);
   const rigRepo = new RigRepository(db);
   const node = rigRepo.addNode(rigRepo.createRig("test-rig").id, "dev.impl", { runtime: "claude-code" });
+  new SessionRegistry(db).registerSession(node.id, "dev-impl@test-rig", "initial", "fixture-generation");
   const store = new ContextUsageStore(db, { stateDir: dir });
   // Keep every frame in the WAL so the test can count what each persist appended.
   db.pragma("wal_autocheckpoint = 0");
@@ -39,6 +41,7 @@ const SIDECAR = {
     total_input_tokens: 120000, total_output_tokens: 14000, current_usage: "67% used",
   },
   session_id: "sess-123",
+  occupant_generation: "fixture-generation",
   session_name: "dev-impl@test-rig",
   transcript_path: "/tmp/transcripts/test.log",
   sampled_at: "2026-04-24T12:00:00.000Z",

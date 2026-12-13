@@ -29,6 +29,7 @@ describe("Context Usage Projection", () => {
     currentUsage: "67% used",
     transcriptPath: "/tmp/test.log",
     sessionId: "sess-123",
+    occupantGeneration: "fixture-generation",
     sessionName: "dev-impl@test-rig",
     sampledAt: new Date().toISOString(),
     fresh: true,
@@ -38,7 +39,7 @@ describe("Context Usage Projection", () => {
   it("getNodeInventoryWithContext includes known contextUsage", () => {
     const rig = setup.rigRepo.createRig("test-rig");
     const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
-    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig", "initial", "fixture-generation");
     store.persist(node.id, KNOWN_USAGE);
 
     const inventory = getNodeInventoryWithContext(db, rig.id, store);
@@ -65,7 +66,7 @@ describe("Context Usage Projection", () => {
   it("getNodeDetailWithContext includes full contextUsage", () => {
     const rig = setup.rigRepo.createRig("test-rig");
     const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
-    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig", "initial", "fixture-generation");
     store.persist(node.id, KNOWN_USAGE);
 
     const detail = getNodeDetailWithContext(db, rig.id, "dev.impl", store);
@@ -78,7 +79,7 @@ describe("Context Usage Projection", () => {
   it("graph overlay includes compact context data from inventory", async () => {
     const rig = setup.rigRepo.createRig("test-rig");
     const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
-    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig", "initial", "fixture-generation");
     store.persist(node.id, { ...KNOWN_USAGE,
       currentUsage: JSON.stringify({ input_tokens: 100000, cache_read_input_tokens: 30000, cache_creation_input_tokens: 4000 }),
       configuredBudget: { tokens: 150000, usedPercentage: 89, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" },
@@ -102,7 +103,7 @@ describe("Context Usage Projection", () => {
   it("whoami includes contextUsage for Claude node", async () => {
     const rig = setup.rigRepo.createRig("test-rig");
     const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
-    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig", "initial", "fixture-generation");
     store.persist(node.id, KNOWN_USAGE);
 
     const res = await setup.app.request(`/api/whoami?nodeId=${node.id}`);
@@ -130,7 +131,7 @@ describe("Context Usage Projection", () => {
   it("node detail route includes contextUsage", async () => {
     const rig = setup.rigRepo.createRig("test-rig");
     const node = setup.rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
-    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    setup.sessionRegistry.registerSession(node.id, "dev-impl@test-rig", "initial", "fixture-generation");
     store.persist(node.id, KNOWN_USAGE);
 
     const res = await setup.app.request(`/api/rigs/${rig.id}/nodes/${encodeURIComponent("dev.impl")}`);

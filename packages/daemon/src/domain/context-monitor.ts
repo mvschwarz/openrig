@@ -12,6 +12,7 @@ import type { ContextUsage } from "./types.js";
 import { getLatestStartupFailedEvent, hasClaudeResumeIdentityWork, readPendingStartupContext } from "./startup-orchestrator.js";
 import { claudeResumeRotation, SessionRegistry } from "./session-registry.js";
 import { ObservationPass } from "./process-observation-pass.js";
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 
 /** Default polling interval: 30 seconds. */
 export const DEFAULT_POLL_INTERVAL_MS = 30_000;
@@ -112,16 +113,18 @@ export class ContextMonitor {
     for (const session of sessions) {
       if (!this.isCurrentSession(session, true)) continue;
       let observed: ContextUsage | null = null;
+      let sampleAccepted = false;
       const canReadContextUsage = session.runtime !== "codex" || !!session.resume_token;
       if (canReadContextUsage) {
         try {
-          observed = this.readContextUsage(session);
-          this.store.persist(session.node_id, observed);
+          const sample = this.readContextUsage(session);
+          observed = this.store.persist(session.node_id, sample);
+          sampleAccepted = observed === sample;
           // 51-08 A1: the over-time twin — advance-only append on the SAME tick
           // (PM decision 1: piggyback, no parallel sampler). Known samples only:
           // unknown is a query-side judgment, never a stored zero (Option-A bar
           // + BR-2 absent-never-zero).
-          if (this.usageSamples && observed.availability === "known") {
+          if (sampleAccepted && this.usageSamples && observed.availability === "known") {
             try {
               this.usageSamples.appendContextSample(
                 {
@@ -150,7 +153,7 @@ export class ContextMonitor {
 
       // Usage observation cannot establish that native OMP resumed the requested conversation.
       if (session.runtime !== "pi" && session.runtime !== "omp-tui") await this.normalizeStartupStatus(session, pass);
-      await this.maybeAutoCompact(session, observed);
+      await this.maybeAutoCompact(session, observed, sampleAccepted);
     }
     this.drainProviderWindowSamples();
   }
@@ -181,11 +184,15 @@ export class ContextMonitor {
   private async maybeAutoCompact(
     session: EligibleSession,
     usage: ContextUsage | null,
+    sampleAccepted: boolean,
   ): Promise<void> {
     if (!this.compactionEnforcer) return;
     try {
+      // A retained fallback is owned history, not this poll's observation. Any rejected writer leaves a prepared
+      // map cancellation-only; an owed restore needs agreement between retained usage and the hook.
+      const rejectedObservation = usage !== null && !sampleAccepted;
       // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
-      const percentage = usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
+      const percentage = !rejectedObservation && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
       if (usage && usage.fresh && percentage != null) {
         await this.compactionEnforcer.maybeAutoCompact({
           nodeId: session.node_id,
@@ -196,26 +203,44 @@ export class ContextMonitor {
           sampledAt: usage.sampledAt,
           transcriptPath: usage.transcriptPath,
           sessionId: usage.sessionId,
-          isObservationCurrent: () => this.isCurrentSession(session),
+          isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
         });
         return;
       }
+      // Read the owned hook once. Without an accepted sample it can agree with the attempt or expose a conflict;
+      // it cannot establish that a different conversation replaced it.
+      const hookIdentity = { sessionName: session.session_name, sessionId: session.resume_token };
+      const hookSessionId = contextSampleOwnership(this.db, session.node_id, hookIdentity, session.generation_uuid) === "current"
+        ? session.resume_token : null;
       // The newest sample, however old: a held map whose context has since dropped, or whose conversation changed, never
       // compacts (#2682).
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
         lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
-        isObservationCurrent: () => this.isCurrentSession(session),
+        ...(rejectedObservation ? { conversationChangeOnly: true } : {}),
+        ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
+        isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
       });
       if (prepared && (prepared.triggered || prepared.reason !== "no_pending_stage")) return;
       if (!this.compactionEnforcer.hasPendingPostCompactStage?.(session.session_name, { cwd: session.cwd, runtime: session.runtime })) return;
+      // A rejected write cannot start /compact, but it must not strand this occupant's owed restore.
+      // When usage is absent, the existing hook/resume record can still identify its conversation.
+      // A matching hook belongs to this occupant, but may predate the retained sample. A disagreement on a rejected
+      // poll proves no conversation order: keep the restore owed until an accepted sample establishes the identity.
+      const restoreSessionId = rejectedObservation
+        ? (hookSessionId === usage?.sessionId ? hookSessionId : null)
+        : usage?.sessionId ?? null;
       await this.compactionEnforcer.drainPendingPostCompactStage({
         sessionName: session.session_name,
         cwd: session.cwd,
         runtime: session.runtime,
         transcriptPath: usage?.transcriptPath ?? null,
-        sessionId: usage?.sessionId ?? null,
-        isObservationCurrent: () => this.isCurrentSession(session),
+        sessionId: rejectedObservation ? null : restoreSessionId,
+        // Retained usage plus a matching hook can deliver, but cannot clear an earlier unresolved conflict.
+        ...(rejectedObservation
+          ? { identityConflict: !restoreSessionId, fallbackSessionId: restoreSessionId }
+          : !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
+        isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
       });
     } catch {
       // Defensive: enforcer should not throw, but absorb here so the
@@ -225,11 +250,13 @@ export class ContextMonitor {
 
   /** Every field must match the observation, including this poll's own readiness writes.
    * Usage telemetry passes `ignoreReadiness`: readiness does not change how usage is
-   * read, so an independent readiness change must not drop that tick's sample. */
-  private isCurrentSession(session: EligibleSession, ignoreReadiness = false): boolean {
+   * read, so an independent readiness change must not drop that tick's sample. After paste, a same-token
+   * provenance promotion is metadata only; every identity, binding and lifecycle field must still match. */
+  private isCurrentSession(session: EligibleSession, ignoreReadiness = false, afterPaste = false): boolean {
     const current = this.getEligibleSessions(session.node_id)[0];
     return current !== undefined && Object.entries(session).every(([key, value]) =>
       (ignoreReadiness && (key === "startup_status" || key === "startup_completed_at"))
+      || (afterPaste && key === "resume_provenance")
       || current[key as keyof EligibleSession] === value);
   }
 

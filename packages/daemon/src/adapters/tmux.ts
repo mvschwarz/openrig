@@ -55,7 +55,7 @@ export interface TmuxShellCommandOptions {
   execInScript?: boolean;
   /** Preserve rc aliases/functions in POSIX or fish panes; other shells use /bin/sh. */
   sourceInPane?: boolean;
-  /** The staged script is POSIX shell only (a Claude seat's token step): with sourceInPane, a POSIX pane still sources it,
+  /** The staged script is POSIX shell only (a Claude seat's token step or folder guard): with sourceInPane, a POSIX pane still sources it,
    *  but a fish pane runs it with /bin/sh instead of sourcing it. */
   posix?: boolean;
   /** Reports the exact line about to be sent to the pane, including any staging. */

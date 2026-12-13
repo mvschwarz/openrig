@@ -93,7 +93,7 @@ it("reads foreground identity through the real /proc reader and parser path", as
   vi.mocked(readNativeProcessArguments).mockClear();
   const rows = await defaultListProcesses();
   // The fake /proc writes every stat line in state S.
-  expect(rows.sort((a, b) => a.pid - b.pid)).toEqual(listed.map(({ name, ...row }) => ({ ...row, executableName: name, state: "S" })));
+  expect(rows.sort((a, b) => a.pid - b.pid)).toEqual(listed.map(({ name, ...row }) => ({ ...row, ...(row.pid === 102 ? { argv: [row.command] } : {}), executableName: name, state: "S" })));
   expect(readNativeProcessArguments).not.toHaveBeenCalled();
   serveProcRoot(path.join(root, "gone"));
   expect(await defaultListProcesses()).toEqual([]);

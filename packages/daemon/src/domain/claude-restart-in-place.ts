@@ -49,7 +49,7 @@ import {
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -476,6 +476,10 @@ export class ClaudeInPlaceRestart {
       launched = await this.deps.claude.verifyRestartInPane(binding, launch);
     }
 
+    // Only a dispatched replacement owns these arguments; planning and a refused stop keep the prior observation.
+    if (generation && built.appliedLaunch && (launched.ok || launched.recovery === "attention_required")) {
+      new AppliedLaunchObservationStore(this.deps.db).updateCurrentPermissionObservation(target.seat.nodeId, generation, built.appliedLaunch);
+    }
     if (!launched.ok) {
       if (launched.recovery === "attention_required" && generation && built.statusLineDecision !== undefined) {
         const observations = new AppliedLaunchObservationStore(this.deps.db);
@@ -494,7 +498,7 @@ export class ClaudeInPlaceRestart {
       };
     }
     progress.stage = "identity check";
-    // Preparation did not record a launch. Replace its status line choice now, keeping the permission observation.
+    // Preparation did not record a launch. Replace its status line choice now; an unchanged permission observation stays.
     if (generation && built.statusLineDecision !== undefined) {
       const observations = new AppliedLaunchObservationStore(this.deps.db);
       observations.updateCurrentStatusLineDecision(target.seat.nodeId, generation, built.statusLineDecision);
@@ -1251,7 +1255,7 @@ export function reconstructedLauncher(found: { launcher: string | null; file?: s
  *  process, at or beneath it, and naming the conversation. */
 function paneForegroundHolds(rows: NativeProcessRow[], panePid: number, row: NativeProcessRow, token: string): boolean {
   const root = rows.find((candidate) => candidate.pid === panePid);
-  if (!root?.tpgid || root.tpgid <= 0 || row.pgid !== root.tpgid || claudeCommandSessionToken(row.command) !== token) return false;
+  if (!root?.tpgid || root.tpgid <= 0 || row.pgid !== root.tpgid || claudeCommandSessionToken(row) !== token) return false;
   const byPid = new Map(rows.map((candidate) => [candidate.pid, candidate]));
   for (let at: NativeProcessRow | undefined = row, hops = 0; at && hops <= rows.length; at = byPid.get(at.ppid), hops++) {
     if (at.pid === panePid) return true;

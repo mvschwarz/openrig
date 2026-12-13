@@ -53,11 +53,11 @@ import { connect } from "node:net";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
-import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, resolveHost, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { allRegistryEntries, defaultHostRegistryPath, DIRECTORY_HOST_PREFIX, directoryHostRefusal, loadHostRegistry, resolveHost, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
 import { pairedMarkerOf, pairedTokenFileOf, recordPairedToken, removePairedToken } from "../domain/hosts/paired-token.js";
 import { REVERSE_HEADERS_CARRIED, reverseHostUrl, type ReverseChannelHub, type ReverseHostStatus } from "../domain/hosts/reverse-channel.js";
 import { resolveBearer } from "../domain/hosts/remote-daemon-http.js";
-import type { HomeDialer } from "../domain/hosts/home-dialer.js";
+import { LINK_ATTEMPT_UNSPENT, NO_OPERATOR_TOKEN_TO_LINK, type HomeDialer } from "../domain/hosts/home-dialer.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
@@ -67,7 +67,9 @@ import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/defau
 import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
-import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
+import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
+import { directoryByMachine, type HostDirectoryRecord, type NetworkDirectory } from "../domain/network/machine-directory.js";
 import { broadcastTargetOf, broadcastTypingOff, relayedInputOf, relayedSeatCommandOf, sendIsTypingOff, typingOffReadBack, typingOffSendRefusal, withLeftOut } from "../domain/hosts/typing-off.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
 import { readHostHeaders, redirectNotFollowed, redirectWithHeaders } from "../domain/hosts/host-headers.js";
@@ -442,13 +444,68 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     return typeof name === "string" && name.trim() ? name.trim() : null;
   }
 
+  /** The id that machine gives itself (its own GET /healthz `selfHostId`), or null when it doesn't answer or say. Read only to join a
+   *  known machine to the network's directory, beside its name; `?host=` resolves exactly as before. */
+  async function remoteSelfId(host: HostEntry, timeoutMs = 1500, fetchImpl?: typeof fetch): Promise<string | null> {
+    if (host.transport !== "http") return null;
+    const res = await remoteJsonRequest(host, "/healthz", { method: "GET", timeoutMs, ...(fetchImpl ? { fetchImpl } : {}) });
+    const id = res.ok ? (res.payload as { selfHostId?: unknown } | null)?.selfHostId : undefined;
+    return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ? id : null;
+  }
+
+  /** The id each known machine last reported, kept while this daemon runs, for the entry and the address it answered at: a paired
+   *  machine that's offline still joins its directory record, and an entry pointed elsewhere doesn't carry the old machine's id. Not
+   *  kept across a restart (`rig host doctor` records it for good). */
+  const reported = new Map<string, { at: string; machineId: string }>();
+  function reportedId(key: string, at: string, read: string | null): string | null {
+    if (read) { reported.set(key, { at, machineId: read }); return read; }
+    const kept = reported.get(key);
+    return kept && kept.at === at ? kept.machineId : null;
+  }
+
+  /** The networks' machine directories on this list (machine-directory.ts; nothing when this daemon holds none, so an older
+   *  reader sees today's list):
+   *  - every row carries `machineId`, the machine's own id as the directory names it (`machines[].id`), or null when unknown: a
+   *    declared hostId, else a learned binding queue routing trusts, else the id the machine reports. It joins; it never routes;
+   *  - a known machine gets `directory`, one record per network, and the first network's name; `id` stays its `?host=` alias;
+   *  - this machine's own records go under `self`;
+   *  - a listed machine with no entry here is `unrouted`, with `id` `directory:<machineId>`. No alias can be that, and resolving it
+   *    says the machine has no route from here yet: a directory entry isn't a route or an authority. */
+  function withDirectory<T extends { id: string; name?: string | null }>(networks: NetworkDirectory[],
+    hosts: Array<T & { machineId: string | null }>): { hosts: Array<Record<string, unknown>>; extra: Record<string, unknown> } {
+    const folded = directoryByMachine(networks);
+    const selfId = getSelfHostId();
+    const claimed = new Set<string>();
+    const listed: Array<Record<string, unknown>> = hosts.map((h) => {
+      const found = h.machineId ? folded.machines.get(h.machineId) : undefined;
+      if (!found) return h;
+      claimed.add(h.machineId!);
+      return { ...h, name: found[0]!.displayName, directory: found };
+    });
+    let selfMachine: string | null = null;
+    const selfRecords: HostDirectoryRecord[] = [];
+    for (const [id, found] of folded.machines) {
+      if (id === selfId || found.some((r) => r.self)) {
+        selfMachine ??= id;
+        selfRecords.push(...found);
+        continue;
+      }
+      if (claimed.has(id)) continue;
+      listed.push({ id: `${DIRECTORY_HOST_PREFIX}${id}`, machineId: id, name: found[0]!.displayName, transport: null, status: "unrouted", terminal: false, directory: found });
+    }
+    return { hosts: listed, extra: { networks: folded.networks, ...(selfMachine ? { self: { id: selfMachine, machineId: selfMachine, directory: selfRecords } } : {}) } };
+  }
+
   router.get("/", async (c) => {
     const store = c.get("settingsStore" as never) as SettingsStore | undefined;
     const selected = (store?.resolveOne("host.selected").value as string | undefined) ?? "local";
     const ownName = (store?.resolveOne("host.name").value as string | undefined) ?? "localhost";
+    const networks = (c.get("fleetInventory" as never) as { directoryNetworks?(): NetworkDirectory[] } | undefined)?.directoryNetworks?.() ?? [];
     const registryPath = defaultHostRegistryPath();
     if (!existsSync(registryPath)) {
-      return c.json({ ownName, selected, hosts: [], pullReceivers: [] });
+      if (networks.length === 0) return c.json({ ownName, selected, hosts: [], pullReceivers: [] });
+      const { hosts, extra } = withDirectory(networks, []);
+      return c.json({ ownName, selected, hosts, pullReceivers: [], ...extra });
     }
     const loaded = loadHostRegistry(registryPath);
     if (!loaded.ok) {
@@ -458,36 +515,76 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     // machine rejected the credential, or this daemon's entry or credential for it can't be used. With no usable answer (a
     // server error, a timeout, no connection) the relay still makes the real attempt, so it stays true; terminalReason says why
     // the check didn't confirm whenever it didn't.
-    const [statuses, terminals, names] = await Promise.all([
+    // With a directory to join, each machine's own id is read beside its name (remoteSelfId).
+    const joining = networks.length > 0;
+    const [statuses, terminals, names, selfIds] = await Promise.all([
       Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
       Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
       Promise.all(loaded.registry.hosts.map((h) => remoteMachineName(h).catch(() => null))),
+      joining ? Promise.all(loaded.registry.hosts.map((h) => remoteSelfId(h).catch(() => null))) : Promise.resolve([] as Array<string | null>),
     ]);
     // Machines that dial in (transport: reverse): never called, so never probed. Their status is the channel's, and their name is
     // read over it while it's up. Without a hub (OPENRIG_REVERSE_CHANNEL off), they're listed as unavailable here.
     const hub = opts?.reverseHub ?? null;
     const reverse = await Promise.all((loaded.registry.reverseHosts ?? []).map(async (r) => {
       const link: ReverseHostStatus | { state: "unavailable" } = hub ? hub.status(r.id) : { state: "unavailable" };
-      const name = link.state === "connected" && hub
-        ? await remoteMachineName({ id: r.id, transport: "http", url: reverseHostUrl(r.id), ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}) }, 1500, hub.fetchVia(undefined)).catch(() => null)
-        : null;
-      return { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r) };
+      // Its door pass (headers_file) rides these reads as it rides forwarding, so a machine behind a sign-in door answers them too.
+      const over: HostEntry = { id: r.id, transport: "http", url: reverseHostUrl(r.id), ...(r.bearer_file ? { bearer_file: r.bearer_file } : {}), ...(r.bearer_env ? { bearer_env: r.bearer_env } : {}),
+        ...(r.headers_file ? { headers_file: r.headers_file, headers_carried: REVERSE_HEADERS_CARRIED } : {}) };
+      const [name, selfIdRead] = link.state === "connected" && hub
+        ? await Promise.all([remoteMachineName(over, 1500, hub.fetchVia(undefined)).catch(() => null),
+          joining ? remoteSelfId(over, 1500, hub.fetchVia(undefined)).catch(() => null) : Promise.resolve(null)])
+        : [null, null];
+      const row = { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r) };
+      return joining ? { ...row, machineId: r.hostId ?? reportedId(`reverse:${r.id}`, r.id, selfIdRead) } : row;
     }));
-    return c.json({
-      ownName,
-      selected,
-      hosts: [...loaded.registry.hosts.map((h, i) => {
-        const terminal = terminals[i]!;
-        return { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h) };
-      }), ...reverse],
-      // Address-less configuration has no transport or reachability status.
-      pullReceivers: loaded.registry.pullReceivers ?? [],
-    });
+    const learned = joining ? eligibleQueueBindings(loaded.registry, loadLearnedHostBindings()) : {};
+    const known = [...loaded.registry.hosts.map((h, i) => {
+      const terminal = terminals[i]!;
+      const row = { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h) };
+      if (!joining) return row;
+      const at = h.transport === "http" ? h.url : h.target;
+      return { ...row, machineId: h.hostId ?? (h.transport === "http" ? learned[h.id]?.hostId : undefined) ?? reportedId(`${h.transport}:${h.id}`, at, selfIds[i] ?? null) };
+    }), ...reverse];
+    if (!joining) {
+      return c.json({
+        ownName,
+        selected,
+        hosts: known,
+        // Address-less configuration has no transport or reachability status.
+        pullReceivers: loaded.registry.pullReceivers ?? [],
+      });
+    }
+    const { hosts, extra } = withDirectory(networks, known as Array<(typeof known)[number] & { machineId: string | null }>);
+    return c.json({ ownName, selected, hosts, pullReceivers: loaded.registry.pullReceivers ?? [], ...extra });
   });
 
   // ---------------------------------------------------------------------
   // TARGET side: issuance.
   // ---------------------------------------------------------------------
+
+  /** Who here approves a pairing request (the named person, else the default one), or the refusal saying why nobody can. The pair
+   *  request uses it, and so does a link's check before it dials: a pair request refused there would spend the home's link attempt.
+   *  `unknown` marks a refusal that rests on a read that failed (the registry, or the file naming the default among several people), not
+   *  on an established absence: the pair request still can't pick an approver, but a check that only advises must not treat it as one. */
+  function pairingApprover(human?: string): { person: { address: string } } | { refusal: { error: string; addresses?: string[]; message: string }; unknown?: true; why?: string } {
+    const registry = (opts?.humanRegistry ?? loadHumanRegistry)();
+    // Nobody registered on this host (never, or no longer): the fix is here, and the requester's CLI prints this.
+    const noPerson = { error: "pair_human_required", addresses: [] as string[],
+      message: "No person is registered on the target host, so nobody there can be asked to approve pairing. On the target, register one: rig gateway human add <entityId> --display-name <name> --delivery-class B --default (a connector --binding is optional). No approval row was created." };
+    if (!registry.ok) return registry.noHumans ? { refusal: noPerson }
+      : { refusal: { error: "pair_human_registry_unavailable", message: registry.error }, unknown: true, why: registry.error };
+    if (registry.entities.length === 0) return { refusal: noPerson };
+    // Named, or else the default person (chosen, or the only one); never the first of several.
+    const chosen = human ? null : resolveDefaultPerson(registry.entities);
+    const fallback = chosen?.person ?? null;
+    const humans = human ? registry.entities.filter((entity) => entity.address === human) : fallback ? [fallback] : [];
+    if (humans.length !== 1) return { refusal: {
+      error: "pair_human_required", addresses: registry.entities.map((entity) => entity.address),
+      message: "Pair approval needs one registered human, or a default when several exist. Inspect rig gateway participants --json; select --human <entityId>@external, or choose a default with rig gateway default <id>. No approval row was created.",
+    }, ...(chosen && chosen.person === null && chosen.unknown ? { unknown: true as const, why: chosen.reason } : {}) };
+    return { person: humans[0]! };
+  }
 
   router.post("/pair-request", async (c) => {
     if (!bearerToken) {
@@ -501,19 +598,9 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     }
     type PairRequestBody = { requester?: string; human?: string; timeoutMs?: number; machine?: unknown; platform?: unknown; address?: unknown; audience?: unknown };
     const body = (await c.req.json<PairRequestBody>().catch(() => ({}))) as PairRequestBody;
-    const registry = (opts?.humanRegistry ?? loadHumanRegistry)();
-    // Nobody registered on this host (never, or no longer): the fix is here, and the requester's CLI prints this.
-    const noPerson = { error: "pair_human_required", addresses: [] as string[],
-      message: "No person is registered on the target host, so nobody there can be asked to approve pairing. On the target, register one: rig gateway human add <entityId> --display-name <name> --delivery-class B --default (a connector --binding is optional). No approval row was created." };
-    if (!registry.ok) return registry.noHumans ? c.json(noPerson, 409) : c.json({ error: "pair_human_registry_unavailable", message: registry.error }, 409);
-    if (registry.entities.length === 0) return c.json(noPerson, 409);
-    // Named, or else the default person (chosen, or the only one); never the first of several.
-    const fallback = body.human ? null : resolveDefaultPerson(registry.entities).person;
-    const humans = body.human ? registry.entities.filter((human) => human.address === body.human) : fallback ? [fallback] : [];
-    if (humans.length !== 1) return c.json({
-      error: "pair_human_required", addresses: registry.entities.map((human) => human.address),
-      message: "Pair approval needs one registered human, or a default when several exist. Inspect rig gateway participants --json; select --human <entityId>@external, or choose a default with rig gateway default <id>. No approval row was created.",
-    }, 409);
+    const approver = pairingApprover(body.human);
+    if ("refusal" in approver) return c.json(approver.refusal, 409);
+    const humans = [approver.person];
 
     // Prune stale issued pairs past the grace window (keep recently expired entries
     // so waiting polling clients receive { status: "expired" } instead of 404 pair_unknown).
@@ -809,6 +896,8 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     if (typeof id !== "string" || !id.trim()) {
       return c.json({ error: "host_id_required", message: "body.id must be a non-empty host id to remove" }, 400);
     }
+    // A directory-only machine has no entry here to remove; it isn't gone either.
+    if (id.trim().startsWith(DIRECTORY_HOST_PREFIX)) return c.json({ error: "directory_only", message: directoryHostRefusal(id.trim()) }, 400);
     const res = removeHostEntry(id.trim());
     if (!res.ok) {
       return c.json({ error: "invalid_host_entry", message: res.error }, 400);
@@ -826,13 +915,41 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
 
   // This machine's own link to its home, when it has one (`rig host dial-home`): its state, linking over an attempt the home's owner
   // made, and removing it. Linking answers at once and runs in the background: the person approves the pairing code on this machine.
+  // What linking needs on this machine, checked before a dial: the attempt's pair request is refused without an operator token or a
+  // person to approve it, and a refused pair request spends the home's one-use attempt. `setup` lets dial-home say all of it first.
+  // Fail open: only an absence the check established (no operator token, nobody registered, several people and a readable file naming
+  // no default) is a setup step. A read that failed or threw is said as unknown, and the link goes ahead: the pairing's own approval on
+  // this machine still decides.
+  const linkSetup = () => {
+    let approver: ReturnType<typeof pairingApprover> | { thrown: string };
+    try { approver = pairingApprover(); } catch (e) { approver = { thrown: (e as Error).message || String(e) }; }
+    const known = "refusal" in approver && !approver.unknown ? approver.refusal : null;
+    // Said to the person on this machine, which the pair request calls "the target", and before any request exists. Several people:
+    // dial-home has no --human, so the remedy is choosing the default.
+    const here = !known ? null : known.addresses?.length
+      ? { ...known, message: "Several people are registered on this machine and none is the default, so nobody can be asked to approve the link. Choose one: rig gateway default <id> (rig gateway participants --json lists them)." }
+      : { ...known, message: known.message.replace("on the target host", "on this machine").replace("On the target, register one", "Register one here")
+        .replace(/ No approval row was created\.$/, "") };
+    const unknown = "thrown" in approver ? approver.thrown : "refusal" in approver && approver.unknown ? (approver.why ?? approver.refusal.message) : null;
+    return { operatorToken: bearerToken ? "configured" as const : "absent" as const, ...(bearerToken ? {} : { tokenRemedy: NO_OPERATOR_TOKEN_TO_LINK }),
+      approver: here, ...(unknown ? { approverUnknown: `Who on this machine can approve the pairing couldn't be checked (${unknown}).` } : {}),
+      unspent: LINK_ATTEMPT_UNSPENT };
+  };
   router.get("/dial-home", (c) => {
     const d = opts?.homeDialer;
-    return c.json(d ? { ...d.status(), config: d.config() } : { state: "off", config: null });
+    if (!d) return c.json({ state: "off", config: null });
+    // The link's state is read even if the setup check itself fails: it's an extra, and dial-home then links without it.
+    let setup: ReturnType<typeof linkSetup> | undefined;
+    try { setup = linkSetup(); } catch { setup = undefined; }
+    return c.json({ ...d.status(), config: d.config(), ...(setup ? { setup } : {}) });
   });
   router.post("/dial-home", async (c) => {
     const d = opts?.homeDialer;
     if (!d) return c.json({ error: "dial_home_unavailable" }, 503);
+    let setup: ReturnType<typeof linkSetup> | undefined;
+    try { setup = linkSetup(); } catch { setup = undefined; }
+    const steps = !setup ? [] : [...(setup.operatorToken === "absent" ? [NO_OPERATOR_TOKEN_TO_LINK] : []), ...(setup.approver ? [setup.approver.message] : [])];
+    if (setup && steps.length) return c.json({ error: "link_setup_needed", message: [...steps, LINK_ATTEMPT_UNSPENT].join(" "), steps, ...(setup.approver ? { approver: setup.approver } : {}) }, 409);
     const b = (await c.req.json().catch(() => ({}))) as { homeUrl?: unknown; attempt?: unknown; headersFile?: unknown };
     const homeUrl = typeof b.homeUrl === "string" ? b.homeUrl.trim() : "", attempt = typeof b.attempt === "string" ? b.attempt.trim() : "";
     // A home behind a sign-in door: the private file holding the door's pass (a path only; the daemon reads it for each dial).

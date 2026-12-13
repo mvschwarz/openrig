@@ -198,9 +198,7 @@ export function createRestoreCheckService(
     // The roster a current-state restore uses: the latest recorded one, read as snapshot capture reads it (a malformed
     // one throws, and restore-check reports the restore inputs as unknown).
     getMaterializedRoster: (rigId: string) => readMaterializedRoster(rigRepo.db, rigId),
-    hasSnapshot: (rigId: string) => {
-      return snapshotRepo.listSnapshots(rigId).length > 0;
-    },
+    hasSnapshot: (rigId: string) => snapshotRepo.hasSnapshot(rigId),
     getLatestSnapshot: (rigId: string) => {
       const snapshot = snapshotRepo.getLatestSnapshot(rigId);
       return snapshot ? { id: snapshot.id, kind: snapshot.kind } : null;

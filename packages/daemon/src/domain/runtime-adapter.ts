@@ -51,6 +51,8 @@ export interface NodeBinding extends Binding {
   launchPosture?: "floor" | "full_bypass" | "auto";
   /** Explicit Claude native mode; checked against the bound managed executable. */
   permissionMode?: string;
+  /** Only a recorded automatic new-team choice may use its prior defaults when capability discovery is unavailable. */
+  automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback;
   /** Persisted rig opt-in to per-launch warning acceptance, only at full_bypass. */
   nonInterruptive?: boolean;
   /** Launch-only operational default, derived from the persisted kernel rig and explicit selections. */

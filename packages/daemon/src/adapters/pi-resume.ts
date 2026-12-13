@@ -16,7 +16,7 @@ import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js
 import type { ResumeResult } from "./claude-resume.js";
 import { piTrust, yoloEnabled } from "./yolo-mode.js";
 import {
-  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type RunnerRuntime, type PiRunnerLaunchOpts,
+  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type RunnerRuntime, type PiRunnerLaunchOpts,
 } from "./pi-runner-protocol.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 
@@ -160,17 +160,20 @@ export class PiResumeAdapter {
         openRouterCharge: this.runtime === "pi" && (this.options.openRouterChargeEnabled?.() ?? false),
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
       };
-      // As on fresh launch (pi-runtime-adapter.ts): native Windows OMP starts the daemon's Node from PowerShell.
-      const native = this.runtime === "omp" && this.tmux.isNativeWindows;
-      const cmd = native ? buildWindowsPiRunnerLaunch({ ...runnerOpts, launchPath: this.options.launchPath }, process.execPath)
-        : buildPiRunnerCommand({ ...runnerOpts, launchPath: this.options.launchPath });
-      // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
-      // keeps the pane's own lookup, as before. A native launch is staged by its file path, not its length.
-      const fallback = native ? cmd : buildPiRunnerCommand(runnerOpts);
-      let command = this.runtime === "pi" && this.options.seatLaunchEnvironment
-        ? await this.options.seatLaunchEnvironment.command(tmuxSessionName, cmd, { runtime: this.runtime, nodeId, accountHome, ...(authority ? { generation: authority.generation } : {}) })
+      // As on fresh launch (pi-runtime-adapter.ts): native Windows starts the daemon's Node from PowerShell.
+      const native = this.tmux.isNativeWindows;
+      const seatEnvironment = this.runtime === "pi" ? this.options.seatLaunchEnvironment : undefined;
+      const launchOpts = { ...runnerOpts, launchPath: this.options.launchPath };
+      const cmd = !native ? buildPiRunnerCommand(launchOpts)
+        : seatEnvironment ? buildWindowsPiRunnerCommand(launchOpts, process.execPath)
+        : buildWindowsPiRunnerLaunch(launchOpts, process.execPath);
+      let command = seatEnvironment
+        ? await seatEnvironment.command(tmuxSessionName, cmd, { runtime: this.runtime, nodeId, accountHome, ...(authority ? { generation: authority.generation } : {}) })
         : cmd;
       const originalCommand = command;
+      // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
+      // keeps the pane's own lookup, as before. A native launch is staged by its file path, not its length.
+      const fallback = native ? originalCommand : buildPiRunnerCommand(runnerOpts);
       if (authority) command = authority.wrap(command);
       // Short commands retain the direct path; long commands exec from a private script.
       let textResult = await this.tmux.sendShellCommand(tmuxSessionName, command, undefined, { stageIfLong: true, execInScript: true });

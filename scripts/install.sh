@@ -21,6 +21,38 @@ install_step() {
   fi
 }
 
+# Keep npm output live and its exit status intact; add advice only for its own EACCES code.
+# Inline because this wrapper also runs as a single downloaded script.
+install_npm() {
+  printf '\n[2/4] npm install -g @openrig/cli\n'
+  if node -e '
+    const { spawn } = require("node:child_process");
+    const { constants } = require("node:os");
+    const child = spawn(process.argv[1], process.argv.slice(2), { stdio: ["inherit", "inherit", "pipe"] });
+    let tail = "", denied = false;
+    const inspect = (text) => {
+      const lines = tail + text;
+      if (/(?:^|[\r\n])npm (?:error|ERR!) code EACCES\r?\n/.test(lines)) denied = true;
+      tail = lines.slice(-128);
+    };
+    child.stderr.on("data", (bytes) => { process.stderr.write(bytes); inspect(bytes.toString()); });
+    child.on("error", (error) => { console.error(error.message); process.exitCode = 127; });
+    child.on("close", (code, signal) => {
+      inspect("\n");
+      const status = code !== null && code >= 0 ? code : signal ? 128 + (constants.signals[signal] ?? 0) : 127;
+      if (status !== 0 && denied) {
+        console.error("\nnpm reported a permission error (EACCES). Check the failed path in its output above.");
+        console.error("Only if the failed path is inside npm\u0027s global prefix (shown by npm prefix -g), use the documented user-owned Node/npm route (including nvm), then retry:");
+        console.error("https://github.com/mvschwarz/openrig/blob/main/docs/reference/getting-started.md#before-you-start");
+        console.error("For a cache path or another location, follow npm\u0027s error for that path; changing Node/npm may not fix it.");
+      }
+      process.exitCode = status;
+    });
+  ' npm install -g @openrig/cli; then :; else
+    install_failed "$?" '[2/4] npm install -g @openrig/cli'
+  fi
+}
+
 # Check the incoming PATH, not the prefix added for this installer's children.
 install_path_hint() {
   install_visible=$(PATH="$install_incoming_path" command -v rig 2>/dev/null) || install_visible=
@@ -76,19 +108,50 @@ install_setup_incomplete() {
   printf 'Node/SQLite compatibility check: %s.\n' "$install_abi" >&2
   printf '%s\n' 'rig setup did not finish ready. Its output above lists what is left under' \
     '"Some steps need attention", with a Fix where setup gives one, or shows the error that stopped it.' \
-    'Fix those, then run rig setup again; the CLI does not need reinstalling.' >&2
+    "Fix those, then run rig setup${install_provider_args} again; the CLI does not need reinstalling." >&2
   install_path_hint
   exit "$install_exit"
 }
 
 install_main() {
-  case "$#:$1" in
-    0:|1:--dry-run) ;;
-    1:--help|1:-h)
-      printf '%s\n' 'Usage: sh install.sh [--dry-run]' 'For a piped preview: ... | sh -s -- --dry-run'
-      return 0 ;;
-    *) printf '%s\n' 'Usage: sh install.sh [--dry-run]' >&2; return 2 ;;
-  esac
+  install_dry_run=false
+  install_providers=
+  install_usage='Usage: sh install.sh [--dry-run] [--providers <list>] (claude, codex, or both)'
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) install_dry_run=true; shift ;;
+      --providers)
+        case "${2-}" in
+          ''|--*) printf '%s\n' "$install_usage" >&2; return 2 ;;
+        esac
+        install_providers=$2
+        shift 2 ;;
+      --help|-h)
+        printf '%s\n' "$install_usage" 'For a piped preview: ... | sh -s -- --dry-run --providers claude'
+        return 0 ;;
+      *) printf '%s\n' "$install_usage" >&2; return 2 ;;
+    esac
+  done
+  # Let setup interpret its existing provider list; do not add a second provider parser.
+  install_provider_args=
+  if [ -n "$install_providers" ]; then
+    set -- --providers "$install_providers"
+    install_provider_args=$(
+      printf " --providers '"
+      install_rest=$install_providers
+      while :; do
+        case "$install_rest" in
+          *\'*) printf '%s' "${install_rest%%\'*}" "'\\''"; install_rest=${install_rest#*\'} ;;
+          *) printf '%s' "$install_rest"; break ;;
+        esac
+      done
+      printf "'"
+    )
+    install_provider_plan="Selected providers: $install_providers; setup skips providers not selected."
+  else
+    set --
+    install_provider_plan='Checks both Claude Code and Codex; may install missing tools.'
+  fi
 
   printf '%s\n' \
     'OpenRig install plan (macOS or Linux):' \
@@ -98,10 +161,10 @@ install_main() {
     '        npm prefix -g locates that installation; its bin/rig is used below.' \
     '        Run node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs" if present.' \
     '        Check Node/SQLite explicitly even if npm skipped postinstall; report if unavailable.' \
-    '  [3/4] rig setup --dry-run' \
+    "  [3/4] rig setup --dry-run${install_provider_args}" \
     "        Show the installed version's setup plan without applying it." \
-    '  [4/4] rig setup' \
-    '        Checks both Claude Code and Codex; may install missing tools.' \
+    "  [4/4] rig setup${install_provider_args}" \
+    "        $install_provider_plan" \
     '        Checks tmux and writes its defaults. rig setup installs herdr by default;' \
     '        an unavailable herdr install is a warning. Existing cmux settings stay unchanged.' \
     '        On macOS, an installing agent offers Ghostty; rig setup --ghostty attempts it after acceptance.' \
@@ -114,7 +177,7 @@ install_main() {
     'The installed package checker owns compatibility checks: below 22.14.0 and odd majors' \
     'are rejected; later even majors warn as untested. No automatic Node or permission repair.'
 
-  if [ "$1" = '--dry-run' ]; then
+  if [ "$install_dry_run" = true ]; then
     printf '\n%s\n' 'Dry run: no commands executed or changes made.'
     return 0
   fi
@@ -126,7 +189,7 @@ install_main() {
   done
   install_step 1/4 node --version
   install_step 1/4 npm --version
-  install_step 2/4 npm install -g @openrig/cli
+  install_npm
   if install_prefix=$(npm prefix -g); then :; else
     install_failed "$?" '[2/4] npm prefix -g'
   fi
@@ -150,10 +213,10 @@ install_main() {
     printf '\nNode/SQLite compatibility check SKIPPED: installed checker not found at %s\n' "$install_checker" >&2
     install_abi='SKIPPED (not checked; see above)'
   fi
-  install_step 3/4 "$install_rig" setup --dry-run
-  printf '\n[%s] %s\n' 4/4 "$install_rig setup"
+  install_step 3/4 "$install_rig" setup --dry-run "$@"
+  printf '\n[%s] %s\n' 4/4 "$install_rig setup${install_provider_args}"
   # Keep native output and the actual status, as install_step does.
-  if "$install_rig" setup; then :; else
+  if "$install_rig" setup "$@"; then :; else
     install_setup_incomplete "$?"
   fi
   install_path_hint

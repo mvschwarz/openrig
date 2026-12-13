@@ -1969,6 +1969,7 @@ export type ContextUnknownReason =
   | "stale"
   | "session_mismatch"
   | "stale_generation"
+  | "ownership_unknown"
   | "no_data";
 
 /** Display-only configured budget. This is not an observed native compaction trigger. */

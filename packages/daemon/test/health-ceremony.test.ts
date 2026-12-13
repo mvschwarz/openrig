@@ -123,6 +123,7 @@ it("100 live-source context seats remain quiet below 95, clear naturally, and ne
   const seats = Array.from({ length: 100 }, (_, i) => {
     const node = rigs.addNode(rig.id, `seat-${i}`, { role: "worker" });
     const session = sessions.registerSession(node.id, `seat-${i}@context-scale`);
+    t.db.prepare("UPDATE sessions SET resume_token = ? WHERE id = ?").run(session.id, session.id);
     t.db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE node_id = ?").run(new Date(base - 1000).toISOString(), node.id);
     return { node, session };
   });

@@ -116,10 +116,11 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
   const { sessionName, attemptId, lastDelivery } = failure;
   const qitemId = `qitem-compaction-restore-${attemptId}`;
   const reason = [lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
-  const summary = `Managed restore for ${sessionName}: ${lastDelivery.stage} ${lastDelivery.ok ? "delivered over an unreadable pane" : `undeliverable (${reason})`}`;
+  const summary = `Managed restore for ${sessionName}: ${lastDelivery.stage} ${lastDelivery.ok ? "delivered over an unreadable pane" : `undeliverable (${reason})`}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`;
   const possibleWriteHold = lastDelivery.reason === "input_box_not_empty"
     ? "This step waits because this attempt's /compact may be waiting unsubmitted in the input box, where Enter could submit it; inspect the pane and clear or submit that text so the next poll can retry this restore step. If the box can't be read, cancel and restore by hand using the route below. "
     : "";
+  const identityRecovery = "If the latest reason is conversation_identity_unknown, first confirm that the current conversation is the one the restore map or packet belongs to. Do not reuse that map or packet without this match. ";
   const existing = queue.getById(qitemId);
   if (existing) {
     // A system completion settles the current sequence; a late compaction report may owe it again.
@@ -144,7 +145,8 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     // Changed evidence updates the same row without another wake.
     const kept = existing.summary?.endsWith(NO_CAPABLE_RECIPIENT) ? `${summary}${NO_CAPABLE_RECIPIENT}` : summary;
     if (existing.summary !== kept) {
-      queue.update({ qitemId, actorSession: "system:compaction", summary: kept, transitionNote: `${kept}. ${possibleWriteHold}`.trim() });
+      queue.update({ qitemId, actorSession: "system:compaction", summary: kept,
+        transitionNote: `${kept}. ${possibleWriteHold}${lastDelivery.reason === "conversation_identity_unknown" ? identityRecovery : ""}`.trim() });
     }
     return;
   }
@@ -159,8 +161,8 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     tags: ["compaction", "restore-delivery", `attempt:${attemptId}`],
     evidenceRef: recipient.kind === "agent" ? failure.mapPath : null,
     body: recipient.kind === "human"
-      ? `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures, and its existing poll keeps retrying. This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, why it waits and, when this compaction has one, its restore map. rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`
-      : `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures. Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished. The existing poll retries with its delivery checks. Inspect rig compact ${shellQuote(sessionName)} --state --json and rig seat status ${shellQuote(sessionName)} before acting. Do not issue another /compact. Restore map: ${failure.mapPath}. The latest reason is in this item's summary and transition notes. Restore input follows ordinary delivery defaults: a draft can receive and submit the restore text unless the operator enabled draft protection. The seat's draft-aware mode and transport.draft_delivery=refuse keep their existing protections. A lost /compact result is not replayed. ${possibleWriteHold}To restore the seat yourself instead: first run rig compact ${shellQuote(sessionName)} --cancel, so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land), then send the seat a restore request naming the restore map${failure.markerPath ? `, its restore-pending marker ${failure.markerPath}` : ""} and the packet the marker names.`,
+      ? `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures, and its existing poll keeps retrying. This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, why it waits and, when this compaction has one, its restore map. rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`
+      : `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures. Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished. The existing poll retries with its delivery checks. Inspect rig compact ${shellQuote(sessionName)} --state --json and rig seat status ${shellQuote(sessionName)} before acting. Do not issue another /compact. Restore map: ${failure.mapPath}. The latest reason is in this item's summary and transition notes. Restore input follows ordinary delivery defaults: a draft can receive and submit the restore text unless the operator enabled draft protection. The seat's draft-aware mode and transport.draft_delivery=refuse keep their existing protections. A lost /compact result is not replayed. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: first run rig compact ${shellQuote(sessionName)} --cancel, so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land), then send the seat a restore request naming the restore map${failure.markerPath ? `, its restore-pending marker ${failure.markerPath}` : ""} and the packet the marker names.`,
   });
 }
 
@@ -369,6 +371,9 @@ export function settleCompactionNotices(queue: QueueRepository, ended: Compactio
         // Only the attempt the cancel ended. The seat and its occupant stay: a preparation notice counts their ended
         // attempts and is left as it is.
         if (attemptId !== null && attemptId === ended.attemptId) closeNotice(queue, item, "canceled", "the compaction was cancelled (rig compact --cancel), so OpenRig stopped owing its remaining steps and its uptake check. This records the cancel, not that the seat restored.");
+        break;
+      case "conversation_changed":
+        if (attemptId !== null && attemptId === ended.attemptId) closeNotice(queue, item, "canceled", "the conversation changed, so OpenRig retired this conversation's remaining compaction steps and uptake check. No manual cancel or completed restore is implied.");
         break;
       case "attempt_superseded":
         if (attemptId !== null && ended.attemptId && attemptId !== ended.attemptId) {

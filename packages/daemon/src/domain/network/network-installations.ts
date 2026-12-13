@@ -10,7 +10,7 @@ import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
@@ -582,6 +582,18 @@ export class NetworkInstallationStore {
     return this.call(installation.site, "PUT", "/api/connector/inventory", key, snapshot, this.deadline());
   }
 
+  /** The network's machine directory (GET /api/connector/machines, machine-directory.ts) with this installation's key,
+   *  reporting this build's version and capabilities in the request's headers: the account's answer as it came. A key
+   *  that's gone, or an account that can't be reached in time, throws as the other calls do. */
+  async readDirectory(installation: NetworkInstallation, report: { coreVersion: string | null; capabilities: readonly string[] }): Promise<{ status: number; body: unknown }> {
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    const headers: Record<string, string> = { "X-OpenRig-Capabilities": report.capabilities.join(",") };
+    if (report.coreVersion) headers["X-OpenRig-Core-Version"] = report.coreVersion.slice(0, 40);
+    const answer = await this.call(installation.site, "GET", `/api/connector/machines?instance=${encodeURIComponent(this.instance())}`, key, undefined, this.deadline(), headers);
+    return { status: answer.status, body: answer.body };
+  }
+
   /** Whether this enrollment's network is its person's own: the account's `ownAccount` (GET /api/connector/studio), true
    *  exactly when the account that owns the network has this machine registered as its own computer. Null, with why, when
    *  that isn't known: an older account that doesn't say, or a refusal. An account that can't be reached in time throws,
@@ -752,7 +764,8 @@ export class NetworkInstallationStore {
     }
   }
 
-  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
+  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number,
+    extraHeaders: Record<string, string> = {}): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     const left = until - Date.now();
     if (left <= 0) throw new NotSent("account_unavailable", `The account at ${site} wasn't reached in time: this command's time with the account ran out.`, 503);
     let res;
@@ -760,7 +773,7 @@ export class NetworkInstallationStore {
       // The key goes only to the site the person enrolled at: a redirect isn't followed with it, and a stalled call ends.
       res = await this.fetch(new URL(path, site).toString(), {
         method,
-        headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        headers: { "Content-Type": "application/json", ...extraHeaders, ...(key ? { Authorization: `Bearer ${key}` } : {}) },
         ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
         redirect: "error",
         signal: AbortSignal.timeout(left),
@@ -790,9 +803,9 @@ function refusalMessage(body: unknown): string | null {
   const message = (body as { message?: unknown } | null)?.message;
   // Bound work before stripping terminal sequences from account-supplied text.
   if (typeof message !== "string" || message.length > 4096) return null;
-  const text = stripVTControlCharacters(message).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  const text = displayLine(message);
   if (!text) return null;
-  try { JSON.parse(text); return null; } catch { return text.slice(0, 400); }
+  try { JSON.parse(text); return null; } catch { return displayText(text); }
 }
 
 /** The account's site: https, or plain http on the person's choice, with no credential in it. */

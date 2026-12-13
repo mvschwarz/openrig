@@ -298,7 +298,7 @@ describe("SeatAttentionReconciler", () => {
     expect(db.prepare("SELECT startup_status FROM sessions WHERE id = ?").get(session.id)).toEqual({ startup_status: "ready" });
   });
 
-  it.each(["steady", "pid", "start", "unreadable", "idle"])("R2 completion retains a rotated Claude's %s identity evidence", async mode => {
+  it.each(["steady", "pid", "start", "unreadable", "idle", "argv-recovers", "argv-unavailable"])("R2 completion retains a rotated Claude's %s identity evidence", async mode => {
     const rig = rigRepo.createRig("r-rotation");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     const session = sessionRegistry.registerSession(node.id, "worker@r-rotation");
@@ -308,7 +308,12 @@ describe("SeatAttentionReconciler", () => {
     ];
     let reads = 0;
     const listProcesses = vi.fn(async () => {
-      if (++reads !== 2 || mode === "steady") return rows();
+      reads++;
+      if (mode === "argv-recovers" || mode === "argv-unavailable") {
+        const readable = (reads === 2) === (mode === "argv-recovers");
+        return rows().map(row => row.pid === 11 ? { ...row, argv: readable ? ["claude", "--resume", "saved-token"] : null } : row);
+      }
+      if (reads !== 2 || mode === "steady") return rows();
       if (mode === "unreadable") return rows().map(row => row.pid === 11 ? { ...row, startedAt: "", command: "" } : row);
       if (mode === "idle") return [{ ...rows()[0]!, pgid: 10, tpgid: 10 }];
       return rows().map(row => row.pid === 11 ? { ...row,
@@ -318,8 +323,9 @@ describe("SeatAttentionReconciler", () => {
       runtime: "claude-code", expectedResumeToken: "rotated-token", requireExactResumeLineage: true,
       resumeRotation: { token: "saved-token", process: { pid: 11, startedAt: "start" } }, listProcesses, explainFailure: false,
       tmux: { listPanes: vi.fn(async () => [{ id: "%1" }] as never), getPanePid: vi.fn(async () => 10), getPaneCommand: vi.fn(async () => "sh") } });
-    expect(result.ok).toBe(mode === "steady");
-    expect(new SeatIdentityStore(db).getForNode(node.id)?.verdict).toBe(mode === "steady" ? "verified"
+    const verified = mode === "steady" || mode === "argv-recovers" || mode === "argv-unavailable";
+    expect(result.ok).toBe(verified);
+    expect(new SeatIdentityStore(db).getForNode(node.id)?.verdict).toBe(verified ? "verified"
       : mode === "pid" || mode === "start" ? "mismatch" : "unconfirmed");
     expect(listProcesses).toHaveBeenCalledTimes(2);
   });

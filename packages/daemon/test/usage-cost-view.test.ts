@@ -180,6 +180,7 @@ describe("the poll tick carries the estimate into the series", () => {
     const dir = scratch();
     mkdirSync(join(dir, "state", "context-usage"), { recursive: true });
     writeFileSync(join(dir, "state", "context-usage", "dev-qa@t-rig.json"), JSON.stringify({
+      occupant_generation: new SessionRegistry(db).currentOccupantTenure(node.id)!.generationUuid,
       session_name: "dev-qa@t-rig", session_id: "claude-sess-7", sampled_at: "2026-10-13T10:00:00.000Z",
       context_window: { context_window_size: 200000, used_percentage: 10, remaining_percentage: 90, total_input_tokens: 1000, total_output_tokens: 100 },
       cost: { total_cost_usd: 0.77 },

@@ -174,7 +174,7 @@ describe.skipIf(process.platform === "win32")("Claude managed bootstrap selects 
   });
   it.each(["relative", "unset"] as const)("startup with missing binding cwd bootstraps the stored node's %s selection", async selection => {
     const f = fixture(selection, true, true);
-    f.db.exec(`CREATE TABLE node_permission_selections(node_id TEXT, runtime TEXT, mode TEXT);
+    f.db.exec(`CREATE TABLE node_permission_selections(node_id TEXT, runtime TEXT, mode TEXT, actor TEXT, reason TEXT);
       CREATE TABLE node_startup_context(node_id TEXT PRIMARY KEY, projection_entries_json TEXT, resolved_files_json TEXT, startup_actions_json TEXT, runtime TEXT);
       CREATE TABLE sessions(id TEXT, node_id TEXT, session_name TEXT);
       CREATE TABLE bootstrap_runs(rig_id TEXT, source_kind TEXT, source_ref TEXT, created_at TEXT);

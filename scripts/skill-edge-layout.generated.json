@@ -294,6 +294,12 @@
       ],
       "category": "core"
     },
+    "running-a-service": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "seat-continuity-and-handover": {
       "edges": [
         "plugin"
