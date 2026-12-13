@@ -413,8 +413,8 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
       };
       // A native Windows pane runs PowerShell, which starts the daemon's own Node directly. OMP takes no seat launch
-      // environment, so its command is complete here; Pi's names the same Node for that environment to render.
-      const native = (this.runtime === "omp" || this.runtime === "pi") && this.tmux.isNativeWindows;
+      // environment, so its command is complete here; Pi's and a pi-rpc harness's name the same Node for that environment to render.
+      const native = this.tmux.isNativeWindows;
       const seatEnvironment = this.runtime !== "omp" ? this.seatLaunchEnvironment : undefined;
       const launchOpts = { ...runnerOpts, launchPath: this.launchPath };
       const cmd = !native ? buildPiRunnerCommand(launchOpts)
@@ -422,7 +422,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         : buildWindowsPiRunnerLaunch(launchOpts, process.execPath);
       // Every Pi-protocol runtime (Pi and its pi-rpc forks) takes the seat launch environment; OMP unchanged.
       let command = seatEnvironment
-        ? await seatEnvironment.command(sessionName, cmd, { nodeId: binding.nodeId, generation: authority?.generation ?? binding.launchGeneration, runtime: this.runtime, accountHome })
+        ? await seatEnvironment.command(sessionName, cmd, { nodeId: binding.nodeId, generation: authority?.generation ?? binding.launchGeneration, runtime: this.runtime, accountHome, ...(native ? { runnerLaunch: true as const } : {}) })
         : cmd;
       const originalCommand = command;
       // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
@@ -518,7 +518,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     // make a stopped seat ready).
     const paneCommand = (await this.tmux.getPaneCommand(binding.tmuxSession)) ?? "";
     // psmux reports the PowerShell pane again after its native runner exits.
-    const atShell = SHELL_COMMANDS.has(paneCommand) || ((this.runtime === "omp" || this.runtime === "pi") && this.tmux.isNativeWindows
+    const atShell = SHELL_COMMANDS.has(paneCommand) || (this.tmux.isNativeWindows
       && WINDOWS_SHELL_COMMANDS.has(nodePath.win32.basename(paneCommand).toLowerCase().replace(/\.exe$/, "")));
     const state = this.readRunnerState(this.runnerLocation(binding).sessionName, this.runnerLocation(binding).stateRoot);
     if (state?.exited) {

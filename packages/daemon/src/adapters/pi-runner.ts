@@ -3024,14 +3024,16 @@ export function resolveWindowsPiCommand(
   cwd: string,
 ): { ok: true; path: string; prefix: string[] } | { ok: false; error: string } {
   const searchPath = readPlatformEnv(env, "PATH", "win32") ?? "";
+  const words = [name];
   let selected: string[];
   try {
-    selected = resolveWindowsCommand([name], searchPath, readPlatformEnv(env, "PATHEXT", "win32"), cwd);
+    selected = resolveWindowsCommand(words, searchPath, readPlatformEnv(env, "PATHEXT", "win32"), cwd);
   } catch (err) {
     return { ok: false, error: `could not resolve ${name}: ${(err as Error).message}` };
   }
+  // A miss returns the original array. A hit can preserve the spelling of an absolute executable.
+  if (selected === words) return { ok: false, error: `'${name}' was not found on PATH (${searchPath})` };
   const [file, ...prefix] = selected;
-  if (file === name) return { ok: false, error: `'${name}' was not found on PATH (${searchPath})` };
   return { ok: true, path: file!, prefix };
 }
 
@@ -3320,8 +3322,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const launchPath = process.env[PI_RUNNER_LAUNCH_PATH_ENV];
   const lookupEnv = launchPath
     ? { ...process.env, PATH: [launchPath, process.env.PATH].filter(Boolean).join(nodePath.delimiter) } : process.env;
-  // Native Windows Pi has no bare name spawn can start, so it is always resolved.
-  const windowsPi = process.platform === "win32" && runtime === "pi" && !args.command;
+  // Native Windows Pi and a pi-rpc harness name no bare program spawn can start (npm installs a .cmd), so they are always resolved.
+  const windowsPi = process.platform === "win32" && runtime !== "omp";
   const mustResolve = Boolean(args.command || runtime === "omp" || args.launchWrapper?.length || windowsPi);
   let command: string = args.command ?? runtime;
   let commandPrefix: string[] = [];
