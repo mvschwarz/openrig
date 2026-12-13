@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { refuseEnterDuringLaunch } from "./helpers/launch-cleanup-guard.js";
 import { PsmuxAdapter, defaultPsmuxFileOps } from "../src/adapters/psmux.js";
 
 describe("PsmuxAdapter staged launch", () => {
@@ -29,7 +30,7 @@ describe("PsmuxAdapter staged launch", () => {
   describe("when the caller's check refuses the Enter after the invocation was pasted", () => {
     // `screen` is what the pane shows once the invocation is typed; `failKey` makes that key's send fail; `refuses` is
     // whether the caller's check refuses the Enter.
-    const attempt = async (screen: (typed: string) => string, failKey?: string, refuses = true) => {
+    const attempt = async (screen: (typed: string) => string, failKey?: string, refuses = true, duringLookup?: () => void) => {
       dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));
       const names: string[] = [];
       const pasted: string[] = [];
@@ -40,7 +41,9 @@ describe("PsmuxAdapter staged launch", () => {
         writeFile: async (path, content) => { if (names.length > 1 && path === names[1]) pasted.push(String(content)); writeFileSync(path, content, { flag: "wx" }); },
       }, async argv => {
         if (argv.includes("#{pane_current_command}")) return "pwsh\n";
-        if (argv.includes("capture-pane")) return screen(pasted[0] ?? "");
+        // psmux omits the empty prompt's trailing space, but the cursor includes it.
+        if (argv.includes("capture-pane")) return pasted.length ? screen(pasted[0]!) : "PS C:\\work>\n";
+        if (argv.some(arg => arg.includes("#{cursor_x}"))) return "12|0|80|24\n";
         if (argv.includes("send-keys")) {
           keys.push(argv.at(-1)!);
           if (argv.at(-1) === failKey) throw new Error("transport refused");
@@ -49,9 +52,19 @@ describe("PsmuxAdapter staged launch", () => {
       });
       // The check passes for the paste and refuses the Enter that follows it, as a selection that changed in between does.
       let calls = 0;
-      const result = await adapter.sendShellCommand("owned-session", "codex", () => { if (++calls > 1 && refuses) throw new Error("selection changed"); });
+      const check = duringLookup ? refuseEnterDuringLaunch(adapter, duringLookup) : () => { if (++calls > 1 && refuses) throw new Error("selection changed"); };
+      const result = await adapter.sendShellCommand("owned-session", "codex", check);
       return { result, keys, script: names[0]! };
     };
+
+    it.each(["unchanged", "prefix edit", "edit during lookup"])("checks the complete input after pane lookup: %s", async scenario => {
+      let prefix = scenario === "prefix edit" ? "mine " : "";
+      const { result, keys } = await attempt(typed => `PS C:\\work> ${prefix}${typed}\n`, undefined, true, () => {
+        if (scenario === "edit during lookup") prefix = "mine ";
+      });
+      expect(keys).toEqual(scenario === "unchanged" ? ["C-c"] : []);
+      expect(result).toMatchObject({ ok: false, message: scenario === "unchanged" ? "selection changed" : expect.stringContaining("remains in the pane") });
+    });
 
     it("clears the typed invocation while the pane's input is still exactly it", async () => {
       const { result, keys, script } = await attempt(typed => `PS C:\\work> ${typed}\n`);

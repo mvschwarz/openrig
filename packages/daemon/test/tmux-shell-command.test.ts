@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { refuseEnterDuringLaunch } from "./helpers/launch-cleanup-guard.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { TmuxAdapter, defaultTmuxFileOps, type TmuxFileOps } from "../src/adapters/tmux.js";
 
@@ -21,8 +22,11 @@ function fixture(fail?: string, scriptPath = "/tmp/launch 'quoted'.sh", screen?:
     commands.push(command);
     if (fail && command.includes(fail)) throw new Error("transport refused");
     if (command.includes("#{pane_current_command}")) return "bash";
-    // The invocation is the second file written: the script first, then the text pasted to run it.
-    if (command.includes("capture-pane")) return screen?.(vi.mocked(fileOps.writeFile).mock.calls[1]?.[1] ?? "") ?? "";
+    if (command.includes("capture-pane")) {
+      const typed = vi.mocked(fileOps.writeFile).mock.calls.at(-1)?.[1];
+      if (!typed || typed.startsWith("/bin/rm ")) return "$ \n";
+      return screen?.(typed) ?? `$ ${typed}\n`;
+    }
     return "";
   });
   return { adapter: new TmuxAdapter(exec, fileOps), fileOps, files, commands, scriptPath };
@@ -287,6 +291,17 @@ describe("shell launch transport", () => {
     const refusingAfterPaste = () => { let calls = 0; return () => { if (++calls > 1) throw new Error("selection changed"); }; };
     const withdrawn = (f: ReturnType<typeof fixture>) => f.commands.some(command => command.endsWith("'C-c'"));
     const entered = (f: ReturnType<typeof fixture>) => f.commands.some(command => command.endsWith("'Enter'"));
+
+    it.each(["unchanged", "prefix edit", "edit during lookup"])("checks the complete input after pane lookup: %s", async scenario => {
+      let prefix = scenario === "prefix edit" ? "mine " : "";
+      const f = fixture(undefined, undefined, typed => `$ ${prefix}${typed}\n`);
+      const check = refuseEnterDuringLaunch(f.adapter, () => {
+        if (scenario === "edit during lookup") prefix = "mine ";
+      });
+      const result = await f.adapter.sendShellCommand("pane", "inert launch", check);
+      expect(withdrawn(f)).toBe(scenario === "unchanged");
+      expect(result).toMatchObject({ ok: false, message: scenario === "unchanged" ? "selection changed" : expect.stringContaining("remains in the pane") });
+    });
 
     it("clears the typed invocation while the pane's input is still exactly it", async () => {
       const f = fixture(undefined, undefined, typed => `$ ${typed}\n`);
