@@ -166,8 +166,9 @@ set of CLI test files on `windows-latest`: the native local-copy tests for `rig 
 (they skip on Linux), and the Windows Terminal and `rig ui open` tests, whose platform and
 launcher are injected. It runs on manual dispatch and on pull requests that change those
 sources or tests. It builds the daemon package for its imports and then runs the files with
-`npm run test -w packages/cli`. The same job runs three daemon test files with
-`npm run test -w packages/daemon`. They exercise the seat shell's working directory and
+`npm run test -w packages/cli`. The same job runs four daemon test files with
+`npm run test -w packages/daemon`. They cover file replacement with a Unicode `TEMP`,
+the seat shell's working directory and
 Pi and OMP runner launch, resume and recovery with PowerShell, fixtures and loopback RPC.
 The job needs no desktop, psmux download, running daemon or team. Add new Windows test
 files to both the job's file list and its path filter.
