@@ -831,9 +831,10 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
   const status = deps.status;
   try {
     const now = deps.now ?? new Date();
-    // The tick's clock read again: its start time plus the time it has run (it waits on its wakes and between phases).
+    // The tick's clock read again (it waits on its wakes and between phases): the wall clock, or with an injected `now`
+    // (tests), that time plus the time the tick has run.
     const startedAt = performance.now();
-    const current = () => new Date(now.getTime() + (performance.now() - startedAt));
+    const current = deps.now ? () => new Date(now.getTime() + (performance.now() - startedAt)) : () => new Date();
     const mark = tickPhaseClock();
     // The phases run one after another, and each can be long and synchronous on a busy daemon. After a long stretch,
     // the tick lets other work run before its next phase, so one tick doesn't hold the event loop for the sum of its

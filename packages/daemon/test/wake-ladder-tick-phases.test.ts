@@ -1,7 +1,7 @@
 // The wake-ladder tick runs every 300 s and, on a busy daemon, lined up with multi-second event-loop freezes that no
 // span named. tickPhaseClock names the tick's phases in the slow-operation log, with the recorder's own threshold.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runWakeLadderTick, tickPhaseClock, WAKE_LADDER_YIELD_AFTER_MS } from "../src/domain/queue-wake-ladder.js";
 
 /** Makes the tick's first read (its escalation aggregates, before the prompt refusals) as slow as the yield threshold,
@@ -183,6 +183,43 @@ describe("wake-ladder tick phase spans", () => {
       await tick(new Date(tickStart.getTime() + 600_000));
       expect(wakes).toEqual(["qitem-a->dev-a@r"]);
     } finally { db.close(); }
+  });
+
+  it("without an injected clock, keeps a swap written at the wall clock's own time during the tick in grace", async () => {
+    // No backdating: the handover is stamped with the wall clock at the moment it's written, as a real swap stamps it,
+    // and the tick runs on its own clock. The monotonic clock runs at half speed here, so a check that extrapolated the
+    // tick's start by it would trail the wall clock (as at the millisecond edge, made large so the case is certain); the
+    // suspension check must read the wall clock itself.
+    const real = performance.now.bind(performance);
+    const origin = real();
+    const slowClock = vi.spyOn(performance, "now").mockImplementation(() => origin + (real() - origin) / 2);
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      db.exec(`INSERT INTO rigs(id,name) VALUES('r','r');
+        INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES('n','r','dev.a','claude-code');
+        INSERT INTO sessions(id,node_id,session_name,status,created_at) VALUES('s','n','dev-a@r','running','2026-01-01')`);
+      const old = new Date(Date.now() - 3_600_000).toISOString();
+      db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,priority,tier,body,
+        handed_off_from,last_nudge_result,last_nudge_attempt) VALUES('qitem-a',?,?,'a@r','dev-a@r','pending','routine','mode-2','x','prior@r','failed: no pane',?)`)
+        .run(old, old, old);
+      slowFirstRead(db);
+      let handoverAt = "";
+      setTimeout(() => {
+        handoverAt = new Date().toISOString();
+        db.prepare("UPDATE nodes SET handover_at = ? WHERE id = 'n'").run(handoverAt);
+      }, 0);
+      const wakes: string[] = [];
+      const tickStart = Date.now();
+      await runWakeLadderTick({
+        db, queueRepo, resolveOrchestrator: () => null, retryIntervalSeconds: 300, swapGraceSeconds: 120,
+        usageLimitJitterSeconds: 0, log: () => {},
+        attemptWake: async (qitemId, target) => { wakes.push(`${qitemId}->${target}`); return "typed"; },
+        getProviderReadModel: async () => ({ bindings: [], signals: [] }) as never,
+      });
+      expect(Date.parse(handoverAt)).toBeGreaterThan(tickStart);
+      expect(wakes).toEqual([]);
+    } finally { slowClock.mockRestore(); db.close(); }
   });
 
   it("holds nothing for a handover time stored in the future: a seat is never held past a finite bound", async () => {
