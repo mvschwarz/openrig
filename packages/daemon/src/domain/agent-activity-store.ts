@@ -5,6 +5,7 @@ import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { validateSessionFileFormat } from "./resume-token-validation.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { eventsRewriteCount } from "./event-rewrites.js";
 import { AGENT_RUNNER_HOSTED_PI_RPC, SessionRegistry, physicalSessionName, recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type Database from "better-sqlite3";
@@ -89,6 +90,33 @@ interface EventPayloadRow {
 /** How many of a node's newest hook records a restart-restore orders by the emitter's own sequence. */
 const SOURCE_ORDER_WINDOW = 200;
 
+/** The identity of a node's window of newest hook records: how many there are and the seqs at its two ends, read from
+ *  idx_events_node_type_seq alone (no payload is read), plus the count of event rewrites. A node's hook records are
+ *  only appended (which moves the newest end) or rewritten and removed by queue erasure (which notes it). */
+export const WINDOW_KEY_SQL = `SELECT count(*) AS n, min(seq) AS lo, max(seq) AS hi FROM (
+    SELECT seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})`;
+/** Past this many remembered window reads the memo starts over. There is one entry per node, session and read; a
+ *  session entry holds at most SOURCE_ORDER_WINDOW payloads, so this also bounds the memory it can hold. */
+const WINDOW_MEMO_MAX = 512;
+/** The newest record of the window by the emitter's order, for one session when named. */
+const LATEST_BY_SOURCE_ORDER_SQL = `
+        SELECT payload, seq FROM (
+          SELECT payload, seq FROM events
+          WHERE node_id = ? AND type = 'agent.activity'
+          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
+        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
+/** One session's records of the window, newest first by the emitter's order. */
+const SESSION_WINDOW_SQL = `
+      SELECT payload FROM (
+        SELECT payload, seq FROM events
+        WHERE node_id = ? AND type = 'agent.activity'
+        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
+      WHERE json_extract(payload, '$.sessionName') = ?
+      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
+        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
+
 export class AgentActivityStore {
   private readonly permissionStops: PermissionStopObservations;
   private readonly elicitations: PermissionStopObservations;
@@ -100,6 +128,9 @@ export class AgentActivityStore {
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
   private readonly isRegisteredOccupantGeneration?: (nodeId: string, generation: string) => boolean;
   private readonly isOccupantContinuedByAdoption?: (nodeId: string, generation: string) => boolean;
+  /** Rows of window reads by read and node, with the window key they were read under. Only rows are kept: occupant,
+   *  freshness and time decisions are made from them on every call. */
+  private readonly windowMemo = new Map<string, { key: string; rows: unknown[] }>();
 
   constructor(deps: AgentActivityStoreDeps) {
     this.db = deps.db;
@@ -567,14 +598,7 @@ export class AgentActivityStore {
    *  skipped, never deciding this one's hold. Throws when the store can't be read, or when a limit may still be in force
    *  but a record that would decide it can't be shown to be this occupant's; the caller reads the seat as unknown then. */
   latestHeldUsageLimit(input: { nodeId: string; sessionName: string; runtime: string }): AgentActivity | null {
-    const rows = this.db.prepare(`
-      SELECT payload FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE json_extract(payload, '$.sessionName') = ?
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).all(input.nodeId, input.sessionName) as EventPayloadRow[];
+    const rows = this.sessionWindow(input.nodeId, input.sessionName);
     let live: string | null = null;
     try { live = this.resolveOccupantGeneration?.(input.nodeId) ?? null; } catch { /* unknown: no record can be shown to be this occupant's */ }
     let uncertain = false;
@@ -634,21 +658,42 @@ export class AgentActivityStore {
   private latestBySourceOrder(nodeId: string, sessionName: string | null,
     accept?: (payload: ReturnType<typeof parseActivityPayload>) => boolean): { seq: number; payload: ReturnType<typeof parseActivityPayload> } | null {
     try {
-      const rows = this.db.prepare(`
-        SELECT payload, seq FROM (
-          SELECT payload, seq FROM events
-          WHERE node_id = ? AND type = 'agent.activity'
-          ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-        WHERE (? IS NULL OR json_extract(payload, '$.sessionName') = ?)
-        ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-          COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC
-        ${accept ? "" : "LIMIT 1"}`).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>;
+      const rows = accept
+        ? this.db.prepare(LATEST_BY_SOURCE_ORDER_SQL).iterate(nodeId, sessionName, sessionName) as IterableIterator<EventPayloadRow & { seq: number }>
+        : this.windowRows("latest", nodeId, sessionName, () =>
+          this.db.prepare(`${LATEST_BY_SOURCE_ORDER_SQL} LIMIT 1`).all(nodeId, sessionName, sessionName) as Array<EventPayloadRow & { seq: number }>);
       for (const row of rows) {
         const payload = parseActivityPayload(row.payload);
         if (!accept || accept(payload)) return { seq: row.seq, payload };
       }
       return null;
     } catch { return null; } // An unreadable window cannot prove which activity is current.
+  }
+
+  /** One session's records of a node's window, newest first by the emitter's order (SESSION_WINDOW_SQL), remembered
+   *  while the window is unchanged. */
+  private sessionWindow(nodeId: string, sessionName: string): EventPayloadRow[] {
+    return this.windowRows("session", nodeId, sessionName, () =>
+      this.db.prepare(SESSION_WINDOW_SQL).all(nodeId, sessionName) as EventPayloadRow[]);
+  }
+
+  /** The rows `read` returns for a node's window, reused while the window key (WINDOW_KEY_SQL) is unchanged. The key is
+   *  one bounded read of the seq index; the window read it saves reads and orders up to SOURCE_ORDER_WINDOW payloads. */
+  private windowRows<T>(read: string, nodeId: string, sessionName: string | null, load: () => T[]): T[] {
+    // Inside an open transaction a read can see rows a rollback takes back, and a later insert can reuse their seqs.
+    if (this.db.inTransaction) return load();
+    let k: { n: number; lo: number | null; hi: number | null };
+    // A key that can't be read proves nothing about a remembered window: read the window itself, and keep nothing.
+    try { k = this.db.prepare(WINDOW_KEY_SQL).get(nodeId) as typeof k; } catch { return load(); }
+    const key = `${k.n}:${k.lo}:${k.hi}:${eventsRewriteCount()}`;
+    // No session filter and an empty one read differently, so they keep different slots.
+    const slot = `${read}\u0000${nodeId}\u0000${sessionName === null ? "*" : `=${sessionName}`}`;
+    const memo = this.windowMemo.get(slot);
+    if (memo && memo.key === key) return memo.rows as T[];
+    const rows = load();
+    if (this.windowMemo.size >= WINDOW_MEMO_MAX) this.windowMemo.clear();
+    this.windowMemo.set(slot, { key, rows });
+    return rows;
   }
 
   /** The occupant verdict getLatestForNode gives a record (W2a-1, above): a demoted row when the record isn't the
@@ -713,14 +758,7 @@ export class AgentActivityStore {
     const sessionName = physicalSessionName(this.db, input.sessionName);
     const nodeId = input.nodeId ?? this._resolveSession({ sessionName })?.node_id;
     if (!nodeId) return null;
-    const rows = this.db.prepare(`
-      SELECT payload FROM (
-        SELECT payload, seq FROM events
-        WHERE node_id = ? AND type = 'agent.activity'
-        ORDER BY seq DESC LIMIT ${SOURCE_ORDER_WINDOW})
-      WHERE json_extract(payload, '$.sessionName') = ?
-      ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
-        COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`).iterate(nodeId, sessionName) as IterableIterator<EventPayloadRow>;
+    const rows = this.sessionWindow(nodeId, sessionName);
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
       if (!activity) continue;

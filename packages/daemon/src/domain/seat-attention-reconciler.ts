@@ -1,3 +1,5 @@
+import { shellQuote } from "../adapters/shell-quote.js";
+import { readPendingStartupContext } from "./startup-orchestrator.js";
 // OPR.0.3.4.10 — seat attention reconciler: evidence-gated clear of stuck
 // startup_status=attention_required. Managed writer + append-only audit.
 
@@ -9,7 +11,7 @@ import type { AgentActivity, SeatIdentityVerdict } from "./types.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { classifyPaneRuntimeMatch, tmuxUnavailableIdentity } from "./seat-identity-reconciler.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessIdentityChanged, nativeProcessContradicts, explainNativeRejection, subtreeNamesClaudeExecutable, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow, type NativeProcessLister, type ClaudeResumeRotation, findExactNativeResumeProcess, listNativeProcesses, listNativeProcessesOrThrow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
@@ -281,7 +283,7 @@ export async function rebindAndVerifyPaneIdentity(input: {
     if (!second && processSamples.length >= 2 && observedNativePanePid !== null
       && nativeProcessIdentityChanged(first, processSamples[processSamples.length - 1]!, observedNativePanePid,
         input.runtime === "codex" ? "codex" : "claude-code", input.launchedExecutable?.path, input.launchedExecutable?.isScript)) nativeIdentityChanged = true;
-    return second?.fingerprint === first.fingerprint ? second : null;
+    return second && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(second)) ? second : null;
   };
   const listProcesses = async () => {
     try {
@@ -612,7 +614,16 @@ export class SeatAttentionReconciler {
     return restored?.ok === true;
   }
 
-  async clearAttention(
+  async clearAttention(sessionName: string, opts?: { reason?: string }): Promise<ClearAttentionResult> {
+    const result = await this.clearAttentionUnchecked(sessionName, opts);
+    const session = result.ok ? this.findLatestSessionByName(sessionName) : null;
+    if (session && readPendingStartupContext(this.deps.sessionRegistry.db, session.nodeId, session.id)) {
+      result.detail = `Automatic startup retry is stopped. Clearing attention sent no startup context. If you already supplied it by hand, no further action is needed; otherwise inspect the terminal and run:\nrig seat continue ${shellQuote(sessionName)}`;
+    }
+    return result;
+  }
+
+  private async clearAttentionUnchecked(
     sessionName: string,
     opts?: { reason?: string },
   ): Promise<ClearAttentionResult> {

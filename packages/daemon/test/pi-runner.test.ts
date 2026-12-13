@@ -1000,6 +1000,11 @@ describe.each(["pi", "omp"] as const)("%s terminal diagnostic fallbacks", runtim
       .toBe(expected);
   });
 
+  it("ends a capped diagnostic on a whole character, never half an emoji", () => {
+    expect(mapPiEvent(failure("x".repeat(399) + "😀 more", "", ""), runtime).errorNotice).toBe(notice("x".repeat(399)));
+    expect(mapPiEvent(failure("x".repeat(398) + "😀 more", "", ""), runtime).errorNotice).toBe(notice("x".repeat(398) + "😀"));
+  });
+
   it("coalesces fallback failures and resets for a later turn", () => {
     const { io, lines } = fakeIo();
     const core = new RunnerCore(io, { sessionName: SESSION, nodeId: "node-1", launchId: "launch-77" }, { runtime });

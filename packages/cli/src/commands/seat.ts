@@ -62,7 +62,7 @@ interface SeatStatusResponse {
     supported?: { compaction: string; model: string }; limits?: string; error?: string;
   };
   permissions?: {
-    selectionState: "explicit" | "inherit" | "unknown";
+    selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: { mode: string } | null;
     lastLaunchArguments: { value: string | null; approvalPolicy?: string } | null;
     nativeEffect: "unverified";
@@ -445,10 +445,10 @@ function printHuman(status: SeatStatusResponse): void {
       if (source === "system_default") return "OpenRig default";
       return source;
     };
-    const modeStr = p.desired?.mode
+    const modeStr = p.desired?.mode && p.selectionState !== "automatic"
       ? `${p.desired.mode} (explicit)`
       : p.effective
-      ? `${p.effective.effectiveMode} (${formatSource(p.effective.source)}${p.effective.fallbackReason ? `; ${p.effective.fallbackReason}` : ""})`
+      ? `${p.effective.effectiveMode} (${formatSource(p.effective.source)}${p.effective.fallbackReason ? `; ${p.effective.fallbackReason}` : ""}${p.selectionState === "automatic" ? "; automatic default recorded" : ""})`
       : p.selectionState;
     console.log(`Permission mode for future launches: ${modeStr}`);
     console.log(`Last launch arguments: ${p.lastLaunchArguments?.value ?? "unknown"}${p.lastLaunchArguments?.approvalPolicy ? `; approval=${p.lastLaunchArguments.approvalPolicy}` : ""}`);
@@ -1067,6 +1067,7 @@ identity remains unverified; a version number alone cannot clear it.
       const clearedBy = res.data["clearedBy"] as string | undefined;
       const from = res.data["from"] as string | undefined;
       console.log(`Cleared ${session}: ${from} -> ready (${clearedBy})`);
+      if (typeof res.data["detail"] === "string") console.log(res.data["detail"]);
     });
 
   // S5 (OPR.0.5.4.7) — the seat-lifecycle verb surface: set-model / stop / clean.
@@ -1315,7 +1316,7 @@ identity remains unverified; a version number alone cannot clear it.
     .option("--operator <address>", "Operator recorded on the audit event when no session identity is present")
     .option("--json", "JSON output for agents")
     .description("Select native permissions for future managed launches; no relaunch or work-posture change")
-    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request or untrusted), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
+    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request or untrusted), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
     .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; codexPermissions?: string; codexProfile?: string; reason: string; operator?: string; json?: boolean }) => {
       if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.codexPermissions, opts.codexProfile].filter(value => value !== undefined).length !== 1) {
         console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --codex-permissions <file> or --codex-profile <name>."); process.exitCode = 1; return;
@@ -1573,34 +1574,48 @@ Examples:
     .command("decide-permission")
     .argument("<request>", "The permission request's id (qitem-runner-permission-…), as the row handed to you names it")
     .requiredOption("--option <id>", "One of the options the agent offered, by its id")
-    .option("--reason <text>", "Why, recorded with the decision (say what the person meant)")
+    .option("--reason <text>", "Your decision for a runner request or under a condition or standing rule; use --relay for the person's chosen option only on a native permission-hook prompt")
     .option("--person-said <words>", "The person's own words, exactly as they gave them to you, recorded with the decision as your report of what they said")
-    .option("--relay", "A seat's own prompt only: the person chose this option themselves, and you pass it on exactly; recorded as relayed by you, not your decision, and unconfirmed, since OpenRig didn't get it from them")
+    .option("--relay", "A native permission-hook prompt only: the person chose this option themselves, and you pass it on exactly; recorded as relayed by you, not your decision, and unconfirmed, since OpenRig didn't get it from them")
     .option("--json", "JSON output for agents")
     .description("Decide a seat's permission request that its person answered: one of the offered options")
     .addHelpText("after", `
 When a person answers a runner seat's permission request, with a click or in their own
 words, the request goes to this host's receiving agent to decide while the runner waits.
 This records that agent's decision: one of the options the agent offered, which the runner
-then gives its agent. It's recorded as an agent's decision, not the person's, with the
-deciding seat and the reason. A request that's already decided, withdrawn or stale is
-reported as it is, and nothing is written. See docs/reference/harness-runner-contract.md,
-section 7.
+then gives its agent. For a runner request without a native permission hook, use
+--reason and --person-said, without --relay (which it rejects as relay_unsupported).
+It records your decision under their words, not a relay of their answer. A request
+already decided, withdrawn or stale is reported as it is; tell them no new answer was
+sent and why. See docs/reference/harness-runner-contract.md, section 7.
 
-A seat's own Claude Code prompt can come to you the same way, when your conversation
-handed the seat the work it's running. Show your person the exact action, then:
-- a plain yes or no is their own answer: pass it on with --relay and --person-said. It's
-  recorded as relayed by you, with their words as you report them, and reads unconfirmed:
-  OpenRig didn't get it from them;
-- for words or a condition, decide whether this exact action meets them, with --reason
-  and --person-said. A deny takes their words back to the seat's agent; it's recorded as
-  your judgment, not their no. If you can't tell what they meant, ask them again.
+Choose by request kind, not its qitem-runner-permission- prefix: both kinds use it.
+A native permission-hook ask has a permission-native-hook:<harness> tag. A seat's
+own Claude Code prompt can come to you this way when your conversation handed it the
+work it's running. For this native prompt, show your person the exact action, then:
+- when they choose an option for this prompt, pass it on with --relay and --person-said,
+  including a deny with an explanation ("Deny it; have it reviewed first"). Keep all their
+  words. It is recorded as relayed by you, unconfirmed: OpenRig didn't get it from them.
+  Their explanation doesn't turn their choice into your judgment;
+- when you must judge whether this exact action meets a condition or standing rule,
+  use --reason and --person-said without --relay. A deny takes their words back to the
+  seat's agent; this is your judgment. If you can't tell what they meant, ask them again.
+For an available ask, use this command for standing-rule decisions too, not a pane send. An ended or stale ask
+isn't a reason to send keys instead. A task asking you to bring a particular question to
+the person still needs their answer.
 An answer after the prompt was answered in the seat's terminal, or after its window,
 is too late and isn't sent. If the seat's permission hook isn't reading the ask (it was
 stopped), the answer is recorded and the reply says it hasn't reached the prompt.
-Examples:
-  rig seat decide-permission qitem-runner-permission-0123abcd --option allow --reason "they said go ahead"
+That is not a cancellation: a resumed hook can still consume it. Tell the person which
+answer remains recorded and that delivery is unconfirmed. Don't solicit a conflicting
+replacement as if the earlier answer were canceled, or claim a different answer took
+effect before the earlier one is known to have ended.
+Runner request without a native hook:
+  rig seat decide-permission qitem-runner-permission-0123abcd --option deny --reason "person requested denial pending review" --person-said "Deny it; have it reviewed first"
+Native Claude permission-hook prompt:
   rig seat decide-permission qitem-runner-permission-4567cdef --option allow --relay --person-said "yes"
+  rig seat decide-permission qitem-runner-permission-4567cdef --option deny --relay --person-said "Deny it; have it reviewed first"
+  rig seat decide-permission qitem-runner-permission-4567cdef --option allow --reason "read-only git action under their standing rule" --person-said "decide read-only git prompts"
   rig seat decide-permission qitem-runner-permission-4567cdef --option deny --reason "it writes to main" --person-said "only on a branch"`)
     .action(async (request: string, opts: { option: string; reason?: string; personSaid?: string; relay?: boolean; json?: boolean }) => {
       type Decided = { ok?: boolean; state?: string; optionId?: string; code?: string; error?: string;
@@ -1984,6 +1999,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       if (res.status >= 400) {
         printSeatError(res.data as unknown as SeatStatusError, `Runtime switch failed (HTTP ${res.status})`);
+        for (const warning of (res.data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
         process.exitCode = res.status >= 500 ? 2 : 1;
         return;
       }
@@ -1997,6 +2013,7 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       // The successor's own permission question is waiting on a person; the switch goes on in the daemon.
       if (data["waiting"] === true) {
         console.log(String(data["message"]));
+        for (const warning of (data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
         return;
       }
       if (data["changed"] === false) {
@@ -2012,9 +2029,11 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       if (accountToken) console.log(`Claude token reference: ${accountToken.label}, read from ${accountToken.tokenFile} at launch`);
       console.log(`Settings on ${String(data["to"])}:`);
       for (const line of switchPlanSettingLines(data)) console.log(line);
-      const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; blocker?: { code: string; message: string } } | undefined;
+      const permissionCheck = data["permissionCheck"] as { status: string; mode?: string; fallback?: string; blocker?: { code: string; message: string } } | undefined;
       if (data["dryRun"] && permissionCheck?.blocker) {
         console.log(`Blocker (${permissionCheck.blocker.code}). ${permissionCheck.blocker.message}`);
+      } else if (data["dryRun"] && permissionCheck?.fallback) {
+        console.log(permissionCheck.fallback);
       } else if (data["dryRun"] && permissionCheck?.status === "offered") {
         console.log(`The installed Claude offers permission mode '${permissionCheck.mode}'.`);
       }
@@ -2255,6 +2274,14 @@ bridge, status-line throttle).
   --verify   re-reads the last restart: whether the new Claude still runs, its
              conversation, the settings it carries and its version. It restarts
              nothing.
+
+A saved Claude permission mode applies at the next managed launch, including a
+restore that resumes the conversation. This in-place restart uses the launch-time
+arguments, even with --restart-anyway: permission flags apply again; with none,
+Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan
+previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged.
+A fresh launch starts a new conversation; preview it without changes:
+rig seat launch <seat> --fresh --plan.
 
 It keeps the running options, config directory, folder and launch wrapper (and a
 wrapper's own choice of Claude), and starts through the seat's recorded start

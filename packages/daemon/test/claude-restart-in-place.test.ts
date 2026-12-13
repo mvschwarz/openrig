@@ -46,6 +46,7 @@ type Shape = "shell_backed" | "direct_native";
 
 interface WorldOptions {
   statusLineDecision?: StatusLineDecision | null;
+  appliedLaunch?: ReturnType<typeof observeClaudePermission>;
   shape?: Shape;
   /** Awaited as the restart sends Claude its TERM: the restart is under way (#4628). */
   onSignal?: () => Promise<void>;
@@ -371,7 +372,8 @@ function world(options: WorldOptions = {}) {
       builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
-        ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }) };
+        ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }),
+        ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
     async sendRestartCommand(binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
       calls.push(`send ${built.command}`);
@@ -479,6 +481,20 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(store.readCurrent(w.node.id)?.statusLineDecision).toEqual(custom ? decision : undefined);
   });
 
+  it.each(["restarted", "attention", "not-sent"])("records fallback permissions only for a dispatched replacement (%s)", async result => {
+    const fallback = { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null };
+    const w = world({ appliedLaunch: fallback,
+      ...(result === "attention" ? { launch: { ok: false, error: "waiting", recovery: "attention_required" } as HarnessLaunchResult } : {}),
+      ...(result === "not-sent" ? { changesBeforeStop: "process" as const } : {}) });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    store.recordGeneration(generation, observeClaudePermission("--permission-mode auto"));
+    await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(store.readCurrent(w.node.id)?.value).toBe("auto");
+    await planThenRun(w);
+    expect(store.readCurrent(w.node.id)?.value).toBe(result === "not-sent" ? "auto" : "acceptEdits");
+  });
+
   it("creates no observation when the restart launches without a prior record", async () => {
     const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
     const w = world({ statusLineDecision: decision });
@@ -516,10 +532,10 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
   });
 
-  it("names a saved permission selection that differs from the running mode, and doesn't apply it", async () => {
+  it("names a saved permission selection that differs from the launch-time mode, and doesn't apply it", async () => {
     // The seat's saved selection is its rig's default posture, which launches in acceptEdits; the running Claude is on auto.
     const plan = await world().service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
-    expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; the running auto is kept."]);
+    expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; restart uses the launch-time arguments: permission flags apply again; with none, Claude's own resume decides the mode. The saved mode applies on the next managed launch, including a restore that resumes this conversation. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan."]);
     const same = await world({ runningOptions: ["--model", "opus", "--permission-mode", "acceptEdits"] }).service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(same).toMatchObject({ savedNotApplied: [] });
   });

@@ -1048,9 +1048,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       const settings = new ContextPackSettingsStore();
       const policy = settings.resolveClaudeCompactionPolicy();
       // The work and topology trees whose chain files the restore reads, and the context library its world profile serves.
-      const root = (key: "workspace.root" | "topology.root" | "context.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      const root = (key: "workspace.root" | "workspace.catalog_path" | "topology.root" | "context.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      // The catalog names the project whose mission files the seat reads (managed-restore-read-access.ts projectMissionReads).
       return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null,
-        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root"), contextRoot: root("context.root") };
+        workspaceRoot: root("workspace.root"), catalogPath: root("workspace.catalog_path"), topologyRoot: root("topology.root"), contextRoot: root("context.root") };
     } catch { return null; }
   };
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
@@ -3516,6 +3517,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // drains the same statusline cache directory the read model scans.
   const { UsageSamplesStore, providerWindowSamplesFromSignals } = await import("./domain/usage-samples-store.js");
   const usageSamplesStore = new UsageSamplesStore(db);
+  const startupContinuation = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter,
+    startupOrchestrator, runtimeAdapters: runtimeAdaptersMap, startupTransport: sessionTransport });
   const contextMonitor = new ContextMonitor(db, contextUsageStore, claudeAdapter, compactionEnforcer, {
     "claude-code": claudeAdapter,
     codex: codexAdapter,
@@ -3528,7 +3531,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       undefined,
       legacyProviderUsageDirectory(OPENRIG_HOME),
     ),
-  ));
+  ), (seat, expected) => startupContinuation.continueStartup(seat, { afterSignIn: expected }));
   deps.contextMonitor = contextMonitor;
   // OPR.0.4.3.14 — expose the SAME enforcer instance to routes for the manual
   // compaction trigger. Sharing one instance with ContextMonitor is what makes
@@ -3663,12 +3666,22 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // same records a registered daemon serves over http. Started with the connector once the listener is up.
   {
     const { FleetInventoryExporter, loadInventoryRegistry } = await import("./domain/network/fleet-inventory.js");
+    const { MachineDirectory, writeCoreReport } = await import("./domain/network/machine-directory.js");
+    // Where this machine's environment provides the directory file, this build's version and capabilities beside it.
+    try {
+      const { BUILD_INFO } = await import("./build-info.js");
+      if (writeCoreReport({ coreVersion: BUILD_INFO.semver })) console.log("[network] wrote hosted/core-report.json");
+    } catch (error) {
+      console.log(`[network] couldn't write hosted/core-report.json: ${(error as Error).message}`);
+    }
     const { NetworkInstallationStore } = await import("./domain/network/network-installations.js");
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
     deps.fleetInventory = new FleetInventoryExporter({
       installations: new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId }),
+      // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
+      directory: new MachineDirectory(),
       activeBindings: () => bindings.active(),
       loadRegistry: () => loadInventoryRegistry(),
       readLocal: async (path) => {

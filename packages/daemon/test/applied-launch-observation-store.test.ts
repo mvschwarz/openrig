@@ -94,6 +94,25 @@ describe("AppliedLaunchObservationStore", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 1 });
   });
 
+  it("a fallback permission update preserves status, and cannot update an invalidated or superseded generation", () => {
+    registry.registerSession("node-1", "dev-impl@r1");
+    const generation = registry.currentOccupantTenure("node-1")!.generationUuid;
+    const decision = { decision: "collector_added", collectorAdded: true } as const;
+    const fallback = { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null };
+    expect(store.updateCurrentPermissionObservation("node-1", generation, fallback)).toBe(false);
+    store.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), statusLineDecision: decision });
+    expect(store.updateCurrentPermissionObservation("node-1", generation, fallback)).toBe(true);
+    expect(store.readCurrent("node-1")).toMatchObject({ value: "acceptEdits", claudeAutoMode: null, statusLineDecision: decision });
+    registry.mintOccupantTenure("node-1", "handover");
+    const next = registry.currentOccupantTenure("node-1")!.generationUuid;
+    store.recordGeneration(next, observeClaudePermission("--permission-mode auto"));
+    expect(store.updateCurrentPermissionObservation("node-1", generation, fallback)).toBe(false);
+    expect(store.readCurrent("node-1")?.value).toBe("auto");
+    store.invalidateGeneration(next);
+    expect(store.updateCurrentPermissionObservation("node-1", next, fallback)).toBe(false);
+    expect(store.readCurrent("node-1")).toBeNull();
+  });
+
   it("does not fabricate an observation when the database cannot be read", () => {
     const broken = createFullTestDb();
     try {

@@ -48,7 +48,7 @@ describe("observed compactions (#4219)", () => {
   const sample = (n: number | null, sampledAt: string, generation: string | null = "g1") => ({
     availability: "known" as const, reason: null, source: "claude_statusline_json" as const, usedPercentage: 10, remainingPercentage: 90,
     contextWindowSize: 200000, totalInputTokens: 1, totalOutputTokens: 1, currentUsage: n === null ? null : usage(n), transcriptPath: null,
-    sessionId: "s", sessionName, sampledAt, fresh: true, occupantGeneration: generation ?? undefined,
+    sessionId: "own-session", sessionName, sampledAt, fresh: true, occupantGeneration: generation ?? undefined,
   });
   const hook = (hookEvent: string, subtype: string | null, occurredAt: string, generation: string | null = "g1", sessionId: string | null = "own-session") =>
     store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent, subtype, occurredAt, generation: generation ?? undefined, sessionId: sessionId ?? undefined });

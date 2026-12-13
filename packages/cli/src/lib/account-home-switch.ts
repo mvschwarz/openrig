@@ -18,8 +18,8 @@ export function switchPlanSettingLines(plan: Record<string, unknown>): string[] 
     if (!setting || (key === "advisor" && plan["to"] !== "claude-code") || (key === "codexConfigProfile" && plan["to"] !== "codex")) continue;
     lines.push(`  ${title}: ${setting.value ?? "none"} (${source(setting.source)})`);
   }
-  const permission = plan["permission"] as { mode: string; source: string } | undefined;
-  if (permission) lines.push(`  permissions: ${permission.source === "explicit" ? `${permission.mode} (as given)`
+  const permission = plan["permission"] as { mode: string; source: string; automaticDefault?: boolean } | undefined;
+  if (permission) lines.push(`  permissions: ${permission.automaticDefault ? "OpenRig's automatic Auto default, kept; member and rig policies still take precedence" : permission.source === "explicit" ? `${permission.mode} (as given)`
     : permission.source === "kept" ? `${permission.mode} (the seat's own choice, kept)` : "the seat's member and rig policy"}`);
   return lines;
 }

@@ -39,7 +39,9 @@ export function renderWindowsArgvForwarder(executable: string, prefix: readonly 
     + String.raw`  '"' + [regex]::Replace([regex]::Replace([string]$openrigWord, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'` + "\n}\n"
     + `$openrigStart = New-Object System.Diagnostics.ProcessStartInfo\n$openrigStart.UseShellExecute = $false\n`
     + `$openrigStart.FileName = ${powershellQuote(executable)}\n$openrigStart.Arguments = $openrigQuoted -join ' '\n`
-    + `$openrigStart.WorkingDirectory = (Get-Location).ProviderPath\n`
+    // rig.cmd starts PowerShell with -File (no calling line). PowerShell 5 can
+    // misread brackets in that initial directory. In a running shell honor Set-Location.
+    + `$openrigStart.WorkingDirectory = if ($MyInvocation.Line) { (Get-Location).ProviderPath } else { [Environment]::CurrentDirectory }\n`
     + `$openrigChild = [Diagnostics.Process]::Start($openrigStart)\ntry { $openrigChild.WaitForExit(); $global:LASTEXITCODE = $openrigChild.ExitCode } finally { $openrigChild.Dispose() }\n`;
 }
 

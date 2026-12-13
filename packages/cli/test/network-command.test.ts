@@ -230,6 +230,8 @@ it.each([
   ["the account's advice", "Reconnect the existing agent, Replace it, or use a new agent.", "Reconnect the existing agent, Replace it, or use a new agent."],
   ["advice with terminal controls", "\u001b[31mReconnect\u001b[0m\nusing\tReplace\u0000or\u202euse a new agent.\u2028", "Reconnect using Replace or use a new agent."],
   ["ordinary advice over the display cap", "a".repeat(401), "a".repeat(400)],
+  ["an emoji that ends at the display cap, kept whole", "a".repeat(398) + "😀" + "b", "a".repeat(398) + "😀"],
+  ["an emoji the display cap would split, dropped whole", "a".repeat(399) + "😀", "a".repeat(399)],
   ["advice at the raw limit", "a".repeat(4096), "a".repeat(400)],
   ["advice over the raw limit", "a".repeat(4097), nameTakenFallback],
   ["oversized advice before whitespace cleaning", " ".repeat(4096) + "Reconnect.", nameTakenFallback],
@@ -773,4 +775,18 @@ it("rig network sharing names an enrollment as the daemon does: its id, its netw
   await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
+});
+
+it.each([false, true])("a retryable local request failure is visible and exits nonzero (json=%s)", async json => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const message = "This call saved no request changes and did not attempt to create work on the hub. Safe to retry with the same id (--id req-retry), caller, connection, peer and unchanged body.";
+  app = new Hono();
+  app.post("/api/network/bindings/:id/requests", c => c.json({ error: "local_request_failed", message }, 503));
+  const ask = join(home, "retry.md");
+  writeFileSync(ask, "Review the release notes");
+  await cli().parseAsync(["node", "rig", "network", "request", "netb-fixture", "lead@team", "--id", "req-retry", "--body-file", ask, ...(json ? ["--json"] : [])]);
+  expect(process.exitCode).toBe(2);
+  expect(out).not.toHaveBeenCalled();
+  expect(err.mock.calls.at(-1)?.[0]).toBe(json ? JSON.stringify({ error: "local_request_failed", message }) : message + " (local_request_failed)");
 });

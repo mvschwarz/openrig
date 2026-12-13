@@ -108,6 +108,7 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     const rig = rigRepo.createRig("my-rig");
     const claude = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
     const s1 = sessionRegistry.registerSession(claude.id, "dev-impl@my-rig");
+    sessionRegistry.updateResumeToken(s1.id, "claude_id", "sid-123", "hook");
     sessionRegistry.updateStatus(s1.id, "running");
     sessionRegistry.updateBinding(claude.id, { tmuxSession: "dev-impl@my-rig" });
 

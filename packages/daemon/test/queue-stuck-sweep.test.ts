@@ -262,6 +262,62 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(await findingsFor(row.qitemId)).toHaveLength(1);
   });
 
+  it.each(["unreadable", "empty"])("preserves a finding with %s title history and continues the sweep", async historyState => {
+    const row = await mkRow();
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    ageClaim(row.qitemId, 60);
+    await runSweep();
+    const prior = (await findingsFor(row.qitemId))[0]!;
+    makeOverdue(row.qitemId);
+    await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "resumed work" });
+    const other = await mkRow("another-worker@r");
+    repo.claim({ qitemId: other.qitemId, destinationSession: "another-worker@r" });
+    ageClaim(other.qitemId, 60);
+    const read = repo.transitionLog.listForQitem.bind(repo.transitionLog);
+    const history = vi.spyOn(repo.transitionLog, "listForQitem").mockImplementation(id => {
+      if (id !== prior.qitemId) return read(id);
+      if (historyState === "unreadable") throw new Error("title history unavailable");
+      return [];
+    });
+    const log = vi.fn();
+    let result: Awaited<ReturnType<typeof runSweep>>;
+    try { result = await runSweep({ log }); } finally { history.mockRestore(); }
+    expect(result!.result.outcome).not.toBe("failed");
+    expect(repo.getById(prior.qitemId)).toMatchObject({ summary: prior.summary, body: prior.body });
+    expect(await findingsFor(other.qitemId)).toHaveLength(1);
+    if (historyState === "unreadable") expect(log).toHaveBeenCalledWith(expect.stringContaining("title history unavailable"));
+    await runSweep(); // A healthy later pass can refresh the same untouched finding.
+    expect(repo.getById(prior.qitemId)!.body).toMatch(/^STUCK SWEEP FINDING \(overdue-claim\)/);
+    expect(await findingsFor(row.qitemId)).toHaveLength(1);
+  });
+
+  it.each(["usage receipt", "other daemon note", "owner claim", "owner note", "owner tag"])(
+    "refreshes only unhandled findings after actual usage bookkeeping: %s", async handling => {
+      const row = await mkRow();
+      repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+      ageClaim(row.qitemId, 60);
+      await runSweep();
+      const prior = (await findingsFor(row.qitemId))[0]!;
+      repo.recordNudgeAttempt(prior.qitemId, "verified", { asOf: new Date().toISOString(),
+        resetsAt: new Date(Date.now() + 60_000).toISOString(), sessionName: prior.destinationSession });
+      if (handling === "other daemon note") repo.transitionLog.append({ qitemId: prior.qitemId, state: prior.state,
+        actorSession: "daemon@system", transitionNote: "wake reached owner; preserve this finding" });
+      if (handling === "owner claim") repo.claim({ qitemId: prior.qitemId, destinationSession: prior.destinationSession });
+      if (handling === "owner note") await repo.update({ qitemId: prior.qitemId, actorSession: prior.sourceSession,
+        transitionNote: "I am handling this finding" });
+      if (handling === "owner tag") repo.addTags({ qitemId: prior.qitemId, actorSession: prior.sourceSession,
+        tags: ["owner-handled"] });
+      makeOverdue(row.qitemId);
+      await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "resumed work" });
+      await runSweep();
+      const current = repo.getById(prior.qitemId)!;
+      if (handling === "usage receipt") {
+        expect(current.summary).toContain("past its close-by time");
+        expect(current.body).toMatch(/^STUCK SWEEP FINDING \(overdue-claim\)/);
+        expect(current.body).toContain(`--- Original finding (historical) ---\n${prior.body}`);
+      } else expect(current).toMatchObject({ summary: prior.summary, body: prior.body });
+    });
+
   it("recognizes a finding an earlier version titled \"Stuck sweep: <kind> on <id>\", and rewrites it in place, not again", async () => {
     for (const keepKindLine of [true, false]) {
       const row = await mkRow();
@@ -300,16 +356,19 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(repo.getById(prior.qitemId)).toMatchObject({ summary: otherSummary, body: otherBody });
   });
 
-  it("leaves a finding retitled with --summary alone when its kind changes", async () => {
+  it.each(["custom", "current prefix", "legacy prefix"])("leaves a finding retitled with --summary alone when its kind changes: %s", async titleKind => {
     const row = await mkRow();
     repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
     ageClaim(row.qitemId, 60);
     await runSweep();
     const prior = (await findingsFor(row.qitemId))[0]!;
     // `rig queue update <finding> --summary "…"`: the title is its author's now, not the sweep's.
-    await repo.update({ qitemId: prior.qitemId, actorSession: "worker@r", summary: "Waiting on the build host; worker@r has it" });
+    const summary = titleKind === "custom" ? "Waiting on the build host; worker@r has it"
+      : titleKind === "current prefix" ? `Checked on ${row.qitemId}: worker will resume after lunch`
+        : `Stuck sweep: stalled-after-claim on ${row.qitemId} worker will resume after lunch`;
+    await repo.update({ qitemId: prior.qitemId, actorSession: row.sourceSession, summary });
     const retitled = repo.getById(prior.qitemId)!;
-    expect(retitled.summary).toBe("Waiting on the build host; worker@r has it");
+    expect(retitled.summary).toBe(summary);
     makeOverdue(row.qitemId);
     await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "resumed work" });
     const result = await runSweep();
@@ -1624,6 +1683,51 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     const after = await findingsFor(row.qitemId);
     expect(after).toHaveLength(1);
     expect(repo.getById(after[0]!.qitemId)?.state).toBe("done");
+  });
+
+  it.each([
+    ["undelivered-wake", 3_000, 0],
+    ["undelivered-wake", 25_000, 0],
+    ["unclaimed-obligation", 25_000, 0],
+    ["wake-retry", 25_000, 0],
+    ["undelivered-wake", 25_000, 5 * 60_000],
+  ] as const)("#1419 in-pass marker: %s, elapsed %ims, clock skew %ims", async (kind, elapsedMs, skewMs) => {
+    const mod = await sweepMod();
+    const late = kind === "wake-retry" ? await lateSeatWithOutbox() : null;
+    const row = late?.row ?? await mkRow();
+    if (kind === "undelivered-wake") failNudge(row.qitemId);
+    if (kind === "unclaimed-obligation") ageCreated(row.qitemId, 120);
+    const started = new Date();
+    const readIds = repo.undeliveredCandidateIds.bind(repo);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(started);
+    // This awaited listing lets the dispatcher run after the pass has taken its time snapshot.
+    const listing = vi.spyOn(repo, "undeliveredCandidateIds").mockImplementationOnce(async () => {
+      const ids = await readIds();
+      vi.setSystemTime(started.getTime() + elapsedMs);
+      repo.update({ qitemId: row.qitemId, actorSession: "sender@r",
+        transitionNote: `${mod.LADDER_RUNG_PREFIX} 1: retry just escalated` });
+      if (skewMs) db.prepare("UPDATE queue_transitions SET ts=? WHERE qitem_id=? AND transition_note LIKE ?")
+        .run(new Date(Date.now() + skewMs).toISOString(), row.qitemId, `${mod.LADDER_RUNG_PREFIX}%`);
+      const marker = db.prepare("SELECT ts FROM queue_transitions WHERE qitem_id=? AND transition_note LIKE ?")
+        .get(row.qitemId, `${mod.LADDER_RUNG_PREFIX}%`) as { ts: string };
+      expect(Date.parse(marker.ts)).toBe(started.getTime() + elapsedMs + skewMs);
+      return ids;
+    });
+    try {
+      const { result } = await runSweep();
+      expect(result.outcome).not.toBe("failed");
+      if (late) {
+        expect(late.sent).toEqual([]);
+        expect(late.outbox.getById(`wake-intent-${row.qitemId}`)?.deliveryState).toBe("failed");
+      }
+      const findings = await findingsFor(row.qitemId);
+      expect(findings).toHaveLength(skewMs ? 1 : 0);
+      if (skewMs) expect(result.findings).toContainEqual(expect.objectContaining({ kind: "undelivered-wake", qitemId: row.qitemId, action: "created" }));
+    } finally {
+      listing.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("#1419 FAIL OPEN: a marker dated in the future suppresses nothing", async () => {

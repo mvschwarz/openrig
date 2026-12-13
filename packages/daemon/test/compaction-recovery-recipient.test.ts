@@ -437,6 +437,7 @@ it.each(["stale", "unknown"])("a real monitor poll with a %s sample re-checks an
       const sidecar = store.getSidecarPath("owner@rr");
       mkdirSync(dirname(sidecar), { recursive: true });
       writeFileSync(sidecar, JSON.stringify({ session_id: "s1", session_name: "owner@rr", transcript_path: null,
+        occupant_generation: new SessionRegistry(db).currentOccupantGenerationForSession("owner@rr"),
         sampled_at: new Date(Date.now() - 30 * 60_000).toISOString(),
         context_window: { context_window_size: 200000, used_percentage: 90, remaining_percentage: 10 } }));
     }

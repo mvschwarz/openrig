@@ -26,6 +26,22 @@ export type DialHomeState =
   | { state: "refused"; homeUrl: string; hostId: string; at: string; nextDialAt: string }
   | { state: "no-token"; homeUrl: string; hostId: string };
 
+/** What a machine started without an operator token needs before it can link: the token for OpenRig and for the terminal that runs
+ *  the link command, in one remedy. Said before any dial, so the home's link attempt is still unused. */
+export const NO_OPERATOR_TOKEN_TO_LINK = "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN). Linking hands that "
+  + "token to the home, so OpenRig needs one, and the terminal that links and approves needs the same one. Make one with "
+  + "openssl rand -hex 32 and use that value below. If a systemd or launchd service starts OpenRig, set OPENRIG_AUTH_BEARER_TOKEN in that "
+  + "service's environment (the unit's EnvironmentFile=, or the launchd job's EnvironmentVariables) and restart it through the service, not "
+  + "from a shell: systemd, systemctl --user daemon-reload if you changed the unit, then systemctl --user restart openrig-daemon; launchd, "
+  + "launchctl bootout gui/$(id -u)/local.openrig.daemon, then launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist. "
+  + "Otherwise, in this terminal: export OPENRIG_AUTH_BEARER_TOKEN=<that value>, then rig daemon stop, then rig start, and keep the export "
+  + "in your shell profile so later starts have it. Either way, export the same value in the terminal that runs this link command, "
+  + "then run it again here.";
+/** Said with any refusal before a dial. It speaks for this run only: whether the command was used earlier, here or elsewhere, isn't
+ *  known on this machine. */
+export const LINK_ATTEMPT_UNSPENT = "This run sent nothing to the home, so it didn't use the link command. Once that's done, run the same command again "
+  + "if it's still unused and under 10 minutes old; otherwise make a new one on the home.";
+
 const HOME_URL = /^https?:\/\/[^\s/?#@]{1,260}(\/[^\s?#]*)?$/;
 const HOST_ID = /^[A-Za-z0-9._-]{1,200}$/;
 const IDLE_MS = 45_000;   // the home pings every 15 s: three missed pings and this side redials
@@ -80,7 +96,7 @@ export interface HomeDialerDeps {
 export class HomeDialer {
   private running: AbortController | null = null;
   private current: DialHomeState = { state: "off" };
-  private lastLink: { outcome: string; at: string; attempt: string } | null = null;
+  private lastLink: { outcome: string; at: string; attempt: string; why?: string } | null = null;
   private socket: WebSocket | null = null;
   constructor(private readonly deps: HomeDialerDeps) {}
   private now() { return (this.deps.now ?? Date.now)(); }
@@ -110,7 +126,7 @@ export class HomeDialer {
     } catch { /* kept as it was: the reply line stays as sent */ }
   }
 
-  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string }; bufferedBytes?: number } {
+  status(): DialHomeState & { lastLink?: { outcome: string; at: string; attempt: string; why?: string }; bufferedBytes?: number } {
     // What the channel holds that the home hasn't taken yet (the socket's own send buffer): the measure of a link slower than this
     // machine's answers.
     const buffered = this.current.state === "connected" && this.socket ? this.socket.bufferedAmount : undefined;
@@ -183,7 +199,7 @@ export class HomeDialer {
     if (!headers.ok) throw new Error(headers.detail);
     if (!/^[A-Za-z0-9_-]{22}$/.test(attempt)) throw new Error("that isn't an attempt id from the home (22 letters, digits, '-' or '_')");
     if (this.current.state === "linking") throw new Error("already linking; wait for that to finish");
-    if (!this.deps.token) throw new Error("this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so linking has nothing to hand over; start it with one, then link");
+    if (!this.deps.token) throw new Error(NO_OPERATOR_TOKEN_TO_LINK);
     const localUrl = this.deps.localUrl();
     if (!localUrl) throw new Error(this.deps.localProblem?.() ?? "this daemon isn't listening yet");
     const pairingUrl = this.deps.ownUrl ? this.deps.ownUrl() : localUrl;
@@ -203,7 +219,7 @@ export class HomeDialer {
           writeFileSync(tmp, `${JSON.stringify({ homeUrl, hostId: result.hostId, pairedAt: this.iso(), ...(headersFile ? { headersFile } : {}) } satisfies DialHomeConfig, null, 2)}\n`, { mode: 0o600 });
           renameSync(tmp, this.file());
         }
-        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt };
+        this.lastLink = { outcome: result.outcome, at: this.iso(), attempt, ...(result.why && result.outcome !== "approved" ? { why: result.why } : {}) };
         this.running = null;
         this.current = { state: "off" };
         this.start(); // A refused attempt leaves an earlier saved link as it was.

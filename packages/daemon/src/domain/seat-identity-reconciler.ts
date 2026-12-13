@@ -4,7 +4,7 @@ import { readProcessTableCensus } from "./process-table.js";
 import { recordedProcessStillRunning } from "./reconciler.js";
 import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
-import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
@@ -486,7 +486,7 @@ export class SeatIdentityReconciler {
     nativeSeats.forEach((seat, index) => {
       const earlier = first[index]?.proof;
       const later = second[index]?.proof;
-      nativeProofs.set(seat.node_id, earlier && later && earlier.fingerprint === later.fingerprint ? later : null);
+      nativeProofs.set(seat.node_id, earlier && later && mergeNativeProcessEvidence(nativeProcessEvidence(earlier), nativeProcessEvidence(later)) ? later : null);
       // A changed process or pane is contrary evidence; a changed label or unread sample is only unproved.
       const rejectedChange = earlier && !later && second[index]?.rows && second[index]?.panePid !== null
         && nativeProcessIdentityChanged(earlier, second[index]!.rows!, second[index]!.panePid!, seat.runtime === "codex" ? "codex" : "claude-code");

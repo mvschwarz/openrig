@@ -11,7 +11,7 @@ import { PERMISSION_REQUEST_GRACE_MS } from "./seat-activity-service.js";
 import type { AgentActivity } from "./types.js";
 import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.js";
 import { openPromptRefusals, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX } from "./policies/parked-owner-consumer.js";
-import { findQueueRecovery, recoveryTag, withRecoveryIndex } from "./queue-recovery.js";
+import { findQueueRecovery, isUntouchedGeneratedTitle, recoveryTag, withRecoveryIndex } from "./queue-recovery.js";
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
@@ -2015,13 +2015,23 @@ async function advancePromptRefusals(
     const pruneDeparted = departedWaiters.length > 0 && !readLadder(deps.db, row.qitemId, 0).opEngineDispatched
       && !(deps.deliveryEngine?.hasAcceptedEscalation?.(row) ?? false);
     if (addedKeys.length || kindChanged || pruneDeparted) {
+      const publishHookGuidance = group.hookReview && addedKeys.includes(group.hookReview);
+      let replaceGeneratedTitle = false;
+      if (publishHookGuidance && isOpenRigSender(row.sourceSession)) {
+        try {
+          replaceGeneratedTitle = isUntouchedGeneratedTitle(row, deps.queueRepo.transitionLog.listForQitem(row.qitemId),
+            LADDER_ACTOR, summary => summary.startsWith("Wake escalation: ") || summary.startsWith("Waiting on the person: "));
+        } catch (error) {
+          (deps.log ?? console.error)(`[wake-ladder] title history unreadable for ${JSON.stringify(row.qitemId)}; preserving title: ${String(error)}`);
+        }
+      }
       const events = deps.db.transaction(() => {
         // The original body and its delivery receipt stay immutable. Publish newly
         // observed hook guidance on this same readable record before any exhausted
         // or accepted-delivery short-circuit, once per joined hook episode.
-        const events = group.hookReview && addedKeys.includes(group.hookReview)
+        const events = publishHookGuidance
           ? deps.queueRepo.updateWithinTransaction({ qitemId: row.qitemId, actorSession: LADDER_ACTOR,
-              summary: reason, transitionNote: `hook-review observed: ${reason}` }).persistedEvents
+              ...(replaceGeneratedTitle ? { summary: reason } : {}), transitionNote: `hook-review observed: ${reason}` }).persistedEvents
           : [];
         const nextTags = [...(row.tags ?? []).filter(t => t !== PROMPT_CHOICE_TAG && !(pruneDeparted && departedWaiters.includes(t))),
           ...kindTags, ...addedKeys];
@@ -2160,6 +2170,13 @@ function firstOwnerWakeOwed(deps: WakeLadderDeps, row: QueueItem, toOperator: bo
   return !view.orchRung && !view.exhausted && !view.opEngineDispatched && !(deps.deliveryEngine?.hasAcceptedEscalation?.(row) ?? false);
 }
 
+/** Seats that handed routed work on since `?`. It reads idx_queue_items_open_routed (routed rows only, migration 172), not
+ *  idx_queue_items_state: under that index the `done` arm walks every closed row in the queue on each tick. The `state IN`
+ *  term repeats HANDED_ON_STATE_SQL's states so the partial index can be searched by state. */
+export const HANDED_ON_ROUTED_SEATS_SQL = `SELECT DISTINCT destination_session AS seat
+    FROM queue_items INDEXED BY idx_queue_items_open_routed
+   WHERE state IN ('handed-off', 'done') AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL AND ts_updated >= ?`;
+
 /** Open rows with a return route and the seat each is stuck on: its own holder, or for a blocked row the seat it's blocked on,
  *  directly or through a row that seat holds. */
 function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subject: string; handedOn?: true }> {
@@ -2178,8 +2195,7 @@ function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subje
   });
   // A seat that holds no open routed work but just handed some on: its prompt is about that work (handedOnRoutedRow).
   const since = new Date(Date.now() - HANDED_ON_ROUTE_MINUTES * 60_000).toISOString();
-  const seats = db.prepare(`SELECT DISTINCT destination_session AS seat FROM queue_items WHERE ${HANDED_ON_STATE_SQL}
-      AND return_route IS NOT NULL AND ts_updated >= ?`).all(since) as Array<{ seat: string }>;
+  const seats = db.prepare(HANDED_ON_ROUTED_SEATS_SQL).all(since) as Array<{ seat: string }>;
   const handedOn = seats.flatMap(({ seat }) => {
     const row = handedOnRoutedRow(db, seat);
     return row ? [{ qitemId: row.qitemId, subject: seat, handedOn: true as const }] : [];
@@ -2375,8 +2391,7 @@ async function ensureEscalationRow(
     // Guidance is independent of the title. Once someone has handled an alert, keep their title: a state write can
     // change it without a separate summary-change receipt. Only an untouched generated title is ours to replace.
     const replaceGeneratedTitle = publishPermissionGuidance && isOpenRigSender(row.sourceSession)
-      && row.summary?.startsWith("Wake escalation: ")
-      && transitions.every(t => t.actorSession === LADDER_ACTOR || isOpenRigSender(t.actorSession));
+      && isUntouchedGeneratedTitle(row, transitions, LADDER_ACTOR, summary => summary.startsWith("Wake escalation: "));
     const addEvidence = permissionHook && evidenceRef && !row?.evidenceRef;
     if (row && (publishPermissionGuidance || addEvidence)) {
       // The owner keeps the park's timer and the claim's retained gate. This is metadata, not another state write.

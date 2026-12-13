@@ -233,13 +233,13 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
         ...(relaunchOpts?.effort ? { keepEffort: relaunchOpts.effort } : {}) });
       const effort = heard.effort ? { effort: heard.effort } : {};
       // A refusal of the whole launch (no usable snapshot, no such seat) comes before anything is touched.
-      if (!result.ok) return { ok: false, effect: "none", code: result.code ?? "launch_failed", message: result.message ?? "The seat wasn't launched from the snapshot." };
+      if (!result.ok) return { ok: false, effect: "none", code: result.code ?? "launch_failed", message: result.message ?? "The seat wasn't launched from the snapshot.", warnings: result.warnings ?? [] };
       const node = result.launched?.find((n) => n.logicalId === logicalId);
       if (node?.status === "resumed") return { ok: true, status: "resumed", warnings: result.warnings ?? [], ...effort };
       // Restore stops for a decision, or leaves an attached CLI alone, before it touches the seat; a launch that failed
       // before its takeover stopped anything left it as this attempt found it too.
       const untouched = node?.nothingStopped === true || (!node?.launchStarted && (node?.status === "awaiting-decision" || node?.status === "left_attached"));
-      return { ok: false, effect: untouched ? "none" : "unknown", code: node?.status ?? "not_launched", message: node?.error ?? "The seat wasn't launched from the snapshot.", ...effort };
+      return { ok: false, effect: untouched ? "none" : "unknown", code: node?.status ?? "not_launched", message: node?.error ?? "The seat wasn't launched from the snapshot.", warnings: result.warnings ?? [], ...effort };
     },
   };
 }

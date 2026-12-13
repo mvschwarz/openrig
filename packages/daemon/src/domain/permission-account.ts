@@ -2,7 +2,7 @@
 // (NativePermissionStore, the posture flags, the team and kernel lists). Planned, not observed: nothing here runs a
 // harness, probes Codex or reads native settings files, so what only a launch or the harness knows is listed as unknown.
 import type Database from "better-sqlite3";
-import { NativePermissionStore, noAutoModeFallback, type StoredNativePermissionSelection } from "./native-permission-store.js";
+import { isNewTeamAutoDefault, NativePermissionStore, noAutoModeFallback, type StoredNativePermissionSelection } from "./native-permission-store.js";
 import { claudePostureFlag, codexPostureArg, planModelAliasNotice, yoloEnabled } from "../adapters/yolo-mode.js";
 import { codexMemberLaunch } from "./codex-member-permissions.js";
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK, teamRosterEditRules } from "../adapters/kernel-authority.js";
@@ -68,14 +68,15 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
         : runtime === "terminal" ? "A terminal shell; no agent permission argument." : "OpenRig sets no native permission argument for this runtime." };
   }
   const store = new NativePermissionStore(db);
-  const explicit = store.read(nodeId);
+  const recorded = store.read(nodeId);
+  const explicit = isNewTeamAutoDefault(recorded) ? null : recorded;
   const override = store.launchOverride(nodeId, runtime);
   const resolved = store.resolve(nodeId, runtime);
   const refs = policyRefs(db, nodeId);
 
   const source: PermissionAccountSource = override.kernelAuthority ? "kernel_default" : explicit || override.codexPermissions ? "explicit"
     : resolved.source === "member_spec" ? "member_policy" : resolved.source === "rig_spec" ? "rig_policy"
-    : override.teamPermissionDefault ? "team_default" : "floor";
+    : override.automaticPermissionFallback || override.teamPermissionDefault ? "team_default" : "floor";
 
   // The binding a fresh managed launch of this seat starts from, built as the launch builds it: the persisted policy
   // posture, else the explicit floor (an ambient OPENRIG_YOLO never widens a seat with no policy), then the seat's own
@@ -205,7 +206,7 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
     member_policy: `the member's policy ${refs.member ?? ""}`.trim(),
     rig_policy: `the rig's policy ${refs.rig ?? ""}`.trim(),
     kernel_default: "the kernel's operational default",
-    team_default: "OpenRig's team default (no policy or seat choice is recorded)",
+    team_default: override.automaticPermissionFallback ? "OpenRig's automatic native Auto default for a new team" : "OpenRig's team default (no policy or seat choice is recorded)",
     floor: profile ? `no policy or seat choice; the named Codex profile ${profile} governs its sandbox and approvals` : "no policy or seat choice; OpenRig's floor",
   };
   const adds = openRigAdds.claudeAllow.length

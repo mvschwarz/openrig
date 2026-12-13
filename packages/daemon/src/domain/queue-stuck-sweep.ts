@@ -1,6 +1,6 @@
 import { currentParkedOwnerNoInputFailure } from "./policies/parked-owner-consumer.js";
 import { resolveEscalationOwner, ESCALATION_HOP_TAG, hasConsumedEscalationHop } from "./escalation-owner.js";
-import { BACKLOG_FOLDED_TAG, createRecoveryLookup, findQueueRecovery, freshRecoveryId, recoveryTag } from "./queue-recovery.js";
+import { BACKLOG_FOLDED_TAG, createRecoveryLookup, findQueueRecovery, freshRecoveryId, isUntouchedGeneratedTitle, recoveryTag } from "./queue-recovery.js";
 export { BACKLOG_FOLDED_TAG };
 import { quietHoldCustody } from "./quiet-hold-custody.js";
 import { queueWaitNotice } from "./queue-wait-backoff.js";
@@ -294,10 +294,8 @@ function findingKindOf(row: QueueItem): string | undefined {
   return row.body.match(/^STUCK SWEEP FINDING \(([a-z-]+)\)/)?.[1] ?? row.summary?.match(/^Stuck sweep: ([a-z-]+) on /)?.[1];
 }
 
-/** Whether a finding still carries a title the sweep wrote for this row (the old `Stuck sweep: <kind> on <row>`, or
- *  `Checked on <row>: …`), not one a person or agent set with `queue update --summary` or a handoff. */
-function sweepTitled(row: QueueItem, rowId: string): boolean {
-  const summary = row.summary ?? "";
+/** Recognize current and legacy generated titles; transition history decides whether they are still ours. */
+function sweepTitled(summary: string, rowId: string): boolean {
   return summary.startsWith(`Checked on ${rowId}: `) || summary.match(/^Stuck sweep: [a-z-]+ on (\S+) /)?.[1] === rowId;
 }
 
@@ -719,7 +717,7 @@ function custodyFindingRoute(db: Database.Database, queueRepo: QueueRepository, 
   return row.destinationSession;
 }
 
-function hasLiveLadder(db: Database.Database, qitemId: string, now: Date, suppressionMinutes: number): boolean {
+function hasLiveLadder(db: Database.Database, qitemId: string, now: Date | undefined, suppressionMinutes: number): boolean {
   const notes = db
     .prepare("SELECT ts, transition_note FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id DESC")
     .all(qitemId) as Array<{ ts: string | null; transition_note: string | null }>;
@@ -731,8 +729,11 @@ function hasLiveLadder(db: Database.Database, qitemId: string, now: Date, suppre
       // unparsable or future timestamp fails open for reporting instead of suppressing
       // forever.
       const tsMs = Date.parse(ts ?? "");
-      const ageMs = now.getTime() - tsMs;
-      return !Number.isNaN(tsMs) && tsMs <= now.getTime() && ageMs <= suppressionMinutes * 60_000;
+      // A dispatcher may write this marker after the pass starts. Judge it at the read, not against the
+      // pass-start snapshot; an injected clock still supplies the exact time for deterministic callers.
+      const nowMs = now?.getTime() ?? Date.now();
+      const ageMs = nowMs - tsMs;
+      return !Number.isNaN(tsMs) && tsMs <= nowMs && ageMs <= suppressionMinutes * 60_000;
     }
   }
   return false;
@@ -1410,7 +1411,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // is reported then. A row with a live retry ladder is left to the ladder.
     // The rule is shared with the reachable-seat retry; a live retry ladder is this sweep's own check.
     const wakeToRetry = (row: QueueItem): boolean => deps.queueRepo.unroutableWakeRetryable(row, now)
-      && !hasLiveLadder(deps.db, row.qitemId, now, suppressionMinutes);
+      && !hasLiveLadder(deps.db, row.qitemId, deps.now, suppressionMinutes);
     const isHumanNotice = (row: QueueItem): boolean => row.deliveryOutcome === "never-posted" || row.deliveryOutcome === "transport-failed";
     // A hosted member with no wake trigger picks up its work by reading the queue: nothing can push work to it, by design.
     // So does a person's own conversation at the address OpenRig issued it (#3964), through the openrig plugin's hooks or
@@ -1476,7 +1477,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // The ladder check runs LAST, so only a row the ladder ALONE would have stopped counts
       // as ladder-suppressed (#1419). Agent wake retries do not own the separate notice to a
       // person: a human notice is never the ladder's to suppress.
-      if (!humanNotice && hasLiveLadder(deps.db, row.qitemId, now, suppressionMinutes)) {
+      if (!humanNotice && hasLiveLadder(deps.db, row.qitemId, deps.now, suppressionMinutes)) {
         if (recordSuppression) suppressedTags.add(findingDedupTag("undelivered-wake", row.qitemId));
         return null;
       }
@@ -1538,7 +1539,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (row.sourceSession === "watchdog@system" && row.tags?.includes("watchdog") && row.tags.includes("queue-only")) return null;
       // The ladder check runs LAST here too: a row the ladder alone would have stopped is
       // ladder-suppressed, and its finding stays open (#1419).
-      if (hasLiveLadder(deps.db, row.qitemId, now, suppressionMinutes)) {
+      if (hasLiveLadder(deps.db, row.qitemId, deps.now, suppressionMinutes)) {
         if (recordSuppression) suppressedTags.add(findingDedupTag("unclaimed-obligation", row.qitemId));
         return null;
       }
@@ -2262,9 +2263,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // Keep the original evidence as history, but do not leave it presented as
         // the current reason when a different condition now owns this recovery.
         // Only the sweep's own findings are mutable here, and only while they carry
-        // the title it wrote: other recovery rows that share custody, and a title a
-        // person or agent set, keep their author's text.
-        if (sharedRow && isFindingRow(sharedRow) && sweepTitled(sharedRow, c.row.qitemId)) {
+        // the title it wrote: other recovery rows that share custody, and any owner-handled
+        // finding (including a claim, note or tag), keep both their title and evidence body.
+        if (sharedRow && isFindingRow(sharedRow)) {
           const currentKind = findingKindOf(sharedRow);
           const pickupOrDeadline = (kind: string) => kind === "stalled-after-claim" || kind === "overdue-claim";
           const humanUpdateNotice = currentKind === "unclaimed-obligation"
@@ -2272,13 +2273,22 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             && deps.queueRepo.isRegisteredHumanUpdate(c.row);
           if (currentKind && currentKind !== c.kind && ((pickupOrDeadline(currentKind) && pickupOrDeadline(c.kind)) || humanUpdateNotice)
             && stillStuck(c)) { // the new reason must still hold on the row as it is now
-            const marker = "\n\n--- Original finding (historical) ---\n";
-            const original = sharedRow.body.includes(marker) ? sharedRow.body.split(marker, 2)[1]! : sharedRow.body;
-            const body = evidenceBody(deps.db, { ...c, route: sharedRow.destinationSession }, false,
-              seatEvidenceLines(c.row.destinationSession, deps.seatEvidence, now), guidanceFor({ ...c, route: sharedRow.destinationSession })) + marker + original;
-            const summary = findingTitle(c.kind, c.row.qitemId, c.ageMinutes);
-            deps.db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ? AND body = ? AND summary = ? AND state IN ('pending', 'in-progress', 'blocked')")
-              .run(body, summary, shared.qitemId, sharedRow.body, sharedRow.summary);
+            let replaceGeneratedText = false;
+            try {
+              replaceGeneratedText = isUntouchedGeneratedTitle(sharedRow, deps.queueRepo.transitionLog.listForQitem(sharedRow.qitemId),
+                STUCK_SWEEP_SESSION, summary => sweepTitled(summary, c.row.qitemId));
+            } catch (error) {
+              log(`[stuck-sweep] title history unreadable for ${JSON.stringify(sharedRow.qitemId)}; preserving title and body: ${String(error)}`);
+            }
+            if (replaceGeneratedText) {
+              const marker = "\n\n--- Original finding (historical) ---\n";
+              const original = sharedRow.body.includes(marker) ? sharedRow.body.split(marker, 2)[1]! : sharedRow.body;
+              const body = evidenceBody(deps.db, { ...c, route: sharedRow.destinationSession }, false,
+                seatEvidenceLines(c.row.destinationSession, deps.seatEvidence, now), guidanceFor({ ...c, route: sharedRow.destinationSession })) + marker + original;
+              const summary = findingTitle(c.kind, c.row.qitemId, c.ageMinutes);
+              deps.db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ? AND body = ? AND summary = ? AND state IN ('pending', 'in-progress', 'blocked')")
+                .run(body, summary, shared.qitemId, sharedRow.body, sharedRow.summary);
+            }
           }
         }
         const moving = sharedRow ? moveUnanswered(c, sharedRow) : null;

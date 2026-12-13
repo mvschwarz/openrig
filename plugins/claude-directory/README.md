@@ -8,7 +8,7 @@ else: no MCP server, no hooks, no scripts.
 
 ## Before you start
 
-1. OpenRig is installed and runs a team on this machine: `rig ps` lists it. Install OpenRig from https://openrig.dev.
+1. [OpenRig](https://openrig.dev) is installed and an OpenRig team is running on this machine.
 2. Your agent suggests an address for itself on that team, such as `claude-app@my-team`. The queue takes work for it;
    nothing is launched.
 
@@ -28,6 +28,8 @@ shell commands. It isn't in the Claude directory; OpenRig's documentation covers
 ## Privacy
 
 OpenRig has no analytics, telemetry or crash reporting, and doesn't send your code, prompts, conversations or usage to
-us. This skill runs the `rig` command on your machine, which talks to your own OpenRig daemon. Privacy policy:
-https://openrig.dev/privacy. Terms: https://openrig.dev/terms. Support: https://github.com/mvschwarz/openrig/issues.
-License: Apache-2.0 (LICENSE.md).
+us. This skill runs the `rig` command on your machine, which talks to your own OpenRig daemon.
+[Privacy policy](https://openrig.dev/privacy). [Terms](https://openrig.dev/terms).
+[Support](https://github.com/mvschwarz/openrig/issues).
+
+License: Apache-2.0.

@@ -32,10 +32,12 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { formatDaemonHostForUrl } from "./daemon-url.js";
+import { displayLine, displayText } from "../domain/text-cut.js";
 import { credentialTaint, judgeChargeProvenance, piCredentialEvidence, piCredentialNotice, type PiCredentialEvidence } from "./pi-readiness.js";
 import { extractPiUsageFacts, parsePiSessionHeader, tiesPiForkHeader, type PiSessionBoundary, type PiUsageFact } from "../domain/pi-usage-facts.js";
 import { validateLaunchWrapper } from "../domain/launch-wrapper.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
+import { resolveWindowsCommand } from "../domain/windows-command.js";
 import { alignPiSessionCwd, piSessionCwdNotice } from "./pi-session-cwd.js";
 import { OpenRouterChargeLookup, openRouterGenerationFetcher, type ChargeProvenance } from "./pi-openrouter-charge.js";
 import { OMP_MAX_FRAME_BYTES, OmpFrameDecoder, ompProtocolV2Limit } from "./omp-rpc-frame.js";
@@ -693,21 +695,19 @@ function piCredentialHint(message: string): string {
 /** The first usable diagnostic, on one line with control characters removed. Empty or control-only fields must not hide
  *  a later usable one. */
 function diagnosticText(details: unknown[]): string {
-  return details.map(detail => typeof detail === "string"
-    ? stripVTControlCharacters(detail).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim()
-    : "").find(Boolean) ?? "";
+  return details.map(detail => typeof detail === "string" ? displayLine(detail) : "").find(Boolean) ?? "";
 }
 /** A runner-owned label for the pane (a configured model or effort): painted as given, so
  *  terminal controls and bidi/format characters are neutralized first, as diagnostics are. */
 function paneLabel(text: string): string {
-  return stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  return displayLine(text);
 }
 
 
 function errorNotice(details: unknown[], runtime: RunnerRuntime | string): string {
   const text = diagnosticText(details);
   const marker = runtime === "omp" ? "[omp-runner] ERROR" : PI_RUNNER_ERROR_MARKER;
-  return `${marker} ${text.slice(0, 400) || "request failed"}${runtime === "pi" ? piCredentialHint(text) : ""}`;
+  return `${marker} ${displayText(text) || "request failed"}${runtime === "pi" ? piCredentialHint(text) : ""}`;
 }
 
 /** The one model-failure detector for both runtimes. Pi and OMP report a
@@ -781,7 +781,7 @@ export function mapPiEvent(event: Record<string, unknown>, runtime: RunnerRuntim
     case "compaction_end": {
       // Pi's compaction_end says `aborted` when it was cancelled, and carries `errorMessage` when it failed and wrote no
       // summary (Pi's docs/rpc.md). An end that names neither is done.
-      const failure = diagnosticText([event.errorMessage]).slice(0, 400);
+      const failure = displayText(diagnosticText([event.errorMessage]));
       return { mirrorLines: [event.aborted === true ? `[${runtime}] compaction cancelled`
         : failure ? `[${runtime}] compaction failed: ${failure}` : `[${runtime}] compaction done`],
         ...(runtime === "pi" ? { activity: { hookEvent: "Stop", subtype: "compaction" } } : {}) };
@@ -2447,8 +2447,7 @@ export class RunnerCore {
     if (event.type === "extension_ui_request") {
       const method = event.method;
       const dialog = method === "select" || method === "confirm" || method === "input" || method === "editor";
-      const detail = [event.title, event.message].filter((text): text is string => typeof text === "string")
-        .map(stripVTControlCharacters).join(" — ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 400);
+      const detail = displayText([event.title, event.message].filter((text): text is string => typeof text === "string").join(" — "));
       if (this.runtime !== "omp" && !dialog) {
         if (method === "notify") this.diag(`[${this.runtime}-runner] ${detail}`);
         return; // Pi notifications and other fire-and-forget UI requests expect no answer.
@@ -3017,6 +3016,25 @@ const nodeResolverOps: ExecutableResolverOps = {
   run: (file, args, env) => execFileSync(file, args, { env, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] }).trim(),
 };
 
+/** Resolve Pi on native Windows. npm installs it as `pi.cmd`, which spawn can't start without a shell, so the shared
+ *  Windows resolver gives a native executable, or the Node and declared entry of a standard npm launcher (`prefix`). */
+export function resolveWindowsPiCommand(
+  name: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): { ok: true; path: string; prefix: string[] } | { ok: false; error: string } {
+  const searchPath = readPlatformEnv(env, "PATH", "win32") ?? "";
+  let selected: string[];
+  try {
+    selected = resolveWindowsCommand([name], searchPath, readPlatformEnv(env, "PATHEXT", "win32"), cwd);
+  } catch (err) {
+    return { ok: false, error: `could not resolve ${name}: ${(err as Error).message}` };
+  }
+  const [file, ...prefix] = selected;
+  if (file === name) return { ok: false, error: `'${name}' was not found on PATH (${searchPath})` };
+  return { ok: true, path: file!, prefix };
+}
+
 /** Resolve `name` to the absolute path of the real binary, using the
  *  runner's own environment. The child later runs under a per-seat HOME, and
  *  version-manager shims (mise) find their target through HOME, so the shim
@@ -3302,11 +3320,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const launchPath = process.env[PI_RUNNER_LAUNCH_PATH_ENV];
   const lookupEnv = launchPath
     ? { ...process.env, PATH: [launchPath, process.env.PATH].filter(Boolean).join(nodePath.delimiter) } : process.env;
-  const mustResolve = Boolean(args.command || runtime === "omp" || args.launchWrapper?.length);
+  // Native Windows Pi has no bare name spawn can start, so it is always resolved.
+  const windowsPi = process.platform === "win32" && runtime === "pi" && !args.command;
+  const mustResolve = Boolean(args.command || runtime === "omp" || args.launchWrapper?.length || windowsPi);
   let command: string = args.command ?? runtime;
+  let commandPrefix: string[] = [];
   if (mustResolve || launchPath) {
-    const resolved = resolveRuntimeExecutable(command, lookupEnv);
-    if (resolved.ok) command = resolved.path;
+    const resolved: { ok: true; path: string; prefix?: string[] } | { ok: false; error: string } = windowsPi
+      ? resolveWindowsPiCommand(command, lookupEnv, args.cwd) : resolveRuntimeExecutable(command, lookupEnv);
+    if (resolved.ok) {
+      command = resolved.path;
+      commandPrefix = resolved.prefix ?? [];
+    }
     else if (mustResolve) {
       console.error(`[${runtime}-runner] ERROR launch: ${resolved.error}`);
       // Record the exit for this launch so the adapter fails it now instead
@@ -3344,7 +3369,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const launchCredentialEvidence = args.openRouterCharge === true && runtime === "pi" ? credentialEvidence() : undefined;
 
   const spawnFile = args.launchWrapper?.length ? args.launchWrapper[0]! : command;
-  const spawnArgs = args.launchWrapper?.length ? [...args.launchWrapper.slice(1), command, ...childArgs] : childArgs;
+  const spawnArgs = args.launchWrapper?.length ? [...args.launchWrapper.slice(1), command, ...commandPrefix, ...childArgs] : [...commandPrefix, ...childArgs];
   const child = spawn(spawnFile, spawnArgs, {
     cwd: args.cwd,
     env: childEnv,
@@ -3537,7 +3562,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (runtime === "pi" && !core.isReady() && !reportedPiCapability) {
       const detail = piLaunchCapabilityError(command, args.trust, line, () => {
         if (args.launchWrapper?.length) return "";
-        const version = spawnSync(command, ["--version"], { cwd: args.cwd, env: childEnv, encoding: "utf8",
+        const version = spawnSync(command, [...commandPrefix, "--version"], { cwd: args.cwd, env: childEnv, encoding: "utf8",
           timeout: 3000, killSignal: "SIGKILL", maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] });
         if (version.error || version.status !== 0) return "";
         // Older Pi redirects even --version to stderr when stdout is a pipe.

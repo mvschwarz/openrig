@@ -1,3 +1,4 @@
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFullTestDb, createTestApp, mockNativeRuntime, mockTmuxAdapter } from "./helpers/test-app.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -19,8 +20,10 @@ async function fixture(captureSnapshot = true, memberPatch: Record<string, unkno
     launchHarness: vi.fn(async () => ({ ok: true })), checkReady: vi.fn(async () => ({ ready: true })),
   };
   // A Codex launch checks the pane's process, so its panes run codex.
-  const native = runtime === "codex" ? mockNativeRuntime(() => "codex") : undefined;
-  const tmux = native?.tmux ?? mockTmuxAdapter(); tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+  const native = runtime === "codex" || runtime === "claude-code" ? mockNativeRuntime(() => runtime === "codex" ? "codex" : "claude-code") : undefined;
+  const tmux = native?.tmux ?? mockTmuxAdapter();
+  if (runtime === "claude-code") tmux.capturePaneContent = vi.fn(async () => "Claude Code\n❯ ");
+  tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
   const options = { tmux, ...(native ? { listProcesses: native.listProcesses } : {}), adapters: { [runtime]: adapter }, podInstantiatorFsOps: {
     exists: (path: string) => path in files, readFile: (path: string) => { if (!(path in files)) throw new Error(`Missing ${path}`); return files[path]!; },
   } };
@@ -208,4 +211,31 @@ it("The first start of a never-occupied model seat reports its stored pool block
   const plain = await f.podInstantiator.launchFirstMaterializedNode(f.rigId, other.id);
   expect(plain).toMatchObject({ ok: true });
   expect(JSON.stringify(plain)).not.toContain("pool not used");
+});
+
+it("the first-start route preserves a saved Manual choice and delivers authored startup", async () => {
+  const f = await fixture(false, { runtime: "claude-code" });
+  const node = f.rigRepo.getRig(f.rigId)!.nodes.find(n => n.logicalId === "dev.lead")!;
+  new NativePermissionStore(f.db).write(node.id, { runtime: "claude-code", mode: "manual" }, "human", "Prefer Manual");
+  expect(f.db.prepare("SELECT * FROM node_startup_context WHERE node_id = ?").get(node.id)).toBeUndefined();
+  const response = await f.app.request(`/api/rigs/${f.rigId}/nodes/dev.lead/launch`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  });
+  const body = await response.json();
+  expect({ status: response.status, body }, JSON.stringify(body)).toMatchObject({ status: 201, body: { ok: true } });
+  expect(vi.mocked(f.adapter.launchHarness).mock.calls[0]![0]).toMatchObject({ permissionMode: "manual" });
+  expect(vi.mocked(f.adapter.launchHarness).mock.calls[0]![0].automaticPermissionFallback).toBeUndefined();
+  expect(vi.mocked(f.adapter.deliverStartup).mock.calls.flatMap(call => call[0])).toEqual(expect.arrayContaining([
+    expect.objectContaining({ absolutePath: `${root}/agent/role.md`, required: true }),
+  ]));
+});
+it("first-start preflight does not advertise new-team Auto for an existing seat", async () => {
+  const f = await fixture(false, { runtime: "claude-code" });
+  const node = f.rigRepo.getRig(f.rigId)!.nodes.find(n => n.logicalId === "dev.lead")!;
+  // Existing-team materialization leaves no new-team default selection.
+  new NativePermissionStore(f.db).write(node.id, null, "fixture", "Existing seat");
+  const result = await f.podInstantiator.launchFirstMaterializedNode(f.rigId, node.id);
+  expect(result).toMatchObject({ ok: true });
+  expect(result!.warnings?.join(" ")).not.toContain("new Claude team default selects native Auto");
+  expect(vi.mocked(f.adapter.launchHarness).mock.calls[0]![0]).toMatchObject({ teamPermissionDefault: true });
 });
