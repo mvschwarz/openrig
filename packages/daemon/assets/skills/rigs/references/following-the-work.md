@@ -22,6 +22,13 @@ Follow these steps by default. Only when the person declined the Codex offer abo
 - **Read the latest review before you say it's done:** find the newest review of that work on the chain and tell the
   person its outcome. Work a review sent back with something to fix isn't done, even if a commit exists: say what
   the review asked for, and follow the work until a later review clears it or the person decides.
+- **Finish delivery of a result addressed to you:** after reading the result and latest review and reporting them
+  to the person, claim its result task if needed, then run
+  `OPENRIG_SESSION_NAME=<address> rig queue update <result-id> --state done --closure-reason no-follow-on --resolution '<what you reported>'`.
+  Through the MCP, use `rig_queue_update` with `state: "done"`, `closureReason: "no-follow-on"` and that resolution.
+  A result needing no answer from the person still needs this close, or it looks like unfinished work and can cause
+  a stuck-work reminder. Close only that delivery; keep any question awaiting their answer or team work needing a
+  fix open, and route a follow-up if needed. A second wake for a result already closed needs no second update.
 - **Give the team more work:** write the goal to a file: what to change, in which repository and branch, what done
   looks like, and that the result comes back to you (the branch or commit, the review, any PR text), ending with the
   reply paragraph above. Then

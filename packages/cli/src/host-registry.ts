@@ -493,6 +493,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
   return { ok: true, registry: { hosts: validated, pullReceivers, ...(reverseHosts.length > 0 ? { reverseHosts } : {}) } };
 }
 
+/** A directory-only machine's `/api/hosts` id: `directory:<machine id>`. A colon is never in a registry id, so it can't be
+ *  taken for an alias; resolving it says what it is, never that the machine is gone. Mirrored in the daemon/CLI twin. */
+export const DIRECTORY_HOST_PREFIX = "directory:";
+export function directoryHostRefusal(id: string): string {
+  return `'${id}' is listed in the network's directory, but this machine has no route to it yet. Pair or link it here to act on it.`;
+}
+
 /**
  * Resolve a host id against a loaded registry. Unknown id returns an error
  * naming the requested id and listing up to 10 known ids for discoverability.
@@ -506,6 +513,7 @@ export function resolveHost(
   id: string,
   learnedBindings?: Record<string, { hostId: string }>,
 ): HostResolution {
+  if (id.startsWith(DIRECTORY_HOST_PREFIX)) return { ok: false, error: directoryHostRefusal(id) };
   // alias -> id -> transport. The human alias is the intentional handle, so an `id` match is tried
   // across the WHOLE registry before any join key — that tiebreak is defined rather than accidental,
   // even though a collision with a random self-id is near-impossible. A registry-declared `hostId`

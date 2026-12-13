@@ -179,7 +179,7 @@ edges:
 | `culture_file` | string | no | — | Relative path to a rig-wide culture/constitution file. Must be a safe relative path (no `..`, no absolute). |
 | `non_interruptive` | boolean | no | — | Pod-aware rig launch-warning default. With full-bypass Claude/Codex seats, true accepts or hides supported harness warnings using launch flags. Explicit CLI choices override this field; this field overrides the machine default. It does not grant permissions, change native settings files, or bypass login. |
 | `seat_slice` | string | no | — | Linux/systemd hosts only, opt-in. `rig` starts every seat the rig launches, with or without `process_limits`, in a systemd user scope beneath the rig's own slice, `openrigseats-<rig>.slice` under `openrigseats.slice`, so a weight you set on that slice in your user manager covers the whole rig. `rig` is the only value; omit the key to keep today's launch paths. OpenRig sets no CPU weight. See "Seat grouping by rig" below. |
-| `permission_policy` | string | no | — | Permission policy attached to the rig. Either a built-in (`builtin:locked`, `builtin:standard`, `builtin:open`, `builtin:yolo`, `builtin:auto`) or a safe relative path to a custom policy file (resolved from this spec's directory; no `..`, no absolute, no empty segments, each segment `[A-Za-z0-9][A-Za-z0-9._-]*`), or `none`, a recorded choice of the floor. Absent uses the default floor with the scoped team launch allowances described below. A bare built-in name such as `yolo` is refused ("use 'builtin:yolo'"), and so is an explicit `null`. A custom file that is missing, unreadable or invalid isn't a validation error: it resolves to the floor, and preflight warns. A member may set its own `permission_policy` (not on a terminal member), which takes precedence over the rig-level one; there is no pod level. See "Attaching a permission policy" below. |
+| `permission_policy` | string | no | — | Permission policy attached to the rig. Either a built-in (`builtin:locked`, `builtin:standard`, `builtin:open`, `builtin:yolo`, `builtin:auto`) or a safe relative path to a custom policy file (resolved from this spec's directory; no `..`, no absolute, no empty segments, each segment `[A-Za-z0-9][A-Za-z0-9._-]*`), or `none`, a recorded choice of the floor. Absent selects native Auto for newly created Claude teams without their own native rules; existing teams and other runtimes keep the defaults described below. A bare built-in name such as `yolo` is refused ("use 'builtin:yolo'"), and so is an explicit `null`. A custom file that is missing, unreadable or invalid isn't a validation error: it resolves to the floor, and preflight warns. A member may set its own `permission_policy` (not on a terminal member), which takes precedence over the rig-level one; there is no pod level. See "Attaching a permission policy" below. |
 | `env` | map | no | — | Launch environment for every seat in the rig: `NAME: value` pairs. A member's own `env` overrides it name by name. Names match `^[A-Z_][A-Z0-9_]*$`, names starting `OPENRIG_` are reserved, and values must be non-empty strings (quote numbers and booleans). Values are not secret. See "Launch environment" below. |
 | `managed_blocks` | map | no | `CLAUDE.md` | File that receives OpenRig's managed instruction blocks for Claude Code members. Only the `claude-code` key is accepted, with `CLAUDE.md` or `CLAUDE.local.md`. Codex, Pi and OMP members use `AGENTS.md`, except that a fresh Pi seat normally uses its own agent folder's `AGENTS.md` and a fresh Codex 0.164.0+ seat normally gets launch developer instructions; a link, a conflicting or unreadable Codex config layer, or a resume keeps the repository file. See [Codex guidance at launch](agent-startup-guide.md#codex-guidance-at-launch) and [Runtime Differences](agent-startup-guide.md#runtime-differences). See "Choosing the Claude instruction file" below. |
 | `default_onboarding_pack` | boolean | no | Inherit `onboarding.default_pack.enabled` | `true` includes the two built-in onboarding pages for this rig and `false` omits them. The identity and context-entry guidance still applies. OpenRig records the choice with the rig, and restores keep the saved guidance selection. |
@@ -564,18 +564,41 @@ the Codex version and configuration being used.
 
 ### Team launch defaults
 
-A non-kernel Claude or Codex seat with no authored permission policy, explicit
-seat permission selection, or named Codex profile receives the team launch
-default. So does one whose policy is `builtin:standard` or `builtin:open`, with
-no seat permission selection, Claude rules of its own, or named Codex profile:
-those policies default to allow, and their rules aren't applied at launch, so
-recording one doesn't leave the seat stricter than recording none. The member's
-own policy decides over the rig's. Any other explicit policy, including `none`
-or `builtin:locked`, keeps its existing meaning. The default is derived again for fresh launch, resume, fork
-and handover; it is not saved as a user choice. Kernel, Pi and terminal behavior
-is unchanged.
+Newly created Claude teams, including starter and factory, record native Auto
+as their default and launch with `--permission-mode auto`. This applies when neither
+the rig nor the member declares a permission policy, the member has no native
+permission rules of its own, and the seat has no saved permission choice.
+Auto lets Claude decide which actions can proceed; it is not bypass mode and
+does not promise that no prompt will appear. User, project and managed settings
+still apply. OpenRig records this choice on each Claude seat, so managed resumes
+and restores keep it. If its capability or launch context cannot be read, or the installed
+harness does not advertise Auto, OpenRig reports that Auto is unavailable and uses the prior launch defaults for that launch.
+It does not replace an unreadable saved choice. Existing teams, added seats in an existing team, explicit
+Manual/custom choices, the kernel and other runtimes are unchanged. `rig up <rig name>`
+restores an existing team; re-importing a stopped team’s YAML creates a new team generation.
+A policy or native rules you select later take precedence over OpenRig's automatic
+Auto default. A mode you explicitly select with `set-permissions` still takes
+precedence over a policy.
 
-Claude keeps `acceptEdits` and receives inline session settings allowing ordinary
+To choose Manual for a Claude seat's next managed launch, use
+`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual" --operator <your-name>`.
+The `--operator` flag records who made the choice when you run it outside a managed seat.
+This saves the choice without changing a running process. Before a new pod-aware
+team's first launch, use `rig import <rig.yaml> --materialize-only` to create its
+seats without starting them, select Manual for each Claude seat, then use
+`rig launch <rig> <node>` for each seat after launch is authorized. Here `<node>`
+is its logical ID, such as `dev.worker`. The operator can do this for you. Check `rig seat status <seat>`:
+planned permissions are separate from the native mode actually observed.
+
+The earlier allowance-based default still applies to existing non-kernel
+Claude seats without an explicit choice, and to Codex seats without an authored
+policy, native selection or named profile. A recorded `builtin:standard` or
+`builtin:open` also keeps that default when no per-seat choice or native rules
+replace it. The member's policy decides over the rig's. Other explicit policies,
+including `none` and `builtin:locked`, keep their meaning. These allowances are
+derived at launch rather than saved as a user selection.
+
+Under that earlier default, Claude keeps `acceptEdits` and receives inline session settings allowing ordinary
 `rig` commands, project reads and common project test commands (for example,
 `npm test`, `pnpm test`, `pytest`, `go test` and `cargo test`). Lifecycle commands
 such as `rig up`, `rig down`, `rig restore`, `rig bundle install` and seat stop or

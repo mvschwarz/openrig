@@ -453,6 +453,7 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
     run.catch((error: unknown) => console.warn(`[seat] runtime switch ${w.switchId} for ${w.seat} ended with an error: ${(error as Error).message}`));
     return c.json({ ok: true, waiting: true, switchId: w.switchId, seat: { ref: w.seat }, to: fields.runtime,
       ask: { id: w.askId, askedOf: w.askedOf, answerBy: w.answerBy },
+      ...(w.warnings?.length ? { warnings: w.warnings } : {}),
       message: `Waiting on a person: the ${fields.runtime} successor asked a permission question (${w.askId}); it's ${askedPlace(w.askedOf)}. `
         + `The switch waits in the daemon up to an hour from its start for the person, then gives the successor its usual time to confirm, `
         + `and the seat moves when it confirms. Until the switch ends, messages and queue wakes to ${w.seat} are held, not typed. If the `

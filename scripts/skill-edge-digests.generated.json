@@ -68,7 +68,7 @@
     "plugin": {
       "agent-operated-software/SKILL.md": "ec910bf5f631d7f20872786a565a0437a446fa2d5fd8b52b685979978243a6a8",
       "agent-operated-workflows/SKILL.md": "24e54cbfa979999f523516112670618b2926ae5d42c7aa0846c94db214857ea5",
-      "applying-a-permission-policy/SKILL.md": "f7bba8d50b10fc8715f40a57bf82677ca9388c6718c8a162833d9c6daf2afdca",
+      "applying-a-permission-policy/SKILL.md": "bbe272c4cf8e7930ae5addd3a4265bc3db8a551fe8343313b0a5a54ea8c85ccb",
       "claude-compaction-restore/SKILL.md": "af32bcd15da321fc46926fabfc6e80e30d805c2bfc4f42ea3d6f366b23747320",
       "claude-compaction-restore/reference/SKILL-v1.md": "6af2a889c9c38227fb186897c6e29185f81b215822070b469a6ceeb47734e133",
       "claude-compaction-restore/scripts/precompact-hook.mjs": "573efdec3085184045a419d771d83c60f86d42c101518c65d9504462ed36a43c",

@@ -501,6 +501,21 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(h.calls.filter((call) => call.startsWith("relaunch"))).toHaveLength(1);
   });
 
+  it.each(["none", "unknown"] as const)("a non-resumed relaunch keeps actual warnings and the forecast, effect=%s", async effect => {
+    const file = tokenFile();
+    const before = { label: "personal", tokenFile: tokenFile() };
+    const warning = "Claude Auto is unavailable; this launch uses its normal permission behavior.";
+    for (const warnings of [[warning], []]) {
+      const h = harness({ ref: before, tokenStepProblem: NO_IDENTITY,
+        relaunch: { ok: false, effect, code: effect === "none" ? "awaiting-decision" : "attention_required", message: "Permission prompt", warnings } });
+      const result = await h.svc.switchAccount(to("work", file), h.seatRestart, h.claudeSeat);
+      expect(result.seat?.warnings).toEqual([claudeSeatTokenStepForecastNotice({ label: "work", tokenFile: file }, NO_IDENTITY), ...warnings]);
+      expect(result.outcome).toBe(effect === "none" ? "failed_safely" : "unknown");
+      expect(h.ref()).toEqual(effect === "none" ? before : { label: "work", tokenFile: file });
+      expect(h.calls.filter(call => call.startsWith("relaunch"))).toHaveLength(1);
+    }
+  });
+
   it("a resumed relaunch reports what its token step did in place of the earlier warning", async () => {
     const file = tokenFile();
     const fellBack = `dev-a@rig: ${claudeSeatTokenFallbackNotice({ label: "work", tokenFile: file }, NO_IDENTITY)}`;

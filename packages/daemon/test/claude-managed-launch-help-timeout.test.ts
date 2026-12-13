@@ -1,8 +1,10 @@
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
 // #260: the managed Claude capability query (`claude --help`) must tolerate a slow but
 // valid help under load, and still end a hung query at a bounded timeout. Drives the real
 // ClaudeManagedLaunch.prepare() and real execFile against private fake executables; no
 // provider, tmux, daemon or credentials. Minimal tables as in s03-bound-launch.test.ts.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +18,7 @@ const QUERY_FAILED = "Claude managed capability query failed; no fallback was se
 const open: Database.Database[] = [];
 afterEach(() => { for (const db of open.splice(0)) db.close(); });
 
-function fixture(script: string) {
+function fixture(script: string, missingPath = false) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-help-timeout-")));
   const cwd = path.join(root, "seat"); const bin = path.join(root, "bin"); const calls = path.join(root, "calls");
   mkdirSync(cwd); mkdirSync(bin); mkdirSync(path.join(root, "home"));
@@ -28,9 +30,9 @@ function fixture(script: string) {
     CREATE TABLE occupant_tenures(node_id TEXT, generation_uuid TEXT, generation_ordinal INTEGER);`);
   db.prepare("INSERT INTO nodes VALUES ('node','claude-code',?)").run(cwd);
   db.exec("INSERT INTO bindings VALUES ('binding','node','seat','%1'); INSERT INTO occupant_tenures VALUES ('node','generation-1',1)");
-  const managed = new ClaudeManagedLaunch(db, { PATH: `${bin}:/usr/bin:/bin`, HOME: path.join(root, "home") }, {});
+  const managed = new ClaudeManagedLaunch(db, { PATH: missingPath ? path.join(root, "missing-bin") : `${bin}:/usr/bin:/bin`, HOME: path.join(root, "home") }, {});
   const helpCalls = () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").length : 0;
-  return { managed, helpCalls };
+  return { managed, helpCalls, cwd, root, db };
 }
 
 async function prepare(script: string, mode = "auto", target: { cwd?: string } = {}) {
@@ -80,4 +82,32 @@ describe("ClaudeManagedLaunch capability query timeout (#260)", () => {
     expect(result).toMatchObject({ ok: false, helpCalls: 0,
       message: "Claude managed launch target disagrees with the current binding; no input or selection changed." });
   });
+});
+
+it.each(["unsupported", "empty", "failed", "path"])("automatic Auto reports %s real help and launches with prior defaults", async kind => {
+  const f = fixture(kind === "unsupported" ? `printf '%s\\n' '${WITHOUT_AUTO}'` : kind === "empty" ? "exit 0" : "exit 1", kind === "path");
+  const sendText = vi.fn(async (_target: string, _text: string) => ({ ok: true as const }));
+  const tmux = { sendText, sendKeys: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+  const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.root,
+    claudeManagedLaunch: { prepare: f.managed.prepare.bind(f.managed) } as ClaudeManagedLaunch });
+  const result = await adapter.launchHarness({ id: "binding", nodeId: "node", tmuxSession: "seat", tmuxPane: "%1", tmuxWindow: null,
+    cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: f.cwd, launchGeneration: "generation-1",
+    permissionMode: "auto", automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } }, { name: "seat" });
+  expect(result).toMatchObject({ ok: true });
+  expect(result.warnings?.join(" ")).toContain("Native Auto default unavailable");
+  expect(sendText.mock.calls[0]![1]).toContain("--permission-mode acceptEdits");
+  expect(f.helpCalls()).toBe(kind === "path" ? 0 : 1);
+});
+
+it("automatic Auto does not bypass a changed runtime", async () => {
+  const f = fixture(`printf '%s\\n' '${CHOICES}'`);
+  f.db.exec("UPDATE nodes SET runtime = 'codex'");
+  const sendText = vi.fn(async (_target: string, _text: string) => ({ ok: true as const }));
+  const adapter = new ClaudeCodeAdapter({ tmux: { sendText } as unknown as TmuxAdapter, stateDir: f.root,
+    claudeManagedLaunch: { prepare: f.managed.prepare.bind(f.managed) } as ClaudeManagedLaunch });
+  const result = await adapter.launchHarness({ id: "binding", nodeId: "node", tmuxSession: "seat", tmuxPane: "%1", tmuxWindow: null,
+    cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: f.cwd, launchGeneration: "generation-1",
+    permissionMode: "auto", automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } }, { name: "seat" });
+  expect(result).toMatchObject({ ok: false, error: expect.stringContaining("current runtime") });
+  expect(sendText).not.toHaveBeenCalled(); expect(f.helpCalls()).toBe(0);
 });

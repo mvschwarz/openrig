@@ -196,7 +196,18 @@ describe("Attach CLI", () => {
     expect(logs.some((line) => line.includes("Pod attach requires"))).toBe(true);
   });
 
-  it("resolveAttachContext detects tmux session metadata when TMUX_PANE is set", () => {
+  it.each([undefined, ""])("ignores an inherited pane when TMUX is absent (%s)", tmuxValue => {
+    const tmux = fakeTmux({ session: "advisor-lead@kernel", window: "@1", pane: "%0", socket: "/tmp/default" });
+    const result = withTmuxPane("%0", () => {
+      if (tmuxValue === undefined) delete process.env["TMUX"];
+      else process.env["TMUX"] = tmuxValue;
+      return resolveAttachContext(tmux);
+    });
+    expect(result).toEqual({ attachmentType: "external_cli" });
+    expect(tmux).not.toHaveBeenCalled();
+  });
+
+  it("resolveAttachContext detects tmux session metadata when TMUX and TMUX_PANE are set", () => {
     const result = withTmuxPane("%42", () =>
       resolveAttachContext(fakeTmux({ session: "dev1-impl2@rigged-buildout", window: "@12", pane: "%42" })));
     expect(result).toEqual({
@@ -266,12 +277,15 @@ function fakeTmux(values: { session: string; window: string; pane: string; socke
 
 function withTmuxPane<T>(pane: string | undefined, run: () => T): T {
   const saved = process.env["TMUX_PANE"];
-  if (pane === undefined) delete process.env["TMUX_PANE"];
-  else process.env["TMUX_PANE"] = pane;
+  const savedTmux = process.env["TMUX"];
+  if (pane === undefined) { delete process.env["TMUX_PANE"]; delete process.env["TMUX"]; }
+  else { process.env["TMUX_PANE"] = pane; process.env["TMUX"] = "/tmp/attach-test,1,0"; }
   try {
     return run();
   } finally {
     if (saved === undefined) delete process.env["TMUX_PANE"];
     else process.env["TMUX_PANE"] = saved;
+    if (savedTmux === undefined) delete process.env["TMUX"];
+    else process.env["TMUX"] = savedTmux;
   }
 }

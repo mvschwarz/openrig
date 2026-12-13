@@ -14,7 +14,7 @@ import { seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudeClassicRendererEnvPrefix } from "../adapters/yolo-mode.js";
 import { parseClaudePermissionModes } from "./permission-drift.js";
-import { validateNativePermissionSelection } from "./native-permission-selection.js";
+import { NativePermissionSupportUnavailable, validateNativePermissionSelection } from "./native-permission-selection.js";
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { NO_SESSION_BUS } from "./seat-runtime-dir.js";
 import { ACCOUNT_HOME_PROVIDER_ENV, seatAccountHome, effectiveRuntimeHome } from "./seat-runtime-home.js";
@@ -146,8 +146,11 @@ export class ClaudeManagedLaunch {
       (SELECT generation_uuid FROM occupant_tenures WHERE node_id=n.id
        ORDER BY generation_ordinal DESC LIMIT 1) AS generation
       FROM nodes n LEFT JOIN bindings b ON b.node_id=n.id WHERE n.id=?`).get(nodeId) as TargetSnapshot | undefined;
-    if (!row || row.runtime !== runtime || !row.cwd || !path.isAbsolute(row.cwd)) {
-      throw new Error("Claude managed launch context is unresolved: an absolute seat cwd and Claude node are required.");
+    if (row && row.runtime !== runtime) {
+      throw new Error("Claude managed launch target disagrees with the current runtime; no input or selection changed.");
+    }
+    if (!row || !row.cwd || !path.isAbsolute(row.cwd)) {
+      throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: an absolute seat cwd and Claude node are required.");
     }
     return row;
   }
@@ -308,7 +311,7 @@ export class ClaudeManagedLaunch {
   configPaths(cwd: string, nodeId?: string, accountHome?: string | null): { configDir: string; statePath: string } {
     const HOME = readPlatformEnv(this.sessionEnv, "HOME", this.platform);
     const CLAUDE_CONFIG_DIR = accountHome ?? this.selectedConfigDir(nodeId, accountHome === null);
-    if (!HOME || !path.isAbsolute(HOME)) throw new Error("Claude managed launch context is unresolved: absolute HOME is required.");
+    if (!HOME || !path.isAbsolute(HOME)) throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: absolute HOME is required.");
     const configDir = path.resolve(cwd, CLAUDE_CONFIG_DIR ?? path.join(HOME, ".claude"));
     return { configDir, statePath: path.join(CLAUDE_CONFIG_DIR === undefined ? HOME : configDir, ".claude.json") };
   }
@@ -324,7 +327,7 @@ export class ClaudeManagedLaunch {
   private context(cwd: string, nodeId: string, accountHome?: string | null, selectedExecutable?: string, selectedScript?: string, continuationConfigDir?: string | null) {
     const PATH = readPlatformEnv(this.sessionEnv, "PATH", this.platform), HOME = readPlatformEnv(this.sessionEnv, "HOME", this.platform);
     const CLAUDE_CONFIG_DIR = continuationConfigDir !== undefined ? continuationConfigDir ?? undefined : accountHome ?? this.selectedConfigDir(nodeId, accountHome === null);
-    if (!PATH || !HOME || !path.isAbsolute(HOME)) throw new Error("Claude managed launch context is unresolved: managed PATH and absolute HOME are required.");
+    if (!PATH || !HOME || !path.isAbsolute(HOME)) throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: managed PATH and absolute HOME are required.");
     // Relative/empty PATH entries are interpreted at the intended seat cwd,
     // including for /usr/bin/env shebangs inside the selected executable.
     const search = PATH.split(path.delimiter).map(p => path.resolve(cwd, this.platform === "win32" ? p.replace(/^"(.*)"$/, "$1") : p));
@@ -360,7 +363,7 @@ export class ClaudeManagedLaunch {
       try {
         const launch = resolveWindowsProviderCommand("claude", env, cwd, this.platform);
         candidates = [launch.command]; prefix = launch.prefix;
-      } catch { throw new Error("Claude managed launch executable is unavailable on the intended PATH; a native executable or recognized npm installation is required. No fallback was selected."); }
+      } catch { throw new NativePermissionSupportUnavailable("Claude managed launch executable is unavailable on the intended PATH; a native executable or recognized npm installation is required. No fallback was selected.", "the managed launch executable could not be found on the intended PATH"); }
     }
     for (const candidate of candidates) {
       if (!path.isAbsolute(candidate)) continue;
@@ -373,7 +376,7 @@ export class ClaudeManagedLaunch {
       }
       executable = realpathSync(candidate); launcher = selectedExecutable ? undefined : candidate; break;
     }
-    if (!executable) throw new Error("Claude managed launch executable is unavailable on the intended PATH; no fallback was selected.");
+    if (!executable) throw new NativePermissionSupportUnavailable("Claude managed launch executable is unavailable on the intended PATH; no fallback was selected.", "the managed launch executable could not be found on the intended PATH");
     const identity = (file: string) => {
       const s = statSync(file);
       return [realpathSync(file), s.dev, s.ino, s.mode, s.size, s.mtimeMs, s.ctimeMs];
@@ -391,7 +394,7 @@ export class ClaudeManagedLaunch {
         execFile(probe?.file ?? context.executable, probe?.args ?? helpArgs,
           { cwd, env: context.env, ...probe?.options, encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024,
             ...(probe ? { killSignal: "SIGKILL" as const } : {}) },
-          (error, stdout) => error ? reject(new Error("Claude managed capability query failed; no fallback was selected.")) : resolve(stdout));
+          (error, stdout) => error ? reject(new NativePermissionSupportUnavailable("Claude managed capability query failed; no fallback was selected.", "the installed harness help could not be read")) : resolve(stdout));
       });
     } finally { probe?.dispose(); }
     return parseClaudePermissionModes(help);
@@ -424,7 +427,7 @@ export class ClaudeManagedLaunch {
     const before = this.target(target.nodeId, switching?.fromRuntime);
     const cwd = before.cwd!;
     if (target.session !== undefined && (!before.pane || !before.generation)) {
-      throw new Error("Claude managed launch context is unresolved: a bound pane and current occupant are required.");
+      throw new NativePermissionSupportUnavailable("Claude managed launch context is unresolved: a bound pane and current occupant are required.");
     }
     const predecessor = switching ?? forking;
     const mayStage = switching ? !forking && (switching.fromRuntime !== "claude-code" || target.accountHome !== undefined)
