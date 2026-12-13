@@ -5,6 +5,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry, resolveCurrentSessionAddress } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { escalateUnclaimedReminder } from "../src/domain/parked-owner-escalation.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -173,4 +174,60 @@ describe("who hears that a delivered reminder's row is still unclaimed", () => {
       expect(queue.list({ limit: 50 }).filter((q) => q.tags?.includes("parked-owner-escalation"))).toHaveLength(1);
     } finally { db.close(); }
   });
+
+  async function representedWork() {
+    const f = fixture();
+    const sources = await Promise.all(["one", "two"].map(body => f.queue.create({
+      sourceSession: asker, destinationSession: seat, body, nudge: false,
+    })));
+    const episodeKey = `${seat}|retirement#1`;
+    await escalateUnclaimedReminder(f.db, f.queue, { seat, qitemIds: sources.map(row => row.qitemId),
+      deliveredAt: new Date().toISOString(), episodeKey });
+    const notice = f.queue.list({ limit: 100 }).find(row => row.tags?.includes("parked-owner-escalation"))!;
+    const sweep = () => runStuckSweep({ db: f.db, queueRepo: f.queue, now: new Date(Date.now() + 120 * 60_000),
+      resolveOrchestrator: () => lead, sessionConfirmedMissing: () => false, isRegisteredHost: () => false,
+      resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null, log: () => {} });
+    return { ...f, sources, notice, episodeKey, sweep };
+  }
+
+  it("records the reminder sources and episode without reading its prose", async () => {
+    const f = await representedWork();
+    try {
+      expect(f.notice.chainOfRecord).toEqual(f.sources.map(row => row.qitemId));
+      expect(f.notice.tags).toContain(`parked-owner-episode:${f.episodeKey}`);
+    } finally { f.db.close(); }
+  });
+
+  it.each(["done", "failed", "denied", "canceled", "handed-off"])(
+    "retires a reminder only after every source is terminal (%s)", async state => {
+      const f = await representedWork();
+      try {
+        for (const row of f.sources) f.db.prepare("UPDATE queue_items SET state=? WHERE qitem_id=?").run(state, row.qitemId);
+        // Prose can be edited or scrubbed without losing the producer-owned lineage.
+        f.db.prepare("UPDATE queue_items SET body=? WHERE qitem_id=?").run("Information removed", f.notice.qitemId);
+        await f.sweep();
+        expect(f.queue.getById(f.notice.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+        const receipt = f.queue.transitionLog.listForQitem(f.notice.qitemId).at(-1)!.transitionNote!;
+        for (const row of f.sources) expect(receipt).toContain(row.qitemId);
+        expect(receipt).toContain(f.episodeKey);
+        expect(f.queue.list({ limit: 100 }).filter(row => row.tags?.some(tag => tag.startsWith("stuck-sweep:"))))
+          .toEqual([]);
+      } finally { f.db.close(); }
+    });
+
+  it.each(["pending", "in-progress", "blocked", "missing", "unreadable", "legacy"])(
+    "keeps a reminder with %s source evidence", async condition => {
+      const f = await representedWork();
+      try {
+        for (const row of f.sources) f.db.prepare("UPDATE queue_items SET state=? WHERE qitem_id=?").run("done", row.qitemId);
+        if (condition === "legacy") f.db.prepare("UPDATE queue_items SET chain_of_record=NULL WHERE qitem_id=?").run(f.notice.qitemId);
+        else if (condition === "missing") f.db.prepare("UPDATE queue_items SET chain_of_record=? WHERE qitem_id=?")
+          .run(JSON.stringify([f.sources[0]!.qitemId, "missing-source@remote"]), f.notice.qitemId);
+        else if (condition === "unreadable") f.db.prepare("UPDATE queue_items SET chain_of_record=? WHERE qitem_id=?")
+          .run("not-json", f.notice.qitemId);
+        else f.db.prepare("UPDATE queue_items SET state=? WHERE qitem_id=?").run(condition, f.sources[1]!.qitemId);
+        await f.sweep();
+        expect(f.db.prepare("SELECT state FROM queue_items WHERE qitem_id=?").get(f.notice.qitemId)).toEqual({ state: "pending" });
+      } finally { f.db.close(); }
+    });
 });
