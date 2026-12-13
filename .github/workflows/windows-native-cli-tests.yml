@@ -73,9 +73,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts
-      # The CLI tests import @openrig/daemon through its built output.
+      # The CLI tests import @openrig/daemon through its built output, and the daemon imports @openrig/work-rules through its.
       - name: Build the daemon package
-        run: npm run build -w packages/daemon
+        run: npm run build -w packages/work-rules && npm run build -w packages/daemon
       - name: Run the Windows-path CLI tests natively
         run: >
           npm run test -w packages/cli --

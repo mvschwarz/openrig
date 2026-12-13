@@ -25,7 +25,7 @@ import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
-import { HUMAN_SEAT_SESSION_PATTERN } from "../src/domain/human-route-enforcer.js";
+import { HUMAN_SEAT_SESSION_PATTERN } from "@openrig/work-rules/human-route-enforcer";
 import * as daemonCopy from "../src/domain/session-name.js";
 import * as cliCopy from "../../cli/src/session-name.js";
 import * as uiCopy from "../../ui/src/lib/session-name.js";

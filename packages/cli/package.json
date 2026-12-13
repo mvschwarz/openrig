@@ -35,6 +35,7 @@
     "daemon",
     "ui",
     "tui",
+    "work-rules",
     "scripts",
     "mcp.js",
     "mcp.d.ts",

@@ -19,7 +19,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeTopologyDestinationCheck, makeQueueRecordingCheck } from "../src/domain/queue-destination-check.js";
 import { loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
-import { isHumanSeatSession } from "../src/domain/human-route-enforcer.js";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SPEC_WITH_ORCH = `workflow:

@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { isQueueWait } from "./queue-wait-backoff.js";
 import { deliveryReachedSeat } from "./watchdog-history-log.js";
-import { isTypedGateBlocker } from "./queue-blocker.js";
+import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { isHumanSeatSessionRef } from "./session-name.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress } from "./gateway/human-registry.js";
 import { hasParkWakeRetirements, localQueueWakeSource, parkWakeNotRetiredSql, readWithCurrentParkBoundary } from "./current-park-arm.js";

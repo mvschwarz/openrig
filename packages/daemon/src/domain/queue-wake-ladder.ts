@@ -15,7 +15,7 @@ import { findQueueRecovery, isUntouchedGeneratedTitle, recoveryTag, withRecovery
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
-import { isTypedGateBlocker } from "./queue-blocker.js";
+import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
 import { HELD_SENDER_NOTICE_PREFIX } from "./outbox-handler.js";
 import { readWakeOutcome } from "./connection-contract.js";

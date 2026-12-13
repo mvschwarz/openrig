@@ -6,7 +6,7 @@ import type { QueueRepository } from "../domain/queue-repository.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { isHumanSeatSessionRef } from "../domain/session-name.js";
 import { humanAskAttention } from "../domain/human-ask-attention.js";
-import { unansweredQuestions } from "../domain/human-questions.js";
+import { unansweredQuestions } from "@openrig/work-rules/human-questions";
 import type { HealthProjectionService } from "../domain/health-detectors.js";
 import type { OperatingPostureService } from "../domain/rig-mode/operating-posture.js";
 import { listProjects, insideProject, namesProject, projectMission, type ProjectRead } from "../domain/workspace/project-read.js";
