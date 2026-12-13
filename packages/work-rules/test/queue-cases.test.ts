@@ -18,6 +18,9 @@ const EXPECT = {
   claimAgain: { core: "qitem_not_claimable", hub: "in-progress" },
   /** Core releases a waiter to pending; the hub to the state it had before the block. */
   releasedFromInProgress: { core: "pending", hub: "in-progress" },
+  /** The same for an item parked while failed: Core reopens it to pending; the hub returns it to failed, which is closed,
+   *  so its own waiters are released then, as Core releases an item's waiters whenever it closes. */
+  releasedFromFailed: { core: "pending", hub: "failed" },
 } as const;
 
 function setup(host: Host, store = new ReferenceStore()) {
@@ -223,6 +226,28 @@ describe.each(["core", "hub"] as const)(`the shared queue cases (work-rules ${WO
       expect(transitionsOf(data, "q-w").at(-1)).toBe("auto-unparked: blocker q-b reached terminal state 'done'");
     });
 
+    it(`releases a waiter parked while failed to ${EXPECT.releasedFromFailed[host]}, and its own waiters when that's closed`, () => {
+      const { queue, data } = setup(host);
+      queue.create({ id: "q-b", source: "s@r", destination: "b@r", body: "blocker" });
+      queue.create({ id: "q-a", source: "s@r", destination: "a@r", body: "failed, then parked on b" });
+      queue.create({ id: "q-c", source: "s@r", destination: "c@r", body: "waits on a" });
+      data.items.get("q-a")!.state = "failed";
+      queue.block("q-a", "a@r", "q-b");
+      queue.block("q-c", "c@r", "q-a");
+      const done = queue.finish("q-b", "b@r", { reason: "no-follow-on" });
+      expect(data.items.get("q-a")).toMatchObject({ state: EXPECT.releasedFromFailed[host], blockedOn: null });
+      if (host === "core") {
+        // a is open again, so c keeps waiting on it.
+        expect(data.items.get("q-c")).toMatchObject({ state: "blocked", blockedOn: "q-a" });
+        expect(done.intents.map((i) => i.itemId)).toEqual(["q-a"]);
+      } else {
+        // a is closed again, so c's wait ends, as it would if a had been closed any other way.
+        expect(data.items.get("q-c")).toMatchObject({ state: "pending", blockedOn: null });
+        expect(done.intents.map((i) => i.itemId)).toEqual(["q-a", "q-c"]);
+        expect(transitionsOf(data, "q-c").at(-1)).toBe("auto-unparked: blocker q-a reached terminal state 'failed'");
+      }
+    });
+
     it("leaves a wait on a typed gate or a person to its own resolution, even when an item id spells one", () => {
       const { queue, data } = setup(host);
       queue.create({ id: "person:p", source: "s@r", destination: "b@r", body: "an id that names a person" });
@@ -249,6 +274,19 @@ describe.each(["core", "hub"] as const)(`the shared queue cases (work-rules ${WO
       expect(data.items.get("q-t")?.blockedOn).toBeNull();
       expect(moved.intents.map((i) => i.id)).toEqual(["handed-off:q-a2", expect.stringMatching(/^unparked:q-t:\d+$/)]);
       expect(refusal(() => queue.handoff("q-a2", "t@r", "u@r", { successorId: "q-a" }))).toBe("qitem_id_reuse");
+    });
+
+    it("ends a wait rather than moving it to a successor whose id names a typed gate or a person, whose close couldn't end it", () => {
+      // Core mints every successor id, so this can't arise there; a host that takes the caller's id can meet it.
+      for (const successorId of ["external:remote", "person:p"]) {
+        const { queue, data } = setup(host);
+        queue.create({ id: "q-a", source: "s@r", destination: "a@r", body: "do it" });
+        queue.create({ id: "q-w", source: "s@r", destination: "w@r", body: "waits on a" });
+        queue.block("q-w", "w@r", "q-a");
+        const moved = queue.handoff("q-a", "a@r", "t@r", { successorId });
+        expect(data.items.get("q-w")).toMatchObject({ state: "pending", blockedOn: null });
+        expect(moved.intents.map((i) => i.id)).toEqual([`handed-off:${successorId}`, expect.stringMatching(/^unparked:q-w:\d+$/)]);
+      }
     });
   });
 
