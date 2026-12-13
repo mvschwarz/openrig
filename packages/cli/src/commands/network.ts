@@ -479,9 +479,12 @@ names match more than one peer. The binding defaults to your own seat; name
 
 Before sending a new request, OpenRig creates one waiting task for the local seat
 selected by the binding. Its id is continuationQitemId in JSON. That seat can end
-its turn: when the local request finishes, the ordinary queue wake tells it to read
-rig queue show <request-id> and resume its purpose. Retry with the same request id;
-the same continuation is reused, and a closed one is never reopened.
+its turn. OpenRig attempts to wake it when the local request finishes; a full
+held-message quota can prevent the wake even though the result is saved. If no wake
+arrives, check rig queue show <continuation-id> directly; operators can inspect
+rig queue undelivered. Read rig queue show <request-id> for the recorded outcome
+before resuming. Retry with the same request id; the same continuation is reused,
+and a closed one is never reopened.
 A wake can mean an answer, failure or local cancellation. Local cancellation does
 not cancel the hub task. A disconnected or unreadable hub stays unknown and open.
 The continuation keeps the seat address recorded when you asked; a later rename

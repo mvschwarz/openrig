@@ -377,7 +377,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     const hint = !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
       : wait.state === "blocked" && wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id, id => deps.queueRepo.isPersonAddress(id))
         ? ` Continuation ${wait.qitemId} now waits on ${wait.blockedOn ?? "another dependency"}; this request finishing will not release that wait.`
-      : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession} and wakes that seat when the local request finishes. Read the actual disposition then.`
+      : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession}. OpenRig attempts to wake that seat when the local request finishes; a full held-message quota can prevent the wake even though the result is saved. If no wake arrives, check rig queue show ${wait.qitemId} directly; operators can inspect rig queue undelivered. Read rig queue show ${receipt.local_qitem_id} for the recorded outcome before resuming.`
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
     return { ...result(receipt, state, message + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
@@ -464,7 +464,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         if (!previous) {
           const waiting = deps.queueRepo.createWithinTransaction({
             qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: session,
-            summary: `Resume request to ${peer}: ${summary || requestId}`, body: waitBody,
+            summary: `Resume network request ${requestId}`, body: waitBody,
             tags: [`network-request:${requestId}`, `network-request-hub:${hubId}`, `network-request-body:${bodySha}`], nudge: false,
           });
           events.push(waiting.persistedEvent);

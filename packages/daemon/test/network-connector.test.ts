@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
+import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { NetworkBindingStore, networkCredentialFile } from "../src/domain/network/network-bindings.js";
 import { Hono } from "hono";
@@ -2054,6 +2055,33 @@ describe("network connector", () => {
         expect(wakes(waiting[0].qitemId)).toBe(0);
       });
 
+      it.each(["blocked", "answered"] as const)("scrubbing a request by id leaves no copied request text in its %s continuation", async state => {
+        const b = bind(), id = "qitem-scrub-" + state;
+        const summary = "private-summary-" + state, body = "private-question-" + state;
+        const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: id, body, summary });
+        const waiting = continuations(id)[0];
+        expect(repo.getById(id)?.summary).toContain(summary);
+        expect(repo.getById(id)?.body).toContain(body);
+        if (state === "answered") {
+          answer(sent.hubQitemId, { state: "done", resolution: "The peer finished." });
+          await pass(b.id);
+          await new Promise<void>(resolve => setImmediate(resolve));
+          expect(wakes(waiting.qitemId)).toBe(1);
+        }
+
+        const erased = await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: id, action: "scrub" }] }, apply: true });
+        expect(erased.complete).toBe(true);
+        expect(erased.qitems.map(item => item.qitemId)).toEqual([id]);
+        expect(repo.getById(id)).toMatchObject({ body: "", summary: null });
+        // The continuation remains useful without the request's text. Its persisted history and wake must not keep a copy either.
+        expect(repo.getById(waiting.qitemId)).toMatchObject({ state: state === "blocked" ? "blocked" : "pending" });
+        expect(repo.getById(waiting.qitemId)?.body).toContain("rig queue show " + id);
+        const tables = ["queue_items", "queue_transitions", "queue_transitions_archive", "events", "outbox_entries", "inbox_entries"];
+        const retained = tables.map(table => JSON.stringify(db.prepare(`SELECT * FROM "${table}"`).all())).join("\n");
+        expect(retained.includes(summary), "request summary retained after scrub").toBe(false);
+        expect(retained.includes(body), "request body retained after scrub").toBe(false);
+      });
+
       it.each(["done", "failed", "canceled"] as const)("an early hub %s wakes once with the actual disposition; retry never reopens a consumed continuation", async state => {
         const b = bind(), id = "qitem-early-" + state;
         hub.afterCreate = hubId => answer(hubId, { state, resolution: state === "done" ? "Use the short notes" : "Unable to continue" });
@@ -2716,7 +2744,7 @@ describe("network connector", () => {
       const sent = await send(b.id, "req-2");
       expect(sent.state).toBe("sent");
       // First-send and retry name the same ordinary seat-owned continuation.
-      expect(sent.message).toContain("wakes that seat when the local request finishes");
+      expect(sent.message).toContain("OpenRig attempts to wake that seat when the local request finishes");
       await expect(send(b.id, "req-2", "Something else entirely")).rejects.toMatchObject({ code: "request_id_reused", status: 409 });
       expect(await send(b.id, "req-2")).toMatchObject({ state: "sent", continuationQitemId: sent.continuationQitemId });
       expect(hub.creates).toBe(1);
