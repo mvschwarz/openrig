@@ -1,4 +1,5 @@
 import { windowsPowerShell } from "./domain/windows-executables.js";
+import { ADD_TYPE_TEMP } from "./domain/windows-add-type-temp.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ export interface WindowsFileHolder { pid: number; startedAt: string }
 // Restart Manager only observes the registered file; no shutdown/restart API is called.
 // RM_UNIQUE_PROCESS includes creation time, so a recycled PID is not a holder identity.
 const QUERY = `
-$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
+$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'${ADD_TYPE_TEMP}
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;

@@ -109,6 +109,9 @@ file itself. Pi keeps its agent folder and sessions in the seat's folder, as
 on other platforms, and keeps your own home through `USERPROFILE`, as `HOME`
 does elsewhere. Resuming a seat continues its recorded session file.
 
+A community harness that declares `protocol: pi-rpc` starts the same way, and the
+runner resolves its `command` as it does `pi`.
+
 The native path uses one command and npm shim resolver shared by the daemon
 and the standalone hook. Launch and observation share Windows environment
 and process identity handling. The psmux adapter binds logical session names

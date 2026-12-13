@@ -4,8 +4,8 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { windowsPowerShell } from "@openrig/daemon/windows-launch";
-import { ADD_TYPE_TEMP, runWindowsBreakawayCommand, windowsDaemonJobNeedsBreakaway } from "../src/windows-daemon-detach.js";
+import { ADD_TYPE_TEMP, windowsPowerShell } from "@openrig/daemon/windows-launch";
+import { runWindowsBreakawayCommand, windowsDaemonJobNeedsBreakaway } from "../src/windows-daemon-detach.js";
 
 it.runIf(process.platform === "win32")("preserves native CLI arguments, cwd and caller temp through breakaway startup", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "daemon O'Brien 中文 "));
