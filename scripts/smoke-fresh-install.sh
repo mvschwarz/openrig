@@ -47,15 +47,18 @@ echo "[3/5] Asserting every daemon runtime dep resolves from the fresh install..
 # The vendored daemon resolves its third-party deps from the install's node_modules. Each must be present.
 # OpenRig's own workspace packages (@openrig/<name>) are never installed from npm: build-package.sh ships each one
 # inside the cli as <name>/dist, and its imports are rewritten to that copy. Each of those must be shipped instead.
+# A third-party dep counts as installed when its package.json is on the node_modules lookup path from the installed
+# cli, where the vendored daemon looks. The daemon loads its deps as ES modules, so a package whose CommonJS root entry
+# is missing (as @modelcontextprotocol/sdk 1.32.2 ships) is still installed; step [4/5] proves the daemon loads them.
 node -e '
   const fs = require("fs");
   const path = require("path");
   const daemonDeps = Object.keys(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).dependencies || {});
   const from = process.argv[2];
   const own = daemonDeps.filter((d) => d.startsWith("@openrig/"));
-  const missing = daemonDeps.filter((d) => !own.includes(d)).filter((d) => {
-    try { require.resolve(d, { paths: [from] }); return false; } catch { return true; }
-  });
+  const lookup = require("module").createRequire(path.join(from, "package.json")).resolve.paths("x") || [];
+  const missing = daemonDeps.filter((d) => !own.includes(d))
+    .filter((d) => !lookup.some((dir) => fs.existsSync(path.join(dir, d, "package.json"))));
   if (missing.length) { console.error("UNRESOLVED runtime deps on fresh install: " + missing.join(", ")); process.exit(1); }
   const unshipped = own.filter((d) => !fs.existsSync(path.join(from, d.slice("@openrig/".length), "dist")));
   if (unshipped.length) { console.error("OpenRig packages not shipped inside the cli: " + unshipped.join(", ")); process.exit(1); }
