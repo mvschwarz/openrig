@@ -40,7 +40,7 @@ describe("daemonExposure: whether the daemon's bound listeners include a public 
     expect(result.message).toContain("depends on firewalls, NAT and port forwarding, which this check can't see");
     expect(result.fix).toBe(DAEMON_EXPOSURE_FIX);
     expect(result.fix).toContain("rig config reset daemon.host");
-    expect(result.fix).toContain("unset OPENRIG_BIND_HOST");
+    expect(result.fix).toContain("clear the OPENRIG_BIND_HOST environment variable");
     expect(result.fix).toContain("Tailscale ACLs");
   });
 

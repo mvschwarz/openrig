@@ -87,7 +87,7 @@ describe("Claude permission episodes share the permission poller", () => {
     await subject.tick();
     expect(subject.count()).toBe(0);
     expect(subject.service.getSeatState("seat")!.activity).toBe("working");
-    expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code");
+    expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true);
     const calls = subject.reader.mock.calls.length;
     await subject.tick(60_000);
     expect(subject.reader).toHaveBeenCalledTimes(calls);

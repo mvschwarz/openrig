@@ -158,19 +158,30 @@ describe("Whoami CLI", () => {
     expect(logs.join("\n")).toContain("my-rig");
   });
 
-  it("TMUX_PANE resolves via tmux display-message to exact session name (no metadata set)", () => {
+  it.each(["linux", "win32"] as const)("uses the caller's tmux session without metadata on %s", (platform) => {
     // Test the resolution function directly with a controlled tmux mock
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    vi.stubEnv("TMUX", "/caller-socket,1,0");
     process.env["TMUX_PANE"] = "%42";
     const mockTmuxExec = vi.fn((cmd: string) => {
       if (cmd.includes("show-option")) throw new Error("unknown option");
       return "dev-impl@my-rig";
     });
 
-    const result = resolveIdentitySource({}, mockTmuxExec);
+    const result = (() => {
+      try {
+        return resolveIdentitySource({}, mockTmuxExec);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }
+    })();
 
     const displayCalls = mockTmuxExec.mock.calls.filter((c) => (c[0] as string).includes("display-message"));
     expect(displayCalls).toHaveLength(1);
-    expect(displayCalls[0]![0]).toContain("%42");
+    expect(displayCalls[0]![0]).toBe(platform === "win32"
+      ? 'tmux display-message -p "#{session_name}"'
+      : 'tmux display-message -p -t "%42" "#{session_name}"');
     expect(result).toEqual({ sessionName: "dev-impl@my-rig" });
   });
 

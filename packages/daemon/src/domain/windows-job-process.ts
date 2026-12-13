@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPlatformEnv } from "./platform-env.js";
+import { ADD_TYPE_IN_MEMORY } from "./windows-add-type-temp.js";
 
 /** Match libuv's native bare-name search before passing an explicit application
  * path to CreateProcess. PATHEXT shell shims are not part of that search. */
@@ -41,7 +42,7 @@ function resolveBareExecutable(file: string, cwd: string, env: NodeJS.ProcessEnv
 // can run. The helper alone owns the non-inherited kill-on-close Job handle.
 const JOB_INTEROP = String.raw`
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
+${ADD_TYPE_IN_MEMORY}
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
