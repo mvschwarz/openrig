@@ -2114,10 +2114,21 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             const route = created.returnRoute;
             // A route kept as member@rig@host names a conversation on another host than the work's (a daemon drops its own
             // host id from a route), and the work's host sends prompts only to a route on that same host.
+            const windows = process.platform === "win32";
+            const atRoute = (command: string) => withLocalEnv("OPENRIG_SESSION_NAME", route, command, process.platform, shellQuote);
+            const runAtRoute = (command: string) => atRoute(windows
+              ? `${command}; if ($LASTEXITCODE -ne 0) { throw "rig exited with code $LASTEXITCODE" }`
+              : command);
+            const checkRoute = runAtRoute(`rig queue list --owned --state ${windows ? "'pending,in-progress'" : "pending,in-progress"}`);
+            const routeForOtherCommands = windows
+              ? ". Use the same PowerShell wrapper for your other queue commands for this work."
+              : `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`;
             if (route.split("@").length === 3) {
               routeLines.push(`Return route: ${route} is recorded with this work. It names a conversation on another host, and the work's ` +
                 `host sends prompts only to a route on its own host: this work's questions and its seats' prompts follow their usual path` +
-                (created.returnRouteBasis === "issued-actor" ? `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : "."));
+                (created.returnRouteBasis === "issued-actor"
+                  ? (windows ? `. To run queue commands at this address, use this PowerShell wrapper: ${checkRoute}` : routeForOtherCommands)
+                  : "."));
             } else if (created.returnRouteBasis === "inherited") {
               routeLines.push(`Return route: ${route}, carried from the routed work you hold. This work's questions and its seats' prompts ` +
                 `(not choice dialogs) go to that conversation as tasks.`);
@@ -2126,13 +2137,18 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               // where the app wakes on a background command's end, with the openrig plugin too. #3964 left the wait out where
               // the plugin's hooks run, to spare a second wake for the same task, but in Claude Code the hooks check only for
               // two hours after each turn, so a later task waited for the person. A second wake costs a turn.
+              const pending = "rig queue list --owned --state pending --json";
+              const wait = windows
+                ? atRoute(`while ($true) { try { $poll = ${pending} 2>$null; if ($LASTEXITCODE -eq 0 -and $poll -cmatch '"qitemId"') { break } } catch { }; Start-Sleep -Seconds 20 }`)
+                : `until ${atRoute(pending)} 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`;
               routeLines.push(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks. ` +
-                `At each wake, before anything else, check that address first: OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending,in-progress` +
-                (created.returnRouteBasis === "issued-actor" ? `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : ".") +
+                `At each wake, before anything else, check that address first: ${checkRoute}` +
+                (created.returnRouteBasis !== "issued-actor" ? "." : windows ? routeForOtherCommands
+                  : `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`) +
                 ` Where your app wakes you when a background command ends, start this wait in the background now, and again after ` +
                 `you handle each task (it ends on any pending task there, so claim each one it brings first; claiming isn't answering), ` +
                 `with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
-                `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
+                wait);
               // A conversation nothing wakes between turns: the person hears that limit plainly, once, and no promise of more.
               // Not on a seat's create: the daemon says when the creator isn't the person's conversation (an older one doesn't say).
               if (created.sourceIsConversation !== false) routeLines.push(`If this is the person's conversation, your app doesn't wake you when a background command ends (Codex ` +
@@ -2142,9 +2158,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
               // this address is one, so the advice names when it applies.
+              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution '<their words>'`;
               routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
-                `with the same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): ` +
-                `rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`);
+                `with the same OPENRIG_SESSION_NAME ${windows ? "in the PowerShell wrapper" : "in front"} ` +
+                `(a seat's permission ask there is decided with rig seat decide-permission instead): ` +
+                (windows ? runAtRoute(answer) : answer));
             }
           }
           // An ask to a shared channel was accepted; nothing there will answer it (0.7.3).
