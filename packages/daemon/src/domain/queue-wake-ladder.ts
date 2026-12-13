@@ -73,6 +73,7 @@ import { SettingsStore } from "./user-settings/settings-store.js";
 import { resolveDefaultReceiver } from "./default-receiver.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress, type LoadResult } from "./gateway/human-registry.js";
 import { parseSessionName } from "./session-name.js";
+import { resolveCurrentSessionAddress } from "./session-registry.js";
 import {
   LADDER_ATTEMPT_PREFIX,
   LADDER_RUNG_PREFIX,
@@ -1381,11 +1382,18 @@ function promptAlertDestination(tags: unknown): string | undefined {
  *  rig, and a rig's sessions go with it when it's deleted. */
 export const PROMPT_RIG_TAG = "prompt-rig:";
 
-/** The prompt-rig tag for a seat on this host, read from its latest session; none when no session has that name. */
+/** The prompt-rig tag for a seat on this host: the rig of its latest session of that name, else of the seat the address
+ *  resolves to now (routed work names a seat by its member@rig address, whose adopted session may be named otherwise, such
+ *  as `my-terminal`). None when neither resolves: unknown, never guessed. */
 export function promptRigTags(db: Database.Database, dest: string): string[] {
   const row = db.prepare(`SELECT n.rig_id AS rigId FROM sessions s JOIN nodes n ON n.id = s.node_id
     WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(dest) as { rigId: string } | undefined;
-  return row?.rigId ? [`${PROMPT_RIG_TAG}${row.rigId}`] : [];
+  let rigId = row?.rigId;
+  if (!rigId) {
+    const seat = resolveCurrentSessionAddress(db, dest);
+    if (seat) rigId = (db.prepare("SELECT rig_id AS rigId FROM nodes WHERE id = ?").get(seat.nodeId) as { rigId: string } | undefined)?.rigId;
+  }
+  return rigId ? [`${PROMPT_RIG_TAG}${rigId}`] : [];
 }
 
 /** Why a prompt alert's seat is gone for good, or null while its prompt may still read clear. Gone: no session of that
@@ -1850,6 +1858,9 @@ async function advancePromptRefusals(
       && now.getTime() - Date.parse(group.choiceSince) >= intervalS * 1000) return "blocked";
     return state;
   };
+  // Destinations whose alert this pass retired, or kept held, because their seat's rig is gone: the rest of the pass leaves
+  // them alone, so evidence read before the removal (a blocked prompt) can't raise a new alert for a seat that no longer exists.
+  const removedDestinations = new Set<string>();
   for (const { qitem_id } of aggregates) {
     const aggregate = deps.queueRepo.getById(qitem_id);
     if (!aggregate || !Array.isArray(aggregate.tags)) continue;
@@ -1894,7 +1905,7 @@ async function advancePromptRefusals(
       (deps.log ?? console.error)(`[wake-ladder] prompt alert ${qitem_id} not retired after its seat's rig went away: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
-    if (removal) continue;
+    if (removal) { removedDestinations.add(dest); continue; }
     const group = groups.get(dest);
     const tags = alertTags;
     if (tags.some(t => t.startsWith(`${PROMPT_EPISODE_TAG}${dest}|hook-review:`))
@@ -1932,6 +1943,7 @@ async function advancePromptRefusals(
   }
 
   for (const [dest, group] of groups) {
+    if (removedDestinations.has(dest)) continue;
     if (deps.queueRepo.deliveryDrains.holds(dest) || [...group.rows.values()].some(row => deliveryHeld(deps.queueRepo, row))) continue;
     if (unreadableDestinations.has(dest)) continue;
     const state = promptState(dest);

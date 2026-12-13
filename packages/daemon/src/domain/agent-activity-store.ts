@@ -545,7 +545,10 @@ export class AgentActivityStore {
     let open: { at: number; generation: string } | null = null;
     for (const { activity, generation, at } of hooks) {
       const state = hookEventState(activity.rawEvent, activity.rawSubtype, runtime, activity.communityRunner === true, activity.piRpc === true);
-      if (state === "needs_input" && permissionPromptHook(activity, runtime) === "prompt") {
+      // A Codex request confirmed only because its pane couldn't be read (subtype "unverified") still reads "blocked" to the
+      // ladder, which holds input on unknown; for credit, unknown counts as no wait, so it never opens one.
+      if (state === "needs_input" && permissionPromptHook(activity, runtime) === "prompt"
+        && !(activity.rawEvent === "PermissionPromptConfirmed" && activity.rawSubtype === "unverified")) {
         if (!open || open.generation !== generation) open = { at, generation };
         continue;
       }

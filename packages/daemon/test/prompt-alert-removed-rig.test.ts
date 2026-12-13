@@ -28,9 +28,16 @@ function fixture() {
   const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
   // The seats at a permission prompt, as the ladder's reader sees them: only a seat that's still there is read.
   const atPrompt = new Set<string>();
+  // The prompt episode the reader reports, and something that happens right after the pass reads it (once).
+  let episode = "e1";
+  let afterRead: (() => void) | undefined;
   const tick = () => runWakeLadderTick({ db, queueRepo: repo, resolveOrchestrator: () => LEAD,
-    readPermissionPrompts: only => [...atPrompt].filter(d => !only || d === only).map(destination => ({ destination, episode: "e1",
-      state: "blocked" as const, observedAt: new Date().toISOString(), evidenceRef: "fixture" })),
+    readPermissionPrompts: only => {
+      const read = [...atPrompt].filter(d => !only || d === only).map(destination => ({ destination, episode,
+        state: "blocked" as const, observedAt: new Date().toISOString(), evidenceRef: "fixture" }));
+      const then = afterRead; afterRead = undefined; then?.();
+      return read;
+    },
     attemptWake: async () => "failed:inert", retryIntervalSeconds: 300, retryCap: 3, unconfirmedWindowMinutes: 30, swapGraceSeconds: 0, log: () => {} });
   const seat = (rigName: string, adopted?: string) => {
     const rig = rigs.createRig(rigName);
@@ -38,7 +45,7 @@ function fixture() {
     const name = adopted ?? `dev-review@${rigName}`;
     const session = adopted ? sessions.registerClaimedSession(node.id, adopted) : sessions.registerSession(node.id, name);
     sessions.updateStatus(session.id, "running");
-    return { rig, name, session };
+    return { rig, node, name, session };
   };
   const alertFor = (name: string) => repo.list({ limit: 500 }).find(r => r.tags?.includes(PROMPT_ALERT_TAG) && r.tags.includes(`prompt-destination:${name}`));
   // Each seat holds claimed work and stops at a permission prompt; one ladder tick raises their alerts.
@@ -60,7 +67,8 @@ function fixture() {
   };
   const gone = (name: string) => { atPrompt.delete(name); };
   const notes = (id: string) => repo.listTransitions(id).map(t => t.transitionNote ?? "");
-  return { db, repo, rigs, sessions, tick, seat, raise, gone, notes, alertFor };
+  return { db, repo, rigs, sessions, tick, seat, raise, gone, notes, alertFor,
+    newEpisode: (id: string) => { episode = id; }, onceAfterRead: (fn: () => void) => { afterRead = fn; } };
 }
 
 describe("a prompt alert whose seat's rig went away", () => {
@@ -141,6 +149,34 @@ describe("a prompt alert whose seat's rig went away", () => {
     await f.tick();
     expect(f.repo.getById(alert.qitemId)!.state).toBe("done");
     expect(f.notes(alert.qitemId).at(-1)).toBe(RETIRED("my-terminal", "deleted"));
+  });
+
+  it("records the rig of routed work's seat addressed member@rig whose adopted session has another name, and retires it", async () => {
+    const f = fixture();
+    const { rig, node } = f.seat("todo-app", "my-terminal");
+    f.sessions.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "my-terminal", tmuxPane: "%1" });
+    const address = "dev-review@todo-app";
+    const [alert] = await f.raise(address);
+    expect(alert.tags).toContain(`${PROMPT_RIG_TAG}${rig.id}`);
+    f.gone(address);
+    f.rigs.deleteRig(rig.id);
+    await f.tick();
+    expect(f.repo.getById(alert.qitemId)!.state).toBe("done");
+    expect(f.notes(alert.qitemId).at(-1)).toBe(RETIRED(address, "deleted"));
+  });
+
+  it("a seat whose rig goes during the pass gets no new alert from a prompt read before it went", async () => {
+    const f = fixture();
+    const { rig, name } = f.seat("todo-app");
+    const [alert] = await f.raise(name);
+    // The seat reports a newer prompt, read at the start of the pass; its rig is deleted right after that read. The pass retires
+    // the alert, and the prompt it read before the deletion doesn't raise another one for a seat that's gone.
+    f.newEpisode("e2");
+    f.onceAfterRead(() => { f.gone(name); f.rigs.deleteRig(rig.id); });
+    await f.tick();
+    expect(f.repo.getById(alert.qitemId)!.state).toBe("done");
+    expect(f.repo.list({ limit: 500 }).filter(r => r.tags?.includes(PROMPT_ALERT_TAG) && r.tags.includes(`prompt-destination:${name}`))
+      .map(r => r.qitemId)).toEqual([alert.qitemId]);
   });
 
   it("gives a held relay its supersession note even while the relay's destination is drained", async () => {

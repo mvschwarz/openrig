@@ -63,8 +63,9 @@ export interface PickupReceipt {
   stall?: string;
   /** #2661: working only on a bounded grace (a background shell, a pending managed restore, or an owner that picks up its
    *  work by polling and checked its queue just now), not on activity or queue motion. The sweep keeps an already open
-   *  stall recovery open on it: a grace stops new detection, never resolves. */
-  grace?: "background-shell" | PickupCompaction["stage"] | "polling-check-in";
+   *  stall recovery open on it: a grace stops new detection, never resolves. "answered-wait": working only because the
+   *  time the person spent answering a permission prompt isn't counted; that isn't evidence the work moved either. */
+  grace?: "background-shell" | PickupCompaction["stage"] | "polling-check-in" | "answered-wait";
 }
 
 /** The closed states. The waiting view already reports every state outside
@@ -181,14 +182,17 @@ function claimPickup(facts: PickupFacts, answered: AnsweredWait | null): PickupR
     ? `${Math.floor(waitedMs / 60_000)} min of it waiting on the person at a permission prompt, answered by ${answered.lastEndedAt}, not counted (${Math.floor(chargedMs / 60_000)} min counted)`
     : null;
   const withWait = (text: string) => waitedNote ? `${text}; ${waitedNote}` : text;
-  if (chargedMs <= thresholdMs) return { state: "working", evidence: withWait(`no meaningful queue change for ${wallMinutes} min`) };
+  // Past the threshold by the wall clock, so it's working only because the answered wait isn't counted.
+  if (chargedMs <= thresholdMs) return { state: "working", evidence: withWait(`no meaningful queue change for ${wallMinutes} min`), grace: "answered-wait" };
   const past: string[] = [];
   // #331: working activity is life past the threshold up to its ceiling, counted from the same anchor, so a seat that
   // is busy on other work (or on a long turn) can't keep this claim from ever reading stalled.
   if (working) {
     const ceiling = facts.workingCeilingMinutes ?? WORKING_ACTIVITY_CEILING_MINUTES;
     if (chargedMs <= ceiling * 60_000) {
-      return waitedNote ? { state: "working", evidence: withWait(`working activity; no meaningful queue change for ${wallMinutes} min`) } : { state: "working" };
+      // Past the ceiling by the wall clock, it's working only because the answered wait isn't counted.
+      return waitedNote ? { state: "working", evidence: withWait(`working activity; no meaningful queue change for ${wallMinutes} min`),
+        ...(ageMs > ceiling * 60_000 ? { grace: "answered-wait" as const } : {}) } : { state: "working" };
     }
     past.push(`working activity past its ${ceiling} min ceiling`);
   }

@@ -2,13 +2,15 @@
 // prompt is answered, that time isn't counted against the seat's claimed work: the stuck sweep doesn't file
 // stalled-after-claim for it, while a seat that really stopped after the answer is still found, with the wait named.
 // The store reads the answered waits from the seat's own recorded hooks; the pickup rule is the one derivation.
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { AgentActivityStore, permissionPromptHook } from "../src/domain/agent-activity-store.js";
+import { SeatActivityService } from "../src/domain/seat-activity-service.js";
+import { CODEX_ACTIVITY_RUNG_INVENTORY } from "../src/domain/activity-taxonomy.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { derivePickup } from "../src/domain/queue-pickup.js";
@@ -269,11 +271,67 @@ describe("the stuck sweep, with the store's answered waits", () => {
     expect(result.findings.filter(x => x.qitemId === row.qitemId && x.action === "created")).toEqual([]);
   });
 
+  it("a stall recovery filed before the answered wait was read stays open while the claim reads working only by that wait", async () => {
+    const f = seat();
+    f.hook("PermissionRequest", 6.9);
+    f.hook("PreToolUse", 1.2);
+    const { repo, row, sweep } = await claimedWork(f, false);
+    expect((await sweep()).findings).toContainEqual(expect.objectContaining({ kind: "stalled-after-claim", qitemId: row.qitemId, action: "created" }));
+    repo.attachPersonWaitReader((session, sinceMs, untilMs) => f.store.endedPersonWaits({ sessionName: session, sinceMs, untilMs }));
+    expect(repo.getById(row.qitemId)!.pickup).toMatchObject({ state: "working", grace: "answered-wait" });
+    await sweep();
+    const finding = f.db.prepare(`SELECT state FROM queue_items WHERE tags LIKE '%stuck-sweep-finding%' AND (tags LIKE ? OR body LIKE ?)`)
+      .get(`%${row.qitemId}%`, `%${row.qitemId}%`) as { state: string } | undefined;
+    expect(finding, "the recovery row").toBeTruthy();
+    expect(finding!.state).not.toBe("done");
+  });
+
   it("a claim with no answered prompt is still found stalled with the reader attached", async () => {
     const f = seat();
     f.hook("PreToolUse", 6.9);
     const { row, sweep } = await claimedWork(f, true);
     const result = await sweep();
     expect(result.findings).toContainEqual(expect.objectContaining({ kind: "stalled-after-claim", qitemId: row.qitemId, action: "created" }));
+  });
+});
+
+describe("only a wait the pane showed is credited, and the credit alone never settles a stall", () => {
+  it("a Codex request confirmed only because its pane couldn't be read isn't an answered wait; one the pane showed is", () => {
+    const f = seat("codex");
+    f.hook("PermissionRequest", 7);
+    f.hook("PermissionPromptConfirmed", 5, "unverified");
+    f.hook("Stop", 2);
+    expect(f.waits(8)).toBeNull();
+    f.hook("PermissionPromptConfirmed", 1.5);
+    f.hook("PermissionPromptCleared", 1);
+    expect(f.waits(8)!.waitedMs).toBe(0.5 * MIN);
+  });
+
+  it.each([[null, false], [true, true]] as const)("the oracle records a Codex confirmation with its pane read as %s as verified=%s", async (visible, verified) => {
+    let nowMs = 0;
+    const changed = vi.fn();
+    const service = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3,
+      now: () => new Date(nowMs), permissionPromptReader: async () => visible, permissionPromptChanged: changed });
+    service.declareRungInventory({ seatNodeId: "seat", sessionName: "session" }, CODEX_ACTIVITY_RUNG_INVENTORY);
+    // A Codex permission request, as its hook reports it; past its grace the poll reads the pane.
+    service.reportEvidence({ seatNodeId: "seat", sessionName: "session", rung: "lifecycle-hooks", sourceId: "codex:hooks",
+      seq: 1, observedAt: new Date(nowMs).toISOString(), permissionRequest: { id: "turn" } });
+    nowMs = 3_000;
+    await service.pollSeat("session");
+    expect(changed).toHaveBeenCalledWith("session", true, "codex", verified);
+  });
+
+  it("marks a claim working only by the answered wait, and not one its own activity keeps working", () => {
+    const now = new Date("2026-12-12T18:06:13.000Z");
+    const claim = (minutesAgo: number) => new Date(now.getTime() - minutesAgo * MIN).toISOString();
+    const base = { state: "in-progress", lastHeartbeat: null, postClaimMotionCount: 0, activity: "idle", now, thresholdMinutes: 3 };
+    const wait = () => ({ waitedMs: 30 * MIN, lastEndedAt: claim(10) });
+    expect(derivePickup({ ...base, claimedAt: claim(7), lastMeaningfulAt: claim(7), personWait: () => ({ waitedMs: 5.7 * MIN, lastEndedAt: claim(1.3) }) }))
+      .toMatchObject({ state: "working", grace: "answered-wait" });
+    expect(derivePickup({ ...base, activity: "working", claimedAt: claim(70), lastMeaningfulAt: claim(70), workingCeilingMinutes: 60, personWait: wait }))
+      .toMatchObject({ state: "working", grace: "answered-wait" });
+    const own = derivePickup({ ...base, activity: "working", claimedAt: claim(50), lastMeaningfulAt: claim(50), workingCeilingMinutes: 60, personWait: wait });
+    expect(own.state).toBe("working");
+    expect(own.grace).toBeUndefined();
   });
 });

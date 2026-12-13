@@ -110,7 +110,9 @@ export interface SeatActivityServiceDeps {
   now?: () => Date;
   /** Visible prompt observation: null means capture could not establish a state. */
   permissionPromptReader?: (sessionName: string, runtime: string) => Promise<boolean | null>;
-  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string) => void;
+  /** `verified`: a confirmed prompt was seen on the pane, or the runtime's own request is its prompt (Claude). A Codex request
+   *  confirmed only because its pane couldn't be read (permission_request_unverified) is unverified. */
+  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
   /** Claude pid.json, consulted for seats declaring self-report. */
   selfReportReader?: (sessionName: string, seatNodeId: string) => ActivityEvidence | null;
   /** Existing bounded pane observations; only a fresh Codex working frame contributes activity. */
@@ -328,6 +330,12 @@ export class SeatActivityService {
     if (evd && seat.sources.get(CLAUDE_SELF_REPORT_SOURCE)?.latest.sourceFile !== evd.sourceFile) seat.sources.delete(CLAUDE_SELF_REPORT_SOURCE);
     if (evd) this.reportEvidence(evd);
     else if (seat.selfReportUnread >= 2 && seat.sources.delete(CLAUDE_SELF_REPORT_SOURCE)) this.arbitrate(seat);
+  }
+
+  /** Whether the seat's confirmed permission prompt was seen: Claude's request is its prompt; a Codex request counts only once its
+   *  pane showed it (a pane that couldn't be read confirms it as permission_request_unverified, which isn't seen). */
+  private permissionVerified(seat: { permissions: Map<string, { confirmed: boolean; seen: boolean }> }, runtime: string): boolean {
+    return runtime === "claude-code" || [...seat.permissions.values()].some(request => request.confirmed && request.seen);
   }
 
   private async pollPermissionPrompt(sessionName: string, canCapture = true): Promise<void> {
@@ -695,7 +703,7 @@ export class SeatActivityService {
     if (wasConfirmed && (evidence.permissionRequest || (claude && seat.permissions.size > 0 && evidence.rung === "lifecycle-hooks"
         && evidence.activity === "working" && !evidence.permissionResolved))
         && seat.arbitrated.needsInput.count > 0) {
-      this.permissionPromptChanged?.(seat.sessionName, true, runtime);
+      this.permissionPromptChanged?.(seat.sessionName, true, runtime, this.permissionVerified(seat, runtime));
     }
     if (claude && evidence.permissionRequest) void this.pollPermissionPrompt(seat.sessionName).catch(() => {});
   }
@@ -1210,7 +1218,8 @@ export class SeatActivityService {
       ? { count: confirmedCount, reason: confirmedCount ? chrome?.needsInput?.reason ?? "permission_prompt" : null }
       : decider?.needsInput ?? { count: 0, reason: null };
     if (permissionTracked && Boolean(confirmedCount) !== Boolean(seat.arbitrated.needsInput.count)) {
-      this.permissionPromptChanged?.(seat.sessionName, Boolean(confirmedCount), seat.inventory!.runtime);
+      this.permissionPromptChanged?.(seat.sessionName, Boolean(confirmedCount), seat.inventory!.runtime,
+        this.permissionVerified(seat, seat.inventory!.runtime));
     }
     const needsInputEvidence = permissionTracked ? seat.permissionEvidence : decider ? { rung: decider.rung, observedAt: decider.observedAt } : null;
     // #2661 (b): the latest self-report says a background shell outlives the turn. Kept beside activity (never an
