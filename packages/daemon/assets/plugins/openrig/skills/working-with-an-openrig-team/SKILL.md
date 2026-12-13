@@ -65,8 +65,14 @@ behave; this skill is the loop around them.
   > never choose one without their say.
   > When you finish, send the result as a task to this item's return route (`rig queue show <this id>` names it):
   > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
-  > close this item with the result. A close by itself doesn't reach the person's chat, and the task does. If you
-  > hand this item on or give this work to another seat, copy this paragraph into the new item.
+  > close this item with the result. A close by itself doesn't reach the person's chat, and the task does.
+  > When delegating part of this goal as a new task, read this item's `returnRoute` and copy that exact address with
+  > `rig queue create --destination <receiver> --return-route <that address> --summary "<the part>" --body-file <file>`.
+  > Do this even after blocking this goal: pending or blocked work alone gives new tasks no implicit route.
+  > Include these instructions in the child and name where its result belongs. If its result should come back to you,
+  > replace the result instruction with `rig queue handoff <child id> --to <your address> --body-file <result file>`.
+  > Keep the person's recorded route for questions, and ask the receiver to claim the task; never use `--return-route self` merely to get its result.
+  > A handoff keeps the route already on the work.
 - Tell the person the `qitemId` it returns. It's how both of you find this work again.
 - If the call times out, check `rig_queue_show` with that same `qitemId` before trying again. If you retry, pass the same id
   as `qitemId`. Never retry with a new one: that creates the work twice.
@@ -133,10 +139,12 @@ task, without anyone asking you to check.
 - A question can be a seat's permission prompt that the operator or a team seat sent you: show it with the seat, the
   exact action and the choices it offers, and record the person's words the same way. The agent that sent it passes
   their answer to the seat.
-- A seat's own Claude Code prompt in work this chat handed over comes straight from that seat as its own ask
-  (`qitem-runner-permission-…`), within seconds, even when you saw the prompt first (in a capture, or an item that says
-  its owner needs input). Answer that ask, not the seat: show the person its exact action, then record their answer
-  with `rig_seat_decide_permission` (in a shell, `rig seat decide-permission`). A plain yes or no is the person's own
+- A seat's own Claude Code prompt can arrive as an ask (`qitem-runner-permission-…`). An explicitly chosen permission
+  recipient comes first. Otherwise all the seat's in-progress tasks must carry this chat's route on the same host;
+  an unrouted, own-address or conflicting active task selects no conversation. Pending or blocked work alone selects none.
+  The recent-handoff fallback lasts up to an hour with no open routed work and nothing in progress. Otherwise the prompt
+  takes its usual escalation path. When an ask arrives, even if you saw the prompt first in a capture, answer that ask,
+  not the seat: show the person its exact action, then record their answer with `rig_seat_decide_permission` (in a shell, `rig seat decide-permission`). A plain yes or no is the person's own
   answer: pass it on exactly, with `relay` and their words in `personSaid`. It's recorded as relayed by this chat, and
   unconfirmed, since OpenRig doesn't get it from them. For their words or a condition, judge
   whether that exact action meets them, and give your `reason`. Before you decide one under a standing instruction

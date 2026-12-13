@@ -1,3 +1,5 @@
+import path from "node:path";
+
 // A seat pool declaration: the `pool:` block on a model member (#3395, Piece 1). The block says how many extra agents
 // cloned from that member the pool may hold and when it moves work to them; the job that acts on it comes later. This
 // module is the one reader of the block, for the schema, the codec, the node and the job.
@@ -102,7 +104,7 @@ export function parsePoolBlock(raw: unknown): { ok: true; spec: SeatPoolSpec | n
 
   const cwdTemplate = raw["cwd_template"];
   if (cwdTemplate !== undefined) {
-    if (typeof cwdTemplate !== "string" || !cwdTemplate.startsWith("/")) {
+    if (typeof cwdTemplate !== "string" || !path.isAbsolute(cwdTemplate)) {
       problems.push({ field: "cwd_template", reason: "must be an absolute path" });
     } else {
       // one pass, so removing a placeholder never builds another out of the text around it ("{r{slot}ig}")

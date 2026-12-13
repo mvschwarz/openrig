@@ -2,7 +2,7 @@ import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } fr
 import fs from "node:fs";
 import { Command } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError } from "../client.js";
-import { shellQuote } from "../cross-host-executor.js";
+import { localCommandWord } from "../local-command-word.js";
 import { requestMayHaveArrived } from "../remote-host-ops.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
@@ -1185,19 +1185,17 @@ status shows each seat against it. It exits 1 when any seat failed or is unknown
         ?? (opts.plan !== undefined && !opts.apply ? "--plan names the plan to apply: add --apply." : null)
         ?? (opts.plan !== undefined && !/^[0-9a-f]{12}$/.test(opts.plan) ? "--plan is the 12-character digest the plan showed." : null);
       if (problem) return refusal(`${problem} Nothing changed.`);
-      // The printed command is copied into a shell: a value with a space or a quote in it is quoted.
-      const arg = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : shellQuote(value);
-      const again = `rig provider assign ${arg(rig)} --provider ${arg(opts.provider!)} --account ${arg(opts.account!)}${opts.includeOverrides ? " --include-overrides" : ""}`
-        + `${opts.accountHome !== undefined ? ` --account-home ${arg(opts.accountHome)}` : ""}`;
+      const again = `rig provider assign ${localCommandWord(rig)} --provider ${localCommandWord(opts.provider!)} --account ${localCommandWord(opts.account!)}${opts.includeOverrides ? " --include-overrides" : ""}`
+        + `${opts.accountHome !== undefined ? ` --account-home ${localCommandWord(opts.accountHome)}` : ""}`;
       if (opts.host) {
         const host = opts.host;
         await onHost(host, ["provider", "assign", rig, "--provider", opts.provider!, "--account", opts.account!,
           ...(opts.includeOverrides ? ["--include-overrides"] : []), ...(opts.accountHome !== undefined ? ["--account-home", opts.accountHome] : []),
           ...(opts.apply ? ["--apply", "--plan", opts.plan!] : []), ...(opts.json ? ["--json"] : [])],
-        { json: opts.json, ...(opts.apply ? { changes: `${again} --host ${arg(host)} (its plan shows each seat's last result)` } : {}) });
+        { json: opts.json, ...(opts.apply ? { changes: `${again} --host ${localCommandWord(host)} (its plan shows each seat's last result)` } : {}) });
         // The plan printed there names its apply command as that machine runs it; from here it needs --host too.
         if (!opts.apply && !opts.json && !process.exitCode) {
-          console.log(`This plan is on ${host}. To apply it from this machine: ${again} --host ${arg(host)} --apply --plan <the digest above>`);
+          console.log(`This plan is on ${host}. To apply it from this machine: ${again} --host ${localCommandWord(host)} --apply --plan <the digest above>`);
         }
         return;
       }

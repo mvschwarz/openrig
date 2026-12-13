@@ -13,7 +13,7 @@ import {
   AGENT_ACTIVITY_FRESHNESS_MS,
   type AgentActivityStore,
 } from "../agent-activity-store.js";
-import { getNodeInventory } from "../node-inventory.js";
+import { getNodeInventoryForRigs } from "../node-inventory.js";
 import { RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "../seat-runtime-home.js";
 import { readClaudeSeatTokenRef } from "../claude-seat-token.js";
 import { readCodexAuthMetadata, type CodexAuthMetadata } from "./codex-auth-reader.js";
@@ -265,8 +265,12 @@ export class ProviderServiceImpl implements ProviderService {
   /** Every seat on this daemon with its node, as the read model lists them. */
   private seatEntries(): Array<{ nodeId: string; rigId: string; seat: ProviderSeat }> {
     const seats: Array<{ nodeId: string; rigId: string; seat: ProviderSeat }> = [];
-    for (const rig of this.deps.listRigs()) {
-      for (const entry of getNodeInventory(this.deps.db, rig.id)) {
+    const rigs = this.deps.listRigs();
+    // One batched read for every rig: the wake ladder reads this model each tick, and the per-rig read repeats its
+    // fleet-wide lookups once per rig. Each rig's entries are the same, in the same order.
+    const inventories = getNodeInventoryForRigs(this.deps.db, new Set(rigs.map((rig) => rig.id)));
+    for (const rig of rigs) {
+      for (const entry of inventories.get(rig.id) ?? []) {
         if (!entry.canonicalSessionName) continue;
         const runtime = entry.runtime ?? "unknown";
         const runtimeHome = Object.hasOwn(RUNTIME_HOME_VAR, runtime)

@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { readFileSync } from "node:fs";
 import { DaemonClient } from "../client.js";
-import { shellQuote } from "../cross-host-executor.js";
+import { localCommandWord } from "../local-command-word.js";
 import { readSelectedHost } from "../host-selection.js";
 import { resolveRigHandle } from "../rig-handle.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
@@ -21,11 +21,6 @@ interface AddMemberResponse {
   message?: string;
   errors?: string[];
   error?: string;
-}
-
-/** Quote a shell argument only when it needs it, so plain suggestions stay readable. */
-function shellArg(s: string): string {
-  return /^[\w@%+=:,./-]+$/.test(s) ? s : shellQuote(s);
 }
 
 export function addMemberCommand(depsOverride?: StatusDeps): Command {
@@ -121,8 +116,8 @@ Examples:
       }
 
       if (resolution.kind === "ambiguous") {
-        const rigRoot = opts.rigRoot ? ` --rig-root ${shellArg(opts.rigRoot)}` : "";
-        const suggestions = resolution.ids.map((id) => `rig add ${id} ${shellArg(podNamespace)} ${shellArg(fragmentPath)}${rigRoot}`);
+        const rigRoot = opts.rigRoot ? ` --rig-root ${localCommandWord(opts.rigRoot)}` : "";
+        const suggestions = resolution.ids.map((id) => `rig add ${id} ${localCommandWord(podNamespace)} ${localCommandWord(fragmentPath)}${rigRoot}`);
         refuse({
           code: "rig_ambiguous",
           message: `'${rigHandle}' matches ${resolution.ids.length} rigs. Nothing was added. Re-run with the specific id, e.g. ${suggestions.join("  |  ")}`,

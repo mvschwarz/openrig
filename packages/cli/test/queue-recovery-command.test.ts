@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { queueRecoveryCommand, quoteQueueRecoveryValue } from "../src/queue-recovery-command.js";
+import { queueCommandWord, queueRecoveryCommand, quoteQueueRecoveryValue, withLocalEnv } from "../src/queue-recovery-command.js";
 
 describe("queue recovery command on Windows PowerShell", () => {
   it.runIf(process.platform === "win32")("passes the original id and endpoint to rig in PowerShell", () => {
@@ -42,5 +42,20 @@ describe("queue recovery command on Windows PowerShell", () => {
 
   it("leaves POSIX quoting unchanged", () => {
     expect(quoteQueueRecoveryValue("it's", "linux")).toBe("'it'\\''s'");
+  });
+
+  it("leaves a plain seat bare and quotes what PowerShell would read differently", () => {
+    expect(queueCommandWord("review@team", "win32")).toBe("review@team");
+    expect(queueCommandWord("@team", "win32")).toBe("'@team'");
+    expect(queueCommandWord("a,b", "win32")).toBe("'a,b'");
+    expect(queueCommandWord("o'neil@team", "win32")).toBe("'o''neil@team'");
+    expect(queueCommandWord("review@team", "linux")).toBe("review@team");
+  });
+
+  it("keeps a POSIX environment prefix and scopes the PowerShell assignment to the command", () => {
+    expect(withLocalEnv("OPENRIG_SESSION_NAME", "review@team", "rig queue claim q", "linux"))
+      .toBe("OPENRIG_SESSION_NAME=review@team rig queue claim q");
+    expect(withLocalEnv("OPENRIG_SESSION_NAME", "o'neil@team", "rig queue claim q", "win32"))
+      .toContain("$env:OPENRIG_SESSION_NAME = 'o''neil@team'; rig queue claim q }");
   });
 });

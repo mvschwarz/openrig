@@ -2,7 +2,7 @@
   "version": 1,
   "edges": {
     "bundle": {
-      "working-with-an-openrig-team/SKILL.md": "9698a9080b340fe228caeb9b5662064d5191bc894929ca5de48949f3c53ab5a0"
+      "working-with-an-openrig-team/SKILL.md": "9f1ac5d8bb9da8ef5935a6b55942259e1784ac393a1cdebd5412a75ad5c50ab3"
     },
     "canonical": {
       "core/agent-starters/SKILL.md": "8e8961f44fccb812f39e01174a331dab24f153ceaba91925f1e42371836cdec0",
@@ -27,7 +27,7 @@
       "core/specification-system/SKILL.md": "5226d6e8b1362df89ba3d5afd82e4b4add355870132ca4b140d7f9f4324ffdc1",
       "core/topology-mutation-and-seat-management/SKILL.md": "527ca074432ce6513fb25cd27e8c709dabe0c91361b8999e09b272f3813abe62",
       "core/watchdog/SKILL.md": "88e097e7fe7321e166541b9eac42016fa7a3d362a86fde8946e666f22409f145",
-      "core/working-with-an-openrig-team/SKILL.md": "9698a9080b340fe228caeb9b5662064d5191bc894929ca5de48949f3c53ab5a0",
+      "core/working-with-an-openrig-team/SKILL.md": "9f1ac5d8bb9da8ef5935a6b55942259e1784ac393a1cdebd5412a75ad5c50ab3",
       "pm/backlog-capture/SKILL.md": "345c2b47fc85e48c15c0d42bbb48fb27dd3b0ceec36bf59dc6ed20daaea47a84",
       "pm/context-builder/SKILL.md": "0134c9b0a9f196565109f7f51b6ec78d5c3e4b5982a0d7105a93b29952625b3c",
       "pm/exec-summary/SKILL.md": "ada0f42337920e7acdd94e24cad4f5c269b057e750f4a7fc627ea9efbc02fcb6",
@@ -101,7 +101,7 @@
       "refocusing/references/refocus.md": "6e71513e82bd815e1506b0be4f9a972eecd3053a8deb06340c10b1d1792489bc",
       "refocusing/scripts/trace-to-root.py": "82ce4903b0a7669829dc1761d4c5611fe23a87af5f037e8f42cb244c41cca9c8",
       "retiring-and-inheriting-a-seat/CHANGELOG.md": "3e9ff756fc997ad7761a57cba72bd1b7be982ce83b538ca299a38ce2e5506f9b",
-      "retiring-and-inheriting-a-seat/SKILL.md": "abfdaafb3bf2f4d4290310e30b91defa6bf7943e0f14d2743a5982a54aa420a8",
+      "retiring-and-inheriting-a-seat/SKILL.md": "aeb866e2e59fc2c8d8c594531a16f85022d1fc080afdbdc0e640b32da7429560",
       "running-a-service/SKILL.md": "c891a7bfce2df4ede78036e885db066da0203eb7d2100456113d7c5d3f3b34ef",
       "running-a-service/templates/POLICY.md": "983abc63b7fe248ddca3613b0bc70f7d7e0c6bb1000794452efb1cedb6a0cb16",
       "running-a-service/templates/REGISTER.md": "c4af9715ebe7fb1759864af8032ef0d7b03c07de9a7a3f11b6af3e44857635ba",
@@ -139,7 +139,7 @@
       "core/specification-system/SKILL.md": "5226d6e8b1362df89ba3d5afd82e4b4add355870132ca4b140d7f9f4324ffdc1",
       "core/topology-mutation-and-seat-management/SKILL.md": "527ca074432ce6513fb25cd27e8c709dabe0c91361b8999e09b272f3813abe62",
       "core/watchdog/SKILL.md": "88e097e7fe7321e166541b9eac42016fa7a3d362a86fde8946e666f22409f145",
-      "core/working-with-an-openrig-team/SKILL.md": "9698a9080b340fe228caeb9b5662064d5191bc894929ca5de48949f3c53ab5a0",
+      "core/working-with-an-openrig-team/SKILL.md": "9f1ac5d8bb9da8ef5935a6b55942259e1784ac393a1cdebd5412a75ad5c50ab3",
       "pm/backlog-capture/SKILL.md": "345c2b47fc85e48c15c0d42bbb48fb27dd3b0ceec36bf59dc6ed20daaea47a84",
       "pm/context-builder/SKILL.md": "0134c9b0a9f196565109f7f51b6ec78d5c3e4b5982a0d7105a93b29952625b3c",
       "pm/exec-summary/SKILL.md": "ada0f42337920e7acdd94e24cad4f5c269b057e750f4a7fc627ea9efbc02fcb6",

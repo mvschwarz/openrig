@@ -259,10 +259,21 @@ function findAgentSource(node: Node, saved: ParsedStartupContext, fsOps: AgentRe
   if (node.agentRef?.startsWith("path:")) savedRoots.add(node.agentRef.slice("path:".length));
   for (const entry of saved.plan.entries) savedRoots.add(reanchorShippedProjectionEntry(entry).sourcePath);
   for (const file of saved.resolvedStartupFiles) savedRoots.add(reanchorBuiltinStartupFile(file).ownerRoot);
-  const sources = (roots: Set<string>) => [...roots]
-    .filter((root) => nodePath.isAbsolute(root) && fsOps.exists(nodePath.join(root, "agent.yaml")))
-    .map((root) => resolveAgentRef(`path:${root}`, root, fsOps))
-    .flatMap((result) => result.ok && result.resolved.spec.name === node.resolvedSpecName ? [result] : []);
+  // #2341: each place looked, and why it didn't give the seat's spec (no such folder, no agent.yaml, a spec that didn't
+  // resolve, or a spec with another name), so a refusal says what failed where rather than calling every place empty.
+  const looked = new Map<string, string>();
+  const sources = (roots: Set<string>) => [...roots].flatMap((root) => {
+    if (!nodePath.isAbsolute(root)) { looked.set(root, "not an absolute path"); return []; }
+    if (!fsOps.exists(nodePath.join(root, "agent.yaml"))) { looked.set(root, fsOps.exists(root) ? "no agent.yaml" : "no such folder"); return []; }
+    const result = resolveAgentRef(`path:${root}`, root, fsOps);
+    if (!result.ok) {
+      looked.set(root, `its agent.yaml didn't resolve: ${result.code}, ${"errors" in result ? result.errors.join("; ") : result.error}`);
+      return [];
+    }
+    if (result.resolved.spec.name !== node.resolvedSpecName) { looked.set(root, `its agent.yaml is the spec ${result.resolved.spec.name}`); return []; }
+    looked.delete(root);
+    return [result];
+  });
   const fromSaved = sources(savedRoots);
   // A `local:` ref resolves against the rig root, which isn't recorded. Its remainder is taken two ways: as an absolute
   // path, and against a root — first the one the rig recorded (`rigs.install_root`), since that is the root its launch
@@ -293,8 +304,10 @@ function findAgentSource(node: Node, saved: ParsedStartupContext, fsOps: AgentRe
   const found = fromSaved.length ? fromSaved : sources(refRoots);
   const unique = new Map(found.map((source) => [source.resolved.sourcePath, source]));
   if (unique.size !== 1) {
+    const where = [...looked].map(([root, why]) => `${root} (${why})`);
     throw new Error(unique.size === 0
-      ? `The seat's agent spec (${node.resolvedSpecName ?? node.agentRef}) wasn't found where its last launch read it.`
+      ? `The seat's agent spec (${node.resolvedSpecName ?? node.agentRef}) wasn't found where its last launch read it. ${where.length
+        ? `Where it looked: ${where.join("; ")}.` : "Its saved startup context names no folder to look in."}`
       : `The seat's agent spec (${node.resolvedSpecName}) was found in more than one place: ${[...unique.keys()].join(", ")}.`);
   }
   return [...unique.values()][0]!;

@@ -23,6 +23,15 @@ async function defaultReadStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function resumeTokenStdinExample(session: string, reason: string): string {
+  const command = `rig seat set-resume-token ${session} --token-stdin --reason "${reason}"`;
+  // Windows PowerShell 5.1 sends ASCII to native commands by default. Pi and
+  // OMP session paths can contain non-ASCII characters. Scope UTF-8 to the pipe.
+  return process.platform === "win32"
+    ? `& { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); $RESUME_TOKEN | ${command} }`
+    : `printf '%s' "$RESUME_TOKEN" | ${command}`;
+}
+
 interface SeatStatusResponse {
   nativeInput?: { input: boolean; wake: boolean; cancel: boolean; unresolved?: Record<string, unknown>[]; recovery?: string; target: { runId: string; nativeTurnId: string } | null };
   /** What OpenRig's own refocus hook has recorded for this seat (Claude and Codex seats). */
@@ -1032,7 +1041,7 @@ still checks the pane for a prompt it recognizes. It does
 not bypass full-restore continuity or pane-identity checks. Acknowledgment alone
 does not prove that the original conversation resumed.
 If the recorded native token needs correction and you know the actual token:
-  printf '%s' "$TOKEN" | rig seat set-resume-token dev-impl@my-rig --token-stdin --reason "verified native token"
+${process.platform === "win32" ? "In PowerShell:\n" : ""}  ${resumeTokenStdinExample("dev-impl@my-rig", "verified native token")}
 Then rerun clear-attention to check the live evidence. Setting the token alone,
 or stopping and relaunching the seat, does not prove continuity.
 reconcile-session adopts a binding; it does not clear a failed full-restore
@@ -2284,7 +2293,10 @@ A fresh launch starts a new conversation; preview it without changes:
 rig seat launch <seat> --fresh --plan.
 
 It keeps the running options, config directory, folder and launch wrapper (and a
-wrapper's own choice of Claude). It doesn't choose an account: the relaunch uses
+wrapper's own choice of Claude), and starts through the seat's recorded start
+path: the claude its launch went through, a wrapper or shim the pane's shell found
+first included. A claude that is a shell alias or function can't be run this way;
+the plan says so. It doesn't choose an account: the relaunch uses
 the seat's current auth reference, shown in the plan by name. It never installs an
 update, changes the model or retries. Afterwards only the new Claude's hooks are
 accepted for the seat. Linux and macOS.
@@ -2569,14 +2581,16 @@ tokens), and the occupant-tenure ledger are untouched. A live seat is refused
     .option("--json", "JSON output for agents")
     .description("Set a managed seat's durable resume token (token read from stdin; attested + audited)")
     .addHelpText("after", `
-The token is read from STDIN only (never an argument). Examples:
-  printf '%s' "$RESUME_TOKEN" | rig seat set-resume-token dev-impl@my-rig --token-stdin --reason "founder re-authed"
-  pbpaste | rig seat set-resume-token dev-qa@my-rig --token-stdin --reason "manual codex thread id" --json
+The token is read from STDIN only (never an argument).
+${process.platform === "win32" ? "In PowerShell:" : "Examples:"}
+  ${resumeTokenStdinExample("dev-impl@my-rig", "founder re-authed")}${process.platform === "win32" ? "" : '\n  pbpaste | rig seat set-resume-token dev-qa@my-rig --token-stdin --reason "manual codex thread id" --json'}
 `)
     .action(async (session: string, opts: { tokenStdin?: boolean; reason: string; json?: boolean }) => {
       const deps = getDeps();
       if (!opts.tokenStdin) {
-        console.error("set-resume-token requires --token-stdin: the token is read from stdin, never passed as an argument (it would leak via shell history / ps). Pipe it in, e.g. printf '%s' \"$TOKEN\" | rig seat set-resume-token <session> --token-stdin --reason \"...\".");
+        console.error("set-resume-token requires --token-stdin: the token is read from stdin, never passed as an argument (it would leak via shell history / ps).");
+        const hint = process.platform === "win32" ? "Pipe it in PowerShell" : "Pipe it in";
+        console.error(`${hint}: ${resumeTokenStdinExample("'<session>'", "...")}`);
         process.exitCode = 2;
         return;
       }
