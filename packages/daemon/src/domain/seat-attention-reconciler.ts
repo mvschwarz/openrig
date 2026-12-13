@@ -1,3 +1,5 @@
+import { shellQuote } from "../adapters/shell-quote.js";
+import { readPendingStartupContext } from "./startup-orchestrator.js";
 // OPR.0.3.4.10 — seat attention reconciler: evidence-gated clear of stuck
 // startup_status=attention_required. Managed writer + append-only audit.
 
@@ -604,7 +606,16 @@ export class SeatAttentionReconciler {
     return restored?.ok === true;
   }
 
-  async clearAttention(
+  async clearAttention(sessionName: string, opts?: { reason?: string }): Promise<ClearAttentionResult> {
+    const result = await this.clearAttentionUnchecked(sessionName, opts);
+    const session = result.ok ? this.findLatestSessionByName(sessionName) : null;
+    if (session && readPendingStartupContext(this.deps.sessionRegistry.db, session.nodeId, session.id)) {
+      result.detail = `Automatic startup retry is stopped. Clearing attention sent no startup context. If you already supplied it by hand, no further action is needed; otherwise inspect the terminal and run: rig seat continue ${shellQuote(sessionName)}.`;
+    }
+    return result;
+  }
+
+  private async clearAttentionUnchecked(
     sessionName: string,
     opts?: { reason?: string },
   ): Promise<ClearAttentionResult> {

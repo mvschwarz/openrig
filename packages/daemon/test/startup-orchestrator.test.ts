@@ -1808,6 +1808,7 @@ describe("StartupOrchestrator", () => {
             expect(guidance).not.toContain("--fresh");
           }
           expect(errorsOf(result).join(" ")).not.toContain("Continuing delivers the whole startup again");
+          expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)).not.toHaveProperty("signinContinuation");
           expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
           expect(isRecoverableStartupFailure(db, seed.nodeId, seed.sessionId)).toBe(false);
         }
@@ -1852,6 +1853,7 @@ describe("StartupOrchestrator", () => {
       expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
       // Why not, for a reader that shows the choice (node inventory's startupContinuableReason).
       expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)?.notContinuable).toBe("a one-shot startup action already ran and must not run twice");
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)).not.toHaveProperty("signinContinuation");
       expect(isRecoverableStartupFailure(db, seed.nodeId, seed.sessionId)).toBe(false); // a later reconcile can't mark it ready
       expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
     });

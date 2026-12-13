@@ -147,6 +147,8 @@ export interface SeatLifecycleDeps {
   readProcessCensus?: () => Promise<ProcessTableCensus>;
   nodeLauncher?: NodeLauncher;
   startupOrchestrator?: StartupOrchestrator;
+  /** Existing pane-only idle and composer reads; automatic continuation never types over a draft. */
+  startupTransport?: Pick<import("./session-transport.js").SessionTransport, "waitUntilIdle" | "claudeComposerEmpty">;
   inspectStartupActions?: (rigId: string, nodeId: string) => Promise<import("./types.js").StartupAction[] | null>;
   /** Arms the seat's continuity notice (its `managed-compaction` or `apprentice-handover` jobs) for the occupant a fresh launch just
    *  started, reconciled by the seat's stable address. Resolves to a warning to report, or null. A failure never fails the launch. */
@@ -440,6 +442,7 @@ const UNSTARTED_SHELL_REPLACED = "The seat's pane holds only a shell (its harnes
 
 interface LatestSessionRow {
   id: string;
+  startup_status: string | null;
   session_name: string;
   status: string;
   origin: string;
@@ -464,6 +467,7 @@ export interface ParsedStartupContext {
 
 export class SeatLifecycleService {
   private readonly db: Database.Database;
+  private readonly startupTransport: SeatLifecycleDeps["startupTransport"];
   private readonly inspectStartupActions: SeatLifecycleDeps["inspectStartupActions"];
   private readonly rigRepo: RigRepository;
   private readonly sessionRegistry: SessionRegistry;
@@ -492,6 +496,7 @@ export class SeatLifecycleService {
     if (deps.db !== deps.sessionRegistry.db) throw new Error("SeatLifecycleService: sessionRegistry must share the same db handle");
     if (deps.db !== deps.eventBus.db) throw new Error("SeatLifecycleService: eventBus must share the same db handle");
     this.db = deps.db;
+    this.startupTransport = deps.startupTransport;
     this.inspectStartupActions = deps.inspectStartupActions;
     this.rigRepo = deps.rigRepo;
     this.sessionRegistry = deps.sessionRegistry;
@@ -1806,16 +1811,19 @@ export class SeatLifecycleService {
   /** Finish context delivery to the same fresh or forked occupant after its native gate.
    * This never launches a process or replays an uncertain/finished delivery.
    */
-  async continueStartup(seatRef: string) {
+  async continueStartup(seatRef: string, options?: { afterSignIn: { sessionId: string; eventSeq: number } }) {
     const resolved = this.resolveSeat(seatRef);
     if ("code" in resolved) return resolved;
     const guard = this.tmuxAdapter.deliveryGuard;
-    return guard
-      ? guard.lifecycle([resolved.nodeId], () => this.continueStartupUnchecked(seatRef))
-      : this.continueStartupUnchecked(seatRef);
+    const run = async () => {
+      const result = await this.continueStartupUnchecked(seatRef, options?.afterSignIn);
+      if (options?.afterSignIn && !result.ok) this.recordStartupStillOwed(resolved.nodeId, options.afterSignIn, result.message);
+      return result;
+    };
+    return guard ? guard.lifecycle([resolved.nodeId], run) : run();
   }
 
-  private async continueStartupUnchecked(seatRef: string) {
+  private async continueStartupUnchecked(seatRef: string, afterSignIn?: { sessionId: string; eventSeq: number }) {
     const resolved = this.resolveSeat(seatRef);
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
@@ -1827,6 +1835,22 @@ export class SeatLifecycleService {
       || !pending) {
       return { ok: false as const, code: "continuation_unavailable", message: "No verified pending startup-context delivery exists for this occupant. Refresh to inspect its actual state." };
     }
+    // Explicit continue keeps its existing contract. A poll must also match the original failed launch and must not
+    // undo clear-attention: that is how an operator who already supplied the context stops the automatic retry.
+    const automaticStillCurrent = () => {
+      const current = this.latestSession(node.id);
+      const live = this.sessionRegistry.getBindingForNode(node.id);
+      const original = pending.signinContinuation;
+      return !!afterSignIn && pending.mode === "fresh" && !!original
+        && current?.id === afterSignIn.sessionId && (current.startup_status === "attention_required" || current.startup_status === "failed")
+        && pending.eventSeq === afterSignIn.eventSeq
+        && this.startupOrchestrator?.pendingStartupContext(node.id, session.id)?.eventSeq === afterSignIn.eventSeq
+        && this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid === original.generationUuid
+        && live?.id === original.bindingId && live.tmuxSession === original.tmuxSession && live.tmuxPane === original.tmuxPane
+        && !this.db.prepare("SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1").get(node.id, afterSignIn.eventSeq);
+    };
+    if (afterSignIn && !automaticStillCurrent()) return { ok: false as const, code: "continuation_unavailable",
+      message: "The original sign-in failure, occupant and terminal binding are not all current, or attention was cleared manually." };
     const pane = await observeSolePane(this.tmuxAdapter, binding.tmuxSession);
     if (!pane.ok || pane.pane !== binding.tmuxPane) return { ok: false as const, code: "binding_changed", message: "The managed terminal binding changed; context was not delivered." };
     const adapter = seatAdapter(this.runtimeAdapters, node.runtime, session.community_harness);
@@ -1838,6 +1862,23 @@ export class SeatLifecycleService {
       ? await adapter.checkReady(currentBinding, evidence)
       : await adapter.checkReady(currentBinding);
     if (!ready.ready) return { ok: false as const, code: "attention_required", message: ready.reason ?? "Resolve the native prerequisite first." };
+    if (afterSignIn) {
+      const transport = this.startupTransport;
+      if (!transport) return { ok: false as const, code: "continuation_unavailable", message: "The terminal's idle and input-box checks are unavailable." };
+      // Same observation sequence as the fleet's Claude restart: pane idle, empty composer, pane idle again.
+      const idle = () => transport.waitUntilIdle(session.session_name, 5000, undefined, { singleObservation: true, readinessFromPaneOnly: true });
+      try {
+        const first = await idle();
+        if (!first.ok) return { ok: false as const, code: "attention_required", message: first.error };
+        const box = await transport.claudeComposerEmpty(session.session_name);
+        if (!box.empty) return { ok: false as const, code: "attention_required", message: box.detail };
+        const last = await idle();
+        if (!last.ok) return { ok: false as const, code: "attention_required", message: last.error };
+      } catch {
+        return { ok: false as const, code: "attention_required", message: "The terminal's idle or input-box observation failed." };
+      }
+      if (!automaticStillCurrent()) return { ok: false as const, code: "continuation_unavailable", message: "Startup or its terminal binding changed while checking the input box." };
+    }
     const startup = this.readStartupContext(node.id, node.cwd ?? ".");
     if (!startup.ok) return startup.refusal;
     if (startup.context.runtime !== node.runtime) return { ok: false as const, code: "startup_context_runtime_mismatch", message: "The saved startup context belongs to a different runtime." };
@@ -1863,6 +1904,19 @@ export class SeatLifecycleService {
       ...(pending.mode === "fresh" && pending.predecessorRecap ? { predecessorRecap: pending.predecessorRecap } : {}),
     });
     return { ...result, message: result.ok ? "Configured context delivered to the existing conversation." : result.errors.join("; ") };
+  }
+
+  /** Keep the existing startup failure as the single pending record, with the action instead of an obsolete login alarm. */
+  private recordStartupStillOwed(nodeId: string, expected: { sessionId: string; eventSeq: number }, reason: string): void {
+    const session = this.latestSession(nodeId);
+    if (session?.id !== expected.sessionId || !["failed", "attention_required"].includes(session.startup_status ?? "")) return;
+    const row = this.db.prepare("SELECT seq,payload FROM events WHERE node_id=? AND type IN ('node.startup_pending','node.startup_ready','node.startup_failed') ORDER BY seq DESC LIMIT 1").get(nodeId) as { seq: number; payload: string } | undefined;
+    if (row?.seq !== expected.eventSeq) return;
+    if (this.db.prepare("SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1").get(nodeId, expected.eventSeq)) return;
+    const event = JSON.parse(row.payload);
+    if (event.type !== "node.startup_failed" || event.sessionId !== expected.sessionId || !event.freshContextPending) return;
+    const error = `Automatic startup delivery is waiting: ${reason} The startup context is still owed. Inspect the terminal; when it is ready and its input box is empty, run: rig seat continue ${shellQuote(session.session_name)}. If you already supplied the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(session.session_name)} --reason "startup context supplied by hand".`;
+    if (event.error !== error) this.eventBus.emit({ ...event, error });
   }
 
   /**
@@ -3369,7 +3423,7 @@ export class SeatLifecycleService {
 
   private latestSession(nodeId: string): LatestSessionRow | null {
     const row = this.db.prepare(
-      `SELECT id, session_name, status, origin, created_at, ${sessionCommunityHarnessSelect(this.db, "sessions")} AS community_harness FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
+      `SELECT id, session_name, status, startup_status, origin, created_at, ${sessionCommunityHarnessSelect(this.db, "sessions")} AS community_harness FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
     ).get(nodeId) as LatestSessionRow | undefined;
     return row ?? null;
   }

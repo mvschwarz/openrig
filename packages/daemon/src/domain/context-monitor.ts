@@ -80,6 +80,7 @@ export class ContextMonitor {
     readinessCheckers?: Record<string, RuntimeReadinessChecker | undefined>,
     usageSamples?: UsageSamplesStore,
     providerWindowSampler?: () => ProviderWindowSampleInput[],
+    private readonly continueAfterSignIn?: (seat: string, expected: { sessionId: string; eventSeq: number }) => Promise<unknown>,
   ) {
     this.db = db;
     this.store = store;
@@ -384,6 +385,12 @@ export class ContextMonitor {
         ...(claude && session.generation_uuid ? { launchGeneration: session.generation_uuid } : {}),
       }, ...(claude ? [{ observationPass: pass, ...(session.resume_token ? { resumeToken: session.resume_token } : {}), ...(rotation ? { resumeRotation: rotation } : {}) }]
         : session.runtime === "codex" ? [{ observationPass: pass }] : []));
+      const pending = readiness.ready && claude && isCurrent()
+        ? readPendingStartupContext(this.db, session.node_id, session.session_id) : null;
+      if (pending?.mode === "fresh" && this.continueAfterSignIn) {
+        await this.continueAfterSignIn(session.session_name, { sessionId: session.session_id, eventSeq: pending.eventSeq });
+        return; // Continuation owns its status. Never turn a failed/deferred delivery into ready here.
+      }
       // Hold no database lock while observing the runtime. Revalidation and
       // the write share an immediate transaction, reserving the writer before the
       // snapshot read so WAL contention cannot fail a later read-to-write upgrade.
@@ -392,7 +399,8 @@ export class ContextMonitor {
         if (readiness.ready) {
           // A live prompt does not deliver saved context. Check after the await:
           // startup may have reached an attention gate while we were observing.
-          if (readPendingStartupContext(this.db, session.node_id, session.session_id)) return;
+          if (readPendingStartupContext(this.db, session.node_id, session.session_id)
+            || getLatestStartupFailedEvent(this.db, session.node_id, session.session_id)?.hasPendingWork === true) return;
           if (readiness.provedWithoutLaunch && this.requestedConversationDiffers(session)) return;
           const completedAt = new Date().toISOString();
           const updated = this.db.prepare(`

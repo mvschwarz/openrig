@@ -12,6 +12,10 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { ContextMonitor } from "../src/domain/context-monitor.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
@@ -67,6 +71,7 @@ describe("SeatLifecycleService.launchFresh", () => {
   let invalidations: Array<Record<string, unknown>>;
   let activitySwaps: Array<{ nodeId: string; generation: string }>;
   let service: SeatLifecycleService;
+  let startupTransport: NonNullable<import("../src/domain/seat-lifecycle-service.js").SeatLifecycleDeps["startupTransport"]>;
   let armed: Array<[string, string]> = [];
   let armWarning: string | null = null;
   let armFails = false;
@@ -156,7 +161,10 @@ describe("SeatLifecycleService.launchFresh", () => {
     readProcesses = async () => [];
     hiddenPids = [];
     runtimeAdapters = { "claude-code": adapter, codex: { ...adapter, runtime: "codex" } };
+    startupTransport = { waitUntilIdle: vi.fn(async () => ({ ok: true, activity: { state: "idle" } })) as any,
+      claudeComposerEmpty: vi.fn(async () => ({ empty: true, detail: "empty" })) };
     service = new SeatLifecycleService({
+      startupTransport,
       db,
       rigRepo,
       sessionRegistry,
@@ -695,6 +703,122 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     sessionRegistry.mintOccupantTenure(seat.node.id, "handover");
     expect(readFreshOccupantRelations(db, seat.rig.id)).toEqual({});
     expect(deriveRehydrateSessionIdByNode(history, [seat.node.id], readFreshOccupantRelations(db, seat.rig.id))[seat.node.id]).toBeNull();
+  });
+
+  describe("automatic startup after sign-in", () => {
+    let stateDir: string;
+    let monitor: ContextMonitor;
+    beforeEach(() => {
+      stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "startup-signin-"));
+      monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir }), undefined, undefined,
+        { "claude-code": { checkReady: (...args) => adapter.checkReady(...args) } }, undefined, undefined,
+        (seat, expected) => service.continueStartup(seat, { afterSignIn: expected }));
+    });
+    afterEach(() => { monitor.stop(); fs.rmSync(stateDir, { recursive: true, force: true }); });
+    async function refusedFirstTurn(laterTurn = false) {
+      const seat = seedSeat({ clean: true });
+      const actions = normalizeStartupBlock({ actions: [...(laterTurn ? [{ type: "send_text", value: "Earlier accepted instruction", idempotent: true }] : []), { type: "send_text", value: "Read the startup instructions", idempotent: true }] }).actions;
+      db.prepare("UPDATE node_startup_context SET startup_actions_json=? WHERE node_id=?").run(JSON.stringify(actions), seat.node.id);
+      let refused = false;
+      let submitted = 0;
+      vi.mocked(tmux.sendKeys).mockImplementation(async (_session, keys) => {
+        if (keys.includes("Enter") && ++submitted === (laterTurn ? 2 : 1)) refused = true;
+        return { ok: true };
+      });
+      adapter.checkReady = async () => refused
+        ? { ready: false, code: "login_required", reason: "Login expired" } : { ready: true };
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "test fresh start" })).toMatchObject({ ok: false });
+      const session = sessionRegistry.getSessionsForRig(seat.rig.id).at(-1)!;
+      db.prepare("UPDATE sessions SET status='running' WHERE id=?").run(session.id);
+      vi.mocked(tmux.sendText).mockClear();
+      adapter.checkReady = async () => ({ ready: true });
+      return { ...seat, session };
+    }
+    const status = (id: string) => (db.prepare("SELECT startup_status FROM sessions WHERE id=?").get(id) as any).startup_status;
+    const error = (id: string) => JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(id) as any).payload).error as string;
+
+    it("delivers the refused first turn once after sign-in, then reaches ready", async () => {
+      const seat = await refusedFirstTurn();
+      const failed = JSON.parse((db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any).payload);
+      const binding = sessionRegistry.getBindingForNode(seat.node.id)!;
+      expect(failed.signinContinuation, JSON.stringify(failed)).toEqual({ generationUuid: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        bindingId: binding.id, tmuxSession: binding.tmuxSession, tmuxPane: binding.tmuxPane });
+      await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).toContain("Read the startup instructions");
+      await monitor.pollOnce();
+      expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      expect(startupTransport.claudeComposerEmpty).toHaveBeenCalledWith(seat.sessionName);
+    });
+
+    it("leaves a later refused turn for manual continuation rather than replaying accepted instructions", async () => {
+      const seat = await refusedFirstTurn(true);
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(error(seat.node.id)).toContain("rig seat continue");
+    });
+
+    it.each(["busy", "draft", "pane", "generation", "legacy", "restore", "one-shot", "not login"])("does not replay with %s; keeps an actionable owed state", async kind => {
+      const seat = await refusedFirstTurn();
+      if (kind === "busy") vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: false, error: "working", activity: { state: "busy" } } as any);
+      if (kind === "draft") vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "typed input" });
+      if (kind === "pane") { livePanes.set(seat.sessionName, "%other"); sessionRegistry.updateBinding(seat.node.id, { tmuxPane: "%other" }); }
+      if (["generation", "legacy", "restore", "one-shot", "not login"].includes(kind)) {
+        const row = db.prepare("SELECT seq,payload FROM events WHERE node_id=? AND type='node.startup_failed' ORDER BY seq DESC LIMIT 1").get(seat.node.id) as any;
+        const event = JSON.parse(row.payload);
+        if (kind === "generation") event.signinContinuation = { ...event.signinContinuation, generationUuid: "old-generation" };
+        if (kind === "legacy" || kind === "not login") delete event.signinContinuation;
+        if (kind === "not login") event.readinessCode = "hook_trust_gate";
+        if (kind === "restore" || kind === "one-shot") { delete event.freshContextPending; delete event.signinContinuation; event.notContinuable = kind; }
+        db.prepare("UPDATE events SET payload=? WHERE seq=?").run(JSON.stringify(event), row.seq);
+      }
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("attention_required");
+      if (kind !== "restore" && kind !== "one-shot") {
+        expect(error(seat.node.id)).toContain("startup context is still owed");
+        expect(error(seat.node.id)).toContain("rig seat continue");
+      }
+      if (kind === "busy" || kind === "draft") {
+        vi.mocked(startupTransport.waitUntilIdle).mockResolvedValue({ ok: true, activity: { state: "idle" } } as any);
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+        await monitor.pollOnce();
+        expect(status(seat.session.id)).toBe("ready");
+        expect(tmux.sendText).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it.each(["clear", "successor", "pane"])("rechecks %s after observing the input box", async change => {
+      const seat = await refusedFirstTurn();
+      vi.mocked(startupTransport.claudeComposerEmpty).mockImplementation(async () => {
+        if (change === "clear") sessionRegistry.updateStartupStatus(seat.session.id, "ready");
+        if (change === "successor") sessionRegistry.registerSession(seat.node.id, seat.sessionName);
+        if (change === "pane") sessionRegistry.updateBinding(seat.node.id, { tmuxPane: "%new" });
+        return { empty: true, detail: "empty" };
+      });
+      await monitor.pollOnce();
+      expect(startupTransport.claudeComposerEmpty).toHaveBeenCalled();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      if (change === "clear") expect(status(seat.session.id)).toBe("ready");
+    });
+
+    it("an operator who resent context can stop automatic retry with clear-attention", async () => {
+      const seat = await refusedFirstTurn();
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: new AgentActivityStore({ db, eventBus }) });
+      const result = await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" });
+      expect(result).toMatchObject({ ok: true });
+      expect(result.detail).toContain("Automatic startup retry is stopped");
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(status(seat.session.id)).toBe("ready");
+      // A later attention reading must not turn that explicit acknowledgement back into an automatic resend.
+      sessionRegistry.updateStartupStatus(seat.session.id, "attention_required");
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(tmux.sendText).not.toHaveBeenCalled();
+    });
   });
 
   function seedSeat(opts?: { clean?: boolean; adopted?: boolean; model?: string; cwd?: string; withContext?: boolean; runtime?: "claude-code" | "codex" | "terminal" }) {

@@ -77,7 +77,8 @@ export function startupProofHeldBackWarning(reason: string | undefined): string 
 type PendingForkContext = { parentToken: string; isRestore: boolean };
 /** An earlier session's recap a fresh start selected and held, never typed, because its turn was refused first. */
 export type HeldPredecessorRecap = { nativeId: string; runtime: "claude-code" | "codex"; why: "fallback" | "requested" };
-export type PendingStartupContext = { eventSeq: number } & (
+export type SigninContinuation = { generationUuid: string; bindingId: string; tmuxSession: string; tmuxPane: string };
+export type PendingStartupContext = { eventSeq: number; signinContinuation?: SigninContinuation } & (
   | { mode: "fresh"; guidanceLaunchInstructions?: true; predecessorRecap?: HeldPredecessorRecap }
   | ({ mode: "fork" } & PendingForkContext)
 );
@@ -93,7 +94,7 @@ export function readPendingStartupContext(db: Database.Database, nodeId: string,
     const held = event.heldRecap as Partial<HeldPredecessorRecap> | undefined;
     const recap = typeof held?.nativeId === "string" && held.nativeId.trim() && (held.runtime === "claude-code" || held.runtime === "codex")
       && (held.why === "fallback" || held.why === "requested") ? { nativeId: held.nativeId, runtime: held.runtime, why: held.why } : undefined;
-    return { eventSeq: row.seq, mode: "fresh", ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
+    return { eventSeq: row.seq, mode: "fresh", ...(event.signinContinuation ? { signinContinuation: event.signinContinuation } : {}), ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
       ...(recap ? { predecessorRecap: recap } : {}) };
   }
   const fork = event.forkContextPending;
@@ -577,6 +578,8 @@ export class StartupOrchestrator {
       for (const file of missing) warnings.push(`${input.sessionName ?? input.nodeId}: seat_launch_addition_missing: ${file} is not in this seat's storage; launched without it`);
       for (const reason of refused) warnings.push(`${input.sessionName ?? input.nodeId}: seat_launch_addition_refused: ${reason}; launched without it`);
     }
+    const launchGeneration = this.sessionRegistry.currentOccupantTenure(input.nodeId)?.generationUuid;
+    if (input.adapter.environment || input.adapter.runtime === "claude-code") input = { ...input, binding: { ...input.binding, launchGeneration: input.binding.launchGeneration ?? launchGeneration } };
     const deliveryInput: StartupDeliveryInput = { ...input, warnings, submissionWarnings: [], startupAttemptId: randomUUID(), sendOrder: 0, submissionDiagnostics: [] };
     const startupAssisted = input.adapter instanceof CommunityHarnessRuntimeAdapter && input.adapter.startupAssisted();
     const errors: string[] = [];
@@ -597,8 +600,6 @@ export class StartupOrchestrator {
     const forkContext: PendingForkContext | undefined = input.adapter.runtime === "codex"
       && input.forkSource?.kind === "native_id" && input.forkSource.value?.trim()
       ? { parentToken: input.forkSource.value.trim(), isRestore: input.isRestore } : undefined;
-    const launchGeneration = this.sessionRegistry.currentOccupantTenure(input.nodeId)?.generationUuid;
-    if (input.adapter.environment) input = { ...input, binding: { ...input.binding, launchGeneration: input.binding.launchGeneration ?? launchGeneration } };
 
     // 1. Mark pending
     this.sessionRegistry.updateStartupStatus(input.sessionId, "pending");
@@ -1505,7 +1506,7 @@ export class StartupOrchestrator {
   }
 
   private fail(
-    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
+    input: StartupInput & { sendOrder?: number; submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
     status: "attention_required" | "failed",
     errors: string[],
     evidence?: string,
@@ -1540,6 +1541,14 @@ export class StartupOrchestrator {
         : input.firstInputPassed ? "the first startup input was passed at launch and its submission is unconfirmed"
         : input.notContinuable
       : undefined;
+    // Freeze the original launch's binding, rather than borrowing a later occupant's identity when sign-in finishes.
+    const signinContinuation = pendingContext === true && readinessCode === "login_required" && (input.sendOrder ?? 0) <= 1
+      && input.adapter.runtime === "claude-code" && !input.isRestore && !input.resumeToken && !input.forkSource
+      && !("oneShotSent" in input && input.oneShotSent) && !("refusedWithStagedInput" in input && input.refusedWithStagedInput)
+      && input.binding.launchGeneration && input.binding.tmuxSession && input.binding.tmuxPane
+      ? { generationUuid: input.binding.launchGeneration, bindingId: input.binding.id,
+          tmuxSession: input.binding.tmuxSession, tmuxPane: input.binding.tmuxPane } : undefined;
+    if (signinContinuation) errors.push(`After sign-in, OpenRig will retry this startup automatically when the same seat is idle and its input box is empty. If you supply the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(signinContinuation.tmuxSession)} --reason "startup context supplied by hand".`);
     this.sessionRegistry.updateStartupStatus(input.sessionId, status);
     this.eventBus.emit({
       type: "node.startup_failed",
@@ -1559,6 +1568,7 @@ export class StartupOrchestrator {
       requestedResumeType: input.resumeType ?? null,
       ...(probe ? { probe } : {}),
       ...(readinessCode ? { readinessCode } : {}),
+      ...(signinContinuation ? { signinContinuation } : {}),
     });
     return { ok: false, startupStatus: status, errors, evidence, ...(recovery ? { recovery } : {}),
       ...(probe ? { probe } : {}),
@@ -1809,7 +1819,7 @@ export class StartupOrchestrator {
         : continuity !== "fresh"
           ? `${held}The seat's conversation is kept, but it hasn't read ${input.heldInputs ? (input.heldInputs === 1 ? "that input" : "those inputs") : "all of its startup context"}; continuing isn't offered for a ${continuity} start.`
           : `${held}The seat hasn't read all of its startup context, and continuing isn't offered: ${why}. To deliver it, launch the seat fresh: rig seat launch ${shellQuote(input.binding.tmuxSession ?? "<seat>")} --fresh --stop --reason "<why>".`,
-    ], undefined, continuable, undefined, false, "post_delivery_readiness", true);
+    ], undefined, continuable, undefined, false, "post_delivery_readiness", true, undefined, refused.code);
   }
 
   /** Whether the runtime refused the last startup turn: an attention readiness code now (Claude's "Login expired ·
