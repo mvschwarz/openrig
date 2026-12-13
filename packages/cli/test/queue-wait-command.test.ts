@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import type { AddressInfo } from "node:net";
@@ -100,11 +101,28 @@ describe("rig queue wait", () => {
     expect(found.output).toContain(`${row.qitemId}  from lead@team  Review the patch`);
     expect(found.output).toMatch(/Next wait: rig queue wait --seat review@team --since \d+/);
     // A claim takes its claimant from OPENRIG_SESSION_NAME, so the printed claim names the seat there.
-    expect(found.output).toContain("Claim what you take: OPENRIG_SESSION_NAME=review@team rig queue claim <qitemId>.");
+    if (process.platform !== "win32") expect(found.output).toContain("Claim what you take: OPENRIG_SESSION_NAME=review@team rig queue claim <qitemId>.");
     output = [];
     const cursor = /--since (\d+)/.exec(found.output)![1]!;
     const none = await run(["--seat", "review@team", "--since", cursor, "--timeout", "0"]);
     expect(none.output).toMatch(/Nothing new for review@team\. Next wait: rig queue wait --seat review@team --since \d+/);
+  });
+
+  it.runIf(process.platform === "win32")("with --seat, prints a claim that Windows PowerShell runs as that seat", async () => {
+    await create("Review the patch", "review@team");
+    const found = await run(["--seat", "review@team"]);
+    const claim = /Claim what you take: (.+)\. Next wait: /.exec(found.output)![1]!.replace("<qitemId>", "qitem-1");
+    const script = [
+      "function rig { ConvertTo-Json -Compress -InputObject (@($env:OPENRIG_SESSION_NAME) + $args) }",
+      "$env:OPENRIG_SESSION_NAME = 'dev-impl@team'",
+      claim,
+      "$env:OPENRIG_SESSION_NAME",
+    ].join("\n");
+    const lines = execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+    ], { encoding: "utf8", timeout: 15000 }).trim().split(/\r?\n/);
+    expect(JSON.parse(lines[0]!)).toEqual(["review@team", "queue", "claim", "qitem-1"]);
+    expect(lines[1]).toBe("dev-impl@team");
   });
 
   it("at --timeout, says nothing new arrived and exits cleanly", async () => {

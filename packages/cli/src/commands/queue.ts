@@ -9,7 +9,7 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { runCrossHostCommand, shellQuote, shellWord } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
 import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
 import { hostRequestHeaders, loadHostRegistry, resolveHost, resolvePullReceiver } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
@@ -17,7 +17,7 @@ import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
-import { queueRecoveryCommand, quoteQueueRecoveryValue } from "../queue-recovery-command.js";
+import { queueCommandWord, queueRecoveryCommand, quoteQueueRecoveryValue, withLocalEnv } from "../queue-recovery-command.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-input.js";
@@ -2959,9 +2959,9 @@ Examples:
           since = cursor;
           if (items.length > 0 || Date.now() >= deadline) {
             // A seat named with --seat is named again, so the next wait watches the same seat whatever the environment says.
-            const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${shellWord(seat)}` : ""} --since ${cursor}`;
+            const next = `rig queue wait${opts.seat !== undefined ? ` --seat ${queueCommandWord(seat)}` : ""} --since ${cursor}`;
             // A claim takes its claimant from OPENRIG_SESSION_NAME, so a seat named with --seat is named there.
-            const claim = `${opts.seat !== undefined ? `OPENRIG_SESSION_NAME=${shellWord(seat)} ` : ""}rig queue claim <qitemId>`;
+            const claim = opts.seat !== undefined ? withLocalEnv("OPENRIG_SESSION_NAME", seat, "rig queue claim <qitemId>") : "rig queue claim <qitemId>";
             if (opts.json) console.log(JSON.stringify({ seat, items, cursor, outcome: items.length ? "work" : "timeout" }, null, 2));
             else if (items.length) {
               console.log(`New work for ${seat}:`);
