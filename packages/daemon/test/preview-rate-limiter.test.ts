@@ -37,6 +37,20 @@ describe("PreviewRateLimiter (PL-018)", () => {
     expect(r.get("k")?.payload).toBe("first");
   });
 
+  it("discards a capture when the wall clock moves backward", () => {
+    let now = 10_000;
+    const r = new PreviewRateLimiter<string>(1000, () => now);
+    r.set("k", "old");
+    now = 5_000;
+    expect(r.get("k")).toBeNull();
+    // A failed recapture must not let the old value reappear as time catches up.
+    now = 10_001;
+    expect(r.get("k")).toBeNull();
+    r.set("k", "new");
+    now = 10_500;
+    expect(r.get("k")?.payload).toBe("new");
+  });
+
   it("clear removes the cache entry", () => {
     let now = 1000;
     const r = new PreviewRateLimiter<string>(1000, () => now);

@@ -34,7 +34,13 @@ export class PreviewRateLimiter<T> {
   get(sessionName: string): CachedCapture<T> | null {
     const cached = this.cache.get(sessionName);
     if (!cached) return null;
-    if (this.now() - cached.capturedAt > this.windowMs) return null;
+    const age = this.now() - cached.capturedAt;
+    // A wall-clock correction can put a capture in the future. Discard it so
+    // stale output cannot reappear if the next capture fails.
+    if (age < 0 || age > this.windowMs) {
+      this.cache.delete(sessionName);
+      return null;
+    }
     return cached;
   }
 
