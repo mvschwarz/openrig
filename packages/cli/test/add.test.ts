@@ -9,6 +9,7 @@ import { writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import http from "node:http";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 function mockLifecycleDeps(): LifecycleDeps {
   return {
@@ -153,6 +154,7 @@ describe("rig add", () => {
 
   beforeEach(() => {
     capturedBody = null;
+    allowFetchTarget(`http://127.0.0.1:${port}`);
     capturedUrl = null;
     summaryStatus = 200;
     // Hermetic host selection: never read the real ~/.openrig/config.json.
@@ -356,8 +358,9 @@ describe("rig add", () => {
       expect(capturedUrl).toBeNull();
       const output = logs.join("\n");
       expect(output).toContain("'dupe' matches 2 rigs");
-      expect(output).toContain(`rig add ${DUPE_ID_1} infra ${fragmentPath}`);
-      expect(output).toContain(`rig add ${DUPE_ID_2} infra ${fragmentPath}`);
+      const arg = process.platform === "win32" ? `'${fragmentPath}'` : fragmentPath;
+      expect(output).toContain(`rig add ${DUPE_ID_1} infra ${arg}`);
+      expect(output).toContain(`rig add ${DUPE_ID_2} infra ${arg}`);
     });
 
     it("suggested re-run commands quote a fragment path with spaces and keep --rig-root", async () => {
@@ -368,6 +371,20 @@ describe("rig add", () => {
       });
       expect(capturedUrl).toBeNull();
       expect(logs.join("\n")).toContain(`rig add ${DUPE_ID_1} infra '${spaced}' --rig-root '/tmp/my root'`);
+    });
+
+    it.runIf(process.platform === "win32")("prints a retry with apostrophes in Windows paths", async () => {
+      const fragment = join(tmpDir, "O'Neil team.yaml");
+      const root = join(tmpDir, "O'Neil rig");
+      writeFileSync(fragment, 'id: server2\nruntime: terminal\nagent_ref: "builtin:terminal"\nprofile: none\ncwd: /tmp\n');
+      const { logs } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "add", "dupe", "infra", fragment, "--rig-root", root]);
+      });
+
+      expect(capturedUrl).toBeNull();
+      expect(logs.join("\n")).toContain(
+        `rig add ${DUPE_ID_1} infra '${fragment.replace("O'Neil", "O''Neil")}' --rig-root '${root.replace("O'Neil", "O''Neil")}'`,
+      );
     });
 
     it("--json: an ambiguous name returns rig_ambiguous with the candidate ids", async () => {
