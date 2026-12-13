@@ -296,7 +296,7 @@ describe("queue create --return-route", () => {
     expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
   });
 
-  it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {
+  it("an inherited route prints delegation advice and no answer instructions", async () => {
     const d: QueueDeps = { ...deps(null), clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {
         posted.push(body);
@@ -305,8 +305,8 @@ describe("queue create --return-route", () => {
       },
     }) as unknown as ReturnType<QueueDeps["clientFactory"]> };
     await create(d, ["--source", "dev-build@starter"]);
-    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, carried from the routed work you hold. This work's questions "
-      + "and its seats' prompts (not choice dialogs) go to that conversation as tasks."]);
+    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, inherited from work addressed to you. When delegating a goal, copy its recorded route "
+      + "with --return-route <address>, including after blocking it. Questions use that route; ask for results by handoff."]);
   });
 
   it("relay-answer's help sends an ordinary question at the person's own conversation to its close, and a permission ask to its decision", () => {
