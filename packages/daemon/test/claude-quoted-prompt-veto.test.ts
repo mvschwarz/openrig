@@ -84,6 +84,24 @@ describe("quoted approval text above Claude's current input box", () => {
       expect(classifyPaneActivity(pane, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
     }
   });
+  // Only the current dialog's own footer row counts. Text that mentions the footer doesn't, wherever it sits.
+  // Plain reply text, so only the footer's mention is under test.
+  const reply = "● I read the dialog's text.";
+  const choice = ["● Pick one:", "❯ 1. Keep the branch", "  2. Rebase it"];
+  const choiceWithProse = [...choice, "  Tab to amend and Esc to cancel come from the dialog's footer."].join("\n");
+  it.each([
+    ["a reply that mentions both phrases, captured while it's still drawing", [reply, "● The footer text is: Tab to amend; Esc to cancel."].join("\n")],
+    ["a reply that quotes the footer row, with no dialog", [reply, "● The footer row reads:", "  Esc to cancel · Tab to amend"].join("\n")],
+    ["a numbered choice followed by prose that mentions the footer", choiceWithProse],
+    ["a draft in the input box that mentions both phrases", [reply, ...input(null, "❯ Please explain Tab to amend and Esc to cancel")].join("\n")],
+  ])("%s isn't read as a permission prompt", (_name, pane) => {
+    for (const options of [{ runtime: "claude-code" }, { runtime: "claude-code", currentClaudeDialogueOnly: true }, {}]) {
+      expect(classifyPaneActivity(pane, options), JSON.stringify(options)).not.toMatchObject({ reason: "permission_prompt" });
+    }
+  });
+  it("a numbered choice followed by prose that mentions the footer stays a choice", () => {
+    expect(classifyPaneActivity(choiceWithProse, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "selection_prompt" });
+  });
 
   it("reads the constructed prompt above an empty input box as no dialogue for Claude, and as attention without a runtime", () => {
     // Its selector row sits at column 0 right above the box, where Claude's status row goes, and the status reader takes a
