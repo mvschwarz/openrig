@@ -754,7 +754,7 @@ export class ClaudeInPlaceRestart {
       ...(target.saved.model && target.saved.model !== runningModel ? [`The saved model ${target.saved.model} isn't applied; the running ${runningModel ?? "(no --model flag)"} is kept.`] : []),
       ...(target.saved.effort && target.saved.effort !== runningEffort ? [`The saved effort ${target.saved.effort} isn't applied; the running ${runningEffort ?? "(no --effort flag)"} is kept.`] : []),
       ...(target.saved.posture && target.saved.posture !== runningModeName
-        ? [`The saved permission selection (${target.saved.posture}) isn't applied; the running ${runningModeName} is kept.`] : []),
+        ? [`The saved permission selection (${target.saved.posture}) isn't applied; restart uses the launch-time arguments: permission flags apply again; with none, Claude's own resume decides the mode. The saved mode applies on the next managed launch, including a restore that resumes this conversation. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.`] : []),
     ];
     const auth = this.io.authReference(seat.nodeId);
     const configDir = captured.configDir ?? null;
