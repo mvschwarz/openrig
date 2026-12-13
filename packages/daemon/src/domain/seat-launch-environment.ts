@@ -137,7 +137,7 @@ export function seatRigReachPaths(env: Readonly<Record<string, string | undefine
 /** The same alias path is inspected by the advisory and created by the actual launch. */
 function rigAliasDirectory(home: string, cli: string, cwd = process.cwd(), platform: string = process.platform): string {
   const identity = createHash("sha256").update(cli);
-  if (platform === "win32") identity.update("\0windows-seat-bin-v5");
+  if (platform === "win32") identity.update("\0windows-seat-bin-v6");
   return path.resolve(cwd, home, "run", "seat-bin", identity.digest("hex"));
 }
 
