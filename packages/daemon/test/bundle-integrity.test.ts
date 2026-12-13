@@ -183,3 +183,97 @@ describe("Bundle integrity", () => {
   });
 
 });
+
+// A bundle's `integrity.files` keys are attacker-controlled manifest data. Before this guard,
+// verifyIntegrity joined each key onto the extraction directory and read whatever the path
+// resolved to: a key like "../../outside.txt" read a host file (a hash/existence oracle through
+// result.missing / result.mismatches) and read it whole (an unbounded-read DoS). The keys must be
+// rejected before any read happens.
+describe("Bundle integrity: manifest keys stay inside the bundle", () => {
+  let root: string;
+  let bundleDir: string;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-integ-keys-"));
+    bundleDir = path.join(root, "bundle");
+    fs.mkdirSync(bundleDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function manifestWith(files: Record<string, string>): BundleManifest {
+    return {
+      schemaVersion: 1, name: "test", version: "1.0", createdAt: "2026-01-01",
+      rigSpec: "rig.yaml", packages: [{ name: "pkg", version: "1.0", path: "packages/pkg", originalSource: "" }],
+      integrity: { algorithm: "sha256", files },
+    };
+  }
+
+  function recordingFsOps(reads: string[]): IntegrityFsOps {
+    return {
+      ...realFsOps(),
+      readFileBuffer: (p) => { reads.push(p); return fs.readFileSync(p); },
+    };
+  }
+
+  it("rejects a ../ key without reading the host file it points at", () => {
+    fs.writeFileSync(path.join(root, "outside.txt"), "HOST SECRET");
+    const reads: string[] = [];
+
+    const result = verifyIntegrity(
+      bundleDir,
+      manifestWith({ "../outside.txt": sha256("HOST SECRET") }),
+      recordingFsOps(reads),
+    );
+
+    expect(result.passed).toBe(false);
+    expect(result.errors.join("\n")).toMatch(/resolves outside the bundle/);
+    expect(reads).toEqual([]);
+  });
+
+  it("rejects an absolute key without reading it", () => {
+    const reads: string[] = [];
+
+    const result = verifyIntegrity(
+      bundleDir,
+      manifestWith({ "/etc/hostname": sha256("x") }),
+      recordingFsOps(reads),
+    );
+
+    expect(result.passed).toBe(false);
+    expect(result.errors.join("\n")).toMatch(/resolves outside the bundle/);
+    expect(reads).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== "win32")("rejects a backslash traversal key on Windows", () => {
+    fs.writeFileSync(path.join(root, "outside.txt"), "HOST SECRET");
+    const reads: string[] = [];
+
+    const result = verifyIntegrity(
+      bundleDir,
+      manifestWith({ "..\\outside.txt": sha256("HOST SECRET") }),
+      recordingFsOps(reads),
+    );
+
+    expect(result.passed).toBe(false);
+    expect(result.errors.join("\n")).toMatch(/resolves outside the bundle/);
+    expect(reads).toEqual([]);
+  });
+
+  it("still verifies a safe key inside the bundle", () => {
+    fs.writeFileSync(path.join(bundleDir, "a.txt"), "hello");
+    const reads: string[] = [];
+
+    const result = verifyIntegrity(
+      bundleDir,
+      manifestWith({ "a.txt": sha256("hello") }),
+      recordingFsOps(reads),
+    );
+
+    expect(result.errors).toEqual([]);
+    expect(result.passed).toBe(true);
+    expect(reads).toHaveLength(1);
+  });
+});
