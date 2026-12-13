@@ -550,13 +550,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // wrapper never makes readiness worse than recording nothing did.
     const recordedExecutable = managed?.executable ?? binding.claudeExecutable ?? undefined;
     const recordedIsScript = managed ? managed.executableIsScript === true : !!recordedExecutable && fileStartsWithShebang(recordedExecutable);
+    // A Node-run Claude (Windows npm): the script Node runs. Every record of this launch carries it, so a later proof
+    // looks for Node running that script, and the launch's record names Claude's file rather than Node.
+    const recordedScript = managed?.selectedScript ?? binding.claudeScript ?? undefined;
     // #3766: the installation's launcher, for the launch's record: the `claude` the managed launch found on its PATH, or a
     // kept pane's launcher carried forward. A kept pane's executable alone is a resolved file, never a launcher.
     const launcher = binding.claudeLauncher
       ? { launcher: binding.claudeLauncher.path, launcherHow: binding.claudeLauncher.how, ...(binding.claudeLauncher.reconstructed ? { launcherReconstructed: true } : {}) }
       : managed?.launcher ? { launcher: managed.launcher } : {};
     const launchedExecutable = recordedExecutable
-      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript, ...launcher } } : {};
+      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript, ...(recordedScript ? { script: recordedScript } : {}), ...launcher } } : {};
     let wrapperPrefix = "";
     if (!managed && binding.claudeExecutable && binding.launchWrapper?.length) {
       if (!this.seatLaunchEnvironment) return { ok: false, error: "launch_wrapper support unavailable; no agent started." };
@@ -710,7 +713,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // it timed out while the fork ran.
       launches.set(binding.nodeId, {
         binding, token: forkSessionId, inPlace: opts.inPlace === true, shellInvocation,
-        executable: recordedExecutable, scriptLaunch: recordedIsScript,
+        executable: recordedExecutable, scriptLaunch: recordedIsScript, selectedScript: recordedScript,
       });
       // As with a fresh launch, nothing is read back from Claude's session files: a same-name
       // file can belong to an earlier occupant or another seat sharing the config directory.
@@ -765,7 +768,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
       inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
-      scriptLaunch: recordedIsScript, selectedScript: managed?.selectedScript ?? binding.claudeScript };
+      scriptLaunch: recordedIsScript, selectedScript: recordedScript };
     launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
       // A launch sent through sendShellCommand (managed, or classic with the seat's launch environment) went as a staged

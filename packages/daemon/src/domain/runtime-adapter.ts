@@ -187,7 +187,9 @@ export type HarnessLaunchResult = {
      *  handover recovery, #2985). */
     /** `launcher`: the installation's launcher the launch went through (#3766), when it differs from `path`, the file it
      *  selected (a managed launch runs the file its PATH's `claude` resolved to). */
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    /** `script`: a Node-run Claude's script (Windows npm's cli.js), when `path` is the Node that runs it. Node is the
+     *  process a proof finds; the script is Claude's file. */
+    launchedExecutable?: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
     /** A classic launch with no pinned executable: the file its pane shell wrote what its `claude` lookup found to
      *  (`claudeLookupFile`), for the launch's record. */
     classicLookupFile?: string;

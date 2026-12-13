@@ -4120,7 +4120,7 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
   afterEach(() => { db.close(); nodeFs.rmSync(root, { recursive: true, force: true }); });
 
   async function launch(opts: { rows: Array<Record<string, unknown>>; argv?: string[]; env?: Record<string, string>;
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    launchedExecutable?: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
     version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string };
     /** Runs while `--version` reads its file: an update landing then. */
     duringRead?: (file: string) => void }) {
@@ -4188,6 +4188,25 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
       launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } });
     expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  });
+
+  // A Windows npm Claude runs as Node with the package's cli.js. The launch is observed as Node running that script, and
+  // its record names cli.js as Claude's file. Node's version is never read as Claude's: cli.js can't run on its own
+  // there, so its version stays unknown.
+  it("managed, a Windows npm Claude (Node running cli.js): observed by its script; the record names cli.js, never Node's version", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const node = nodePath.join(root, "nodejs", "node.exe"), cli = nodePath.join(root, "npm", "claude-code", "cli.js");
+    const launcher = nodePath.join(root, "npm", "claude.cmd");
+    for (const file of [node, cli, launcher]) { nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true }); nodeFs.writeFileSync(file, ""); }
+    const row = (script: string) => [{ pid: 4242, ppid: 1, platform: "win32", executableName: "node.exe", executablePath: node,
+      command: `"${node}" "${script}" --session-id 00000000-0000-4000-8000-000000000001 --name seat`, startedAt: STARTED }];
+    const launchedExecutable = { path: node, isScript: false, script: cli, launcher };
+    const { record, versionsRead } = await launch({ rows: row(cli), version: null, launchedExecutable });
+    expect(record).toMatchObject({ pid: 4242, launcher, executable: cli, version: null });
+    expect(versionsRead).toEqual([cli]);
+    // Node running another script isn't this launch's Claude: nothing is recorded.
+    db.close();
+    expect((await launch({ rows: row(nodePath.join(root, "helper.js")), version: null, launchedExecutable })).record).toBeNull();
   });
 
   // dev-review's slice 03 must-fix: only the file Claude runs is known, so no launcher is recorded (a restart then reports

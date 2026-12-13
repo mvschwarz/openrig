@@ -432,12 +432,12 @@ export class StartupOrchestrator {
    *  fork) come through here; a handover's successor and a legacy node's restore don't yet. Unobserved, nothing is
    *  recorded, and the version stays unknown. */
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
-    launched: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
+    launched: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
     pinned: ClaudeLaunchedProcess | undefined, freshToken?: string, lookupFile?: string): Promise<void> {
     try {
       if (!target) return;
       const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
-        ...(launched ? { selectedExecutable: launched.path, scriptLaunch: launched.isScript } : {}) };
+        ...(launched ? { selectedExecutable: launched.path, scriptLaunch: launched.isScript, ...(launched.script ? { selectedScript: launched.script } : {}) } : {}) };
       const observed = pinned ? await observeClaudePaneRuntime(observation) : await verifyClaudePaneRuntime(observation);
       if (!observed?.process.startedAt) return;
       if (pinned && (observed.process.pid !== pinned.pid || observed.process.startedAt !== pinned.startedAt)) return;
@@ -468,11 +468,12 @@ export class StartupOrchestrator {
         paneShell = lookedUp.kind;
       } else if (launched) {
         // A launch that names only its executable (a kept pane's resolved file) names no launcher: never take the file for one.
+        // A Node-run Claude's file is its script: Node is only the process that runs it, and Node's version isn't Claude's.
+        executable = launched.script ?? launched.path;
         launcher = launched.launcher && !isVersionFile(launched.launcher) ? launched.launcher : null;
         how = launcher ? launched.launcherHow ?? "the launch's `claude`, found on its PATH"
-          : `the launch named only the file it runs (${launched.path}), not the installation's launcher`;
+          : `the launch named only the file it runs (${executable}), not the installation's launcher`;
         reconstructed = !!launcher && launched.launcherReconstructed === true;
-        executable = launched.path;
       } else {
         const launch = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null);
         // No executable named: the classic launch typed a bare `claude` into the pane's shell.

@@ -192,6 +192,44 @@ it.each([
   else expect(ready).toMatchObject({ ready: false, code: "awaiting_runtime" });
 });
 
+// A Windows npm Claude runs as Node with the package's cli.js. A managed in-place launch that selected that pair (a reused
+// start path) is ready only once its current-launch proof finds Node running that script, on a fork as on a fresh launch,
+// and its result names both, so the launch's record can observe it and name Claude's file.
+it.each(["fresh", "fork"] as const)("a managed in-place %s launch of a Windows npm Claude is proved as Node running its cli.js", async kind => {
+  const node = "C:\\Program Files\\nodejs\\node.exe";
+  const cli = "C:\\Users\\person\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js";
+  const token = "11111111-2222-4333-8444-555555555555";
+  const pane = { pid: 100, ppid: 1, platform: "win32" as const, executableName: "pwsh.exe", executablePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    command: "pwsh.exe", startedAt: "2026-01-01T00:00:00.000Z" };
+  const claude = (script: string) => ({ pid: 200, ppid: 100, platform: "win32" as const, executableName: "node.exe", executablePath: node,
+    command: `"${node}" "${script}" --permission-mode acceptEdits${kind === "fork" ? " --resume parent --fork-session" : ""} --session-id ${token} --name seat`,
+    startedAt: "2026-01-01T00:00:01.000Z" });
+  let rows = [pane, claude(cli)];
+  const tmux = { ...mockTmux(), sendShellCommand: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+  tmux.getPaneCommand = vi.fn(async () => "node");
+  // The pane's history, and the in-place launch's own current frame, which in-place readiness reads.
+  tmux.capturePaneContent = vi.fn(async () => "Claude Code v2.1.330\n─────────\n❯ predecessor finished turn\n─────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+  (tmux as unknown as { capturePaneScreen: () => Promise<string> }).capturePaneScreen =
+    vi.fn(async () => "Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+  tmux.listPanes = vi.fn(async () => [{ id: "%1" }]) as unknown as TmuxAdapter["listPanes"];
+  tmux.getPanePid = vi.fn(async () => 100);
+  const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, listProcesses: async () => rows as never, sessionIdFactory: () => token,
+    claudeManagedLaunch: { prepare: async () => ({ command: () => "claude", assertCurrent: () => {}, configDir: "/fixture",
+      executable: node, executableIsScript: false, selectedScript: cli }) } as never });
+  const binding = { ...makeBinding(), tmuxPane: "%1", permissionMode: "acceptEdits" };
+  const launch = { name: "seat", inPlace: true, ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) };
+  const result = await adapter.launchHarness(binding, launch);
+  expect(result).toMatchObject({ ok: true, resumeToken: token });
+  const ready = await adapter.checkReady(binding);
+  expect(ready, JSON.stringify(ready)).toMatchObject({ ready: true });
+  expect(result).toMatchObject({ launchedExecutable: { path: node, isScript: false, script: cli } });
+  // Node running another script, with the same conversation, isn't this launch's Claude.
+  rows = [pane, claude("C:\\work\\tools\\helper.js")];
+  await adapter.launchHarness(binding, launch);
+  const other = await adapter.checkReady(binding);
+  expect(other, JSON.stringify(other)).toMatchObject({ ready: false });
+});
+
 it("reduces enumerations for a sequential poll of Claude idle shells", async () => {
   const rows = Array.from({ length: 90 }, (_, i) => ({
     pid: 1000 + i, ppid: 1, pgid: 1000 + i, tpgid: 1000 + i,

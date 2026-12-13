@@ -94,7 +94,7 @@ async function describeLineageFailure(input: {
     // looks like an empty table (and a missing pane pid like no process), so neither may be reported as an absence.
     const pid = await input.tmux.getPanePid(input.target);
     const executable = input.launchedExecutable;
-    const nativeOptions = { selectedExecutable: executable?.path, scriptLaunch: executable?.isScript };
+    const nativeOptions = { selectedExecutable: executable?.path, scriptLaunch: executable?.isScript, selectedScript: executable?.script };
     const rows = pid ? await Promise.resolve((input.listProcesses ?? (() => listNativeProcesses({
       frozenExecutable: executable?.path, claudeLaunchPaths: executable?.isScript === true })))()).catch((): NativeProcessRow[] => []) : [];
     if (!pid || !rows.some((row) => row.pid === pid)) return "The pane's process could not be found in the process listing (the listing may have failed), so the runtime could not be verified";
@@ -348,7 +348,8 @@ export async function rebindAndVerifyPaneIdentity(input: {
     // wrappers and version labels may use runtime occupancy; this never proves resume continuity.
     runtimeMatch = "match";
     const observation = { target: pane.id, tmux: observationTmux, listProcesses,
-      selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript };
+      selectedExecutable: input.launchedExecutable?.path, scriptLaunch: input.launchedExecutable?.isScript,
+      selectedScript: input.launchedExecutable?.script };
     const native = expectedResumeToken !== null
       ? await verifyObservedNative(() => observeClaudePaneProcess({ ...observation, expectedToken: expectedResumeToken,
         rotation: input.requireExactResumeLineage ? input.resumeRotation ?? null : storedRotation(input.db, input.nodeId, expectedResumeToken) }))
