@@ -114,9 +114,10 @@ describe.runIf(process.platform === "win32")("native Windows omp-tui launch", ()
   }, 2 * shellTimeoutMs + fixtureOverheadMs);
 
   it("reports an OMP that exits before ready once psmux shows the PowerShell pane again", async () => {
-    const { cwd, session, launcher } = fixture(true);
+    const { cwd, session, launcher, read } = fixture(true);
     const outcome = await launcher.launch({ sessionName: session, cwd, launchPosture: "floor", nodeId: "node-1" });
     expect(outcome).toMatchObject({ ok: false, reason: "exited" });
+    expect(read().node.toLowerCase()).toBe(fs.realpathSync.native(process.execPath).toLowerCase());
   }, shellTimeoutMs + fixtureOverheadMs);
 
   // The real Windows process table. Under psmux the pane's own shell is already a process under the pane's process, so
