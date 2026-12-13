@@ -255,7 +255,10 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const stranded = enforcer.getStrandedCompaction(session);
     const owedRestore = enforcer.getOwedRestore(session);
     const preparationNotice = enforcer.getPreparationNotice(session);
+    // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
+    const liveConversationDelay = enforcer.getLiveConversationDelay(session);
     return c.json({ ok: true, session, state: enforcer.getManualCompactionState(session), preparation,
+      ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),

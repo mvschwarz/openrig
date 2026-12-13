@@ -5,6 +5,7 @@ import { TerminalPolicyRefusal } from "./terminal-policy.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport, type SendResult } from "./session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "./user-settings/settings-store.js";
+import type { ConversationActivity } from "./live-conversation-signal.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
 import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet-retention.js";
 import * as fs from "node:fs";
@@ -100,6 +101,10 @@ export const LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT = 2 * 60 * 60_000;
 export const LIVE_CONVERSATION_RECENT_MS_DEFAULT = 5 * 60_000;
 /** The largest `live_conversation_max_delay_minutes` the enforcer applies; 0 (the default) is off. */
 export const LIVE_CONVERSATION_MAX_DELAY_MINUTES_MAX = 60;
+/** #4839: where the daemon keeps, per seat, when a new automatic preparation first became due while the delay is on, so a
+ *  restart doesn't start that clock again. It sits in the seat's compaction preparation folder in the instance home, beside
+ *  the attempts' folders: no attempt (and so no COMPACTION-STATE.json) exists while a preparation is delayed. */
+export const LIVE_CONVERSATION_DUE_FILE = "LIVE-CONVERSATION-DUE.json";
 
 /** A delay the enforcer applies: an integer in [1, 60] minutes. 0 and anything out of contract read as off. */
 export function liveConversationMaxDelayMs(value: unknown): number | null {
@@ -802,6 +807,41 @@ interface CompactionRecord {
   updatedAt: number;
 }
 
+/** #4839: one live-conversation episode: when a new automatic preparation first became due for this occupant, and the
+ *  delay's last decision. */
+interface LiveConversationEpisode {
+  dueSince: number;
+  occupantGeneration: string;
+  decision?: { reason: "live_conversation_delayed" | "live_conversation_delay_expired"; deadlineAt: number; activity: ConversationActivity | null };
+  /** False until LIVE_CONVERSATION_DUE_FILE holds this episode as it is now. */
+  saved: boolean;
+}
+const LIVE_CONVERSATION_REASONS = new Set(["live_conversation_delayed", "live_conversation_delay_expired"]);
+const LIVE_CONVERSATION_ROUTES = new Set(["outbox_delivery", "written_send"]);
+function sameDecision(a: LiveConversationEpisode["decision"], b: LiveConversationEpisode["decision"]): boolean {
+  if (!a || !b) return a === b;
+  return a.reason === b.reason && a.deadlineAt === b.deadlineAt && a.activity?.at === b.activity?.at
+    && a.activity?.sender === b.activity?.sender && a.activity?.route === b.activity?.route;
+}
+/** A recorded decision only in the shape this daemon writes; anything else is read as none. */
+function readLiveConversationDecision(value: unknown): LiveConversationEpisode["decision"] {
+  const d = value as { reason?: unknown; deadlineAt?: unknown; activity?: { at?: unknown; sender?: unknown; route?: unknown } | null } | null;
+  if (!d || typeof d.reason !== "string" || !LIVE_CONVERSATION_REASONS.has(d.reason) || typeof d.deadlineAt !== "number") return undefined;
+  const a = d.activity;
+  const activity = a && typeof a.at === "number" && typeof a.sender === "string" && typeof a.route === "string" && LIVE_CONVERSATION_ROUTES.has(a.route)
+    ? { at: a.at, sender: a.sender, route: a.route as ConversationActivity["route"] } : null;
+  if (a && !activity) return undefined;
+  return { reason: d.reason as "live_conversation_delayed" | "live_conversation_delay_expired", deadlineAt: d.deadlineAt, activity };
+}
+/** #4839: what `rig compact --state` shows of the delay. Times are ISO strings. */
+export interface LiveConversationDelayState {
+  reason: "live_conversation_delayed" | "live_conversation_delay_expired";
+  occupantGeneration: string;
+  dueSince: string;
+  deadlineAt: string;
+  activity: { route: ConversationActivity["route"]; sender: string; at: string } | null;
+}
+
 /** What an automatic attempt returns while it is held, its map complete, until a window opens (#2682). */
 const PREPARED_AWAITING_WINDOW = "prepared_awaiting_window";
 /** Refusals of the /compact before any input that hold a completed map instead of stopping it: a draft in the box (in
@@ -898,10 +938,12 @@ export class ClaudeCompactionEnforcer {
   private readonly compactSignalWaitMs: number;
   private readonly lateCompactSignalWatchMs: number;
   private readonly lastInputBox = new Map<string, string>();
-  /** #4839: when a new automatic preparation first became due for the seat, while the live-conversation delay is on. Set
-   *  once per episode (a message never moves it); a sample below the threshold, a /compact sent or a new occupant ends it. */
-  private readonly preparationDueSince = new Map<string, number>();
-  private readonly lastConversationMessageAt?: (sessionName: string, sinceMs: number) => number | null;
+  /** #4839: when a new automatic preparation first became due for the seat's occupant, while the live-conversation delay
+   *  is on, and what the delay last decided. Set once per episode (a message never moves it) and kept in
+   *  LIVE_CONVERSATION_DUE_FILE across restarts; a sample below the threshold, the policy off, a /compact sent or a new
+   *  occupant ends it. */
+  private readonly liveConversation = new Map<string, LiveConversationEpisode>();
+  private readonly lastConversationMessageAt?: (sessionName: string, sinceMs: number, occupantGeneration: string | null) => ConversationActivity | null;
   private readonly liveConversationRecentMs: number;
   private readonly restartRecoveryWindowMs: number;
   private readonly daemonInstance: string;
@@ -957,9 +999,10 @@ export class ClaudeCompactionEnforcer {
       compactSignalSince?: CompactSignalSince;
       compactSignalWaitMs?: number;
       lateCompactSignalWatchMs?: number;
-      /** #4839: when a person or the operator agent last sent the seat a message at or after `sinceMs` (epoch ms), or
-       *  null. Read only while `live_conversation_max_delay_minutes` is on; without it nothing is delayed. */
-      lastConversationMessageAt?: (sessionName: string, sinceMs: number) => number | null;
+      /** #4839: the latest message from a person or the operator agent that reached the seat's current occupant at or
+       *  after `sinceMs` (epoch ms), or null. Read only while `live_conversation_max_delay_minutes` is on; without it
+       *  nothing is delayed. */
+      lastConversationMessageAt?: (sessionName: string, sinceMs: number, occupantGeneration: string | null) => ConversationActivity | null;
       liveConversationRecentMs?: number;
       onPostRestoreComplete?: (receipt: {
         sessionName: string;
@@ -1704,7 +1747,7 @@ export class ClaudeCompactionEnforcer {
     const identityHeld = armed ? this.conversationIdentityHeld(input) : false;
     if (input.usedPercentage < policy.thresholdPercent) {
       this.triggeredAboveThreshold.delete(input.sessionName);
-      this.preparationDueSince.delete(input.sessionName);
+      this.endLiveConversationEpisode(input.sessionName);
       const preparation = this.pendingPreCompactPrep.get(input.sessionName);
       if (preparation?.status === "compact-sent") this.pendingPreCompactPrep.delete(input.sessionName);
       // A usage dip is not cancellation: retain an unfinished attempt and its
@@ -1755,7 +1798,7 @@ export class ClaudeCompactionEnforcer {
     // No new automatic compaction while disabled. An already-owed stage above uses
     // drainPendingStage's existing operator-initiated manual exemption.
     if (!policy.enabled) {
-      this.preparationDueSince.delete(input.sessionName);
+      this.endLiveConversationEpisode(input.sessionName);
       return { triggered: false, reason: "disabled" };
     }
 
@@ -1826,24 +1869,113 @@ export class ClaudeCompactionEnforcer {
     return { triggered: true };
   }
 
-  /** #4839 (opt-in): hold a new automatic preparation while a person or the operator agent wrote to the seat within the
-   *  recent window, until the fixed maximum delay from when it first became due. Off, unread or expired: null, and the
-   *  preparation and its input checks go ahead as always. Only a new automatic preparation comes here: manual compaction,
-   *  an attempt under way and owed restore steps never do. */
+  /** #4839 (opt-in): hold a new automatic preparation while a person or the operator agent wrote to the seat's current
+   *  occupant within the recent window, until the fixed maximum delay from when it first became due. Off, unread or
+   *  expired: null, and the preparation and its input checks go ahead as always. Only a new automatic preparation comes
+   *  here: manual compaction, an attempt under way and owed restore steps never do. */
   private liveConversationDelay(session: string, policy: ClaudeCompactionPolicy): EnforcerOutcome | null {
     const maxDelayMs = liveConversationMaxDelayMs(policy.liveConversationMaxDelayMinutes);
     if (maxDelayMs === null || !this.lastConversationMessageAt) {
-      this.preparationDueSince.delete(session);
+      this.endLiveConversationEpisode(session);
       return null;
     }
+    // An occupant that can't be read is unknown, not another one: nothing is read for it, and its episode is kept.
+    const occupantGeneration = this.liveConversationOccupant(session);
+    if (occupantGeneration === null) return null;
     const now = this.now();
-    const dueSince = this.preparationDueSince.get(session) ?? now;
-    this.preparationDueSince.set(session, dueSince);
-    if (now - dueSince >= maxDelayMs) return null;
-    let lastMessageAt: number | null;
-    try { lastMessageAt = this.lastConversationMessageAt(session, now - this.liveConversationRecentMs); } catch { return null; }
-    if (lastMessageAt === null || !Number.isFinite(lastMessageAt) || now - lastMessageAt >= this.liveConversationRecentMs) return null;
-    return { triggered: false, reason: "live_conversation_delayed" };
+    let episode = this.liveConversation.get(session);
+    // A new occupant at the seat begins its own episode; its predecessor's clock is not its own.
+    if (!episode || episode.occupantGeneration !== occupantGeneration) {
+      episode = { dueSince: now, occupantGeneration, saved: false };
+      this.liveConversation.set(session, episode);
+    }
+    const deadlineAt = episode.dueSince + maxDelayMs;
+    let activity: ConversationActivity | null;
+    try { activity = this.lastConversationMessageAt(session, now - this.liveConversationRecentMs, occupantGeneration); } catch { activity = null; }
+    if (activity !== null && (!Number.isFinite(activity.at) || now - activity.at >= this.liveConversationRecentMs)) activity = null;
+    // A message this episode was held for counts until it is no longer recent, even when the reader no longer hears it or
+    // hears only an older one: a written send is heard in memory only, and a restarted daemon doesn't know the sends before it.
+    const kept = episode.decision?.activity;
+    if (kept && now - kept.at < this.liveConversationRecentMs && (activity === null || kept.at > activity.at)) activity = kept;
+    let held: EnforcerOutcome | null = null;
+    let decision: LiveConversationEpisode["decision"];
+    if (now >= deadlineAt) {
+      // Expired only for a seat with a qualifying message, now or when it was last held; a quiet seat just goes ahead.
+      const shown = activity ?? episode.decision?.activity ?? null;
+      decision = shown ? { reason: "live_conversation_delay_expired", deadlineAt, activity: shown } : undefined;
+    } else if (activity !== null) {
+      decision = { reason: "live_conversation_delayed", deadlineAt, activity };
+      held = { triggered: false, reason: "live_conversation_delayed" };
+    }
+    if (!sameDecision(episode.decision, decision)) {
+      episode.decision = decision;
+      episode.saved = false;
+    }
+    if (!episode.saved) episode.saved = this.writeLiveConversationDue(session, episode);
+    return held;
+  }
+
+  /** #4839: why a new automatic preparation is waiting for the seat and until when, or that its maximum delay expired, with
+   *  the qualifying message (its route, sender and time) and the deadline counted from when compaction first became due.
+   *  Null when the delay holds nothing for the seat's current occupant. */
+  getLiveConversationDelay(session: string): LiveConversationDelayState | null {
+    const episode = this.liveConversation.get(session);
+    if (!episode?.decision) return null;
+    const live = this.liveConversationOccupant(session);
+    if (live !== null && live !== episode.occupantGeneration) return null;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const { reason, deadlineAt, activity } = episode.decision;
+    return { reason, occupantGeneration: episode.occupantGeneration, dueSince: iso(episode.dueSince), deadlineAt: iso(deadlineAt),
+      activity: activity ? { route: activity.route, sender: activity.sender, at: iso(activity.at) } : null };
+  }
+
+  /** The occupant the delay reads for; one that can't be read is unknown, and nothing is read for it. */
+  private liveConversationOccupant(session: string): string | null {
+    try { return this.liveGeneration(session); } catch { return null; }
+  }
+
+  private liveConversationDueFile(session: string): string {
+    return path.join(this.openrigHome, "compaction", "preparation", sanitizeSessionKey(session), LIVE_CONVERSATION_DUE_FILE);
+  }
+
+  /** Written as the attempt records are (a temporary file renamed over it), when an episode begins and when its decision
+   *  changes. False when it couldn't be written: the next poll tries again. */
+  private writeLiveConversationDue(session: string, episode: LiveConversationEpisode): boolean {
+    const file = this.liveConversationDueFile(session);
+    const temporary = `${file}.${process.pid}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(temporary, `${JSON.stringify({ session, occupantGeneration: episode.occupantGeneration, dueSince: episode.dueSince,
+        decision: episode.decision ?? null, daemon: this.daemonInstance })}\n`, { mode: 0o600 });
+      fs.renameSync(temporary, file);
+      return true;
+    } catch {
+      try { fs.rmSync(temporary, { force: true }); } catch { /* nothing to clean */ }
+      return false;
+    }
+  }
+
+  /** The end of an episode by the existing rules: the next time a preparation becomes due counts from then. */
+  private endLiveConversationEpisode(session: string): void {
+    if (!this.liveConversation.delete(session)) return;
+    try { fs.rmSync(this.liveConversationDueFile(session), { force: true }); } catch { /* an earlier time only shortens a later delay */ }
+  }
+
+  /** After a restart, the seat's episode as the earlier daemon recorded it. It is the recorded occupant's: the next poll
+   *  begins a new episode when another occupant holds the seat, and the episode's end removes the file as before. */
+  private recoverLiveConversationDue(session: string): void {
+    const file = this.liveConversationDueFile(session);
+    let recorded: { session?: unknown; occupantGeneration?: unknown; dueSince?: unknown; decision?: unknown };
+    try { recorded = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return; }
+    // A file another seat's name maps to is that seat's, and stays.
+    if (recorded?.session !== session) return;
+    const { occupantGeneration, dueSince } = recorded;
+    if (typeof occupantGeneration === "string" && typeof dueSince === "number" && Number.isFinite(dueSince) && dueSince <= this.now()) {
+      this.liveConversation.set(session, { dueSince, occupantGeneration, saved: true, decision: readLiveConversationDecision(recorded.decision) });
+    } else {
+      // Not in the shape this daemon writes: it can't hold the seat.
+      try { fs.rmSync(file, { force: true }); } catch { /* ignored either way */ }
+    }
   }
 
   /**
@@ -2451,7 +2583,7 @@ export class ClaudeCompactionEnforcer {
     else this.restoreCarry.delete(sessionName);
     this.lastAutoCompactAt.set(sessionName, this.now());
     this.triggeredAboveThreshold.add(sessionName);
-    this.preparationDueSince.delete(sessionName);
+    this.endLiveConversationEpisode(sessionName);
     this.lastEnded.delete(sessionName);
     this.pendingPostCompactRestore.set(sessionName, "turn_boundary");
     this.pendingStageGeneration.set(sessionName, attempt.occupantGeneration);
@@ -2592,6 +2724,7 @@ export class ClaudeCompactionEnforcer {
     const session = input.sessionName;
     if (input.runtime !== "claude-code" || this.recovered.has(session)) return;
     this.recovered.add(session);
+    if (!this.liveConversation.has(session)) this.recoverLiveConversationDue(session);
     if (this.pendingPreCompactPrep.has(session) || this.pendingPostCompactRestore.has(session)) return;
     const key = sanitizeSessionKey(session);
     // The places beginPreparation puts an attempt: an explicit root, the seat's workspace, or the instance home.
@@ -2922,7 +3055,7 @@ export class ClaudeCompactionEnforcer {
     this.lastAutoCompactAt.delete(sessionName);
     this.postCompactRestoreCooldownUntil.delete(sessionName);
     this.triggeredAboveThreshold.delete(sessionName);
-    this.preparationDueSince.delete(sessionName);
+    this.endLiveConversationEpisode(sessionName);
     this.pendingPreCompactPrep.delete(sessionName);
     this.pendingPostCompactRestore.delete(sessionName);
     this.awaitingCompactSignal.delete(sessionName);
