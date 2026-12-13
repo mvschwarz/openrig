@@ -216,7 +216,7 @@ export const PI_ENV_BASELINE_VARS = [
   ...SEAT_PROXY_CA_ENV_VARS,
 ] as const;
 
-const WINDOWS_PROCESS_ENV_VARS = ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"] as const;
+export const WINDOWS_PROCESS_ENV_VARS = ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"] as const;
 
 const PI_FIXED_ENV_KEYS: ReadonlySet<string> = new Set([
   "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR",
