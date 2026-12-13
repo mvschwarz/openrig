@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import { composeView } from "../src/domain/terminal/view-composer.js";
 import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -29,10 +29,21 @@ const stopSeatsServer = async (seats: (args: string[]) => Promise<string>) => {
     }
   }, "Timed out waiting for the old tmux server to exit");
 };
+const diag = async (label: string, read: () => Promise<string>) => {
+  try { console.log(label, await read()); }
+  catch (diagnosticError) { console.log(label, "unavailable:", diagnosticError); }
+};
+// macOS refuses a new pty (ENXIO) at its pty limit or when its allocator is raced; the kernel logs which.
+const kernelPtyRefusals = async () => (await exec("/usr/bin/log", ["show", "--last", "10m", "--style", "compact",
+  "--predicate", 'processID == 0 AND eventMessage CONTAINS "ptmx_get_ioctl"'], { timeout: 60_000 })).stdout.trim();
+// A failure-time read that can take tens of seconds (that kernel log) runs after the test, with its own budget, so it
+// can't hold the test past its deadline: the test's own failure is always the one reported.
+const afterFailure: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const read of afterFailure.splice(0)) await read(); }, 75_000);
 async function fixture(run: (f: {
   socket: string; seats: (args: string[]) => Promise<string>;
   viewer: (args: string[]) => Promise<string>; adapter: TmuxAdapter;
-}) => Promise<void>) {
+}) => Promise<void>, options: { kernelLog?: () => Promise<string> } = {}) {
   const root = mkdtempSync(join(tmpdir(), "tile-follow-")), socket = join(root, "seats");
   const env = { ...process.env, TERM: "xterm-256color" };
   delete env.TMUX; delete env.TMUX_TMPDIR;
@@ -53,18 +64,13 @@ async function fixture(run: (f: {
     await viewer(["set-option", "-g", "-w", "remain-on-exit", "on"]);
     try { await run({ socket, seats, viewer, adapter }); }
     catch (error) {
-      const diag = async (label: string, read: () => Promise<string>) => {
-        try { console.log(label, await read()); }
-        catch (diagnosticError) { console.log(label, "unavailable:", diagnosticError); }
-      };
       await diag("TILE_DIAG seats", () => seats(["list-sessions", "-F", "#{pid} #{session_id} #{session_name} #{session_attached}"]));
-      // macOS refuses a new pty (ENXIO) at its pty limit or when its allocator is raced; the kernel logs which.
       if (process.platform === "darwin") {
         await diag("TILE_DIAG ptys in use", async () => String(readdirSync("/dev").filter(name => /^ttys\d{3}$/.test(name)).length));
         await diag("TILE_DIAG pty limit", async () => (await exec("sysctl", ["-n", "kern.tty.ptmx_max"])).stdout.trim());
-        await diag("TILE_DIAG kernel pty refusals", async () => (await exec("/usr/bin/log", ["show", "--last", "10m", "--style", "compact",
-          "--predicate", 'processID == 0 AND eventMessage CONTAINS "ptmx_get_ioctl"'], { timeout: 60_000 })).stdout.trim());
       }
+      const kernelLog = options.kernelLog ?? (process.platform === "darwin" ? kernelPtyRefusals : undefined);
+      if (kernelLog) afterFailure.push(() => diag("TILE_DIAG kernel pty refusals", kernelLog));
       let panes = "";
       await diag("TILE_DIAG panes", async () => { panes = await viewer(["list-panes", "-t", "=view:", "-F", "#{pane_id}"]); return panes; });
       for (const pane of panes.split("\n").filter(Boolean)) await diag(`TILE_DIAG pane ${pane}`, () => viewer(["capture-pane", "-p", "-S", "-100", "-t", pane]));
@@ -118,6 +124,17 @@ it.skipIf(process.platform === "win32")("keeps all four terminal tiles on their 
     expect(await viewer(["display-message", "-p", "-t", panes[1]!, "#{pane_dead}"])).toBe("0");
   });
 });
+
+// A failure-time read slower than the test's deadline (a stand-in for macOS's kernel log) doesn't replace the test's own
+// failure: the assertion is reported at once, and the read runs after the test.
+it.skipIf(process.platform === "win32")("reports a failing assertion at once and leaves a slow failure-time read for after the test", async () => {
+  let read = false;
+  const slow = () => new Promise<string>(resolve => setTimeout(() => { read = true; resolve("stand-in kernel lines"); }, 6_000));
+  await expect(fixture(async () => { expect("observed").toBe("expected"); }, { kernelLog: slow }))
+    .rejects.toThrow("expected 'observed' to be 'expected'");
+  expect(read).toBe(false);
+  expect(afterFailure).toHaveLength(1);
+}, 4_000);
 
 it.skipIf(process.platform === "win32").each(["identity", "removed", "unmanaged", "removed-marker"])("ends the tile on %s without viewing a sibling", async mode => {
   await fixture(async ({ socket, seats, viewer, adapter }) => {

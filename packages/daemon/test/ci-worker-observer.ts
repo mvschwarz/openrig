@@ -81,7 +81,8 @@ export default class CiWorkerObserver implements Reporter {
       try { if (os.platform() === "darwin") ptyLimit = Number(execFileSync("sysctl", ["-n", "kern.tty.ptmx_max"], { encoding: "utf8", timeout: 5000 }).trim()); }
       catch { /* observation only */ }
       log("observed", { files: this.spans.length, peakFilesHeldAtOnce: peak, secondsAtFilesHeld: rounded,
-        // Sampled as each file starts and ends: a peak far below the limit rules out running out of ptys.
+        // Ptys in use this run, read only as each file starts and ends: the highest count seen at those moments, against
+        // the limit. A brief rise between two readings isn't in it, and it says nothing about earlier runs.
         ptys: { atStart: this.ptys.start, peakSampled: this.ptys.peak, atEnd: ptysInUse(), limit: ptyLimit } });
     } catch (error) {
       log("observed-unavailable", { error: String(error).slice(0, 160) });
