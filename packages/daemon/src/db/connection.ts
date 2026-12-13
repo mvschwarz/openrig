@@ -1,4 +1,6 @@
 import Database from "better-sqlite3";
+import fs from "node:fs";
+import { dirname } from "node:path";
 import { withSqliteTiming } from "./sqlite-timing.js";
 import { withStatementCache } from "./statement-cache.js";
 
@@ -34,6 +36,13 @@ export const DAEMON_SQLITE_MMAP_BYTES = 2 * 1024 * 1024 * 1024;
  * Defaults to in-memory for tests. Pass a file path for persistence.
  */
 export function createDb(filePath?: string): Database.Database {
+  // Match the opener's trimmed filename; anonymous databases and file: names keep their existing handling.
+  try {
+    const filename = filePath?.trim();
+    if (filename && filename !== ":memory:" && !filename.startsWith("file:")) {
+      fs.mkdirSync(dirname(filename), { recursive: true });
+    }
+  } catch { /* Best-effort preparation: let the database open report any actual failure as before. */ }
   const db = new Database(filePath ?? ":memory:");
 
   db.pragma("journal_mode = WAL");
