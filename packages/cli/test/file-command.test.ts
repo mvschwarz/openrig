@@ -71,10 +71,10 @@ describe("rig file copy — rejection surfaces (spawn NEVER invoked)", () => {
     expect(process.exitCode).toBe(1);
 
     logs = [];
-    const { runs } = await runCopy(["--json", "./a.md", "vps-a:/srv/a b.md"]);
+    const { runs } = await runCopy(["--json", "./a.md", process.platform === "win32" ? "vps-a:/srv/a\nb.md" : "vps-a:/srv/a b.md"]);
     const payload2 = JSON.parse(logs[0]!) as Record<string, unknown>;
     expect(payload2["code"]).toBe("denied_path");
-    expect(String(payload2["error"])).toContain("a space");
+    expect(String(payload2["error"])).toContain(process.platform === "win32" ? "control characters" : "a space");
     expect(runs).toHaveLength(0);
   });
 
@@ -86,6 +86,18 @@ describe("rig file copy — rejection surfaces (spawn NEVER invoked)", () => {
 });
 
 describe("rig file copy — success + dry-run rendering", () => {
+  it.runIf(process.platform === "win32")("reports SFTP argv for a Windows remote dry-run", async () => {
+    await runCopy(["--json", "--dry-run", "./a.md", "vps-a:/C:/work/a b.md"],
+      async () => okResult({ transport: "sftp", filesTransferred: 1 }));
+    expect(JSON.parse(logs[0]!)).toMatchObject({
+      ok: true,
+      dryRun: true,
+      transport: "sftp",
+      rsyncArgv: null,
+      sshArgv: ["-o", "ConnectTimeout=10", "-l", "openrig", "-s", "--", "vps-a.tail.net", "sftp"],
+    });
+  });
+
   it("success prints src → dst + bytes", async () => {
     await runCopy(["./a.md", "vps-a:/srv/briefs/a.md"]);
     expect(logs.join("\n")).toMatch(/Copied .*a\.md → vps-a:\/srv\/briefs\/a\.md \(128 bytes\)/);
