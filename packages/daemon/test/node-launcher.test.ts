@@ -219,11 +219,8 @@ describe("NodeLauncher", () => {
     });
   });
 
-  it("passes the node's own logicalId and permissionPolicy to every launch - a dynamically rig-add/grow'd member is the same DB row as a statically-declared one, so a community-harness launcher gets both without scanning rig.yaml", async () => {
+  it("passes a dynamically added node's logicalId and permissionPolicy to its launch", async () => {
     const rig = rigRepo.createRig("r03");
-    // addNode is exactly the path rig add/rig grow uses to create a member on an already-running
-    // rig - there is no separate "static" vs "dynamic" node shape in the DB, which is the whole
-    // point: a launcher reading this env never needs to know which path created the node.
     rigRepo.addNode(rig.id, "investigator", {
       role: "worker",
       runtime: "kimchi-tui",
