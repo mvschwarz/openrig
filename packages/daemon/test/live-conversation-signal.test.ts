@@ -18,16 +18,23 @@ describe("createLastConversationMessageAt", () => {
   let bus: EventBus;
   let read: ReturnType<typeof createLastConversationMessageAt>;
   let n = 0;
+  let clock = T0 + 5 * 60_000;
 
-  const row = (sender: string, deliveredAtMs: number | null, destination = SEAT) => {
+  const row = (sender: string, deliveredAtMs: number | null, destination = SEAT, state?: string) => {
+    const id = `outbox-${++n}`;
     db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, ts_dispatched, delivery_state, delivered_at)
-      VALUES (?, ?, ?, 'hi', ?, ?, ?)`).run(`outbox-${++n}`, sender, destination, new Date(T0).toISOString(),
-      deliveredAtMs === null ? "pending" : "delivered", deliveredAtMs === null ? null : new Date(deliveredAtMs).toISOString());
+      VALUES (?, ?, ?, 'hi', ?, ?, ?)`).run(id, sender, destination, new Date(T0).toISOString(),
+      state ?? (deliveredAtMs === null ? "pending" : "delivered"), deliveredAtMs === null ? null : new Date(deliveredAtMs).toISOString());
+    return id;
   };
   const prompt = (atMs: number, sessionName = SEAT) => bus.emit({ type: "transport.prompt_observation", sessionName,
     source: "UserPromptSubmit", promptSha256: "typed", promptBytes: 3, observedAt: new Date(atMs).toISOString() } as RigEvent);
-  const wire = (atMs: number, sessionName = SEAT) => bus.emit({ type: "transport.delivery_evidence", sessionName,
-    wireSha256: "written", wireBytes: 3, writtenAt: new Date(atMs).toISOString() } as RigEvent);
+  const wire = (atMs: number | null, sessionName = SEAT, admitted: unknown = "none") => bus.emit({ type: "transport.delivery_evidence",
+    sessionName, admitted, wireSha256: "written", wireBytes: 3, writtenAt: atMs === null ? null : new Date(atMs).toISOString() } as RigEvent);
+  /** A send whose text reached the seat's input but whose rendering wasn't confirmed: the row stays indeterminate, with no
+   *  delivered_at, and the send's delivery evidence names it. Most pasted sends end this way. */
+  const uncertainSend = (sender: string, writtenAtMs: number | null, sessionName = SEAT) =>
+    wire(writtenAtMs, sessionName, { outboxIds: [row(sender, null, sessionName, "indeterminate")] });
   const reader = () => read;
 
   beforeEach(() => {
@@ -37,6 +44,7 @@ describe("createLastConversationMessageAt", () => {
     read = createLastConversationMessageAt(db, bus, {
       isPerson: (address) => address === "alice@external" || address === "human@host",
       operatorSession: () => "operator-agent@kernel",
+      now: () => clock,
     });
   });
   afterEach(() => db.close());
@@ -94,11 +102,12 @@ describe("createLastConversationMessageAt", () => {
     expect(reader()(SEAT, T0)).toBeNull();
   });
 
-  it("drops a seat with nothing heard in the last 15 minutes", () => {
+  it("drops a seat with nothing heard in the last 15 minutes, by the daemon's clock", () => {
     prompt(T0, "gone@rig");
     wire(T0, "gone@rig");
     prompt(T0 + 60_000);
     expect(read.seatsKept()).toBe(2);
+    clock = T0 + 15 * 60_000 + 1;
     prompt(T0 + 15 * 60_000 + 1);
     expect(read.seatsKept()).toBe(1);
     expect(reader()(SEAT, T0)).toBe(T0 + 15 * 60_000 + 1);
@@ -107,9 +116,50 @@ describe("createLastConversationMessageAt", () => {
   it("uses the configured operator session, read on each call", () => {
     row("my-operator@ops", T0 + 1_000);
     let operator: string | null = null;
-    const readAs = createLastConversationMessageAt(db, bus, { isPerson: () => false, operatorSession: () => operator });
+    const readAs = createLastConversationMessageAt(db, bus, { isPerson: () => false, operatorSession: () => operator, now: () => clock });
     expect(readAs(SEAT, T0)).toBeNull();
     operator = "my-operator@ops";
     expect(readAs(SEAT, T0)).toBe(T0 + 1_000);
+  });
+
+  it("counts a person's send whose text was written but whose rendering wasn't confirmed (indeterminate)", () => {
+    uncertainSend("alice@external", T0 + 29_500);
+    prompt(T0 + 30_000);
+    expect(reader()(SEAT, T0)).toBe(T0 + 29_500);
+  });
+
+  it("counts the operator agent's indeterminate send, and not another agent's, a send never written or one before sinceMs", () => {
+    uncertainSend("peer@rig", T0 + 40_000);
+    uncertainSend("alice@external", null);
+    uncertainSend("alice@external", T0 - 1);
+    uncertainSend("alice@external", T0 + 50_000, "other@rig");
+    expect(reader()(SEAT, T0)).toBeNull();
+    uncertainSend("operator-agent@kernel", T0 + 45_000);
+    expect(reader()(SEAT, T0)).toBe(T0 + 45_000);
+  });
+
+  it("ignores delivery evidence whose admission is none or unknown", () => {
+    row("alice@external", null, SEAT, "indeterminate");
+    wire(T0 + 30_000, SEAT, "none");
+    wire(T0 + 31_000, SEAT, "unknown");
+    expect(reader()(SEAT, T0)).toBeNull();
+  });
+
+  it("takes a hook's observedAt ahead of the daemon's clock as the daemon's now, so it can't hold a seat or clear others", () => {
+    prompt(T0 + 60_000, "kept@rig");
+    clock = T0 + 2 * 60_000;
+    prompt(T0 + 60 * 60_000);
+    expect(read.seatsKept()).toBe(2);
+    expect(reader()(SEAT, T0)).toBe(T0 + 2 * 60_000);
+  });
+
+  it("keeps reading when the person check fails for one sender", () => {
+    const readSafe = createLastConversationMessageAt(db, bus, {
+      isPerson: (address) => { if (address === "broken@external") throw new Error("registry unreadable"); return address === "alice@external"; },
+      operatorSession: () => null, now: () => clock,
+    });
+    row("broken@external", T0 + 30_000);
+    row("alice@external", T0 + 10_000);
+    expect(readSafe(SEAT, T0)).toBe(T0 + 10_000);
   });
 });
