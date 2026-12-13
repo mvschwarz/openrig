@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { chmod, lstat, lutimes, stat, mkdir, open, readdir, readlink, rename, rmdir, symlink, unlink, utimes } from "node:fs/promises";
+import { chmod, lstat, lutimes, stat, mkdir, open, readdir, readlink, realpath, rename, rmdir, symlink, unlink, utimes } from "node:fs/promises";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -345,12 +345,38 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     if (directoryRequested && existing && kind(existing) !== 0o040000) {
       throw new Error(`Destination must be a directory: ${dst}`);
     }
+    const appendSource = (directoryRequested || kind(existing) === 0o040000) && !contents;
+    if (kind(attrs) === 0o040000 && process.platform === "win32" && await usesWindowsPaths()) {
+      // SFTP v3 has no cross-endpoint file IDs. Treat matching Windows trees as
+      // possible loopback copies, regardless of the registered SSH alias.
+      const canonical = async (side: Endpoint, file: string) => {
+        if (side === local) return realpath(file);
+        const resolved = (await client!.realpath(file)).replace(/^\/(?=[a-z]:)/i, "");
+        // OpenSSH can retain an 8.3 spelling. Expand only the caller's own
+        // drive-qualified operand locally, never a server-supplied path.
+        if (hasDrive(file)) {
+          try { return await realpath(file.replace(/^\//, "")); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        }
+        return resolved;
+      };
+      const root = path.toNamespacedPath(await canonical(source, src));
+      const base = kind(existing) === 0o040000
+        ? await canonical(destination, dst)
+        : path.join(await canonical(destination, destination.paths.dirname(dst)), destination.paths.basename(dst));
+      const target = path.toNamespacedPath(appendSource ? path.join(base, source.paths.basename(src)) : base);
+      const relative = path.relative(root, target);
+      if (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep)) {
+        throw new Error("Source and destination Windows paths may overlap; choose a destination outside the source tree");
+      }
+    }
     if (directoryRequested && !existing && !contents) {
       changes.push(`cd ${dst}`);
       if (!plan.dryRun) await destination.mkdir(dst);
     }
-    await copy(src, (directoryRequested || kind(existing) === 0o040000) && !contents
-      ? destination.paths.join(dst, source.paths.basename(src)) : dst);
+    await copy(src, appendSource ? destination.paths.join(dst, source.paths.basename(src)) : dst);
     return { ok: true, failedStep: "none", transport: "sftp", exitCode: 0, stdout: changes.join("\n"), stderr, filesTransferred, bytesTransferred };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

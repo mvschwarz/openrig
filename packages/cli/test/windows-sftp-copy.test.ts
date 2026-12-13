@@ -333,6 +333,26 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
       await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
+  it.each(["upload", "download"])("rejects a nested %s before creating the destination", async direction => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-overlap-"));
+    const child = path.join(root, "output");
+    const remote = (file: string) => "fixture:/" + file.replaceAll("\\", "/");
+    const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
+    try {
+      const upload = direction === "upload";
+      const planned = planFileCopy(upload ? root + path.sep : remote(root) + "/", upload ? remote(child) : child, {
+        dryRun: true, registryLoader: () => ({ ok: true, registry: { hosts: [{ id: "fixture", target: "fixture", transport: "ssh" }] } }),
+      });
+      if (!planned.ok) throw new Error(planned.error);
+      for (const dryRun of [true, false]) {
+        const result = await runNativeSftpCopy({ ...planned.plan, dryRun }, start);
+        expect(result.ok).toBe(false);
+        expect(result.stderr).toMatch(/overlap/i);
+        expect(await readdir(root)).toEqual([]);
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("uploads, downloads, previews and preserves extra files through the real subsystem", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-copy-"));
     const source = path.join(root, "source"), remote = path.join(root, "remote space 中文"), download = path.join(root, "download");
