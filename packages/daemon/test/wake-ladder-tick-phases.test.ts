@@ -4,6 +4,19 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { runWakeLadderTick, tickPhaseClock, WAKE_LADDER_YIELD_AFTER_MS } from "../src/domain/queue-wake-ladder.js";
 
+/** Makes the tick's first read (its escalation aggregates, before the prompt refusals) as slow as the yield threshold,
+ *  synchronously, as a busy daemon's reads are. */
+function slowFirstRead(db: { prepare: (sql: string) => unknown }) {
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql: string) => {
+    if (sql.startsWith("SELECT qitem_id, source_session, tags, ts_created FROM queue_items")) {
+      const end = performance.now() + WAKE_LADDER_YIELD_AFTER_MS + 10;
+      while (performance.now() < end) { /* synchronous work */ }
+    }
+    return prepare(sql);
+  };
+}
+
 /** A provider read as slow as the yield threshold, synchronously, as a busy daemon's is. */
 const slowProviderRead = async () => {
   const end = performance.now() + WAKE_LADDER_YIELD_AFTER_MS + 10;
@@ -13,6 +26,7 @@ const slowProviderRead = async () => {
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { configureSyncSiteRecorder } from "../src/domain/sync-site-wrap.js";
 import { SLOW_OPERATION_THRESHOLD_MS } from "../src/domain/slow-op-recorder.js";
 
@@ -44,7 +58,7 @@ describe("wake-ladder tick phase spans", () => {
     expect(spans).toEqual([`queue.wake_ladder.tick.usage_pools ${SLOW_OPERATION_THRESHOLD_MS + 1}`]);
   });
 
-  it("lets other work run after a long phase, so one tick doesn't hold the event loop for all of them", async () => {
+  it("lets other work run after a long early phase, so one tick doesn't hold the event loop for all of them", async () => {
     const run = async (slow: boolean) => {
       const db = cloneAllMigrationsTestDb();
       try {
@@ -53,13 +67,14 @@ describe("wake-ladder tick phase spans", () => {
         db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,priority,tier,body,
           handed_off_from,last_nudge_result,last_nudge_attempt) VALUES('qitem-a',?,?,'a@r','a@r','pending','routine','mode-2','x','prior@r','failed: no pane',?)`)
           .run(old, old, old);
+        if (slow) slowFirstRead(db);
         const order: string[] = [];
         // Due before the tick: without a yield, the tick's synchronous phases all run before it.
         setTimeout(() => order.push("other work"), 0);
         await runWakeLadderTick({
           db, queueRepo, resolveOrchestrator: () => null, retryIntervalSeconds: 300, usageLimitJitterSeconds: 0, log: () => {},
           attemptWake: async () => { order.push("wake"); return "typed"; },
-          getProviderReadModel: slow ? slowProviderRead : async () => ({ bindings: [], signals: [] }) as never,
+          getProviderReadModel: async () => ({ bindings: [], signals: [] }) as never,
         });
         await new Promise((resolve) => setTimeout(resolve, 5));
         return order;
@@ -79,6 +94,7 @@ describe("wake-ladder tick phase spans", () => {
         const ins = db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,priority,tier,body,
           handed_off_from,last_nudge_result,last_nudge_attempt) VALUES(?,?,?,'a@r',?,'pending','routine','mode-2','x','prior@r','failed: no pane',?)`);
         for (const id of ["closed", "claimed", "moved", "kept"]) ins.run(`qitem-${id}`, old, old, `${id}@r`, old);
+        slowFirstRead(db);
         if (interleave) setTimeout(() => {
           db.prepare("UPDATE queue_items SET state='done', closure_reason='no-follow-on' WHERE qitem_id='qitem-closed'").run();
           db.prepare("UPDATE queue_items SET state='in-progress', claimed_at=? WHERE qitem_id='qitem-claimed'").run(new Date().toISOString());
@@ -88,13 +104,49 @@ describe("wake-ladder tick phase spans", () => {
         await runWakeLadderTick({
           db, queueRepo, resolveOrchestrator: () => null, retryIntervalSeconds: 300, usageLimitJitterSeconds: 0, log: () => {},
           attemptWake: async (qitemId, target) => { wakes.push(`${qitemId}->${target}`); return "typed"; },
-          getProviderReadModel: slowProviderRead,
+          getProviderReadModel: async () => ({ bindings: [], signals: [] }) as never,
         });
         return wakes.sort();
       } finally { db.close(); }
     };
     expect(await run(false)).toEqual(["qitem-claimed->claimed@r", "qitem-closed->closed@r", "qitem-kept->kept@r", "qitem-moved->moved@r"]);
     expect(await run(true)).toEqual(["qitem-kept->kept@r", "qitem-moved->elsewhere@r"]);
+  });
+
+  it("parks no row on usage-limit pools read before a wait: the pools and the rows they park are read together", async () => {
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const now = new Date();
+      const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      queueRepo.attachWatchdogJobsRepository(new WatchdogJobsRepository(db, () => now));
+      let limited = true;
+      const signal = () => ({
+        provider: "claude" as const, seatSession: "dev-a@r", sourceClass: "provider_statusline" as const,
+        authority: "account_cross_device" as const, window: "five_hour", usedPercent: limited ? 100 : 10,
+        resetsAt: new Date(now.getTime() + 15 * 60_000).toISOString(), asOf: now.toISOString(),
+        staleAfter: new Date(now.getTime() + 30 * 60_000).toISOString(), supportsNotification: false,
+        automationUse: "allow_switch_decision" as const,
+      });
+      // While the tick runs, the account's limit lifts and new work is handed to the seat.
+      setTimeout(() => {
+        limited = false;
+        const old = new Date(now.getTime() - 3_600_000).toISOString();
+        db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,priority,tier,body,
+          handed_off_from,last_nudge_result,last_nudge_attempt) VALUES('qitem-new',?,?,'a@r','dev-a@r','pending','routine','mode-2','x','prior@r','failed: no pane',?)`)
+          .run(old, old, old);
+      }, 0);
+      const tick = () => runWakeLadderTick({
+        db, queueRepo, now, resolveOrchestrator: () => null, retryIntervalSeconds: 300, usageLimitJitterSeconds: 0, log: () => {},
+        attemptWake: async () => "typed",
+        getProviderReadModel: async () => { await slowProviderRead(); return { bindings: [], signals: [signal()] } as never; },
+      });
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(queueRepo.getById("qitem-new")!.state).toBe("pending");
+      // The next tick reads the lifted limit and leaves the row to its ladder.
+      await tick();
+      expect(queueRepo.getById("qitem-new")!.state).not.toBe("blocked");
+    } finally { db.close(); }
   });
 
   it("records nothing and never throws with no recorder configured", () => {

@@ -827,10 +827,11 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
   try {
     const now = deps.now ?? new Date();
     const mark = tickPhaseClock();
-    // The phases run one after another, and each can be long and synchronous on a busy daemon: the provider read model
-    // builds every rig's inventory, for one. After a long stretch, the tick lets other work run before its next phase,
-    // so one tick doesn't hold the event loop for the sum of its phases. Each phase reads what it needs afresh, and the
-    // phases already await their own writes and wakes. The scheduler starts no tick while one runs, so ticks never
+    // The phases run one after another, and each can be long and synchronous on a busy daemon. After a long stretch,
+    // the tick lets other work run before its next phase, so one tick doesn't hold the event loop for the sum of its
+    // phases. It yields only where nothing a phase derived is used later: after the prompt refusals and the sender
+    // notices. The usage-limit pools, the candidate rows, their ladders and escalations run together, as before, so a
+    // row is never parked on pools read before a wait. The scheduler starts no tick while one runs, so ticks never
     // overlap. A quick tick doesn't yield at all.
     let sinceYield = performance.now();
     const betweenPhases = async () => {
@@ -915,7 +916,6 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       }
     }
     mark("usage_pools");
-    await betweenPhases();
     const blockerByPool = new Map<string, QueueItem>();
 
     // Batons: handed-off rows still pending and unclaimed. Created-with-destination rows
