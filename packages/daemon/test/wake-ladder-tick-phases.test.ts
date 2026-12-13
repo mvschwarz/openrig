@@ -162,10 +162,11 @@ describe("wake-ladder tick phase spans", () => {
         handed_off_from,last_nudge_result,last_nudge_attempt) VALUES('qitem-a',?,?,'a@r','dev-a@r','pending','routine','mode-2','x','prior@r','failed: no pane',?)`)
         .run(old, old, old);
       slowFirstRead(db);
-      // The seat's swap finishes while the tick waits, after the tick's start time.
+      // The seat's swap finishes while the tick waits: after the tick's start time, at the time it's written. (5 ms back
+      // only for clock resolution; the slow first read keeps it well after the start.)
       let handoverAt = "";
       setTimeout(() => {
-        handoverAt = new Date(start.getTime() + 1_000).toISOString();
+        handoverAt = new Date(Date.now() - 5).toISOString();
         db.prepare("UPDATE nodes SET handover_at = ? WHERE id = 'n'").run(handoverAt);
       }, 0);
       const wakes: string[] = [];
@@ -175,10 +176,35 @@ describe("wake-ladder tick phase spans", () => {
         attemptWake: async (qitemId, target) => { wakes.push(`${qitemId}->${target}`); return "typed"; },
         getProviderReadModel: async () => ({ bindings: [], signals: [] }) as never,
       });
-      await tick(start);
-      expect(handoverAt).not.toBe("");
+      const tickStart = new Date();
+      await tick(tickStart);
+      expect(Date.parse(handoverAt)).toBeGreaterThan(tickStart.getTime());
       expect(wakes).toEqual([]);
-      await tick(new Date(start.getTime() + 600_000));
+      await tick(new Date(tickStart.getTime() + 600_000));
+      expect(wakes).toEqual(["qitem-a->dev-a@r"]);
+    } finally { db.close(); }
+  });
+
+  it("holds nothing for a handover time stored in the future: a seat is never held past a finite bound", async () => {
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      const start = new Date();
+      db.exec(`INSERT INTO rigs(id,name) VALUES('r','r');
+        INSERT INTO nodes(id,rig_id,logical_id,runtime,handover_at) VALUES('n','r','dev.a','claude-code','${new Date(start.getTime() + 86_400_000).toISOString()}');
+        INSERT INTO sessions(id,node_id,session_name,status,created_at) VALUES('s','n','dev-a@r','running','2026-01-01')`);
+      const old = new Date(start.getTime() - 3_600_000).toISOString();
+      db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,priority,tier,body,
+        handed_off_from,last_nudge_result,last_nudge_attempt) VALUES('qitem-a',?,?,'a@r','dev-a@r','pending','routine','mode-2','x','prior@r','failed: no pane',?)`)
+        .run(old, old, old);
+      const wakes: string[] = [];
+      await runWakeLadderTick({
+        db, queueRepo, now: start, resolveOrchestrator: () => null, retryIntervalSeconds: 300, swapGraceSeconds: 120,
+        usageLimitJitterSeconds: 0, log: () => {},
+        attemptWake: async (qitemId, target) => { wakes.push(`${qitemId}->${target}`); return "typed"; },
+        getProviderReadModel: async () => ({ bindings: [], signals: [] }) as never,
+      });
+      // A day-ahead timestamp isn't a swap that happened: the seat is woken, as without the timestamp.
       expect(wakes).toEqual(["qitem-a->dev-a@r"]);
     } finally { db.close(); }
   });

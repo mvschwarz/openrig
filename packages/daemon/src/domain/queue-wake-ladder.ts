@@ -554,6 +554,7 @@ function readSuspension(
   destination: string,
   graceSeconds: number,
   now: Date,
+  current: Date = now,
 ): { reason: string; until: string } | null {
   const override = process.env[WAKE_SUSPEND_OVERRIDE_ENV];
   if (override) {
@@ -578,8 +579,10 @@ function readSuspension(
   if (!row?.handoverAt) return null;
   const swapAt = Date.parse(row.handoverAt);
   if (Number.isNaN(swapAt)) return null;
-  // A handover recorded after `now` (the tick's start, read again after its yields and wakes) has just happened: it is
-  // in grace, never past it.
+  // `now` can be a tick's start, and the tick waits on its wakes and between phases; `current` is the clock read again.
+  // A handover between the two happened during the tick: it has just happened, so it is in grace. One later than the
+  // clock read again is a stored time in the future, not a swap; it holds nothing, as before.
+  if (swapAt > current.getTime()) return null;
   const ageS = Math.max(0, (now.getTime() - swapAt) / 1000);
   if (ageS < graceSeconds) {
     return { reason: `destination in post-swap grace (handover ${Math.round(ageS)}s ago, grace ${graceSeconds}s)`, until: new Date(swapAt + graceSeconds * 1000).toISOString() };
@@ -587,8 +590,8 @@ function readSuspension(
   return null;
 }
 
-function suspensionReason(db: Database.Database, destination: string, graceSeconds: number, now: Date): string | null {
-  return readSuspension(db, destination, graceSeconds, now)?.reason ?? null;
+function suspensionReason(db: Database.Database, destination: string, graceSeconds: number, now: Date, current: Date = now): string | null {
+  return readSuspension(db, destination, graceSeconds, now, current)?.reason ?? null;
 }
 
 /** Read the existing ladder's next eligible action; never create an intent,
@@ -828,6 +831,9 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
   const status = deps.status;
   try {
     const now = deps.now ?? new Date();
+    // The tick's clock read again: its start time plus the time it has run (it waits on its wakes and between phases).
+    const startedAt = performance.now();
+    const current = () => new Date(now.getTime() + (performance.now() - startedAt));
     const mark = tickPhaseClock();
     // The phases run one after another, and each can be long and synchronous on a busy daemon. After a long stretch,
     // the tick lets other work run before its next phase, so one tick doesn't hold the event loop for the sum of its
@@ -885,7 +891,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
 
     const actions: WakeLadderAction[] = [];
     try {
-      await advancePromptRefusals(deps, now, intervalS, graceS, resolveOrch, attemptWake, actions);
+      await advancePromptRefusals(deps, now, intervalS, graceS, resolveOrch, attemptWake, actions, current);
     } catch (err) {
       log(`[wake-ladder] prompt refusal pass failed; continuing existing ladder: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1052,7 +1058,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
         view.lastMarkerTs ?? (row.lastNudgeAttempt ? Date.parse(row.lastNudgeAttempt) : null);
       const due =
         lastActivity === null || Number.isNaN(lastActivity) || now.getTime() - lastActivity >= intervalS * 1000;
-      const suspended = due ? suspensionReason(deps.db, row.destinationSession, graceS, now) : null;
+      const suspended = due ? suspensionReason(deps.db, row.destinationSession, graceS, now, current()) : null;
 
       const recovery = disposition;
       const recoveryRow = recovery ? deps.queueRepo.getById(recovery.qitemId) : null;
@@ -1638,6 +1644,7 @@ async function advancePromptRefusals(
   resolveOrch: (destination: string) => string | null,
   attemptWake: (qitemId: string, target: string, occurrence?: string) => Promise<string>,
   actions: WakeLadderAction[],
+  current: () => Date = () => now,
 ): Promise<void> {
   const groups = new Map<string, { keys: string[]; rowKeys: Map<string, Set<string>>; jobKeys: Set<string>; rows: Map<string, QueueItem>; jobs: Map<string, string>; refusedAt: string; choiceSince?: string; choice?: boolean; other?: boolean; latestChoice?: boolean; hookReview?: string; permissionHook?: string;
     /** Routed work stuck at this seat's prompt (return-route.ts), by id, and its episode keys. */
@@ -1989,7 +1996,7 @@ async function advancePromptRefusals(
       }
       continue;
     }
-    if (state !== "blocked" || suspensionReason(deps.db, dest, graceS, now)) continue;
+    if (state !== "blocked" || suspensionReason(deps.db, dest, graceS, now, current())) continue;
     const members = [...group.rows.values()].map(row => ({ row, reason: "interactive prompt refuses the parked-owner wake" }));
     // Recovery owned elsewhere already has a route. A fallback finding sent
     // into this same blocked seat does not: include it in the aggregate while
