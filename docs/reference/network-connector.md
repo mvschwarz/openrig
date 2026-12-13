@@ -357,7 +357,8 @@ Then check once: `rig queue show <request-id>`. If it already reads closed (done
 found, nothing will wake you for it: read the answer now and close your own row. The answer can land before the park,
 and then `block` refuses it (`blocker_not_live`). A mistyped id names no local item: if it starts `qitem-`, `block`
 refuses it (`blocker_not_found`) and doesn't park the row; any other id, except a gate-shaped id or a person address
-(below), is accepted with a warning, and that park never wakes. Checking after the park covers both: a close before it
+(below), is accepted with a warning, and closing the task it waits on doesn't wake that park automatically (a
+`--wake-after` or `--wake-watchdog` you set can still wake you). Checking after the park covers both: a close before it
 shows in the check, a missing item shows as not found, and a close after it unparks the row.
 
 - **No answer coming:** a request whose binding ends, or that the hub never answers, stays open as unknown. Add

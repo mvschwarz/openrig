@@ -661,6 +661,25 @@ describe("queue routes", () => {
       expect(queueRepo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
     });
 
+    it.each(["getById", "isPersonAddress"] as const)("keeps the successful park response, without the warning, when the advice read (%s) fails after the update", async (method) => {
+      const id = await claimed();
+      let committed = false;
+      const realUpdate = queueRepo.update.bind(queueRepo);
+      vi.spyOn(queueRepo, "update").mockImplementation((input) => { const item = realUpdate(input); committed = true; return item; });
+      const realRead = queueRepo[method].bind(queueRepo) as (value: string) => unknown;
+      vi.spyOn(queueRepo, method).mockImplementation(((value: string) => {
+        if (committed && value === "fc-4868-on-another-host") throw new Error("advice read failed");
+        return realRead(value);
+      }) as never);
+      const { status, body } = await post(id, { state: "blocked", blockedOn: "fc-4868-on-another-host", wakeAfterSeconds: 1800, transitionNote: "parked" });
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ qitemId: id, state: "blocked", blockedOn: "fc-4868-on-another-host", parkTimerRecorded: true });
+      expect(noLocalItem(body)).toBeUndefined();
+      vi.restoreAllMocks();
+      expect(queueRepo.getById(id)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-on-another-host" });
+      expect(queueRepo.getParkWakeStatus(id)).toMatchObject({ kind: "timer", live: true, intervalSeconds: 1800 });
+    });
+
     it("leaves typed gates, blank blockers and person addresses without the new warning", async () => {
       const gate = await post(await claimed(), { state: "blocked", blockedOn: "external:other-host/fc-4868", transitionNote: "parked" });
       expect(gate.status).toBe(200);

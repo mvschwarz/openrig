@@ -427,11 +427,13 @@ export function queueRoutes(): Hono {
   /** #4868: a park on an untyped name that is not a person and names no queue item on this daemon. The name is kept as a
    *  legacy gate name, as before, so nothing here resumes the row when that wait ends; a task on another machine has a
    *  typed gate for it. Context, not a refusal: the park and any timer stand. A missing "qitem-…" id is refused before
-   *  this (blocker_not_found), and a typed gate, a blank blocker or a person keeps its own handling. */
+   *  this (blocker_not_found), and a typed gate, a blank blocker or a person keeps its own handling. The update has
+   *  already committed when this reads the blocker, so a failed read leaves the advice out rather than failing the park. */
   function blockerNoLocalItemAdvisory(repo: QueueRepository, item: QueueItem) {
     const blockedOn = item.blockedOn;
     if (item.state !== "blocked" || typeof blockedOn !== "string" || blockedOn.trim().length === 0
-      || typedGateBlockerPrefix(blockedOn) || repo.isPersonAddress(blockedOn) || repo.getById(blockedOn)) return null;
+      || typedGateBlockerPrefix(blockedOn)) return null;
+    try { if (repo.isPersonAddress(blockedOn) || repo.getById(blockedOn)) return null; } catch { return null; }
     return {
       code: "blocker_no_local_item",
       qitemId: item.qitemId,
