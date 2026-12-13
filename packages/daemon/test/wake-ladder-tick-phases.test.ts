@@ -149,6 +149,40 @@ describe("wake-ladder tick phase spans", () => {
     } finally { db.close(); }
   });
 
+  it("keeps a seat whose swap lands during the tick in its post-swap grace: no wake that tick, a wake after the grace", async () => {
+    const db = cloneAllMigrationsTestDb();
+    try {
+      const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+      db.exec(`INSERT INTO rigs(id,name) VALUES('r','r');
+        INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES('n','r','dev.a','claude-code');
+        INSERT INTO sessions(id,node_id,session_name,status,created_at) VALUES('s','n','dev-a@r','running','2026-01-01')`);
+      const start = new Date();
+      const old = new Date(start.getTime() - 3_600_000).toISOString();
+      db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,priority,tier,body,
+        handed_off_from,last_nudge_result,last_nudge_attempt) VALUES('qitem-a',?,?,'a@r','dev-a@r','pending','routine','mode-2','x','prior@r','failed: no pane',?)`)
+        .run(old, old, old);
+      slowFirstRead(db);
+      // The seat's swap finishes while the tick waits, after the tick's start time.
+      let handoverAt = "";
+      setTimeout(() => {
+        handoverAt = new Date(start.getTime() + 1_000).toISOString();
+        db.prepare("UPDATE nodes SET handover_at = ? WHERE id = 'n'").run(handoverAt);
+      }, 0);
+      const wakes: string[] = [];
+      const tick = (now: Date) => runWakeLadderTick({
+        db, queueRepo, now, resolveOrchestrator: () => null, retryIntervalSeconds: 300, swapGraceSeconds: 120,
+        usageLimitJitterSeconds: 0, log: () => {},
+        attemptWake: async (qitemId, target) => { wakes.push(`${qitemId}->${target}`); return "typed"; },
+        getProviderReadModel: async () => ({ bindings: [], signals: [] }) as never,
+      });
+      await tick(start);
+      expect(handoverAt).not.toBe("");
+      expect(wakes).toEqual([]);
+      await tick(new Date(start.getTime() + 600_000));
+      expect(wakes).toEqual(["qitem-a->dev-a@r"]);
+    } finally { db.close(); }
+  });
+
   it("records nothing and never throws with no recorder configured", () => {
     let t = 0;
     const mark = tickPhaseClock(() => t);

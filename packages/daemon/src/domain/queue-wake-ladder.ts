@@ -578,8 +578,10 @@ function readSuspension(
   if (!row?.handoverAt) return null;
   const swapAt = Date.parse(row.handoverAt);
   if (Number.isNaN(swapAt)) return null;
-  const ageS = (now.getTime() - swapAt) / 1000;
-  if (ageS >= 0 && ageS < graceSeconds) {
+  // A handover recorded after `now` (the tick's start, read again after its yields and wakes) has just happened: it is
+  // in grace, never past it.
+  const ageS = Math.max(0, (now.getTime() - swapAt) / 1000);
+  if (ageS < graceSeconds) {
     return { reason: `destination in post-swap grace (handover ${Math.round(ageS)}s ago, grace ${graceSeconds}s)`, until: new Date(swapAt + graceSeconds * 1000).toISOString() };
   }
   return null;
