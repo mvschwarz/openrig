@@ -16,7 +16,7 @@ describe("createLastConversationMessageAt", () => {
   const WINDOW = 10_000; // TYPED_PROMPT_DELIVERY_WINDOW_MS
   let db: Database.Database;
   let bus: EventBus;
-  let read: (sessionName: string, sinceMs: number) => number | null;
+  let read: ReturnType<typeof createLastConversationMessageAt>;
   let n = 0;
 
   const row = (sender: string, deliveredAtMs: number | null, destination = SEAT) => {
@@ -92,6 +92,16 @@ describe("createLastConversationMessageAt", () => {
     prompt(T0 + 5_000, "other@rig");
     prompt(T0 - 1_000);
     expect(reader()(SEAT, T0)).toBeNull();
+  });
+
+  it("drops a seat with nothing heard in the last 15 minutes", () => {
+    prompt(T0, "gone@rig");
+    wire(T0, "gone@rig");
+    prompt(T0 + 60_000);
+    expect(read.seatsKept()).toBe(2);
+    prompt(T0 + 15 * 60_000 + 1);
+    expect(read.seatsKept()).toBe(1);
+    expect(reader()(SEAT, T0)).toBe(T0 + 15 * 60_000 + 1);
   });
 
   it("uses the configured operator session, read on each call", () => {

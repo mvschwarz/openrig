@@ -7,7 +7,8 @@ export const TYPED_PROMPT_DELIVERY_WINDOW_MS = 10_000;
 
 /** How long, and at most how many per seat, the reader keeps the prompt and written-send times it hears on the bus. The
  *  delay looks 5 minutes back. Both event types are pruned by retention, so they're heard as they're emitted and kept
- *  here, never selected back out of the table: a daemon restart forgets the ones before it. */
+ *  here, never selected back out of the table: a daemon restart forgets the ones before it. A seat with nothing heard in
+ *  the last 15 minutes is dropped, so seats that come and go leave nothing behind. */
 const KEPT_MS = 15 * 60_000;
 const KEPT_PER_SEAT = 256;
 
@@ -26,15 +27,20 @@ export function createLastConversationMessageAt(
   db: Database.Database,
   eventBus: Pick<EventBus, "subscribe">,
   opts: { isPerson: (address: string) => boolean; operatorSession: () => string | null },
-): (sessionName: string, sinceMs: number) => number | null {
+): ((sessionName: string, sinceMs: number) => number | null) & { seatsKept(): number } {
   const recent = db.prepare(`SELECT sender_session AS sender, MAX(delivered_at) AS at FROM outbox_entries
     WHERE destination_session = ? AND delivered_at IS NOT NULL AND delivered_at >= ? GROUP BY sender_session`);
   const delivered = db.prepare(`SELECT delivered_at AS at FROM outbox_entries
     WHERE destination_session = ? AND delivered_at IS NOT NULL AND delivered_at >= ?`);
   const prompts = new Map<string, number[]>();
   const written = new Map<string, number[]>();
+  const sweep = (bySeat: Map<string, number[]>, at: number) => {
+    for (const [seat, times] of bySeat) if (Math.max(...times) < at - KEPT_MS) bySeat.delete(seat);
+  };
   const keep = (bySeat: Map<string, number[]>, sessionName: string, at: number) => {
     if (!Number.isFinite(at)) return;
+    sweep(prompts, at);
+    sweep(written, at);
     const times = (bySeat.get(sessionName) ?? []).filter((t) => t >= at - KEPT_MS);
     times.push(at);
     bySeat.set(sessionName, times.slice(-KEPT_PER_SEAT));
@@ -46,7 +52,7 @@ export function createLastConversationMessageAt(
       keep(written, event.sessionName, parseIso(event.writtenAt));
     }
   });
-  return (sessionName, sinceMs) => {
+  const read = (sessionName: string, sinceMs: number): number | null => {
     const operator = opts.operatorSession();
     let latest: number | null = null;
     const note = (at: number) => { if (Number.isFinite(at) && at >= sinceMs && (latest === null || at > latest)) latest = at; };
@@ -66,4 +72,5 @@ export function createLastConversationMessageAt(
     }
     return latest;
   };
+  return Object.assign(read, { seatsKept: () => new Set([...prompts.keys(), ...written.keys()]).size });
 }
