@@ -1823,7 +1823,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ yaml }) => {
       try {
-        const res = await client.postText("/api/agents/validate", yaml);
+        const res = await client.postText<{ valid?: boolean | null; resolution?: string }>("/api/agents/validate", yaml);
+        // Unknown resolution carries its reason in errors, but is not a failed validation.
+        if (res.status >= 200 && res.status < 300 && res.data.valid === null && res.data.resolution === "unknown") {
+          return { content: [{ type: "text" as const, text: JSON.stringify(res.data) }] };
+        }
         return mapResult(res);
       } catch (err) {
         return caught(err);

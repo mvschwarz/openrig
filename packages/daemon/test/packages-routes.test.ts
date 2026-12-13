@@ -1297,4 +1297,22 @@ describe("AgentSpec validation route", () => {
     expect(body.valid).toBe(false);
     expect(body.errors.length).toBeGreaterThan(0);
   });
+  it("uses the posted wrapper's source path and names an unavailable source context", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "validate-wrapper-"));
+    try {
+      fs.mkdirSync(path.join(root, "stock"));
+      fs.writeFileSync(path.join(root, "stock", "agent.yaml"), 'name: stock\nversion: "1.0"\nprofiles: {}\n');
+      const yaml = 'name: custom\nversion: "1.0"\nwraps: { ref: "local:../stock" }\nprofiles: {}\n';
+      const request = (body: string, source?: string) => app.request(
+        "/api/agents/validate" + (source ? "?sourcePath=" + encodeURIComponent(source) : ""),
+        { method: "POST", headers: { "Content-Type": "text/yaml" }, body });
+      expect(await (await request(yaml, path.join(root, "custom", "agent.yaml"))).json()).toEqual({ valid: true, errors: [] });
+      const missing = await (await request(yaml.replace("../stock", "../missing"), path.join(root, "custom", "agent.yaml"))).json();
+      expect(missing).toMatchObject({ valid: false, resolution: "not_resolvable", errors: ["No agent.yaml found at " + path.join(root, "missing", "agent.yaml")] });
+      expect(await (await request(yaml)).json()).toMatchObject({ valid: null, resolution: "unknown" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 });

@@ -31,7 +31,7 @@ export function bootstrapCommand(depsOverride?: StatusDeps): Command {
   async function getTarget(deps: StatusDeps) {
     const status = await getDaemonStatus(deps.lifecycleDeps);
     if (!daemonStatusGuard(status)) return null;
-    // Only the recorded local-daemon branch has a PID; URL/config targets may be remote.
+    // A PID identifies the recorded local daemon, including a loopback URL with matching port and health PID.
     return { client: deps.clientFactory(getDaemonUrl(status)), local: status.pid !== undefined };
   }
 

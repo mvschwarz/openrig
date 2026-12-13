@@ -3311,6 +3311,7 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     const status = await getDaemonStatus(running(record(), { pid: 4181 }));
     expect(status.state).toBe("running");
     expect(statusBearerChecks(status)).toEqual(RECORDED);
+    expect(status.pid).toBe(4181);
   });
 
   it.each([
@@ -3325,6 +3326,7 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     const status = await getDaemonStatus(deps);
     expect(status.state).toBe("running");
     expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    expect(status.pid).toBeUndefined();
     if (url === "http://daemon.example:7433") expect(deps.readFile).not.toHaveBeenCalled();
   });
 
@@ -3333,6 +3335,7 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     const deps = mockDeps({ fetch: vi.fn(async () => ({ ok: true, json: async () => ({ pid: 4181 }) })) });
     const status = await getDaemonStatus(deps);
     expect(status.state).toBe("running");
+    expect(status.pid).toBeUndefined();
     expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
   });
 
