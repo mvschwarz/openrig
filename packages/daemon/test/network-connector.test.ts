@@ -2026,6 +2026,78 @@ describe("network connector", () => {
         expect(hub.creates).toBe(0);
       });
 
+      it("an initial receipt read error returns safe same-id retry advice before any write or hub create", async () => {
+        const b = bind(), prepare = db.prepare.bind(db);
+        const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+          const statement = prepare(sql);
+          if (sql === "SELECT * FROM network_requests WHERE local_qitem_id = ?") vi.spyOn(statement, "get").mockImplementation(() => {
+            throw Object.assign(new Error("fixture: receipt read failed"), { code: "SQLITE_IOERR" });
+          });
+          return statement;
+        }) as any);
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+        const request = () => app.request("/api/network/bindings/" + b.id + "/requests", { method: "POST",
+          headers: { "content-type": "application/json", "X-OpenRig-Session": b.localSession },
+          body: JSON.stringify({ peer: PEER, requestId: "pre-read", body: "Review the release notes" }) });
+        const failed = await request();
+        expect(failed.status).toBe(503);
+        expect(await failed.json()).toMatchObject({ error: "local_request_failed",
+          message: expect.stringContaining("Safe to retry with the same id (--id pre-read)") });
+        expect(repo.getById("pre-read")).toBeNull();
+        expect(outcome("pre-read")).toBeUndefined();
+        expect(hub.creates).toBe(0);
+        spy.mockRestore();
+        const retry = await request();
+        expect(retry.status).toBe(201);
+        expect(await retry.json()).toMatchObject({ state: "sent", localQitemId: "pre-read" });
+        expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id=?").get("pre-read")).toEqual({ n: 1 });
+        expect(hub.creates).toBe(1);
+      });
+
+      it.each([false, true])("a post-commit notification failure still reaches the hub and returns the request id (hub down: %s)", async down => {
+        const b = bind();
+        hub.down = down;
+        const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+        vi.spyOn(repo, "notifyCommitted").mockImplementationOnce(events => {
+          expect(db.inTransaction).toBe(false);
+          expect(repo.getById("post-notify")!.state).toBe("blocked");
+          expect(outcome("post-notify")).toEqual({ outcome: null });
+          expect(events.length).toBeGreaterThan(0);
+          throw new Error("fixture: notification read failed");
+        });
+        const sent = await send(b.id, "post-notify");
+        expect(sent).toMatchObject({ localQitemId: "post-notify", hubQitemId: networkHubRequestId(b, "post-notify"),
+          state: down ? "unknown" : "sent", message: expect.stringContaining("Notification of this recorded request failed") });
+        expect(warning).toHaveBeenCalledWith(expect.stringContaining("post-notify"), expect.objectContaining({ message: "fixture: notification read failed" }));
+        if (!down) expect(hub.items.get(sent.hubQitemId)!.body).toBe("Review the release notes");
+        hub.down = false;
+        expect((await send(b.id, "post-notify")).state).toBe("sent");
+        expect(hub.items.size).toBe(1);
+        expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id=?").get("post-notify")).toEqual({ n: 1 });
+      });
+
+      it.each([false, true])("a legacy fragment-header orphan is absorbed only with unchanged request text (changed: %s)", async changed => {
+        const first = bind();
+        bindings.disconnect(first.id);
+        const b = bindings.create({ session: first.localSession, hubUrl: "https://hub.example/mcp?key=pasted-key#frag=pasted", hubSeat: PARTICIPANT, token: "tok-f" });
+        const id = "pre-fragment", hubId = networkHubRequestId(b, id);
+        await repo.create({ qitemId: id, sourceSession: b.localSession, destinationSession: OPENRIG_SENDER,
+          body: "To " + PEER + " through the network hub https://hub.example/mcp#frag=pasted (query hidden), as " + PARTICIPANT + " (hub item " + hubId + ").\n\n"
+            + (changed ? "Different request" : "Review the release notes") + "\n\n---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it. Read it with rig queue show " + id + ".",
+          nudge: false });
+        if (changed) {
+          await expect(send(b.id, id)).rejects.toMatchObject({ code: "request_id_reused" });
+          expect(outcome(id)).toBeUndefined();
+          expect(hub.creates).toBe(0);
+        } else {
+          expect(await send(b.id, id)).toMatchObject({ state: "sent", localQitemId: id });
+          expect(hub.items.get(hubId)!.body).toBe("Review the release notes");
+          expect(repo.getById(id)!.body).toContain("#frag=pasted (query hidden)");
+        }
+      });
+
       it("a failed receipt insert rolls back the new local item and its events, then the same id succeeds", async () => {
         const b = bind(), prepare = db.prepare.bind(db);
         const notify = vi.spyOn(EventBus.prototype, "notifySubscribers");
