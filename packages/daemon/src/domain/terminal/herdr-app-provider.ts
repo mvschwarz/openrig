@@ -6,11 +6,15 @@
 //   2. viewers started by herdr-core, outside every tab (`hc run --bg --no-parent`, openrig.* labels), each the
 //      view's own tile for its seat (an interactive local one shows the seat read-only until its gate opens, then
 //      attaches with plain tmux; a read-only one only shows it), each waiting after its tile ends instead of exiting (an exiting viewer
-//      makes herdr collapse the layout), and never `--keep` (that would leave a shell behind in the cell);
+//      makes herdr collapse the layout), and kept (`--keep`): each runs from a resume file that reports its own command
+//      to herdr-core (OSC 7577), so after a core restart the same viewer runs again at the same address. A kept terminal
+//      core brings back as a plain shell instead is no longer the viewer, and is never shown as one;
 //   3. ONE atomic write of layouts/rig.json: the person's layout with OpenRig's stack beside their tabs, each view an
 //      equal, padded grid with a title row per cell;
 //   4. for an explicit open: show the Rig layout, wait for the app to acknowledge the write, select the view (the
 //      strip then focuses its first live cell).
+// Opening a view again reuses the earlier open's views while every viewer still runs the same seat's tile; otherwise
+// the new open replaces them. Only records of the same OpenRig view (its id) are ever reused or replaced.
 // Removing viewers (close, rollback, a viewer that ended) rewrites the file FIRST and ends a viewer only after the
 // app has acknowledged a revision that no longer shows it, and only when the viewer is verifiably OpenRig's
 // (journal + labels + exact argv). Anything uncertain is left running and reported.
@@ -19,9 +23,11 @@
 // that core instead: its viewers start with herdr's own space and tab labels (one tab per seat), so any herdr-app
 // connected to this machine shows them. Nothing local can see that window, so the result says placed, not seen; core
 // views never enter the Rig layout file, and closing one ends its verified viewers directly.
+import { mkdirSync } from "node:fs";
 import { mkdir, rm, rmdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { resumeScript, writeResumeScript } from "./rex-tile-files.js";
 import { tileAttachArgv } from "./tile-attach.js";
 import { cellFor, cellId, deriveRigLayout, RIG_LAYOUT, RIG_STACK, type RigView } from "./herdr-app-layout.js";
 import { awaitApplied, newNonce, type ClientState, type HerdrAppClientFiles, type PendingEnd, type ViewerRecord, type ViewRecord } from "./herdr-app-state.js";
@@ -151,6 +157,9 @@ export function tabLabelledArgv(argv: readonly string[], label: string): string[
   return [sh!, flag!, `shift; ${script!}`, zero!, label, ...rest];
 }
 
+/** A pane's attach program as the view composed it: its tile, or its ssh command. */
+const composedTile = (pane: Pick<ComposedPane, "attachArgv" | "paneCommand">): string[] => pane.attachArgv ? [...pane.attachArgv] : [pane.paneCommand];
+
 /** What an open says about interactive cells whose read-only tile couldn't be built. */
 function unshapedNote(labels: string[]): string {
   const one = labels.length === 1;
@@ -170,6 +179,8 @@ export interface HerdrAppProviderDeps {
   viewerCwd: string;
   /** Where a core-placed view's viewers start, one folder per view (default: `spaces` beside `viewerCwd`). */
   spacesDir?: string;
+  /** Where each viewer's resume file goes (default: `tiles` beside `viewerCwd`). */
+  tilesDir?: string;
   /** Installs or checks OpenRig's mods in this app home; never replaces a mod the person changed. `ok: false` only when a
    *  needed mod is missing and could not be installed; a folder left as the person's is a note, and the view opens. */
   ensureMods(): Promise<{ ok: true; notes?: string[] } | { ok: false; error: string }>;
@@ -238,6 +249,27 @@ export class HerdrAppProvider implements TerminalProvider {
 
   /** The file whose existence lets this viewer take input (in OpenRig's own viewers folder). */
   private gatePath(nonce: string): string { return join(this.deps.viewerCwd, `${nonce}.shown`); }
+  /** This viewer's resume file. */
+  private tilePath(nonce: string): string { return join(this.deps.tilesDir ?? join(dirname(this.deps.viewerCwd), "tiles"), `${nonce}.sh`); }
+
+  /** How hc runs a viewer so herdr-core can restart it: `/bin/sh <file>`, where the file reports that command as the
+   *  terminal's resume record (OSC 7577) and then runs `program`. After herdr-core loses the program (a core restart, a
+   *  reboot), it runs the same command in the same terminal, so the viewer comes back at its address, with its labels,
+   *  its gate file and the argv OpenRig verifies. `label` names a core-placed tab, as `tabLabelledArgv` does. A file
+   *  that can't be written leaves the viewer as it was: `program` itself, not kept. */
+  private resumable(nonce: string, program: string[], label?: string): { argv: string[]; keep?: true } {
+    const file = this.tilePath(nonce);
+    const launcher = ["/bin/sh", "-c", 'exec /bin/sh "$1"', "openrig-viewer", file];
+    const argv = label ? tabLabelledArgv(launcher, label) : launcher;
+    try {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeResumeScript(file, resumeScript(argv, program,
+        "# An OpenRig viewer in herdr-core: tells herdr-core how to restart it, then runs the viewer. Written by the OpenRig daemon."));
+      return { argv, keep: true };
+    } catch {
+      return { argv: program };
+    }
+  }
   /** A pending gate's deadline: wall clock, so it holds across a restart. */
   private gateDeadline(): string { return new Date(Date.now() + this.gateWindow()).toISOString(); }
   private gateWindow(): number { return this.deps.gateWindowMs ?? 10 * 60 * 1000; }
@@ -333,22 +365,56 @@ export class HerdrAppProvider implements TerminalProvider {
       const view = state.views.find((v) => v.id === viewId);
       if (!view) return fail("view_not_found", `No Rig view ${viewId} in ${this.deps.files.appHome}.`);
       this.deps.ownWork?.();
-      const left = new Set<string>();
-      const notes = await this.remove(state, [viewId], [], { left });
-      if (view.placement === "core") {
-        const host = this.host();
-        const shells = view.viewers.filter((viewer) => viewer.state === "replaced");
-        for (const shell of shells) notes.push(`${shell.label}: its viewer ${shell.terminal} is a plain shell now; OpenRig left it running, close its tab.`);
-        // Still running after the close: the shells, any viewer this close found unverifiable (a shell since the last
-        // check), and any it couldn't end yet.
-        const pending = new Set(state.pendingEnds.map((p) => p.nonce));
-        const running = view.viewers.some((viewer) => viewer.state === "replaced" || left.has(viewer.nonce) || pending.has(viewer.nonce));
-        notes.push(`This view was placed in herdr-core on ${host}. A herdr-app connected to ${host} removes ${running ? "the tabs of the viewers OpenRig ended, not those left running," : "its tabs"} when it next refreshes; OpenRig can't see that window.`);
-        // The view's own folder, once nothing of OpenRig's runs in it: a shell's working directory is never removed under it.
-        if (!running) await rmdir(this.spaceFolder(view)).catch(() => {});
-      }
+      const notes = await this.retire(state, [viewId]);
       return { provider: HERDR_APP_PROVIDER, ok: true, opened: [], absent: [], degraded: [], pages: 0, notes };
     });
+  }
+
+  /** Removes whole views (a close, or an open replacing an earlier open of the same view): their cells leave the file
+   *  first, then only their verified viewers end. A plain shell core gave a viewer's address is left running and named. */
+  private async retire(state: ClientState, viewIds: readonly string[]): Promise<string[]> {
+    const views = state.views.filter((v) => viewIds.includes(v.id));
+    const left = new Set<string>();
+    const notes = await this.remove(state, viewIds, [], { left });
+    for (const view of views) {
+      const shells = view.viewers.filter((viewer) => viewer.state === "replaced");
+      for (const shell of shells) {
+        notes.push(view.placement === "core"
+          ? `${shell.label}: its viewer ${shell.terminal} is a plain shell now; OpenRig left it running, close its tab.`
+          : `${shell.label}: its viewer ${shell.terminal} is a plain shell now; OpenRig left it running in ${describeCore(this.deps.hc)}.`);
+      }
+      if (view.placement !== "core") continue;
+      const host = this.host();
+      // Still running after the close: the shells, any viewer this close found unverifiable (a shell since the last
+      // check), and any it couldn't end yet.
+      const pending = new Set(state.pendingEnds.map((p) => p.nonce));
+      const running = view.viewers.some((viewer) => viewer.state === "replaced" || left.has(viewer.nonce) || pending.has(viewer.nonce));
+      notes.push(`This view was placed in herdr-core on ${host}. A herdr-app connected to ${host} removes ${running ? "the tabs of the viewers OpenRig ended, not those left running," : "its tabs"} when it next refreshes; OpenRig can't see that window.`);
+      // The view's own folder, once nothing of OpenRig's runs in it: a shell's working directory is never removed under it.
+      if (!running) await rmdir(this.spaceFolder(view)).catch(() => {});
+    }
+    return notes;
+  }
+
+  /** What an earlier open of this view left: its records (by `source.view`, the composed view's id, never a name) in the
+   *  same placement. They're reused when each page still shows the same seats in the same order, every viewer live and
+   *  running the tile composed now, with the same title, and no gate past its window (that cell says to open the view
+   *  again); otherwise they're stale, and the open replaces them. Records of any other view are never touched. */
+  private earlierOpen(state: ClientState, view: ComposedView, core: boolean): { reuse: ViewRecord[] | null; stale: string[] } {
+    const records = state.views.filter((r) => r.source.view === view.id && (r.placement === "core") === core)
+      .sort((a, b) => a.source.page - b.source.page);
+    if (!records.length) return { reuse: null, stale: [] };
+    const same = records.length === view.pages.length && records.every((record, i) => {
+      const page = view.pages[i]!;
+      return record.source.page === i && record.columns === view.columns && record.viewers.length === page.length
+        && record.viewers.every((viewer, j) => {
+          const pane = page[j]!;
+          return viewer.state === "live" && !!viewer.terminal && viewer.seat === pane.seat && viewer.label === pane.label
+            && viewer.readOnly === pane.readOnly && JSON.stringify(viewer.tile) === JSON.stringify(composedTile(pane))
+            && (viewer.gate !== "pending" || Date.parse(viewer.gateUntil ?? "") > Date.now());
+        });
+    });
+    return same ? { reuse: records, stale: [] } : { reuse: null, stale: records.map((r) => r.id) };
   }
 
   /** The Rig views OpenRig has in this client. */
@@ -395,7 +461,7 @@ export class HerdrAppProvider implements TerminalProvider {
         } else if (seen.state === "gone") {
           viewer.state = "ended";
           viewer.terminal = null;
-          await this.closeGate(viewer.nonce);
+          await this.forget(viewer.nonce);
           if (inCore) {
             journalChanged = true;
             notes.push(`${viewer.label}: its viewer ended outside OpenRig (its tab was closed, or herdr-core ended it).`);
@@ -403,12 +469,18 @@ export class HerdrAppProvider implements TerminalProvider {
             changed = true;
             notes.push(`${viewer.label}: its viewer ended outside OpenRig; its cell now says so.`);
           }
-        } else if (inCore && Array.isArray(seen.record.argv) && JSON.stringify(seen.record.argv) !== JSON.stringify(viewer.argv)) {
-          // herdr-core gives a kept terminal whose program it lost (a core restart, a reboot) a shell in the same place,
-          // with the same address: no longer this viewer. It's left running and never typed into.
+        } else if (Array.isArray(seen.record.argv) && JSON.stringify(seen.record.argv) !== JSON.stringify(viewer.argv)) {
+          // herdr-core gives a kept terminal whose program it lost (a core restart, a reboot) its resume command, which
+          // runs this viewer again with the same argv, or else a shell in the same place, with the same address: no
+          // longer this viewer. It's left running and never typed into, and a Rig layout cell stops showing it.
           viewer.state = "replaced";
-          journalChanged = true;
-          notes.push(`${viewer.label}: viewer ${viewer.terminal} came back as a plain shell after herdr-core lost its program; OpenRig left it running, close its tab.`);
+          if (inCore) {
+            journalChanged = true;
+            notes.push(`${viewer.label}: viewer ${viewer.terminal} came back as a plain shell after herdr-core lost its program; OpenRig left it running, close its tab.`);
+          } else {
+            changed = true;
+            notes.push(`${viewer.label}: viewer ${viewer.terminal} came back as a plain shell after herdr-core lost its program; its cell no longer shows it, and OpenRig left the shell running in ${describeCore(this.deps.hc)}.`);
+          }
         }
       }
       if (keptViewers.length !== view.viewers.length && keptViewers.length > 0 && state.writtenSha && !inCore) changed = true;
@@ -459,8 +531,17 @@ export class HerdrAppProvider implements TerminalProvider {
         { absent: view.absent, degraded: view.degraded, notes });
     }
 
-    // 1. Journal first (owned-view work starts here).
+    // Owned-view work starts here. An earlier open of this view that still shows the same seats is shown again, nothing
+    // started; a stale one is replaced once this open shows.
     this.deps.ownWork?.();
+    const earlier = this.earlierOpen(state, view, false);
+    if (earlier.reuse) {
+      const written = await this.write(state);
+      if (!written.ok) return fail(written.code, written.error, { absent: view.absent, degraded: view.degraded, notes });
+      return this.present(state, view, earlier.reuse, written.revision, notes, []);
+    }
+
+    // 1. Journal first.
     const name = view.viewDescriptor?.name ?? view.spaceLabel ?? view.id;
     const unshaped: string[] = [];
     const created: ViewRecord[] = view.pages.map((page, index) => {
@@ -478,7 +559,7 @@ export class HerdrAppProvider implements TerminalProvider {
           // Rounded up, so the cell never gives up before the daemon does.
           const gate = interactive ? { path: this.gatePath(nonce), until: Math.ceil(Date.parse(gateUntil) / 1000), expired: this.gateExpired(view.id) } : undefined;
           return { cellId: cell.id, seat: pane.seat, label: pane.label, ...(pane.runtime ? { runtime: pane.runtime } : {}),
-            nonce, argv: viewerArgv(pane, nonce, gate), readOnly: pane.readOnly,
+            nonce, ...this.resumable(nonce, viewerArgv(pane, nonce, gate)), tile: composedTile(pane), readOnly: pane.readOnly,
             attach: pane.attachArgv ? "local" as const : "remote" as const,
             ...(gated ? { gate: "pending" as const, gateUntil } : {}),
             terminal: null, state: "planned" as const };
@@ -506,21 +587,28 @@ export class HerdrAppProvider implements TerminalProvider {
     }
 
     // 4. Reveal: the person asked for this view.
-    const revealed = await this.reveal(created, written.revision);
+    return this.present(state, view, created, written.revision, notes, earlier.stale);
+  }
+
+  /** Shows these Rig layout views of an open, retires the stale records of an earlier open once they show, and says
+   *  what is opened. */
+  private async present(state: ClientState, view: ComposedView, records: ViewRecord[], revision: string, notes: string[], stale: readonly string[]): Promise<OpenViewResult> {
+    const revealed = await this.reveal(records, revision);
     notes.push(...revealed.notes);
-    await files.save(state);
+    await this.deps.files.save(state);
+    if (stale.length) notes.push(...await this.retire(state, stale));
     // Viewers this write released (kept from an earlier failed rewrite) end now, once the app shows it.
     if (state.pendingEnds.length) notes.push(...await this.endPending(state));
     // `opened` is what the app is known to show (terminal-provider.ts); an unconfirmed view keeps its journal and
     // viewers, and its seats are reported as unconfirmed, as the herdr adapter does. No retry, no rollback.
-    const seats = created.flatMap((v) => v.viewers.map((viewer) => viewer.seat));
+    const seats = records.flatMap((v) => v.viewers.map((viewer) => viewer.seat));
     const opened = revealed.confirmed ? seats : [];
     const degraded = revealed.confirmed ? view.degraded
       : [...view.degraded, ...seats.map((seat) => ({ seat, host: HERDR_APP_PROVIDER, code: "pane_unconfirmed" as const, reason: HERDR_APP_UNCONFIRMED_REASON }))];
     return {
       provider: HERDR_APP_PROVIDER, ok: opened.length > 0 || view.opened.length === 0,
-      opened, absent: view.absent, degraded, pages: created.length,
-      space: { id: created[0]!.id, label: created[0]!.name },
+      opened, absent: view.absent, degraded, pages: records.length,
+      space: { id: records[0]!.id, label: records[0]!.name },
       ...(notes.length ? { notes } : {}),
     };
   }
@@ -533,6 +621,9 @@ export class HerdrAppProvider implements TerminalProvider {
     const notes = await this.reconcileState(state);
     if (!view.pages.length) return fail("nothing_to_open", "No attachable seats in this view; nothing was started.", { absent: view.absent, degraded: view.degraded });
     this.deps.ownWork?.();
+    // An earlier open of this view that still shows the same seats is placed already; a stale one is replaced below.
+    const earlier = this.earlierOpen(state, view, true);
+    if (earlier.reuse) return this.placed(view, earlier.reuse, notes);
     // The space is named after this, through the view's folder, and it's the only name a person sees for the view: a rig's
     // view takes the rig's own name, never its id.
     const name = (view.id.startsWith("rig:") && view.rigName) || (view.viewDescriptor?.name ?? view.spaceLabel ?? view.id);
@@ -546,7 +637,7 @@ export class HerdrAppProvider implements TerminalProvider {
           const nonce = this.nonce();
           if (pane.attachArgv && !pane.readOnly && !readOnlyTile(pane.attachArgv)) unshaped.push(pane.label);
           return { cellId: cellId(id, pane.seat, nonce), seat: pane.seat, label: pane.label, ...(pane.runtime ? { runtime: pane.runtime } : {}),
-            nonce, argv: tabLabelledArgv(coreViewerArgv(pane, nonce), pane.label), readOnly: pane.readOnly,
+            nonce, ...this.resumable(nonce, tabLabelledArgv(coreViewerArgv(pane, nonce), pane.label), pane.label), tile: composedTile(pane), readOnly: pane.readOnly,
             attach: pane.attachArgv ? "local" as const : "remote" as const, terminal: null, state: "planned" as const };
         }),
       };
@@ -563,11 +654,17 @@ export class HerdrAppProvider implements TerminalProvider {
       return fail("viewer_start_failed", `herdr-core did not start viewers for ${failed.join(", ")} (${describeCore(this.deps.hc)}): ${firstReason ?? "unknown error"}; this open was rolled back.`,
         { absent: view.absent, degraded: view.degraded, notes: [...notes, ...rollback] });
     }
+    if (earlier.stale.length) notes.push(...await this.retire(state, earlier.stale));
+    return this.placed(view, created, notes);
+  }
+
+  /** What a core placement says: placed, not seen, since nothing here can see the window that shows it. */
+  private placed(view: ComposedView, records: ViewRecord[], notes: string[]): OpenViewResult {
     return {
       provider: HERDR_APP_PROVIDER, ok: true,
-      opened: created.flatMap((v) => v.viewers.map((viewer) => viewer.seat)), absent: view.absent, degraded: view.degraded, pages: created.length,
-      space: { id: created[0]!.id, label: created[0]!.name },
-      placement: { mode: "core", visibility: "unconfirmed", core: this.core(), viewId: created[0]!.id, host: this.host() },
+      opened: records.flatMap((v) => v.viewers.map((viewer) => viewer.seat)), absent: view.absent, degraded: view.degraded, pages: records.length,
+      space: { id: records[0]!.id, label: records[0]!.name },
+      placement: { mode: "core", visibility: "unconfirmed", core: this.core(), viewId: records[0]!.id, host: this.host() },
       ...(notes.length ? { notes } : {}),
     };
   }
@@ -597,7 +694,7 @@ export class HerdrAppProvider implements TerminalProvider {
       ...(inCore ? [`herdr.space=openrig-${view.id}`, `herdr.tab=openrig-${viewer.cellId}`] : []),
     ].flatMap((label) => ["--label", label]);
     const cwd = inCore ? this.spaceFolder(view) : this.deps.viewerCwd;
-    const run = await this.deps.hc(["run", "--bg", "--no-parent", "--no-notify", "--json", "--cwd", cwd, ...labels, "--", ...viewer.argv]);
+    const run = await this.deps.hc(["run", "--bg", "--no-parent", "--no-notify", ...(viewer.keep ? ["--keep"] : []), "--json", "--cwd", cwd, ...labels, "--", ...viewer.argv]);
     const address = (run.json as { address?: unknown } | null)?.address;
     if (run.exit === 0 && typeof address === "string") return { address };
     const reason = run.error?.message || `hc exited ${run.exit}`;
@@ -744,13 +841,17 @@ export class HerdrAppProvider implements TerminalProvider {
         removals.push({ terminal: viewer.terminal, seat: viewer.seat, cellId: viewer.cellId, nonce: viewer.nonce, argv: viewer.argv, since, ...placement });
       } else if (viewer.state === "start-unknown" || (viewer.state === "planned" && !opts.neverWritten)) {
         removals.push({ terminal: null, seat: viewer.seat, cellId: viewer.cellId, nonce: viewer.nonce, argv: viewer.argv, since, ...placement });
+      } else if (viewer.state === "planned") {
+        neverStarted.push(viewer.nonce);
       }
     };
+    const neverStarted: string[] = [];
     for (const view of state.views) {
       const removed = viewIds.includes(view.id) ? view.viewers : view.viewers.filter((viewer) => cells.includes(viewer.cellId));
       if (removed.length || viewIds.includes(view.id)) touchesLayout ||= view.placement !== "core";
       removed.forEach(take(view));
     }
+    for (const nonce of neverStarted) await this.forget(nonce);
     state.views = state.views.filter((view) => !viewIds.includes(view.id))
       .map((view) => ({ ...view, viewers: view.viewers.filter((viewer) => !cells.includes(viewer.cellId)) }));
     const notes: string[] = [];
@@ -821,9 +922,10 @@ export class HerdrAppProvider implements TerminalProvider {
     return notes;
   }
 
-  /** Removes a viewer's gate file once the viewer is gone. */
-  private async closeGate(nonce: string): Promise<void> {
+  /** Removes a viewer's gate and resume files once the viewer is gone. */
+  private async forget(nonce: string): Promise<void> {
     await rm(this.gatePath(nonce), { force: true }).catch(() => {});
+    await rm(this.tilePath(nonce), { force: true }).catch(() => {});
   }
 
   /** Ends a viewer only when the journal, its labels and its exact argv all say it is this OpenRig's. `kept`: still
@@ -850,7 +952,7 @@ export class HerdrAppProvider implements TerminalProvider {
       terminal = hit.address as string;
     }
     const seen = await terminalState(this.deps.hc, terminal);
-    if (seen.state === "gone") { await this.closeGate(end.nonce); return { kept: false }; }
+    if (seen.state === "gone") { await this.forget(end.nonce); return { kept: false }; }
     if (seen.state === "unknown") return { kept: true, note: `Viewer ${terminal} was left running for now: core could not be asked (${seen.reason}).` };
     const t = seen.record;
     const ours = t.labels?.["openrig.role"] === "viewer" && t.labels?.["openrig.op"] === end.nonce
@@ -858,7 +960,7 @@ export class HerdrAppProvider implements TerminalProvider {
       && JSON.stringify(t.argv) === JSON.stringify(end.argv);
     if (!ours) return { kept: false, left: true, note: `Viewer ${terminal} was left in place: it can't be verified as this OpenRig's.` };
     const killed = await this.deps.hc(["kill", terminal]);
-    if (killed.exit === 0) await this.closeGate(end.nonce);
+    if (killed.exit === 0) await this.forget(end.nonce);
     return killed.exit === 0 ? { kept: false } : { kept: true, note: `Viewer ${terminal} could not be ended yet: ${killed.error?.message ?? `hc exited ${killed.exit}`}.` };
   }
 }

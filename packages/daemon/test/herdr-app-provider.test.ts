@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +27,29 @@ const composed = (panes: ComposedPane[]): ComposedView => ({
   id: "rig:demo", opened: panes, absent: [], degraded: [], pages: [panes], viewDescriptor: { kind: "fixed", name: "demo" },
 });
 
+/** The resume file a viewer's argv runs (`/bin/sh -c 'exec /bin/sh "$1"' … <file>`): its last word. */
+const resumeFileOf = (argv: readonly string[]) => argv[argv.length - 1]!;
+/** The viewer program a resume file runs: its `exec` line, unquoted. */
+function programOf(t: { argv: readonly string[] }): string[] {
+  const line = readFileSync(resumeFileOf(t.argv), "utf8").split("\n").find((l) => l.startsWith("exec "))!.slice(5);
+  const words: string[] = [];
+  let word = "";
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === " ") { words.push(word); word = ""; continue; }
+    if (line.startsWith(`"'"`, i)) { word += "'"; i += 2; continue; }
+    const end = line.indexOf("'", i + 1);
+    word += line.slice(i + 1, end);
+    i = end;
+  }
+  return [...words, word];
+}
+/** The command a resume file reports as its OSC 7577 resume record, or null without a file. */
+function recordOf(argv: readonly string[]): string[] | null {
+  if (!existsSync(resumeFileOf(argv))) return null;
+  const encoded = /:argv=([A-Za-z0-9+/=,]+)"/.exec(readFileSync(resumeFileOf(argv), "utf8"))![1]!;
+  return encoded.split(",").map((b) => Buffer.from(b, "base64").toString("utf8"));
+}
+
 /** A simulated herdr-app window and herdr-core, with one event log for ordering. */
 class World {
   log: string[] = [];
@@ -32,7 +57,7 @@ class World {
   /** The strip renders new writes (the app's watcher applied them). */
   applies = true;
   statusKind: AppReply["kind"] = "ok";
-  terminals = new Map<string, { state: string; argv: string[]; labels: Record<string, string> }>();
+  terminals = new Map<string, { state: string; argv: string[]; labels: Record<string, string>; keep?: boolean }>();
   next = 10;
   failRun = new Set<number>();
   failRunKind = "invalid_params";
@@ -50,6 +75,17 @@ class World {
   /** Runs after each viewer start (to change the world mid-open). */
   onRun: (() => void) | null = null;
   constructor(readonly home: string) {}
+
+  /** herdr-core restarts (`hc server stop`, then start): a terminal started without --keep is gone; a kept one comes
+   *  back at its address running the command its resume record names, or a plain shell when it reported none. */
+  restart() {
+    for (const [address, t] of this.terminals) {
+      if (t.state !== "live") continue;
+      if (!t.keep) { this.terminals.delete(address); continue; }
+      t.argv = recordOf(t.argv) ?? ["/bin/bash"];
+    }
+    this.log.push("core:restart");
+  }
 
   /** What the rig-strip would record if it rendered the current file now. */
   render(files: HerdrAppClientFiles) {
@@ -98,7 +134,7 @@ class World {
         return { exit: -1, json: null, stdout: "", error: { message: "hc timed out" } };
       }
       const address = `t${this.next++}`;
-      this.terminals.set(address, { state: "live", argv, labels });
+      this.terminals.set(address, { state: "live", argv, labels, keep: args.includes("--keep") });
       this.log.push(`run:${address}`);
       this.onRun?.();
       return { exit: 0, json: { address, state: "live" }, stdout: "" };
@@ -163,7 +199,7 @@ beforeEach(() => {
 afterEach(() => { provider?.stop(); rmSync(home, { recursive: true, force: true }); });
 
 describe("HerdrAppProvider.openView", () => {
-  it("journals first, starts each viewer with labels and no --keep (an interactive one gated, a read-only one as composed), writes once, then reveals and opens the gate", async () => {
+  it("journals first, starts each viewer kept from its resume file with labels (an interactive one gated, a read-only one as composed), writes once, then reveals and opens the gate", async () => {
     const build = pane("dev.build@demo");
     const qa = pane("dev.qa@demo", true);
     const result = await provider.openView(composed([build, qa]));
@@ -173,16 +209,21 @@ describe("HerdrAppProvider.openView", () => {
     expect(world.log.filter((e) => e.startsWith("write:"))).toEqual(["write:t10,t11"]);
     const t = world.terminals.get("t10")!;
     expect(t.labels).toMatchObject({ "openrig.daemon": "inst1", "openrig.role": "viewer", "openrig.op": "n2", "openrig.seat": "dev.build@demo" });
+    // Kept: hc runs the viewer's resume file, which names that same command as its resume record.
+    expect(t.keep).toBe(true);
+    expect(t.argv).toEqual(["/bin/sh", "-c", 'exec /bin/sh "$1"', "openrig-viewer", join(home, "tiles", "n2.sh")]);
+    expect(recordOf(t.argv)).toEqual(t.argv);
     // The interactive viewer: its gate file, the same seat's read-only tile, then the view's writable tile, unchanged.
     const gate = join(home, "viewers", "n2.shown");
-    expect(t.argv.slice(0, 9)).toEqual(["/bin/sh", "-c", expect.stringContaining("exec tail -f /dev/null"), "openrig-viewer", "n2", gate,
+    const program = programOf(t);
+    expect(program.slice(0, 9)).toEqual(["/bin/sh", "-c", expect.stringContaining("exec tail -f /dev/null"), "openrig-viewer", "n2", gate,
       expect.stringMatching(/^\d+$/), "herdr-app did not show this view within 10 minutes of its open, so this cell takes no input. Reopen it with: rig terminal open rig:demo --provider herdr-app",
       tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "dev.build@demo", true)[2]]);
-    expect(Number(t.argv[6])).toBeGreaterThan(Math.floor(Date.now() / 1000) + 9 * 60);
-    expect(t.argv.slice(9)).toEqual(build.attachArgv);
+    expect(Number(program[6])).toBeGreaterThan(Math.floor(Date.now() / 1000) + 9 * 60);
+    expect(program.slice(9)).toEqual(build.attachArgv);
     // The read-only viewer runs its read-only tile as composed, with no gate.
-    expect(world.terminals.get("t11")!.argv.slice(3, 5)).toEqual(["openrig-viewer", "n3"]);
-    expect(world.terminals.get("t11")!.argv.slice(5)).toEqual(qa.attachArgv);
+    expect(programOf(world.terminals.get("t11")!).slice(3, 5)).toEqual(["openrig-viewer", "n3"]);
+    expect(programOf(world.terminals.get("t11")!).slice(5)).toEqual(qa.attachArgv);
     // Reveal order: switch to the Rig layout, then select the view once the app shows the write. Nothing else.
     const sw = world.log.findIndex((e) => e.startsWith("do:layout.switch"));
     const sel = world.log.findIndex((e) => e.startsWith(`do:layout.select:{"stack":"rig-work","child":"${result.space!.id}"}`));
@@ -210,8 +251,8 @@ describe("HerdrAppProvider.openView", () => {
       expect((await viewers()).map((v) => v.gate)).toEqual(["pending", undefined]);
       // The cell's own deadline is the journal's, rounded up to a whole second, so the cell never gives up first.
       const journalled = Date.parse((await viewers())[0]!.gateUntil!) / 1000;
-      expect(Number(world.terminals.get("t10")!.argv[6])).toBe(Math.ceil(journalled));
-      expect(Number(world.terminals.get("t10")!.argv[6])).toBeGreaterThanOrEqual(journalled);
+      expect(Number(programOf(world.terminals.get("t10")!)[6])).toBe(Math.ceil(journalled));
+      expect(Number(programOf(world.terminals.get("t10")!)[6])).toBeGreaterThanOrEqual(journalled);
       expect(result.notes?.join(" ")).toContain("OpenRig waits 10 minutes; after that each cell says so, and the view has to be opened again");
       world.applies = true;
       world.render(files);
@@ -331,7 +372,7 @@ describe("HerdrAppProvider.openView", () => {
       const result = await provider.openView(composed([odd, pane("dev.ops@demo")]));
       expect(result.notes?.join(" ")).toContain("dev.build · S1: OpenRig could not build a read-only view of this seat");
       expect((await viewers()).map((v) => [v.seat, v.gate])).toEqual([["dev.build@demo", undefined], ["dev.ops@demo", "open"]]);
-      expect(world.terminals.get("t10")!.argv.join(" ")).toContain("could not build a read-only view of this seat");
+      expect(programOf(world.terminals.get("t10")!).join(" ")).toContain("could not build a read-only view of this seat");
       expect(existsSync(gateOf("n2"))).toBe(false);
     });
 
@@ -360,7 +401,7 @@ describe("HerdrAppProvider.openView", () => {
     expect((result.notes ?? []).join(" ")).not.toContain("read-only");
     const saved = await files.load();
     expect(saved.views[0]!.viewers.map((v) => v.attach)).toEqual(["remote", "remote"]);
-    expect(saved.views[0]!.viewers[0]!.argv.slice(4)).toEqual(["n2", "/bin/sh", "-c", remoteRw.paneCommand]);
+    expect(programOf(saved.views[0]!.viewers[0]!).slice(4)).toEqual(["n2", "/bin/sh", "-c", remoteRw.paneCommand]);
 
     // Old journal without `attach` migrates by checking whether argv contains "openrig-tile"
     const raw = JSON.parse(readFileSync(files.journalPath, "utf8")) as { views: Array<{ viewers: Array<Record<string, unknown>> }> };
@@ -638,16 +679,20 @@ describe("HerdrAppProvider core placement: no window on this machine, a herdr-co
     expect(world.cwds).toEqual([folder, folder]);
     expect(existsSync(folder)).toBe(true);
     // The interactive tile runs at once (no gate file, no read-only stand-in) beside the headless-size watch.
-    expect(buildT.argv.slice(6)).toEqual(build.attachArgv);
-    expect(buildT.argv[2]).toContain("refresh-client");
-    expect(buildT.argv.join(" ")).not.toContain(".shown");
+    expect(programOf(buildT).slice(6)).toEqual(build.attachArgv);
+    expect(programOf(buildT)[2]).toContain("refresh-client");
+    expect(programOf(buildT).join(" ")).not.toContain(".shown");
     expect(journal.viewers.map((v) => [v.state, v.gate])).toEqual([["live", undefined], ["live", undefined]]);
     // A read-only seat is shown as composed.
-    expect(qaT.argv.slice(6)).toEqual(qa.attachArgv);
-    // herdr-app names an unnamed tab after argv[4] of a `sh -c` wrapper: the seat's label, which the script's first shift
-    // drops, then the nonce the ownership check reads.
+    expect(programOf(qaT).slice(6)).toEqual(qa.attachArgv);
+    // herdr-app names an unnamed tab after argv[4] of a `sh -c` wrapper: the seat's label. Both the command hc runs (the
+    // resume file's launcher, kept) and the viewer program it execs carry it; each script's first shift drops it, and the
+    // program then has the nonce the ownership check reads.
     for (const [t, p, v] of [[buildT, build, journal.viewers[0]!], [qaT, qa, journal.viewers[1]!]] as const) {
-      expect(t.argv.slice(2, 6)).toEqual([expect.stringMatching(/^shift; shift;/), "openrig-viewer", p.label, v.nonce]);
+      expect(t.keep).toBe(true);
+      expect(t.argv).toEqual(["/bin/sh", "-c", 'shift; exec /bin/sh "$1"', "openrig-viewer", p.label, join(home, "tiles", `${v.nonce}.sh`)]);
+      expect(recordOf(t.argv)).toEqual(t.argv);
+      expect(programOf(t).slice(2, 6)).toEqual([expect.stringMatching(/^shift; shift;/), "openrig-viewer", p.label, v.nonce]);
       expect(v.argv).toEqual(t.argv);
     }
   });
@@ -774,6 +819,145 @@ describe("HerdrAppProvider core placement: no window on this machine, a herdr-co
     await provider.closeView(core.space!.id);
     expect(world.terminals.get("t11")!.state).toBe("finished");
     expect(world.log.some((e) => e.startsWith("write:"))).toBe(false);
+  });
+});
+
+describe("HerdrAppProvider across a herdr-core restart, and opening a view again", () => {
+  const coreOpen = async (panes: ComposedPane[]) => {
+    world.statusKind = "unavailable";
+    return provider.openView(composed(panes));
+  };
+  const shownTerminals = () => referencedTerminals(JSON.parse(readFileSync(files.rigPath, "utf8")) as LayoutNode);
+
+  it("each resume file reports the command hc runs as the viewer's resume record, from the viewer's own process, keeping the token from the viewer", async () => {
+    await provider.openView(composed([pane("dev.build@demo")])); // t10, in the Rig layout
+    await coreOpen([pane("dev.qa@demo")]); // t11, in core, its tab named
+    for (const address of ["t10", "t11"]) {
+      const t = world.terminals.get(address)!;
+      const file = resumeFileOf(t.argv);
+      const out = join(home, `${address}.record`);
+      // A test has no terminal, so the record goes to a file instead of /dev/tty, and the viewer program (which waits on
+      // its seat) is a stand-in that prints what it sees. The command hc runs, and the record, are unchanged.
+      writeFileSync(file, readFileSync(file, "utf8").replace("> /dev/tty", `> '${out}'`)
+        .replace(/^exec .*$/m, () => `exec /bin/sh -c 'printf "%s|%s" "\${OSC7577_TOKEN-unset}" "$$"'`));
+      const [token, pid] = execFileSync(t.argv[0]!, t.argv.slice(1), { env: { PATH: process.env["PATH"], OSC7577_TOKEN: "t0ken" }, encoding: "utf8" }).split("|");
+      expect(token).toBe("unset");
+      const record = readFileSync(out, "utf8");
+      expect(record.startsWith("\u001b]7577;") && record.endsWith("\u001b\\")).toBe(true);
+      const [body, mac] = record.slice(7, -2).split(":mac=");
+      expect(body).toMatch(new RegExp(`^pid=${pid}:time=[1-9][0-9]*:argv=`));
+      expect(body!.split(":argv=")[1]!.split(",").map((b) => Buffer.from(b, "base64").toString())).toEqual(t.argv);
+      expect(mac).toBe(createHash("sha256").update(`${body}:t0ken`).digest("hex"));
+    }
+  });
+
+  it("after a herdr-core restart each kept viewer is the same viewer again: same address, live, its cell and gate kept, nothing started, ended or rewritten", async () => {
+    await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo", true)]));
+    world.log = [];
+    world.restart();
+    expect(await provider.reconcile()).toEqual([]);
+    expect((await files.load()).views[0]!.viewers.map((v) => [v.terminal, v.state])).toEqual([["t10", "live"], ["t11", "live"]]);
+    expect(shownTerminals()).toEqual(["t10", "t11"]);
+    // The resumed gated viewer finds its gate open, so it runs the writable tile again.
+    expect(existsSync(join(home, "viewers", "n2.shown"))).toBe(true);
+    expect(world.log.filter((e) => /^(run|kill|write):/.test(e))).toEqual([]);
+    // A core-placed view's viewers come back the same way: no shell to report.
+    await coreOpen([pane("dev.ops@demo")]);
+    world.restart();
+    expect(await provider.reconcile()).toEqual([]);
+    expect((await files.load()).views.flatMap((v) => v.viewers).map((v) => v.state)).toEqual(["live", "live", "live"]);
+  });
+
+  it("a kept viewer herdr-core brings back as a plain shell (no resume record) is never shown as the viewer: its cell is rewritten without it, and the shell is left running", async () => {
+    await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo")]));
+    rmSync(join(home, "tiles", "n3.sh"));
+    world.log = [];
+    world.restart();
+    const notes = await provider.reconcile();
+    expect(notes).toEqual([expect.stringContaining("dev.qa · S1: viewer t11 came back as a plain shell after herdr-core lost its program; its cell no longer shows it, and OpenRig left the shell running")]);
+    expect(shownTerminals()).toEqual(["t10"]);
+    expect(world.terminals.get("t11")!.state).toBe("live");
+    expect(world.log.some((e) => e.startsWith("kill:"))).toBe(false);
+    expect(await provider.reconcile()).toEqual([]);
+  });
+
+  it("opening a view again reuses the earlier open while every viewer runs, after a core restart too: one view, nothing started, the same view selected", async () => {
+    const panes = () => [pane("dev.build@demo"), pane("dev.qa@demo", true)];
+    const first = await provider.openView(composed(panes()));
+    world.log = [];
+    const again = await provider.openView(composed(panes()));
+    expect(again).toMatchObject({ ok: true, opened: ["dev.build@demo", "dev.qa@demo"], degraded: [], space: first.space });
+    expect(world.runs).toBe(2);
+    expect((await files.load()).views.map((v) => v.id)).toEqual([first.space!.id]);
+    expect(world.log.some((e) => e.startsWith("kill:"))).toBe(false);
+    expect(world.log).toContain(`do:layout.select:{"stack":"rig-work","child":"${first.space!.id}"}`);
+    world.restart();
+    expect((await provider.openView(composed(panes()))).space).toEqual(first.space);
+    expect(world.runs).toBe(2);
+  });
+
+  it("opening a view again replaces an earlier open whose viewer ended: the new view shows first, then the old one's viewers end and it leaves the file, journal and tiles", async () => {
+    const first = await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo")]));
+    world.terminals.get("t10")!.state = "finished"; // its viewer ended outside OpenRig
+    world.log = [];
+    const again = await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo")]));
+    expect(again).toMatchObject({ ok: true, opened: ["dev.build@demo", "dev.qa@demo"] });
+    expect(again.space!.id).not.toBe(first.space!.id);
+    expect((await files.load()).views.map((v) => v.id)).toEqual([again.space!.id]);
+    expect(world.terminals.get("t11")!.state).toBe("finished");
+    expect(world.log.indexOf("kill:t11")).toBeGreaterThan(world.log.findIndex((e) => e.startsWith("do:layout.select")));
+    expect(shownTerminals()).toEqual(["t12", "t13"]);
+    expect([existsSync(join(home, "tiles", "n2.sh")), existsSync(join(home, "tiles", "n3.sh"))]).toEqual([false, false]);
+  });
+
+  it("a reopen replaces an earlier open whose cell gave up waiting for herdr-app (its cell says to open the view again)", async () => {
+    makeProvider({ gateWindowMs: 50 });
+    world.applies = false;
+    const first = await provider.openView(composed([pane("dev.build@demo")]));
+    await new Promise((r) => setTimeout(r, 120));
+    world.applies = true;
+    const again = await provider.openView(composed([pane("dev.build@demo")]));
+    expect(again).toMatchObject({ ok: true, opened: ["dev.build@demo"] });
+    expect(again.space!.id).not.toBe(first.space!.id);
+    expect((await files.load()).views.map((v) => v.id)).toEqual([again.space!.id]);
+    expect(world.terminals.get("t10")!.state).toBe("finished");
+  });
+
+  it("a reopen with other seats replaces the earlier open; another view's records are never reused or touched", async () => {
+    const other = await provider.openView({ ...composed([pane("dev.ops@demo")]), id: "rig:other", viewDescriptor: { kind: "fixed", name: "other" } });
+    const first = await provider.openView(composed([pane("dev.build@demo")]));
+    const again = await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo")]));
+    expect(again.space!.id).not.toBe(first.space!.id);
+    expect((await files.load()).views.map((v) => v.id)).toEqual([other.space!.id, again.space!.id]);
+    expect([world.terminals.get("t10")!.state, world.terminals.get("t11")!.state]).toEqual(["live", "finished"]);
+  });
+
+  it("in herdr-core placement too: a reopen reuses a placed view while its viewers run, and replaces it once one has ended", async () => {
+    const first = await coreOpen([pane("dev.build@demo")]);
+    const again = await coreOpen([pane("dev.build@demo")]);
+    expect(again).toMatchObject({ ok: true, space: first.space, placement: { mode: "core", viewId: first.space!.id } });
+    expect(world.runs).toBe(1);
+    world.terminals.get("t10")!.state = "finished";
+    const replaced = await coreOpen([pane("dev.build@demo")]);
+    expect(replaced.space!.id).not.toBe(first.space!.id);
+    expect((await files.load()).views.map((v) => v.id)).toEqual([replaced.space!.id]);
+    expect(existsSync(join(home, "spaces", `demo-${first.space!.id}`))).toBe(false);
+  });
+
+  it("closing a view removes its viewers' resume files with their gates", async () => {
+    const opened = await provider.openView(composed([pane("dev.build@demo")]));
+    expect(existsSync(join(home, "tiles", "n2.sh"))).toBe(true);
+    await provider.closeView(opened.space!.id);
+    expect([existsSync(join(home, "tiles", "n2.sh")), existsSync(join(home, "viewers", "n2.shown"))]).toEqual([false, false]);
+  });
+
+  it("a viewer whose resume file can't be written starts as before: its own program, not kept", async () => {
+    writeFileSync(join(home, "tiles"), "not a folder");
+    const result = await provider.openView(composed([pane("dev.build@demo")]));
+    expect(result.ok).toBe(true);
+    const t = world.terminals.get("t10")!;
+    expect(t.keep).toBe(false);
+    expect(t.argv.slice(3, 5)).toEqual(["openrig-viewer", "n2"]);
   });
 });
 

@@ -22,6 +22,12 @@ export interface ViewerRecord {
   nonce: string;
   /** The exact argv the viewer was started with (verified before it is ever ended). */
   argv: string[];
+  /** Started kept (`hc run --keep`): `argv` runs the viewer's resume file, which names `argv` as its resume command, so
+   *  herdr-core restarts the same viewer in place after it loses it. */
+  keep?: true;
+  /** The pane's attach program as the view composed it (its tile, or its ssh command). A later open of the same view
+   *  reuses this viewer only while that is unchanged. */
+  tile?: string[];
   /** As the view composed the pane: a read-only tile only shows its seat; an interactive one takes typed keys. */
   readOnly: boolean;
   /** Interactive local viewers only. pending: the app hasn't shown it yet, so it takes no input; open: its gate file is
@@ -33,7 +39,8 @@ export interface ViewerRecord {
   attach: "local" | "remote";
   terminal: string | null;
   /** planned: journalled, not confirmed started; start-unknown: hc run outcome unknown; live: its terminal is known; ended: written as an ended cell;
-   *  replaced (core placement): herdr-core brought its terminal back as a plain shell, left running and never ended. */
+   *  replaced: herdr-core brought its terminal back as a plain shell, left running and never ended (in the Rig layout, its
+   *  cell is written as ended). */
   state: "planned" | "start-unknown" | "live" | "ended" | "replaced";
 }
 
