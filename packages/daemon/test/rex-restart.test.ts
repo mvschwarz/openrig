@@ -9,18 +9,20 @@ import type { RexLayoutNode } from "../src/domain/terminal/rex-layout.js";
 import { rexTileDir, rexTileScript, rexTrustRule, writeRexTileFile } from "../src/domain/terminal/rex-tile-files.js";
 import type { RexTransport } from "../src/domain/terminal/rex-transport.js";
 import type { ComposedPane, ComposedView } from "../src/domain/terminal/terminal-provider.js";
+import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 
 const RECORDS = "com.superlogical.terminal.program_resume_records";
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const tempDir = () => { const dir = mkdtempSync(path.join(tmpdir(), "rex-tiles-")); dirs.push(dir); return dir; };
 
-const attachArgv = (seat: string, readOnly = false) =>
-  ["/bin/sh", "-c", `echo attach ${readOnly ? "-r " : ""}"$1"`, "openrig-tile", seat, "/usr/bin/tmux", "-L", "openrig"];
+/** The composer's real attach program for a local seat: writable tiles attach as tmux clients, read-only ones mirror. */
+const attachArgv = (seat: string, readOnly = false) => tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], seat, readOnly);
 const pane = (seat: string, readOnly = false): ComposedPane => ({
   seat, label: seat, readOnly, attachArgv: attachArgv(seat, readOnly), paneCommand: attachArgv(seat, readOnly).join(" "),
 });
-const viewOf = (panes: ComposedPane[]): ComposedView => ({ id: "rig:acme", opened: panes, absent: [], degraded: [], pages: [panes], localTmuxServer: ["-L", "openrig"] });
+const viewOf = (panes: ComposedPane[], extra: Partial<ComposedView> = {}): ComposedView =>
+  ({ id: "rig:acme", opened: panes, absent: [], degraded: [], pages: [panes], localTmuxServer: ["-L", "openrig"], ...extra });
 
 interface Session { id: string; label: string; blocks: Array<{ id: string; records?: unknown[] }> }
 
@@ -52,15 +54,21 @@ function fakeRex(sessions: Session[], newRecords: (command: string[]) => unknown
   return { transport, requests };
 }
 
-/** The daemon tmux server's clients and the process table: `clients` are tmux client pids, `parents` maps pid to ppid. */
-function fakeExec(clients: string[], parents: Record<string, string>) {
+interface FakeClient { pid: number; session: string; readOnly?: boolean }
+interface FakeProcess { pid: number; ppid: number; args: string }
+
+/** The daemon tmux server's clients (pid, session, mode), as `tmux list-clients` prints them, and the process table, as
+ *  `ps -o pid=,ppid=,args=` prints it. */
+function fakeExec(clients: FakeClient[], processes: FakeProcess[]) {
   return async (file: string, args: string[]): Promise<string> => {
     if (file === "/bin/sh") return "/usr/bin/tmux\n";
-    if (file === "/usr/bin/tmux" && args.includes("list-clients")) return clients.map((pid) => `${pid}\tacme\t0\t`).join("\n");
-    if (file === "/bin/ps") return Object.entries(parents).map(([pid, ppid]) => `${pid} ${ppid}`).join("\n");
+    if (file === "/usr/bin/tmux" && args.includes("list-clients")) return clients.map((c) => `${c.pid}\t${c.session}\t${c.readOnly ? 1 : 0}\t`).join("\n");
+    if (file === "/bin/ps") return processes.map((p) => `${String(p.pid).padStart(6)} ${String(p.ppid).padStart(6)} ${p.args}`).join("\n");
     throw new Error(`unexpected ${file}`);
   };
 }
+/** A tile's own process, running its attach program (the file exec'd it, so the pid is the record's owner). */
+const tileProcess = (pid: number, pane: ComposedPane): FakeProcess => ({ pid, ppid: 1, args: pane.attachArgv!.join(" ") });
 
 const methods = (requests: Array<{ method: string }>) => requests.map((r) => r.method);
 const noWait = async () => {};
@@ -115,11 +123,12 @@ describe("rex restart: tiles Rex can restart", () => {
     expect(execFileSync("/bin/sh", [file], { env: { PATH: process.env["PATH"] }, encoding: "utf8" })).toBe("attached\n");
   });
 
-  it("names the same file for the same attach program, and keeps its content", () => {
+  it("names the same file for the same view, place and attach program, and another for any other", () => {
     const dir = rexTileDir(tempDir());
-    const first = writeRexTileFile(dir, attachArgv("a@r"));
-    expect(writeRexTileFile(dir, attachArgv("a@r"))).toBe(first);
-    expect(writeRexTileFile(dir, attachArgv("a@r", true))).not.toBe(first);
+    const first = writeRexTileFile(dir, attachArgv("a@r"), "owner-1");
+    expect(writeRexTileFile(dir, attachArgv("a@r"), "owner-1")).toBe(first);
+    expect(writeRexTileFile(dir, attachArgv("a@r", true), "owner-1")).not.toBe(first);
+    expect(writeRexTileFile(dir, attachArgv("a@r"), "owner-2")).not.toBe(first);
   });
 
   it("says how to let Rex restart the tiles when Rex keeps their record but doesn't trust it", async () => {
@@ -143,67 +152,136 @@ describe("rex restart: tiles Rex can restart", () => {
 });
 
 describe("rex restart: reopening reuses the session OpenRig opened for the view", () => {
-  /** A session restored after a Rex restart: each block's record names this view's tile file, with its owner's pid. */
-  function restored(dir: string, panes: ComposedPane[], owners: number[], extra: Partial<Session> = {}): Session {
-    const real = rexTileDir(dir);
-    return {
-      id: "session:restored", label: "acme",
-      blocks: panes.map((p, i) => ({ id: `old/b${i}`, records: [{ owner: { pid: owners[i] }, command: ["/bin/sh", writeRexTileFile(real, p.attachArgv!)], trusted: true }] })),
-      ...extra,
+  /** The tile files an open of `view` writes, in layout order: what Rex's records name in that view's session. */
+  async function tileFiles(dir: string, view: ComposedView): Promise<string[]> {
+    const { transport, requests } = fakeRex([]);
+    await new RexAdapter({ transport, sleep: noWait, tileDir: dir }).openView(view);
+    const files: string[] = [];
+    const walk = (node: RexLayoutNode) => {
+      if ("block" in node) { if (node.block.options.command[0] === "/bin/sh") files.push(node.block.options.command[1]!); }
+      else { walk(node.split.before); walk(node.split.after); }
     };
+    for (const r of requests.filter((r) => r.method === "session.new_window")) walk(r.params["layout"] as RexLayoutNode);
+    return files;
   }
+  /** A session as Rex holds it after a restart: each tile block's record names its file, with its owner's pid. */
+  const restored = (files: string[], owners: number[], extra: Partial<Session> = {}): Session => ({
+    id: "session:restored", label: "acme",
+    blocks: files.map((file, i) => ({ id: `old/b${i}`, records: [{ owner: { pid: owners[i] }, command: ["/bin/sh", file], trusted: true }] })),
+    ...extra,
+  });
+  const reopen = (sessions: Session[], dir: string, view: ComposedView, exec: ReturnType<typeof fakeExec>) => {
+    const rex = fakeRex(sessions);
+    return { rex, result: new RexAdapter({ transport: rex.transport, sleep: noWait, tileDir: dir, exec }).openView(view, { reuseLive: true }) };
+  };
 
-  it("focuses the session whose tiles are this view's, every one attached, and opens nothing", async () => {
+  it("focuses the session that shows this view, a writable tile attached to its seat and a read-only tile mirroring its own", async () => {
     const dir = tempDir();
     const panes = [pane("a@r"), pane("b@r", true)];
-    const { transport, requests } = fakeRex([restored(dir, panes, [4242, 4343])]);
-    // a@r's client is a child of its tile (the managed loop); b@r's tile exec'd tmux, so the client is the owner.
-    const exec = fakeExec(["5555", "4343"], { "5555": "4242", "4242": "1", "4343": "1" });
-    const res = await new RexAdapter({ transport, sleep: noWait, tileDir: dir, exec }).openView(viewOf(panes), { reuseLive: true });
-    expect(res).toMatchObject({
-      ok: true, opened: [], pages: 0, space: { id: "session:restored", label: "acme" },
-      reusedWorkspace: { id: "session:restored", tabId: "old/b0", view: "rig:acme" },
-    });
-    expect(res.notes).toEqual(['Rex session "acme" already shows this view with every tile attached, so it was reused; nothing new was opened.']);
-    expect(methods(requests)).not.toContain("session.create");
-    expect(requests.find((r) => r.method === "session.focus_block")!.params).toEqual({ session_id: "session:restored", block_id: "old/b0" });
+    const view = viewOf(panes);
+    // The writable tile's tmux client runs as its program's child (the managed follow loop); the read-only tile is no client.
+    const exec = fakeExec([{ pid: 5555, session: "a@r" }], [tileProcess(4242, panes[0]!), { pid: 5555, ppid: 4242, args: "tmux attach" }, tileProcess(4343, panes[1]!)]);
+    const { rex, result } = reopen([restored(await tileFiles(dir, view), [4242, 4343])], dir, view, exec);
+    const res = await result;
+    expect(res).toMatchObject({ ok: true, opened: [], pages: 0, space: { id: "session:restored", label: "acme" }, reusedWorkspace: { id: "session:restored", tabId: "old/b0", view: "rig:acme" } });
+    expect(res.notes).toEqual(['Rex session "acme" already shows this view with every tile live, so it was reused; nothing new was opened.']);
+    expect(methods(rex.requests)).not.toContain("session.create");
+    expect(rex.requests.find((r) => r.method === "session.focus_block")!.params).toEqual({ session_id: "session:restored", block_id: "old/b0" });
+  });
+
+  it("reuses a read-only view, whose tiles are no tmux clients", async () => {
+    const dir = tempDir();
+    const panes = [pane("b@r", true)];
+    const exec = fakeExec([], [tileProcess(4343, panes[0]!)]);
+    const res = await reopen([restored(await tileFiles(dir, viewOf(panes)), [4343])], dir, viewOf(panes), exec).result;
+    expect(res.reusedWorkspace).toEqual({ id: "session:restored", tabId: "old/b0", view: "rig:acme" });
+  });
+
+  it("doesn't take another view's session that shows the same seats", async () => {
+    const dir = tempDir();
+    const panes = [pane("a@r")];
+    const exec = fakeExec([{ pid: 4242, session: "a@r" }], [tileProcess(4242, panes[0]!)]);
+    const files = await tileFiles(dir, viewOf(panes, { id: "saved:one", viewDescriptor: { kind: "fixed", name: "one" } }));
+    const res = await reopen([restored(files, [4242])], dir, viewOf(panes, { id: "saved:two", viewDescriptor: { kind: "fixed", name: "two" } }), exec).result;
+    expect(res.reusedWorkspace).toBeUndefined();
+    expect(res.space).toEqual({ id: "session:new", label: expect.any(String) });
+  });
+
+  it("doesn't take a session of the same id opened as another kind of view", async () => {
+    const dir = tempDir();
+    const panes = [pane("a@r")];
+    const exec = fakeExec([{ pid: 4242, session: "a@r" }], [tileProcess(4242, panes[0]!)]);
+    const files = await tileFiles(dir, viewOf(panes, { viewDescriptor: { kind: "following", name: "rig:acme" } }));
+    const res = await reopen([restored(files, [4242])], dir, viewOf(panes, { viewDescriptor: { kind: "fixed", name: "acme" } }), exec).result;
+    expect(res.reusedWorkspace).toBeUndefined();
+  });
+
+  it("doesn't take a session showing this view's seats in another arrangement", async () => {
+    const dir = tempDir();
+    const [a, b] = [pane("a@r"), pane("b@r")];
+    const exec = fakeExec([{ pid: 4242, session: "a@r" }, { pid: 4343, session: "b@r" }], [tileProcess(4242, a), tileProcess(4343, b)]);
+    const files = await tileFiles(dir, viewOf([b, a]));
+    const res = await reopen([restored(files, [4343, 4242])], dir, viewOf([a, b]), exec).result;
+    expect(res.reusedWorkspace).toBeUndefined();
+  });
+
+  it("keeps a session whose writable tile's client now shows another seat, and opens a new one", async () => {
+    const dir = tempDir();
+    const panes = [pane("a@r")];
+    const exec = fakeExec([{ pid: 5555, session: "other@r" }], [tileProcess(4242, panes[0]!), { pid: 5555, ppid: 4242, args: "tmux attach" }]);
+    const res = await reopen([restored(await tileFiles(dir, viewOf(panes)), [4242])], dir, viewOf(panes), exec).result;
+    expect(res.reusedWorkspace).toBeUndefined();
+    expect(res.notes).toContain('Rex session "acme" holds this view, but not every tile still shows its seat, so it was kept and a new session opened.');
+  });
+
+  it("keeps a session whose writable tile's client is read-only", async () => {
+    const dir = tempDir();
+    const panes = [pane("a@r")];
+    const exec = fakeExec([{ pid: 4242, session: "a@r", readOnly: true }], [tileProcess(4242, panes[0]!)]);
+    const res = await reopen([restored(await tileFiles(dir, viewOf(panes)), [4242])], dir, viewOf(panes), exec).result;
+    expect(res.reusedWorkspace).toBeUndefined();
+  });
+
+  it("keeps a read-only view whose observer has ended, or whose process now runs another seat's", async () => {
+    const dir = tempDir();
+    const panes = [pane("b@r", true)];
+    const files = await tileFiles(dir, viewOf(panes));
+    const ended = await reopen([restored(files, [4343])], dir, viewOf(panes), fakeExec([], [])).result;
+    expect(ended.reusedWorkspace).toBeUndefined();
+    const other = await reopen([restored(files, [4343])], dir, viewOf(panes), fakeExec([], [tileProcess(4343, pane("c@r", true))])).result;
+    expect(other.reusedWorkspace).toBeUndefined();
   });
 
   it("never takes an unrelated session with the same name: it opens a new one and leaves that one alone", async () => {
     const dir = tempDir();
     const mine: Session = { id: "session:person", label: "acme", blocks: [{ id: "p/b0", records: [] }] };
-    const { transport, requests } = fakeRex([mine]);
-    const res = await new RexAdapter({ transport, sleep: noWait, tileDir: dir, exec: fakeExec([], {}) }).openView(viewOf([pane("a@r")]), { reuseLive: true });
+    const { rex, result } = reopen([mine], dir, viewOf([pane("a@r")]), fakeExec([], []));
+    const res = await result;
     expect(res).toMatchObject({ ok: true, opened: ["a@r"], space: { id: "session:new", label: "acme (2)" } });
     expect(res.reusedWorkspace).toBeUndefined();
-    expect(requests.filter((r) => r.params["session_id"] === "session:person").map((r) => r.method)).toEqual(["session.list_blocks", RECORDS]);
+    expect(rex.requests.filter((r) => r.params["session_id"] === "session:person").map((r) => r.method)).toEqual(["session.list_blocks", RECORDS]);
   });
 
-  it("keeps a session that holds this view but has a tile no longer attached, and opens a new one", async () => {
+  it("says when it couldn't read a session's tiles, instead of treating them as absent", async () => {
     const dir = tempDir();
-    const panes = [pane("a@r"), pane("b@r")];
-    const { transport, requests } = fakeRex([restored(dir, panes, [4242, 4343])]);
-    const exec = fakeExec(["5555"], { "5555": "4242" });
-    const res = await new RexAdapter({ transport, sleep: noWait, tileDir: dir, exec }).openView(viewOf(panes), { reuseLive: true });
-    expect(res).toMatchObject({ ok: true, opened: ["a@r", "b@r"], space: { id: "session:new" } });
-    expect(res.notes).toContain('Rex session "acme" holds this view, but not every tile is attached to its seat, so it was kept and a new session opened.');
-    expect(methods(requests)).not.toContain("session.focus_block");
-  });
-
-  it("doesn't reuse a session showing other seats", async () => {
-    const dir = tempDir();
-    const { transport } = fakeRex([restored(dir, [pane("a@r")], [4242])]);
-    const exec = fakeExec(["4242"], {});
-    const res = await new RexAdapter({ transport, sleep: noWait, tileDir: dir, exec }).openView(viewOf([pane("a@r"), pane("b@r")]), { reuseLive: true });
+    const panes = [pane("a@r")];
+    const rex = fakeRex([restored(await tileFiles(dir, viewOf(panes)), [4242])]);
+    const request = rex.transport.request;
+    rex.transport.request = async (method, params) => {
+      if (method === "session.list_blocks" && (params as Record<string, unknown>)["session_id"] === "session:restored") throw new Error("timed out");
+      return request(method, params);
+    };
+    const exec = fakeExec([{ pid: 4242, session: "a@r" }], [tileProcess(4242, panes[0]!)]);
+    const res = await new RexAdapter({ transport: rex.transport, sleep: noWait, tileDir: dir, exec }).openView(viewOf(panes), { reuseLive: true });
     expect(res.reusedWorkspace).toBeUndefined();
-    expect(res.opened).toEqual(["a@r", "b@r"]);
+    expect(res.notes).toContain("Rex didn't answer OpenRig's read of 1 session's tiles (timed out), so one of them may already show this view; this open adds a session.");
   });
 
   it("opens a new session without looking when reuse isn't asked for", async () => {
     const dir = tempDir();
     const panes = [pane("a@r")];
-    const { transport, requests } = fakeRex([restored(dir, panes, [4242])]);
-    const res = await new RexAdapter({ transport, sleep: noWait, tileDir: dir, exec: fakeExec(["4242"], {}) }).openView(viewOf(panes));
+    const { transport, requests } = fakeRex([restored(await tileFiles(dir, viewOf(panes)), [4242])]);
+    const res = await new RexAdapter({ transport, sleep: noWait, tileDir: dir, exec: fakeExec([{ pid: 4242, session: "a@r" }], [tileProcess(4242, panes[0]!)]) }).openView(viewOf(panes));
     expect(res.reusedWorkspace).toBeUndefined();
     expect(requests.some((r) => r.params["session_id"] === "session:restored")).toBe(false);
   });

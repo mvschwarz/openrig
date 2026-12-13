@@ -11,8 +11,8 @@ import type {
 import { RexError, type RexProbeResult, type RexTransport } from "./rex-transport.js";
 import { buildRexGrid, REX_LABEL_LIMIT, rexLabel } from "./rex-layout.js";
 import { namedTabLabel, planTileLabels } from "./tile-layout.js";
-import { readClients } from "./herdr-live-workspace.js";
-import { REX_TILE_SHELL, rexTileDir, rexTrustRule, writeRexTileFile } from "./rex-tile-files.js";
+import { readClients, type Client } from "./herdr-live-workspace.js";
+import { REX_TILE_SHELL, rexTileDir, rexTileOwner, rexTrustRule, writeRexTileFile } from "./rex-tile-files.js";
 
 /** Sentinel host for a seat Rex itself failed to show. */
 const REX_SURFACE_HOST = "rex";
@@ -94,6 +94,26 @@ async function tileRecord(transport: RexTransport, sessionId: string, blockId: s
 const sameFiles = (actual: string[], expected: string[]) =>
   actual.length === expected.length && [...actual].sort().every((file, i) => file === [...expected].sort()[i]);
 
+/** The daemon tmux server's clients by pid, and each process's parent and command line by pid. */
+type Processes = { clients: Map<string, Client>; table: Map<string, { ppid: string; args: string }> };
+
+/**
+ * Whether a tile still shows its seat, the way its attach program shows it (`tile-attach.ts`; its argv is
+ * `/bin/sh -c <script> openrig-tile <session> <tmux> <server...>`):
+ * - writable: the program is a tmux client of the seat's session, writable, or runs one as its child (it follows a
+ *   replaced seat that way). A client that switched to another session no longer shows this seat.
+ * - read-only: the program mirrors the seat's screen and is no tmux client, so it's live while the record's own process
+ *   still runs this tile's program for this seat.
+ */
+function tileLive(owner: number | null, pane: ComposedPane, { clients, table }: Processes): boolean {
+  const argv = pane.attachArgv;
+  if (owner === null || !argv || argv[3] !== "openrig-tile") return false;
+  const pid = String(owner);
+  if (pane.readOnly) return table.get(pid)?.args.endsWith(` ${argv.slice(3).join(" ")}`) ?? false;
+  return [...clients].some(([client, { session, readOnly }]) =>
+    (client === pid || table.get(client)?.ppid === pid) && session === argv[4] && !readOnly);
+}
+
 export class RexAdapter implements TerminalProvider {
   readonly name = "rex";
   readonly panesPerPage = REX_PANES_PER_PAGE;
@@ -115,7 +135,7 @@ export class RexAdapter implements TerminalProvider {
      *  runs its attach program inline, as before, and Rex can't restart it. */
     tileDir?: string;
     /** Runs a program and returns its stdout: the daemon tmux server's clients and the process table, read to confirm
-     *  that a session's tiles are still attached before it's reused. */
+     *  that a session's tiles still show their seats before it's reused. */
     exec?: (file: string, args: string[]) => Promise<string>;
   }) {
     this.transport = deps.transport;
@@ -187,8 +207,10 @@ export class RexAdapter implements TerminalProvider {
     let failure: string | undefined;
     try {
       dir = rexTileDir(this.tileDirPath);
-      for (const pane of view.pages.flat()) {
-        if (pane.attachArgv?.length) files.set(pane, writeRexTileFile(dir, pane.attachArgv));
+      for (const [page, panes] of view.pages.entries()) {
+        for (const [index, pane] of panes.entries()) {
+          if (pane.attachArgv?.length) files.set(pane, writeRexTileFile(dir, pane.attachArgv, rexTileOwner(view, page, index)));
+        }
       }
     } catch (err) {
       failure = describe(err);
@@ -198,53 +220,55 @@ export class RexAdapter implements TerminalProvider {
   }
 
   /**
-   * A session that still shows this view, every tile attached, by OpenRig's own resume records: each tile block's record
-   * names this view's tile files, and its owner is a client of the daemon's tmux server. Never by a label, so a
+   * A session that still shows this view, every tile live on its seat, found by OpenRig's own resume records. Each tile
+   * file is named by the view that owns it (its id and descriptor), the tile's place in it and its attach program, so
+   * a session whose records name exactly this view's files is this view in this arrangement. Never by a label, so a
    * session someone else named the same is never taken. Anything unconfirmed returns null, and the open adds a session.
    */
   private async reuseLiveSession(view: ComposedView, files: Map<ComposedPane, string>, dir: string, notes: string[]): Promise<OpenViewResult | null> {
     const panes = view.pages.flat();
     if (!this.exec || panes.length === 0 || panes.some((pane) => !files.has(pane))) return null;
-    const expected = panes.map((pane) => files.get(pane)!);
+    const byFile = new Map(panes.map((pane) => [files.get(pane)!, pane] as const));
     let sessions: unknown;
     try {
       sessions = (await this.transport.request("session.list", {}))["sessions"];
+      if (!Array.isArray(sessions)) throw new RexError("the reply listed no sessions", "unknown");
     } catch (err) {
-      notes.push(`Could not check Rex's open sessions (${describe(err)}), so this open adds a session.`);
+      notes.push(`Rex didn't list its sessions (${describe(err)}), so OpenRig couldn't tell whether one already shows this view; this open adds a session.`);
       return null;
     }
-    if (!Array.isArray(sessions)) return null;
-    let attached: { clients: string[]; parents: Map<string, string> } | null | undefined;
+    let processes: Processes | null | undefined;
+    let unread = 0;
+    let unreadReason = "";
     for (const session of [...sessions].reverse()) {
       const id = session && typeof session === "object" ? (session as Record<string, unknown>)["session_id"] : null;
       if (typeof id !== "string" || !id) continue;
       const labelValue = (session as Record<string, unknown>)["label"];
       const label = typeof labelValue === "string" ? labelValue : id;
-      let tiles: Array<{ blockId: string; file: string; owner: number | null }>;
+      const tiles: Array<{ blockId: string; file: string; owner: number | null }> = [];
       try {
         const blocks = (await this.transport.request("session.list_blocks", { session_id: id }))["blocks"];
-        if (!Array.isArray(blocks)) continue;
-        tiles = [];
+        if (!Array.isArray(blocks)) throw new RexError("the reply listed no blocks", "unknown");
         for (const block of blocks) {
           const blockId = block && typeof block === "object" ? (block as Record<string, unknown>)["block_id"] : null;
           if (typeof blockId !== "string" || !blockId) continue;
-          const record = await tileRecord(this.transport, id, blockId, dir).catch(() => null);
+          const record = await tileRecord(this.transport, id, blockId, dir);
           if (record) tiles.push({ blockId, ...record });
         }
-      } catch {
+      } catch (err) {
+        // Unknown, not absent: say so below if no session is reused.
+        unread++;
+        unreadReason ||= describe(err);
         continue;
       }
-      if (!sameFiles(tiles.map((tile) => tile.file), expected)) continue;
-      attached ??= await this.tmuxAttachments(view);
-      if (!attached) {
-        notes.push(`Rex session "${label}" holds this view, but OpenRig couldn't read the tmux clients to confirm its tiles are attached, so it was kept and a new session opened.`);
+      if (!sameFiles(tiles.map((tile) => tile.file), [...byFile.keys()])) continue;
+      processes ??= await this.processes(view);
+      if (!processes) {
+        notes.push(`Rex session "${label}" holds this view, but OpenRig couldn't read the tmux clients and processes that show whether its tiles are live, so it was kept and a new session opened.`);
         return null;
       }
-      const { clients, parents } = attached;
-      // The managed attach program runs tmux as its child; others exec it, so the client is the owner itself.
-      const live = tiles.every(({ owner }) => owner !== null && clients.some((pid) => pid === String(owner) || parents.get(pid) === String(owner)));
-      if (!live) {
-        notes.push(`Rex session "${label}" holds this view, but not every tile is attached to its seat, so it was kept and a new session opened.`);
+      if (!tiles.every((tile) => tileLive(tile.owner, byFile.get(tile.file)!, processes!))) {
+        notes.push(`Rex session "${label}" holds this view, but not every tile still shows its seat, so it was kept and a new session opened.`);
         continue;
       }
       try {
@@ -253,27 +277,28 @@ export class RexAdapter implements TerminalProvider {
         notes.push(`Rex session "${label}" already shows this view, but Rex didn't confirm focusing it (${describe(err)}), so it was kept and a new session opened.`);
         return null;
       }
-      notes.push(`Rex session "${label}" already shows this view with every tile attached, so it was reused; nothing new was opened.`);
+      notes.push(`Rex session "${label}" already shows this view with every tile live, so it was reused; nothing new was opened.`);
       return {
         provider: this.name, ok: true, opened: [], absent: [...view.absent], degraded: [...view.degraded], pages: 0,
         space: { id, label }, reusedWorkspace: { id, tabId: tiles[0]!.blockId, view: view.id }, notes,
       };
     }
+    if (unread > 0) notes.push(`Rex didn't answer OpenRig's read of ${unread > 1 ? `${unread} sessions'` : "1 session's"} tiles (${unreadReason}), so one of them may already show this view; this open adds a session.`);
     return null;
   }
 
-  /** The daemon tmux server's client pids, and every process's parent; null when either can't be read. */
-  private async tmuxAttachments(view: ComposedView): Promise<{ clients: string[]; parents: Map<string, string> } | null> {
+  /** The daemon tmux server's clients, and every process's parent and command line; null when either can't be read. */
+  private async processes(view: ComposedView): Promise<Processes | null> {
     if (!this.exec) return null;
     const clients = await readClients({ exec: this.exec, serverArgs: view.localTmuxServer ?? [] });
     if (!clients) return null;
     try {
-      const parents = new Map<string, string>();
-      for (const line of (await this.exec("/bin/ps", ["-A", "-o", "pid=,ppid="])).split("\n")) {
-        const [pid, ppid] = line.trim().split(/\s+/);
-        if (pid && ppid) parents.set(pid, ppid);
+      const table = new Map<string, { ppid: string; args: string }>();
+      for (const line of (await this.exec("/bin/ps", ["-A", "-ww", "-o", "pid=,ppid=,args="])).split("\n")) {
+        const match = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line);
+        if (match) table.set(match[1]!, { ppid: match[2]!, args: match[3]! });
       }
-      return { clients: [...clients.keys()], parents };
+      return { clients, table };
     } catch {
       return null;
     }
@@ -281,7 +306,12 @@ export class RexAdapter implements TerminalProvider {
 
   /** What to tell the person about Rex restarting these tiles, read from one opened tile's resume record. */
   private async restartNote(sessionId: string, blockId: string, dir: string): Promise<string | null> {
-    const record = await tileRecord(this.transport, sessionId, blockId, dir).catch(() => null);
+    let record: Awaited<ReturnType<typeof tileRecord>>;
+    try {
+      record = await tileRecord(this.transport, sessionId, blockId, dir);
+    } catch (err) {
+      return `Rex didn't answer OpenRig's read of these tiles' restart records (${describe(err)}), so whether they come back after Rex restarts is unknown.`;
+    }
     if (record?.trusted) return null;
     if (!record) return "Rex didn't show a restart record for these tiles, so they may not come back after Rex restarts.";
     return `Rex keeps these tiles' restart records but won't restart them until it trusts OpenRig's tile files. To let it, add this line to Rex's init.lua on the machine running the Rex server (~/.config/rex/init.lua unless REX_CONFIG or XDG_CONFIG_HOME points elsewhere), then run \`rex config reload\`: ${rexTrustRule(dir)}`;

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import type { ComposedView } from "./terminal-provider.js";
 
 /**
  * A Rex tile runs `/bin/sh <file>`, where the file holds the tile's composed attach program. Rex's program-resume
@@ -36,10 +37,17 @@ export function rexTileDir(dir: string): string {
   return realpathSync(dir);
 }
 
-/** Writes the tile's file, named by its attach program, and returns its path. The same program always gets the same
- *  file, so a file a restored tile still runs is never rewritten with other content. */
-export function writeRexTileFile(dir: string, attachArgv: readonly string[]): string {
-  const name = createHash("sha256").update(JSON.stringify(attachArgv)).digest("hex").slice(0, 32);
+/** Which view owns a tile, and where in it: the view's identity (its id and descriptor, never its display name) and the
+ *  tile's page and place on that page. */
+export function rexTileOwner(view: Pick<ComposedView, "id" | "viewDescriptor">, page: number, index: number): string {
+  return JSON.stringify([view.id, view.viewDescriptor?.kind ?? null, view.viewDescriptor?.name ?? null, page, index]);
+}
+
+/** Writes the tile's file and returns its path. It's named by the view and place that own it (`rexTileOwner`) and by its
+ *  attach program, so a Rex session's resume records say which view it shows and in what arrangement, and a file a
+ *  restored tile still runs is never rewritten with other content. */
+export function writeRexTileFile(dir: string, attachArgv: readonly string[], owner: string): string {
+  const name = createHash("sha256").update(JSON.stringify([owner, attachArgv])).digest("hex").slice(0, 32);
   const file = path.join(dir, `${name}.sh`);
   const script = rexTileScript(file, attachArgv);
   try {
