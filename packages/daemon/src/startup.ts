@@ -979,6 +979,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
   const claudeManagedLaunch = new ClaudeManagedLaunch(db, { ...launchSessionEnv, CLAUDE_CONFIG_DIR: configuredClaudeHome }, {
     OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN: process.env.OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN,
+    // A survey choice OpenRig itself was started with is the value its Claude launches give a seat that names none.
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
   // The executable a seat's next launch reuses (claude-code-adapter's seatStartPath): capability checks ask that one too.

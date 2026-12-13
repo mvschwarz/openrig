@@ -18,7 +18,7 @@ const exec = promisify(execFile);
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const f of cleanup.splice(0)) f(); });
 
-function fixture(opts: { rigEnv?: object; memberEnv?: object; sessionMarker?: string; sessionEnv?: Record<string, string> } = {}) {
+function fixture(opts: { rigEnv?: object; memberEnv?: object; sessionMarker?: string; sessionEnv?: Record<string, string>; daemonValue?: string } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "claude-survey-"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, "bin"); const home = path.join(root, "home"); const cwd = path.join(root, "work");
@@ -37,8 +37,9 @@ printf '%s' "\${${CLAUDE_FEEDBACK_SURVEY_ENV}-absent}"
   db.prepare("INSERT INTO rigs VALUES ('rig', ?)").run(opts.rigEnv ? JSON.stringify(opts.rigEnv) : null);
   db.prepare("INSERT INTO nodes VALUES ('node', 'rig', 'claude-code', ?, ?)").run(cwd, opts.memberEnv ? JSON.stringify(opts.memberEnv) : null);
   db.exec("INSERT INTO bindings VALUES ('b', 'node', 'seat@rig', '%1'); INSERT INTO occupant_tenures VALUES ('node', 'gen', 1)");
-  const managed = new ClaudeManagedLaunch(db, { PATH: `${bin}:/usr/bin:/bin`, HOME: home, ...opts.sessionEnv }, {},
-    async () => opts.sessionMarker);
+  // The third argument is the daemon's Claude launch settings, as startup passes them: its own survey value, when it has one.
+  const managed = new ClaudeManagedLaunch(db, { PATH: `${bin}:/usr/bin:/bin`, HOME: home, ...opts.sessionEnv },
+    opts.daemonValue !== undefined ? { [CLAUDE_FEEDBACK_SURVEY_ENV]: opts.daemonValue } : {}, async () => opts.sessionMarker);
   // The pane shell's environment: what the seat's terminal holds when the command is typed into it.
   const run = async (command: string, paneEnv: Record<string, string> = {}) =>
     (await exec("/bin/sh", ["-c", command], { env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, ...paneEnv }, timeout: 5000 })).stdout;
@@ -77,6 +78,13 @@ describe.skipIf(process.platform === "win32")("Claude's session-quality survey i
     it("keeps a name in the daemon's launch environment", async () => {
       const f = fixture({ sessionEnv: { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" } });
       expect(await f.run(await managedCommand(f), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("0");
+    });
+
+    it("gives a seat that names none the daemon's own value, and a seat's own value still wins", async () => {
+      const plain = fixture({ daemonValue: "0" });
+      expect(await plain.run(await managedCommand(plain), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "1" })).toBe("0");
+      const own = fixture({ daemonValue: "0", rigEnv: { [CLAUDE_FEEDBACK_SURVEY_ENV]: "1" } });
+      expect(await own.run(await managedCommand(own), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "1" })).toBe("1");
     });
 
     it("keeps a value the launch itself sets", async () => {
@@ -132,6 +140,13 @@ describe.skipIf(process.platform === "win32")("Claude's session-quality survey i
       expect(await plain.run(await resume(plain), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("1");
       const oneOff = fixture({ sessionMarker: CLAUDE_FEEDBACK_SURVEY_ENV });
       expect(await oneOff.run(await resume(oneOff), { [CLAUDE_FEEDBACK_SURVEY_ENV]: "0" })).toBe("0");
+    });
+
+    it.each(["fresh", "resume", "fork"] as const)("%s: gives the daemon's own value to a seat that names none", async kind => {
+      const f = fixture({ daemonValue: "0" });
+      const command = await launch(f, kind);
+      expect(command).toContain(`${CLAUDE_FEEDBACK_SURVEY_ENV}='0' `);
+      expect(await f.run(command, { [CLAUDE_FEEDBACK_SURVEY_ENV]: "1" })).toBe("0");
     });
 
     it("without the managed launch wiring, the classic command is unchanged", async () => {

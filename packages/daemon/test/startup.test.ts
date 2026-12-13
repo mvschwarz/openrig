@@ -409,6 +409,62 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     } finally { daemon?.db.close(); homedir.mockRestore(); restoreEnv(saved); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  // A survey choice OpenRig itself was started with (CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY in the daemon's environment) reaches
+  // each Claude seat that names none, through the composed launches: a fresh launch, a fork (a successor's form) and the
+  // restore orchestrator's resume. Without one they get 1. The launched (stand-in) claude prints the value it received.
+  it.each([
+    { daemonValue: undefined, expected: "1" },
+    { daemonValue: "0", expected: "0" },
+  ])("the assembled Claude launches give the survey variable $expected when the daemon's value is $daemonValue", async ({ daemonValue, expected }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "startup-survey-")));
+    const home = path.join(root, "home"), cwd = path.join(root, "work"), bin = path.join(root, "bin");
+    for (const dir of [home, cwd, bin]) fs.mkdirSync(dir);
+    const saved = saveEnv("HOME", "PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY");
+    process.env.HOME = home; process.env.PATH = `${bin}:/usr/bin:/bin`; delete process.env.CODEX_HOME; delete process.env.CLAUDE_CONFIG_DIR;
+    if (daemonValue === undefined) delete process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY;
+    else process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = daemonValue;
+    const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+    fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh
+printf '%s' "\${CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY-absent}"
+`, { mode: 0o700 });
+    let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined;
+    try {
+      daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+      const { deps } = daemon;
+      // The daemon started; the seat's own terminal has no value of its own (the pane env below has none).
+      delete process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY;
+      const rig = deps.rigRepo.createRig("survey-default");
+      const node = deps.rigRepo.addNode(rig.id, "worker", { runtime: "claude-code", cwd });
+      const session = "worker@survey-default";
+      const identity: Record<string, string> = { OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: session };
+      vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("sh");
+      vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) => identity[key]);
+      const seen: string[] = [];
+      const run = (command: string) => {
+        seen.push(execFileSync("/bin/sh", ["-c", command], { encoding: "utf8", cwd, env: { PATH: process.env.PATH, HOME: home } }));
+        return { ok: true as const };
+      };
+      vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_session, command) => run(command));
+      vi.spyOn(deps.tmuxAdapter, "sendText").mockImplementation(async (_session, command) => run(command));
+      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      const binding = { nodeId: node.id, cwd, tmuxSession: session, tmuxPane: "%1" };
+
+      expect((await adapter.launchHarness(binding as never, { name: "worker" })).ok).toBe(true);
+      expect(seen.at(-1)).toBe(expected);
+
+      expect((await adapter.launchHarness(binding as never, { name: "worker", forkSource: { kind: "native_id", value: "parent" } })).ok).toBe(true);
+      expect(seen.at(-1)).toBe(expected);
+
+      const restore = (deps.restoreOrchestrator as unknown as { claudeResume: { options: Record<string, unknown>;
+        resume: (...args: unknown[]) => Promise<unknown> } }).claudeResume;
+      Object.assign(restore.options, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+      const before = seen.length;
+      await restore.resume(session, "claude_name", "previous", cwd, undefined, undefined, undefined, node.id);
+      expect(seen.length).toBe(before + 1);
+      expect(seen.at(-1)).toBe(expected);
+    } finally { daemon?.eventLoopMonitor.stop(); daemon?.db.close(); homedir.mockRestore(); restoreEnv(saved); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("calls cmuxAdapter.connect() during startup", async () => {
     const connectCalled = vi.fn();
     const cmuxFactory: CmuxTransportFactory = async () => {
