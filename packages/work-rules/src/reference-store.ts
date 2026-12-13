@@ -57,8 +57,10 @@ export class ReferenceStore implements WorkStore, WorkTx {
     return true;
   }
 
-  appendTransition(transition: WorkTransition): void {
+  /** The id is the transition's position in the store, so it survives a restart over the same records. */
+  appendTransition(transition: WorkTransition): number {
     this.data.transitions.push({ ...transition });
+    return this.data.transitions.length;
   }
 
   retired(id: string): boolean {

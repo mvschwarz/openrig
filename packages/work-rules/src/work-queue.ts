@@ -3,19 +3,19 @@
 // the transaction commits and a rolled-back change sends nothing.
 
 import { validateClosure } from "./hot-potato-enforcer.js";
-import { isTypedGateBlocker } from "./queue-blocker.js";
 import {
-  blockerReleasesWaiters, decideAnswer, decideBlockerClosed, decideClaim, decideCreate,
+  blockerReleasesWaiters, decideAnswer, decideBlocker, decideBlockerClosed, decideClaim, decideCreate, reopenRefusal,
   type AnswerDecision, type ClaimPolicy, type WorkItem, type WorkRefusal,
 } from "./queue-decisions.js";
-import { isBlockerLive, type QueueState } from "./queue-states.js";
+import { isTerminalState, type QueueState } from "./queue-states.js";
 import type { HumanQuestion } from "./human-questions.js";
 
 /** One change of an item's state, as both hosts record it. */
 export interface WorkTransition { itemId: string; at: string; actor: string; from: QueueState | null; to: QueueState; note: string }
 
-/** A wake the host owes a seat once the change commits. Its id is derived from what caused it, so repeating the same
- *  change stages the same intent and an idempotent receiver acts once. */
+/** A wake the host owes a seat once the change commits. Its id names the event that caused it (a release is named by the
+ *  transition that resumed the waiter), so each event has its own id, a retry of the same event stages the same intent,
+ *  and an idempotent receiver acts once per event. */
 export interface DeliveryIntent { id: string; itemId: string; to: string; reason: "created" | "unparked" | "handed-off" }
 
 /** Records, never SQL: each host maps these to its own schema inside its transaction. */
@@ -24,7 +24,8 @@ export interface WorkStore {
   insert(item: WorkItem): void;
   /** Writes `fields` only while the item is in `expectState` (always when it's omitted); false when it wasn't. */
   patch(id: string, fields: Partial<Omit<WorkItem, "id">>, expectState?: QueueState): boolean;
-  appendTransition(transition: WorkTransition): void;
+  /** Records the transition and returns its id, unique in this store and kept across a restart. */
+  appendTransition(transition: WorkTransition): number;
   /** The store kept this id but not its item (the hub retires ids after its retention window). */
   retired(id: string): boolean;
   /** Items blocked on `id`. */
@@ -154,7 +155,14 @@ export class WorkQueue {
       const item = this.must(id);
       const valid = validateClosure({ state: "done", closureReason: closure.reason, closureTarget: closure.target ?? null });
       if (!valid.ok) refuse(valid);
-      this.closeable(item);
+      // Core's update rules for a closed item: done again with closure fields is a note append that can't take them, and
+      // canceled or handed-off to done is a reopen, which needs the host's acknowledgement and an open target.
+      if (item.state === "done") {
+        refuse({ code: "note_append_fields_not_admitted",
+          message: "a state-preserving note append accepts only --note (and an optional same --state); state-write fields were supplied, so nothing was written" });
+      }
+      const reopen = reopenRefusal(id, item.state, "done", { reopen: false, note: closure.note !== undefined });
+      if (reopen) refuse(reopen);
       const closed = this.move(item, actor, "done", closure.note ?? `closed: ${closure.reason}`,
         { closureReason: closure.reason, closureTarget: closure.target ?? null, blockedOn: null });
       const out: Pick<Changed, "intents" | "unstaged"> = { intents: [] };
@@ -166,7 +174,13 @@ export class WorkQueue {
   cancel(id: string, actor: string, note = "canceled"): Changed {
     return this.host.tx.run(() => {
       const item = this.must(id);
-      this.closeable(item);
+      // Core: canceling a canceled item appends the note and changes nothing; done or handed-off to canceled is a reopen.
+      if (item.state === "canceled") {
+        this.store.appendTransition({ itemId: id, at: this.host.now(), actor, from: "canceled", to: "canceled", note });
+        return { item, intents: [] };
+      }
+      const reopen = reopenRefusal(id, item.state, "canceled", { reopen: false, note: true });
+      if (reopen) refuse(reopen);
       const closed = this.move(item, actor, "canceled", note, { blockedOn: null });
       const out: Pick<Changed, "intents" | "unstaged"> = { intents: [] };
       this.releaseWaiters(closed, actor, out);
@@ -174,19 +188,19 @@ export class WorkQueue {
     });
   }
 
-  /** Parks the item on `on`: another item that's still open, a typed gate (`fold:…`, `external:…`) or a person. */
-  block(id: string, actor: string, on: string): Changed {
+  /** Parks the item on `on`, by Core's classification (`decideBlocker`): an open item, a typed gate, a person, or a
+   *  legacy gate name, which comes back with advice. Parking a closed item is a reopen, which the host decides. */
+  block(id: string, actor: string, on: string): Changed & { advisory?: WorkRefusal } {
     return this.host.tx.run(() => {
       const item = this.must(id);
-      if (!isBlockerLive(item.state)) refuse({ code: "qitem_not_open", message: `qitem ${id} is ${item.state}; only an open item can be parked` });
-      if (!isTypedGateBlocker(on) && !this.host.isPerson(on)) {
-        const blocker = this.store.get(on);
-        if (!blocker) refuse({ code: "blocker_not_found", message: `blocker ${on} is not a queue item, a typed gate or a person` });
-        else if (!isBlockerLive(blocker.state)) refuse({ code: "blocker_not_live", message: `blocker ${on} is ${blocker.state}; a closed blocker would never lift` });
-      }
+      const reopen = reopenRefusal(id, item.state, "blocked", { reopen: false, note: true });
+      if (reopen) refuse(reopen);
+      const blocker = decideBlocker(on, id, (blockerId) => this.store.get(blockerId), (who) => this.host.isPerson(who));
+      if (blocker.kind === "refused") refuse(blocker.refusal);
       // An item already parked keeps the state it had before its first park.
       const stateBeforeBlock = item.state === "blocked" ? item.stateBeforeBlock ?? null : item.state;
-      return { item: this.move(item, actor, "blocked", `blocked on ${on}`, { blockedOn: on, stateBeforeBlock }), intents: [] };
+      const parked = this.move(item, actor, "blocked", `blocked on ${on}`, { blockedOn: on, stateBeforeBlock });
+      return { item: parked, intents: [], ...(blocker.advisory ? { advisory: blocker.advisory } : {}) };
     });
   }
 
@@ -194,7 +208,8 @@ export class WorkQueue {
   handoff(id: string, actor: string, to: string, opts: { successorId?: string; body?: string } = {}): Changed & { successor: WorkItem } {
     return this.host.tx.run(() => {
       const item = this.must(id);
-      this.closeable(item);
+      // Core's handoff refuses only the terminal states: a canceled, failed or denied item can still be handed on.
+      if (isTerminalState(item.state)) refuse({ code: "qitem_already_terminal", message: `qitem ${id} is already in terminal state ${item.state}` });
       const successorId = opts.successorId ?? this.host.newId();
       if (this.store.get(successorId) || this.store.retired(successorId)) {
         refuse({ code: "qitem_id_reuse", message: `qitem ${successorId} already exists: use a new id for a handoff` });
@@ -212,13 +227,6 @@ export class WorkQueue {
     });
   }
 
-  /** Done and handed-off items stay closed; a change back is a reopen, which the host decides with `reopenRefusal`. */
-  private closeable(item: WorkItem): void {
-    if (item.state === "done" || item.state === "handed-off") {
-      refuse({ code: "qitem_closed", message: `qitem ${item.id} is already closed (${item.state})` });
-    }
-  }
-
   private releaseWaiters(closed: WorkItem, actor: string, out: Pick<Changed, "intents" | "unstaged">): void {
     if (!blockerReleasesWaiters(closed.id, (id) => this.host.isPerson(id))) return;
     const successors = this.store.successorsOf(closed.id);
@@ -226,15 +234,23 @@ export class WorkQueue {
       if (waiting.state !== "blocked") continue;
       const outcome = decideBlockerClosed({ closed, waiting, successors });
       if (outcome.kind === "rebind") {
-        this.store.patch(waiting.id, { blockedOn: outcome.to }, "blocked");
+        // A waiter that changed since it was read isn't moved, and no move is recorded: the whole change rolls back.
+        if (!this.store.patch(waiting.id, { blockedOn: outcome.to }, "blocked")) {
+          refuse({ code: "qitem_state_changed", message: `qitem ${waiting.id} changed while this was decided; nothing was written` });
+        }
         this.store.appendTransition({ itemId: waiting.id, at: this.host.now(), actor, from: "blocked", to: "blocked",
           note: `blocker custody moved from ${closed.id} to ${outcome.to}` });
         continue;
       }
       const to = this.host.releaseTo(waiting);
-      this.move(waiting, actor, to, `auto-unparked: blocker ${closed.id} reached terminal state '${closed.state}'`,
-        { blockedOn: null, stateBeforeBlock: null });
-      this.stage({ id: `unparked:${waiting.id}:${closed.id}`, itemId: waiting.id, to: waiting.destination, reason: "unparked" }, out);
+      if (!this.store.patch(waiting.id, { state: to, blockedOn: null, stateBeforeBlock: null }, "blocked")) {
+        refuse({ code: "qitem_state_changed", message: `qitem ${waiting.id} changed while this was decided; nothing was written` });
+      }
+      // The release is named by the transition that resumed the waiter, as Core names its wake: a later park and release
+      // of the same pair is another event, and a retry of this one keeps its id.
+      const resumed = this.store.appendTransition({ itemId: waiting.id, at: this.host.now(), actor, from: "blocked", to,
+        note: `auto-unparked: blocker ${closed.id} reached terminal state '${closed.state}'` });
+      this.stage({ id: `unparked:${waiting.id}:${resumed}`, itemId: waiting.id, to: waiting.destination, reason: "unparked" }, out);
     }
   }
 }

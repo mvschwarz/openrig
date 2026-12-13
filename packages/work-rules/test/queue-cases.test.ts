@@ -162,8 +162,21 @@ describe.each(["core", "hub"] as const)(`the shared queue cases (work-rules ${WO
       queue.create({ id: "q-a", source: "s@r", destination: "d@r", body: "do it" });
       expect(refusal(() => queue.finish("q-a", "d@r", { reason: "" }))).toBe("missing_closure_reason");
       expect(queue.finish("q-a", "d@r", { reason: "no-follow-on" }).item).toMatchObject({ state: "done", closureReason: "no-follow-on" });
-      expect(refusal(() => queue.finish("q-a", "d@r", { reason: "no-follow-on" }))).toBe("qitem_closed");
-      expect(refusal(() => queue.cancel("q-a", "d@r"))).toBe("qitem_closed");
+      // Core's codes for a closed item: done again with closure fields, and done to canceled without a reopen.
+      expect(refusal(() => queue.finish("q-a", "d@r", { reason: "no-follow-on" }))).toBe("note_append_fields_not_admitted");
+      expect(refusal(() => queue.cancel("q-a", "d@r"))).toBe("terminal_reopen_requires_ack");
+    });
+
+    it("keeps a canceled item canceled: finishing it is a reopen, canceling it again is a note, and it can still be handed on", () => {
+      const { queue, data } = setup(host);
+      queue.create({ id: "q-a", source: "s@r", destination: "d@r", body: "do it" });
+      queue.cancel("q-a", "s@r");
+      expect(refusal(() => queue.finish("q-a", "d@r", { reason: "no-follow-on" }))).toBe("terminal_reopen_requires_ack");
+      expect(data.items.get("q-a")?.state).toBe("canceled");
+      expect(queue.cancel("q-a", "s@r", "still canceled").item.state).toBe("canceled");
+      expect(transitionsOf(data, "q-a")).toEqual(["created", "canceled", "still canceled"]);
+      expect(queue.handoff("q-a", "d@r", "t@r", { successorId: "q-a2" }).item.state).toBe("handed-off");
+      expect(refusal(() => queue.handoff("q-a", "d@r", "u@r", { successorId: "q-a3" }))).toBe("qitem_already_terminal");
     });
 
     it("cancels an open item and ends the waits on it", () => {
@@ -173,7 +186,7 @@ describe.each(["core", "hub"] as const)(`the shared queue cases (work-rules ${WO
       queue.block("q-w", "w@r", "q-b");
       const canceled = queue.cancel("q-b", "s@r");
       expect(canceled.item.state).toBe("canceled");
-      expect(canceled.intents.map((i) => i.id)).toEqual(["unparked:q-w:q-b"]);
+      expect(canceled.intents.map((i) => i.id)).toEqual([expect.stringMatching(/^unparked:q-w:\d+$/)]);
     });
   });
 
@@ -182,7 +195,14 @@ describe.each(["core", "hub"] as const)(`the shared queue cases (work-rules ${WO
       const { queue } = setup(host);
       queue.create({ id: "q-b", source: "s@r", destination: "b@r", body: "blocker" });
       queue.create({ id: "q-w", source: "s@r", destination: "w@r", body: "waits" });
-      expect(refusal(() => queue.block("q-w", "w@r", "q-nowhere"))).toBe("blocker_not_found");
+      // Core's classification: a missing qitem- id is refused; a missing name of another shape is a legacy gate name,
+      // kept with advice; a bare typed prefix is malformed, even when an item has that id.
+      expect(refusal(() => queue.block("q-w", "w@r", "qitem-nowhere"))).toBe("blocker_not_found");
+      const legacy = queue.block("q-w", "w@r", "q-nowhere");
+      expect([legacy.item.blockedOn, legacy.advisory?.code]).toEqual(["q-nowhere", "blocker_no_local_item"]);
+      expect(refusal(() => queue.block("q-w", "w@r", "external:"))).toBe("blocker_malformed");
+      queue.create({ id: "external:", source: "s@r", destination: "b@r", body: "an item whose id is a bare prefix" });
+      expect(refusal(() => queue.block("q-w", "w@r", "external:"))).toBe("blocker_malformed");
       queue.create({ id: "q-shut", source: "s@r", destination: "b@r", body: "closed" });
       queue.finish("q-shut", "b@r", { reason: "no-follow-on" });
       expect(refusal(() => queue.block("q-w", "w@r", "q-shut"))).toBe("blocker_not_live");
@@ -198,7 +218,7 @@ describe.each(["core", "hub"] as const)(`the shared queue cases (work-rules ${WO
       queue.claim("q-w", "w@r");
       queue.block("q-w", "w@r", "q-b");
       const done = queue.finish("q-b", "b@r", { reason: "no-follow-on" });
-      expect(done.intents).toEqual([{ id: "unparked:q-w:q-b", itemId: "q-w", to: "w@r", reason: "unparked" }]);
+      expect(done.intents).toEqual([{ id: expect.stringMatching(/^unparked:q-w:\d+$/), itemId: "q-w", to: "w@r", reason: "unparked" }]);
       expect(data.items.get("q-w")).toMatchObject({ state: EXPECT.releasedFromInProgress[host], blockedOn: null });
       expect(transitionsOf(data, "q-w").at(-1)).toBe("auto-unparked: blocker q-b reached terminal state 'done'");
     });
@@ -227,12 +247,49 @@ describe.each(["core", "hub"] as const)(`the shared queue cases (work-rules ${WO
       // w's wait follows the work to t; t's own wait ends, because t now holds the work.
       expect(data.items.get("q-w")).toMatchObject({ state: "blocked", blockedOn: "q-a2" });
       expect(data.items.get("q-t")?.blockedOn).toBeNull();
-      expect(moved.intents.map((i) => i.id)).toEqual(["handed-off:q-a2", "unparked:q-t:q-a"]);
+      expect(moved.intents.map((i) => i.id)).toEqual(["handed-off:q-a2", expect.stringMatching(/^unparked:q-t:\d+$/)]);
       expect(refusal(() => queue.handoff("q-a2", "t@r", "u@r", { successorId: "q-a" }))).toBe("qitem_id_reuse");
     });
   });
 
   describe("transactions, staging and restart", () => {
+    it("refuses a handoff whose waiter changed since it was read, and records no move", () => {
+      const store = new StaleWaiters();
+      const { queue, data } = setup(host, store);
+      queue.create({ id: "q-a", source: "s@r", destination: "a@r", body: "do it" });
+      queue.create({ id: "q-w", source: "s@r", destination: "w@r", body: "waits on a" });
+      queue.block("q-w", "w@r", "q-a");
+      store.stale = store.waitingOn("q-a");
+      data.items.get("q-w")!.state = "in-progress";
+      const before = transitionsOf(data, "q-w");
+      expect(refusal(() => queue.handoff("q-a", "a@r", "t@r", { successorId: "q-a2" }))).toBe("qitem_state_changed");
+      expect([data.items.get("q-a")?.state, data.items.has("q-a2"), transitionsOf(data, "q-w")]).toEqual(["pending", false, before]);
+    });
+
+    it("names each release by its own resume, across a restart", () => {
+      const data = referenceData();
+      const first = setup(host, new ReferenceStore(data)).queue;
+      first.create({ id: "q-b", source: "s@r", destination: "b@r", body: "blocker" });
+      first.create({ id: "q-w", source: "s@r", destination: "w@r", body: "waits" });
+      first.block("q-w", "w@r", "q-b");
+      const one = first.finish("q-b", "b@r", { reason: "no-follow-on" }).intents[0]!.id;
+      // The host reopens the blocker (its own rule), and the pair parks again; then the store restarts.
+      data.items.get("q-b")!.state = "pending";
+      first.block("q-w", "w@r", "q-b");
+      const two = setup(host, new ReferenceStore(data)).queue.finish("q-b", "b@r", { reason: "no-follow-on" }).intents[0]!.id;
+      expect(one).not.toBe(two);
+      expect([...data.outbox.keys()].filter((id) => id.startsWith("unparked:q-w:"))).toEqual([one, two]);
+    });
+
+    it("parks a failed or denied item, as Core does", () => {
+      const { queue, data } = setup(host);
+      for (const state of ["failed", "denied"] as const) {
+        queue.create({ id: `q-${state}`, source: "s@r", destination: "d@r", body: state });
+        data.items.get(`q-${state}`)!.state = state;
+        expect(queue.block(`q-${state}`, "d@r", "external:retry").item.state).toBe("blocked");
+      }
+    });
+
     it("rolls back a change that throws part way: no item, transition or delivery", () => {
       const store = new FailingStore("appendTransition");
       const { queue, data } = setup(host, store);
@@ -303,12 +360,20 @@ class RacingReader extends ReferenceStore {
   }
 }
 
+/** A store whose waiting reads return what an earlier read saw: a waiter that changed after it was read. */
+class StaleWaiters extends ReferenceStore {
+  stale: WorkItem[] | null = null;
+  override waitingOn(id: string): WorkItem[] {
+    return this.stale ?? super.waitingOn(id);
+  }
+}
+
 /** A store whose `method` fails. */
 class FailingStore extends ReferenceStore {
   constructor(private readonly failing: "appendTransition" | "stageDelivery") { super(); }
-  override appendTransition(...args: Parameters<ReferenceStore["appendTransition"]>): void {
+  override appendTransition(...args: Parameters<ReferenceStore["appendTransition"]>): number {
     if (this.failing === "appendTransition") throw new Error("the store failed");
-    super.appendTransition(...args);
+    return super.appendTransition(...args);
   }
   override stageDelivery(...args: Parameters<ReferenceStore["stageDelivery"]>): void {
     if (this.failing === "stageDelivery") throw new Error("the store failed");

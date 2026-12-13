@@ -3,7 +3,7 @@
 // default is Core's, so a difference is named in one place instead of drifting.
 
 import { unansweredQuestions, type HumanQuestion } from "./human-questions.js";
-import { isTypedGateBlocker } from "./queue-blocker.js";
+import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
 import { isBlockerLive, REOPEN_GUARDED_STATES, type QueueState } from "./queue-states.js";
 
 /** The fields of a queue item the rules read. Each store maps its own record to this. */
@@ -134,6 +134,41 @@ export function reopenRefusal(id: string, current: QueueState, requested: QueueS
       message: `qitem ${id} is currently '${current}'; deliberate reopen requires --note <reason> so the repair is auditable.` };
   }
   return null;
+}
+
+// ---- What a park may wait on ------------------------------------------------------------------------------------
+
+export type BlockerDecision =
+  | { kind: "admit"; advisory?: WorkRefusal }
+  | { kind: "refused"; refusal: WorkRefusal };
+
+/**
+ * Core's classification of a park's blocker. A person keeps the host's own park rules. A typed gate is never looked up
+ * as an item, but a bare prefix with no gate body is malformed. Any other name is looked up as an item, whatever its
+ * prefix: one found must be open, and a missing `qitem-…` id is refused. A missing name of any other shape is kept as a
+ * legacy gate name, with advice that no local item will resume the wait.
+ */
+export function decideBlocker(on: string, parkedId: string, lookup: (id: string) => WorkItem | null, isPerson: (id: string) => boolean): BlockerDecision {
+  if (isPerson(on)) return { kind: "admit" };
+  const typedPrefix = typedGateBlockerPrefix(on);
+  const blocker = typedPrefix ? null : lookup(on);
+  if (blocker || on.startsWith("qitem-")) {
+    if (!blocker) {
+      return { kind: "refused", refusal: { code: "blocker_not_found",
+        message: `blocked_on names a qitem that does not exist on this daemon: ${on}. A qitem absent from this daemon cannot be a live blocker here. If it is stored on another host, use a typed gate such as external:<host>/<id> with --wake-watchdog or --wake-after.` } };
+    }
+    if (!isBlockerLive(blocker.state)) {
+      return { kind: "refused", refusal: { code: "blocker_not_live",
+        message: `blocked_on names a resolved qitem: ${on} is '${blocker.state}'. A park must name a LIVE blocker — parking on a completed/closed row is a dead-blocker park that never self-clears.` } };
+    }
+    return { kind: "admit" };
+  }
+  if (typedPrefix) {
+    return isTypedGateBlocker(on) ? { kind: "admit" } : { kind: "refused", refusal: { code: "blocker_malformed",
+      message: `blocked_on '${on}' is a bare '${typedPrefix}' prefix with no gate body. A typed gate blocker must name its gate (e.g. fold:one-home+attestation).` } };
+  }
+  return { kind: "admit", advisory: { code: "blocker_no_local_item",
+    message: `No queue item named ${on} was found on this daemon, so no local task will resume ${parkedId} automatically when that wait ends; the park keeps ${on} as a gate name. If ${on} is a task on another machine, park on external:<host>/<id> with --wake-after <duration> or --wake-watchdog <job-id>: the wake is a reminder to check the remote task, not an automatic watch of it.` } };
 }
 
 // ---- A blocker that closes --------------------------------------------------------------------------------------
