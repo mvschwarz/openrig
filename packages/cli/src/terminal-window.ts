@@ -86,7 +86,10 @@ export function defaultWindowDeps(): WindowDeps {
       } catch { /* A detached shell tool may still name its hosting tmux pane. */ }
       if (process.env["TMUX"] && process.env["TMUX_PANE"]) {
         try {
-          const size = await run("tmux", ["display-message", "-p", "-t", process.env["TMUX_PANE"], "#{window_width}"], { encoding: "utf8", timeout: 1000 });
+          // psmux looks up `-t %N` on its default server, not the server named by TMUX. Without -t it
+          // reads the hosting session from TMUX, and a session's windows share one width.
+          const target = process.platform === "win32" ? [] : ["-t", process.env["TMUX_PANE"]];
+          const size = await run("tmux", ["display-message", "-p", ...target, "#{window_width}"], { encoding: "utf8", timeout: 1000 });
           const width = Number(size.stdout.trim());
           if (Number.isSafeInteger(width) && width > 0) return width;
         } catch { /* An ancestor may still own the person's terminal. */ }
