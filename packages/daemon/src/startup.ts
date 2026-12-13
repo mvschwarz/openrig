@@ -3511,6 +3511,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // drains the same statusline cache directory the read model scans.
   const { UsageSamplesStore, providerWindowSamplesFromSignals } = await import("./domain/usage-samples-store.js");
   const usageSamplesStore = new UsageSamplesStore(db);
+  const startupContinuation = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter,
+    startupOrchestrator, runtimeAdapters: runtimeAdaptersMap, startupTransport: sessionTransport });
   const contextMonitor = new ContextMonitor(db, contextUsageStore, claudeAdapter, compactionEnforcer, {
     "claude-code": claudeAdapter,
     codex: codexAdapter,
@@ -3523,7 +3525,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       undefined,
       legacyProviderUsageDirectory(OPENRIG_HOME),
     ),
-  ));
+  ), (seat, expected) => startupContinuation.continueStartup(seat, { afterSignIn: expected }));
   deps.contextMonitor = contextMonitor;
   // OPR.0.4.3.14 — expose the SAME enforcer instance to routes for the manual
   // compaction trigger. Sharing one instance with ContextMonitor is what makes

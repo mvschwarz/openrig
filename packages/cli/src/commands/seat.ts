@@ -1067,6 +1067,7 @@ identity remains unverified; a version number alone cannot clear it.
       const clearedBy = res.data["clearedBy"] as string | undefined;
       const from = res.data["from"] as string | undefined;
       console.log(`Cleared ${session}: ${from} -> ready (${clearedBy})`);
+      if (typeof res.data["detail"] === "string") console.log(res.data["detail"]);
     });
 
   // S5 (OPR.0.5.4.7) — the seat-lifecycle verb surface: set-model / stop / clean.
