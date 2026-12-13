@@ -1368,7 +1368,7 @@ export class SeatLifecycleService {
             ...(replaced !== undefined ? { replaced: { codexPermissions: replaced } } : {}) });
         }
         return { ok: true as const, seat, from, to, changed, ...(replaced !== undefined ? { replaced: { codexPermissions: replaced } } : {}),
-          effect: `${runtime === "claude-code" ? "Claude permission changes apply at the next fresh launch, which starts a new conversation. Restart --keep-conversation keeps the running mode. Preview without changes: rig seat launch <seat> --fresh --plan." : "Future managed launches only."}${replaced !== undefined ? " This mode replaces the seat's Codex permission envelope." : ""} The current native process, history, permission rules and work posture are unchanged; no relaunch was requested.` };
+          effect: `${runtime === "claude-code" ? "Future managed launches, including a restore that resumes the conversation, use the saved Claude permission selection. An in-place restart (--keep-conversation, even with --restart-anyway) keeps the running mode. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan." : "Future managed launches only."}${replaced !== undefined ? " This mode replaces the seat's Codex permission envelope." : ""} The current native process, history, permission rules and work posture are unchanged; no relaunch was requested.` };
       })();
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return result;
