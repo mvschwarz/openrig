@@ -38,6 +38,7 @@ describe("createLastConversationMessageAt", () => {
   const reader = () => read;
 
   beforeEach(() => {
+    clock = T0 + 5 * 60_000;
     db = createDb();
     migrate(db, [eventsSchema, outboxEntriesSchema]);
     bus = new EventBus(db);
@@ -151,6 +152,8 @@ describe("createLastConversationMessageAt", () => {
     prompt(T0 + 60 * 60_000);
     expect(read.seatsKept()).toBe(2);
     expect(reader()(SEAT, T0)).toBe(T0 + 2 * 60_000);
+    clock = T0 + 10 * 60_000;
+    expect(reader()(SEAT, T0 + 5 * 60_000)).toBeNull();
   });
 
   it("keeps reading when the person check fails for one sender", () => {
@@ -161,5 +164,33 @@ describe("createLastConversationMessageAt", () => {
     row("broken@external", T0 + 30_000);
     row("alice@external", T0 + 10_000);
     expect(readSafe(SEAT, T0)).toBe(T0 + 10_000);
+  });
+
+  it("counts a combined wake by the members it wrote, not a person's member it dropped before writing", () => {
+    const dropped = row("alice@external", null, SEAT, "pending");
+    wire(T0 + 30_000, SEAT, { outboxIds: [row("peer@rig", null, SEAT, "indeterminate"), dropped] });
+    expect(reader()(SEAT, T0)).toBeNull();
+    wire(T0 + 40_000, SEAT, { outboxIds: ["outbox-missing", row("alice@external", null, SEAT, "indeterminate")] });
+    expect(reader()(SEAT, T0)).toBe(T0 + 40_000);
+  });
+
+  it("reads a seat under each of its current addresses: its logical address and its physical session name", () => {
+    const readBoth = createLastConversationMessageAt(db, bus, {
+      isPerson: (address) => address === "alice@external", operatorSession: () => null, now: () => clock,
+      addresses: (name) => (name === "dev-tmux" || name === SEAT ? [SEAT, "dev-tmux"] : [name]),
+    });
+    row("alice@external", T0 + 10_000);
+    expect(readBoth("dev-tmux", T0)).toBe(T0 + 10_000);
+    uncertainSend("alice@external", T0 + 20_000, "dev-tmux");
+    expect(readBoth(SEAT, T0)).toBe(T0 + 20_000);
+    prompt(T0 + 45_000, "dev-tmux");
+    expect(readBoth(SEAT, T0)).toBe(T0 + 45_000);
+    expect(reader()("dev-tmux", T0)).toBe(T0 + 45_000);
+    expect(reader()(SEAT, T0)).toBe(T0 + 10_000);
+  });
+
+  it("never returns a time ahead of the daemon's clock", () => {
+    row("alice@external", T0 + 10 * 60_000);
+    expect(reader()(SEAT, T0)).toBe(clock);
   });
 });

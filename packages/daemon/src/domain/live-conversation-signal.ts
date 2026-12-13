@@ -21,16 +21,21 @@ const parseRecorded = (value: unknown): number => typeof value === "string" ? Da
  *  - an outbox row from a person or the operator agent that reached the seat: an attributed `rig send`, a queue row's
  *    wake (its sender is the row's source) and a gateway answer's wake. It reached the seat when it was delivered (its
  *    `delivered_at`), or when a send wrote its text into the seat's input (the send's `transport.delivery_evidence`
- *    admits the row and has a `writtenAt`), whatever state the row ended in: most written sends end `indeterminate`,
- *    with no `delivered_at`, when the terminal's rendering isn't confirmed;
+ *    admits the row and has a `writtenAt`) and the row ended delivered or `indeterminate`: most written sends end
+ *    `indeterminate`, with no `delivered_at`, when the terminal's rendering isn't confirmed. A member a combined wake
+ *    dropped before writing goes back to its earlier state, so it doesn't count from that send;
  *  - a prompt the seat's own prompt hook reported (`transport.prompt_observation`) with no OpenRig delivery to that seat
  *    (a delivered outbox row or a written send's `transport.delivery_evidence`) within `TYPED_PROMPT_DELIVERY_WINDOW_MS`
  *    of it: someone typed it into the seat's terminal.
- *  A send with no derived sender and messages from other agents or from OpenRig itself don't count. */
+ *  A send with no derived sender and messages from other agents or from OpenRig itself don't count. A seat is read under
+ *  each of its current addresses (`addresses`): its logical address and its physical session name. */
 export function createLastConversationMessageAt(
   db: Database.Database,
   eventBus: Pick<EventBus, "subscribe">,
-  opts: { isPerson: (address: string) => boolean; operatorSession: () => string | null; now?: () => number },
+  opts: {
+    isPerson: (address: string) => boolean; operatorSession: () => string | null; now?: () => number;
+    addresses?: (sessionName: string) => string[];
+  },
 ): ((sessionName: string, sinceMs: number) => number | null) & { seatsKept(): number } {
   const now = opts.now ?? Date.now;
   const recent = db.prepare(`SELECT sender_session AS sender, MAX(delivered_at) AS at FROM outbox_entries
@@ -38,7 +43,8 @@ export function createLastConversationMessageAt(
   const delivered = db.prepare(`SELECT delivered_at AS at FROM outbox_entries
     WHERE destination_session = ? AND delivered_at IS NOT NULL AND delivered_at >= ?`);
   // By id alone: the evidence is filed under the name the send reported, which can be the seat's physical session name.
-  const senderOf = db.prepare(`SELECT sender_session AS sender FROM outbox_entries WHERE outbox_id = ?`);
+  const senderOf = db.prepare(`SELECT sender_session AS sender FROM outbox_entries
+    WHERE outbox_id = ? AND delivery_state IN ('delivered', 'indeterminate')`);
   type Heard = { at: number; outboxIds: string[] };
   const prompts = new Map<string, Heard[]>();
   const written = new Map<string, Heard[]>();
@@ -65,6 +71,10 @@ export function createLastConversationMessageAt(
   });
   const read = (sessionName: string, sinceMs: number): number | null => {
     const operator = opts.operatorSession();
+    const upper = now();
+    let names = [sessionName];
+    try { if (opts.addresses) names = [...new Set([sessionName, ...opts.addresses(sessionName)])]; } catch { /* the name asked */ }
+    const heard = (bySeat: Map<string, Heard[]>) => names.flatMap((name) => bySeat.get(name) ?? []);
     // One registry read per sender per call; a sender the check can't read doesn't count, and the others still do.
     const counted = new Map<string, boolean>();
     const counts = (sender: string): boolean => {
@@ -76,23 +86,29 @@ export function createLastConversationMessageAt(
       return yes;
     };
     let latest: number | null = null;
-    const note = (at: number) => { if (Number.isFinite(at) && at >= sinceMs && (latest === null || at > latest)) latest = at; };
-    for (const row of recent.all(sessionName, new Date(sinceMs).toISOString()) as Array<{ sender: string; at: string }>) {
-      if (counts(row.sender)) note(Date.parse(row.at));
+    const note = (reported: number) => {
+      const at = Math.min(reported, upper);
+      if (Number.isFinite(at) && at >= sinceMs && (latest === null || at > latest)) latest = at;
+    };
+    for (const name of names) {
+      for (const row of recent.all(name, new Date(sinceMs).toISOString()) as Array<{ sender: string; at: string }>) {
+        if (counts(row.sender)) note(Date.parse(row.at));
+      }
     }
-    for (const send of written.get(sessionName) ?? []) {
-      if (send.at < sinceMs) continue;
+    // Newest first: a send no newer than what already counted needs no lookup.
+    for (const send of heard(written).sort((a, b) => b.at - a.at)) {
+      if (send.at < sinceMs || (latest !== null && send.at <= latest)) break;
       for (const id of send.outboxIds) {
         const row = senderOf.get(id) as { sender: string } | undefined;
         if (row && counts(row.sender)) { note(send.at); break; }
       }
     }
-    const typed = (prompts.get(sessionName) ?? []).map((prompt) => prompt.at).filter((at) => at >= sinceMs);
+    const typed = heard(prompts).map((prompt) => prompt.at).filter((at) => at >= sinceMs);
     if (typed.length > 0) {
       const from = sinceMs - TYPED_PROMPT_DELIVERY_WINDOW_MS;
       const deliveries = [
-        ...(delivered.all(sessionName, new Date(from).toISOString()) as Array<{ at: unknown }>).map((row) => parseIso(row.at)),
-        ...(written.get(sessionName) ?? []).map((send) => send.at),
+        ...names.flatMap((name) => delivered.all(name, new Date(from).toISOString()) as Array<{ at: unknown }>).map((row) => parseIso(row.at)),
+        ...heard(written).map((send) => send.at),
       ].filter(Number.isFinite);
       for (const at of typed) {
         if (!deliveries.some((d) => Math.abs(d - at) <= TYPED_PROMPT_DELIVERY_WINDOW_MS)) note(at);

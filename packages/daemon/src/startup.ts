@@ -3499,6 +3499,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           lastConversationMessageAt: createLastConversationMessageAt(db, eventBus, {
             isPerson: (address) => queueRepoInstance.isPersonAddress(address) && !queueRepoInstance.isSharedChannel(address),
             operatorSession: () => readReceivingAgentSetting().session ?? KERNEL_OPERATOR_SESSION,
+            addresses: (sessionName) => sessionRegistry.sessionAddresses(sessionName),
           }),
           onPostRestoreComplete: (receipt) => {
             recordManagedWidthReceipt(
