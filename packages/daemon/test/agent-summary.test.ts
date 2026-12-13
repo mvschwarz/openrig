@@ -89,6 +89,19 @@ function fixture(yaml: string) {
     });
     expect(launched.status, JSON.stringify(launched)).toBe("launched");
   };
+  // A fresh relaunch of the stopped seat from its saved launch recipe (launchPersistedFresh, a restore's fresh launch),
+  // which reads the agent spec from disk again.
+  const relaunch = async (seat: { rigId: string; nodeId: string }) => {
+    for (const session of setup.sessionRegistry.getSessionsForRig(seat.rigId)) {
+      setup.sessionRegistry.markDetached(session.id);
+      setup.sessionRegistry.clearBinding(session.nodeId);
+    }
+    const tmux = setup.tmuxAdapter as unknown as Record<string, unknown>;
+    tmux["startServer"] = vi.fn(async () => {});
+    tmux["probeSession"] = vi.fn(async () => ({ state: "absent" as const }));
+    const outcome = await setup.podInstantiator.launchPersistedFresh(seat.rigId, seat.nodeId);
+    expect(outcome.status, JSON.stringify(outcome)).toBe("launched");
+  };
   // What the list and the detail say; they must agree.
   const seen = async (rigId: string): Promise<string | null> => {
     const list = await (await setup.app.request(`/api/rigs/${rigId}/nodes`)).json() as Array<Record<string, unknown>>;
@@ -98,7 +111,7 @@ function fixture(yaml: string) {
     expect(fromDetail["agentSummary"]).toEqual(fromList["agentSummary"]);
     return fromList["agentSummary"] as string | null;
   };
-  return { files, materialize, launch, seen };
+  return { files, materialize, launch, relaunch, seen };
 }
 
 describe("agentSummary: what each agent is for, on the node list and detail", () => {
@@ -136,22 +149,23 @@ describe("agentSummary: what each agent is for, on the node list and detail", ()
     expect(await f.seen(seat.rigId)).toBeNull();
   });
 
-  it("follows a changed spec at the next launch, and a removed summary is cleared", async () => {
+  it("follows a changed spec at the next fresh launch, and a removed summary is cleared", async () => {
     const f = fixture(agentYaml({ summary: "First line" }));
     const seat = await f.materialize();
     await f.launch(seat);
     expect(await f.seen(seat.rigId)).toBe("First line");
 
     f.files[AGENT] = agentYaml({ summary: "Second line" });
-    await f.launch(seat);
+    expect(await f.seen(seat.rigId)).toBe("First line"); // the running seat keeps what it launched with
+    await f.relaunch(seat);
     expect(await f.seen(seat.rigId)).toBe("Second line");
 
     f.files[AGENT] = agentYaml({ profileSummary: "Now the profile's" });
-    await f.launch(seat);
+    await f.relaunch(seat);
     expect(await f.seen(seat.rigId)).toBe("Now the profile's");
 
     f.files[AGENT] = agentYaml({ description: "Only a description now." });
-    await f.launch(seat);
+    await f.relaunch(seat);
     expect(await f.seen(seat.rigId)).toBeNull();
   });
 });
