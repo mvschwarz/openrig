@@ -21,7 +21,7 @@ import { handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
 import { redactTranscriptContent } from "./transcript-redaction.js";
 import { resolveRegisteredHumanAddress, type LoadResult } from "./gateway/human-registry.js";
 import { resolveDefaultPerson } from "./gateway/participants.js";
-import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "./human-questions.js";
+import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "@openrig/work-rules/human-questions";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { EventBus } from "./event-bus.js";
 import type { StreamStore } from "./stream-store.js";

@@ -65,7 +65,7 @@ import {
   roleResolutionContext,
   tryResolveRoleByCapability,
 } from "./workflow-role-context.js";
-import { isHumanSeatSession } from "./human-route-enforcer.js";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { parseSessionName } from "./session-name.js";
 import type {
   WorkflowFailureOccurrence,

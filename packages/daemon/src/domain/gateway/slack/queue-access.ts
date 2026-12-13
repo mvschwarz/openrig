@@ -10,7 +10,7 @@ import { ANSWER_NOT_RETURNED_PREFIX, humanAnswerId, isTerminalState, type QueueR
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, type LoadResult, type HumanFragment } from "../human-registry.js";
 import { sharedChannelAddresses } from "../participants.js";
 import { SLACK_ATTACHMENTS_HEADINGS, SLACK_ATTACHMENTS_TAG_PREFIX } from "./inbound.js";
-import type { HumanAnswers, HumanQuestion } from "../../human-questions.js";
+import type { HumanAnswers, HumanQuestion } from "@openrig/work-rules/human-questions";
 import type { RelayAnswerWrite, RelayJournal, RelayedAnswerReceipt } from "../../relayed-answers.js";
 import { ownerNotificationLevelAtLeast, type OwnerNotificationLevel, type QueueTransition } from "../../queue-transition-log.js";
 

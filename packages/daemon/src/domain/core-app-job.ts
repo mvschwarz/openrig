@@ -5,7 +5,7 @@ import type { EventBus } from "./event-bus.js";
 import { CoreAppAccess, CoreAppError, appObject, exactKeys, appHash, type CoreAppCredential, type CoreAppSubmission } from "./core-app-access.js";
 import { humanAskAttention, appAskUnsupported } from "./human-ask-attention.js";
 import { feedPerspective } from "./feed-perspective.js";
-import { unansweredQuestions } from "./human-questions.js";
+import { unansweredQuestions } from "@openrig/work-rules/human-questions";
 import { mcOperationTag, type QueueRepository, type QueueItem } from "./queue-repository.js";
 import { MissionControlWriteContract, MissionControlWriteContractError, operationFingerprint, type MissionControlActionInput, type MissionControlActionResult } from "./mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "./mission-control/mission-control-action-log.js";

@@ -19,7 +19,7 @@ import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repos
 import {
   isHumanSeatSession,
   validateHumanRoute,
-} from "../src/domain/human-route-enforcer.js";
+} from "@openrig/work-rules/human-route-enforcer";
 
 describe("human-route-enforcer (pure validator)", () => {
   it("§5 predicate leg 1: tier=human-gate is human-routed", () => {
