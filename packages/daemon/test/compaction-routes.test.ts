@@ -424,6 +424,20 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect((await state.json()).preparation.status).toBe("compact-sent");
   });
 
+  it("rearm rejects an active attempt and unsupported runtimes without sending input", async () => {
+    seed();
+    const { app, sentTexts, enforcer } = buildApp();
+    await enforcer.maybeAutoCompact({ sessionName: "dev-impl@my-rig", runtime: "claude-code", usedPercentage: 90 });
+    const sent = sentTexts.length;
+    const request = (session: string) => app.request("/api/compaction/rearm", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session }) });
+    expect((await request("dev-impl@my-rig")).status).toBe(409);
+    expect((await request("dev-qa@my-rig")).status).toBe(422);
+    expect(sentTexts).toHaveLength(sent);
+    enforcer.cancelPreparation("dev-impl@my-rig");
+    expect((await request("dev-impl@my-rig")).status).toBe(200);
+    expect(sentTexts).toHaveLength(sent);
+  });
+
   it("cancel disarms a waiting attempt; state reads do not submit compact", async () => {
     seed();
     const { app, sentTexts, enforcer } = buildApp({ completeMap: false });

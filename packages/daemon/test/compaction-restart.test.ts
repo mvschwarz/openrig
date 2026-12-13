@@ -294,6 +294,20 @@ it.each(['owed','done','ended'])('a restart that finds another occupant settles 
  expect(ended).toHaveBeenCalledWith({sessionName:seat,reason:'occupant_replaced',occupantGeneration:'generation-one',observedGeneration:{live:'generation-two',when:'restart'}});
 });
 
+it('#4909: an operator can re-arm a high audit without bypassing the cooldown',async()=>{
+ const f=fixture();const e=await compactedBy(f);
+ expect(e.rearmAutomaticThreshold(seat)).toBe(false);
+ for(let i=0;i<3;i++)await e.maybeAutoCompact(high);
+ expect(audits(f)).toHaveLength(1);
+ expect((await stateOf(e)).automaticThresholdLatched).toBe(true);
+ expect(e.rearmAutomaticThreshold(seat)).toBe(true);
+ expect((await stateOf(e)).automaticThresholdLatched).toBe(false);
+ expect(await e.maybeAutoCompact(high)).toEqual({triggered:false,reason:'post_restore_cooldown'});
+ f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT);
+ expect(await e.maybeAutoCompact(high)).toEqual({triggered:true});
+ expect(prepPrompts(f)).toHaveLength(2);
+});
+
 it('#4839: a restart after the restore audit keeps the post-restore cooldown: a high sample prepares no new compaction until it has run',async()=>{
  const f=fixture();const first=await compactedBy(f);
  for(let i=0;i<3;i++)await staleTick(first);
