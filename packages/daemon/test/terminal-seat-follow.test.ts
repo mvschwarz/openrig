@@ -1,7 +1,7 @@
 // Real private tmux servers and terminal seats; no provider apps or model calls.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -9,6 +9,7 @@ import { composeView } from "../src/domain/terminal/view-composer.js";
 import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { terminatePaneInPlace } from "../src/domain/pane-cutover.js";
 const exec = promisify(execFile);
 const until = async (predicate: () => Promise<boolean>, message = "Timed out waiting for the tile's observed state") => {
   for (let i = 0; i < 100; i++) {
@@ -37,7 +38,13 @@ async function fixture(run: (f: {
   delete env.TMUX; delete env.TMUX_TMPDIR;
   const tmux = async (sock: string, args: string[]) => (await exec("tmux", ["-S", sock, ...args], { env })).stdout.trim();
   const seats = (args: string[]) => tmux(socket, args), viewer = (args: string[]) => tmux(join(root, "viewer"), args);
-  const adapter = new TmuxAdapter(async () => { throw new Error("argv only"); }, undefined, args => seats(args.slice(1)));
+  // A shell string would reach the default tmux server, so the only one run is the pane stop's own `kill` (signalPid).
+  const adapter = new TmuxAdapter(async command => {
+    const kill = /^kill -(TERM|HUP|KILL) (\d+)$/.exec(command);
+    if (!kill) throw new Error("argv only");
+    process.kill(Number(kill[2]), `SIG${kill[1]}` as NodeJS.Signals);
+    return "";
+  }, undefined, args => seats(args.slice(1)));
   try {
     await seats(["-f", "/dev/null", "new-session", "-d", "-s", "anchor", "sleep 60"]);
     // Even a user's permissive global option must not switch a tile to another seat (#187).
@@ -51,6 +58,13 @@ async function fixture(run: (f: {
         catch (diagnosticError) { console.log(label, "unavailable:", diagnosticError); }
       };
       await diag("TILE_DIAG seats", () => seats(["list-sessions", "-F", "#{pid} #{session_id} #{session_name} #{session_attached}"]));
+      // macOS refuses a new pty (ENXIO) at its pty limit or when its allocator is raced; the kernel logs which.
+      if (process.platform === "darwin") {
+        await diag("TILE_DIAG ptys in use", async () => String(readdirSync("/dev").filter(name => /^ttys\d{3}$/.test(name)).length));
+        await diag("TILE_DIAG pty limit", async () => (await exec("sysctl", ["-n", "kern.tty.ptmx_max"])).stdout.trim());
+        await diag("TILE_DIAG kernel pty refusals", async () => (await exec("/usr/bin/log", ["show", "--last", "10m", "--style", "compact",
+          "--predicate", 'processID == 0 AND eventMessage CONTAINS "ptmx_get_ioctl"'], { timeout: 60_000 })).stdout.trim());
+      }
       let panes = "";
       await diag("TILE_DIAG panes", async () => { panes = await viewer(["list-panes", "-t", "=view:", "-F", "#{pane_id}"]); return panes; });
       for (const pane of panes.split("\n").filter(Boolean)) await diag(`TILE_DIAG pane ${pane}`, () => viewer(["capture-pane", "-p", "-S", "-100", "-t", pane]));
@@ -66,7 +80,8 @@ const terminal = (command: string) => `env -u TMUX sh -c ${shellQuote(command)}`
 it.skipIf(process.platform === "win32")("keeps all four terminal tiles on their seats after a fresh session replaces one", async () => {
   await fixture(async ({ socket, seats, viewer, adapter }) => {
     const names = Array.from({ length: 4 }, (_, i) => `dev${i}@demo`);
-    const create = (i: number, text = `SEAT${i}`) => seats(["new-session", "-d", "-s", names[i]!, "-e", `OPENRIG_NODE_ID=node${i}`, `printf '%s\\n' ${text}; sleep 60`]);
+    // The seat's process is the pane's own (exec), as an agent's is, so ending it leaves nothing holding the pane's pty.
+    const create = (i: number, text = `SEAT${i}`) => seats(["new-session", "-d", "-s", names[i]!, "-e", `OPENRIG_NODE_ID=node${i}`, `printf '%s\\n' ${text}; exec sleep 60`]);
     for (let i = 0; i < 4; i++) await create(i);
     const view = composeView("demo", names.map((seat, i) => ({ seat, label: seat, tmuxSession: seat, host: null, readOnly: i === 3, alive: true })), {
       resolveHost: () => null, localTmuxServer: ["-S", socket],
@@ -85,8 +100,14 @@ it.skipIf(process.platform === "win32")("keeps all four terminal tiles on their 
     await until(() => shows(1, "REPLACED_SEAT1"));
     expect((await viewer(["list-panes", "-t", "=view:", "-F", "#{pane_dead}"])).split("\n")).toEqual(["0", "0", "0", "0"]);
     for (const i of [0, 2, 3]) expect(await shows(i, `SEAT${i}`)).toBe(true);
-    // Current handover/restart respawn in place; the same tile keeps viewing it.
-    await seats(["respawn-pane", "-k", "-t", `=${names[0]}:`, "printf 'RESPAWNED_SEAT0\\n'; sleep 60"]);
+    // Current handover/restart respawn in place, as the seat restart does it: hold the pane, end its process, then respawn
+    // the dead pane without -k. The same tile keeps viewing it. (A -k respawn of a live pane closes its pty while the old
+    // process still holds it and opens a new one at once, which macOS can refuse: "fork failed: Device not configured".)
+    const pane0 = await seats(["display-message", "-p", "-t", `=${names[0]}:`, "#{pane_id}"]);
+    const stopped = await terminatePaneInPlace(adapter, pane0, { pollMs: 40, timeoutMs: 4000, sleep: ms => new Promise(r => setTimeout(r, ms)) }, "Seat");
+    expect(stopped, JSON.stringify(stopped)).toMatchObject({ ok: true });
+    const respawned = await adapter.respawnPane(pane0, "printf 'RESPAWNED_SEAT0\\n'; sleep 60");
+    expect(respawned, JSON.stringify(respawned)).toMatchObject({ ok: true });
     await until(() => shows(0, "RESPAWNED_SEAT0"));
     // A fresh launch of the last session restarts the server and can reuse $0.
     for (const i of [0, 2, 3]) expect((await adapter.killSession(names[i]!)).ok).toBe(true);
