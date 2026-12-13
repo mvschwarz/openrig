@@ -1,6 +1,7 @@
 import { windowsPowerShell } from "./windows-executables.js";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { ADD_TYPE_TEMP } from "./windows-add-type-temp.js";
 
 /** The opened handle supplies both the ACL and the bytes. FileShare.Read
  * prevents replacing/writing the selected file between verification and read.
@@ -25,6 +26,11 @@ try {
  * generated script and compiled helper contain no credential or file path. */
 export const APPLY_WINDOWS_PRIVATE_API_KEY = String.raw`
 if(-not ('OpenRigPrivateApiKeyV1' -as [type])) {
+ & {
+  $originalTemp=$env:TEMP
+  $originalTmp=$env:TMP
+  try {
+${ADD_TYPE_TEMP}
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -47,6 +53,11 @@ public static class OpenRigPrivateApiKeyV1 {
   }
 }
 '@
+  } finally {
+    $env:TEMP=$originalTemp
+    $env:TMP=$originalTmp
+  }
+ }
 }
 `;
 
