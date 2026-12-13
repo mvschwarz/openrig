@@ -46,6 +46,8 @@ function caseStore(host: Host, store = new ReferenceStore()): CaseStore {
     retire: (id) => { data.retired.add(id); },
     setState: (id, state) => { data.items.get(id)!.state = state; },
     restart: () => caseStore(host, new ReferenceStore(data)),
+    person: "person:p",
+    takesSuccessorIds: true,
   };
 }
 

@@ -27,6 +27,10 @@ export interface CaseStore {
   setState(id: string, state: WorkItem["state"]): void;
   /** A new queue over the same records, as after a restart. */
   restart(): CaseStore;
+  /** An address this host counts as a person: on Core a human seat such as `human-p@host`. */
+  person: string;
+  /** Whether a handoff's successor takes the id the caller gives (the hub) or one the host names (Core). */
+  takesSuccessorIds: boolean;
 }
 
 /** `equal` is the host's deep-equality assertion. */
@@ -111,18 +115,18 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(s.notes("q-a").filter((n) => n === "claimed").length, 1, "one claim transition");
   } },
   { name: "one answer per question; a complete set doesn't change", async run(s, check) {
-    await s.queue.create({ id: "q-ask", source: "s@r", destination: "person:p", body: "two questions", questions: QUESTIONS });
-    check.equal((await s.queue.answer("q-ask", "person:p", "ship", "no")).decision.kind, "record", "first choice");
-    check.equal((await s.queue.answer("q-ask", "person:p", "ship", "yes")).decision.kind, "record", "a changed choice");
-    check.equal((await s.queue.answer("q-ask", "person:p", "ship", "yes")).decision.kind, "unchanged", "the same choice again");
-    check.equal((await s.queue.answer("q-ask", "person:p", "when", "now")).decision, { kind: "record", answers: { ship: "yes", when: "now" }, complete: true }, "the set completes");
-    check.equal((await s.queue.answer("q-ask", "person:p", "when", "later")).decision.kind, "unchanged", "a late click");
+    await s.queue.create({ id: "q-ask", source: "s@r", destination: s.person, body: "two questions", questions: QUESTIONS });
+    check.equal((await s.queue.answer("q-ask", s.person, "ship", "no")).decision.kind, "record", "first choice");
+    check.equal((await s.queue.answer("q-ask", s.person, "ship", "yes")).decision.kind, "record", "a changed choice");
+    check.equal((await s.queue.answer("q-ask", s.person, "ship", "yes")).decision.kind, "unchanged", "the same choice again");
+    check.equal((await s.queue.answer("q-ask", s.person, "when", "now")).decision, { kind: "record", answers: { ship: "yes", when: "now" }, complete: true }, "the set completes");
+    check.equal((await s.queue.answer("q-ask", s.person, "when", "later")).decision.kind, "unchanged", "a late click");
     check.equal(s.notes("q-ask").filter((n) => n.startsWith("human-answer-recorded")).length, 3, "three recorded answers");
   } },
   { name: "an unknown question or option is refused", async run(s, check) {
-    await s.queue.create({ id: "q-ask", source: "s@r", destination: "person:p", body: "two questions", questions: QUESTIONS });
-    check.equal((await s.queue.answer("q-ask", "person:p", "where", "now")).decision, { kind: "refused", reason: "unknown-question" }, "question");
-    check.equal((await s.queue.answer("q-ask", "person:p", "ship", "maybe")).decision, { kind: "refused", reason: "unknown-option" }, "option");
+    await s.queue.create({ id: "q-ask", source: "s@r", destination: s.person, body: "two questions", questions: QUESTIONS });
+    check.equal((await s.queue.answer("q-ask", s.person, "where", "now")).decision, { kind: "refused", reason: "unknown-option" }, "a question the item doesn't have");
+    check.equal((await s.queue.answer("q-ask", s.person, "ship", "maybe")).decision, { kind: "refused", reason: "unknown-option" }, "option");
   } },
   { name: "done needs a closure reason, and closes once", async run(s, check) {
     await create(s, "q-a");
@@ -161,7 +165,7 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(await refusalOf(() => s.queue.block("q-w", "w@r", "external:")), "blocker_malformed", "a bare prefix that an item's id matches");
     check.equal(await refusalOf(() => s.queue.block("q-w", "w@r", "q-shut")), "blocker_not_live", "closed");
     check.equal((await s.queue.block("q-w", "w@r", "external:approval")).item.blockedOn, "external:approval", "a typed gate");
-    check.equal((await s.queue.block("q-w", "w@r", "person:p")).item.blockedOn, "person:p", "a person");
+    check.equal((await s.queue.block("q-w", "w@r", s.person)).item.blockedOn, s.person, "a person");
     check.equal((await s.queue.block("q-w", "w@r", "q-b")).item.blockedOn, "q-b", "an open item");
   } },
   { name: "a finished blocker releases its waiter", async run(s, check, rules) {
@@ -175,11 +179,11 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(s.notes("q-w").at(-1), "auto-unparked: blocker q-b reached terminal state 'done'", "the note");
   } },
   { name: "a wait on a gate or a person is left to its own resolution, even when an item id spells one", async run(s, check) {
-    await s.queue.create({ id: "person:p", source: "s@r", destination: "b@r", body: "an id that names a person" });
+    await s.queue.create({ id: s.person, source: "s@r", destination: "b@r", body: "an id that names a person" });
     await create(s, "q-w", "w@r");
-    await s.queue.block("q-w", "w@r", "person:p");
-    check.equal((await s.queue.finish("person:p", "b@r", { reason: "no-follow-on" })).intents, [], "no wake");
-    check.equal([s.item("q-w")?.state, s.item("q-w")?.blockedOn], ["blocked", "person:p"], "still waiting");
+    await s.queue.block("q-w", "w@r", s.person);
+    check.equal((await s.queue.finish(s.person, "b@r", { reason: "no-follow-on" })).intents, [], "no wake");
+    check.equal([s.item("q-w")?.state, s.item("q-w")?.blockedOn], ["blocked", s.person], "still waiting");
   } },
   { name: "a handoff closes the source and opens its successor; a wait follows the work to someone else, or ends", async run(s, check) {
     await create(s, "q-a", "a@r");
@@ -188,13 +192,17 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     await s.queue.block("q-w", "w@r", "q-a");
     await s.queue.block("q-t", "t@r", "q-a");
     const moved = await s.queue.handoff("q-a", "a@r", "t@r", { successorId: "q-a2" });
+    const next = moved.successor.id;
+    check.equal(next === "q-a2", s.takesSuccessorIds, "the successor's id is the caller's where the host takes it");
     check.equal([moved.item.state, moved.item.handedOffTo], ["handed-off", "t@r"], "the source");
     check.equal([moved.successor.state, moved.successor.destination, moved.successor.handedOffFrom, moved.successor.body],
       ["pending", "t@r", "q-a", "do it"], "the successor");
-    check.equal([s.item("q-w")?.state, s.item("q-w")?.blockedOn], ["blocked", "q-a2"], "w's wait follows the work");
+    check.equal([s.item("q-w")?.state, s.item("q-w")?.blockedOn], ["blocked", next], "w's wait follows the work");
     check.equal(s.item("q-t")?.blockedOn, null, "t's own wait ends");
-    check.equal(ids(moved.intents), ["handed-off:q-a2", "unparked:q-t:<resume>"], "the wakes");
-    check.equal(await refusalOf(() => s.queue.handoff("q-a2", "t@r", "u@r", { successorId: "q-a" })), "qitem_id_reuse", "a used successor id");
+    check.equal(ids(moved.intents), [`handed-off:${next}`, "unparked:q-t:<resume>"], "the wakes");
+    if (s.takesSuccessorIds) {
+      check.equal(await refusalOf(() => s.queue.handoff(next, "t@r", "u@r", { successorId: "q-a" })), "qitem_id_reuse", "a used successor id");
+    }
   } },
   { name: "each release of a waiter is its own event, across a restart", async run(s, check) {
     await create(s, "q-b", "b@r");

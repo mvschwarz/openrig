@@ -204,7 +204,7 @@ export type AnswerDecision =
   /** Nothing changes: the same choice again, or any choice once every question has its answer. */
   | { kind: "unchanged"; answers: Record<string, string>; complete: boolean }
   /** `not-pending`: the item is no longer waiting for its answers (Core also takes an answer on a park; that stays Core's). */
-  | { kind: "refused"; reason: "no-questions" | "unknown-question" | "unknown-option" | "not-pending" };
+  | { kind: "refused"; reason: "no-questions" | "unknown-option" | "not-pending" };
 
 /**
  * One choice for one of an item's questions. One answer per question: until every question is answered a choice can
@@ -213,9 +213,8 @@ export type AnswerDecision =
 export function decideAnswer(questions: readonly HumanQuestion[] | undefined, recorded: Record<string, string>,
   questionId: string, optionId: string): AnswerDecision {
   if (!questions?.length) return { kind: "refused", reason: "no-questions" };
-  const question = questions.find((q) => q.id === questionId);
-  if (!question) return { kind: "refused", reason: "unknown-question" };
-  if (!question.options.some((o) => o.id === optionId)) return { kind: "refused", reason: "unknown-option" };
+  // A choice for a question the item doesn't have is an unknown option too: Core answers such a click as stale.
+  if (!questions.find((q) => q.id === questionId)?.options.some((o) => o.id === optionId)) return { kind: "refused", reason: "unknown-option" };
   if (unansweredQuestions(questions, recorded).length === 0) return { kind: "unchanged", answers: recorded, complete: true };
   if (recorded[questionId] === optionId) return { kind: "unchanged", answers: recorded, complete: false };
   const answers = { ...recorded, [questionId]: optionId };
