@@ -327,7 +327,105 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   const reused = () => new NetworkBindingError("request_id_reused",
     `${requestId} already names another request or item here. Use a new id for a new request; the same id retries only the same request.`, 409);
 
-  const existing = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
+  let existing = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
+  if (!existing) {
+    if (requesterLocal) {
+      // Discovery precedes even the local receipt: old hubs may silently ignore unknown arguments.
+      try {
+        if (!await withHub(deps, binding, token, hub => hub.offers("rig_queue_create", "requesterOf"))) {
+          throw new NetworkBindingError("requester_question_unsupported", "This network's hub does not support asking the requester. No question or wait was written; no name-based fallback was sent.", 409);
+        }
+      } catch (error) { throw hubRefusal(error); }
+    }
+    // Creation, the blocker, the recovery receipt and any requester wait are one local commit. A failed write cannot
+    // leave a new queue item with no receipt for the connector to read. No hub create or subscriber runs in this transaction.
+    const prepareLocal = deps.db.transaction(() => {
+      // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
+      const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
+      const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
+      if (raced) return { existing: raced, events };
+      let requesterHub: string | null = null;
+      let firstWaitVersion: string | undefined;
+      let firstWaitPrior: string | undefined;
+      if (requesterLocal) {
+        const work = deps.queueRepo.getById(requesterLocal);
+        const taken = deps.db.prepare("SELECT binding_id, hub_qitem_id FROM network_receipts WHERE local_qitem_id = ? AND settled_at IS NULL")
+          .get(requesterLocal) as { binding_id: string; hub_qitem_id: string } | undefined;
+        const origin = taken ? deps.bindings.get(taken.binding_id) : null;
+        if (!work || LOCAL_CLOSED.has(work.state) || work.destinationSession !== session || !taken || !origin
+          || origin.nodeId !== binding.nodeId || origin.hubUrl !== binding.hubUrl || origin.hubSeat !== binding.hubSeat) {
+          throw new NetworkBindingError("requester_unreachable", "Name active network work this seat owns through this binding. No question or wait was written.", 409);
+        }
+        if (/^(fold:|auth:|external:)/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "A question receipt needs an ordinary item id, not a gate reference.");
+        requesterHub = taken.hub_qitem_id;
+        firstWaitVersion = requesterWaitVersion(work);
+        firstWaitPrior = requesterPriorTag(work);
+      }
+      const source = input.caller?.sourceSession ?? session;
+      const localBody = `${requestHead({ peer, hub_url: binding.hubUrl, hub_seat: binding.hubSeat, hub_qitem_id: hubId })}${body}${requestFoot(requestId)}`;
+      let local = deps.queueRepo.getById(requestId);
+      // Keep create()'s source/destination/body absorption rules when repairing an item written before this atomic path.
+      if (local && (local.sourceSession !== source || local.destinationSession !== OPENRIG_SENDER
+        || local.body !== localBody || LOCAL_CLOSED.has(local.state))) throw reused();
+      if (!local) {
+        // createWithinTransaction doesn't perform create()'s late-answer delivery reservation check.
+        if (deps.queueRepo.isBoundLateAnswerDelivery(requestId)) throw new QueueRepositoryError("late_answer_refused",
+          "Use this delivery id from the selected lead as an update to the recorded person.");
+        const created = deps.queueRepo.createWithinTransaction({
+          qitemId: requestId, sourceSession: source,
+          identityProvenance: input.caller?.identityProvenance,
+          identityPrincipal: input.caller?.identityPrincipal,
+          writerRuntime: input.caller?.writerRuntime,
+          returnRoute: input.caller?.returnRoute,
+          returnRouteBasis: input.caller?.returnRouteBasis,
+          destinationSession: OPENRIG_SENDER,
+          summary: summary ? `${summaryLead(peer)}: ${summary}` : summaryLead(peer),
+          body: localBody,
+          tags: [`network-binding:${binding.id}`, `network-peer:${peer}`, `network-hub-item:${hubId}`, "network-direction:outbound",
+            ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...(input.caller?.tags ?? [])],
+          nudge: false,
+        });
+        events.push(created.persistedEvent);
+        local = deps.queueRepo.getById(requestId)!;
+      }
+      // Recovery keeps the first observed work state, not a dependency the owner selected later.
+      firstWaitVersion = (local.tags ?? []).find(tag => tag.startsWith("network-requester-state:"));
+      const blocker = networkRequestBlocker(hubId);
+      if (local.state !== "blocked" || local.blockedOn !== blocker) {
+        events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: requestId, actorSession: session, state: "blocked", blockedOn: blocker,
+          transitionNote: `Waiting on ${peer}'s answer through the network hub (hub item ${hubId}).` }).persistedEvents);
+      }
+      deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, peer, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub);
+      if (requesterLocal) {
+        const work = deps.queueRepo.getById(requesterLocal);
+        if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
+          && firstWaitVersion === requesterWaitVersion(work)) {
+          events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, state: "blocked", blockedOn: requestId,
+            transitionNote: REQUESTER_WAIT_NOTE }).persistedEvents);
+        }
+      }
+      return { existing: undefined, events };
+    });
+    let committed: ReturnType<typeof prepareLocal>;
+    for (let attempt = 1; ; attempt++) {
+      try { committed = prepareLocal(); break; }
+      catch (error) {
+        if (error instanceof QueueRepositoryError && (error.code === "qitem_id_reuse" || error.code === "qitem_erased")) throw reused();
+        const code = (error as { code?: unknown } | null)?.code;
+        // Retrying an UPDATE within its stale WAL snapshot cannot succeed. The transaction must have rolled back;
+        // a savepoint inside an outer transaction doesn't provide that fresh snapshot, so don't retry it here.
+        if (code === "SQLITE_BUSY_SNAPSHOT" && !deps.db.inTransaction && attempt < 3) continue;
+        if (typeof code === "string" && code.startsWith("SQLITE_")) throw new NetworkBindingError("local_request_failed",
+          `The local request ${requestId} could not be saved (${code}). The local preparation was rolled back: this call saved no request changes and did not attempt to create work on the hub. `
+          + `Safe to retry with the same id (--id ${requestId}), caller, connection, peer or requester work, and unchanged body after the local database can write. Do not use a new id.`, 503);
+        throw error;
+      }
+    }
+    existing = committed.existing;
+    deps.queueRepo.notifyCommitted(committed.events);
+  }
   if (existing) {
     if (existing.node_id !== binding.nodeId || existing.hub_url !== binding.hubUrl || existing.hub_seat !== binding.hubSeat
       || existing.peer !== peer || existing.body_sha256 !== bodySha || (existing.requester_local_qitem_id ?? null) !== requesterLocal) throw reused();
@@ -341,82 +439,6 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
     if (existing.settled_at) {
       return result(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());
-    }
-  } else {
-    let requesterHub: string | null = null;
-    let firstWaitVersion: string | undefined;
-    let firstWaitPrior: string | undefined;
-    if (requesterLocal) {
-      // Discovery precedes even the local receipt: old hubs may silently ignore unknown arguments.
-      try {
-        if (!await withHub(deps, binding, token, hub => hub.offers("rig_queue_create", "requesterOf"))) {
-          throw new NetworkBindingError("requester_question_unsupported", "This network's hub does not support asking the requester. No question or wait was written; no name-based fallback was sent.", 409);
-        }
-      } catch (error) { throw hubRefusal(error); }
-      const work = deps.queueRepo.getById(requesterLocal);
-      const taken = deps.db.prepare("SELECT binding_id, hub_qitem_id FROM network_receipts WHERE local_qitem_id = ? AND settled_at IS NULL")
-        .get(requesterLocal) as { binding_id: string; hub_qitem_id: string } | undefined;
-      const origin = taken ? deps.bindings.get(taken.binding_id) : null;
-      if (!work || LOCAL_CLOSED.has(work.state) || work.destinationSession !== session || !taken || !origin
-        || origin.nodeId !== binding.nodeId || origin.hubUrl !== binding.hubUrl || origin.hubSeat !== binding.hubSeat) {
-        throw new NetworkBindingError("requester_unreachable", "Name active network work this seat owns through this binding. No question or wait was written.", 409);
-      }
-      if (/^(fold:|auth:|external:)/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "A question receipt needs an ordinary item id, not a gate reference.");
-      requesterHub = taken.hub_qitem_id;
-      firstWaitVersion = requesterWaitVersion(work);
-      firstWaitPrior = requesterPriorTag(work);
-    }
-    // Recorded first: the seat's request, held by OpenRig until the answer closes it. Nothing wakes anyone for it.
-    try {
-      const local = await deps.queueRepo.create({
-        qitemId: requestId,
-        sourceSession: input.caller?.sourceSession ?? session,
-        identityProvenance: input.caller?.identityProvenance,
-        identityPrincipal: input.caller?.identityPrincipal,
-        writerRuntime: input.caller?.writerRuntime,
-        returnRoute: input.caller?.returnRoute,
-        returnRouteBasis: input.caller?.returnRouteBasis,
-        destinationSession: OPENRIG_SENDER,
-        summary: summary ? `${summaryLead(peer)}: ${summary}` : summaryLead(peer),
-        body: `${requestHead({ peer, hub_url: binding.hubUrl, hub_seat: binding.hubSeat, hub_qitem_id: hubId })}${body}${requestFoot(requestId)}`,
-        tags: [`network-binding:${binding.id}`, `network-peer:${peer}`, `network-hub-item:${hubId}`, "network-direction:outbound",
-          ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...(input.caller?.tags ?? [])],
-        nudge: false,
-      });
-      if (local.createWarning) throw reused();
-      // Idempotent create returns the original row: recovery must use its first observed work state.
-      firstWaitVersion = (local.tags ?? []).find(tag => tag.startsWith("network-requester-state:"));
-      const blocker = networkRequestBlocker(hubId);
-      if (local.state !== "blocked" || local.blockedOn !== blocker) {
-        if (LOCAL_CLOSED.has(local.state)) throw reused();
-        deps.queueRepo.update({ qitemId: requestId, actorSession: session, state: "blocked", blockedOn: blocker,
-          transitionNote: `Waiting on ${peer}'s answer through the network hub (hub item ${hubId}).` });
-      }
-    } catch (error) {
-      if (error instanceof QueueRepositoryError && (error.code === "qitem_id_reuse" || error.code === "qitem_erased")) throw reused();
-      throw error;
-    }
-    if (requesterLocal) {
-      // Establish the receipt and its initial wait together. Recovery (including an overlapping create that lost
-      // this insert) must not replay the mutation over a dependency the owner selected later.
-      const committed = deps.db.transaction(() => {
-        const inserted = deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-          .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, peer, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub);
-        if (inserted.changes === 0) return [];
-        const work = deps.queueRepo.getById(requesterLocal);
-        if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
-          && firstWaitVersion === requesterWaitVersion(work)) {
-          return deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, state: "blocked", blockedOn: requestId,
-            transitionNote: REQUESTER_WAIT_NOTE }).persistedEvents;
-        }
-        return [];
-      })();
-      deps.queueRepo.notifyCommitted(committed);
-    } else {
-      deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-        .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, peer, hubId, bodySha, now().toISOString());
     }
   }
   const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow;

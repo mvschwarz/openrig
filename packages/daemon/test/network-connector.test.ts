@@ -4,7 +4,8 @@
 // these items here, so the cells prove one local item per hub item, not one agent run.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -1102,18 +1103,18 @@ describe("network connector", () => {
       expect(repo.getById("malformed-target")).toBeNull();
     });
 
-    it.each([false, true])("CR rollback recovery keeps the first work version (later dependency=%s)", async (changed) => {
+    it.each([false, true])("CR legacy pre-receipt recovery keeps the first work version (later dependency=%s)", async (changed) => {
       hub.requesterQuestions = true;
       const { binding, work } = await incoming();
       const input = { requesterOf: work.qitemId, requestId: "rollback-question", body: "Which audience?" };
-      const update = repo.updateWithinTransaction.bind(repo);
-      const spy = vi.spyOn(repo, "updateWithinTransaction").mockImplementation(change => {
-        if (change.qitemId === work.qitemId && change.blockedOn === input.requestId) {
-          spy.mockRestore(); throw new Error("fixture: wait transaction rolled back");
-        }
-        return update(change);
-      });
-      await expect(originateNetworkRequest(deps, binding, input)).rejects.toThrow("wait transaction rolled back");
+      const hubId = networkHubRequestId(binding, input.requestId), peer = "requester of " + work.qitemId;
+      // The former create-before-receipt path retained this item even when the receipt/wait transaction rolled back.
+      const version = createHash("sha256").update(JSON.stringify([work.state, work.blockedOn ?? null, work.destinationSession])).digest("hex");
+      await repo.create({ qitemId: input.requestId, sourceSession: "dev-impl@lab", destinationSession: OPENRIG_SENDER,
+        body: "To " + peer + " through the network hub https://hub.example/mcp, as " + PARTICIPANT + " (hub item " + hubId + ").\n\n"
+          + input.body + "\n\n---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it. Read it with rig queue show " + input.requestId + ".",
+        tags: ["network-binding:" + binding.id, "network-peer:" + peer, "network-hub-item:" + hubId, "network-direction:outbound",
+          "network-requester-question", "network-requester-state:" + version, "network-requester-prior:" + work.state + ":" + (work.blockedOn ?? "")], nudge: false });
       expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id = ?").get(input.requestId)).toEqual({ n: 0 });
       if (changed) {
         await repo.create({ qitemId: "owner-later-wait", sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "Later decision", nudge: false });
@@ -1228,12 +1229,16 @@ describe("network connector", () => {
       let entered!: () => void, release!: () => void;
       const waiting = new Promise<void>(resolve => { entered = resolve; });
       const gate = new Promise<void>(resolve => { release = resolve; });
-      const create = repo.create.bind(repo); let first = true;
-      const spy = vi.spyOn(repo, "create").mockImplementation(async (change) => {
-        const row = await create(change);
-        if (change.qitemId === input.requestId && first) { first = false; entered(); await gate; }
-        return row;
-      });
+      const connect = deps.connect!; let first = true;
+      deps.connect = async (...args) => {
+        const session = await connect(...args), offers = session.offers.bind(session);
+        session.offers = async (...query) => {
+          const supported = await offers(...query);
+          if (first) { first = false; entered(); await gate; }
+          return supported;
+        };
+        return session;
+      };
       const delayed = originateNetworkRequest(deps, binding, input);
       await Promise.race([waiting, delayed.then(() => { throw new Error("Origination finished before reaching the overlap gate"); })]);
       try {
@@ -1243,29 +1248,35 @@ describe("network connector", () => {
         await repo.create({ qitemId: "qitem-overlap-new", sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "Later dependency", nudge: false });
         repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "qitem-overlap-new" });
       } finally { release(); }
-      expect((await delayed).state).toBe("sent"); spy.mockRestore();
+      expect((await delayed).state).toBe("sent"); deps.connect = connect;
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "qitem-overlap-new" });
       expect([...hub.items.values()].filter(x => x.requesterOf === "hub-work")).toHaveLength(1);
     });
 
-    it("R1 an interrupted initial wait rolls back its receipt and a same-id retry completes it", async () => {
+    it.each([false, true])("an atomic requester failure accepts nothing; same-id retry records the current wait (changed=%s)", async changed => {
       hub.requesterQuestions = true;
       const { binding, work } = await incoming();
       const input = { requesterOf: work.qitemId, requestId: "qitem-incomplete", body: "Which audience?" };
       const update = repo.updateWithinTransaction.bind(repo);
       const spy = vi.spyOn(repo, "updateWithinTransaction").mockImplementation((change) => {
         if (change.qitemId === work.qitemId && change.blockedOn === input.requestId) {
-          spy.mockRestore(); throw new Error("fixture: initial wait interrupted");
+          spy.mockRestore(); throw Object.assign(new Error("fixture: initial wait interrupted"), { code: "SQLITE_IOERR" });
         }
         return update(change);
       });
-      await expect(originateNetworkRequest(deps, binding, input)).rejects.toThrow("initial wait interrupted");
+      await expect(originateNetworkRequest(deps, binding, input)).rejects.toMatchObject({ code: "local_request_failed", status: 503, message: expect.stringContaining("saved no request changes") });
       expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id = ?").get(input.requestId)).toEqual({ n: 0 });
-      expect(repo.getById(input.requestId)!.state).toBe("blocked");
+      expect(repo.getById(input.requestId)).toBeNull();
       expect(repo.getById(work.qitemId)!.state).toBe("in-progress");
+      if (changed) {
+        await repo.create({ qitemId: "new-owner-wait", sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "New decision", nudge: false });
+        repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "new-owner-wait" });
+      }
       expect((await originateNetworkRequest(deps, binding, input)).state).toBe("sent");
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: input.requestId });
       expect(hub.creates).toBe(1);
+      expect(db.prepare("SELECT count(*) AS n FROM queue_items WHERE qitem_id=?").get(input.requestId)).toEqual({ n: 1 });
+      expect(repo.getById(input.requestId)!.tags).toContain("network-requester-prior:" + (changed ? "blocked:new-owner-wait" : "in-progress:"));
     });
 
     it.each(["missing", "unreadable"] as const)("R1 a %s requester advertisement cannot prevent an existing answer from returning", async (mode) => {
@@ -1928,6 +1939,165 @@ describe("network connector", () => {
       originateNetworkRequest(deps, bindings.get(bindingId)!, { peer, requestId, body, summary: "Release notes review" });
     const answer = (hubId: string, fields: Partial<HubItem>) => Object.assign(hub.items.get(hubId)!, fields);
     const outcome = (requestId: string) => db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get(requestId);
+
+    describe("pre-receipt local write failure", () => {
+      let other: Database.Database;
+      beforeEach(() => {
+        const file = join(home, "concurrent.sqlite");
+        writeFileSync(file, db.serialize());
+        db.close();
+        db = new Database(file, { timeout: 25 });
+        db.pragma("journal_mode = WAL");
+        db.exec("CREATE TABLE fixture_clock (n INTEGER); INSERT INTO fixture_clock VALUES (0)");
+        other = new Database(file, { timeout: 25 });
+        repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }),
+          resolveOccupantGeneration: (session) => occupants.get(session) ?? null });
+        bindings = new NetworkBindingStore(db, home);
+        deps = { ...deps, db, queueRepo: repo, bindings };
+      });
+      afterEach(() => other.close());
+
+      // A stored item from the old create-before-block path, before any network receipt existed.
+      const legacy = async (id: string) => {
+        const binding = bind(), hubId = networkHubRequestId(binding, id);
+        await repo.create({ qitemId: id, sourceSession: binding.localSession, destinationSession: OPENRIG_SENDER,
+          body: "To " + PEER + " through the network hub https://hub.example/mcp, as " + PARTICIPANT + " (hub item " + hubId + ").\n\nReview the release notes\n\n---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it. Read it with rig queue show " + id + ".",
+          tags: ["network-binding:" + binding.id, "network-peer:" + PEER, "network-hub-item:" + hubId, "network-direction:outbound"], nudge: false });
+        return binding;
+      };
+
+      // This is a real WAL snapshot conflict, not an error object standing in for SQLite.
+      const conflict = (id: string, count: number, close?: "done" | "canceled") => {
+        const codes: string[] = [], reads: number[] = [];
+        const target = repo as any;
+        const update = target.updateInTransactionalContext.bind(repo);
+        vi.spyOn(target, "updateInTransactionalContext").mockImplementation((input: any, ...rest: any[]) => {
+          if (input.qitemId === id && reads.length < count) {
+            expect(db.inTransaction).toBe(true);
+            reads.push((db.prepare("SELECT n FROM fixture_clock").get() as { n: number }).n);
+            other.prepare("UPDATE fixture_clock SET n = n + 1").run();
+            if (close) other.prepare("UPDATE queue_items SET state=?, closure_reason=? WHERE qitem_id=?")
+              .run(close, close === "done" ? "no-follow-on" : "canceled", id);
+            try { return update(input, ...rest); }
+            catch (error) { codes.push((error as { code: string }).code); throw error; }
+          }
+          return update(input, ...rest);
+        });
+        return { codes, reads };
+      };
+
+      it("retries a real pre-receipt BUSY_SNAPSHOT from a fresh transaction, then finds a lost hub reply by the same id", async () => {
+        const b = await legacy("pre-snapshot"), race = conflict("pre-snapshot", 1);
+        const hubId = networkHubRequestId(b, "pre-snapshot");
+        hub.loseCreateAnswer.add(hubId);
+        expect(await send(b.id, "pre-snapshot")).toMatchObject({ state: "unknown", hubQitemId: hubId });
+        expect(race.codes).toEqual(["SQLITE_BUSY_SNAPSHOT"]);
+        expect(db.inTransaction).toBe(false);
+        expect(repo.getById("pre-snapshot")).toMatchObject({ state: "blocked", blockedOn: networkRequestBlocker(hubId) });
+        expect(hub.creates).toBe(1);
+        await pass(b.id);
+        expect(hub.creates).toBe(1);
+        expect((await send(b.id, "pre-snapshot")).state).toBe("sent");
+        expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id=?").get("pre-snapshot")).toEqual({ n: 1 });
+        expect(hub.items.size).toBe(1);
+      });
+
+      it("bounds repeated snapshot conflicts, reports a same-id retry, and succeeds when that local conflict ends", async () => {
+        const b = await legacy("pre-exhausted"), race = conflict("pre-exhausted", 99);
+        await expect(send(b.id, "pre-exhausted")).rejects.toMatchObject({
+          code: "local_request_failed", status: 503, message: expect.stringContaining("same id"),
+        });
+        expect(race.codes).toEqual(["SQLITE_BUSY_SNAPSHOT", "SQLITE_BUSY_SNAPSHOT", "SQLITE_BUSY_SNAPSHOT"]);
+        expect(race.reads).toEqual([0, 1, 2]); // An UPDATE retry inside the stale snapshot would keep seeing zero.
+        expect(db.inTransaction).toBe(false);
+        expect(outcome("pre-exhausted")).toBeUndefined();
+        expect(hub.creates).toBe(0);
+        vi.restoreAllMocks();
+        expect((await send(b.id, "pre-exhausted")).state).toBe("sent");
+        expect(hub.creates).toBe(1);
+      });
+
+      it.each(["done", "canceled"] as const)("a %s during the rolled-back attempt stops same-id recovery", async state => {
+        const b = await legacy("pre-closed"), race = conflict("pre-closed", 1, state);
+        await expect(send(b.id, "pre-closed")).rejects.toMatchObject({ code: "request_id_reused" });
+        expect(race.codes).toEqual(["SQLITE_BUSY_SNAPSHOT"]);
+        expect(repo.getById("pre-closed")!.state).toBe(state);
+        expect(outcome("pre-closed")).toBeUndefined();
+        expect(hub.creates).toBe(0);
+      });
+
+      it("a failed receipt insert rolls back the new local item and its events, then the same id succeeds", async () => {
+        const b = bind(), prepare = db.prepare.bind(db);
+        const notify = vi.spyOn(EventBus.prototype, "notifySubscribers");
+        const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+          const statement = prepare(sql);
+          if (/INSERT INTO network_requests/.test(sql)) vi.spyOn(statement, "run").mockImplementation(() => {
+            throw Object.assign(new Error("fixture: receipt disk write failed"), { code: "SQLITE_IOERR" });
+          });
+          return statement;
+        }) as any);
+        await expect(send(b.id, "pre-atomic")).rejects.toMatchObject({ code: "local_request_failed", status: 503 });
+        expect(repo.getById("pre-atomic")).toBeNull();
+        expect(repo.listTransitions("pre-atomic")).toEqual([]);
+        expect(db.prepare("SELECT count(*) AS n FROM events WHERE json_extract(payload, '$.qitemId')=?").get("pre-atomic")).toEqual({ n: 0 });
+        expect(notify).not.toHaveBeenCalled();
+        expect(outcome("pre-atomic")).toBeUndefined();
+        expect(hub.creates).toBe(0);
+        spy.mockRestore();
+        expect((await send(b.id, "pre-atomic")).state).toBe("sent");
+        expect(hub.creates).toBe(1);
+      });
+
+      it("the HTTP route returns a safe same-id retry after exhausted local snapshot conflicts", async () => {
+        const b = await legacy("pre-http"), race = conflict("pre-http", 99);
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect }));
+        const request = () => app.request("/api/network/bindings/" + b.id + "/requests", { method: "POST",
+          headers: { "content-type": "application/json", "X-OpenRig-Session": b.localSession },
+          body: JSON.stringify({ peer: PEER, requestId: "pre-http", body: "Review the release notes" }) });
+        const failed = await request();
+        expect(failed.status).toBe(503);
+        expect(await failed.json()).toMatchObject({ error: "local_request_failed",
+          message: expect.stringContaining("Safe to retry with the same id (--id pre-http)") });
+        expect(race.codes).toHaveLength(3);
+        expect(hub.creates).toBe(0);
+        vi.restoreAllMocks();
+        const retry = await request();
+        expect(retry.status).toBe(201);
+        expect(await retry.json()).toMatchObject({ state: "sent", localQitemId: "pre-http", hubQitemId: networkHubRequestId(b, "pre-http") });
+        expect(hub.creates).toBe(1);
+      });
+
+      it("a new request retries a real snapshot conflict before creation without leaking a partial item", async () => {
+        const b = bind(), create = repo.createWithinTransaction.bind(repo), codes: string[] = [];
+        let raced = false;
+        vi.spyOn(repo, "createWithinTransaction").mockImplementation(input => {
+          if (input.qitemId === "pre-new" && !raced) {
+            raced = true;
+            expect(db.inTransaction).toBe(true);
+            other.prepare("UPDATE fixture_clock SET n=n+1").run();
+            try { return create(input); } catch (error) { codes.push((error as any).code); throw error; }
+          }
+          return create(input);
+        });
+        expect((await send(b.id, "pre-new")).state).toBe("sent");
+        expect(codes).toEqual(["SQLITE_BUSY_SNAPSHOT"]);
+        expect(db.prepare("SELECT count(*) AS n FROM queue_items WHERE qitem_id=?").get("pre-new")).toEqual({ n: 1 });
+        expect(db.prepare("SELECT count(*) AS n FROM network_requests WHERE local_qitem_id=?").get("pre-new")).toEqual({ n: 1 });
+        expect(repo.listTransitions("pre-new").filter(x => x.state === "pending")).toHaveLength(1);
+        expect(hub.creates).toBe(1);
+      });
+
+      it("a pre-receipt retry keeps the original caller and exact body", async () => {
+        const b = await legacy("pre-identity");
+        await expect(originateNetworkRequest(deps, b, { peer: PEER, requestId: "pre-identity", body: "Review the release notes",
+          caller: { sourceSession: "other@lab" } })).rejects.toMatchObject({ code: "request_id_reused" });
+        await expect(send(b.id, "pre-identity", "Changed instruction")).rejects.toMatchObject({ code: "request_id_reused" });
+        expect(hub.creates).toBe(0);
+        expect(outcome("pre-identity")).toBeUndefined();
+      });
+    });
 
     it("a create whose answer was lost is found by its id on the next pass: one hub item, and its answer closes the local item", async () => {
       const b = bind();
