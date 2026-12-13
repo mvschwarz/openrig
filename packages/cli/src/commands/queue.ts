@@ -2116,7 +2116,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             // host id from a route), and the work's host sends prompts only to a route on that same host.
             const windows = process.platform === "win32";
             const atRoute = (command: string) => withLocalEnv("OPENRIG_SESSION_NAME", route, command);
-            const checkRoute = atRoute(`rig queue list --owned --state ${windows ? "'pending,in-progress'" : "pending,in-progress"}`);
+            const runAtRoute = (command: string) => atRoute(windows
+              ? `${command}; if ($LASTEXITCODE -ne 0) { throw "rig exited with code $LASTEXITCODE" }`
+              : command);
+            const checkRoute = runAtRoute(`rig queue list --owned --state ${windows ? "'pending,in-progress'" : "pending,in-progress"}`);
             const routeForOtherCommands = windows
               ? ". Use the same PowerShell wrapper for your other queue commands for this work."
               : `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`;
@@ -2136,7 +2139,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               // two hours after each turn, so a later task waited for the person. A second wake costs a turn.
               const pending = "rig queue list --owned --state pending --json";
               const wait = windows
-                ? atRoute(`while ($true) { if ((${pending} 2>$null) -cmatch '"qitemId"') { break }; Start-Sleep -Seconds 20 }`)
+                ? atRoute(`while ($true) { try { $poll = ${pending} 2>$null; if ($LASTEXITCODE -eq 0 -and $poll -cmatch '"qitemId"') { break } } catch { }; Start-Sleep -Seconds 20 }`)
                 : `until ${atRoute(pending)} 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`;
               routeLines.push(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks. ` +
                 `At each wake, before anything else, check that address first: ${checkRoute}` +
@@ -2159,7 +2162,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
                 `with the same OPENRIG_SESSION_NAME ${windows ? "in the PowerShell wrapper" : "in front"} ` +
                 `(a seat's permission ask there is decided with rig seat decide-permission instead): ` +
-                (windows ? atRoute(answer) : answer));
+                (windows ? runAtRoute(answer) : answer));
             }
           }
           // An ask to a shared channel was accepted; nothing there will answer it (0.7.3).

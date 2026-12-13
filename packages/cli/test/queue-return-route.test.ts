@@ -1,4 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queueCommand, type QueueDeps } from "../src/commands/queue.js";
 
@@ -86,13 +89,24 @@ describe("queue create --return-route", () => {
     const close = closeLine!.split("instead): ")[1]!.replace("<id>", "qitem-answer").replace("<their words>", "Yes, proceed");
     const script = [
       "$ErrorActionPreference = 'Stop'",
+      "if ($PSVersionTable.PSVersion.ToString() -notlike '5.1.*') { throw 'Expected Windows PowerShell 5.1' }",
       "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
       "$script:polls = 0",
       "function rig {",
       "  [Console]::WriteLine((ConvertTo-Json -InputObject (@($env:OPENRIG_SESSION_NAME) + $args) -Compress))",
       "  if ($args -contains '--json') {",
-      "    if (++$script:polls -eq 1) { '[]' } else { '[{\"qitemId\":\"qitem-ready\"}]' }",
+      "    cmd.exe /d /c exit 0",
+      "    switch (++$script:polls) {",
+      "      1 { rig-native.cmd stderr }",
+      "      2 { rig-native.cmd }",
+      "      3 { '[]' }",
+      "      4 { '[{\"qitemId\":\"qitem-ready\"}]' }",
+      "      default { throw 'Unexpected poll' }",
+      "    }",
+      "    return",
       "  }",
+      "  if ($env:OPENRIG_TEST_FAIL -eq '1') { rig-native.cmd; return }",
+      "  cmd.exe /d /c exit 0",
       "}",
       "function Start-Sleep { param([int]$Seconds) if ($Seconds -ne 20) { throw 'Unexpected polling interval' }; '[sleep]' | Write-Host }",
       check,
@@ -102,13 +116,31 @@ describe("queue create --return-route", () => {
       "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Wait leaked its route' }",
       close,
       "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Close leaked its route' }",
+      "$env:OPENRIG_TEST_FAIL = '1'",
+      "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
+      `try { ${close}; throw 'Close succeeded despite native failure' } catch { if ($_.Exception.Message -ne 'rig exited with code 7') { throw } }`,
+      "if ($env:OPENRIG_SESSION_NAME -ne 'original@kernel') { throw 'Failed close leaked its route' }",
+      "if ($ErrorActionPreference -ne 'Stop') { throw 'Caller preference changed' }",
+      "Remove-Item Env:OPENRIG_SESSION_NAME",
       "function rig { throw 'Rig failed' }",
       `try { ${check} } catch { if ($_.Exception.Message -ne 'Rig failed') { throw } }`,
       "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Failed check leaked its route' }",
     ].join("\n");
-    const lines = execFileSync("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
-    ], { encoding: "utf8", timeout: 15000 }).trim().split(/\r?\n/);
+    const fixture = mkdtempSync(join(tmpdir(), "openrig-return-route-"));
+    let lines: string[];
+    try {
+      writeFileSync(join(fixture, "rig-native.cmd"), "@echo off\r\nif \"%~1\"==\"stderr\" echo daemon unavailable 1>&2\r\nexit /b 7\r\n");
+      const result = spawnSync("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+      ], {
+        encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: fixture + delimiter + process.env.PATH },
+      });
+      if (result.error) throw result.error;
+      expect(result.status, result.stderr).toBe(0);
+      lines = result.stdout.trim().split(/\r?\n/);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
     const poll = JSON.stringify([route, "queue", "list", "--owned", "--state", "pending", "--json"]);
     expect(lines).toEqual([
       JSON.stringify([route, "queue", "list", "--owned", "--state", "pending,in-progress"]),
@@ -116,6 +148,11 @@ describe("queue create --return-route", () => {
       poll,
       "[sleep]",
       poll,
+      "[sleep]",
+      poll,
+      "[sleep]",
+      poll,
+      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
       JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
     ]);
   });
