@@ -158,7 +158,9 @@ import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
 import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
 import { issuedConversationTeaching, selfRoutedConversationTeaching } from "./domain/gateway/destination-resolver.js";
-import { describeDefaultReceiver, permissionDeciderFor } from "./domain/default-receiver.js";
+import { describeDefaultReceiver, KERNEL_OPERATOR_SESSION, permissionDeciderFor } from "./domain/default-receiver.js";
+import { createLastConversationMessageAt } from "./domain/live-conversation-signal.js";
+import { readReceivingAgentSetting } from "./domain/queue-owner.js";
 import { createWorkflowFrontierPredicate } from "./domain/workflow-frontier-guard.js";
 import { InboxHandler } from "./domain/inbox-handler.js";
 import { HELD_SENDER_NOTICE_PREFIX, OutboxHandler } from "./domain/outbox-handler.js";
@@ -3494,6 +3496,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
           compactSignalSince: (sessionName, sinceMs, generation) =>
             agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),
+          lastConversationMessageAt: createLastConversationMessageAt(db, {
+            isPerson: (address) => queueRepoInstance.isPersonAddress(address) && !queueRepoInstance.isSharedChannel(address),
+            operatorSession: () => readReceivingAgentSetting().session ?? KERNEL_OPERATOR_SESSION,
+          }),
           onPostRestoreComplete: (receipt) => {
             recordManagedWidthReceipt(
               receipt,

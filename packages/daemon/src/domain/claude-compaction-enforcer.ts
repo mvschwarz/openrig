@@ -95,6 +95,17 @@ export const COMPACT_SIGNAL_WAIT_MS_DEFAULT = 10 * 60_000;
 /** After the steps went ahead without the signal, how long a late signal still owes the sequence once more. Operational,
  *  not measured: the same age a held map retires at. */
 export const LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT = 2 * 60 * 60_000;
+/** #4839: a message from a person or the operator agent this recent means the seat is in a live conversation, for
+ *  `policies.claude_compaction.live_conversation_max_delay_minutes`. Operational, not measured. */
+export const LIVE_CONVERSATION_RECENT_MS_DEFAULT = 5 * 60_000;
+/** The largest `live_conversation_max_delay_minutes` the enforcer applies; 0 (the default) is off. */
+export const LIVE_CONVERSATION_MAX_DELAY_MINUTES_MAX = 60;
+
+/** A delay the enforcer applies: an integer in [1, 60] minutes. 0 and anything out of contract read as off. */
+export function liveConversationMaxDelayMs(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= LIVE_CONVERSATION_MAX_DELAY_MINUTES_MAX
+    ? value * 60_000 : null;
+}
 
 /** The seat's own report of a compaction: a SessionStart hook with source `compact`, as the daemon recorded it. */
 export interface CompactSignal {
@@ -197,7 +208,10 @@ export type EnforcerSkipReason =
   | "input_box_not_empty"
   /** The /compact write was accepted, but the seat has not yet reported its compaction (SessionStart, source compact):
    *  the post-compaction steps wait, up to a bound, and then go ahead as they always did (#3389). */
-  | "awaiting_compact_signal";
+  | "awaiting_compact_signal"
+  /** #4839 (opt-in): a person or the operator agent wrote to the seat recently, so a new automatic preparation waits, up to
+   *  the fixed maximum delay counted from when compaction first became due. */
+  | "live_conversation_delayed";
 
 /** Out-of-contract thresholds (0, 101, NaN, a non-integer) are treated as disabled. */
 export function isValidThresholdPercent(value: unknown): boolean {
@@ -884,6 +898,11 @@ export class ClaudeCompactionEnforcer {
   private readonly compactSignalWaitMs: number;
   private readonly lateCompactSignalWatchMs: number;
   private readonly lastInputBox = new Map<string, string>();
+  /** #4839: when a new automatic preparation first became due for the seat, while the live-conversation delay is on. Set
+   *  once per episode (a message never moves it); a sample below the threshold, a /compact sent or a new occupant ends it. */
+  private readonly preparationDueSince = new Map<string, number>();
+  private readonly lastConversationMessageAt?: (sessionName: string, sinceMs: number) => number | null;
+  private readonly liveConversationRecentMs: number;
   private readonly restartRecoveryWindowMs: number;
   private readonly daemonInstance: string;
   private readonly resolveOccupantGeneration?: (sessionName: string) => string | null;
@@ -938,6 +957,10 @@ export class ClaudeCompactionEnforcer {
       compactSignalSince?: CompactSignalSince;
       compactSignalWaitMs?: number;
       lateCompactSignalWatchMs?: number;
+      /** #4839: when a person or the operator agent last sent the seat a message at or after `sinceMs` (epoch ms), or
+       *  null. Read only while `live_conversation_max_delay_minutes` is on; without it nothing is delayed. */
+      lastConversationMessageAt?: (sessionName: string, sinceMs: number) => number | null;
+      liveConversationRecentMs?: number;
       onPostRestoreComplete?: (receipt: {
         sessionName: string;
         occupantGeneration: string | null;
@@ -973,6 +996,8 @@ export class ClaudeCompactionEnforcer {
     this.compactSignalWaitMs = opts?.compactSignalWaitMs ?? COMPACT_SIGNAL_WAIT_MS_DEFAULT;
     this.lateCompactSignalWatchMs = opts?.lateCompactSignalWatchMs ?? LATE_COMPACT_SIGNAL_WATCH_MS_DEFAULT;
     this.onPostRestoreComplete = opts?.onPostRestoreComplete;
+    this.lastConversationMessageAt = opts?.lastConversationMessageAt;
+    this.liveConversationRecentMs = opts?.liveConversationRecentMs ?? LIVE_CONVERSATION_RECENT_MS_DEFAULT;
   }
 
   /**
@@ -1679,6 +1704,7 @@ export class ClaudeCompactionEnforcer {
     const identityHeld = armed ? this.conversationIdentityHeld(input) : false;
     if (input.usedPercentage < policy.thresholdPercent) {
       this.triggeredAboveThreshold.delete(input.sessionName);
+      this.preparationDueSince.delete(input.sessionName);
       const preparation = this.pendingPreCompactPrep.get(input.sessionName);
       if (preparation?.status === "compact-sent") this.pendingPreCompactPrep.delete(input.sessionName);
       // A usage dip is not cancellation: retain an unfinished attempt and its
@@ -1729,6 +1755,7 @@ export class ClaudeCompactionEnforcer {
     // No new automatic compaction while disabled. An already-owed stage above uses
     // drainPendingStage's existing operator-initiated manual exemption.
     if (!policy.enabled) {
+      this.preparationDueSince.delete(input.sessionName);
       return { triggered: false, reason: "disabled" };
     }
 
@@ -1776,6 +1803,8 @@ export class ClaudeCompactionEnforcer {
     if (attempt?.mode === "manual") return { triggered: false, reason: "preparation_pending" };
     if (attempt?.status === "stopped") return { triggered: false, reason: "preparation_stopped" };
     if (!attempt) {
+      const delayed = this.liveConversationDelay(input.sessionName, policy);
+      if (delayed) return delayed;
       attempt = this.beginPreparation(input, "automatic");
       if (attempt.status === "stopped") return { triggered: false, reason: attempt.reason === "preparation_directory_unavailable" ? attempt.reason : "occupant_generation_unavailable" };
     }
@@ -1795,6 +1824,26 @@ export class ClaudeCompactionEnforcer {
     const compact = await this.sendPreparedCompact(input, attempt, false);
     if (!compact.ok) return { triggered: false, reason: compact.reason === "waiting_for_idle" || compact.reason === PREPARED_AWAITING_WINDOW ? compact.reason : "send_failed" };
     return { triggered: true };
+  }
+
+  /** #4839 (opt-in): hold a new automatic preparation while a person or the operator agent wrote to the seat within the
+   *  recent window, until the fixed maximum delay from when it first became due. Off, unread or expired: null, and the
+   *  preparation and its input checks go ahead as always. Only a new automatic preparation comes here: manual compaction,
+   *  an attempt under way and owed restore steps never do. */
+  private liveConversationDelay(session: string, policy: ClaudeCompactionPolicy): EnforcerOutcome | null {
+    const maxDelayMs = liveConversationMaxDelayMs(policy.liveConversationMaxDelayMinutes);
+    if (maxDelayMs === null || !this.lastConversationMessageAt) {
+      this.preparationDueSince.delete(session);
+      return null;
+    }
+    const now = this.now();
+    const dueSince = this.preparationDueSince.get(session) ?? now;
+    this.preparationDueSince.set(session, dueSince);
+    if (now - dueSince >= maxDelayMs) return null;
+    let lastMessageAt: number | null;
+    try { lastMessageAt = this.lastConversationMessageAt(session, now - this.liveConversationRecentMs); } catch { return null; }
+    if (lastMessageAt === null || !Number.isFinite(lastMessageAt) || now - lastMessageAt >= this.liveConversationRecentMs) return null;
+    return { triggered: false, reason: "live_conversation_delayed" };
   }
 
   /**
@@ -2402,6 +2451,7 @@ export class ClaudeCompactionEnforcer {
     else this.restoreCarry.delete(sessionName);
     this.lastAutoCompactAt.set(sessionName, this.now());
     this.triggeredAboveThreshold.add(sessionName);
+    this.preparationDueSince.delete(sessionName);
     this.lastEnded.delete(sessionName);
     this.pendingPostCompactRestore.set(sessionName, "turn_boundary");
     this.pendingStageGeneration.set(sessionName, attempt.occupantGeneration);
@@ -2872,6 +2922,7 @@ export class ClaudeCompactionEnforcer {
     this.lastAutoCompactAt.delete(sessionName);
     this.postCompactRestoreCooldownUntil.delete(sessionName);
     this.triggeredAboveThreshold.delete(sessionName);
+    this.preparationDueSince.delete(sessionName);
     this.pendingPreCompactPrep.delete(sessionName);
     this.pendingPostCompactRestore.delete(sessionName);
     this.awaitingCompactSignal.delete(sessionName);
