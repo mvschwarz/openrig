@@ -4,15 +4,19 @@ import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import type { RigEvent } from "../src/domain/types.js";
 import { createLastConversationMessageAt } from "../src/domain/live-conversation-signal.js";
 
-// #4839: the live-conversation delay reads who last reached a seat from what OpenRig already records: the outbox's delivered
-// rows, the seat's prompt hook observations and the written sends' delivery evidence.
+// #4839: the live-conversation delay reads who last reached a seat from the outbox's delivered rows, and from the seat's
+// prompt hook observations and the written sends' delivery evidence as the bus delivers them.
 describe("createLastConversationMessageAt", () => {
   const SEAT = "dev@rig";
   const T0 = Date.parse("2026-12-13T03:00:00.000Z");
   const WINDOW = 10_000; // TYPED_PROMPT_DELIVERY_WINDOW_MS
   let db: Database.Database;
+  let bus: EventBus;
+  let read: (sessionName: string, sinceMs: number) => number | null;
   let n = 0;
 
   const row = (sender: string, deliveredAtMs: number | null, destination = SEAT) => {
@@ -20,22 +24,20 @@ describe("createLastConversationMessageAt", () => {
       VALUES (?, ?, ?, 'hi', ?, ?, ?)`).run(`outbox-${++n}`, sender, destination, new Date(T0).toISOString(),
       deliveredAtMs === null ? "pending" : "delivered", deliveredAtMs === null ? null : new Date(deliveredAtMs).toISOString());
   };
-  const event = (type: string, payload: Record<string, unknown>, atMs: number) => {
-    db.prepare(`INSERT INTO events (type, payload, created_at) VALUES (?, ?, ?)`).run(type, JSON.stringify({ type, ...payload }),
-      new Date(Math.floor(atMs / 1000) * 1000).toISOString().slice(0, 19).replace("T", " "));
-  };
-  const prompt = (atMs: number, sessionName = SEAT) => event("transport.prompt_observation",
-    { sessionName, source: "UserPromptSubmit", promptSha256: "typed", promptBytes: 3, observedAt: new Date(atMs).toISOString() }, atMs);
-  const wire = (atMs: number, sessionName = SEAT) => event("transport.delivery_evidence",
-    { sessionName, wireSha256: "written", wireBytes: 3, writtenAt: new Date(atMs).toISOString() }, atMs);
-  const reader = (operator: string | null = "operator-agent@kernel") => createLastConversationMessageAt(db, {
-    isPerson: (address) => address === "alice@external" || address === "human@host",
-    operatorSession: () => operator,
-  });
+  const prompt = (atMs: number, sessionName = SEAT) => bus.emit({ type: "transport.prompt_observation", sessionName,
+    source: "UserPromptSubmit", promptSha256: "typed", promptBytes: 3, observedAt: new Date(atMs).toISOString() } as RigEvent);
+  const wire = (atMs: number, sessionName = SEAT) => bus.emit({ type: "transport.delivery_evidence", sessionName,
+    wireSha256: "written", wireBytes: 3, writtenAt: new Date(atMs).toISOString() } as RigEvent);
+  const reader = () => read;
 
   beforeEach(() => {
     db = createDb();
     migrate(db, [eventsSchema, outboxEntriesSchema]);
+    bus = new EventBus(db);
+    read = createLastConversationMessageAt(db, bus, {
+      isPerson: (address) => address === "alice@external" || address === "human@host",
+      operatorSession: () => "operator-agent@kernel",
+    });
   });
   afterEach(() => db.close());
 
@@ -95,9 +97,9 @@ describe("createLastConversationMessageAt", () => {
   it("uses the configured operator session, read on each call", () => {
     row("my-operator@ops", T0 + 1_000);
     let operator: string | null = null;
-    const read = createLastConversationMessageAt(db, { isPerson: () => false, operatorSession: () => operator });
-    expect(read(SEAT, T0)).toBeNull();
+    const readAs = createLastConversationMessageAt(db, bus, { isPerson: () => false, operatorSession: () => operator });
+    expect(readAs(SEAT, T0)).toBeNull();
     operator = "my-operator@ops";
-    expect(read(SEAT, T0)).toBe(T0 + 1_000);
+    expect(readAs(SEAT, T0)).toBe(T0 + 1_000);
   });
 });

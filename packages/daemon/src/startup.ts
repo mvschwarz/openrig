@@ -3496,7 +3496,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
           compactSignalSince: (sessionName, sinceMs, generation) =>
             agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),
-          lastConversationMessageAt: createLastConversationMessageAt(db, {
+          lastConversationMessageAt: createLastConversationMessageAt(db, eventBus, {
             isPerson: (address) => queueRepoInstance.isPersonAddress(address) && !queueRepoInstance.isSharedChannel(address),
             operatorSession: () => readReceivingAgentSetting().session ?? KERNEL_OPERATOR_SESSION,
           }),
