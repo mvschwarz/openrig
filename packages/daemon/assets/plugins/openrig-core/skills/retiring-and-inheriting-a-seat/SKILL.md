@@ -66,7 +66,10 @@ threshold you can see coming; fall back to compaction only when a transition was
    including closed ones. For each request you cite, even one outside that list, read
    `rig queue show <id> --full` and `rig queue transitions <id> --full`. For a remote
    request, add `--host <host-id>` to all three commands to query the host that holds
-   the row. Use the source address as that host records it.
+   the row. Use the source address as that host records it. If `show` reports
+   `senderLocalQitemId`, discard the unrelated row and rerun both `show` and
+   `transitions` with that remote ID. If it lists `senderLocalQitemIds`, inspect
+   each row and match the request before citing its verdict.
    Check the closure note and any later corrections in the transition history. Carry the
    latest verdict, the exact candidate it covers, and who acts next into both documents. For example,
    a review closed with `REQUEST_CHANGES` leaves the author with revisions to make.
