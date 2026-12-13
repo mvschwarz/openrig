@@ -22,6 +22,9 @@ export const REX_PANES_PER_PAGE = 16;
 export const REX_TILE_SETTLE_MS = 2_000;
 const CHECK_BATCH = 16;
 const PROBE_REUSE_MS = 1_000;
+/** The whole search for a session that already shows the view: it leaves room, inside the CLI's 45 s, for the open that
+ *  follows when nothing is found. Each request gets only what's left, so none is still running when that open starts. */
+export const REX_REUSE_BUDGET_MS = 15_000;
 type ProbeEntry = { result: Promise<RexProbeResult>; settledAt?: number };
 export const REX_TILE_CLOSED_REASON = "the tile had already closed when OpenRig checked it after opening";
 export const REX_TILES_UNCONFIRMED_NOTE = "Rex couldn't confirm the tiles after opening, so those seats are listed as opened without that check.";
@@ -78,8 +81,13 @@ const RESUME_RECORDS = "com.superlogical.terminal.program_resume_records";
 
 /** The tile file a block's resume record names, and the record's owner and trust; null when the block has no OpenRig
  *  tile record. Throws when Rex's reply can't be read. */
-async function tileRecord(transport: RexTransport, sessionId: string, blockId: string, dir: string): Promise<{ file: string; owner: number | null; trusted: boolean } | null> {
-  const records = (await transport.request(RESUME_RECORDS, { session_id: sessionId, block_id: blockId, args: {} }))["records"];
+type RexRequest = (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+/** What to tell the person when Rex keeps these tiles' restart records but doesn't trust them yet. */
+const untrustedTilesNote = (dir: string) => `Rex keeps these tiles' restart records but won't restart them until it trusts OpenRig's tile files. To let it, add this line to Rex's init.lua on the machine running the Rex server (~/.config/rex/init.lua unless REX_CONFIG or XDG_CONFIG_HOME points elsewhere), then run \`rex config reload\`: ${rexTrustRule(dir)}`;
+
+async function tileRecord(request: RexRequest, sessionId: string, blockId: string, dir: string): Promise<{ file: string; owner: number | null; trusted: boolean } | null> {
+  const records = (await request(RESUME_RECORDS, { session_id: sessionId, block_id: blockId, args: {} }))["records"];
   if (!Array.isArray(records)) throw new RexError("the reply listed no records", "unknown");
   for (const record of records) {
     const command = record && typeof record === "object" ? (record as Record<string, unknown>)["command"] : null;
@@ -229,12 +237,20 @@ export class RexAdapter implements TerminalProvider {
     const panes = view.pages.flat();
     if (!this.exec || panes.length === 0 || panes.some((pane) => !files.has(pane))) return null;
     const byFile = new Map(panes.map((pane) => [files.get(pane)!, pane] as const));
+    const deadline = this.now() + REX_REUSE_BUDGET_MS;
+    const spent = new RexError("the search for a session showing this view ran out of time", "unknown");
+    const ask: RexRequest = (method, params) => {
+      const left = deadline - this.now();
+      return left > 0 ? this.transport.request(method, params, left) : Promise.reject(spent);
+    };
+    const outOfTime = () => notes.push(`OpenRig stopped looking for a Rex session that already shows this view after ${REX_REUSE_BUDGET_MS / 1000} s, so this open adds a session.`);
     let sessions: unknown;
     try {
-      sessions = (await this.transport.request("session.list", {}))["sessions"];
+      sessions = (await ask("session.list", {}))["sessions"];
       if (!Array.isArray(sessions)) throw new RexError("the reply listed no sessions", "unknown");
     } catch (err) {
-      notes.push(`Rex didn't list its sessions (${describe(err)}), so OpenRig couldn't tell whether one already shows this view; this open adds a session.`);
+      if (err === spent) outOfTime();
+      else notes.push(`Rex didn't list its sessions (${describe(err)}), so OpenRig couldn't tell whether one already shows this view; this open adds a session.`);
       return null;
     }
     let processes: Processes | null | undefined;
@@ -245,17 +261,21 @@ export class RexAdapter implements TerminalProvider {
       if (typeof id !== "string" || !id) continue;
       const labelValue = (session as Record<string, unknown>)["label"];
       const label = typeof labelValue === "string" ? labelValue : id;
-      const tiles: Array<{ blockId: string; file: string; owner: number | null }> = [];
+      const tiles: Array<{ blockId: string; file: string; owner: number | null; trusted: boolean }> = [];
       try {
-        const blocks = (await this.transport.request("session.list_blocks", { session_id: id }))["blocks"];
+        const blocks = (await ask("session.list_blocks", { session_id: id }))["blocks"];
         if (!Array.isArray(blocks)) throw new RexError("the reply listed no blocks", "unknown");
         for (const block of blocks) {
           const blockId = block && typeof block === "object" ? (block as Record<string, unknown>)["block_id"] : null;
           if (typeof blockId !== "string" || !blockId) continue;
-          const record = await tileRecord(this.transport, id, blockId, dir);
+          const record = await tileRecord(ask, id, blockId, dir);
           if (record) tiles.push({ blockId, ...record });
         }
       } catch (err) {
+        if (err === spent) {
+          outOfTime();
+          return null;
+        }
         // Unknown, not absent: say so below if no session is reused.
         unread++;
         unreadReason ||= describe(err);
@@ -272,12 +292,18 @@ export class RexAdapter implements TerminalProvider {
         continue;
       }
       try {
-        await this.transport.request("session.focus_block", { session_id: id, block_id: tiles[0]!.blockId });
+        await ask("session.focus_block", { session_id: id, block_id: tiles[0]!.blockId });
       } catch (err) {
+        if (err === spent) {
+          outOfTime();
+          return null;
+        }
         notes.push(`Rex session "${label}" already shows this view, but Rex didn't confirm focusing it (${describe(err)}), so it was kept and a new session opened.`);
         return null;
       }
       notes.push(`Rex session "${label}" already shows this view with every tile live, so it was reused; nothing new was opened.`);
+      // Reuse keeps the setup advice until Rex trusts the tiles, as a new session's open does.
+      if (tiles.some((tile) => !tile.trusted)) notes.push(untrustedTilesNote(dir));
       return {
         provider: this.name, ok: true, opened: [], absent: [...view.absent], degraded: [...view.degraded], pages: 0,
         space: { id, label }, reusedWorkspace: { id, tabId: tiles[0]!.blockId, view: view.id }, notes,
@@ -308,13 +334,13 @@ export class RexAdapter implements TerminalProvider {
   private async restartNote(sessionId: string, blockId: string, dir: string): Promise<string | null> {
     let record: Awaited<ReturnType<typeof tileRecord>>;
     try {
-      record = await tileRecord(this.transport, sessionId, blockId, dir);
+      record = await tileRecord((method, params) => this.transport.request(method, params), sessionId, blockId, dir);
     } catch (err) {
       return `Rex didn't answer OpenRig's read of these tiles' restart records (${describe(err)}), so whether they come back after Rex restarts is unknown.`;
     }
     if (record?.trusted) return null;
     if (!record) return "Rex didn't show a restart record for these tiles, so they may not come back after Rex restarts.";
-    return `Rex keeps these tiles' restart records but won't restart them until it trusts OpenRig's tile files. To let it, add this line to Rex's init.lua on the machine running the Rex server (~/.config/rex/init.lua unless REX_CONFIG or XDG_CONFIG_HOME points elsewhere), then run \`rex config reload\`: ${rexTrustRule(dir)}`;
+    return untrustedTilesNote(dir);
   }
 
   async openView(view: ComposedView, options?: OpenViewOptions): Promise<OpenViewResult> {

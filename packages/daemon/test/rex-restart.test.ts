@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { RexAdapter } from "../src/domain/terminal/rex-adapter.js";
+import { RexAdapter, REX_REUSE_BUDGET_MS } from "../src/domain/terminal/rex-adapter.js";
 import type { RexLayoutNode } from "../src/domain/terminal/rex-layout.js";
 import { rexTileDir, rexTileScript, rexTrustRule, writeRexTileFile } from "../src/domain/terminal/rex-tile-files.js";
 import type { RexTransport } from "../src/domain/terminal/rex-transport.js";
@@ -284,5 +284,58 @@ describe("rex restart: reopening reuses the session OpenRig opened for the view"
     const res = await new RexAdapter({ transport, sleep: noWait, tileDir: dir, exec: fakeExec([{ pid: 4242, session: "a@r" }], [tileProcess(4242, panes[0]!)]) }).openView(viewOf(panes));
     expect(res.reusedWorkspace).toBeUndefined();
     expect(requests.some((r) => r.params["session_id"] === "session:restored")).toBe(false);
+  });
+});
+
+describe("rex restart: the reuse search's bounds and its setup advice", () => {
+  async function filesOf(dir: string, view: ComposedView): Promise<string[]> {
+    const { transport, requests } = fakeRex([]);
+    await new RexAdapter({ transport, sleep: noWait, tileDir: dir }).openView(view);
+    const files: string[] = [];
+    const walk = (node: RexLayoutNode) => {
+      if ("block" in node) { if (node.block.options.command[0] === "/bin/sh") files.push(node.block.options.command[1]!); }
+      else { walk(node.split.before); walk(node.split.after); }
+    };
+    for (const r of requests.filter((r) => r.method === "session.new_window")) walk(r.params["layout"] as RexLayoutNode);
+    return files;
+  }
+
+  it("gives the whole search one budget, each request only what's left, and opens a session once it's spent", async () => {
+    const dir = tempDir();
+    // Three unrelated sessions, each with a plain shell block; every Rex call here takes 6 s of the clock.
+    const sessions: Session[] = ["a", "b", "c"].map((name) => ({ id: `session:${name}`, label: name, blocks: [{ id: `${name}/b0`, records: [] }] }));
+    const rex = fakeRex(sessions);
+    let clock = 0;
+    const timeouts: Array<{ method: string; timeoutMs: number | undefined }> = [];
+    const inner = rex.transport.request;
+    rex.transport.request = async (method, params, timeoutMs?: number) => {
+      timeouts.push({ method, timeoutMs });
+      const reply = await inner(method, params);
+      clock += 6_000;
+      return reply;
+    };
+    const res = await new RexAdapter({ transport: rex.transport, sleep: noWait, tileDir: dir, now: () => clock, exec: fakeExec([], []) })
+      .openView(viewOf([pane("a@r")]), { reuseLive: true });
+    const search = timeouts.filter((t) => ["session.list", "session.list_blocks", "com.superlogical.terminal.program_resume_records"].includes(t.method)).slice(0, 3);
+    expect(search.map((t) => t.timeoutMs)).toEqual([REX_REUSE_BUDGET_MS, REX_REUSE_BUDGET_MS - 6_000, REX_REUSE_BUDGET_MS - 12_000]);
+    expect(res.notes).toContain(`OpenRig stopped looking for a Rex session that already shows this view after ${REX_REUSE_BUDGET_MS / 1000} s, so this open adds a session.`);
+    expect(res).toMatchObject({ ok: true, opened: ["a@r"], space: { id: "session:new" } });
+    // Session "a" was never asked for its blocks: the search stopped when its budget was spent.
+    expect(rex.requests.some((r) => r.method === "session.list_blocks" && r.params["session_id"] === "session:a")).toBe(false);
+  });
+
+  it("keeps the trust advice when it reuses a session whose tiles Rex doesn't trust yet", async () => {
+    const dir = tempDir();
+    const panes = [pane("a@r")];
+    const files = await filesOf(dir, viewOf(panes));
+    const untrusted: Session = { id: "session:restored", label: "acme", blocks: [{ id: "old/b0", records: [{ owner: { pid: 4242 }, command: ["/bin/sh", files[0]], trusted: false, untrusted_reason: "no_rule" }] }] };
+    const rex = fakeRex([untrusted]);
+    const exec = fakeExec([{ pid: 4242, session: "a@r" }], [tileProcess(4242, panes[0]!)]);
+    const res = await new RexAdapter({ transport: rex.transport, sleep: noWait, tileDir: dir, exec }).openView(viewOf(panes), { reuseLive: true });
+    expect(res.reusedWorkspace).toEqual({ id: "session:restored", tabId: "old/b0", view: "rig:acme" });
+    expect(res.notes).toEqual([
+      'Rex session "acme" already shows this view with every tile live, so it was reused; nothing new was opened.',
+      expect.stringContaining(rexTrustRule(realpathSync(dir))),
+    ]);
   });
 });
