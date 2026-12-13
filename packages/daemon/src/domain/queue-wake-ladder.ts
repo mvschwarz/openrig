@@ -3,6 +3,7 @@ import { tmuxAttachCommand } from "../adapters/tmux-server.js";
 import type { HookReviewObservation } from "./kernel-hook-review.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import { seatRuntimeHomeBySession } from "./seat-runtime-home.js";
+import { setTimeout as yieldToLoop } from "node:timers/promises";
 import { isOpenRigSender, OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
 import { quietHoldCustody } from "./quiet-hold-custody.js";
@@ -826,6 +827,19 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
   try {
     const now = deps.now ?? new Date();
     const mark = tickPhaseClock();
+    // The phases run one after another, and each can be long and synchronous on a busy daemon: the provider read model
+    // builds every rig's inventory, for one. After a long stretch, the tick lets other work run before its next phase,
+    // so one tick doesn't hold the event loop for the sum of its phases. Each phase reads what it needs afresh, and the
+    // phases already await their own writes and wakes. The scheduler starts no tick while one runs, so ticks never
+    // overlap. A quick tick doesn't yield at all.
+    let sinceYield = performance.now();
+    const betweenPhases = async () => {
+      if (performance.now() - sinceYield < WAKE_LADDER_YIELD_AFTER_MS) return;
+      // A timer, not an immediate: the loop then runs its due timers as well as its I/O before the tick resumes.
+      await yieldToLoop(0);
+      mark();
+      sinceYield = performance.now();
+    };
     // Retire only aggregates whose explicitly tagged underlying members all
     // resolved. Legacy untagged history is not interpreted from its body.
     const aggregates = deps.db.prepare("SELECT qitem_id, source_session, tags, ts_created FROM queue_items WHERE state IN ('pending','in-progress','blocked') AND tags LIKE ?").all(`%"${WAKE_ESCALATION_TAG}"%`) as Array<{ qitem_id: string; source_session: string; tags: string; ts_created: string }>;
@@ -873,12 +887,14 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       log(`[wake-ladder] prompt refusal pass failed; continuing existing ladder: ${err instanceof Error ? err.message : String(err)}`);
     }
     mark("prompt_refusals");
+    await betweenPhases();
     try {
       await deliverOwedSenderNotices(deps, now, intervalS, cap);
     } catch (err) {
       log(`[wake-ladder] held sender notice pass failed; continuing existing ladder: ${err instanceof Error ? err.message : String(err)}`);
     }
     mark("sender_notices");
+    await betweenPhases();
     let exhaustedThisTick = 0;
     const usagePoolBySeat = new Map<string, UsageLimitPool>();
     if (deps.getProviderReadModel) {
@@ -899,6 +915,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       }
     }
     mark("usage_pools");
+    await betweenPhases();
     const blockerByPool = new Map<string, QueueItem>();
 
     // Batons: handed-off rows still pending and unclaimed. Created-with-destination rows
@@ -1482,15 +1499,19 @@ export const PROMPT_REFUSAL_CANDIDATES_SQL = `WITH scored AS MATERIALIZED (
     ) c JOIN queue_items q ON q.qitem_id = c.qitem_id)
   SELECT qitem_id, destination_session FROM scored WHERE first_refusal IS NOT NULL ORDER BY first_refusal`;
 
+/** A tick that has run this long since it last yielded lets other work run before its next phase. */
+export const WAKE_LADDER_YIELD_AFTER_MS = 50;
+
 /** Names a tick's phases in the slow-operation log. Each mark records the time since the previous one (or since the
  *  clock started) as `queue.wake_ladder.tick.<phase>`, only when it reaches the recorder's slow threshold, as a sync site
  *  does. A phase can include awaited work, so a span is the phase's elapsed time, not proof the loop was held for all of
  *  it; lined up with the event-loop gaps, it says which part of the tick was running during a freeze. */
-export function tickPhaseClock(now: () => number = () => performance.now()): (phase: string) => void {
+export function tickPhaseClock(now: () => number = () => performance.now()): (phase?: string) => void {
   let last = now();
+  // Without a phase, the clock restarts unrecorded: the time the tick spent yielded to other work isn't a phase's.
   return (phase) => {
     const at = now();
-    recordSlowSyncSite(`queue.wake_ladder.tick.${phase}`, at - last, "ok");
+    if (phase !== undefined) recordSlowSyncSite(`queue.wake_ladder.tick.${phase}`, at - last, "ok");
     last = at;
   };
 }
