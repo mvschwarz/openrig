@@ -7,12 +7,40 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
 import type { SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+
+// A save of the delay's record that fails: its temporary file's write, or the rename over the record.
+const fsFault = vi.hoisted(() => ({ write: false, rename: false }));
+vi.mock("node:fs", async importOriginal => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const due = (file: unknown) => String(file).includes("LIVE-CONVERSATION-DUE");
+  const fail = () => Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+  return {
+    ...real,
+    writeFileSync: ((file: never, ...rest: never[]) => {
+      if (fsFault.write && due(file)) throw fail();
+      return (real.writeFileSync as (...args: unknown[]) => void)(file, ...rest);
+    }) as typeof real.writeFileSync,
+    renameSync: ((from: never, to: never) => {
+      if (fsFault.rename && due(to)) throw fail();
+      return real.renameSync(from, to);
+    }) as typeof real.renameSync,
+  };
+});
 
 const homes: string[] = [];
-afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
+afterEach(() => {
+  fsFault.write = false; fsFault.rename = false;
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+});
+
+/** The delay's records under the instance home's preparation folders. */
+function dueFiles(home: string): string[] {
+  const root = join(home, "compaction", "preparation");
+  return (readdirSync(root, { recursive: true }) as string[]).filter(name => basename(name).startsWith("LIVE-CONVERSATION-DUE")).map(name => join(root, name));
+}
 
 const MINUTE = 60_000;
 const SEAT = { sessionName: "claude-seat@rig", runtime: "claude-code", sessionId: "conversation-A" };
@@ -32,7 +60,7 @@ function policy(liveConversationMaxDelayMinutes?: number): ClaudeCompactionPolic
 
 /** A seat that completes its map when asked, reads idle, and a clock the test moves. `restart()` replaces the enforcer with
  *  a new daemon's, on the same instance home, clock and seat. */
-function harness(opts: { maxDelayMinutes?: number; lastMessageAt?: () => number | null }) {
+function harness(opts: { maxDelayMinutes?: number; lastMessageAt?: () => number | null; guardOccupant?: string }) {
   let t = 1_700_000_000_000;
   let occupant: string | null = "fixture-generation";
   let restarts = 0;
@@ -48,9 +76,20 @@ function harness(opts: { maxDelayMinutes?: number; lastMessageAt?: () => number 
     }
     return { ok: true };
   });
+  // A delivery guard whose newest recorded generation is `guardOccupant` (a predecessor's, when the current occupant's
+  // registration failed); it runs what it guards at once.
+  const deliveryGuard = opts.guardOccupant === undefined ? undefined : {
+    maybeTarget: () => ({ nodeId: "fixture-node", pane: "%1", occupant: opts.guardOccupant }),
+    target: () => ({ nodeId: "fixture-node", pane: "%1", occupant: opts.guardOccupant }),
+    custody: async (_nodes: string[], run: () => Promise<unknown>) => run(),
+    lifecycle: async (_nodes: string[], run: () => Promise<unknown>) => run(),
+    configuration: () => ({ desired: { mode: "off" }, effective: { mode: "off" } }),
+    queueOnly: () => false,
+  };
   const transport = {
     send,
     waitUntilIdle: async () => ({ ok: true, activity: { state: "idle", reason: "fixture", evidenceSource: "fixture" }, waitedMs: 0, attempts: 1 }),
+    ...(deliveryGuard ? { deliveryGuard } : {}),
   } as unknown as SessionTransport;
   const settings = { resolveClaudeCompactionPolicy: vi.fn(() => policy(opts.maxDelayMinutes)) } as unknown as SettingsStore;
   // A person's message: its time as the test gives it.
@@ -72,7 +111,7 @@ function harness(opts: { maxDelayMinutes?: number; lastMessageAt?: () => number 
     restart: () => { restarts++; enforcer = create(); },
     replaceOccupant: (generation: string | null) => { occupant = generation; },
     recover: () => enforcer.recoverSeat({ sessionName: SEAT.sessionName, runtime: SEAT.runtime }),
-    poll: (usedPercentage: number) => enforcer.maybeAutoCompact({ ...SEAT, usedPercentage }),
+    poll: (usedPercentage: number, sessionName = SEAT.sessionName) => enforcer.maybeAutoCompact({ ...SEAT, sessionName, usedPercentage }),
     preparations: () => texts.filter(text => text.includes("openrig-compaction-complete")).length,
     compacts: () => texts.filter(text => text.startsWith("/compact")).length,
   };
@@ -405,6 +444,90 @@ describe("live-conversation delay for a new automatic preparation (#4839)", () =
     h.advance(10 * MINUTE);
     expect(await h.poll(90)).toEqual({ triggered: true });
     expect(h.lastMessageAt).toHaveBeenCalledTimes(2);
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toBeNull();
+  });
+
+  it.each(["write", "rename"] as const)("a deadline whose first save fails (%s) holds nothing: the preparation goes ahead and the state says why", async fault => {
+    const h = harness({ maxDelayMinutes: 10, lastMessageAt: () => h.now() - 1_000 });
+    const due = h.now();
+    fsFault[fault] = true;
+    expect(await h.poll(90)).toEqual({ triggered: true });
+    expect(h.preparations()).toBe(1);
+    expect(dueFiles(h.home)).toEqual([]);
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toEqual({
+      reason: "live_conversation_delay_not_saved", occupantGeneration: "fixture-generation",
+      dueSince: new Date(due).toISOString(), deadlineAt: new Date(due + 10 * MINUTE).toISOString(),
+      activity: { route: "outbox_delivery", sender: "alice@external", at: new Date(h.now() - 1_000).toISOString() },
+    });
+  });
+
+  it.each([
+    ["cut short", (file: string) => writeFileSync(file, "{\"session\":")],
+    ["not in the recorded shape", (file: string) => writeFileSync(file, JSON.stringify({ session: SEAT.sessionName, occupantGeneration: "fixture-generation", dueSince: "earlier" }))],
+    ["not readable", (file: string) => chmodSync(file, 0o000)],
+  ])("after a restart a record that can't be read back (%s) doesn't start a new full delay: the preparation goes ahead", async (_case, spoil) => {
+    const h = harness({ maxDelayMinutes: 10, lastMessageAt: () => h.now() - 1_000 });
+    expect(await h.poll(90)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    h.advance(3 * MINUTE);
+    const [file] = dueFiles(h.home);
+    spoil(file!);
+    h.restart();
+    expect(await h.poll(90)).toEqual({ triggered: true });
+    expect(h.preparations()).toBe(1);
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toMatchObject({ reason: "live_conversation_record_unreadable" });
+  });
+
+  it("after a restart the state shows no unreadable record while the current occupant is unknown, and shows it once known", async () => {
+    const h = harness({ maxDelayMinutes: 10, lastMessageAt: () => h.now() - 1_000 });
+    expect(await h.poll(90)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    h.advance(3 * MINUTE);
+    const [file] = dueFiles(h.home);
+    writeFileSync(file!, "{\"session\":");
+    h.restart();
+    h.replaceOccupant(null);
+    await h.poll(90);
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toBeNull();
+    // The marker is kept: the deadline is still unknown when the occupant reads again.
+    h.replaceOccupant("fixture-generation");
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toMatchObject({ reason: "live_conversation_record_unreadable" });
+  });
+
+  it("two seats whose names share a preparation folder each keep their own original deadline across a restart", async () => {
+    const h = harness({ maxDelayMinutes: 10, lastMessageAt: () => h.now() - 1_000 });
+    const [plus, underscore] = ["dev+one@rig", "dev_one@rig"];
+    expect(await h.poll(90, plus)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    h.advance(4 * MINUTE);
+    expect(await h.poll(90, underscore)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    h.advance(3 * MINUTE);
+    h.restart();
+    expect(await h.poll(90, plus)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    expect(await h.poll(90, underscore)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    // 10 minutes after the first seat became due: its delay ends; the second seat's has 4 minutes left.
+    h.advance(3 * MINUTE);
+    expect(await h.poll(90, plus)).toEqual({ triggered: true });
+    expect(await h.poll(90, underscore)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    h.advance(4 * MINUTE);
+    expect(await h.poll(90, underscore)).toEqual({ triggered: true });
+  });
+
+  it("an unknown current occupant (its registration failed) doesn't take the predecessor's generation from the delivery guard", async () => {
+    const h = harness({ maxDelayMinutes: 10, lastMessageAt: () => h.now() - 1_000, guardOccupant: "predecessor-generation" });
+    h.replaceOccupant(null);
+    expect(await h.poll(90)).not.toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    expect(h.lastMessageAt).not.toHaveBeenCalled();
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toBeNull();
+  });
+
+  it("the state shows no active delay once the current occupant is unknown, though the guard still names the predecessor", async () => {
+    const h = harness({ maxDelayMinutes: 10, lastMessageAt: () => h.now() - 1_000, guardOccupant: "predecessor-generation" });
+    h.replaceOccupant("predecessor-generation");
+    expect(await h.poll(90)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toMatchObject({ reason: "live_conversation_delayed" });
+    // A new occupant whose registration failed: the resolver reads unknown, the guard still has the predecessor's.
+    h.replaceOccupant(null);
+    h.advance(MINUTE);
+    expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toBeNull();
+    expect(await h.poll(90)).not.toEqual({ triggered: false, reason: "live_conversation_delayed" });
     expect(h.enforcer.getLiveConversationDelay(SEAT.sessionName)).toBeNull();
   });
 });
