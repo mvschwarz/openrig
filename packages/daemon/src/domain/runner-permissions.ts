@@ -176,7 +176,7 @@ export function nativeWindowEndedNote(item: Pick<QueueItem, "tags">): string {
   return `${WITHDRAWN_NOTE} reason=answer_window_ended: ${nativeWithdrawText("answer_window_ended", nativePermissionHook(item) ?? "claude-code")}`;
 }
 
-/** A person's words, kept whole but on one line, bounded. */
+/** Bounded one-line display text; never use it to store a person's words. */
 const oneLine = (value: string): string => clip(value.replace(/\s+/g, " ").trim(), MAX_WORDS);
 /** Words a native decision's note quoted as JSON (DECISION_WORDS), or null. */
 function quoted(json: string | undefined): string | null {
@@ -895,8 +895,8 @@ export class RunnerPermissions {
     // their own answer: only an answer OpenRig receives from the person does.
     const typed = this.personAnswer(live) as { kind?: unknown; text?: unknown } | string | undefined;
     const typedText = typed && typeof typed === "object" && typed.kind === "typed-reply" ? String(typed.text ?? "").trim() || null : null;
-    const received = typedText && hook ? oneLine(typedText) : typedText;
-    const said = relayed.personSaid?.trim() ? oneLine(relayed.personSaid) : null;
+    const received = typedText;
+    const said = relayed.personSaid?.trim() ? relayed.personSaid : null;
     const reported = said !== null && said !== received ? said : null;
     const why = reason ? clip(reason, MAX_AGENT_TEXT) : "";
     // A native ask's note quotes its words as JSON, so a read can take them back from its end (DECISION_WORDS).
@@ -1038,7 +1038,7 @@ export class RunnerPermissions {
       const typed = live.humanAnswers?.[QUESTION_ID] as { kind?: unknown; text?: unknown } | string | undefined;
       const [, wrote, told] = decided ? DECISION_WORDS.exec(note) ?? [] : [];
       const words = decided ? quoted(wrote) : human && typed && typeof typed === "object" && typed.kind === "typed-reply"
-        ? oneLine(String(typed.text ?? "")) || null : null;
+        ? String(typed.text ?? "").trim() || null : null;
       const reported = quoted(told);
       if (words) facts.said = words;
       if (reported) facts.reported = reported;
@@ -1235,10 +1235,11 @@ function nativeWithdrawText(reason: string, hook: string): string {
 
 /** The one line a native decision recorded with `rig seat decide-permission` gives the harness's agent (as a deny's
  *  message) and the record: who decided and how (a relay stays unconfirmed: OpenRig didn't get that answer from the
- *  person), the person's words as OpenRig received them, the words the decider reported, and an agent's reason. */
+ *  person), the person's words as OpenRig received them, the words the decider reported, and an agent's reason.
+ *  JSON-quote the full words so embedded newlines survive the resolution's one-line message contract. */
 function nativeDecisionMessage(input: { decider: string; relay: boolean; denies: boolean; received: string | null; reported: string | null; reason: string }): string {
   const { decider, relay, denies, received, reported, reason } = input;
-  const words = `${received ? ` The person said: "${received}"` : ""}${reported ? ` ${decider} reports they said: "${reported}"` : ""}`;
+  const words = `${received ? ` The person said: ${JSON.stringify(received)}` : ""}${reported ? ` ${decider} reports they said: ${JSON.stringify(reported)}` : ""}`;
   if (relay) return `${denies ? "Denied" : "Allowed once"}: ${decider} relayed this as the person's answer (unconfirmed: OpenRig didn't get this answer from them)${words ? `.${words}` : ", with none of their words."}`;
   return denies
     ? `Not allowed: ${decider}, deciding on the person's answer, judged that this exact action doesn't meet it${reason ? ` (${reason})` : ""}. That's its judgment, not the person's own no.${words}`
