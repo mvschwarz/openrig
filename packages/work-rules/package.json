@@ -14,7 +14,8 @@
     "./queue-decisions": { "types": "./dist/queue-decisions.d.ts", "import": "./dist/queue-decisions.js" },
     "./work-queue": { "types": "./dist/work-queue.d.ts", "import": "./dist/work-queue.js" },
     "./reference-store": { "types": "./dist/reference-store.d.ts", "import": "./dist/reference-store.js" },
-    "./version": { "types": "./dist/version.d.ts", "import": "./dist/version.js" }
+    "./version": { "types": "./dist/version.d.ts", "import": "./dist/version.js" },
+    "./queue-case-table": { "types": "./dist/queue-case-table.d.ts", "import": "./dist/queue-case-table.js" }
   },
   "files": ["dist"],
   "scripts": {
