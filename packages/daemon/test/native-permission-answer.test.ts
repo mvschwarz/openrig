@@ -45,6 +45,9 @@ const COMMAND = { command: "git push origin docs", description: "Push the docs b
 const person = (id: string) => ({ entityId: id, class: "human" as const, displayName: id, address: `${id}@external`,
   connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "unused", role: "primary" as const, handle: `U${id.toUpperCase()}` }],
   prefs: { deliveryClass: "A" as const } });
+const LONG_PERSON_WORDS = '  Please keep my whole explanation, including "quotes" and \\paths.\r\n'
+  + "This paragraph gives the agent context for my answer. ".repeat(50)
+  + "\n\nOnly if it's the test file — keep the other files untouched. 🐈\n  ";
 const NATIVE_OPTIONS = [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
 const RUNNER_OPTIONS = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }];
 
@@ -597,6 +600,45 @@ describe("who decided what: the person's own answer, a relay and an agent's judg
     expect((read.native as { message: string }).message).toBe(`Allowed once: ${ROUTE} ${UNCONFIRMED}, with none of their words.`);
   });
 
+  it.each(["native", "runner"] as const)("personSaid keeps complete multiline words on a %s decision", async (kind) => {
+    const f = fixture({ decider: DECIDER });
+    const askId = askIdOf(await (kind === "native" ? f.submit() : f.submitRunner()));
+    const read = (await f.decide(askId, kind === "native" ? "deny" : "reject", DECIDER,
+      { reason: "the action changes another file", personSaid: LONG_PERSON_WORDS })).body;
+    await new Promise<void>((resolve) => setImmediate(resolve)); // Let the decision notification finish before fixture cleanup.
+    expect(LONG_PERSON_WORDS.length).toBeGreaterThan(1000);
+    expect(read).toMatchObject({ state: "answered" });
+    const note = f.notes(askId).find((value) => value.startsWith("runner-permission-decided"))!;
+    expect(note).toContain(`the decider reported they said ${kind === "native" ? JSON.stringify(LONG_PERSON_WORDS) : `"${LONG_PERSON_WORDS}"`}`);
+    if (kind === "native") {
+      expect(read.native).toMatchObject({ answeredAs: "agent", reported: LONG_PERSON_WORDS });
+      expect((read.native as { message: string }).message).toContain(JSON.stringify(LONG_PERSON_WORDS));
+      expect((await f.read(askId)).body.native).toEqual(read.native);
+      expect(f.queueRepo.getById(askId)?.resolution).toContain(JSON.stringify(LONG_PERSON_WORDS));
+    }
+  });
+
+  it.each(["native", "runner"] as const)("personSaid preserves a %s qualified answer through the deciding agent", async (kind) => {
+    const f = fixture({ decider: DECIDER });
+    const askId = askIdOf(await (kind === "native" ? f.submit() : f.submitRunner()));
+    const words = LONG_PERSON_WORDS.trim();
+    await f.answer(askId, { decision: words });
+    const task = f.queueRepo.list({ limit: 100 }).find((row) => row.destinationSession === DECIDER)!;
+    expect(task.body).toContain(words);
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    const read = (await f.decide(askId, "allow", DECIDER, { reason: "it edits only the test file", personSaid: words })).body;
+    await new Promise<void>((resolve) => setImmediate(resolve)); // Let the decision notification finish before fixture cleanup.
+    expect(read).toMatchObject({ state: "answered", optionId: "allow" });
+    const note = f.notes(task.qitemId).find((value) => value.startsWith("runner-permission-decided"))!;
+    expect(note).toContain(`the person wrote ${kind === "native" ? JSON.stringify(words) : `"${words}"`}`);
+    expect(note).not.toContain("the decider reported they said");
+    if (kind === "native") {
+      expect(read.native).toMatchObject({ answeredAs: "agent", said: words });
+      expect(read.native).not.toHaveProperty("reported");
+      expect((read.native as { message: string }).message).toContain(JSON.stringify(words));
+    }
+  });
+
   it("keeps an agent's judgment on the words it reports as its judgment, with the words as its report", async () => {
     const f = fixture({ people: [] });
     await f.routedWork();
@@ -1011,6 +1053,22 @@ describe("the real hook process against the real routes", () => {
     // Decided while the hook reads: the reply reads as it always has.
     expect(decided.body).toMatchObject({ state: "answered", optionId: "deny" });
     expect(decided.body.native).not.toHaveProperty("notReached");
+  });
+
+  it("personSaid reaches the real permission hook whole in a multiline denial", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const port = await served(f);
+    const run = runHook(f, port, {});
+    const askId = await openAsk(f);
+    const decided = await f.decide(askId, "deny", ROUTE, { relay: true, personSaid: LONG_PERSON_WORDS });
+    const { stdout, code } = await run;
+    expect(code).toBe(0);
+    expect(decided.body.native).toMatchObject({ answeredAs: "relayed", reported: LONG_PERSON_WORDS });
+    const output = JSON.parse(stdout).hookSpecificOutput.decision;
+    expect(output).toEqual({ behavior: "deny", message: `Denied: ${ROUTE} relayed this as the person's answer`
+      + ` (unconfirmed: OpenRig didn't get this answer from them). ${ROUTE} reports they said: ${JSON.stringify(LONG_PERSON_WORDS)}` });
+    expect(JSON.parse(output.message.slice(output.message.indexOf("reports they said: ") + "reports they said: ".length))).toBe(LONG_PERSON_WORDS);
   });
 
   it("returns a conditional judgment through the real hook without calling it the person's own yes", async () => {
