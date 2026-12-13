@@ -15,6 +15,7 @@ import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
+import { networkContinuationBlocker } from "./network-continuation-blocker.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -90,7 +91,7 @@ function continuation(deps: NetworkRequestDeps, receipt: Pick<RequestRow, "hub_q
 function releaseDeadContinuation(deps: NetworkRequestDeps, receipt: Pick<RequestRow, "hub_qitem_id" | "local_qitem_id">, stoppedReason?: string): void {
   const released = deps.db.transaction(() => {
     const wait = continuation(deps, receipt);
-    if (!wait || wait.state !== "blocked" || wait.blockedOn !== receipt.local_qitem_id) return null;
+    if (!wait || wait.state !== "blocked" || wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id)) return null;
     const local = deps.queueRepo.getById(receipt.local_qitem_id);
     if (local && !LOCAL_CLOSED.has(local.state) && !stoppedReason) return null;
     const changed = deps.queueRepo.updateWithinTransaction({ qitemId: wait.qitemId, actorSession: OPENRIG_SENDER, state: "pending",
@@ -101,7 +102,8 @@ function releaseDeadContinuation(deps: NetworkRequestDeps, receipt: Pick<Request
     return { wait, events: changed.persistedEvents };
   })();
   if (!released) return;
-  deps.queueRepo.notifyCommitted(released.events);
+  try { deps.queueRepo.notifyCommitted(released.events); }
+  catch (error) { console.warn(`[network] Notification failed for continuation ${released.wait.qitemId}; continuing delivery`, error); }
   void deps.queueRepo.deliverWakeForSuccessor(released.wait.qitemId, released.wait.destinationSession, undefined, OPENRIG_SENDER)
     .catch(error => console.warn(`Network continuation ${released.wait.qitemId}: ${error instanceof Error ? error.message : String(error)}`));
 }
@@ -373,6 +375,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     releaseDeadContinuation(deps, receipt);
     const wait = continuation(deps, receipt);
     const hint = !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
+      : wait.state === "blocked" && wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id)
+        ? ` Continuation ${wait.qitemId} now waits on ${wait.blockedOn ?? "another dependency"}; this request finishing will not release that wait.`
       : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession} and wakes that seat when the local request finishes. Read the actual disposition then.`
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
@@ -465,7 +469,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           });
           events.push(waiting.persistedEvent);
           events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: waitId, actorSession: OPENRIG_SENDER,
-            state: "blocked", blockedOn: requestId, transitionNote: "Waiting for the local network request to finish." }).persistedEvents);
+            state: "blocked", blockedOn: networkContinuationBlocker(requestId, hubId), transitionNote: "Waiting for the local network request to finish." }).persistedEvents);
         }
       }
       // Recovery keeps the first observed work state, not a dependency the owner selected later.
@@ -817,9 +821,12 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       : end.closureReason && CLOSURE_REASONS.has(end.closureReason) ? end.closureReason : "no-follow-on";
     const named = state === "done" && end.closureReason && end.closureReason !== closureReason ? `; closed there as ${end.closureReason}` : "";
     const answeredBy = end.destinationSession || receipt.peer, endItem = end;
+    const disposition = state === "failed" ? "Failed" : closureReason === "canceled" ? "Canceled"
+      : closureReason === "denied" ? "Refused" : "Answered";
     if (writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: local.qitemId, actorSession: OPENRIG_SENDER, expectState: local.state,
-      state, ...(state === "done" ? { closureReason } : {}), resolution: endItem.resolution || "Closed without a stated result.",
-      transitionNote: `Answered by ${answeredBy} via network hub ${shownHubUrl(receipt.hub_url)} (hub item ${endItem.qitemId})${named}.` }))) {
+      state, ...(state === "done" ? { closureReason } : {}),
+      summary: `${disposition}: ${local.summary || local.qitemId}`, resolution: endItem.resolution || "Closed without a stated result.",
+      transitionNote: `${disposition} ${disposition === "Failed" ? "at" : "by"} ${answeredBy} via network hub ${shownHubUrl(receipt.hub_url)} (hub item ${endItem.qitemId})${named}.` }))) {
       settle(deps, receipt, end.state, now);
     }
   }

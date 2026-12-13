@@ -109,6 +109,7 @@ import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, r
 import { withRecoveryIndex } from "./queue-recovery.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
+import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
 export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
 import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat, isTerminalSeat } from "./terminal-seat.js";
@@ -726,7 +727,7 @@ export type RecordDelegatedDecisionResult =
       | "no-active-mode" | "mode-changed" | "no-decision-room" | "not-the-persons-mode" | "invalid-choice"; message: string };
 
 function networkRequester(tags: string[] | null): string | undefined {
-  return tags?.find(tag => tag.startsWith("network-requester:"))?.slice("network-requester:".length).replace(/[\r\n]/g, " ").trim() || undefined;
+  return tags?.find(tag => typeof tag === "string" && tag.startsWith("network-requester:"))?.slice("network-requester:".length).replace(/[\r\n]/g, " ").trim() || undefined;
 }
 
 export interface QueueItem {
@@ -6701,11 +6702,18 @@ export class QueueRepository {
     ts: string;
   }): PersistedEvent[] {
     const dependentEvents: PersistedEvent[] = [];
+    // Only a recorded network request resolves this generated local gate. Closing a caller id such as
+    // fold:custom must not resolve a literal fold gate with that spelling. Keep the ordinary close transaction
+    // and its wake staging: a disconnected binding or unavailable hub cannot strand a known local cancel.
+    const networkRequest = typedGateBlockerPrefix(input.qitemId) && detectTable(this.db, "network_requests")
+      ? this.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ?").get(input.qitemId) as { hub_qitem_id: string } | undefined
+      : undefined;
+    const dependency = networkRequest ? networkContinuationBlocker(input.qitemId, networkRequest.hub_qitem_id) : input.qitemId;
     const blockedRows = this.db
       .prepare("SELECT qitem_id, destination_session FROM queue_items WHERE blocked_on = ? AND state = 'blocked'")
-      .all(input.qitemId) as Array<{ qitem_id: string; destination_session: string }>;
+      .all(dependency) as Array<{ qitem_id: string; destination_session: string }>;
     // Typed gates and people own their own resolution even when a custom row ID collides.
-    if (blockedRows.length === 0 || isTypedGateBlocker(input.qitemId) || this.isPersonAddress(input.qitemId)) return dependentEvents;
+    if (blockedRows.length === 0 || (dependency === input.qitemId && isTypedGateBlocker(input.qitemId)) || this.isPersonAddress(input.qitemId)) return dependentEvents;
     for (const r of blockedRows) {
       const closed = this.getById(input.qitemId);
       const successors = input.terminalState === "handed-off" ? this.db.prepare(

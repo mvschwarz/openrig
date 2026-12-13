@@ -3348,7 +3348,7 @@ export function queueRoutes(): Hono {
     const requestedId = c.req.param("qitemId");
     const repo = getRepo(c);
     // Read-only convenience: exact local ids retain precedence and all writes still require local ids.
-    const matches = repo.exists(requestedId) ? [] : repo.list({ tag: `network-hub-item:${requestedId}`, limit: 2, compact: true });
+    const matches = repo.exists(requestedId) ? [] : repo.list({ tag: `network-hub-item:${requestedId}`, limit: -1, compact: true });
     if (matches.length > 1) return c.json({ error: "network_hub_item_ambiguous", hubQitemId: requestedId,
       localQitemIds: matches.map(item => item.qitemId),
       message: "This hub id names more than one local item. Read each by its local id." }, 409);

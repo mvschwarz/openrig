@@ -2365,10 +2365,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             return errorResult(message, "invalid_wait_seconds", message);
           }
         }
-        const id = encodeURIComponent(qitemId);
-        let item = await hostGet(target, `/api/queue/${id}`);
+        let item = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}`);
         if (item.status >= 400) return mapResult(item);
         if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
+        const localId = typeof structured(item.data).qitemId === "string" ? structured(item.data).qitemId as string : qitemId;
+        const id = encodeURIComponent(localId);
         let waited: unknown;
         let followUp: "recorded" | "unconfirmed" | undefined;
         const httpSignal = options.requestSignal;
@@ -2408,7 +2409,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
           const { waited: marker, ...row } = structured(item.data);
           waited = marker;
-          item = { ...item, data: row };
+          item = { ...item, data: { ...row, ...(localId !== qitemId ? { hubQitemId: qitemId } : {}) } };
         }
         if (recordStop && structured(structured(item.data).lateAnswer).hasAnswer !== true) {
           const stop = await recordStop();
@@ -2424,7 +2425,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const row = (item.data ?? {}) as { state?: unknown; closureReason?: unknown; closureTarget?: unknown };
         const handedOn = row.state === "handed-off" || row.closureReason === "handed_off_to";
         const view = externalView(scope);
-        let successor = handedOn ? await successorOf((path) => hostGet(target, path), qitemId, row.closureTarget, view ? scope!.item : undefined) : undefined;
+        let successor = handedOn ? await successorOf((path) => hostGet(target, path), localId, row.closureTarget, view ? scope!.item : undefined) : undefined;
         if (scope && !view && successor && "destinationSession" in successor && !scope.successor(successor.destinationSession)) successor = { unknown: true, code: "out_of_scope" };
         const shownItem = scope ? withoutDaemonLinkedRows(item.data) : item.data;
         const data = view

@@ -1116,6 +1116,18 @@ describe("network connector", () => {
       expect(stored.body.split("\n---\n")[0]).toContain("Requester: reviewer@network-team (via network hub)");
     });
 
+    it("r1 non-string stored tags keep full and compact queue reads usable", async () => {
+      await repo.create({ qitemId: "qitem-tag-values", sourceSession: OPENRIG_SENDER,
+        destinationSession: "dev-impl@lab", body: "Read the requester", nudge: false,
+        tags: [123, null, { old: true }, "network-requester:alex@team"] as unknown as string[] });
+      expect(repo.getById("qitem-tag-values")).toMatchObject({ networkRequester: "alex@team" });
+      const response = await app().request("/api/queue/list?compact=1");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ qitemId: "qitem-tag-values", networkRequester: "alex@team" }),
+      ]));
+    });
+
     it("hub-id show finds inbound and outbound items, while exact local ids win", async () => {
       const b = bind();
       hub.add("hub-alias", "Check this");
@@ -1135,12 +1147,12 @@ describe("network connector", () => {
     });
 
     it("an ambiguous hub id lists the candidates instead of selecting a match", async () => {
-      for (const id of ["qitem-one", "qitem-two"]) await repo.create({ qitemId: id, sourceSession: OPENRIG_SENDER,
+      for (const id of ["qitem-one", "qitem-two", "qitem-three"]) await repo.create({ qitemId: id, sourceSession: OPENRIG_SENDER,
         destinationSession: "dev-impl@lab", body: id, tags: ["network-hub-item:hub-shared"], nudge: false });
       const response = await app().request("/api/queue/hub-shared");
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ error: "network_hub_item_ambiguous",
-        localQitemIds: expect.arrayContaining(["qitem-one", "qitem-two"]) });
+        localQitemIds: expect.arrayContaining(["qitem-one", "qitem-two", "qitem-three"]) });
     });
   });
 
@@ -1623,6 +1635,21 @@ describe("network connector", () => {
       return asking;
     };
 
+
+    it.each(["answered", "refused"])("r1 requester question has the explicit %s wake counts", async disposition => {
+      const { binding, work } = await questioned();
+      const before = wakesFor(work.qitemId).length;
+      if (disposition === "refused") hub.refuseCreate = () => new HubError("refused", "No question can be accepted.", "requester_gone");
+      const sent = await originateNetworkRequest(deps, binding,
+        { requesterOf: work.qitemId, requestId: "qitem-question-count", body: "Which audience?" });
+      if (disposition === "answered") {
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", resolution: "Use the public notes." });
+        await pass(binding.id);
+      }
+      expect(wakesFor(work.qitemId)).toHaveLength(before + (disposition === "answered" ? 1 : 0));
+      expect(wakesFor(sent.continuationQitemId!)).toHaveLength(1);
+      expect(repo.getById(sent.continuationQitemId!)?.state).toBe("pending");
+    });
 
     const withdrawClaimAndWait = (workId: string, questionId: string) => {
       repo.claim({ qitemId: workId, destinationSession: "dev-impl@lab" });
@@ -2161,6 +2188,97 @@ describe("network connector", () => {
         expect(waiting.state).toBe("pending");
         expect(wakes(waiting.qitemId)).toBe(1);
         expect(repo.getById(id)?.resolution).toBe("Actual answer");
+      });
+
+      it.each(["external:custom", "fold:custom", "auth:custom"].flatMap(id =>
+        ["ended", "unavailable"].map(connection => ({ id, connection }))))(
+        "r1 local cancel of $id wakes without the $connection binding or hub", async ({ id, connection }) => {
+          const b = bind();
+          await send(b.id, id);
+          const waiting = continuations(id)[0];
+          // A literal typed gate with the same spelling still belongs to its own resolver.
+          await repo.create({ qitemId: "qitem-unrelated-gate", sourceSession: b.localSession,
+            destinationSession: b.localSession, body: "Wait for the actual gate", nudge: false });
+          repo.update({ qitemId: "qitem-unrelated-gate", actorSession: b.localSession, state: "blocked", blockedOn: id });
+          if (connection === "ended") db.prepare("UPDATE network_bindings SET state='disconnected' WHERE id=?").run(b.id);
+          else hub.down = true;
+          const contacts = hub.tokens.length;
+          repo.update({ qitemId: id, actorSession: b.localSession, state: "canceled" });
+          expect(repo.getById(waiting.qitemId)?.state).toBe("pending");
+          expect(wakes(waiting.qitemId)).toBe(1);
+          expect(repo.getById("qitem-unrelated-gate")?.state).toBe("blocked");
+          expect(hub.tokens).toHaveLength(contacts);
+          expect(hub.creates).toBe(1);
+        });
+
+      it("r1 bare fold prefix is a supported request id, not a malformed park", async () => {
+        const b = bind(), sent = await send(b.id, "fold:");
+        expect(sent.localQitemId).toBe("fold:");
+        expect(repo.getById("fold:")?.state).toBe("blocked");
+        expect(continuations("fold:")[0].blockedOn).not.toBe("fold:");
+        expect(hub.creates).toBe(1);
+      });
+
+      it.each(["done", "canceled", "reblocked"])("r1 typed-id local close preserves a %s continuation", async disposition => {
+        const b = bind(), id = "fold:keep";
+        await send(b.id, id);
+        const waiting = continuations(id)[0];
+        if (disposition === "reblocked") {
+          await repo.create({ qitemId: "qitem-another-wait", sourceSession: b.localSession,
+            destinationSession: b.localSession, body: "Another dependency", nudge: false });
+          repo.update({ qitemId: waiting.qitemId, actorSession: b.localSession,
+            state: "blocked", blockedOn: "qitem-another-wait" });
+        } else repo.update({ qitemId: waiting.qitemId, actorSession: b.localSession,
+          state: disposition as "done" | "canceled", ...(disposition === "done" ? { closureReason: "no-follow-on" } : {}) });
+        const before = repo.getById(waiting.qitemId);
+        repo.update({ qitemId: id, actorSession: b.localSession, state: "canceled" });
+        expect(repo.getById(waiting.qitemId)).toMatchObject({ state: before!.state, blockedOn: before!.blockedOn });
+        expect(wakes(waiting.qitemId)).toBe(0);
+      });
+
+      it("r1 retry describes a deliberately reblocked continuation truthfully", async () => {
+        const b = bind(), id = "qitem-reblocked-hint";
+        await send(b.id, id);
+        const waiting = continuations(id)[0];
+        await repo.create({ qitemId: "qitem-other-purpose", sourceSession: b.localSession,
+          destinationSession: b.localSession, body: "Another purpose", nudge: false });
+        repo.update({ qitemId: waiting.qitemId, actorSession: b.localSession,
+          state: "blocked", blockedOn: "qitem-other-purpose" });
+        const reply = await send(b.id, id);
+        expect(reply.message).toContain("qitem-other-purpose");
+        expect(reply.message).not.toContain("wakes that seat when the local request finishes");
+      });
+
+      it.each([
+        ["done", null, "Answered"], ["canceled", null, "Canceled"],
+        ["denied", null, "Refused"], ["failed", null, "Failed"],
+        ["done", "canceled", "Canceled"], ["done", "denied", "Refused"],
+      ] as const)("r1 closing note names %s/%s as %s", async (state, closureReason, label) => {
+        const b = bind(), id = "qitem-outcome";
+        const sent = await send(b.id, id);
+        answer(sent.hubQitemId, { state, closureReason, resolution: "The peer's words." });
+        await pass(b.id);
+        const local = repo.getById(id)!;
+        expect(repo.closingTransition(id, local.state)?.transitionNote).toMatch(new RegExp("^" + label + " (by|at) "));
+        expect(local.summary).toMatch(new RegExp("^" + label + ": "));
+        expect(local.resolution).toBe("The peer's words.");
+        expect(wakes(continuations(id)[0].qitemId)).toBe(1);
+      });
+
+      it("r1 a continuation notification error still delivers the committed recovery wake", async () => {
+        const b = bind(), id = "qitem-notify-recovery";
+        await send(b.id, id);
+        const waiting = continuations(id)[0];
+        db.prepare("UPDATE queue_items SET state='done', closure_reason='canceled' WHERE qitem_id=?").run(id);
+        const notify = vi.spyOn(repo, "notifyCommitted").mockImplementation(() => { throw new Error("fixture subscriber failure"); });
+        const delivery = vi.spyOn(repo, "deliverWakeForSuccessor");
+        try {
+          const retried = await send(b.id, id);
+          expect(retried.localQitemId).toBe(id);
+          expect(repo.getById(waiting.qitemId)?.state).toBe("pending");
+          expect(wakes(waiting.qitemId)).toBe(1);
+          expect(delivery).toHaveBeenCalledWith(waiting.qitemId, waiting.destinationSession, undefined, OPENRIG_SENDER);
+        } finally { notify.mockRestore(); delivery.mockRestore(); }
       });
 
       it("a transport restart drains the one retained wake to the recorded seat", async () => {
