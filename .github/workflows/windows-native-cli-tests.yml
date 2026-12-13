@@ -6,6 +6,7 @@ name: Windows native CLI tests
 # runs them. This job needs no desktop, psmux download, daemon, team or credentials: the terminal
 # and browser tests inject the platform and the launcher, and the copy tests use temporary
 # directories. The daemon launch tests use PowerShell, fixture runners and loopback RPC.
+# The OMP TUI tests also query the Windows process table and use a fixture pane.
 # WSL2 remains the supported Windows route; this is not a release gate.
 
 on:
@@ -42,8 +43,16 @@ on:
       - packages/daemon/src/adapters/pi-runtime-recovery.ts
       - packages/daemon/src/adapters/omp-resume.ts
       - packages/daemon/src/adapters/omp-runtime-adapter.ts
+      - packages/daemon/src/adapters/omp-seat-launch.ts
+      - packages/daemon/src/adapters/omp-seat-protocol.ts
+      - packages/daemon/src/adapters/omp-tui-resume.ts
+      - packages/daemon/src/adapters/omp-tui-runtime-adapter.ts
+      - packages/daemon/src/adapters/psmux.ts
+      - packages/daemon/src/adapters/tmux.ts
+      - packages/daemon/src/domain/native-process-lineage.ts
       - packages/daemon/src/domain/seat-launch-environment.ts
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
+      - packages/daemon/test/omp-tui-native-launch.test.ts
       - packages/daemon/test/pi-runner-native-dispatch.test.ts
       - packages/daemon/test/windows-owned-text-temp.test.ts
       - packages/daemon/test/windows-scoped-launch-cwd.test.ts
@@ -94,5 +103,6 @@ jobs:
           test/windows-scoped-launch-cwd.test.ts
           test/pi-runner-native-dispatch.test.ts
           test/omp-runner-native-dispatch.test.ts
+          test/omp-tui-native-launch.test.ts
       - name: Test in-memory PowerShell compilation with a Unicode TEMP
         run: npm run test -w packages/daemon -- test/windows-in-memory-add-type-temp.test.ts

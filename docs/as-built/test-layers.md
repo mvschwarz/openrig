@@ -170,10 +170,12 @@ set of CLI test files on `windows-latest`: the native local-copy tests for `rig 
 (they skip on Linux), and the Windows Terminal and `rig ui open` tests, whose platform and
 launcher are injected. It runs on manual dispatch and on pull requests that change those
 sources or tests. It builds the daemon package for its imports and then runs the files with
-`npm run test -w packages/cli`. The same job runs four daemon test files with
+`npm run test -w packages/cli`. The same job runs five daemon test files with
 `npm run test -w packages/daemon`. They cover file replacement with a Unicode `TEMP`,
 the seat shell's working directory and
 Pi and OMP runner launch, resume and recovery with PowerShell, fixtures and loopback RPC.
+The OMP TUI tests use a fixture pane and OMP launcher entry with real PowerShell and the
+Windows process table to verify launch, resume, early exit and pane process detection.
 A separate step tests in-memory PowerShell compilation for job probes and Claude launch
 with a Unicode `TEMP` and a synthetic key file. The Windows PowerShell 5.1 cases
 require a non-ANSI path with a usable short name. The API-key launch also runs in
