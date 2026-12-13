@@ -776,3 +776,17 @@ it("rig network sharing names an enrollment as the daemon does: its id, its netw
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
 });
+
+it.each([false, true])("a retryable local request failure is visible and exits nonzero (json=%s)", async json => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const message = "This call saved no request changes and did not attempt to create work on the hub. Safe to retry with the same id (--id req-retry), caller, connection, peer and unchanged body.";
+  app = new Hono();
+  app.post("/api/network/bindings/:id/requests", c => c.json({ error: "local_request_failed", message }, 503));
+  const ask = join(home, "retry.md");
+  writeFileSync(ask, "Review the release notes");
+  await cli().parseAsync(["node", "rig", "network", "request", "netb-fixture", "lead@team", "--id", "req-retry", "--body-file", ask, ...(json ? ["--json"] : [])]);
+  expect(process.exitCode).toBe(2);
+  expect(out).not.toHaveBeenCalled();
+  expect(err.mock.calls.at(-1)?.[0]).toBe(json ? JSON.stringify({ error: "local_request_failed", message }) : message + " (local_request_failed)");
+});
