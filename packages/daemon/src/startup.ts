@@ -980,7 +980,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
   // The executable a seat's next launch reuses (claude-code-adapter's seatStartPath): capability checks ask that one too.
-  claudeManagedLaunch.seatStartExecutable = (nodeId) => seatStartExecutable(sessionRegistry.latestClaudeLaunch(nodeId))?.executable;
+  claudeManagedLaunch.seatStartExecutable = (nodeId) => {
+    const start = seatStartExecutable(sessionRegistry.latestClaudeLaunch(nodeId));
+    return start ? { executable: start.executable, ...(start.script ? { script: start.script } : {}) } : undefined;
+  };
   const claudeCollectorAssetPath = nodePath.resolve(import.meta.dirname, "../assets/claude-statusline-context.cjs");
   const claudeHooksManifestPath = nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json");
   const relay = claudeActivityRelayPath(OPENRIG_HOME);

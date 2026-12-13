@@ -75,9 +75,17 @@ export function launcherTarget(launcher: string): string | null {
 /** The seat's recorded start path as its next launch reuses it (#4488): the record's launcher and the file it selects
  *  now (an update since is the Claude that starts), or null when the record names no launcher (a shell alias or function,
  *  or only a version file) or that launcher no longer resolves. The launch and every check of what it can run (a
- *  permission mode's capability, a switch preview) share this one selection. */
-export function seatStartExecutable(record: ClaudeLaunchRecord | null | undefined): { executable: string; launcher: string } | null {
+ *  permission mode's capability, a switch preview) share this one selection. On Windows npm's launcher (`claude.cmd`)
+ *  selects its package's JS entry, which runs under Node, so the selection is Node with that entry as its script. */
+export function seatStartExecutable(record: ClaudeLaunchRecord | null | undefined, platform: NodeJS.Platform = process.platform,
+  nodeExecutable: string = process.execPath): { executable: string; script?: string; launcher: string } | null {
   if (!record?.launcher || isVersionFile(record.launcher)) return null;
+  if (platform === "win32" && nodePath.extname(record.launcher).toLowerCase() === ".cmd") {
+    try {
+      const [node, script] = resolveWindowsCommand([record.launcher], "", undefined, undefined, { nodeExecutable, packageName: "@anthropic-ai/claude-code" });
+      return node && script && node !== record.launcher ? { executable: node, script, launcher: record.launcher } : null;
+    } catch { return null; }
+  }
   const executable = launcherTarget(record.launcher);
   return executable ? { executable, launcher: record.launcher } : null;
 }

@@ -499,6 +499,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const selected = seatStartExecutable(recorded);
       if (selected) {
         binding.claudeExecutable = selected.executable;
+        if (selected.script) binding.claudeScript = selected.script;
         binding.claudeLauncher = { path: selected.launcher, how: "the seat's recorded start path, reused", reconstructed: false };
       } else if ((recorded?.paneShell === "alias" || recorded?.paneShell === "function") && binding.permissionMode !== undefined) {
         startPathWarning = `This seat's \`claude\` is a shell ${recorded.paneShell} in its pane, which a launch with a permission mode can't run; it started the \`claude\` on OpenRig's PATH instead.`;
@@ -621,7 +622,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
     const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode) =>
       ({ ...observeClaudePermission(posture), claudeAutoMode, ...(statusLineDecision ? { statusLineDecision } : {}) });
-    const hookBridge = (await this.hookBridgeLaunch?.(binding.nodeId, binding.claudeExecutable ?? undefined)) === true;
+    // The bridge's version gate reads the Claude this launch runs: the managed launch's selection, and a Node-run script
+    // rather than its Node.
+    const runs = managed ? managed.selectedScript ?? managed.executable : binding.claudeScript ?? binding.claudeExecutable;
+    const hookBridge = (await this.hookBridgeLaunch?.(binding.nodeId, runs ?? undefined)) === true;
     const restorePolicy = this.restoreReadPolicy?.() ?? {};
     const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
     const settingsSeat = { openrigHome: this.stateDir, session: opts.name };

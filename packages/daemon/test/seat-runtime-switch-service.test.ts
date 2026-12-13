@@ -317,6 +317,19 @@ describe("live seat runtime switch", () => {
         // guidance file is reconciled with that folder's AGENTS.md for the restore's repair, replay and check.
         expect((await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding))?.guidanceFile)
           .toBe(path.join(originalPaths.agentDir, "AGENTS.md"));
+        // When the canonical AGENTS.md is a link, the adapter answers with no file: the repository's AGENTS.md, so the
+        // saved staging file is dropped. Only an answer that fails keeps the saved choice.
+        const canonical = path.join(originalPaths.agentDir, "AGENTS.md"), shared = path.join(home, "shared-guidance.md");
+        fs.mkdirSync(originalPaths.agentDir, { recursive: true });
+        fs.rmSync(canonical, { force: true });
+        fs.writeFileSync(shared, "Shared guidance");
+        fs.symlinkSync(shared, canonical);
+        expect(restarted.guidanceFileFor({ tmuxSession: SEAT } as NodeBinding)).toMatchObject({ file: null });
+        const located = await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding);
+        expect(located).not.toHaveProperty("guidanceFile");
+        expect(located).toMatchObject({ runtime: "omp-tui", projectionEntries: [] });
+        vi.spyOn(restarted, "guidanceFileFor").mockImplementationOnce(() => { throw new Error("unreadable"); });
+        expect((await locatedGuidanceContext(savedGuidance, restarted, { tmuxSession: SEAT } as NodeBinding))?.guidanceFile).toBe(savedGuidance.guidanceFile);
       }
     });
 

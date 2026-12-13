@@ -107,22 +107,27 @@ export function hasCompleteGuidanceBlock(content: string, blockId: string): bool
   return findManagedBlocks(content, blockId).blocks.length > 0;
 }
 
-/** The guidance file a seat's managed blocks live in, and the blocks it should hold on restore. */
 /** An OMP seat's managed guidance is its own agent folder's AGENTS.md, and which folder follows the seat's storage
  *  (omp-seat-location.ts): a switch's successor writes into its staging folder, and a later restore's new tenure runs in
  *  the canonical one. The saved choice is reconciled with the folder the restored launch runs in, by the adapter's own
  *  answer for its binding once that tenure is registered, so the repair before a resume, the startup replay and the check
- *  after the launch use the file the process reads. Another runtime, a saved repository choice, or no answer keeps the
- *  saved choice; while the successor is still current the answer is its staging file, which its teardown uses. */
+ *  after the launch use the file the process reads. An answer of no file is the repository's AGENTS.md (the folder or its
+ *  AGENTS.md is a link), so the saved staging file is dropped. Another runtime, a saved repository choice, or a failed
+ *  answer keeps the saved choice; while the successor is still current the answer is its staging file, which its teardown
+ *  uses. */
 export async function locatedGuidanceContext(ctx: NodeStartupSnapshot | null, adapter: Pick<RuntimeAdapter, "guidanceFileFor"> | undefined,
   binding: NodeBinding | undefined): Promise<NodeStartupSnapshot | null> {
   if (!ctx?.guidanceFile || ctx.runtime !== "omp-tui" || !binding || !adapter?.guidanceFileFor) return ctx;
-  try {
-    const file = (await adapter.guidanceFileFor(binding)).file;
-    return file && file !== ctx.guidanceFile ? { ...ctx, guidanceFile: file } : ctx;
-  } catch { return ctx; }
+  let file: string | null;
+  try { file = (await adapter.guidanceFileFor(binding)).file; } catch { return ctx; }
+  if (file === ctx.guidanceFile) return ctx;
+  if (file) return { ...ctx, guidanceFile: file };
+  const repository: NodeStartupSnapshot = { ...ctx };
+  delete repository.guidanceFile;
+  return repository;
 }
 
+/** The guidance file a seat's managed blocks live in, and the blocks it should hold on restore. */
 export function seatGuidance(
   startupCtx: NodeStartupSnapshot | null,
   cwd: string | null | undefined,

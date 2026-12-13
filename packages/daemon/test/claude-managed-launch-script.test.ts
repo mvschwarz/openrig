@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import path from "node:path";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { ClaudeManagedLaunch, fileStartsWithShebang } from "../src/domain/claude-managed-launch.js";
+import { seatStartExecutable } from "../src/domain/claude-launch-record.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
@@ -223,8 +224,45 @@ it("capability checks ask the executable the seat's next launch reuses, not the 
     const managed = new ClaudeManagedLaunch(db, { PATH: bin, HOME: path.join(root, "home") }, {});
     // With no start path to reuse, the Claude on OpenRig's PATH answers, and it has no auto mode.
     await expect(managed.prepare({ nodeId: "node" }, "auto")).rejects.toThrow();
-    managed.seatStartExecutable = () => recorded;
+    managed.seatStartExecutable = () => ({ executable: recorded });
     await expect(managed.prepare({ nodeId: "node" }, "auto")).resolves.toMatchObject({ executable: recorded });
     expect(await managed.runtimeSwitchPermissionModes("node", "claude-code")).toContain("auto");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// On Windows npm's `claude.cmd` selects its package's cli.js, which runs under Node: the seat's reused start path is that
+// Node with cli.js, so a capability check and a switch preview ask the Claude the launch runs, not cli.js on its own.
+it("a Windows npm seat's reused start path is Node with cli.js, for the launch and its capability checks", async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "claude-start-path-win-")));
+  try {
+    const cwd = path.join(root, "seat"), npm = path.join(root, "npm global"), pkg = path.join(npm, "node_modules", "@anthropic-ai", "claude-code");
+    for (const dir of [cwd, pkg, path.join(root, "home"), path.join(root, "node")]) mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "@anthropic-ai/claude-code", bin: { claude: "cli.js" } }));
+    writeFileSync(path.join(pkg, "cli.js"), "");
+    // npm's own launcher text, as `npm install -g` writes it.
+    writeFileSync(path.join(npm, "claude.cmd"), `@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\n`
+      + `IF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n`
+      + `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n`);
+    const node = path.join(root, "node", "node.exe");
+    writeFileSync(node, "", { mode: 0o755 });
+    const record = { pid: 1, startedAt: "2026-01-01T00:00:00.000Z", launcher: path.join(npm, "claude.cmd"), launcherHow: "the claude on the pane's PATH",
+      executable: path.join(pkg, "cli.js"), version: "2.1.330", by: "startup" as const, recordedAt: "2026-01-01T00:00:00.000Z" };
+    const start = seatStartExecutable(record, "win32", node);
+    expect(start).toEqual({ executable: node, script: path.join(pkg, "cli.js"), launcher: record.launcher });
+    const db = new Database(":memory:"); open.push(db);
+    db.exec(`CREATE TABLE nodes(id TEXT, runtime TEXT, cwd TEXT);
+      CREATE TABLE bindings(id TEXT, node_id TEXT, tmux_session TEXT, tmux_pane TEXT);
+      CREATE TABLE occupant_tenures(node_id TEXT, generation_uuid TEXT, generation_ordinal INTEGER);`);
+    db.prepare("INSERT INTO nodes VALUES ('node','claude-code',?)").run(cwd);
+    db.exec("INSERT INTO bindings VALUES ('binding','node','seat','%1'); INSERT INTO occupant_tenures VALUES ('node','generation-1',1)");
+    const managed = new ClaudeManagedLaunch(db, { PATH: path.join(root, "node"), HOME: path.join(root, "home") }, {}, undefined, undefined, "win32");
+    managed.seatStartExecutable = () => start ? { executable: start.executable, ...(start.script ? { script: start.script } : {}) } : undefined;
+    // The capability query is Windows' own process (a job object); here it records what each check would run.
+    const asked: Array<{ executable: string; prefix: readonly string[] }> = [];
+    vi.spyOn(managed as unknown as { readPermissionModes: (cwd: string, context: { executable: string; prefix: readonly string[] }) => Promise<string[]> },
+      "readPermissionModes").mockImplementation(async (_cwd, context) => { asked.push({ executable: context.executable, prefix: [...context.prefix] }); return ["acceptEdits", "auto", "default", "plan"]; });
+    await expect(managed.prepare({ nodeId: "node" }, "auto")).resolves.toMatchObject({ executable: node, selectedScript: path.join(pkg, "cli.js") });
+    expect(await managed.runtimeSwitchPermissionModes("node", "claude-code")).toContain("auto");
+    expect(asked).toEqual([{ executable: node, prefix: [path.join(pkg, "cli.js")] }, { executable: node, prefix: [path.join(pkg, "cli.js")] }]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
