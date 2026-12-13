@@ -34,6 +34,8 @@ on:
       - packages/daemon/package.json
       - packages/daemon/vitest.config.ts
       - packages/daemon/assets/plugins/openrig/hooks/scripts/windows-runtime.cjs
+      - packages/daemon/src/adapters/pi-community-runtime-adapter.ts
+      - packages/daemon/src/domain/community-harness-presets.ts
       - packages/daemon/src/adapters/pi-recovery-rpc.ts
       - packages/daemon/src/adapters/pi-resume.ts
       - packages/daemon/src/adapters/pi-runner.ts
@@ -45,6 +47,8 @@ on:
       - packages/daemon/src/domain/seat-launch-environment.ts
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
       - packages/daemon/test/pi-runner-native-dispatch.test.ts
+      - packages/daemon/test/pi-community-native-dispatch.test.ts
+      - packages/daemon/test/pi-community-native-runner.test.ts
       - packages/daemon/test/windows-owned-text-temp.test.ts
       - packages/daemon/test/windows-scoped-launch-cwd.test.ts
       - packages/daemon/test/windows-in-memory-add-type-temp.test.ts
@@ -96,3 +100,8 @@ jobs:
           test/omp-runner-native-dispatch.test.ts
       - name: Test in-memory PowerShell compilation with a Unicode TEMP
         run: npm run test -w packages/daemon -- test/windows-in-memory-add-type-temp.test.ts
+      - name: Test community Pi RPC launch and npm command resolution
+        run: >
+          npm run test -w packages/daemon --
+          test/pi-community-native-dispatch.test.ts
+          test/pi-community-native-runner.test.ts
