@@ -149,6 +149,11 @@ export type BlockerDecision =
  * legacy gate name, with advice that no local item will resume the wait.
  */
 export function decideBlocker(on: string, parkedId: string, lookup: (id: string) => WorkItem | null, isPerson: (id: string) => boolean): BlockerDecision {
+  // A blank blocker is kept, with its own advice rather than a gate name's; the host can add what will wake the item.
+  if (on.trim().length === 0) {
+    return { kind: "admit", advisory: { code: "blank_blocker",
+      message: `${parkedId} is parked on a blank blocker, which names nothing that can clear it. To name what it waits on, park it again with --on <blocker>.` } };
+  }
   if (isPerson(on)) return { kind: "admit" };
   const typedPrefix = typedGateBlockerPrefix(on);
   const blocker = typedPrefix ? null : lookup(on);

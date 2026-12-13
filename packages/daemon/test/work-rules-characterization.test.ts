@@ -60,11 +60,13 @@ function answerDecision(result: RecordHumanAnswerResult, wroteAnswer: boolean): 
   return { kind: "refused", reason } as AnswerDecision;
 }
 
-/** The repository's park advice, as `routes/queue.ts` gives it beside a park: a wait on a name that is no local item, no
- *  typed gate and no person keeps the name, and nothing here resumes it. */
+/** The repository's park advice, as `routes/queue.ts` gives it beside a park: a blank blocker names nothing that can clear
+ *  it; a wait on a name that is no local item, no typed gate and no person keeps the name, and nothing here resumes it. */
 function blockerAdvisory(repo: QueueRepository, row: QueueItem) {
   const on = row.blockedOn;
-  if (row.state !== "blocked" || !on || typedGateBlockerPrefix(on) || repo.isPersonAddress(on) || repo.getById(on)) return undefined;
+  if (row.state !== "blocked" || typeof on !== "string") return undefined;
+  if (on.trim().length === 0) return { code: "blank_blocker", message: `${row.qitemId} is parked on a blank blocker` };
+  if (typedGateBlockerPrefix(on) || repo.isPersonAddress(on) || repo.getById(on)) return undefined;
   return { code: "blocker_no_local_item", message: `No queue item named ${on} was found on this daemon` };
 }
 

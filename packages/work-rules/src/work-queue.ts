@@ -153,14 +153,15 @@ export class WorkQueue {
   finish(id: string, actor: string, closure: { reason: string; target?: string; note?: string }): Changed {
     return this.host.tx.run(() => {
       const item = this.must(id);
-      const valid = validateClosure({ state: "done", closureReason: closure.reason, closureTarget: closure.target ?? null });
-      if (!valid.ok) refuse(valid);
-      // Core's update rules for a closed item: done again with closure fields is a note append that can't take them, and
-      // canceled or handed-off to done is a reopen, which needs the host's acknowledgement and an open target.
+      // Core's update rules for a closed item: done again with closure fields is a note append that can't take them,
+      // whatever those fields are, and canceled or handed-off to done is a reopen, which needs the host's
+      // acknowledgement and an open target.
       if (item.state === "done") {
         refuse({ code: "note_append_fields_not_admitted",
           message: "a state-preserving note append accepts only --note (and an optional same --state); state-write fields were supplied, so nothing was written" });
       }
+      const valid = validateClosure({ state: "done", closureReason: closure.reason, closureTarget: closure.target ?? null });
+      if (!valid.ok) refuse(valid);
       const reopen = reopenRefusal(id, item.state, "done", { reopen: false, note: closure.note !== undefined });
       if (reopen) refuse(reopen);
       const closed = this.move(item, actor, "done", closure.note ?? `closed: ${closure.reason}`,
