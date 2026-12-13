@@ -6717,15 +6717,15 @@ export class QueueRepository {
     // Only a recorded network request resolves this generated local gate. Closing a caller id such as
     // fold:custom must not resolve a literal fold gate with that spelling. Keep the ordinary close transaction
     // and its wake staging: a disconnected binding or unavailable hub cannot strand a known local cancel.
-    const networkRequest = typedGateBlockerPrefix(input.qitemId) && detectTable(this.db, "network_requests")
+    const networkRequest = (typedGateBlockerPrefix(input.qitemId) || input.qitemId.includes("@")) && detectTable(this.db, "network_requests")
       ? this.db.prepare("SELECT hub_qitem_id FROM network_requests WHERE local_qitem_id = ?").get(input.qitemId) as { hub_qitem_id: string } | undefined
       : undefined;
-    const dependency = networkRequest ? networkContinuationBlocker(input.qitemId, networkRequest.hub_qitem_id) : input.qitemId;
+    const dependency = networkRequest ? networkContinuationBlocker(input.qitemId, networkRequest.hub_qitem_id, id => this.isPersonAddress(id)) : input.qitemId;
     const blockedRows = this.db
       .prepare("SELECT qitem_id, destination_session FROM queue_items WHERE blocked_on = ? AND state = 'blocked'")
       .all(dependency) as Array<{ qitem_id: string; destination_session: string }>;
     // Typed gates and people own their own resolution even when a custom row ID collides.
-    if (blockedRows.length === 0 || (dependency === input.qitemId && isTypedGateBlocker(input.qitemId)) || this.isPersonAddress(input.qitemId)) return dependentEvents;
+    if (blockedRows.length === 0 || (dependency === input.qitemId && (isTypedGateBlocker(dependency) || this.isPersonAddress(dependency)))) return dependentEvents;
     for (const r of blockedRows) {
       const closed = this.getById(input.qitemId);
       const successors = input.terminalState === "handed-off" ? this.db.prepare(

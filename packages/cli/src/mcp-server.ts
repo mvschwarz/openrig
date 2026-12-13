@@ -2337,6 +2337,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ qitemId, host, waitSeconds }, ctx) => {
       let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;
+      // Both the first read and the wait can return alias candidates before any item scope check.
+      const mapReadError = (result: DaemonResponse<unknown>): TextResult =>
+        scope && result.status === 409 && structured(result.data).error === "network_hub_item_ambiguous"
+          ? mapResult({ status: 409, data: { error: "network_hub_item_ambiguous", hubQitemId: qitemId,
+            message: "This hub id names more than one local item. Read a local item id you already have." } })
+          : mapResult(result);
       const withFollowUpOnError = async (failure: TextResult): Promise<TextResult> => {
         if (!recordStop) return failure;
         const stop = await recordStop();
@@ -2366,7 +2372,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           }
         }
         let item = await hostGet(target, `/api/queue/${encodeURIComponent(qitemId)}`);
-        if (item.status >= 400) return mapResult(item);
+        if (item.status >= 400) return mapReadError(item);
         if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
         const localId = typeof structured(item.data).qitemId === "string" ? structured(item.data).qitemId as string : qitemId;
         const id = encodeURIComponent(localId);
@@ -2405,7 +2411,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             timeoutMs: Math.min(waitSeconds, MAX_QUEUE_WAIT_SECONDS) * 1000 + QUEUE_WAIT_REQUEST_MARGIN_MS,
             signal,
           });
-          if (item.status >= 400) return withFollowUpOnError(mapResult(item));
+          if (item.status >= 400) return withFollowUpOnError(mapReadError(item));
           if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
           const { waited: marker, ...row } = structured(item.data);
           waited = marker;

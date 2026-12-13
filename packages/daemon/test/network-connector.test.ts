@@ -20,6 +20,7 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { NetworkConnectorService, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, originateNetworkRequest } from "../src/domain/network/network-requests.js";
+import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { deriveWorkCandidates } from "../src/domain/current-work.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -191,6 +192,7 @@ describe("network connector", () => {
   let deps: NetworkConnectorDeps;
   /** Each seat's current occupant generation, as the session registry gives it to the queue. */
   let occupants: Map<string, string>;
+  let humanEntities: HumanFragment[];
   beforeEach(() => {
     db = cloneAllMigrationsTestDb();
     const rigs = new RigRepository(db);
@@ -198,7 +200,8 @@ describe("network connector", () => {
     db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s1', ?, 'dev-impl@lab', 'running')").run(node.id);
     home = mkdtempSync(join(tmpdir(), "openrig-connector-"));
     occupants = new Map([["dev-impl@lab", "gen-1"]]);
-    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }),
+    humanEntities = [];
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: humanEntities }),
       resolveOccupantGeneration: (session) => occupants.get(session) ?? null });
     bindings = new NetworkBindingStore(db, home);
     hub = new FakeHub();
@@ -2226,6 +2229,55 @@ describe("network connector", () => {
         const retry = await send(b.id, "qitem-old-request");
         expect(retry.continuationQitemId).toBeUndefined();
         expect(continuations("qitem-old-request")).toEqual([]);
+        expect(hub.creates).toBe(1);
+      });
+
+
+      it.each(["human@kernel", "robin@host"].flatMap(id =>
+        ["answer", "local-cancel"].map(close => ({ id, close }))))(
+        "r3 person-shaped id $id dispatches and resumes after $close", async ({ id, close }) => {
+          humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external",
+            connectorBindings: [], prefs: { deliveryClass: "A" } });
+          const b = bind(), sent = await send(b.id, id);
+          expect(sent).toMatchObject({ state: "sent", localQitemId: id });
+          const waiting = continuations(id)[0];
+          expect(waiting.blockedOn).toBe(`external:network-request-local/${sent.hubQitemId}`);
+          await repo.create({ qitemId: "qitem-real-person-gate", sourceSession: b.localSession,
+            destinationSession: b.localSession, body: "Wait for the person's decision", nudge: false });
+          repo.update({ qitemId: "qitem-real-person-gate", actorSession: b.localSession, state: "blocked",
+            blockedOn: id, summary: "Ask the person", evidenceRef: "/fixture/question.md" });
+          if (close === "answer") {
+            answer(sent.hubQitemId, { state: "done", resolution: "Actual answer" });
+            await pass(b.id);
+            expect(repo.getById(id)?.resolution).toBe("Actual answer");
+          } else {
+            db.prepare("UPDATE network_bindings SET state='disconnected' WHERE id=?").run(b.id);
+            const contacts = hub.tokens.length;
+            repo.update({ qitemId: id, actorSession: b.localSession, state: "canceled" });
+            expect(hub.tokens).toHaveLength(contacts);
+          }
+          expect(repo.getById(waiting.qitemId)?.state).toBe("pending");
+          expect(wakes(waiting.qitemId)).toBe(1);
+          expect(repo.getById("qitem-real-person-gate")).toMatchObject({ state: "blocked", blockedOn: id });
+          expect(hub.creates).toBe(1);
+        });
+
+      it("r3 typed external-looking id releases locally while the actual person gate remains blocked", async () => {
+        const b = bind(), id = "fold:custom@external";
+        const sent = await send(b.id, id);
+        const waiting = continuations(id)[0];
+        expect(waiting.blockedOn).toBe(`external:network-request-local/${sent.hubQitemId}`);
+        await repo.create({ qitemId: "qitem-real-person-gate", sourceSession: b.localSession,
+          destinationSession: b.localSession, body: "Wait for the actual person", nudge: false });
+        repo.update({ qitemId: "qitem-real-person-gate", actorSession: b.localSession, state: "blocked",
+          blockedOn: "human@kernel", summary: "Ask the person", evidenceRef: "/fixture/question.md" });
+        db.prepare("UPDATE network_bindings SET state='disconnected' WHERE id=?").run(b.id);
+        const contacts = hub.tokens.length;
+        repo.update({ qitemId: id, actorSession: b.localSession, state: "canceled" });
+        expect(repo.getById(waiting.qitemId)?.state).toBe("pending");
+        expect(wakes(waiting.qitemId)).toBe(1);
+        expect(repo.getById("qitem-real-person-gate")).toMatchObject({ state: "blocked", blockedOn: "human@kernel" });
+        expect(hub.tokens).toHaveLength(contacts);
         expect(hub.creates).toBe(1);
       });
 
