@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonResponseError, DaemonTimeoutError, openRigUrlEntranceProblem, openRigUrlHeaders } from "../client.js";
+import { DaemonClient, DaemonResponseError, DaemonTimeoutError, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders } from "../client.js";
 import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
@@ -258,8 +258,8 @@ To keep emits passive: rig config set stream.intake off`)
             headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
           });
           if (!res.ok) {
+            const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true, body: await readOpenRigUrlRefusalBody(door, res) });
             void res.body?.cancel().catch(() => {});
-            const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
             console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
             process.exitCode = res.status >= 500 ? 2 : 1;
             return;
