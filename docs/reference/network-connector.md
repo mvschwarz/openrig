@@ -356,14 +356,15 @@ rig queue block <request-id>-wait --on <request-id> --continuation "read <reques
 Then check once: `rig queue show <request-id>`. If it already reads closed (done, failed, canceled or denied), or isn't
 found, nothing will wake you for it: read the answer now and close your own row. The answer can land before the park,
 and then `block` refuses it (`blocker_not_live`). A mistyped id names no local item: if it starts `qitem-`, `block`
-refuses it (`blocker_not_found`) and doesn't park the row; any other id is accepted with a warning, and that park never
-wakes. Checking after the park covers both: a close before it shows in the check, a missing item shows as not found,
-and a close after it unparks the row.
+refuses it (`blocker_not_found`) and doesn't park the row; any other id, except a gate-shaped id or a person address
+(below), is accepted with a warning, and that park never wakes. Checking after the park covers both: a close before it
+shows in the check, a missing item shows as not found, and a close after it unparks the row.
 
 - **No answer coming:** a request whose binding ends, or that the hub never answers, stays open as unknown. Add
   `--wake-after 4h` (your choice) to the `block` to be woken anyway; the item's notes say why it's still open.
-- **Gate-shaped ids:** a request id starting `fold:`, `auth:` or `external:` is read by `block` as a typed gate, not as
-  the request item, so nothing wakes the row for it. Give a request you'll wait on another id.
+- **Gate-shaped or person-address ids:** a request id starting `fold:`, `auth:` or `external:`, or one that is a person
+  address, is read by `block` as a typed gate or a person, not as the request item: `block` doesn't check it as an item
+  or warn about it, and the request closing doesn't wake the row. Give a request you'll wait on another id.
 - **A retry of an answered request** says it has closed and points to `rig queue show`, rather than to the wait.
 
 `request`'s own output points to its help, which says the same. A seat finds its binding with `rig whoami`, which

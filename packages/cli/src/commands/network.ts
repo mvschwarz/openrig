@@ -478,12 +478,14 @@ wakes you when it closes. To be woken, park a row of your own on it:
 Then check once: rig queue show <request-id>. If it already reads closed (done, failed,
 canceled or denied), or isn't found, nothing will wake you for it: read the answer now
 and close your own row. (block itself refuses a closed item and a missing id starting
-qitem-, and warns when any other id names no local item.) Otherwise, when <request-id>
-closes, your row returns to pending and
-you're woken. A request whose binding ends, or that the hub never answers, stays open:
-add --wake-after 4h (your choice) to the block to be woken anyway.
-A request id starting fold:, auth: or external: is read by block as a gate, not as
-this item, so nothing wakes the row for it: give a request you'll wait on another id.
+qitem-, and warns when any other id names no local item; a gate-shaped id or a person
+address gets neither check.) Otherwise, when <request-id> closes, your row returns to
+pending and you're woken. A request whose binding ends, or that the hub never answers,
+stays open: add --wake-after 4h (your choice) to the block to be woken anyway.
+A request id starting fold:, auth: or external:, or a person address, is read by block
+as a gate or a person, not as this item: block doesn't check it as an item or warn
+about it, and the request closing doesn't wake the row. Give a request you'll wait on
+another id.
 rig whoami names your binding.`)
     .addHelpText("after", `
 For a question about imported work:
