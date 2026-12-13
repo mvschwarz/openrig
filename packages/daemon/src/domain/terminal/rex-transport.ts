@@ -39,7 +39,7 @@ export interface RexTransport {
   request(method: string, params: unknown, timeoutMs?: number): Promise<Record<string, unknown>>;
 }
 
-const REQUEST_TIMEOUT_MS = 30_000;
+export const REQUEST_TIMEOUT_MS = 30_000;
 // A healthy server answers a probe in tens of milliseconds; discovery has to fit well inside the CLI's 5 s status request.
 const PROBE_TIMEOUT_MS = 1_000;
 const PROBE_SLACK_MS = 250;

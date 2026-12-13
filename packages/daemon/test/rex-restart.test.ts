@@ -4,10 +4,11 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { TMUX_EXEC_TIMEOUT_MS } from "../src/adapters/tmux-exec.js";
 import { RexAdapter, REX_REUSE_BUDGET_MS } from "../src/domain/terminal/rex-adapter.js";
 import type { RexLayoutNode } from "../src/domain/terminal/rex-layout.js";
 import { rexTileDir, rexTileScript, rexTrustRule, writeRexTileFile } from "../src/domain/terminal/rex-tile-files.js";
-import type { RexTransport } from "../src/domain/terminal/rex-transport.js";
+import { createRexCliTransport, RexRunError, type RexRun, type RexTransport } from "../src/domain/terminal/rex-transport.js";
 import type { ComposedPane, ComposedView } from "../src/domain/terminal/terminal-provider.js";
 import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 
@@ -322,6 +323,88 @@ describe("rex restart: the reuse search's bounds and its setup advice", () => {
     expect(res).toMatchObject({ ok: true, opened: ["a@r"], space: { id: "session:new" } });
     // Session "a" was never asked for its blocks: the search stopped when its budget was spent.
     expect(rex.requests.some((r) => r.method === "session.list_blocks" && r.params["session_id"] === "session:a")).toBe(false);
+  });
+
+  /** The CLI's wait for an open's reply. */
+  const CLI_WAIT_MS = 45_000;
+  /** The longest the CLI transport takes to end a rex run after its timeout, when the run ignores SIGTERM: stopGroup's
+   *  bounded waits (no signal, SIGTERM, SIGKILL) and the reap, 1 s each. */
+  const STOP_GRACE_MS = 4_000;
+
+  /**
+   * The production CLI transport over a fake `rex` on a clock: a run answers from `fakeRex` in 10 ms, and a run of a
+   * method in `silent` never answers, so it lasts its whole timeout plus the stop grace and then fails, as spawnRex's
+   * does. `runs` records when each started and ended.
+   */
+  function clockedRex(sessions: Session[], silent: string[]) {
+    const rex = fakeRex(sessions);
+    const clock = { now: 0 };
+    const runs: Array<{ method: string; timeoutMs: number; end: number }> = [];
+    const run: RexRun = async (argv, stdin, timeoutMs) => {
+      const method = argv[argv.length - 2]!;
+      if (method === "server.version") return JSON.stringify({ rex_version: "1" });
+      if (method === "server.status") return JSON.stringify({ instance_id: "inst-1" });
+      if (silent.includes(method)) {
+        clock.now += timeoutMs + STOP_GRACE_MS;
+        runs.push({ method, timeoutMs, end: clock.now });
+        throw new RexRunError(`did not answer within ${timeoutMs} ms`, null);
+      }
+      const reply = await rex.transport.request(method, JSON.parse(stdin));
+      clock.now += 10;
+      runs.push({ method, timeoutMs, end: clock.now });
+      return JSON.stringify(reply);
+    };
+    return { transport: createRexCliTransport({ run, binary: () => "rex" }), clock, runs, sleep: async (ms: number) => { clock.now += ms; } };
+  }
+
+  it("reads the open sessions once, so a silent list leaves the open inside the CLI's wait", async () => {
+    const rex = clockedRex([{ id: "session:a", label: "a", blocks: [] }], ["session.list"]);
+    const res = await new RexAdapter({ transport: rex.transport, sleep: rex.sleep, tileDir: tempDir(), now: () => rex.clock.now, exec: fakeExec([], []) })
+      .openView(viewOf([pane("a@r")]), { reuseLive: true });
+    expect(res).toMatchObject({ ok: true, opened: ["a@r"], space: { id: "session:new" } });
+    expect(res.notes).toContain(`Rex didn't list its sessions (rex session.list: did not answer within ${REX_REUSE_BUDGET_MS} ms), so OpenRig couldn't tell whether one already shows this view; this open adds a session.`);
+    // The search's list isn't asked for again before the open, and every run ended inside the CLI's wait.
+    expect(rex.runs.filter((r) => r.method === "session.list")).toHaveLength(1);
+    expect(Math.max(...rex.runs.map((r) => r.end), rex.clock.now)).toBeLessThanOrEqual(CLI_WAIT_MS);
+  });
+
+  it("ends a silent create inside the CLI's wait and says the session may exist", async () => {
+    const rex = clockedRex([{ id: "session:a", label: "a", blocks: [] }], ["session.list", "session.create"]);
+    const res = await new RexAdapter({ transport: rex.transport, sleep: rex.sleep, tileDir: tempDir(), now: () => rex.clock.now, exec: fakeExec([], []) })
+      .openView(viewOf([pane("a@r")]), { reuseLive: true });
+    expect(res).toMatchObject({ ok: false, code: "rex_outcome_unknown" });
+    expect(res.error).toContain("it may exist. Check Rex before retrying.");
+    // No creation runs on after the caller stopped waiting: the create run ended inside the wait and the caller heard so.
+    const create = rex.runs.find((r) => r.method === "session.create")!;
+    expect(create.end).toBeLessThanOrEqual(CLI_WAIT_MS);
+    expect(rex.clock.now).toBeLessThanOrEqual(CLI_WAIT_MS);
+  });
+
+  it("ends the tmux and process reads with the search's budget, then opens a session inside the CLI's wait", async () => {
+    const dir = tempDir();
+    const panes = [pane("a@r")];
+    const files = await filesOf(dir, viewOf(panes));
+    const held: Session = { id: "session:restored", label: "acme", blocks: [{ id: "old/b0", records: [{ owner: { pid: 4242 }, command: ["/bin/sh", files[0]], trusted: true }] }] };
+    const rex = clockedRex([held], []);
+    // tmux never answers its client list, so the read lasts until it's ended: at its timeout, or 30 s without one.
+    const reads: Array<{ file: string; timeoutMs: number | undefined; end: number }> = [];
+    const inner = fakeExec([{ pid: 4242, session: "a@r" }], [tileProcess(4242, panes[0]!)]);
+    const exec = async (file: string, args: string[], timeoutMs?: number) => {
+      if (args.includes("list-clients")) {
+        rex.clock.now += timeoutMs ?? TMUX_EXEC_TIMEOUT_MS;
+        reads.push({ file, timeoutMs, end: rex.clock.now });
+        throw new Error("ended at its deadline");
+      }
+      reads.push({ file, timeoutMs, end: rex.clock.now });
+      return inner(file, args);
+    };
+    const res = await new RexAdapter({ transport: rex.transport, sleep: rex.sleep, tileDir: dir, now: () => rex.clock.now, exec })
+      .openView(viewOf(panes), { reuseLive: true });
+    expect(reads.every((r) => r.timeoutMs !== undefined && r.timeoutMs <= REX_REUSE_BUDGET_MS)).toBe(true);
+    expect(reads.find((r) => r.file === "/usr/bin/tmux")!.end).toBeLessThanOrEqual(REX_REUSE_BUDGET_MS);
+    expect(res.notes).toContain(`OpenRig stopped looking for a Rex session that already shows this view after ${REX_REUSE_BUDGET_MS / 1000} s, so this open adds a session.`);
+    expect(res).toMatchObject({ ok: true, opened: ["a@r"], space: { id: "session:new" } });
+    expect(rex.clock.now).toBeLessThanOrEqual(CLI_WAIT_MS);
   });
 
   it("keeps the trust advice when it reuses a session whose tiles Rex doesn't trust yet", async () => {
