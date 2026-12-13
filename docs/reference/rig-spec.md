@@ -1147,6 +1147,11 @@ to set or clear) and what is `unknown`.
 - Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
   go ahead.
 
+**Applying a saved permission mode.** A Claude mode saved with `rig seat set-permissions <seat> --mode <mode>`
+applies at the next fresh launch, which starts a new conversation. This in-place restart keeps the running mode,
+even with `--restart-anyway`. To preview the fresh launch without changing anything, run
+`rig seat launch <seat> --fresh --plan`. Choose it only when you want a new conversation; it does not continue the current one.
+
 **Three versions, kept apart.**
 - **Running before:** recorded when OpenRig launched this Claude process. It is never read from a file an update may
   have replaced since. A seat launched before this version of OpenRig, or by a handover or a pod-less restore, has no
