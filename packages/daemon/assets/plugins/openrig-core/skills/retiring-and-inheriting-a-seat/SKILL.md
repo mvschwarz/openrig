@@ -63,9 +63,12 @@ threshold you can see coming; fall back to compaction only when a transition was
    a generation boundary while urgent one-off work carries cleanly.
    **Check outbound reviews and decisions before finalizing the packet and recap.**
    Use `rig queue list --source <seat@rig> --all --limit 20` to find recent requests,
-   including closed ones. Read each request you cite with `rig queue show <id> --full`,
-   even if it fell outside that list. Check the closure note and carry the latest verdict,
-   the exact candidate it covers, and who acts next into both documents. For example,
+   including closed ones. For each request you cite, even one outside that list, read
+   `rig queue show <id> --full` and `rig queue transitions <id> --full`. For a remote
+   request, add `--host <host-id>` to all three commands to query the host that holds
+   the row. Use the source address as that host records it.
+   Check the closure note and any later corrections in the transition history. Carry the
+   latest verdict, the exact candidate it covers, and who acts next into both documents. For example,
    a review closed with `REQUEST_CHANGES` leaves the author with revisions to make.
    **Write the seat's recap too:** run `rig context recap-write --file <draft>`
    alongside updating `LEARNED.md`. A `rebuild` reads `RECAP.md` before anything else. The format
