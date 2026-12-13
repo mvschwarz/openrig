@@ -378,6 +378,8 @@ interface NodeOptions {
   resolvedSpecName?: string;
   resolvedSpecVersion?: string;
   resolvedSpecHash?: string;
+  /** What the agent is for (the resolved spec's summary, else its profile's), kept with the resolved spec above. */
+  agentSummary?: string | null;
   /** Validated pod-aware source used to rebuild a fresh launch after restart. */
   launchRecipe?: NodeLaunchRecipe;
 }
@@ -920,6 +922,7 @@ export class RigRepository {
     if (opts?.keepAlive) this.setNodeKeepAlive(id, true);
     if (opts?.statuslineThrottle) this.setNodeStatuslineThrottle(id, opts.statuslineThrottle);
     if (opts?.claudeRemoteControl != null) this.setNodeClaudeRemoteControl(id, opts.claudeRemoteControl);
+    if (opts?.agentSummary) this.setNodeAgentSummary(id, opts.agentSummary);
     if (opts?.pool) this.setNodePool(id, opts.pool);
 
     if (opts?.env && this.hasNodeColumn("env_json")) {
@@ -1152,6 +1155,13 @@ export class RigRepository {
   setNodeEnv(nodeId: string, env: SeatEnv | null): boolean {
     if (!this.hasNodeColumn("env_json")) return false;
     return this.db.prepare("UPDATE nodes SET env_json = ? WHERE id = ?").run(env ? JSON.stringify(env) : null, nodeId).changes > 0;
+  }
+
+  /** Set or clear (null) what a seat's agent is for. It follows the resolved spec: written with it at creation and at each
+   *  launch's refresh. A database without the column keeps nothing, and the node reads null. */
+  setNodeAgentSummary(nodeId: string, summary: string | null): boolean {
+    if (!this.hasNodeColumn("agent_summary")) return false;
+    return this.db.prepare("UPDATE nodes SET agent_summary = ? WHERE id = ?").run(summary, nodeId).changes > 0;
   }
 
   /** #3871: persist or clear (null) a Claude seat's Remote Control choice. Its launches read it. */

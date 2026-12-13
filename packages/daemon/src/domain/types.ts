@@ -1043,6 +1043,9 @@ export interface NodeInventoryEntry {
   resolvedSpecName: string | null;
   resolvedSpecVersion: string | null;
   resolvedSpecHash: string | null;
+  /** What the agent is for, in one person-facing line (its spec's summary, else its profile's); null when neither declares one
+   *  or the seat predates it. */
+  agentSummary: string | null;
   cwd: string | null;
   restorePolicy: string | null;
   resumeType: string | null;

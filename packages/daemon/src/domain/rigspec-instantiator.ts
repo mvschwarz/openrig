@@ -1940,6 +1940,7 @@ export class PodRigInstantiator {
             resolvedSpecName: configResult.config.resolvedSpecName,
             resolvedSpecVersion: configResult.config.resolvedSpecVersion,
             resolvedSpecHash: configResult.config.resolvedSpecHash,
+            agentSummary: configResult.config.agentSummary,
             launchRecipe: { version: 1, rigRoot, rigSpec },
           });
           // Guard multi-seat correction (16e853a7): node creation + required provenance
@@ -3540,6 +3541,7 @@ export class PodRigInstantiator {
       resolvedSpecName: string;
       resolvedSpecVersion: string;
       resolvedSpecHash: string;
+      agentSummary: string | null;
       effort?: string;
       advisor?: string;
     },
@@ -3581,6 +3583,9 @@ export class PodRigInstantiator {
     }
     // #2940: the resolved keep_alive, written apart so an error above doesn't skip it.
     try { this.deps.rigRepo.setNodeKeepAlive(nodeId, config.keepAlive === true); } catch { /* best-effort */ }
+    // What the agent is for follows the spec this launch resolved: a changed summary replaces the stored one, and a
+    // summary the spec and profile no longer declare is cleared, so an old one never survives a changed spec.
+    try { this.deps.rigRepo.setNodeAgentSummary(nodeId, config.agentSummary); } catch { /* best-effort */ }
   }
 
   private buildTerminalResolvedStartupFiles(
