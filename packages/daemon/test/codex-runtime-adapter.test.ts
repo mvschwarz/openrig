@@ -1937,6 +1937,32 @@ if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[profiles.fle
     ]);
   });
 
+  // #4895: a 22-column pane cuts the footer to its model field. The first capture isn't enough on its own, so the
+  // resume check verifies the Codex process, reads the screen again with that proof, and joins the resumed process.
+  it.each(["sh", "codex"])("launchHarness resumes a verified Codex whose footer is cut at narrow width, pane command %s", async (paneCommand) => {
+    const narrowCapture = [
+      "──────────────────────",
+      "› Ask Codex to do any",
+      "──────────────────────",
+      "  GPT-6.2-Sol medium …",
+      "  ← for agents",
+    ].join("\n");
+    const tmux = mockTmux({
+      getPanePid: vi.fn(async () => 901),
+      getPaneCommand: vi.fn(async () => paneCommand),
+      capturePaneScreen: vi.fn(async () => narrowCapture),
+    });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {},
+      listProcesses: () => [{ pid: 901, ppid: 1, pgid: 901, tpgid: 901, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "codex resume sess-456", argv: ["codex", "resume", "sess-456"] }],
+      readResumeEvidence: () => ({ threadId: "sess-456" }),
+    });
+
+    const result = await adapter.launchHarness(makeBinding(), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+
+    expect(result).toEqual({ ok: true, resumeToken: "sess-456", resumeType: "codex_id", appliedLaunch: CODEX_FLOOR_EFFECT,
+      resumedProcess: { pid: 901, startedAt: "Sat Jan  1 12:00:00 2000" } });
+  });
+
   // 0.5.2-07 A2-3 CONTRACT FLIP: this test previously asserted resume DROPPED the model
   // (`.not.toContain("-m")`) — a pure characterization of the 51-07-A1-era increment-reasoning bug
   // (fresh threaded -m, resume/fork did not), with no reason it should. That is the exact class this
