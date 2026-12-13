@@ -45,6 +45,7 @@ on:
       - packages/daemon/src/domain/seat-launch-environment.ts
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
       - packages/daemon/test/pi-runner-native-dispatch.test.ts
+      - packages/daemon/test/windows-owned-text-temp.test.ts
       - packages/daemon/test/windows-scoped-launch-cwd.test.ts
       - packages/daemon/src/windows-*.ts
       - packages/daemon/src/adapters/windows-*.ts
@@ -85,9 +86,10 @@ jobs:
           test/file-command.test.ts
           test/terminal-window-windows-terminal.test.ts
           test/ui.test.ts
-      - name: Test native seat working directories and Pi and OMP runner launches
+      - name: Test native file replacement, seat working directories and Pi and OMP runner launches
         run: >
           npm run test -w packages/daemon --
+          test/windows-owned-text-temp.test.ts
           test/windows-scoped-launch-cwd.test.ts
           test/pi-runner-native-dispatch.test.ts
           test/omp-runner-native-dispatch.test.ts

@@ -1,4 +1,5 @@
 import { windowsPowerShell } from "./windows-executables.js";
+import { ADD_TYPE_TEMP } from "./windows-add-type-temp.js";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,7 +14,7 @@ const exec = promisify(execFile);
 // the explicitly requested cwd/argv/executable and three home selectors do.
 // No debug privilege, remote writes, injection or cross-account environment access.
 const QUERY = `
-$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new()
+$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new()${ADD_TYPE_TEMP}
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;

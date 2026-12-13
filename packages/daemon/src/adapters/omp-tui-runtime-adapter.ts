@@ -16,7 +16,7 @@ import { guidanceFileSharedByLink, lstatLinkInfo } from "../domain/restore-guida
 import { insideMissingFolder } from "../domain/cwd-resolution.js";
 import type { TmuxAdapter } from "./tmux.js";
 import { paneAtShell, type OmpLaunchFsOps, type OmpSeatLauncher } from "./omp-seat-launch.js";
-import { listNativeProcesses } from "../domain/native-process-lineage.js";
+import { listNativeProcessesOrThrow } from "../domain/native-process-lineage.js";
 import { ompProcessInPane, ompPluginDirName, type OmpSeatState } from "./omp-seat-protocol.js";
 import { insideSeatStorageFolder, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
 
@@ -41,7 +41,8 @@ export interface OmpTuiRuntimeAdapterDeps {
   /** With it, every guidance block this adapter writes is checked against the record and recorded. */
   managedBlockRecords?: ManagedBlockRecords;
   boundPaneForSession?: (session: string) => string | null;
-  listProcesses?: typeof listNativeProcesses;
+  /** The process table behind the writer check. A rejection means it couldn't be read, which is not an empty table. */
+  listProcesses?: typeof listNativeProcessesOrThrow;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -54,7 +55,7 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
   private readonly launcher: OmpSeatLauncher;
   private readonly managedBlockRecords: ManagedBlockRecords | undefined;
   private readonly boundPaneForSession: OmpTuiRuntimeAdapterDeps["boundPaneForSession"];
-  private readonly listProcesses: typeof listNativeProcesses;
+  private readonly listProcesses: typeof listNativeProcessesOrThrow;
   private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(deps: OmpTuiRuntimeAdapterDeps) {
@@ -63,7 +64,7 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
     this.launcher = deps.launcher;
     this.managedBlockRecords = deps.managedBlockRecords;
     this.boundPaneForSession = deps.boundPaneForSession;
-    this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.listProcesses = deps.listProcesses ?? listNativeProcessesOrThrow;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -83,21 +84,30 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
 
   /** A retained file can outlive its process. Adoption and readiness need the current pane's writer. */
   private async liveState(session: string, target: string, purpose: "identity" | "readiness", switchCommittedAt?: string): Promise<OmpSeatState | null> {
+    const observed = await this.observeLiveState(session, target, purpose, switchCommittedAt);
+    return observed === "unreadable" ? null : observed;
+  }
+
+  /** `liveState`, telling a writer that was looked for and isn't there (null) from evidence that couldn't be read
+   *  ("unreadable": the pane has no PID, or the process table or the pane can't be read). */
+  private async observeLiveState(session: string, target: string, purpose: "identity" | "readiness", switchCommittedAt?: string): Promise<OmpSeatState | null | "unreadable"> {
     const initial = this.launcher.readState(session);
     if (!initial?.ready || initial.exited) return null;
     try {
       const panePid = await this.tmux.getPanePid(target);
-      if (!panePid) return null;
+      if (!panePid) return "unreadable";
       const writer = ompProcessInPane(await this.listProcesses(), panePid, initial);
       const startedAt = Date.parse(writer?.startedAt ?? "");
       if (!writer || !(startedAt <= Date.parse(initial.updatedAt))) return null;
       // Even a newer sidecar with the same PID cannot make a process born after cutover the original writer.
       if (switchCommittedAt && !(startedAt <= Date.parse(switchCommittedAt))) return null;
-      if (await this.tmux.getPanePid(target) !== panePid) return null;
+      const stillPanePid = await this.tmux.getPanePid(target);
+      if (!stillPanePid) return "unreadable";
+      if (stillPanePid !== panePid) return null;
       if (purpose === "identity" && ompProcessInPane(await this.listProcesses(), panePid, initial)?.startedAt !== writer.startedAt) return null;
       const latest = this.launcher.readState(session);
       return latest?.ready && !latest.exited && latest.launchId === initial.launchId && latest.pid === initial.pid ? latest : null;
-    } catch { return null; }
+    } catch { return "unreadable"; }
   }
 
   /** Claim/reconcile, self-attach and the next readiness poll can recover an already running switched writer.
@@ -456,25 +466,35 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
     if (!binding.tmuxSession) return { ready: false, reason: "No tmux session bound" };
     if (!(await this.tmux.hasSession(binding.tmuxSession))) return { ready: false, reason: "tmux session not responsive" };
 
-    // The sidecar outlives the process that wrote it, so a ready record counts only while the pane's foreground is
-    // not back at a shell: an OMP that was killed leaves the pane there, with its last sidecar still saying ready.
+    // The sidecar outlives the process that wrote it, so a ready record counts only while its writer is alive in the
+    // bound pane. The foreground command alone cannot say: a shell-named `launch_wrapper` is the pane's foreground while
+    // it runs OMP. A shell-named pane with no verified writer is back at its shell: an OMP that was killed leaves the
+    // pane there, with its last sidecar still saying ready.
     const boundPane = binding.tmuxPane ?? this.boundPaneForSession?.(binding.tmuxSession);
     const target = boundPane ?? binding.tmuxSession;
-    const atShell = paneAtShell(await this.tmux.getPaneCommand(target));
-    const recovered = atShell ? null : await this.verifyAdoptedStorage(binding.tmuxSession, boundPane ?? undefined);
+    const shellNamed = paneAtShell(await this.tmux.getPaneCommand(target));
+    const recovered = await this.verifyAdoptedStorage(binding.tmuxSession, boundPane ?? undefined);
     const state = recovered ?? this.launcher.readState(binding.tmuxSession);
     if (state?.exited) {
       return { ready: false, reason: `omp exited (code ${state.exited.code ?? "unknown"})`, code: "runner_exited" };
     }
+    const observed = state?.ready ? recovered ?? await this.observeLiveState(binding.tmuxSession, target, "readiness") : null;
+    const current = observed === "unreadable" ? null : observed;
+    // A writer that couldn't be looked for says nothing about the pane: only a successful check that finds none is a shell.
+    const atShell = shellNamed && !current && observed !== "unreadable";
     if (!state?.ready) {
-      return atShell
+      // No record at all: nothing was started in this pane. A pending record is a launch OMP hasn't answered yet, and a
+      // shell-named wrapper may still be starting it. Only a pane observed holding nothing beyond what it held before this
+      // daemon's launch command is back at its shell. A pending launch this daemon didn't send (it restarted since), or a
+      // reading that failed, has no such observation.
+      const started = atShell && state?.launchId ? await this.launcher.startingPaneState(binding.tmuxSession, target, state.launchId) : undefined;
+      return atShell && (!state || started === "returned")
         ? { ready: false, reason: "omp is not running: the pane is at a shell", code: "runner_exited" }
         : { ready: false, reason: "omp has not reported ready yet", code: "awaiting_runtime" };
     }
     if (atShell) {
       return { ready: false, reason: "the seat sidecar says ready but the pane is back at a shell (the omp process is gone)", code: "runner_exited" };
     }
-    const current = recovered ?? await this.liveState(binding.tmuxSession, target, "readiness");
     if (!current) return { ready: false, code: "awaiting_runtime", reason: "the native OMP writer could not be verified in the bound pane" };
     if (current.auth === "missing") {
       // OMP is at its prompt, but it has no credentials for its model and would fail the first message.

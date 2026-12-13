@@ -869,11 +869,12 @@ function withHostTransitionsCommand<T>(item: T, qitemId: string, target: QueueHo
   const notes = item.notesSinceClaim;
   if (!notes || typeof notes !== "object" || !("transitionsCommand" in notes)) return item;
   const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
+  const localId = typeof item.qitemId === "string" ? item.qitemId : qitemId;
   const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
   return {
     ...item,
     notesSinceClaim: senderItemElsewhere ? rest : {
-      ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
+      ...notes, transitionsCommand: `rig queue transitions ${shellQuote(localId)}${hostFlag(target)} --full`,
     },
   } as T;
 }
