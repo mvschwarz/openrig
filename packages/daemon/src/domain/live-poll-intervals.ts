@@ -1,10 +1,13 @@
-import { statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { resolveSeatPollIntervalMs, SEAT_POLL_INTERVAL_KEY } from "./seat-activity-service.js";
 import { resolveIdentityPollIntervalMs, IDENTITY_POLL_INTERVAL_KEY } from "./seat-identity-reconciler.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 
 /** How often the daemon checks whether config.json changed, so a saved poll setting applies within about a second. */
 export const POLL_SETTINGS_CHECK_MS = 1000;
+/** Config files at or below this size also get a content check; larger files keep stat-based detection. */
+const CONTENT_CHECK_BYTES = 64 * 1024;
 
 interface Poller {
   runningIntervalMs(): number | null;
@@ -16,7 +19,8 @@ type ResolveInterval = (read: ReadSetting, warn: (message: string) => void) => n
 
 /**
  * Applies `daemon.seat_poll_interval_ms` and `daemon.identity_poll_interval_ms` to the running pollers without a daemon
- * restart. Once a second it checks config.json's size and modification time. When the file changed, it resolves both
+ * restart. Once a second it checks config.json's size and modification time, plus its content up to 64 KiB so equal-size
+ * edits within one timestamp tick are detected. Larger files keep stat-only detection. When the file changed, it resolves both
  * settings the way the daemon start does (environment > config.json > default; a value outside the range keeps the
  * default, with a warning) and moves each poller whose cadence differs. The environment can't change under a running
  * daemon, so a saved value it masks changes nothing. A read that fails (config.json malformed, unreadable, caught
@@ -41,7 +45,21 @@ export function followPollIntervals(opts: {
   const fileStamp = opts.fileStamp ?? (() => {
     try {
       const st = statSync(store.configPath);
-      return `${st.size}:${st.mtimeMs}`;
+      const stamp = `${st.size}:${st.mtimeMs}`;
+      if (st.size > CONTENT_CHECK_BYTES) return stamp;
+      const fd = openSync(store.configPath, "r");
+      try {
+        // One extra byte detects growth past the budget between stat and read, without reading the whole large file.
+        const content = Buffer.alloc(CONTENT_CHECK_BYTES + 1);
+        let size = 0;
+        while (size < content.length) {
+          const read = readSync(fd, content, size, content.length - size, null);
+          if (read === 0) break;
+          size += read;
+        }
+        if (size > CONTENT_CHECK_BYTES) return stamp;
+        return `${stamp}:${createHash("sha256").update(content.subarray(0, size)).digest("hex")}`;
+      } finally { closeSync(fd); }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
       throw err;
