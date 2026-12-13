@@ -132,6 +132,8 @@ export class StdioJsonRpcPeer extends JsonRpcPeer {
 
   constructor(private readonly child: ChildProcessWithoutNullStreams, record: PacketRecorder = () => {}) {
     super(child.stdout, child.stdin, record);
+    // EOF on stdout ends the RPC channel even if the agent process stays alive.
+    this.lines.once("close", () => this.close());
     this.exited = new Promise((resolve) => child.once("close", (code, signal) => {
       this.close();
       resolve({ code, signal });
