@@ -46,6 +46,7 @@ on:
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
       - packages/daemon/test/pi-runner-native-dispatch.test.ts
       - packages/daemon/test/windows-scoped-launch-cwd.test.ts
+      - packages/daemon/test/windows-in-memory-add-type-temp.test.ts
       - packages/daemon/src/windows-*.ts
       - packages/daemon/src/adapters/windows-*.ts
       - packages/daemon/src/domain/windows-*.ts
@@ -91,3 +92,5 @@ jobs:
           test/windows-scoped-launch-cwd.test.ts
           test/pi-runner-native-dispatch.test.ts
           test/omp-runner-native-dispatch.test.ts
+      - name: Test in-memory PowerShell compilation with a Unicode TEMP
+        run: npm run test -w packages/daemon -- test/windows-in-memory-add-type-temp.test.ts

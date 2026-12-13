@@ -169,6 +169,9 @@ sources or tests. It builds the daemon package for its imports and then runs the
 `npm run test -w packages/cli`. The same job runs three daemon test files with
 `npm run test -w packages/daemon`. They exercise the seat shell's working directory and
 Pi and OMP runner launch, resume and recovery with PowerShell, fixtures and loopback RPC.
+A separate step tests in-memory PowerShell compilation for job probes and Claude launch
+with a Unicode `TEMP` and a synthetic key file. These cases require a non-ANSI path
+with a usable short name.
 The job needs no desktop, psmux download, running daemon or team. Add new Windows test
 files to both the job's file list and its path filter.
 
