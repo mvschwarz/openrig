@@ -200,11 +200,65 @@ describe("a prompt alert whose seat's rig went away", () => {
     const { rig, name } = f.seat("todo-app");
     const [alert] = await f.raise(name);
     f.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?")
-      .run(JSON.stringify(alert.tags!.filter(t => !t.startsWith(PROMPT_RIG_TAG))), alert.qitemId);
+      .run(JSON.stringify(alert.tags!.filter(t => !t.startsWith("prompt-rig"))), alert.qitemId);
     await f.tick();
     const after = f.repo.getById(alert.qitemId)!;
-    expect(after.tags).toContain(`${PROMPT_RIG_TAG}${rig.id}`);
+    expect(after.tags!.filter(t => t.startsWith("prompt-rig"))).toEqual([`${PROMPT_RIG_TAG}${rig.id}`, "prompt-rig-name:todo-app"]);
     expect(after.state).not.toBe("done");
+  });
+
+  it("adds the rig's name to an alert that recorded only its id, once, and only for that rig", async () => {
+    const f = fixture();
+    const { name } = f.seat("todo-app", "my-terminal");
+    const [alert] = await f.raise(name);
+    f.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?")
+      .run(JSON.stringify(alert.tags!.filter(t => !t.startsWith("prompt-rig-name:"))), alert.qitemId);
+    await f.tick();
+    await f.tick();
+    expect(f.repo.getById(alert.qitemId)!.tags!.filter(t => t === "prompt-rig-name:todo-app")).toHaveLength(1);
+  });
+
+  it("keeps a running adopted seat's alerts through a forced archive, whichever address they name", async () => {
+    const f = fixture();
+    const { rig, node } = f.seat("todo-app", "my-terminal");
+    f.sessions.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "my-terminal", tmuxPane: "%1" });
+    const [logical, physical] = await f.raise("dev-review@todo-app", "my-terminal");
+    f.gone("dev-review@todo-app");
+    f.gone("my-terminal");
+    // A forced archive leaves the adopted session running: the seat can still clear its prompt.
+    f.rigs.archiveRig(rig.id);
+    await f.tick();
+    for (const alert of [logical, physical]) {
+      expect(f.repo.getById(alert.qitemId)!.state).not.toBe("done");
+      expect(f.notes(alert.qitemId).some(n => n.includes("rig was"))).toBe(false);
+    }
+  });
+
+  it("keeps an adopted session name's alert when a rig of the same name is created again before the tick", async () => {
+    const f = fixture();
+    const { rig, name } = f.seat("todo-app", "my-terminal");
+    const [alert] = await f.raise(name);
+    f.gone(name);
+    f.rigs.deleteRig(rig.id);
+    f.rigs.createRig("todo-app");
+    await f.tick();
+    expect(f.repo.getById(alert.qitemId)!.state).not.toBe("done");
+    expect(f.notes(alert.qitemId).some(n => n.includes("rig was deleted"))).toBe(false);
+    expect(alert.tags).toContain("prompt-rig-name:todo-app");
+  });
+
+  it("an adopted alert with no recorded name, whose rig went before the record, is retired as before: no name is invented", async () => {
+    const f = fixture();
+    const { rig, name } = f.seat("todo-app", "my-terminal");
+    const [alert] = await f.raise(name);
+    f.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?")
+      .run(JSON.stringify(alert.tags!.filter(t => !t.startsWith("prompt-rig-name:"))), alert.qitemId);
+    f.gone(name);
+    f.rigs.deleteRig(rig.id);
+    f.rigs.createRig("todo-app");
+    await f.tick();
+    expect(f.repo.getById(alert.qitemId)!.state).toBe("done");
+    expect(f.notes(alert.qitemId).at(-1)).toBe(RETIRED("my-terminal", "deleted"));
   });
 
   it("keeps an alert whose rig this daemon has no record of: unknown isn't deleted", async () => {

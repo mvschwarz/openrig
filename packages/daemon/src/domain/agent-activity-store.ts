@@ -546,15 +546,16 @@ export class AgentActivityStore {
     for (const { activity, generation, at } of hooks) {
       const state = hookEventState(activity.rawEvent, activity.rawSubtype, runtime, activity.communityRunner === true, activity.piRpc === true);
       // A Codex request confirmed only because its pane couldn't be read (subtype "unverified") still reads "blocked" to the
-      // ladder, which holds input on unknown; for credit, unknown counts as no wait, so it never opens one.
-      if (state === "needs_input" && permissionPromptHook(activity, runtime) === "prompt"
-        && !(activity.rawEvent === "PermissionPromptConfirmed" && activity.rawSubtype === "unverified")) {
+      // ladder, which holds input on unknown; for credit, unknown counts as no wait: it never opens one, and it ends one the
+      // pane had shown (the seen part is credited, the unknown part isn't). A later shown confirmation opens a new one.
+      const unverified = activity.rawEvent === "PermissionPromptConfirmed" && activity.rawSubtype === "unverified";
+      if (state === "needs_input" && permissionPromptHook(activity, runtime) === "prompt" && !unverified) {
         if (!open || open.generation !== generation) open = { at, generation };
         continue;
       }
       if (!open) continue;
       if (generation !== open.generation) { open = null; continue; }
-      if (activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
+      if (!unverified && activity.rawEvent !== "PermissionPromptCleared" && state !== "running" && state !== "idle") continue;
       if (at > sinceMs) waits.push({ startMs: open.at, endMs: at, endedAt: activity.eventAt! });
       open = null;
     }

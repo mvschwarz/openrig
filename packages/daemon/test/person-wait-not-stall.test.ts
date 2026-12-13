@@ -321,6 +321,52 @@ describe("only a wait the pane showed is credited, and the credit alone never se
     expect(changed).toHaveBeenCalledWith("session", true, "codex", verified);
   });
 
+  // The oracle and the store together, one Codex request through a run of pane reads a minute apart. The callback records what
+  // the daemon records (startup.ts): a confirmation keeps whether the prompt was seen. Only the time the pane showed the prompt
+  // is credited; the hold on input never lifts on an unreadable read.
+  async function paneReads(reads: Array<boolean | null>, { stopAfter = false } = {}) {
+    const f = seat("codex");
+    const base = f.now - 10 * MIN;
+    let nowMs = 0;
+    const at = () => new Date(base + nowMs).toISOString();
+    const recorded: string[] = [];
+    let read = 0;
+    const service = new SeatActivityService({ tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3,
+      now: () => new Date(base + nowMs), permissionPromptReader: async () => reads[read++] ?? null,
+      permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
+        const hookEvent = confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared";
+        const subtype = confirmed && !verified ? "unverified" : null;
+        recorded.push(subtype ? `${hookEvent}:${subtype}` : hookEvent);
+        const r = f.store.recordHookEvent({ sessionName, runtime, generation: f.generation, hookEvent, subtype, occurredAt: at() });
+        expect(r.ok, JSON.stringify(r)).toBe(true);
+      } });
+    service.declareRungInventory({ seatNodeId: "seat", sessionName: f.name }, CODEX_ACTIVITY_RUNG_INVENTORY);
+    service.reportEvidence({ seatNodeId: "seat", sessionName: f.name, rung: "lifecycle-hooks", sourceId: "codex:hooks",
+      seq: 1, observedAt: at(), permissionRequest: { id: "turn" } });
+    for (let i = 0; i < reads.length; i++) { nowMs = 3_000 + i * 60_000; await service.pollSeat(f.name); }
+    expect(read).toBe(reads.length);
+    if (stopAfter) {
+      nowMs += 60_000;
+      expect(f.store.recordHookEvent({ sessionName: f.name, runtime: "codex", generation: f.generation, hookEvent: "Stop", occurredAt: at() }).ok).toBe(true);
+    }
+    return { recorded, credited: f.waits(11)?.waitedMs ?? 0 };
+  }
+
+  it("unreadable, then shown, then answered: the wait is recorded from when the pane showed it, and that minute is credited", async () => {
+    expect(await paneReads([null, true, false])).toEqual({
+      recorded: ["PermissionPromptConfirmed:unverified", "PermissionPromptConfirmed", "PermissionPromptCleared"], credited: MIN });
+  });
+
+  it("shown, answered, then an unreadable read of the same request: only the shown minute is credited, not the unknown one after", async () => {
+    expect(await paneReads([true, false, null], { stopAfter: true })).toEqual({
+      recorded: ["PermissionPromptConfirmed", "PermissionPromptCleared", "PermissionPromptConfirmed:unverified"], credited: MIN });
+  });
+
+  it("shown, then unreadable while still held, then answered: the credit ends where the pane stopped showing it", async () => {
+    expect(await paneReads([true, null, false])).toEqual({
+      recorded: ["PermissionPromptConfirmed", "PermissionPromptConfirmed:unverified", "PermissionPromptCleared"], credited: MIN });
+  });
+
   it("marks a claim working only by the answered wait, and not one its own activity keeps working", () => {
     const now = new Date("2026-12-12T18:06:13.000Z");
     const claim = (minutesAgo: number) => new Date(now.getTime() - minutesAgo * MIN).toISOString();

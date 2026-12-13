@@ -1381,32 +1381,40 @@ function promptAlertDestination(tags: unknown): string | undefined {
 /** A prompt alert's record of its seat's rig, written when the alert is raised: an adopted session name doesn't say its
  *  rig, and a rig's sessions go with it when it's deleted. */
 export const PROMPT_RIG_TAG = "prompt-rig:";
+/** The name of that rig, recorded with it: after a deletion, an adopted session name is the only way left to tell whether a
+ *  rig of the same name came back. */
+export const PROMPT_RIG_NAME_TAG = "prompt-rig-name:";
 
-/** The prompt-rig tag for a seat on this host: the rig of its latest session of that name, else of the seat the address
- *  resolves to now (routed work names a seat by its member@rig address, whose adopted session may be named otherwise, such
- *  as `my-terminal`). None when neither resolves: unknown, never guessed. */
+/** The prompt-rig tags for a seat on this host (its rig's id and name): the rig of its latest session of that name, else of the
+ *  seat the address resolves to now (routed work names a seat by its member@rig address, whose adopted session may be named
+ *  otherwise, such as `my-terminal`). None when neither resolves: unknown, never guessed. */
 export function promptRigTags(db: Database.Database, dest: string): string[] {
-  const row = db.prepare(`SELECT n.rig_id AS rigId FROM sessions s JOIN nodes n ON n.id = s.node_id
-    WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(dest) as { rigId: string } | undefined;
-  let rigId = row?.rigId;
-  if (!rigId) {
+  let rig = db.prepare(`SELECT n.rig_id AS rigId, r.name AS rigName FROM sessions s JOIN nodes n ON n.id = s.node_id
+    JOIN rigs r ON r.id = n.rig_id WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(dest) as { rigId: string; rigName: string } | undefined;
+  if (!rig) {
     const seat = resolveCurrentSessionAddress(db, dest);
-    if (seat) rigId = (db.prepare("SELECT rig_id AS rigId FROM nodes WHERE id = ?").get(seat.nodeId) as { rigId: string } | undefined)?.rigId;
+    if (seat) rig = db.prepare(`SELECT n.rig_id AS rigId, r.name AS rigName FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      WHERE n.id = ?`).get(seat.nodeId) as { rigId: string; rigName: string } | undefined;
   }
-  return rigId ? [`${PROMPT_RIG_TAG}${rigId}`] : [];
+  return rig?.rigId ? [`${PROMPT_RIG_TAG}${rig.rigId}`, ...(rig.rigName ? [`${PROMPT_RIG_NAME_TAG}${rig.rigName}`] : [])] : [];
 }
 
 /** Why a prompt alert's seat is gone for good, or null while its prompt may still read clear. Gone: no session of that
- *  name is running or in a rig that isn't archived, no rig of the address's name is live (one re-created, restored or
- *  left by a rolled-back removal keeps the alert), and there's a positive record of the seat's rig going: the rig the
- *  alert recorded when raised (PROMPT_RIG_TAG) is deleted or archived, or, for an alert raised before that record, a rig
- *  of the address's name is there, archived. A rig this daemon has no record of is unknown, not deleted. The ladder reads
- *  this at the moment it decides, never from an earlier snapshot. */
+ *  name, and no session of the seat that member@rig address names (an adopted session named otherwise), is running or in a
+ *  rig that isn't archived; no rig of the seat's rig name is live (one re-created, restored or left by a rolled-back removal
+ *  keeps the alert; the name is the address's, else the one the alert recorded, PROMPT_RIG_NAME_TAG); and there's a positive
+ *  record of the seat's rig going: the rig the alert recorded when raised (PROMPT_RIG_TAG) is deleted or archived, or, for an
+ *  alert raised before that record, a rig of the address's name is there, archived. A rig this daemon has no record of is
+ *  unknown, not deleted. The ladder reads this at the moment it decides, never from an earlier snapshot. */
 export function promptSeatRemoval(db: Database.Database, dest: string, tags: readonly string[]): "rig deleted" | "rig archived" | null {
   if (db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
     WHERE s.session_name = ? AND (r.archived_at IS NULL OR s.status = 'running') LIMIT 1`).get(dest)) return null;
   const at = dest.lastIndexOf("@");
-  const named = at > 0 ? db.prepare("SELECT archived_at FROM rigs WHERE name = ?").all(dest.slice(at + 1)) as Array<{ archived_at: string | null }> : [];
+  // The same seat by its member@rig address: a forced archive leaves an adopted session running, and it can still clear its prompt.
+  if (at > 0 && db.prepare(`SELECT 1 FROM nodes n JOIN rigs r ON r.id = n.rig_id JOIN sessions s ON s.node_id = n.id
+    WHERE replace(n.logical_id, '.', '-') || '@' || r.name = ? AND (r.archived_at IS NULL OR s.status = 'running') LIMIT 1`).get(dest)) return null;
+  const rigName = at > 0 ? dest.slice(at + 1) : tags.find(t => t.startsWith(PROMPT_RIG_NAME_TAG))?.slice(PROMPT_RIG_NAME_TAG.length);
+  const named = rigName ? db.prepare("SELECT archived_at FROM rigs WHERE name = ?").all(rigName) as Array<{ archived_at: string | null }> : [];
   if (named.some(rig => !rig.archived_at)) return null;
   const rigId = tags.find(t => t.startsWith(PROMPT_RIG_TAG))?.slice(PROMPT_RIG_TAG.length);
   if (rigId) {
@@ -1868,14 +1876,17 @@ async function advancePromptRefusals(
     if (!dest) continue;
     // Incomplete membership is not evidence that an episode ended.
     if (unreadableDestinations.has(dest)) continue;
-    // An alert raised before it carried its seat's rig gets that record while the seat is still here to read it.
+    // An alert raised before it carried its seat's rig (or that rig's name) gets that record while the seat is still here to
+    // read it. A name is added only for the rig the alert already recorded.
     let alertTags: string[] = aggregate.tags;
-    if (!alertTags.some(t => t.startsWith(PROMPT_RIG_TAG))) {
+    if (!alertTags.some(t => t.startsWith(PROMPT_RIG_TAG)) || !alertTags.some(t => t.startsWith(PROMPT_RIG_NAME_TAG))) {
       try {
         const rigTags = promptRigTags(deps.db, dest);
-        if (rigTags.length) {
-          deps.db.prepare("UPDATE queue_items SET tags=? WHERE qitem_id=?").run(JSON.stringify([...alertTags, ...rigTags]), qitem_id);
-          alertTags = [...alertTags, ...rigTags];
+        const recorded = alertTags.find(t => t.startsWith(PROMPT_RIG_TAG));
+        const added = (!recorded || rigTags.includes(recorded) ? rigTags : []).filter(t => !alertTags.includes(t));
+        if (added.length) {
+          deps.db.prepare("UPDATE queue_items SET tags=? WHERE qitem_id=?").run(JSON.stringify([...alertTags, ...added]), qitem_id);
+          alertTags = [...alertTags, ...added];
         }
       } catch (err) {
         (deps.log ?? console.error)(`[wake-ladder] prompt alert ${qitem_id}: its seat's rig not recorded: ${err instanceof Error ? err.message : String(err)}`);
