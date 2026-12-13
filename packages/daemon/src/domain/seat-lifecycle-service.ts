@@ -1843,7 +1843,7 @@ export class SeatLifecycleService {
       try {
         cancellationObserved = !!this.db.prepare(
           "SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1"
-        ).get(node.id, afterSignIn.eventSeq);
+        ).get(node.id, pending.signinContinuation?.cancellationAfterSeq ?? pending.eventSeq);
       } catch (error) {
         // Unreadable is not a clear. Keep delivering under the idle/empty-box checks, and retain a clear once seen.
         console.warn(`[startup] Could not read startup cancellation for ${session.session_name}; no cancellation confirmed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1939,11 +1939,14 @@ export class SeatLifecycleService {
     if (session?.id !== expected.sessionId || !["failed", "attention_required"].includes(session.startup_status ?? "")) return;
     const row = this.db.prepare("SELECT seq,payload FROM events WHERE node_id=? AND type IN ('node.startup_pending','node.startup_ready','node.startup_failed') ORDER BY seq DESC LIMIT 1").get(nodeId) as { seq: number; payload: string } | undefined;
     if (row?.seq !== expected.eventSeq) return;
-    if (this.db.prepare("SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1").get(nodeId, expected.eventSeq)) return;
     const event = JSON.parse(row.payload);
     if (event.type !== "node.startup_failed" || event.sessionId !== expected.sessionId || !event.freshContextPending) return;
+    // The newest event guards freshness; cancellation still starts at the original sign-in failure.
+    const cancellationAfterSeq = event.signinContinuation?.cancellationAfterSeq ?? row.seq;
+    if (this.db.prepare("SELECT 1 FROM events WHERE node_id=? AND type='seat.attention_cleared' AND seq>? LIMIT 1").get(nodeId, cancellationAfterSeq)) return;
     const error = `Automatic startup delivery is waiting: ${reason} The startup context is still owed. Inspect the terminal; when it is ready and its input box is empty, run:\nrig seat continue ${shellQuote(session.session_name)}\nIf you already supplied the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(session.session_name)} --reason "startup context supplied by hand".`;
-    if (event.error !== error) this.eventBus.emit({ ...event, error });
+    if (event.error !== error) this.eventBus.emit({ ...event, error,
+      ...(event.signinContinuation ? { signinContinuation: { ...event.signinContinuation, cancellationAfterSeq } } : {}) });
   }
 
   /**

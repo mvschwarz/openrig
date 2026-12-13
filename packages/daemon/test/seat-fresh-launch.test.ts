@@ -16,7 +16,7 @@ import { ContextMonitor } from "../src/domain/context-monitor.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { SeatAttentionReconciler } from "../src/domain/seat-attention-reconciler.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
-import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
+import { StartupOrchestrator, readPendingStartupContext } from "../src/domain/startup-orchestrator.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { refreshRigClaudeManagedBlockFile } from "../src/domain/claude-managed-block-source.js";
@@ -843,6 +843,86 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       expect(status(seat.session.id)).toBe("ready");
       await monitor.pollOnce();
       expect(pasted).toHaveLength(1);
+    });
+
+    it("r4 remembers a clear across a replacement failure when both cancellation reads were unavailable", async () => {
+      const seat = await refusedFirstTurn();
+      const activity = new AgentActivityStore({ db, eventBus });
+      expect(activity.recordHookEvent({ sessionName: seat.sessionName, runtime: "claude-code", hookEvent: "PermissionRequest",
+        generation: sessionRegistry.currentOccupantTenure(seat.node.id)!.generationUuid,
+        occurredAt: new Date(Date.now() - 120_000).toISOString() }).ok).toBe(true);
+      const reconciler = new SeatAttentionReconciler({ sessionRegistry, eventBus, agentActivityStore: activity });
+      const prepare = db.prepare.bind(db);
+      let unavailable = false, failedReads = 0;
+      const fault = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("type='seat.attention_cleared' AND seq>?")) {
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...args: unknown[]) => {
+            if (unavailable) { failedReads++; throw new Error("fixture cancellation read unavailable"); }
+            return get(...args);
+          });
+        }
+        return statement;
+      }) as any);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text); return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        const result = await project(...args);
+        expect(await reconciler.clearAttention(seat.sessionName, { reason: "I supplied the startup context by hand" })).toMatchObject({ ok: true });
+        unavailable = true;
+        vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: false, detail: "person's draft" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(failedReads).toBe(2);
+      expect(pasted).toEqual([]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      fault.mockRestore();
+      adapter.project = project;
+      vi.mocked(startupTransport.claudeComposerEmpty).mockResolvedValue({ empty: true, detail: "empty" });
+      await monitor.pollOnce();
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+    });
+
+    it.each(["readiness", "projection automatic", "projection manual"])("r4 keeps unsent startup and recap after %s fails before input", async kind => {
+      const seat = await refusedFirstTurn(false, true);
+      const original = readPendingStartupContext(db, seat.node.id, seat.session.id)!;
+      const pasted: string[] = [];
+      vi.mocked(tmux.sendText).mockImplementation(async (_target, text, _beforeInput, options) => {
+        await options?.beforePaste?.(livePanes.get(seat.sessionName)!);
+        pasted.push(text); return { ok: true };
+      });
+      const project = adapter.project;
+      adapter.project = async (...args) => {
+        if (kind.startsWith("projection")) throw new Error("fixture: required projection file temporarily unreadable");
+        const result = await project(...args);
+        adapter.checkReady = async () => ({ ready: false, code: "login_required", reason: "Login expired again" });
+        return result;
+      };
+      await monitor.pollOnce();
+      expect(pasted).toEqual([]);
+      expect(status(seat.session.id)).toBe("attention_required");
+      expect(readPendingStartupContext(db, seat.node.id, seat.session.id)).toMatchObject({
+        mode: "fresh", signinContinuation: original.signinContinuation,
+        predecessorRecap: { nativeId: "claude-before", runtime: "claude-code", why: "requested" },
+      });
+      adapter.project = project;
+      adapter.checkReady = async () => ({ ready: true });
+      if (kind === "projection manual") expect(await service.continueStartup(seat.sessionName)).toMatchObject({ ok: true });
+      else await monitor.pollOnce();
+      expect(status(seat.session.id), error(seat.node.id)).toBe("ready");
+      expect(pasted).toHaveLength(2);
+      expect(pasted[0]).toBe("Read the startup instructions");
+      expect(pasted[1]).toContain("assistant: a missing import in the router");
+      await monitor.pollOnce();
+      expect(pasted).toHaveLength(2);
     });
 
     it.each(["paste", "failure writer"])("r3 a cancellation-read error at the %s delivers or remains recoverable", async when => {

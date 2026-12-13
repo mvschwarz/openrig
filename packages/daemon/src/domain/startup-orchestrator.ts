@@ -77,7 +77,11 @@ export function startupProofHeldBackWarning(reason: string | undefined): string 
 type PendingForkContext = { parentToken: string; isRestore: boolean };
 /** An earlier session's recap a fresh start selected and held, never typed, because its turn was refused first. */
 export type HeldPredecessorRecap = { nativeId: string; runtime: "claude-code" | "codex"; why: "fallback" | "requested" };
-export type SigninContinuation = { generationUuid: string; bindingId: string; tmuxSession: string; tmuxPane: string };
+export type SigninContinuation = {
+  generationUuid: string; bindingId: string; tmuxSession: string; tmuxPane: string;
+  /** The original failure's boundary, retained when a retry writes a newer failure. */
+  cancellationAfterSeq?: number;
+};
 export type PendingStartupContext = { eventSeq: number; signinContinuation?: SigninContinuation } & (
   | { mode: "fresh"; guidanceLaunchInstructions?: true; predecessorRecap?: HeldPredecessorRecap }
   | ({ mode: "fork" } & PendingForkContext)
@@ -94,7 +98,9 @@ export function readPendingStartupContext(db: Database.Database, nodeId: string,
     const held = event.heldRecap as Partial<HeldPredecessorRecap> | undefined;
     const recap = typeof held?.nativeId === "string" && held.nativeId.trim() && (held.runtime === "claude-code" || held.runtime === "codex")
       && (held.why === "fallback" || held.why === "requested") ? { nativeId: held.nativeId, runtime: held.runtime, why: held.why } : undefined;
-    return { eventSeq: row.seq, mode: "fresh", ...(event.signinContinuation ? { signinContinuation: event.signinContinuation } : {}), ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
+    const signinContinuation = event.signinContinuation
+      ? { ...event.signinContinuation, cancellationAfterSeq: event.signinContinuation.cancellationAfterSeq ?? row.seq } : undefined;
+    return { eventSeq: row.seq, mode: "fresh", ...(signinContinuation ? { signinContinuation } : {}), ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
       ...(recap ? { predecessorRecap: recap } : {}) };
   }
   const fork = event.forkContextPending;
@@ -1532,6 +1538,15 @@ export class StartupOrchestrator {
       // Observation failure must never skip the recoverable status/event write below.
       cancellationReadError = `Could not read startup cancellation; no cancellation confirmed: ${error instanceof Error ? error.message : String(error)}`;
     }
+    // Preparation can fail before the first send is attempted. The original context and recap are still owed.
+    // sendOrder advances before sending, so an attempted or uncertain paste cannot enter this path.
+    const unsentAutomatic = !!input.automaticContinuation && (input.sendOrder ?? 0) === 0
+      && !input.firstInputPassed && !input.inputDeliveryFailure;
+    if (unsentAutomatic) {
+      status = "attention_required";
+      pendingContext = true;
+      hasPendingWork = true;
+    }
     if (input.continuationDeferred) {
       status = "attention_required";
       // A refused paste cannot make earlier accepted instructions replayable. Before the first paste, the whole
@@ -1571,17 +1586,17 @@ export class StartupOrchestrator {
       : undefined;
     // Freeze the original launch's binding, rather than borrowing a later occupant's identity when sign-in finishes.
     const signinContinuation = automaticCancelled ? undefined
-      : input.continuationDeferred && pendingContext === true ? input.automaticContinuation?.original
+      : (input.continuationDeferred || unsentAutomatic) && pendingContext === true ? input.automaticContinuation?.original
       : pendingContext === true && readinessCode === "login_required" && (input.sendOrder ?? 0) <= 1
       && input.adapter.runtime === "claude-code" && !input.isRestore && !input.resumeToken && !input.forkSource
       && !("oneShotSent" in input && input.oneShotSent) && !("refusedWithStagedInput" in input && input.refusedWithStagedInput)
       && input.binding.launchGeneration && input.binding.tmuxSession && input.binding.tmuxPane
-      ? { generationUuid: input.binding.launchGeneration, bindingId: input.binding.id,
+      ? input.automaticContinuation?.original ?? { generationUuid: input.binding.launchGeneration, bindingId: input.binding.id,
           tmuxSession: input.binding.tmuxSession, tmuxPane: input.binding.tmuxPane } : undefined;
     if (signinContinuation) errors.push(`After sign-in, OpenRig will retry this startup automatically when the same seat is idle and its input box is empty. If you supply the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(signinContinuation.tmuxSession)} --reason "startup context supplied by hand".`);
-    // A first-paste deferral returns before sendPredecessorRecap can retain its source. Nothing has been delivered,
-    // so keep it with the pending context; later-paste failures still cannot replay instructions or a consumed recap.
-    const heldRecap = input.heldRecap ?? (input.continuationDeferred && pendingContext === true && input.predecessorRecap
+    // Preparation failure or a first-paste deferral returns before sendPredecessorRecap can retain its source.
+    // Keep the unsent recap; later-paste failures still cannot replay instructions or a consumed recap.
+    const heldRecap = input.heldRecap ?? ((input.continuationDeferred || unsentAutomatic) && pendingContext === true && input.predecessorRecap
       ? { ...input.predecessorRecap, why: input.predecessorRecap.why ?? "requested" } : undefined);
     this.sessionRegistry.updateStartupStatus(input.sessionId, status);
     this.eventBus.emit({
