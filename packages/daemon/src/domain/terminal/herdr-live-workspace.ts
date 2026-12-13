@@ -42,10 +42,10 @@ export function fixedSizeWorkspaceNote(id: string, closeCommand: string): string
 }
 
 /** One tmux client: the attach commands it can be (compared, never executed), and whether it is a writable client that ignores its size. */
-interface Client { commands: string[]; fixedSize: boolean }
+export interface Client { commands: string[]; fixedSize: boolean }
 
 /** The daemon tmux server's clients by pid. Null when tmux or its client list can't be read. */
-async function readClients({ exec, serverArgs }: LiveWorkspaceReaders): Promise<Map<string, Client> | null> {
+export async function readClients({ exec, serverArgs }: Pick<LiveWorkspaceReaders, "exec" | "serverArgs">): Promise<Map<string, Client> | null> {
   try {
     const tmux = (await exec("/bin/sh", ["-c", "command -v tmux"])).trim();
     if (!path.isAbsolute(tmux)) return null;
