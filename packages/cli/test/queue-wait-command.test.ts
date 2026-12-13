@@ -11,6 +11,7 @@ import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { queueRoutes } from "../../daemon/src/routes/queue.js";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => ({
   ...await vi.importActual("../src/daemon-lifecycle.js"),
@@ -40,6 +41,8 @@ afterAll(async () => {
   await new Promise<void>((resolve) => { server.close(() => resolve()); });
 });
 beforeEach(() => {
+  // Windows can assign this fixture a dynamic port below 32768.
+  allowFetchTarget(url);
   db = new Database(":memory:");
   migrate(db, ALL_MIGRATIONS);
   bus = new EventBus(db);
