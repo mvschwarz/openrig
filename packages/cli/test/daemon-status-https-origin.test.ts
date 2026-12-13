@@ -77,7 +77,7 @@ describe("an https OPENRIG_URL through status", () => {
     expect(lines[1]).toMatch(/^  Fix: the pass in OPENRIG_HEADERS_FILE has likely expired/);
   });
 
-  // A real sign-in door refuses an expired pass with 401, not a redirect. The daemon doesn't refuse /healthz
+  // A sign-in door refuses an invalid pass with 401, not a redirect. The daemon doesn't refuse /healthz
   // itself, so the daemon behind the door wasn't checked: unverified, by whom when the door marks it, and no restart advice.
   it("the entrance's 401 leaves the daemon unverified, naming the door when it marks its refusal and both when it doesn't", async () => {
     fs.writeFileSync(file, "Openrig-Door-Pass: p\n", { mode: 0o600 });
@@ -101,6 +101,38 @@ describe("an https OPENRIG_URL through status", () => {
   it("with no headers file a 401 is unchanged: the daemon reads unhealthy as before", async () => {
     vi.stubEnv("OPENRIG_URL", "https://me.example.ts.net:8443");
     expect(await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 401, frontDoor: true })))).toMatchObject({ state: "running", healthy: false });
+  });
+
+
+  it("the door's unmarked expired-pass 403 is unverified, with renewal rather than restart advice", async () => {
+    fs.writeFileSync(file, "Openrig-Door-Pass: p\n", { mode: 0o600 });
+    vi.stubEnv("OPENRIG_URL", "https://me.example.ts.net:8443");
+    vi.stubEnv("OPENRIG_HEADERS_FILE", file);
+    const deps = statusDeps(async () => ({ ok: false, status: 403, json: async () => ({ ok: false, why: "Sign in to this machine first." }) }));
+    const status = await getDaemonStatus(deps);
+    expect(status).toMatchObject({ state: "unverified", entranceRefusal: expect.stringMatching(/HTTP 403.*OPENRIG_HEADERS_FILE.*expired.*renew/i) });
+    expect(status).not.toHaveProperty("healthy");
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => { lines.push(line); });
+    try { await daemonCommand(deps).parseAsync(["status"], { from: "user" }); }
+    finally { vi.restoreAllMocks(); }
+    expect(lines[0]).toContain("UNVERIFIED");
+    expect(lines.join("\n")).toContain("Fix: renew the pass in OPENRIG_HEADERS_FILE");
+    expect(lines.join("\n")).not.toMatch(/restart|UNHEALTHY/i);
+  });
+
+  it("other 403 bodies (even marked), unreadable JSON and no headers retain the old status meaning", async () => {
+    fs.writeFileSync(file, "Openrig-Door-Pass: p\n", { mode: 0o600 });
+    vi.stubEnv("OPENRIG_URL", "https://me.example.ts.net:8443");
+    vi.stubEnv("OPENRIG_HEADERS_FILE", file);
+    for (const body of [{ error: "forbidden" }, { ok: true, why: "Sign in to this machine first." }, null]) {
+      const status = await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 403, frontDoor: true, json: async () => body })));
+      expect(status).toMatchObject({ state: "running", healthy: false });
+      expect(status).not.toHaveProperty("entranceRefusal");
+    }
+    expect(await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 403, json: async () => { throw new SyntaxError("bad JSON"); } })))).toMatchObject({ state: "running", healthy: false });
+    vi.stubEnv("OPENRIG_HEADERS_FILE", undefined);
+    expect(await getDaemonStatus(statusDeps(async () => ({ ok: false, status: 403, json: async () => ({ ok: false, why: "Sign in to this machine first." }) })))).toMatchObject({ state: "running", healthy: false });
   });
 
   it("plain http keeps today's host-and-port rebuild, with no origin and no headers", async () => {
