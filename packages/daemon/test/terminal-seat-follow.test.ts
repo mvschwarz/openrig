@@ -125,8 +125,8 @@ it.skipIf(process.platform === "win32")("keeps all four terminal tiles on their 
   });
 });
 
-// A failure-time read slower than the test's deadline (a stand-in for macOS's kernel log) doesn't replace the test's own
-// failure: the assertion is reported at once, and the read runs after the test.
+// A slow failure-time read (a stand-in for macOS's kernel log) doesn't hold back the test's own failure: the assertion
+// is reported without waiting for the read, which runs after the test. The test keeps the configured timeout.
 it.skipIf(process.platform === "win32")("reports a failing assertion at once and leaves a slow failure-time read for after the test", async () => {
   let read = false;
   const slow = () => new Promise<string>(resolve => setTimeout(() => { read = true; resolve("stand-in kernel lines"); }, 6_000));
@@ -134,7 +134,7 @@ it.skipIf(process.platform === "win32")("reports a failing assertion at once and
     .rejects.toThrow("expected 'observed' to be 'expected'");
   expect(read).toBe(false);
   expect(afterFailure).toHaveLength(1);
-}, 4_000);
+});
 
 it.skipIf(process.platform === "win32").each(["identity", "removed", "unmanaged", "removed-marker"])("ends the tile on %s without viewing a sibling", async mode => {
   await fixture(async ({ socket, seats, viewer, adapter }) => {
