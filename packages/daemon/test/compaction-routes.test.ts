@@ -442,6 +442,30 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect(sentTexts).toHaveLength(0);
   });
 
+  it("state asked by a seat's address shows the delay kept under its physical session name (#4839)", async () => {
+    // The context monitor polls by the physical session name; `rig compact <seat> --state` asks by the address.
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const s = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(s.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const messageAt = Date.now();
+    const { app, sentTexts, enforcer } = buildApp({ policy: { ...POLICY, liveConversationMaxDelayMinutes: 10 },
+      lastConversationMessageAt: () => ({ at: messageAt, sender: "alice@external", route: "written_send" }) });
+    expect(await enforcer.maybeAutoCompact({ sessionName: "phys-dev-tmux", runtime: "claude-code", usedPercentage: 90 }))
+      .toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    const body = await (await app.request("/api/compaction/state?session=dev-impl@my-rig")).json();
+    expect(body.session).toBe("dev-impl@my-rig");
+    expect(body.liveConversationDelay).toMatchObject({ reason: "live_conversation_delayed", occupantGeneration: "fixture-generation" });
+    expect(sentTexts).toHaveLength(0);
+    // After a daemon restart, before any poll: the first look by the address picks up the physical name's record.
+    const restarted = buildApp({ policy: { ...POLICY, liveConversationMaxDelayMinutes: 10 },
+      lastConversationMessageAt: () => ({ at: messageAt, sender: "alice@external", route: "written_send" }) });
+    const after = await (await restarted.app.request("/api/compaction/state?session=dev-impl@my-rig")).json();
+    expect(after.liveConversationDelay).toMatchObject({ reason: "live_conversation_delayed",
+      dueSince: body.liveConversationDelay.dueSince, deadlineAt: body.liveConversationDelay.deadlineAt });
+  });
+
   it("cancel disarms a waiting attempt; state reads do not submit compact", async () => {
     seed();
     const { app, sentTexts, enforcer } = buildApp({ completeMap: false });
