@@ -40,6 +40,7 @@ on:
       - packages/daemon/src/adapters/pi-runner-protocol.ts
       - packages/daemon/src/adapters/pi-runtime-adapter.ts
       - packages/daemon/src/adapters/pi-runtime-recovery.ts
+      - packages/daemon/src/adapters/omp-resume.ts
       - packages/daemon/src/adapters/omp-runtime-adapter.ts
       - packages/daemon/src/domain/seat-launch-environment.ts
       - packages/daemon/test/omp-runner-native-dispatch.test.ts
