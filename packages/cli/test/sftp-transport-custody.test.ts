@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import os from "node:os";
+import { sftpTempRoot } from "./helpers/sftp-temp.js";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
@@ -9,7 +9,7 @@ import { SftpClient } from "../src/lib/sftp-protocol.js";
 const server = process.env.OPENRIG_TEST_SFTP_SERVER ?? (process.platform === "win32"
   ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/OpenSSH/sftp-server.exe") : "/usr/lib/openssh/sftp-server");
 it.skipIf(!fs.existsSync(server)).each(["upload", "download"] as const)("real SFTP %s traverses the default transport pipe implementation", async direction => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-sftp-job-wire-"));
+  const root = fs.mkdtempSync(path.join(sftpTempRoot, "openrig-sftp-job-wire-"));
   const source = path.join(root, "source"), destination = path.join(root, "destination"), bytes = Buffer.from([0, 255, 128, 1, 10, 0]);
   const local = (file: string) => ({ kind: "local" as const, path: file });
   const remote = (file: string) => ({ kind: "remote" as const, path: process.platform === "win32" ? "/" + file.replaceAll("\\", "/") : file,
@@ -27,7 +27,7 @@ it.skipIf(!fs.existsSync(server)).each(["upload", "download"] as const)("real SF
 });
 
 it.runIf(process.platform === "win32").each([0, 7, "timeout"] as const)("SFTP native transport retains descendants through %s", async mode => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-sftp-custody-"));
+  const root = fs.mkdtempSync(path.join(sftpTempRoot, "openrig-sftp-custody-"));
   const receiver = path.join(root, "receiver.cjs"), receipt = path.join(root, "child.pid");
   const childCode = `require('fs').writeFileSync(${JSON.stringify(receipt)},String(process.pid));setInterval(()=>{},1000);`;
   fs.writeFileSync(receiver, `const fs=require('fs');require('child_process').spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{detached:true,windowsHide:true,stdio:'ignore'}).unref();const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(receipt)})){clearInterval(timer);${mode === "timeout" ? "setInterval(()=>{},1000);" : `console.error('owned SFTP exit');process.exit(${mode});`}}},10);`);
@@ -68,7 +68,7 @@ it("SFTP transport preserves binary stdin/stdout and native argv without a shell
 
 it.runIf(process.platform === "win32")("classifies native missing SSH before Job creation as ssh-missing", async () => {
   const result = await runNativeSftpCopy({ src: { kind: "remote", path: "/owned", host: { id: "owned", target: "owned", transport: "ssh" } },
-    dst: { kind: "local", path: path.join(os.tmpdir(), "unused-sftp-destination") }, dryRun: true },
+    dst: { kind: "local", path: path.join(sftpTempRoot, "unused-sftp-destination") }, dryRun: true },
   () => spawnSftpTransport("openrig-absent-ssh-" + randomUUID(), []));
   expect(result).toMatchObject({ ok: false, failedStep: "ssh-missing" });
 });

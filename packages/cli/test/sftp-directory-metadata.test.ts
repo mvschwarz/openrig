@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, rmdir, utimes, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { sftpTempRoot } from "./helpers/sftp-temp.js";
 import path from "node:path";
 import { runNativeSftpCopy } from "../src/lib/native-sftp-copy.js";
 import { SftpClient } from "../src/lib/sftp-protocol.js";
@@ -10,13 +10,13 @@ import { SftpClient } from "../src/lib/sftp-protocol.js";
 const server=process.env.OPENRIG_TEST_SFTP_SERVER??(process.platform==="win32"?path.join(process.env.SystemRoot??"C:/Windows","System32/OpenSSH/sftp-server.exe"):"/usr/lib/openssh/sftp-server");
 const remote=(file:string)=>process.platform==="win32"?"/"+file.replaceAll("\\","/"):file;
 async function cleanup(root:string){
-  const canonical=await realpath(root),temporary=await realpath(os.tmpdir());
+  const canonical=await realpath(root),temporary=await realpath(sftpTempRoot);
   if(path.dirname(canonical)!==temporary||!path.basename(canonical).startsWith("openrig-dir-"))throw new Error("Unexpected directory-metadata fixture root");
   await rm(canonical,{recursive:true,force:true});
 }
 
 it.skipIf(!existsSync(server)).each([false, true])("qualifies actual receiver names before publication (normalization collision=%s)", async collision => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "openrig-dir-names-"));
+  const root = await mkdtemp(path.join(sftpTempRoot, "openrig-dir-names-"));
   const source = path.join(root, "source"), destination = path.join(root, "destination");
   const names = ["\u00e9.txt", "e\u0301.txt"];
   const original = SftpClient.prototype.lstat;
@@ -67,7 +67,7 @@ it.skipIf(!existsSync(server)).each([false, true])("qualifies actual receiver na
 });
 
 it.skipIf(!existsSync(server)).each(["time-noop","type-change"])("refuses unqualified directory finalization before replacing the original file (%s)",async mode=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),"openrig-dir-metadata-")),source=path.join(root,"source"),destination=path.join(root,"destination");
+  const root=await mkdtemp(path.join(sftpTempRoot,"openrig-dir-metadata-")),source=path.join(root,"source"),destination=path.join(root,"destination");
   const original=SftpClient.prototype.setTimes;
   const spy=vi.spyOn(SftpClient.prototype,"setTimes").mockImplementation(async function(file,attrs){
     if(mode==="time-noop")return;
@@ -85,7 +85,7 @@ it.skipIf(!existsSync(server)).each(["time-noop","type-change"])("refuses unqual
 });
 
 it.skipIf(process.platform==="win32"||!existsSync(server))("rejects a POSIX directory mode setter that only installs timestamps",async()=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),"openrig-dir-mode-")),source=path.join(root,"source"),destination=path.join(root,"destination");
+  const root=await mkdtemp(path.join(sftpTempRoot,"openrig-dir-mode-")),source=path.join(root,"source"),destination=path.join(root,"destination");
   const original=SftpClient.prototype.setTimes;
   const spy=vi.spyOn(SftpClient.prototype,"setTimes").mockImplementation(async function(file,attrs){await original.call(this,file,{atime:attrs.atime,mtime:attrs.mtime});});
   try{
@@ -96,7 +96,7 @@ it.skipIf(process.platform==="win32"||!existsSync(server))("rejects a POSIX dire
 });
 
 it.skipIf(process.platform==="win32"||!existsSync(server)).each([false,true])("restores or reports unconfirmed permissions after a failed initial access change (restore ignored=%s)",async ignored=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),"openrig-dir-borrow-")),source=path.join(root,"source"),destination=path.join(root,"destination");
+  const root=await mkdtemp(path.join(sftpTempRoot,"openrig-dir-borrow-")),source=path.join(root,"source"),destination=path.join(root,"destination");
   const original=SftpClient.prototype.setTimes;
   const spy=vi.spyOn(SftpClient.prototype,"setTimes").mockImplementation(async function(file,attrs){
     const mode=(attrs.mode??0)&0o7777;

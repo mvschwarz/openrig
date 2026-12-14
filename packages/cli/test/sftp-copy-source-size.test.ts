@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { sftpTempRoot } from "./helpers/sftp-temp.js";
 import path from "node:path";
 import { SftpClient } from "../src/lib/sftp-protocol.js";
 import { runNativeSftpCopy } from "../src/lib/native-sftp-copy.js";
@@ -12,7 +12,7 @@ const server = process.env.OPENRIG_TEST_SFTP_SERVER ?? (process.platform === "wi
 const remotePath = (file: string) => process.platform === "win32" ? "/" + file.replaceAll("\\", "/") : file;
 
 it.skipIf(!existsSync(server))("counts actual binary bytes when the remote omits optional source size", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-no-size-"));
+  const root = await mkdtemp(path.join(sftpTempRoot, "openrig-sftp-no-size-"));
   const source = path.join(root, "source"), destination = path.join(root, "destination"), bytes = Buffer.from([0, 1, 255, 128, 10, 0]);
   const lstat = SftpClient.prototype.lstat;
   const spy = vi.spyOn(SftpClient.prototype, "lstat").mockImplementation(async function (file) {
@@ -30,7 +30,7 @@ it.skipIf(!existsSync(server))("counts actual binary bytes when the remote omits
 it.skipIf(!existsSync(server)).each([
   ["upload", "short"], ["upload", "long"], ["download", "short"], ["download", "long"],
 ] as const)("rejects changed source size (%s, %s) before publishing the real SFTP stage", async (direction, change) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-source-size-"));
+  const root = await mkdtemp(path.join(sftpTempRoot, "openrig-sftp-source-size-"));
   const source = path.join(root, "source"), destination = path.join(root, "destination");
   let changed = false;
   const mutate = async () => { if (!changed) { changed = true; await writeFile(source, change === "short" ? "few" : "more bytes than the captured source size".repeat(4)); } };

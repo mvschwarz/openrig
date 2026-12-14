@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { chmod, link, lstat, lutimes, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
-import os from "node:os";
+import { sftpTempRoot } from "./helpers/sftp-temp.js";
 import { fileURLToPath } from "node:url";
 import { runNativeSftpCopy } from "../src/lib/native-sftp-copy.js";
 import type { CopyPlan } from "../src/lib/file-transfer.js";
@@ -24,7 +24,7 @@ function wsl(command: string, ...args: string[]): string {
 
 describe.skipIf(process.platform !== "win32" || !existsSync(server))("native recursive SFTP copy", () => {
   it.skipIf(!wslServer)("rejects overlap through a POSIX-style WSL mount", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-wsl-overlap-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-wsl-overlap-"));
     const nested = path.join(root, "nested");
     try {
       await mkdir(nested);
@@ -43,7 +43,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
   });
 
   it.skipIf(!wslServer)("keeps actual POSIX modes on replacement and quick-check skips", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-wsl-posix-mode-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-wsl-posix-mode-"));
     const source = path.join(root, "payload");
     const remote = wsl("mktemp", "-d", "/tmp/openrig-sftp-mode-XXXXXXXX");
     const run = (name: string) => runNativeSftpCopy({
@@ -78,7 +78,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
   });
 
   it.each(["file", "directory", "directory contents"])("honors an upload directory suffix for a %s", async type => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-upload-directory-suffix-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-upload-directory-suffix-"));
     const source = path.join(root, "source"), target = path.join(root, "target");
     const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
     try {
@@ -114,7 +114,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     } finally { await rm(root, { recursive: true, force: true }); }
   });
   it("downloads into a new directory when the local destination ends in a separator", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-trailing-destination-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-trailing-destination-"));
     try {
       const source = path.join(root, "report.txt"), destination = path.join(root, "out");
       await writeFile(source, "report bytes");
@@ -131,7 +131,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     } finally { await rm(root, { recursive: true, force: true }); }
   });
   it.each(["download", "upload"])("refuses an explicit Windows remote alias before opening transport (%s)", async direction => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-explicit-name-alias-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-explicit-name-alias-"));
     try {
       const ordinary = path.join(root, "ordinary");
       await writeFile(ordinary, "retain original bytes");
@@ -146,7 +146,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     } finally { await rm(root, { recursive: true, force: true }); }
   });
   it("refuses a trailing-dot name on Windows even when the remote path omits a drive", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-drive-relative-alias-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-drive-relative-alias-"));
     try {
       await writeFile(path.join(root, "ordinary"), "original bytes");
       const result = await runNativeSftpCopy({
@@ -158,7 +158,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     } finally { await rm(root, { recursive: true, force: true }); }
   });
   it("refuses an unqualified Windows server trailing name before copying aliased bytes", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-windows-name-alias-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-windows-name-alias-"));
     try {
       const source = path.join(root, "source"), destination = path.join(root, "destination");
       await mkdir(source); await mkdir(destination);
@@ -171,7 +171,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     } finally { await rm(path.toNamespacedPath(root), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
   });
   it.skipIf(!process.env.OPENRIG_TEST_WSL_SFTP_SERVER)("receives exact reserved and trailing names from Linux SFTP without normalization collisions", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-exact-native-names-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-exact-native-names-"));
     const source = path.join(root, "source"), destination = path.join(root, "destination");
     const names = ["con", "nul", "aux.txt", "trailing", "trailing.", "trailing "];
     const literal = (file: string) => path.toNamespacedPath(file);
@@ -204,7 +204,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     ['upload','file'],['upload','file-link'],['upload','directory-link'],
     ['download','file'],['download','file-link'],['download','directory-link'],
   ] as const)('replaces a %s destination %s with a staged directory',async(direction,type)=>{
-    const root=await mkdtemp(path.join(os.tmpdir(),'sftp-directory-over-file-'));
+    const root=await mkdtemp(path.join(sftpTempRoot,'sftp-directory-over-file-'));
     const source=path.join(root,'source'),destination=path.join(root,'destination'),entry=path.join(destination,'directory'),referent=path.join(root,'referent');
     try{
       await mkdir(source);await mkdir(destination);await mkdir(path.join(source,'directory'));await writeFile(path.join(source,'directory','child'),'new bytes');
@@ -227,7 +227,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     ['upload','empty'],['upload','nonempty'],['upload','race'],
     ['download','empty'],['download','nonempty'],['download','race'],
   ] as const)('replaces only an empty destination directory (%s, %s)',async(direction,mode)=>{
-    const root=await mkdtemp(path.join(os.tmpdir(),'sftp-directory-replace-'));
+    const root=await mkdtemp(path.join(sftpTempRoot,'sftp-directory-replace-'));
     const source=path.join(root,'source'),destination=path.join(root,'destination'),entry=path.join(destination,'file');
     let injected=false;
     try{
@@ -254,7 +254,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   it.each([false,true])("qualifies advertised no-follow metadata before touching the referent (dangling=%s)",async dangling=>{
-    const root=await mkdtemp(path.join(os.tmpdir(),"openrig-sftp-upload-linktime-"));
+    const root=await mkdtemp(path.join(sftpTempRoot,"openrig-sftp-upload-linktime-"));
     const source=path.join(root,"source"),destination=path.join(root,"destination"),target=path.join(root,"target");
     try{
       if(!dangling){await writeFile(target,"owned referent");await utimes(target,1500000000,1500000000);}
@@ -276,7 +276,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   it("downloads and repairs link timestamps without mutating the referent",async()=>{
-    const root=await mkdtemp(path.join(os.tmpdir(),"openrig-sftp-linktime-"));
+    const root=await mkdtemp(path.join(sftpTempRoot,"openrig-sftp-linktime-"));
     const source=path.join(root,"source"),destination=path.join(root,"destination"),target=path.join(root,"target");
     try{
       await writeFile(target,"owned referent");await utimes(target,1500000000,1500000000);
@@ -295,7 +295,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   it("downloads distinct Unicode names without JavaScript lowercase conflation",async()=>{
-    const root=await mkdtemp(path.join(os.tmpdir(),"sftp-unicode-case-")),source=path.join(root,"source"),destination=path.join(root,"destination");
+    const root=await mkdtemp(path.join(sftpTempRoot,"sftp-unicode-case-")),source=path.join(root,"source"),destination=path.join(root,"destination");
     try{
       await mkdir(source);await mkdir(destination);await writeFile(path.join(source,"K.txt"),"Latin K");await writeFile(path.join(source,"K.txt"),"Kelvin sign");
       const plan:CopyPlan={src:{kind:"remote",path:"/"+source.replaceAll("\\","/")+"/",host:{id:"fixture",target:"fixture",transport:"ssh"}},dst:{kind:"local",path:destination},dryRun:true};
@@ -306,7 +306,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   for (const direction of ["upload", "download"]) it(`retains case-distinct names only in a case-sensitive destination (${direction})`, async context => {
-    const root=await mkdtemp(path.join(os.tmpdir(),"sftp-case-distinct-"));
+    const root=await mkdtemp(path.join(sftpTempRoot,"sftp-case-distinct-"));
     const source=path.join(root,"source"),strict=path.join(root,"strict"),ordinary=path.join(root,"ordinary");
     try{
       for(const dir of [source,strict,ordinary])await mkdir(dir);
@@ -333,7 +333,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   it("retains an existing dangling directory link when SFTP cannot establish its referent type", async () => {
-    const root=await mkdtemp(path.join(os.tmpdir(),"openrig-sftp-dangling-"));
+    const root=await mkdtemp(path.join(sftpTempRoot,"openrig-sftp-dangling-"));
     const source=path.join(root,"source"),destination=path.join(root,"destination");
     try{
       await symlink("absent-target",source,"dir");await symlink("absent-target",destination,"dir");
@@ -345,7 +345,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   it.each([false,true])("downloads or repairs a directory symlink without copying its referent (legacy wrong type=%s)", async legacy => {
-    const root=await mkdtemp(path.join(os.tmpdir(),"openrig-sftp-dirlink-"));
+    const root=await mkdtemp(path.join(sftpTempRoot,"openrig-sftp-dirlink-"));
     const target=path.join(root,"target"), source=path.join(root,"source-link"), destination=path.join(root,"destination-link");
     try {
       await mkdir(target); await writeFile(path.join(target,"witness.txt"),"owned referent");
@@ -369,7 +369,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   it("previews directory time drift and restores parent times after copying children", async () => {
-    const root=await mkdtemp(path.join(os.tmpdir(),"openrig-sftp-directory-"));
+    const root=await mkdtemp(path.join(sftpTempRoot,"openrig-sftp-directory-"));
     const source=path.join(root,"source"), destination=path.join(root,"destination");
     const start=()=>spawn(server,[],{stdio:"pipe",windowsHide:true});
     try {
@@ -392,7 +392,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
   it("preserves remote readonly state and repairs metadata-only drift without retransferring bytes", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-mode-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "openrig-sftp-mode-"));
     const source = path.join(root, "source.txt"), destination = path.join(root, "destination.txt");
     const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
     try {
@@ -417,7 +417,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }
   });
   it.each([false,true])("replaces an owned readonly destination while retaining its old hardlink (source readonly=%s)", async readonly => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-readonly-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "openrig-sftp-readonly-"));
     const source = path.join(root, "source.txt"), destination = path.join(root, "destination.txt"), alias = path.join(root, "retained-alias.txt");
     const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
     try {
@@ -443,7 +443,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
     }
   });
   it.each(["upload", "download"])("rejects a nested %s before creating the destination", async direction => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-overlap-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "openrig-sftp-overlap-"));
     const child = path.join(root, "output");
     const remote = (file: string) => "fixture:/" + file.replaceAll("\\", "/");
     const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
@@ -465,7 +465,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
   });
 
   it.each(["upload", "download"])("keeps matching path spellings in disjoint endpoint namespaces (%s)", async direction => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-disjoint-namespaces-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-disjoint-namespaces-"));
     const clientRoot = path.join(root, "client"), serverRoot = path.join(root, "server");
     try {
       await mkdir(clientRoot);
@@ -492,7 +492,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
   });
 
   it("uploads, downloads, previews and preserves extra files through the real subsystem", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "openrig-sftp-copy-"));
+    const root = await mkdtemp(path.join(sftpTempRoot, "openrig-sftp-copy-"));
     const source = path.join(root, "source"), remote = path.join(root, "remote space 中文"), download = path.join(root, "download");
     const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
     const planned = planFileCopy(source + path.sep, "fixture:/" + remote.replaceAll("\\", "/"), {

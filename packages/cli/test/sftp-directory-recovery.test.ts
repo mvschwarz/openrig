@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, lstat, rm } from 'node:fs/promises';
-import os from 'node:os';import path from 'node:path';import {fileURLToPath} from 'node:url';
+import { sftpTempRoot } from "./helpers/sftp-temp.js";import path from 'node:path';import {fileURLToPath} from 'node:url';
 import { runNativeSftpCopy } from '../src/lib/native-sftp-copy.js';
 const server=process.env.OPENRIG_TEST_SFTP_SERVER??(process.platform==='win32'?path.join(process.env.SystemRoot??'C:/Windows','System32/OpenSSH/sftp-server.exe'):'/usr/lib/openssh/sftp-server');
 const proxy=fileURLToPath(new URL('./helpers/sftp-fault-proxy.cjs',import.meta.url));
@@ -10,7 +10,7 @@ it.skipIf(!existsSync(server)).each([
   ['backup','deny'],['backup','drop'],['install','deny'],['install','drop'],['install','interfere'],
   ['restore','drop'],['cleanup','drop'],
 ] as const)('reconciles source-directory replacement faults (%s, %s)',async(phase,action)=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),'openrig-sftp-recovery-'));
+  const root=await mkdtemp(path.join(sftpTempRoot,'openrig-sftp-recovery-'));
   const source=path.join(root,'source'),destination=path.join(root,'destination'),entry=path.join(destination,'directory');
   const remote=(file:string)=>process.platform==='win32'?'/'+file.replaceAll('\\','/'):file;
   try{
