@@ -1043,10 +1043,11 @@ export interface NodeInventoryEntry {
   resolvedSpecName: string | null;
   resolvedSpecVersion: string | null;
   resolvedSpecHash: string | null;
-  /** What the agent is for, in one person-facing line (its spec's summary, else its profile's); null when neither declares one
-   *  or the seat predates it. */
+  /** What the agent is for, for a person (its spec's summary, else its profile's), trimmed; any line breaks inside it are
+   *  kept. Null when neither declares one or the seat predates it. */
   agentSummary: string | null;
-  /** The member's readable name, its rig spec's member `label:` (stored when the node is created); null when it has none. */
+  /** The node's stored readable name: its rig spec member's `label:`, stored when the node is created, or the display name
+   *  `rig attach --display-name` gave a tmux attach, which replaces it. Null when it has none. */
   label: string | null;
   cwd: string | null;
   restorePolicy: string | null;
