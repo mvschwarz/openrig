@@ -1,5 +1,6 @@
 // Run after building daemon and CLI. Uses compiled product code, a disposable
 // database/home and an ephemeral listener; no managed seats or real connector.
+// Usage: node --experimental-strip-types packages/daemon/scripts/probe-health-diagnosis.mts
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
@@ -8,6 +9,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { AddressInfo } from "node:net";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 
@@ -40,7 +42,12 @@ writeFileSync(join(home, "outside.yaml"), "outside-authority-marker");
 symlinkSync(join(home, "outside.yaml"), join(workspace, "project.yaml"));
 writeFileSync(join(workspace, "SPEC.md"), "# Intent\nBuild a useful outcome; reserve judgment for the agent.\n");
 const diagnosis = new HealthDiagnosisService({ queue, projection, policy, authority: (finding) => healthAuthority(workspace, checkpoints, finding) });
-const app = new Hono();
+const app = new Hono<{ Variables: {
+      healthProjection: InstanceType<typeof HealthProjectionService>;
+      healthPolicy: InstanceType<typeof HealthPolicyStore>;
+      healthCheckpoints: InstanceType<typeof HealthCheckpointSource>;
+      healthDiagnosis: InstanceType<typeof HealthDiagnosisService>;
+    } }>();
 app.get("/healthz", (c) => c.json({ status: "ok" }));
 app.use("*", async (c, next) => {
   c.set("healthProjection", projection); c.set("healthPolicy", policy);
@@ -48,15 +55,15 @@ app.use("*", async (c, next) => {
 });
 app.route("/api/health", healthRoutes()); app.route("/api/health-diagnosis", healthDiagnosisRoutes());
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
-await new Promise((done) => server.once("listening", done));
-const port = server.address().port;
+await new Promise<void>((done) => server.once("listening", done));
+const port = (server.address() as AddressInfo).port;
 writeFileSync(join(home, "daemon.json"), JSON.stringify({ pid: process.pid, port, db: process.env.OPENRIG_DB, startedAt: new Date().toISOString() }));
-const env = { ...process.env, OPENRIG_SESSION_NAME: "author@fixture", OPENRIG_URL: `http://127.0.0.1:${port}` };
+const env: NodeJS.ProcessEnv = { ...process.env, OPENRIG_SESSION_NAME: "author@fixture", OPENRIG_URL: `http://127.0.0.1:${port}` };
 delete env.OPENRIG_NODE_ID; delete env.OPENRIG_RIG_NAME;
 const disk = () => readdirSync(home, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => {
-  const p = join(e.parentPath, e.name); return [p, createHash("sha256").update(readFileSync(p)).digest("hex")];
+  const p = join(e.parentPath, e.name); return [p, createHash("sha256").update(readFileSync(p)).digest("hex")] as const;
 }).sort(([a], [b]) => a.localeCompare(b));
-const run = async (...args) => {
+const run = async (...args: string[]) => {
   const { stdout } = await promisify(execFile)(process.execPath, [join(root, "packages/cli/dist/index.js"), "health", ...args], { env, maxBuffer: 4 * 1024 * 1024 });
   return stdout;
 };
@@ -66,7 +73,7 @@ try {
   const transitions = queue.listTransitions(row.qitemId); const at = new Date().toISOString();
   writeFileSync(join(workspace, "outcome.md"), "No delivered product change in this isolated example. Synthetic scenario, not historical evidence.\n");
   const checkpoint = { schema: "openrig.health-checkpoint/v0alpha1", lineageQitemId: row.qitemId,
-    scope: { type: "rig", rigId: "fixture" }, startedAt: transitions[0].ts, observedAt: at,
+    scope: { type: "rig", rigId: "fixture" }, startedAt: transitions[0]!.ts, observedAt: at,
     transitionIds: transitions.map((t) => t.transitionId), productOutcomes: [], productCensusRef: join(workspace, "outcome.md"),
     sdlc: { expectation: "One outcome check at completion", evidenceRef: join(workspace, "outcome.md") },
     boundedAuthority: { applies: false, evidenceRef: join(workspace, "outcome.md") }, authorityPaths: { project: [join(workspace, "SPEC.md"), join(home, "outside.yaml")], mission: [], slice: [] } };
@@ -83,12 +90,12 @@ try {
   checkpoint.observedAt = new Date().toISOString();
   writeFileSync(join(home, "checkpoint.json"), JSON.stringify(checkpoint));
   await run("checkpoint", "--file", join(home, "checkpoint.json"), "--json");
-  const before = db.prepare("SELECT total_changes() AS n").get().n;
+  const before = db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n;
   const diskBefore = disk();
   const findings = JSON.parse(await run("--instance", "--json"));
   const preview = JSON.parse(await run("diagnose", "--json"));
   assert.equal(preview.actions[0].action, "create");
-  assert.equal(db.prepare("SELECT total_changes() AS n").get().n, before);
+  assert.equal(db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, before);
   assert.deepEqual(disk(), diskBefore);
   const created = JSON.parse(await run("diagnose", "--apply", "--json"));
   const id = created.actions[0].qitemId;
@@ -96,29 +103,30 @@ try {
   assert.equal(wakes, 1);
   assert.equal(diagnosis.list().length, 1);
   assert.equal(findings.records[0].policyVersion, policy.read().version);
-  const detail = JSON.parse(await run("diagnosis", "show", id, "--json"));
+  type DiagnosisDetail = ReturnType<typeof diagnosis.show>;
+  const detail = JSON.parse(await run("diagnosis", "show", id, "--json")) as DiagnosisDetail;
   assert.match(detail.packet.instructions, /not the whole story/);
-  assert.equal(detail.authority.find((r) => r.path.endsWith("SPEC.md")).state, "available");
-  const anonymous = await (await fetch(`http://127.0.0.1:${port}/api/health-diagnosis/${id}`)).json();
+  assert.equal(detail.authority.find((r) => r.path.endsWith("SPEC.md"))!.state, "available");
+  const anonymous = await (await fetch(`http://127.0.0.1:${port}/api/health-diagnosis/${id}`)).json() as DiagnosisDetail;
   for (const path of [join(home, "outside.yaml"), join(workspace, "project.yaml")]) {
-    assert.equal(anonymous.authority.find((r) => r.path === path).state, "unavailable");
+    assert.equal(anonymous.authority.find((r) => r.path === path)!.state, "unavailable");
   }
   assert.ok(!JSON.stringify(anonymous).includes("outside-authority-marker"));
   writeFileSync(join(home, "disposition.json"), JSON.stringify({ verdict: "insufficient evidence", causalStart: null, steering: "Inspect outcome evidence before correcting work", uncertainty: "This is an isolated synthetic journey", evidenceRefs: [join(workspace, "outcome.md")] }));
-  const custodyBefore = db.prepare("SELECT total_changes() AS n").get().n;
+  const custodyBefore = db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n;
   await assert.rejects(run("diagnosis", "record", id, "--file", join(home, "disposition.json"), "--json"), /health_diagnosis_owner_required/);
   await assert.rejects(run("diagnosis", "notify", id, "--json"), /health_diagnosis_owner_required/);
-  assert.equal(db.prepare("SELECT total_changes() AS n").get().n, custodyBefore);
+  assert.equal(db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, custodyBefore);
   assert.equal(diagnosis.show(id).disposition, null);
   env.OPENRIG_SESSION_NAME = "owner@fixture";
   await run("diagnosis", "record", id, "--file", join(home, "disposition.json"), "--json");
-  assert.equal(queue.listTransitions(id).at(-1).identityProvenance, "transport:v1");
+  assert.equal(queue.listTransitions(id).at(-1)!.identityProvenance, "transport:v1");
   const humanView = await run("diagnosis", "show", id);
   assert.match(humanView, /Disposition: insufficient evidence/);
-  assert.equal(queue.getById(row.qitemId).state, "pending");
+  assert.equal(queue.getById(row.qitemId)!.state, "pending");
   console.log(JSON.stringify({ verdict: "PASS", missingEvidenceIndeterminate: true, authorityContained: true, ownerCustodyEnforced: true, identityProvenanceRetained: true, compiledCli: true, realHttp: true, readonlyPreview: true, diskBytesUnchangedByReads: true, diagnosticRows: 1, wakes,
     policyVersion: policy.read().version, dispositionVisible: true, sourceWorkUnchanged: true, humanNotifications: 0 }));
 } finally {
-  await diagnosis.stop(); await new Promise((done) => server.close(done)); db.close();
+  await diagnosis.stop(); await new Promise<void>((done) => server.close(() => done())); db.close();
   rmSync(home, { recursive: true, force: true });
 }
