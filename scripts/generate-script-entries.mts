@@ -15,6 +15,7 @@ const entries = [
   "check-internal-leak-guard.mts",
   "check-packaged-plugin-versions.mts",
   "ci-macos-process-probe.mts",
+  "ci-macos-ready-plan.mts",
   "ci-vitest-summary.mts",
   "gate-lane-consume.mts",
   "gate-lane-hermeticity.mts",
