@@ -122,6 +122,45 @@ describe("Codex state database reads kept across a poll", () => {
     expect(rollout(s, "t")).toBe("/r/back");
   });
 
+  // The kept connections, by the database file each has open.
+  const kept = (s: ContextUsageStore) => [...((s as unknown as { codexStateReaders?: Map<string, { db: BetterSqlite3.Database }> }).codexStateReaders?.values() ?? [])].map(r => r.db);
+  const keptFor = (s: ContextUsageStore, dir: string) => kept(s).find(d => d.name.startsWith(join(dir, "")));
+
+  it("closes a kept connection that hasn't been read for a while, such as a retired seat's deleted home", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const gone = home("gone", [["t-gone", "/r/gone"]]);
+    declare(gone, "gone");
+    declare(home("live", [["t-live", "/r/live"]]), "live");
+    const s = store();
+    expect(rollout(s, "t-gone")).toBe("/r/gone");
+    const held = keptFor(s, gone);
+    expect(held?.open).toBe(true);
+    // The seat retires: its home is no longer declared, and its folder is removed.
+    db.prepare("DELETE FROM nodes WHERE id = 'gone'").run();
+    rmSync(gone, { recursive: true, force: true });
+    for (let poll = 1; poll <= 5; poll++) {
+      vi.setSystemTime(Date.now() + 30_000);
+      expect(rollout(s, "t-live")).toBe("/r/live");
+    }
+    expect(held?.open).toBe(false);
+    expect(keptFor(s, gone)).toBeUndefined();
+  });
+
+  it("keeps the connection of a seat read on every poll", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const dir = home("a", [["t-a", "/r/a"]]);
+    declare(dir);
+    const s = store();
+    expect(rollout(s, "t-a")).toBe("/r/a");
+    const first = keptFor(s, dir);
+    for (let poll = 1; poll <= 10; poll++) {
+      vi.setSystemTime(Date.now() + 30_000);
+      expect(rollout(s, "t-a")).toBe("/r/a");
+    }
+    expect(keptFor(s, dir)).toBe(first);
+    expect(first?.open).toBe(true);
+  });
+
   it("keeps a qualified read to its own home", () => {
     declare(home("a", [["t", "/r/a"]]));
     const b = home("b", [["t", "/r/b"]]);

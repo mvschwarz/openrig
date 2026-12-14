@@ -103,12 +103,16 @@ interface CodexTokenCountEvent {
 
 /** How long one unqualified Codex state database search list is reused: within a single 30-second poll, not across polls. */
 const CODEX_STATE_PATHS_TTL_MS = 5_000;
+/** A kept connection nobody has read for this long is closed: a home that's no longer searched, such as a retired seat's
+ *  deleted home, doesn't keep its database file open. Several polls long, so a seat read on every poll keeps its connection. */
+const CODEX_STATE_READER_IDLE_MS = 120_000;
 
 interface CodexStateReader {
   dev: number;
   ino: number;
   db: Database.Database;
   select: Database.Statement;
+  used: number;
 }
 
 export class ContextUsageStore {
@@ -123,6 +127,8 @@ export class ContextUsageStore {
    *  seat's thread on every poll; opening a database costs far more than the lookup, and a readonly open of a WAL
    *  database no other process holds rebuilds its index. A connection is reused only while its path names the same file. */
   private readonly codexStateReaders = new Map<string, CodexStateReader>();
+  /** When idle kept connections were last looked for (at most once per CODEX_STATE_PATHS_TTL_MS). */
+  private codexStateSweptAt = 0;
   /** The unqualified Codex state database search list, reused within one poll's run of seats. */
   private codexStatePathsCache: { at: number; paths: string[] } | null = null;
   constructor(db: Database.Database, opts: ContextUsageStoreOpts) {
@@ -648,6 +654,11 @@ export class ContextUsageStore {
   }
 
   private codexStateReader(dbPath: string): CodexStateReader | null {
+    const now = Date.now();
+    if (now - this.codexStateSweptAt >= CODEX_STATE_PATHS_TTL_MS || now < this.codexStateSweptAt) {
+      this.codexStateSweptAt = now;
+      for (const [path, kept] of this.codexStateReaders) if (now - kept.used > CODEX_STATE_READER_IDLE_MS) this.dropCodexStateReader(path);
+    }
     let file: { dev: number; ino: number };
     try {
       file = statSync(dbPath);
@@ -656,12 +667,15 @@ export class ContextUsageStore {
       return null;
     }
     const kept = this.codexStateReaders.get(dbPath);
-    if (kept && kept.dev === file.dev && kept.ino === file.ino) return kept;
+    if (kept && kept.dev === file.dev && kept.ino === file.ino) {
+      kept.used = now;
+      return kept;
+    }
     this.dropCodexStateReader(dbPath);
     try {
       const db = new Database(dbPath, { readonly: true });
       try {
-        const reader = { dev: file.dev, ino: file.ino, db, select: db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1") };
+        const reader = { dev: file.dev, ino: file.ino, db, select: db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1"), used: now };
         this.codexStateReaders.set(dbPath, reader);
         return reader;
       } catch {
