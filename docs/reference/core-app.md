@@ -84,7 +84,9 @@ All paths below are relative to `/api/apps/v1`; all responses use
 | `GET /work/:qitemId?requestId=...&actor=...` | Read only an item in that request's bounded recorded relation graph; unrelated IDs return 404. |
 | `GET /events` | App-authenticated SSE invalidations; no actor query is required. |
 
-Every actor-scoped hypermedia link includes the encoded canonical actor. The key
+Every actor-scoped hypermedia link includes the encoded canonical actor. A read of a
+submission another of the app's people made returns links for the reader's actor, so the
+reader can follow them with its own credential; the submission keeps its recorded actor. The key
 is singular `result`. Missing actors return 400; actors outside the credential's
 scope return 403. Needs-me excludes FYIs, resolve-only blockers, unstructured asks,
 pairing, positively stale permission requests and nonpending items. A direct unsupported

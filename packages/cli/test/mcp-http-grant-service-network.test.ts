@@ -22,6 +22,7 @@ import { MissionControlWriteContract } from "../../daemon/src/domain/mission-con
 import { MissionControlActionLog } from "../../daemon/src/domain/mission-control/mission-control-action-log.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 import { addHumanFragment } from "../../daemon/src/domain/gateway/human-registry.js";
+import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { startMcpHttpServer } from "../src/mcp-http.js";
 
 const SCHEMA = "openrig.grant/v1";
@@ -840,5 +841,93 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect(second.structured?.outcome).not.toBe("already-recorded");
     expect(answersTo(inRoom)).toBe(1);
     expect(actions(inRoom).map((a) => a.actor)).toEqual([`helper@${RIG}`]);
+  });
+
+  it("the room's attachment stays readable as a member carries it on: a handoff or an update naming the same reference keeps its producer's roots, a new reference is the member's", async () => {
+    twoNetworks();
+    // A handoff wakes the next seat, which needs the daemon's wake store (this fixture's repository has none otherwise).
+    repo.attachOutbox(new OutboxHandler(db));
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    const result = path.join(shared, "result.md");
+    const other = path.join(shared, "other.md");
+    fs.writeFileSync(result, "THE ROOM'S RESULT");
+    fs.writeFileSync(other, "ANOTHER FILE");
+    const successorOf = (qitemId: string) => (db.prepare("SELECT qitem_id AS id FROM queue_items WHERE handed_off_from = ?").get(qitemId) as { id: string }).id;
+    const attached = async () => {
+      // A teammate's seat here attaches its result to work for the member's seat: no root limit is recorded.
+      const { qitemId } = await repo.create({ sourceSession: "scout@team-b", destinationSession: `helper@${RIG}`, body: "Review the attached result.",
+        evidenceRef: result, nudge: false } as never);
+      expect((await m("rig_queue_claim", { qitemId })).isError).toBe(false);
+      return qitemId as string;
+    };
+    // The original attachment reads through its item.
+    const original = await attached();
+    expect((await m("rig_artifact_read", { qitemId: original })).text).toContain("THE ROOM'S RESULT");
+    // The member hands it on to a room seat naming the same reference: the successor keeps the producer's (absent) roots.
+    const passedOn = await m("rig_queue_handoff", { qitemId: original, to: "scout@team-b", evidenceRef: result });
+    expect(passedOn.isError, passedOn.text).toBe(false);
+    const carried = successorOf(original);
+    expect(row(carried)).toMatchObject({ evidenceRef: result });
+    expect(row(carried).evidenceRefRoots).toBeUndefined();
+    expect((await m("rig_artifact_read", { qitemId: carried })).text).toContain("THE ROOM'S RESULT");
+    // An update naming the unchanged reference keeps those roots too.
+    // An update naming the unchanged reference keeps those roots too.
+    const kept = await attached();
+    expect((await m("rig_queue_update", { qitemId: kept, state: "done", closureReason: "no-follow-on", resolution: "Checked.", evidenceRef: result })).isError).toBe(false);
+    expect(row(kept).evidenceRefRoots).toBeUndefined();
+    expect((await m("rig_artifact_read", { qitemId: kept })).text).toContain("THE ROOM'S RESULT");
+    // A scoped producer's recorded roots stay as they are: the member adds none, and an empty list never reads as no limit.
+    const scoped = await attached();
+    db.prepare("UPDATE queue_items SET evidence_ref_roots = ? WHERE qitem_id = ?").run(JSON.stringify(["proof"]), scoped);
+    expect((await m("rig_queue_update", { qitemId: scoped, state: "done", closureReason: "no-follow-on", resolution: "Checked.", evidenceRef: result })).isError).toBe(false);
+    expect(row(scoped).evidenceRefRoots).toEqual(["proof"]);
+    expect((await m("rig_artifact_read", { qitemId: scoped })).text).toContain("THE ROOM'S RESULT");
+    // A different reference is the member's own: its roots are the member's ([]), so nothing is read through the item.
+    const changed = await attached();
+    const handedNew = await m("rig_queue_handoff", { qitemId: changed, to: "scout@team-b", evidenceRef: other });
+    expect(handedNew.isError, handedNew.text).toBe(false);
+    const renamed = successorOf(changed);
+    expect(row(renamed)).toMatchObject({ evidenceRef: other, evidenceRefRoots: [] });
+    const unread = await m("rig_artifact_read", { qitemId: renamed });
+    expect(unread.structured).toMatchObject({ available: false });
+    expect(unread.text).not.toContain("ANOTHER FILE");
+  });
+
+  it("a grant naming two networks is its hub seat's room alone: list, read and answer agree, and a second admission on the same Core works its own room", async () => {
+    twoNetworks();
+    bind(seat("team-b", "aide"), "aide@team-b", `aide@${BETA}`);
+    person("pat");
+    const M2 = { key: `${"8977f2dc0000aaaa5555ffff"}.cus_VVMAexample01.${"34".repeat(24)}`, grant: "8977f2dc0000aaaa5555ffff", seat: "" };
+    // The producer lists both of this Core's networks; each connection's hub seat is in one of them.
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA, BETA]));
+    answers.set(M2.key, { ...memberAnswer(`other@${BETA}`, [ALPHA, BETA]), grant: { ...active(M2, NETWORK).grant as object } });
+    const served = await listen();
+    const alpha = await connect(served.url, M);
+    const beta = await connect(served.url, M2);
+    const alphaAsk = await personAsk("scout@team-b");
+    const betaAsk = await personAsk("aide@team-b");
+    const outsideAsk = await personAsk(LEAD);
+    const betaItem = (await repo.create({ sourceSession: "other@team-b", destinationSession: LEAD, body: "beta's work", nudge: false } as never)).qitemId;
+    // Alpha's connection: its room, listed, read and answered; beta's seat, item and ask are outside it everywhere.
+    const who = await alpha("rig_whoami");
+    expect(who.structured.room).toMatchObject({ hubSeat: `sam-helper@${ALPHA}`, networks: [ALPHA] });
+    for (const outside of ["other@team-b", "aide@team-b"]) expect(who.structured.room.seats).not.toContain(outside);
+    const listed = (await alpha("rig_question_list")).structured.items;
+    expect(listed.map((item: any) => item.qitemId)).toEqual([alphaAsk]);
+    expect(await alpha("rig_queue_show", { qitemId: betaItem })).toMatchObject(refusedHere);
+    expect((await alpha("rig_question_answer", { qitemId: betaAsk, revision: "dr1-0000000000000000", choices: [{ questionId: "layout", optionId: "a" }] })).isError).toBe(true);
+    expect((await alpha("rig_question_answer", { qitemId: alphaAsk, revision: listed[0].revision, choices: [{ questionId: "layout", optionId: "a" }] })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    // Beta's connection, admitted separately on the same Core: its own room works the same way.
+    const betaListed = (await beta("rig_question_list")).structured.items;
+    expect(betaListed.map((item: any) => item.qitemId)).toEqual([betaAsk]);
+    expect((await beta("rig_queue_show", { qitemId: betaItem })).isError).toBe(false);
+    expect((await beta("rig_question_answer", { qitemId: betaAsk, revision: betaListed[0].revision, choices: [{ questionId: "layout", optionId: "b" }] })).structured)
+      .toMatchObject({ ok: true, outcome: "answered" });
+    // A seat in no network's room is in neither.
+    expect(row(outsideAsk).state).toBe("pending");
+    expect(answersTo(outsideAsk)).toBe(0);
+    expect([row(alphaAsk).state, row(betaAsk).state]).toEqual(["done", "done"]);
   });
 });

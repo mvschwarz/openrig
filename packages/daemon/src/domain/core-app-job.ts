@@ -184,7 +184,7 @@ export class CoreAppJob {
       // app's submission is read through that app.
       const submissions = this.submissions(requestId).filter(row => !row.erased_at).map(row => {
         const status = this.status(row);
-        if (row.app_id === credential.appId) return status;
+        if (row.app_id === credential.appId) return this.forReader(status, row, actor);
         const { links: _links, ...attributed } = status as Record<string, unknown>;
         return attributed;
       });
@@ -271,13 +271,18 @@ export class CoreAppJob {
   }
   /** This app's submission by its id, whichever of the instance's people made it. The route checks `actor`, which says who's
    *  reading, not whose submission it may be. */
-  readAnswer(credential: CoreAppCredential, answerId: string, _actor: string) {
-    return this.snapshot(() => this.answerStatus(credential, answerId));
+  readAnswer(credential: CoreAppCredential, answerId: string, actor: string) {
+    return this.snapshot(() => {
+      const row = this.row(credential.appId, answerId);
+      if (!row) throw new CoreAppError("answer_not_found", 404);
+      return this.forReader(this.status(row), row, actor);
+    });
   }
-  private answerStatus(credential: CoreAppCredential, answerId: string) {
-    const row = this.row(credential.appId, answerId);
-    if (!row) throw new CoreAppError("answer_not_found", 404);
-    return this.status(row);
+  /** A submission as `reader` sees it: its links name the reader, so the reader's own credential can follow them, while
+   *  the record itself (the person who answered, the app, the answer and its saved receipt) stays as it was made. */
+  private forReader<T extends object>(status: T, row: CoreAppSubmission, reader: string): T {
+    if (row.erased_at || !("links" in status)) return status;
+    return { ...status, links: this.answerLinks(row.answer_id, { ...parse<Binding>(row.binding_json)!, actor: reader }) };
   }
   /** A submission's receipt or recovery status, attributed to the app and person that made it. */
   private status(row: CoreAppSubmission) {

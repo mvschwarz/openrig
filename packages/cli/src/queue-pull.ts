@@ -150,6 +150,12 @@ async function onSender(deps: QueuePullDeps, entry: PullSourceEntry, call: Sende
   } catch (err) {
     return { ok: false, failedStep: "ssh-unreachable", sshStderr: `no answer over http from ${base}: ${(err as Error).message}` };
   }
+  // A server or gateway failure (5xx) answering an acknowledgement isn't the sender refusing it: the sender may have
+  // cleared the items before its answer was lost (a 502 from a proxy, say), so the outcome is unknown, as with no answer
+  // at all. A 4xx is the sender's own refusal, before it wrote anything.
+  if (call.kind === "ack" && status >= 500) {
+    return { ok: false, failedStep: "ssh-unreachable", sshStderr: `HTTP ${status} from ${base}, with no acknowledgement in the answer` };
+  }
   const error = (data as { error?: unknown } | null)?.error;
   // As the staged commands say for a daemon that predates the routes.
   if (status === 404 && error !== "pull_receiver_unknown") {

@@ -502,12 +502,15 @@ id or version. Revoking the grant stops both tools on its next request.
 
 A grant answered with `connection: "member"` is a member of a network this instance's seats are bound to (with
 `rig network connect`), not an outside assistant. Its `seat` is the participant's address in the network's hub
-(`member@<network>`), and `rigs` names the networks it belongs to.
+(`member@<network>`), and `rigs` names the networks it belongs to, which must include that one.
 
 - **Its seat is its own bound seat here:** the seat with an active network binding to that hub address. Without one (no
   binding, or one that was disconnected or revoked), the request is refused with `seat_unavailable`.
-- **Its room** is every seat on this instance with an active binding to one of its networks. A seat that only shares a rig
-  or a machine with a bound seat isn't in it, and neither is another network's seat.
+- **Its room** is every seat on this instance with an active binding to its seat's network, the one in its hub address. A
+  seat that only shares a rig or a machine with a bound seat isn't in it, and neither is another network's seat. Other
+  networks in `rigs` don't widen it: the daemon takes a member's answer only inside the network its own seat is bound to,
+  so the room shows only that network's work. To work in another network as well, the member uses that network's grant,
+  whose seat is bound there.
 - **What it reaches:**
   - Inside the room, it has a teammate's reach: it hands work to any room seat or a person, reads any item a room seat
     sends or is sent, and changes any item addressed to a room seat. The daemon's claim still lets only the item's own
@@ -521,7 +524,9 @@ A grant answered with `connection: "member"` is a member of a network this insta
     item's evidence is read through it, never a root or path of the member's own choosing. It's read where the writer
     who attached it could attach from, as Slack attaches it: a teammate's seat here attaches from any shared root, a
     scoped grant from its own roots, and a member from none, so a path a member names on an item isn't read back
-    through it.
+    through it. Handing a room item on, or updating it, with the same `evidenceRef` keeps the rule of the writer who
+    attached it (a member adds nothing to it and takes nothing away), so the next seat reads the file too; a new
+    reference is read as its new writer's.
   - **What isn't in the room yet:** this instance's own workspace: its missions, slices, context packs, shared roots and
     lifecycle tools. Nobody brought them into the network, so they aren't the room's; sharing them into a room is a later
     feature. Tools that act on a whole rig (capturing every seat of a rig, its chatroom, its node list) aren't open

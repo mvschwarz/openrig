@@ -377,7 +377,10 @@ async function grantServiceCaller(service: GrantServiceOptions, url: URL, key: s
   // an account that isn't working) carries over.
   if (body.connection === "member") {
     const reads = !(objects.queue ?? []).includes("create");
-    return { seat, member: { hubSeat: seat, networks: rigs, ...(personId ? { person: personId } : {}) },
+    // The room is the network of the caller's own hub seat, which `rigs` was checked to name. A grant may list more of
+    // this instance's networks, but this seat is admitted to that one, and the daemon's answer rule checks that same
+    // binding: another listed network never widens the room. Its work is reached through a grant for a seat bound there.
+    return { seat, member: { hubSeat: seat, networks: [seatRig[1]!], ...(personId ? { person: personId } : {}) },
       access: { principal: principal.id, owner: false, rigs: [], roots: [], workspace: false, ...(reads ? { readOnly: true } : {}),
         ...(typeof throttle === "number" ? { newWorkRetryAfterMs: throttle * 1_000 } : {}) },
       principal: { source: "grant-service", id: principal.id, grant: grant.id, ...version } };
