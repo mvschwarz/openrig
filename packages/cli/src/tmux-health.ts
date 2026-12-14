@@ -37,18 +37,18 @@ function classifyVersionFailure(err: unknown): "not_installed" | "not_runnable" 
 }
 
 /** What to say when `tmux -V` failed without showing that tmux is missing (not_runnable or check_failed). */
-export function buildTmuxVersionCheckFailure(code: "not_runnable" | "check_failed", detail: string): { message: string; reason: string; fix: string } {
+export function buildTmuxVersionCheckFailure(code: "not_runnable" | "check_failed", detail: string, platform: string = process.platform): { message: string; reason: string; fix: string } {
   if (code === "not_runnable") {
     return {
       message: `tmux couldn't be run from this shell (${detail}).`,
       reason: "This shell was refused permission to start a process, as a sandbox can do. That doesn't show whether tmux is installed, and OpenRig needs to run it.",
-      fix: "Check with `command -v tmux` from a shell outside the sandbox, and run OpenRig from a shell that can start tmux. Installing tmux won't help if it is already there.",
+      fix: `Check with ${platform === "win32" ? "`Get-Command tmux` in PowerShell" : "`command -v tmux`"} from a shell outside the sandbox, and run OpenRig from a shell that can start tmux. Installing tmux won't help if it is already there.`,
     };
   }
   return {
     message: `tmux's version check couldn't be completed (${detail}).`,
     reason: "`tmux -V` failed without showing whether tmux is installed, and OpenRig needs to run it.",
-    fix: "Run `tmux -V` yourself to see what happens. If it isn't installed, install it (brew install tmux on macOS, apt install tmux on Debian/Ubuntu); if it hangs or errors, fix that tmux first.",
+    fix: `Run \`tmux -V\` yourself to see what happens. If it isn't installed, ${platform === "win32" ? "install psmux and put its directory (including tmux.exe) on PATH" : "install it (brew install tmux on macOS, apt install tmux on Debian/Ubuntu)"}; if it hangs or errors, fix that tmux first.`,
   };
 }
 
