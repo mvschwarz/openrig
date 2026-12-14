@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "types": [
+      "node"
+    ],
+    "skipLibCheck": true,
+    "noEmitOnError": true,
+    "newLine": "lf",
+    "alwaysStrict": false,
+    "rootDir": "."
+  },
+  "include": [
+    "**/*.cts",
+    "**/*.mts"
+  ],
+  "exclude": ["generate.mts"]
+}
