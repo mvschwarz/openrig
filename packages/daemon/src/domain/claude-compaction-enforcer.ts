@@ -829,12 +829,16 @@ function sameDecision(a: LiveConversationEpisode["decision"], b: LiveConversatio
   return a.reason === b.reason && a.deadlineAt === b.deadlineAt && a.activity?.at === b.activity?.at
     && a.activity?.sender === b.activity?.sender && a.activity?.route === b.activity?.route;
 }
+/** A recorded time the state can show: a number that is a valid date. */
+function isRecordedTime(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(new Date(value).getTime());
+}
 /** A recorded decision only in the shape this daemon writes; anything else is read as none. */
 function readLiveConversationDecision(value: unknown): LiveConversationEpisode["decision"] {
   const d = value as { reason?: unknown; deadlineAt?: unknown; activity?: { at?: unknown; sender?: unknown; route?: unknown } | null } | null;
-  if (!d || typeof d.reason !== "string" || !LIVE_CONVERSATION_REASONS.has(d.reason) || typeof d.deadlineAt !== "number") return undefined;
+  if (!d || typeof d.reason !== "string" || !LIVE_CONVERSATION_REASONS.has(d.reason) || !isRecordedTime(d.deadlineAt)) return undefined;
   const a = d.activity;
-  const activity = a && typeof a.at === "number" && typeof a.sender === "string" && typeof a.route === "string" && LIVE_CONVERSATION_ROUTES.has(a.route)
+  const activity = a && isRecordedTime(a.at) && typeof a.sender === "string" && typeof a.route === "string" && LIVE_CONVERSATION_ROUTES.has(a.route)
     ? { at: a.at, sender: a.sender, route: a.route as ConversationActivity["route"] } : null;
   if (a && !activity) return undefined;
   return { reason: d.reason as "live_conversation_delayed" | "live_conversation_delay_expired", deadlineAt: d.deadlineAt, activity };
@@ -2000,9 +2004,11 @@ export class ClaudeCompactionEnforcer {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
     }
     const occupantGeneration = recorded?.occupantGeneration, dueSince = recorded?.dueSince;
-    if (recorded?.session === session && typeof occupantGeneration === "string" && typeof dueSince === "number"
-      && Number.isFinite(dueSince) && dueSince <= this.now()) {
-      this.liveConversation.set(session, { dueSince, occupantGeneration, saved: true, retained: true, decision: readLiveConversationDecision(recorded.decision) });
+    // A recorded decision this daemon can't read back (a time that isn't a date included) leaves the record unreadable.
+    const decision = readLiveConversationDecision(recorded?.decision);
+    if (recorded?.session === session && typeof occupantGeneration === "string" && isRecordedTime(dueSince) && dueSince <= this.now()
+      && (recorded.decision == null || decision !== undefined)) {
+      this.liveConversation.set(session, { dueSince, occupantGeneration, saved: true, retained: true, decision });
     } else {
       this.liveConversationUnreadable.add(session);
     }

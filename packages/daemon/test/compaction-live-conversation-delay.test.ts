@@ -7,18 +7,23 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
 import type { SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-// A save of the delay's record that fails: its temporary file's write, or the rename over the record.
-const fsFault = vi.hoisted(() => ({ write: false, rename: false }));
+// A save of the delay's record that fails (its temporary file's write, or the rename over the record), or a read of it that
+// fails with EACCES whatever the process's privileges.
+const fsFault = vi.hoisted(() => ({ write: false, rename: false, read: false }));
 vi.mock("node:fs", async importOriginal => {
   const real = await importOriginal<typeof import("node:fs")>();
   const due = (file: unknown) => String(file).includes("LIVE-CONVERSATION-DUE");
   const fail = () => Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
   return {
     ...real,
+    readFileSync: ((file: never, ...rest: never[]) => {
+      if (fsFault.read && due(file)) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      return (real.readFileSync as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof real.readFileSync,
     writeFileSync: ((file: never, ...rest: never[]) => {
       if (fsFault.write && due(file)) throw fail();
       return (real.writeFileSync as (...args: unknown[]) => void)(file, ...rest);
@@ -32,9 +37,15 @@ vi.mock("node:fs", async importOriginal => {
 
 const homes: string[] = [];
 afterEach(() => {
-  fsFault.write = false; fsFault.rename = false;
+  fsFault.write = false; fsFault.rename = false; fsFault.read = false;
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
+
+/** Rewrites a delay record as JSON, changed by the given edit. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function respoil(file: string, edit: (record: any) => unknown): void {
+  writeFileSync(file, JSON.stringify(edit(JSON.parse(readFileSync(file, "utf8") as string))));
+}
 
 /** The delay's records under the instance home's preparation folders. */
 function dueFiles(home: string): string[] {
@@ -464,7 +475,10 @@ describe("live-conversation delay for a new automatic preparation (#4839)", () =
   it.each([
     ["cut short", (file: string) => writeFileSync(file, "{\"session\":")],
     ["not in the recorded shape", (file: string) => writeFileSync(file, JSON.stringify({ session: SEAT.sessionName, occupantGeneration: "fixture-generation", dueSince: "earlier" }))],
-    ["not readable", (file: string) => chmodSync(file, 0o000)],
+    ["not readable", () => { fsFault.read = true; }],
+    ["a first-due time that isn't a date", (file: string) => respoil(file, r => ({ ...r, dueSince: -1e20 }))],
+    ["a deadline that isn't a date", (file: string) => respoil(file, r => ({ ...r, decision: { ...r.decision, deadlineAt: 1e300 } }))],
+    ["a message time that isn't a date", (file: string) => respoil(file, r => ({ ...r, decision: { ...r.decision, activity: { ...r.decision.activity, at: -1e20 } } }))],
   ])("after a restart a record that can't be read back (%s) doesn't start a new full delay: the preparation goes ahead", async (_case, spoil) => {
     const h = harness({ maxDelayMinutes: 10, lastMessageAt: () => h.now() - 1_000 });
     expect(await h.poll(90)).toEqual({ triggered: false, reason: "live_conversation_delayed" });
