@@ -42,6 +42,11 @@ const SETUP_RETRY_MS = 5_000;
 const SETUP_WINDOW_MS = 60_000;
 /** What status shows for that answer on a binding that has never had contact: the hub was reached. */
 const SETTING_UP = "The network is still finishing setup for this agent. Try again in a moment.";
+/** A look for new work, between a receiving binding's passes: how often, nominally (with jitter), how long one may take
+ *  before its connection is closed, and how many waiting items it reads. */
+const INBOUND_CHECK_MS = 10_000;
+const INBOUND_CHECK_TIMEOUT_MS = 8_000;
+const INBOUND_CHECK_LIMIT = 5;
 
 /** The local item for a hub item, by what it is. A retry, a restart or a new binding for the same seat, hub and
  *  participant lands on the same item. */
@@ -75,6 +80,47 @@ export interface NetworkPassResult {
   error?: HubError["kind"] | "credential" | "no_session" | "http_not_allowed" | "local" | "credential_changed";
   /** The hub answered `grant_authority_unavailable` to a binding that has never had contact: still being set up. */
   settingUp?: boolean;
+  /** This pass found that the binding takes work: the hub offers its queue list and the seat has a current address. */
+  receives?: boolean;
+}
+
+export type NetworkInboundCheck = { pending: string[] } | { error: HubError["kind"] | "credential" | "http_not_allowed" | "ended" };
+
+/** A read-only look for new work: the first waiting hub items the hub lists for this binding's participant, read through
+ *  one connection bounded by its own deadline and the caller's signal. It claims, creates and records nothing; the
+ *  binding's ordinary pass takes the work. An answer that arrives after a stop, an unbind or a credential change reads
+ *  `ended`; one that arrives after the look's own deadline reads `unavailable`, as a timed-out look does. */
+export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: NetworkBinding,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<NetworkInboundCheck> {
+  const current = () => {
+    const now = deps.bindings.get(binding.id);
+    return !!now && now.state === "active" && (now.credentialRevision ?? 0) === (binding.credentialRevision ?? 0);
+  };
+  if (!current() || opts.signal?.aborted) return { error: "ended" };
+  if (binding.unencrypted && !binding.allowHttp) return { error: "http_not_allowed" };
+  let token: string;
+  try { token = readNetworkCredential(deps.home, binding.id, binding.credentialRevision); } catch { return { error: "credential" }; }
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), opts.timeoutMs ?? INBOUND_CHECK_TIMEOUT_MS);
+  timer.unref?.();
+  const onStop = () => deadline.abort();
+  opts.signal?.addEventListener("abort", onStop, { once: true });
+  let hub: HubSession | null = null;
+  try {
+    hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
+    const items = await hub.listOwned("pending", INBOUND_CHECK_LIMIT);
+    if (opts.signal?.aborted || !current()) return { error: "ended" };
+    // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
+    if (deadline.signal.aborted) return { error: "unavailable" };
+    return { pending: items.filter((item) => item.destinationSession === binding.hubSeat).map((item) => item.qitemId) };
+  } catch (error) {
+    if (opts.signal?.aborted || !current()) return { error: "ended" };
+    return { error: error instanceof HubError ? error.kind : "unavailable" };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onStop);
+    await hub?.end().catch(() => {});
+  }
 }
 
 /** The seat's current address: the node's latest session, as the queue's other node lookups read it. */
@@ -151,6 +197,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       if (!(error instanceof HubError) || error.kind === "revoked" || deadline.signal.aborted) throw error;
       discovery = error;
     }
+    result.receives = !!destination && inbound;
     if (destination && inbound) {
       // What this participant already holds (claimed before a restart, or through an earlier binding) comes first.
       const heldStates = requesterQuestions ? ["in-progress", "blocked"] as const : ["in-progress"] as const;
@@ -538,7 +585,9 @@ export interface NetworkConnectorSnapshot {
  *  hot path (the hub calls are async network I/O). Each pass is bounded by its deadline, and stop closes a pass in
  *  flight. A binding that fails backs off, doubling to a cap, with jitter. With no active binding it makes no network
  *  call at all. A local item whose close makes a binding's result ready makes that binding due at once, unless it's
- *  backing off, so a waiting requester gets the answer without waiting for the next poll. */
+ *  backing off, so a waiting requester gets the answer without waiting for the next poll. Between a receiving
+ *  binding's passes, a read-only look for new work (nominally every 10 s, outside the serial round, at most one per
+ *  binding) makes the binding due the same way when it finds work; the pass still takes it. */
 export class NetworkConnectorService {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private removalTimer: ReturnType<typeof setTimeout> | null = null;
@@ -556,14 +605,26 @@ export class NetworkConnectorService {
   private roundWanted = false;
   /** Whether the latest round found an active binding: set before its passes run. */
   private hasBindings = false;
+  /** The active bindings the latest round read, and the one whose pass is running now. */
+  private activeBindings: NetworkBinding[] = [];
+  private passing: string | null = null;
+  /** Per receiving binding, its look for new work between passes: when the next is due, the one in flight (at most one) and
+   *  the credential revision it was asked with, and the waiting hub items already signalled, so an item a pass couldn't
+   *  take doesn't make it due again and again. */
+  private readonly inbound = new Map<string, { nextAt: number; failures: number; seen: Set<string>;
+    check: Promise<void> | null; abort: AbortController | null; revision: number }>();
+  private inboundTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly inboundCheckMs: number;
   private unsubscribeChanges: (() => void) | null = null;
   private readonly changed = new Set<string>();
   private changeTimer: ReturnType<typeof setTimeout> | null = null;
   readonly intervalMs: number;
   private readonly maxBackoffMs: number;
 
-  constructor(private readonly deps: NetworkConnectorDeps, opts: { intervalMs?: number; maxBackoffMs?: number; random?: () => number } = {}) {
+  constructor(private readonly deps: NetworkConnectorDeps,
+    opts: { intervalMs?: number; maxBackoffMs?: number; random?: () => number; inboundCheckMs?: number } = {}) {
     this.intervalMs = opts.intervalMs ?? 30_000;
+    this.inboundCheckMs = opts.inboundCheckMs ?? INBOUND_CHECK_MS;
     this.maxBackoffMs = Math.max(this.intervalMs, opts.maxBackoffMs ?? 300_000);
     this.random = opts.random ?? Math.random;
   }
@@ -583,6 +644,7 @@ export class NetworkConnectorService {
     this.unsubscribeChanges = this.deps.queueRepo.subscribeChanges((qitemId) => this.noteChange(qitemId));
     this.schedule(0);
     this.scheduleRemovals(0);
+    this.scheduleInbound(this.inboundTick());
   }
 
   async stop(): Promise<void> {
@@ -595,7 +657,79 @@ export class NetworkConnectorService {
     if (this.changeTimer) clearTimeout(this.changeTimer);
     this.timer = null; this.removalTimer = null; this.changeTimer = null;
     this.changed.clear();
-    await Promise.all([this.inFlight, this.removalInFlight]);
+    if (this.inboundTimer) clearTimeout(this.inboundTimer);
+    this.inboundTimer = null;
+    const checks = [...this.inbound.values()].map((state) => { state.abort?.abort(); return state.check; });
+    await Promise.all([this.inFlight, this.removalInFlight, ...checks]);
+  }
+
+  /** New work is waiting on the hub for these bindings: the same due signal as a ready result. */
+  workWaiting(bindingIds: string[]): void { this.resultReady(bindingIds); }
+
+  private inboundTick(): number {
+    return Math.max(250, Math.min(1_000, Math.round(this.inboundCheckMs / 4)));
+  }
+
+  private scheduleInbound(ms: number): void {
+    if (this.stopped) return;
+    this.inboundTimer = setTimeout(() => {
+      try { this.checkInbound(); } catch (error) { this.deps.log?.(`network connector: the look for new work failed here: ${(error as Error).message}`); }
+      this.scheduleInbound(this.inboundTick());
+    }, ms);
+    this.inboundTimer.unref?.();
+  }
+
+  /** Starts a look for new work for each receiving binding whose look is due. Nothing runs for a binding that isn't active,
+   *  doesn't take work, is backing off, is already due for its pass, or has its pass or a look in flight. A look still
+   *  waiting on the hub for a binding that has ended or had its credential replaced since is closed. Exposed for tests. */
+  checkInbound(): void {
+    if (this.stopped || !this.stopping) return;
+    const at = (this.deps.now ?? (() => new Date()))().getTime();
+    // The active list is read again only at the next round, so a look in flight is checked against the binding as it is
+    // now: one that ended, or whose credential was replaced, is closed at once rather than left waiting on the hub.
+    for (const [id, state] of this.inbound) {
+      if (!state.check) continue;
+      const now = this.deps.bindings.get(id);
+      if (!now || now.state !== "active" || (now.credentialRevision ?? 0) !== state.revision) state.abort?.abort();
+    }
+    const active = new Set(this.activeBindings.map((b) => b.id));
+    for (const [id, state] of this.inbound) if (!active.has(id)) { state.abort?.abort(); this.inbound.delete(id); }
+    if (!this.hasBindings) return;
+    for (const binding of this.activeBindings) {
+      const due = this.due.get(binding.id);
+      if (!due?.last?.receives || due.failing || due.at <= at || this.passing === binding.id) continue;
+      let state = this.inbound.get(binding.id);
+      if (!state) {
+        // Spread first looks over the interval, so bindings don't all ask at once.
+        state = { nextAt: at + Math.round(this.random() * this.inboundCheckMs), failures: 0, seen: new Set(), check: null, abort: null, revision: 0 };
+        this.inbound.set(binding.id, state);
+      }
+      if (state.check || state.nextAt > at) continue;
+      const look = state;
+      look.nextAt = at + Math.round(this.inboundCheckMs * (1 + (this.random() * 0.4 - 0.2)));
+      look.abort = new AbortController();
+      look.revision = binding.credentialRevision ?? 0;
+      look.check = checkNetworkInbound(this.deps, binding, { signal: look.abort.signal })
+        .then((found) => this.afterInboundCheck(binding.id, look, found))
+        .catch(() => {})
+        .finally(() => { look.check = null; look.abort = null; });
+    }
+  }
+
+  private afterInboundCheck(id: string, look: { nextAt: number; failures: number; seen: Set<string> }, found: NetworkInboundCheck): void {
+    if (this.stopped || this.inbound.get(id) !== look) return;
+    if ("error" in found) {
+      if (found.error === "ended") return;
+      // A failing look waits longer each time, up to the pass interval; it never marks the binding due or records an error.
+      look.failures++;
+      const at = (this.deps.now ?? (() => new Date()))().getTime();
+      look.nextAt = at + Math.min(this.intervalMs, this.inboundCheckMs * 2 ** look.failures);
+      return;
+    }
+    look.failures = 0;
+    const fresh = found.pending.filter((qitemId) => !look.seen.has(qitemId));
+    look.seen = new Set(found.pending);
+    if (fresh.length) this.workWaiting([id]);
   }
 
   /** A result became ready for these bindings: each that's active and not backing off is due now, and a round starts as
@@ -646,13 +780,18 @@ export class NetworkConnectorService {
       const at = (this.deps.now ?? (() => new Date()))().getTime();
       const active = this.deps.bindings.active();
       this.hasBindings = active.length > 0;
+      this.activeBindings = active;
       for (const id of [...this.due.keys()]) if (!active.some((b) => b.id === id)) this.due.delete(id);
       for (const binding of active) {
         if (this.stopped) break;
         const due = this.due.get(binding.id);
         if (due && due.at > at) continue;
         const signalsBefore = this.readySignals.get(binding.id) ?? 0;
-        const pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal });
+        this.passing = binding.id;
+        // A look for new work still in flight for this binding is the pass's to answer now.
+        this.inbound.get(binding.id)?.abort?.abort();
+        let pass: NetworkPassResult;
+        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal }); } finally { this.passing = null; }
         // A result that became ready during this pass may have been read before it closed; it keeps the binding due.
         const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
         // Soon after connect, a network still setting the participant up isn't a failure to back off from.

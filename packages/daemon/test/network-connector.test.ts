@@ -19,7 +19,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubFailure, parseHubToolResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
@@ -508,6 +508,279 @@ describe("network connector", () => {
       expect(networkBindingsReadyAfter(db, local.qitemId)).toHaveLength(1);
       await new NetworkConnectorService(deps, { intervalMs: 30_000 }).round();
       expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+    });
+  });
+
+  describe("new hub work is noticed between passes by a read-only look, and taken by the ordinary pass", () => {
+    // A receiving binding's pass comes every 30 s (with jitter). Between passes a short look, nominally every 10 s
+    // (here 200 ms), reads the participant's waiting items; work it finds makes the binding due through the same signal
+    // a ready result uses. The look never claims or creates: the pass does that, as before.
+    let service: NetworkConnectorService | null = null;
+    afterEach(async () => { await service?.stop(); service = null; });
+    const PROMPT = { timeout: 2_000, interval: 20 };
+    const LOOK_LIMIT = 5;
+    /** The look's own read is the only pending read with its limit; the pass reads pending a page of 25 at a time. */
+    const lookConnect = (opts: { stall?: (signal?: AbortSignal) => Promise<void>; fail?: (url: string) => boolean; counts?: { looks: number; passes: number } } = {}): HubConnect =>
+      async (url, token, signal) => {
+        if (opts.fail?.(url)) throw new HubError("unavailable", "The hub couldn't be reached: connect ECONNREFUSED");
+        const session = await hub.connect(url, token, signal);
+        return { ...session, listOwned: async (state, limit) => {
+          if (state === "pending" && limit === LOOK_LIMIT) {
+            if (opts.counts) opts.counts.looks++;
+            // As the real transport does, an abort closes the connection under a call still waiting on the hub.
+            if (opts.stall) await Promise.race([opts.stall(signal), new Promise<never>((_, reject) => {
+              if (signal?.aborted) reject(new HubError("unavailable", "The connection was closed."));
+              signal?.addEventListener("abort", () => reject(new HubError("unavailable", "The connection was closed.")), { once: true });
+            })]);
+          } else if (state === "in-progress" && opts.counts) opts.counts.passes++;
+          return session.listOwned(state, limit);
+        } };
+      };
+    const started = (extra: Partial<NetworkConnectorDeps> = {}, opts: { intervalMs?: number } = {}) => {
+      service = new NetworkConnectorService({ ...deps, ...extra }, { intervalMs: opts.intervalMs ?? 30_000, random: () => 0.5, inboundCheckMs: 200 });
+      service.start();
+      return service;
+    };
+    const firstPass = async (s: NetworkConnectorService) => vi.waitFor(() => expect(s.snapshot().bindings[0]?.lastPass?.receives).toBe(true), PROMPT);
+
+    it("work created on the hub just after a pass is taken within moments, though the next pass is 30 s away", async () => {
+      bind();
+      const s = started({ connect: lookConnect() });
+      await firstPass(s);
+      expect(Date.parse(s.snapshot().bindings[0]!.nextPassAt!) - Date.now()).toBeGreaterThan(20_000);
+      hub.add("hub-look-1");
+      await vi.waitFor(() => expect(runs("hub-look-1")).toHaveLength(1), PROMPT);
+      expect(hub.items.get("hub-look-1")!.state).toBe("in-progress");
+    });
+
+    it("an empty look costs one read and changes nothing; a look claims and creates nothing itself", async () => {
+      bind();
+      const counts = { looks: 0, passes: 0 };
+      const s = started({ connect: lookConnect({ counts }) });
+      await firstPass(s);
+      const nextPass = s.snapshot().bindings[0]!.nextPassAt;
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThanOrEqual(3), PROMPT);
+      expect(counts.passes).toBe(1);
+      expect(s.snapshot().bindings[0]!.nextPassAt).toBe(nextPass);
+      expect(repo.list({ limit: 50 })).toHaveLength(0);
+    });
+
+    it("work that arrives while a pass runs is found by the next look, with no look during the pass", async () => {
+      bind();
+      const counts = { looks: 0, passes: 0 };
+      let looksDuringPass = -1;
+      hub.duringClaim = async (id) => {
+        if (id !== "hub-look-3a") return;
+        hub.add("hub-look-3b");
+        looksDuringPass = counts.looks;
+        // Two look intervals: a look due meanwhile waits for the pass.
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        looksDuringPass = counts.looks - looksDuringPass;
+      };
+      const s = started({ connect: lookConnect({ counts }) });
+      await firstPass(s);
+      hub.add("hub-look-3a");
+      await vi.waitFor(() => expect(runs("hub-look-3b")).toHaveLength(1), PROMPT);
+      expect(runs("hub-look-3a")).toHaveLength(1);
+      expect(looksDuringPass).toBe(0);
+    });
+
+    it("an item a pass can't take is signalled once, not again and again; a repeated signal runs one pass", async () => {
+      bind();
+      const counts = { looks: 0, passes: 0 };
+      hub.duringClaim = async (id) => { if (id === "hub-look-4") throw new HubError("refused", "Claimed elsewhere."); };
+      const s = started({ connect: lookConnect({ counts }) });
+      await firstPass(s);
+      hub.add("hub-look-4");
+      await vi.waitFor(() => expect(counts.passes).toBe(2), PROMPT);
+      const looks = counts.looks;
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThanOrEqual(looks + 4), PROMPT);
+      expect(counts.passes).toBe(2);
+      expect(runs("hub-look-4")).toHaveLength(0);
+      s.workWaiting([s.snapshot().bindings[0]!.id]);
+      s.workWaiting([s.snapshot().bindings[0]!.id]);
+      await vi.waitFor(() => expect(counts.passes).toBe(3), PROMPT);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(counts.passes).toBe(3);
+    });
+
+    it("a failing binding gets no looks while it backs off, and another binding's work is still found", async () => {
+      const bad = bindings.create({ session: "dev-impl@lab", hubUrl: "https://bad.example/mcp", hubSeat: PARTICIPANT, token: "tok-bad" });
+      const rigs = new RigRepository(db);
+      const node2 = rigs.addNode(rigs.createRig("lab2").id, "impl", { runtime: "claude-code" });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s2', ?, 'dev-impl@lab2', 'running')").run(node2.id);
+      const good = bindings.create({ session: "dev-impl@lab2", hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "tok-good" });
+      const asked: string[] = [];
+      const s = started({ connect: async (url, token, signal) => { asked.push(url); return lookConnect({ fail: (u) => u.includes("bad.example") })(url, token, signal); } });
+      await vi.waitFor(() => {
+        const snap = new Map(s.snapshot().bindings.map((x) => [x.id, x]));
+        expect(snap.get(bad.id)).toMatchObject({ backoffMs: 60_000 });
+        expect(snap.get(good.id)?.lastPass?.receives).toBe(true);
+      }, PROMPT);
+      const badAsks = asked.filter((u) => u.includes("bad.example")).length;
+      hub.add("hub-look-5");
+      await vi.waitFor(() => expect(runs("hub-look-5")).toHaveLength(1), PROMPT);
+      expect(asked.filter((u) => u.includes("bad.example")).length).toBe(badAsks);
+    });
+
+    it("with the interval at the backoff cap, a binding whose pass failed after reading the tool list gets no looks while it backs off", async () => {
+      // At a 300 s interval (the default backoff cap) a failure's backoff equals the interval. The pass here fails after
+      // it found the binding takes work, so only the failure itself can stop the looks.
+      bind();
+      const counts = { looks: 0, passes: 0 };
+      let midPassFailure = false;
+      const connect = lookConnect({ counts });
+      const s = started({ connect: async (url, token, signal) => {
+        const session = await connect(url, token, signal);
+        return { ...session, listOwned: async (state, limit) => {
+          if (midPassFailure && state === "pending" && limit !== LOOK_LIMIT) throw new HubError("unavailable", "The hub stopped answering.");
+          return session.listOwned(state, limit);
+        } };
+      } }, { intervalMs: 300_000 });
+      await firstPass(s);
+      midPassFailure = true;
+      s.resultReady([s.snapshot().bindings[0]!.id]);
+      await vi.waitFor(() => expect(s.snapshot().bindings[0]).toMatchObject({ backoffMs: 300_000,
+        lastPass: expect.objectContaining({ error: "unavailable", receives: true }) }), PROMPT);
+      const looks = counts.looks;
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect(counts.looks).toBe(looks);
+    });
+
+    it.each(["stop", "unbind", "credential"] as const)("a look whose answer arrives after a %s makes nothing due and takes nothing", async (end) => {
+      const b = bind();
+      let release!: () => void;
+      let stalled!: () => void;
+      const stalledNow = new Promise<void>((resolve) => { stalled = resolve; });
+      const counts = { looks: 0, passes: 0 };
+      const s = started({ connect: lookConnect({ counts, stall: () => { stalled(); return new Promise<void>((resolve) => { release = resolve; }); } }) });
+      await firstPass(s);
+      hub.add("hub-look-6");
+      await stalledNow;
+      const passes = counts.passes;
+      if (end === "stop") {
+        const asked = Date.now();
+        await s.stop();
+        expect(Date.now() - asked).toBeLessThan(1_000);
+      } else if (end === "unbind") bindings.disconnect(b.id);
+      else bindings.rotateCredential(b.id, { expectedRevision: bindings.get(b.id)!.credentialRevision ?? 0, token: "tok-2" });
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(counts.passes).toBe(passes);
+      expect(runs("hub-look-6")).toHaveLength(0);
+      expect(hub.items.get("hub-look-6")!.state).toBe("pending");
+    });
+
+    it.each(["unbind", "credential"] as const)("a %s closes a look still waiting on the hub, before the hub answers it", async (end) => {
+      // The hub never answers here until released: only the connector's own abort can end the look's read. The look's own
+      // deadline is 8 s, so a close within a second of the change isn't the deadline's.
+      const b = bind();
+      let release!: () => void;
+      let lookSignal: AbortSignal | undefined;
+      const closed: AbortSignal[] = [];
+      const inner = lookConnect({ stall: (signal) => { lookSignal = signal; return new Promise<void>((resolve) => { release = resolve; }); } });
+      const s = started({ connect: async (url, token, signal) => {
+        const session = await inner(url, token, signal);
+        return { ...session, end: async () => { if (signal) closed.push(signal); await session.end(); } };
+      } });
+      await firstPass(s);
+      await vi.waitFor(() => expect(lookSignal).toBeDefined(), PROMPT);
+      expect(lookSignal!.aborted).toBe(false);
+      expect(closed).not.toContain(lookSignal);
+      const changedAt = Date.now();
+      if (end === "unbind") bindings.disconnect(b.id);
+      else bindings.rotateCredential(b.id, { expectedRevision: bindings.get(b.id)!.credentialRevision ?? 0, token: "tok-2" });
+      await vi.waitFor(() => {
+        expect(lookSignal!.aborted).toBe(true);
+        expect(closed).toContain(lookSignal);
+      }, PROMPT);
+      expect(Date.now() - changedAt).toBeLessThan(1_000);
+      release();
+    });
+
+    it("after a restart the same work isn't taken twice, and the result goes back once", async () => {
+      bind();
+      const first = started({ connect: lookConnect() });
+      await firstPass(first);
+      hub.add("hub-look-7");
+      await vi.waitFor(() => expect(runs("hub-look-7")).toHaveLength(1), PROMPT);
+      await first.stop();
+      const second = started({ connect: lookConnect() });
+      await firstPass(second);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(runs("hub-look-7")).toHaveLength(1);
+      const local = runs("hub-look-7")[0]!;
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Once." });
+      await vi.waitFor(() => expect(hub.items.get("hub-look-7")).toMatchObject({ state: "done", resolution: "Once." }), PROMPT);
+      expect(hub.closes).toBe(1);
+    });
+
+    it("when every look fails, the regular pass still takes the work", async () => {
+      bind();
+      const counts = { looks: 0, passes: 0 };
+      const s = started({ connect: lookConnect({ counts, stall: () => Promise.reject(new HubError("unavailable", "look failed")) }) }, { intervalMs: 1_000 });
+      await firstPass(s);
+      hub.add("hub-look-8");
+      await vi.waitFor(() => expect(runs("hub-look-8")).toHaveLength(1), { timeout: 3_000, interval: 20 });
+      expect(counts.looks).toBeGreaterThan(0);
+    });
+
+    it("a look's answer that comes back after its own deadline isn't used: the look reads unavailable", async () => {
+      const b = bind();
+      hub.add("hub-look-late");
+      // A transport that doesn't close the call when the deadline passes: the list answers 150 ms later, whatever the signal.
+      const connect: HubConnect = async (url, token, signal) => {
+        const session = await hub.connect(url, token, signal);
+        return { ...session, listOwned: async (state, limit) => {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          return session.listOwned(state, limit);
+        } };
+      };
+      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 50 })).toEqual({ error: "unavailable" });
+      // Within its deadline the same look finds the item.
+      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-late"] });
+    });
+
+    it("counts one look's actual MCP HTTP requests against a real Streamable HTTP hub", async () => {
+      const { createServer } = await import("node:http");
+      const { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
+      const { StreamableHTTPServerTransport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
+      const { CallToolRequestSchema, ListToolsRequestSchema } = await import("@modelcontextprotocol/sdk/types.js");
+      const requests: string[] = [];
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", (chunk) => { raw += chunk; });
+        req.on("end", () => {
+          let body: unknown;
+          try { body = raw ? JSON.parse(raw) : undefined; } catch { body = undefined; }
+          const rpc = Array.isArray(body) ? body.map((m: { method?: string }) => m.method).join("+") : (body as { method?: string } | undefined)?.method;
+          requests.push(`${req.method} ${rpc ?? "-"}`);
+          const mcp = new Server({ name: "count hub", version: "1" }, { capabilities: { tools: {} } });
+          mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: "rig_queue_list", inputSchema: { type: "object" as const } }] }));
+          mcp.setRequestHandler(CallToolRequestSchema, async () => ({ content: [{ type: "text" as const, text: "[]" }] }) as never);
+          const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+          res.on("close", () => { void transport.close(); void mcp.close(); });
+          void mcp.connect(transport).then(() => transport.handleRequest(req, res, body));
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      try {
+        const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+        const b = bindings.create({ session: "dev-impl@lab", hubUrl: url, hubSeat: PARTICIPANT, token: "tok-count", allowHttp: true });
+        const found = await checkNetworkInbound({ ...deps, connect: connectMcpHub }, bindings.get(b.id)!);
+        expect(found).toEqual({ pending: [] });
+        console.log(`[inbound look requests] ${requests.length}: ${requests.join(", ")}`);
+        // One look over the SDK's Streamable HTTP client: initialize, its initialized notification, the list call, and
+        // the client's optional server-event GET. No tool catalog read.
+        expect(requests.filter((r) => r === "POST initialize")).toHaveLength(1);
+        expect(requests.filter((r) => r === "POST notifications/initialized")).toHaveLength(1);
+        expect(requests.filter((r) => r === "POST tools/call")).toHaveLength(1);
+        expect(requests.filter((r) => r.includes("tools/list"))).toHaveLength(0);
+        expect(requests.filter((r) => r.startsWith("GET")).length).toBeLessThanOrEqual(1);
+        expect(requests.length).toBeLessThanOrEqual(4);
+      } finally {
+        await new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
+      }
     });
   });
 
