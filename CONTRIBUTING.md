@@ -81,6 +81,10 @@ specific failure. Each shipped skill has one editable home in this repository (s
 ["A shipped skill" in ARCHITECTURE.md](ARCHITECTURE.md#a-shipped-skill)). Edit its home, run
 `npm run mirror-skills` to regenerate its other copies and refresh the digests, then run
 `npm run mirror-skills:check` and commit the result. The apply reads nothing outside the repository.
+For the four OpenRig upgrade helpers, edit the TypeScript sources in
+`scripts/openrig-upgrade/` and run `npm run generate:upgrade-helpers` to regenerate
+the shipped `.mjs` entry points and their mirrors. Commit the sources and generated
+files together. `npm run check:upgrade-helpers` checks the sources and generated entry points.
 The repository checks include a docs guard: a
 tracked file under `docs/` must be in `docs/as-built/`, `docs/reference/` or `docs/releases/`
 (`docs/DESIGN.md` is the one exception). They check that shipped first-run text names only teams, skills and

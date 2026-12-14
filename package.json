@@ -14,7 +14,7 @@
   "scripts": {
     "build": "npm run build --workspaces",
     "test": "npm run test:repo && npm run test:workspaces",
-    "test:repo": "npm run build -w packages/work-rules && npm run build -w packages/daemon && node --test --test-concurrency=1 scripts/*.test.mjs && node --import tsx scripts/check-first-run-references.mjs && node scripts/check-docs-guard.mjs && node scripts/mirror-skills.mjs --check && node scripts/generate-context-packs.mjs --check",
+    "test:repo": "npm run check:upgrade-helpers && npm run build -w packages/work-rules && npm run build -w packages/daemon && node --test --test-concurrency=1 scripts/*.test.mjs && node --import tsx scripts/check-first-run-references.mjs && node scripts/check-docs-guard.mjs && node scripts/mirror-skills.mjs --check && node scripts/generate-context-packs.mjs --check",
     "test:workspaces": "npm run test -w packages/work-rules -w packages/daemon -w packages/cli -w packages/tui",
     "test:ui": "npm run test -w packages/ui",
     "typecheck:prep": "npm run build -w packages/work-rules && npm run build -w packages/daemon",
@@ -22,6 +22,9 @@
     "build:package": "node scripts/run-package-build.mjs",
     "pack:release": "node scripts/pack-release.mjs",
     "test:tui-package": "node scripts/test-tui-package.mjs",
+    "generate:upgrade-helpers": "npm run typecheck:upgrade-helpers && node --import tsx scripts/openrig-upgrade/generate.mts && npm run mirror-skills",
+    "check:upgrade-helpers": "npm run typecheck:upgrade-helpers && node --import tsx scripts/openrig-upgrade/generate.mts --check",
+    "typecheck:upgrade-helpers": "tsc -p scripts/openrig-upgrade && tsc -p scripts/openrig-upgrade/tsconfig.telemetry.json",
     "mirror-skills": "node scripts/mirror-skills.mjs",
     "mirror-skills:check": "node scripts/mirror-skills.mjs --check",
     "generate-context-packs": "node scripts/generate-context-packs.mjs",
