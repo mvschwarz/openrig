@@ -68,7 +68,7 @@ function observedBurn(rows: ContextSample[]) {
     if (!prior) continue;
     if (input < prior.input || output < prior.output) {
       resets += 1;
-    } else if (prior.at < at) {
+    } else if (prior.at <= at) {
       tokens += (input - prior.input) + (output - prior.output);
       pairs += 1;
     }

@@ -244,6 +244,12 @@ describe("rig usage CLI grammar (daemon-backed)", () => {
       expect(out).toContain("worker [unassigned, gone]");
     });
 
+    it("counts ordered counter growth at the same capture timestamp", async () => {
+      contextRows = [sample("a", -30, 10), sample("a", -30, 20), sample("a", -20, 30)];
+      const payload = JSON.parse((await compare(["--json"])).logs[0]!);
+      expect(payload.seats[0].current).toMatchObject({ tokens: 20, pairs: 2, resets: 0 });
+    });
+
     it("keeps seat results when an older daemon cannot report rig attribution", async () => {
       contextRows = [{ ...sample("a", -15, 10), currentRig: undefined }];
       const payload = JSON.parse((await compare(["--json"])).logs[0]!);
