@@ -28,6 +28,28 @@ where the HTTP read is strict. It leaves out an explicitly empty `cursor`, `node
 "Ignored empty optional argument(s): nodeId.". A direct HTTP read with an empty value
 returns 400 `telemetry_invalid_request` instead.
 
+## Troubleshoot across seats
+
+```sh
+rig telemetry timeline RIG_ID --since 2026-10-04T09:00:00Z --limit 25
+rig telemetry timeline RIG_ID --node NODE_ID --until 2026-10-04T10:00:00Z --json
+```
+
+The timeline shows recorded launches, startup failures and readiness, stops,
+handovers, in-place restart steps, keep-alive attempts and outcomes, and restore
+milestones across the rig. Use immutable rig and node IDs, including IDs for
+seats that have since been removed. Rows are shown oldest to newest by UTC
+timestamp, with event sequence breaking ties. Event types describe the journal
+entry. For example, a restart finishing does not establish that it succeeded.
+
+The daemon scans up to the newest 2,048 retained append records for the rig.
+Optional inclusive time bounds and node filtering apply inside that scan.
+Time bounds require ISO timestamps with an explicit timezone. The result keeps
+the newest matching events in that scan (default 50, maximum 128). JSON reports
+scan and result truncation separately, counts omitted undated events, and
+identifies the source stream and daemon boot. Historical completeness remains
+unknown. Event payloads, command content and current seat names are excluded.
+
 ## HTTP and envelope
 
 These reads use the daemon's existing browser/access boundary:
@@ -37,8 +59,11 @@ These reads use the daemon's existing browser/access boundary:
 | `/api/telemetry/v1/events` | `cursor`, `limit`, `start=latest\|retained`, `nodeId`, `rigId` |
 | `/api/telemetry/v1/queue-transitions` | `cursor`, `limit`, `start=latest\|retained`, `qitemId` |
 | `/api/telemetry/v1/nodes/:nodeId/tenures` | `cursor`, `limit` |
+| `/api/telemetry/v1/timeline` | required `rigId`, optional `nodeId`, `since`, `until`, `limit` |
 
-The envelope contains `schemaVersion: 1`, `stream`, `observedAt`, `source`, `rows`,
+The timeline has its own envelope with `filters`, `rows`, `source`, and
+`coverage` and does not use cursors. The paged envelope contains
+`schemaVersion: 1`, `stream`, `observedAt`, `source`, `rows`,
 `page`, and `coverage`. Integer IDs are **decimal strings**, including values larger
 than JavaScript's safe integer range. `--json` preserves the complete envelope.
 

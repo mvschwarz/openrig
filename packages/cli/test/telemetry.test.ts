@@ -99,4 +99,42 @@ describe("rig telemetry", () => {
         expect(body.page).toMatchObject({ scanned: 2, filtered: 2, lastScanned: "2", through: "5", hasMore: true });
         expect(body.coverage.historyCompleteness).toBe("unknown");
     });
+    it("orders cross-seat events by time and exposes both scan and result truncation without reading payloads", async () => {
+        const db = new Database(":memory:");
+        databases.push(db);
+        db.exec(eventsSchema.sql);
+        const insert = db.prepare("INSERT INTO events(rig_id, node_id, type, payload, created_at) VALUES (?, ?, ?, 'private command', ?)");
+        db.transaction(() => {
+            for (let i = 0; i < 2048; i++)
+                insert.run("rig-a", "seat-a", "unrelated.event", "2026-10-04 09:00:00");
+            insert.run("rig-b", "seat-a", "node.startup_failed", "2026-10-04 10:00:01");
+            insert.run("rig-a", "seat-b", "seat.keep_alive.recovered", "2026-10-04 10:00:02");
+            insert.run("rig-a", "seat-a", "node.startup_failed", "2026-10-04 10:00:01");
+            insert.run("rig-a", "seat-b", "seat.keep_alive.attempted", "2026-10-04 10:00:00");
+            insert.run("rig-a", "seat-b", "node.startup_failed", "unknown");
+        })();
+        const app = new Hono().route("/api/telemetry", telemetryRoutes({ db: () => db, source: { hostId: "fixture", bootEpoch: "boot" } }));
+        const respond = async (path: string) => {
+            const response = await app.request(path);
+            return { status: response.status, data: await response.json() };
+        };
+        const result = await run(["timeline", "rig-a", "--since", "2026-10-04T11:00:00+01:00", "--limit", "2", "--json"], respond);
+        const output = result.logs.join("\n");
+        expect(output).not.toContain("private command");
+        expect(JSON.parse(output)).toMatchObject({
+            source: { stream: "events", hostId: "fixture", bootEpoch: "boot" },
+            rows: [
+                { nodeId: "seat-a", type: "node.startup_failed", createdAt: "2026-10-04T10:00:01.000Z" },
+                { nodeId: "seat-b", type: "seat.keep_alive.recovered", createdAt: "2026-10-04T10:00:02.000Z" },
+            ],
+            coverage: { scanned: 2048, scanTruncated: true, resultTruncated: true, undated: 1 },
+        });
+        const seat = await run(["timeline", "rig-a", "--node", "seat-b", "--until", "2026-10-04T10:00:00Z"], respond);
+        expect(seat.logs.join("\n")).toContain('"seat-b"  seat.keep_alive.attempted');
+        expect(seat.logs.join("\n")).not.toContain("seat.keep_alive.recovered");
+        expect(seat.logs.join("\n")).toContain("Source scan truncated");
+        const invalid = await run(["timeline", "rig-a", "--since", "2026-10-04T10:00:00", "--json"], respond);
+        expect(invalid.exit).toBe(1);
+        expect(JSON.parse(invalid.logs.join("\n"))).toMatchObject({ code: "telemetry_invalid_request" });
+    });
 });
