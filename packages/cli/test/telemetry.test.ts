@@ -136,5 +136,10 @@ describe("rig telemetry", () => {
         const invalid = await run(["timeline", "rig-a", "--since", "2026-10-04T10:00:00", "--json"], respond);
         expect(invalid.exit).toBe(1);
         expect(JSON.parse(invalid.logs.join("\n"))).toMatchObject({ code: "telemetry_invalid_request" });
+        const impossible = await run(["timeline", "rig-a", "--since", "2026-02-30T00:00:00Z", "--json"], respond);
+        expect(impossible.exit).toBe(1);
+        const wide = await run(["timeline", "rig-a", "--since", "2024-02-29T00:00:00Z",
+            "--until", "9999-12-31T23:59:59-01:00", "--json"], respond);
+        expect(JSON.parse(wide.logs.join("\n")).rows).toHaveLength(3);
     });
 });

@@ -109,7 +109,10 @@ function timelineBound(name: string, value?: string): string | null {
     if (value === undefined)
         return null;
     const normalized = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(value) ? utc(value) : null;
-    if (normalized === null)
+    // Check the written calendar date before applying the timezone offset.
+    // Date.parse otherwise rolls dates such as February 30 into March.
+    const date = value.slice(0, 10);
+    if (normalized === null || new Date(date).toISOString().slice(0, 10) !== date)
         throw new TelemetryInputError(`${name} must be an ISO timestamp with an explicit timezone`);
     return normalized;
 }
@@ -123,7 +126,9 @@ export function readTelemetryTimeline(db: Database.Database, source: TelemetrySo
         throw new TelemetryInputError("A rig ID is required");
     const nodeId = boundedFilter(input.nodeId);
     const since = timelineBound("since", input.since), until = timelineBound("until", input.until);
-    if (since !== null && until !== null && since > until)
+    const lower = since === null ? -Infinity : Date.parse(since);
+    const upper = until === null ? Infinity : Date.parse(until);
+    if (lower > upper)
         throw new TelemetryInputError("since must be at or before until");
     const limit = Number(input.limit ?? "50");
     if (!/^[0-9]+$/.test(input.limit ?? "50") || limit < 1 || limit > TELEMETRY_LIMITS.rows)
@@ -148,12 +153,13 @@ export function readTelemetryTimeline(db: Database.Database, source: TelemetrySo
             undated++;
             return [];
         }
-        if ((since !== null && createdAt < since) || (until !== null && createdAt > until))
+        const time = Date.parse(createdAt);
+        if (time < lower || time > upper)
             return [];
         return [{ seq: event._id, nodeId: event.nodeId, type: event.type, createdAt }];
     });
     // The initial sequence-descending order supplies a stable tie-break for equal timestamps.
-    matches.sort((a, b) => a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0);
+    matches.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     const rows = matches.slice(0, limit).reverse();
     return {
         schemaVersion: 1, stream: "timeline", observedAt,
