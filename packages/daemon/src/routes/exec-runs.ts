@@ -41,7 +41,8 @@ const itemEnd = (item: ExecRunItem) => (item.kind === "event" ? item.event.seq :
  * arrives from now on. Live events are subscribed before the replay is read, and sent once. An erased run's stream says
  * so (`gap`, `erased`) and closes. A run never seen is 404.
  */
-export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, runId: string) {
+export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, runId: string,
+  opts: { allowed?: () => boolean; recheckMs?: number } = {}) {
   if (!events) return unavailable(c);
   const run = events.run(runId);
   if (!run) return c.json({ ok: false, code: "run_not_found", message: `There's no exec run ${runId}.` }, 404);
@@ -50,9 +51,16 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
   const last = lastRaw !== undefined && /^\d+$/.test(lastRaw.trim()) ? Number(lastRaw.trim()) : null;
 
   return streamSSE(c, async (stream) => {
-    const write = (item: ExecRunItem) => item.kind === "event"
-      ? stream.writeSSE({ id: String(item.event.seq), data: JSON.stringify(item.event) })
-      : stream.writeSSE({ event: "gap", data: JSON.stringify(item.gap) });
+    // A caller with a credential (the app route) is checked again before each item and every `recheckMs`: once it no
+    // longer may read the run, the stream ends.
+    let refused = false;
+    const allowed = () => { if (!refused && opts.allowed && !opts.allowed()) refused = true; return !refused; };
+    const write = async (item: ExecRunItem) => {
+      if (!allowed()) { finish(); return; }
+      await (item.kind === "event"
+        ? stream.writeSSE({ id: String(item.event.seq), data: JSON.stringify(item.event) })
+        : stream.writeSSE({ event: "gap", data: JSON.stringify(item.gap) }));
+    };
     const erasedGap = (gap: ExecRunGap) => stream.writeSSE({ event: "gap", data: JSON.stringify(gap) });
     if (run.erasedAt) {
       await erasedGap({ runId, fromSeq: 1, toSeq: Math.max(1, run.lastSeq), reason: "erased" });
@@ -61,6 +69,7 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
 
     let finish = () => {};
     const done = new Promise<void>((resolve) => { finish = resolve; stream.onAbort(() => resolve()); });
+    const recheck = opts.allowed ? setInterval(() => { if (!allowed()) finish(); }, opts.recheckMs ?? 15_000) : null;
     const buffer: ExecRunItem[] = [];
     let replaying = true;
     let sentUpTo = 0;
@@ -85,7 +94,7 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
       const now = events.run(runId);
       sentUpTo = last ?? (replayAll ? 0 : (now?.lastSeq ?? run.lastSeq));
       for (const item of events.replay(runId, sentUpTo)) {
-        if (erased || stream.aborted) break;
+        if (erased || stream.aborted || refused) break;
         await write(item);
         sentUpTo = Math.max(sentUpTo, itemEnd(item));
       }
@@ -93,12 +102,14 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
         for (const item of buffer.splice(0)) await sendLive(item);
       }
       replaying = false;
+      if (refused) return;
       if (erased) {
         await erasedGap(erased);
         return;
       }
       await done;
     } finally {
+      if (recheck) clearInterval(recheck);
       unsubscribe();
     }
   });

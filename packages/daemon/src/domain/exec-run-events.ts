@@ -107,6 +107,14 @@ export class ExecRunEvents {
     this.maxBytes = bounds.maxBytes ?? EXEC_RUN_DEFAULT_BOUNDS.maxBytes;
   }
 
+  /** The rig of the run's row (its destination's), while the row exists: what a `run-read` grant is scoped to. */
+  rowRig(runId: string): string | null {
+    const run = this.run(runId);
+    const row = run ? this.repo.getById(run.qitemId) : null;
+    // `member@rig`, or `member@rig@host` for another host's: the rig is the second part either way.
+    return row?.destinationSession.split("@")[1] || null;
+  }
+
   run(runId: string): ExecRun | null {
     const row = this.db.prepare("SELECT * FROM exec_runs WHERE run_id = ?").get(runId) as RunRow | undefined;
     return row ? runFace(row) : null;
