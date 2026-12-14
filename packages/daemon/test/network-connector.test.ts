@@ -441,6 +441,38 @@ describe("network connector", () => {
       expect(hub.closes).toBe(1);
     });
 
+    it("with the interval at the backoff cap, a failing binding still keeps its backoff, and once a pass succeeds a close goes back at once again", async () => {
+      // A 300 s interval (OPENRIG_NETWORK_POLL_SECONDS=300) is the default backoff cap, so a failure's backoff equals the
+      // interval: whether the binding is failing can't be read from the duration.
+      const b = bind();
+      hub.add("hub-ready-6a");
+      hub.add("hub-ready-6b");
+      let now = new Date();
+      service = new NetworkConnectorService({ ...deps, now: () => now }, { intervalMs: 300_000, random: () => 0.5 });
+      service.start();
+      const s = service;
+      const first = await taken("hub-ready-6a");
+      const second = await taken("hub-ready-6b");
+      hub.down = true;
+      s.resultReady([b.id]);
+      await vi.waitFor(() => expect(s.snapshot().bindings[0]).toMatchObject({ backoffMs: 300_000, lastPass: expect.objectContaining({ error: "unavailable" }) }), PROMPT);
+      const attempts = hub.tokens.length;
+      await repo.update({ qitemId: first.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Later." });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(hub.tokens.length).toBe(attempts);
+      expect(hub.items.get("hub-ready-6a")!.state).toBe("in-progress");
+
+      // The backoff runs out and the next pass succeeds: the held close goes back with it.
+      hub.down = false;
+      now = new Date(now.getTime() + 300_001);
+      await s.round();
+      expect(hub.items.get("hub-ready-6a")).toMatchObject({ state: "done", resolution: "Later." });
+      // Healthy again: a close goes back within moments, though the next pass is 300 s away.
+      await repo.update({ qitemId: second.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Prompt." });
+      await vi.waitFor(() => expect(hub.items.get("hub-ready-6b")).toMatchObject({ state: "done", resolution: "Prompt." }), PROMPT);
+      expect(hub.closes).toBe(2);
+    });
+
     it("a close while the connector is stopped goes with its first round after a restart; a lost close answer is retried on the same receipt, once", async () => {
       bind();
       hub.add("hub-ready-5");

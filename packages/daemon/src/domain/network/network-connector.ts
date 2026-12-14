@@ -546,7 +546,9 @@ export class NetworkConnectorService {
   private inFlight: Promise<void> | null = null;
   private stopped = false;
   private stopping: AbortController | null = null;
-  private readonly due = new Map<string, { at: number; backoffMs: number; last: NetworkPassResult | null }>();
+  /** Each binding's next pass. `failing` is whether its last pass failed and it's backing off: kept apart from `backoffMs`,
+   *  which can equal the interval when the interval is at the backoff cap. */
+  private readonly due = new Map<string, { at: number; backoffMs: number; failing: boolean; last: NetworkPassResult | null }>();
   /** Per binding, how many ready results have made it due. A pass compares the count from before it ran, so a result
    *  that became ready while the pass was in flight isn't overwritten by that pass's own next-due time. */
   private readonly readySignals = new Map<string, number>();
@@ -606,7 +608,7 @@ export class NetworkConnectorService {
     for (const id of bindingIds) {
       this.readySignals.set(id, (this.readySignals.get(id) ?? 0) + 1);
       const due = this.due.get(id);
-      if (due && due.backoffMs > this.intervalMs) continue;
+      if (due?.failing) continue;
       if (due) due.at = Math.min(due.at, at);
       wanted = true;
     }
@@ -655,13 +657,14 @@ export class NetworkConnectorService {
         const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
         // Soon after connect, a network still setting the participant up isn't a failure to back off from.
         if (pass.settingUp && at - Date.parse(binding.createdAt) < SETUP_WINDOW_MS) {
-          this.due.set(binding.id, { at: at + Math.min(SETUP_RETRY_MS, this.intervalMs), backoffMs: due?.backoffMs ?? this.intervalMs, last: pass });
+          this.due.set(binding.id, { at: at + Math.min(SETUP_RETRY_MS, this.intervalMs), backoffMs: due?.backoffMs ?? this.intervalMs,
+            failing: due?.failing ?? false, last: pass });
           continue;
         }
         const failing = pass.error === "unavailable" || pass.error === "refused" || pass.error === "credential" || pass.error === "local";
         const backoffMs = failing ? Math.min(this.maxBackoffMs, (due?.backoffMs ?? this.intervalMs) * 2) : this.intervalMs;
         const jitter = 1 + (this.random() * 0.4 - 0.2);
-        this.due.set(binding.id, { at: readyMeanwhile && !failing ? at : at + Math.round(backoffMs * jitter), backoffMs, last: pass });
+        this.due.set(binding.id, { at: readyMeanwhile && !failing ? at : at + Math.round(backoffMs * jitter), backoffMs, failing, last: pass });
         if (readyMeanwhile && !failing) this.roundWanted = true;
       }
     })();
