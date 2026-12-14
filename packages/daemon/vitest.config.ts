@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { configDefaults, defineConfig } from "vitest/config";
 
 // Files that fail on competing CPU and process load rather than on an assertion run apart from the parallel pool,
@@ -22,6 +23,10 @@ export default defineConfig({
     // Vitest 5 defaults clearMocks to true. Keep Vitest 4's behavior: mock-call history made at module scope, in a
     // setup file or in a beforeAll survives into each test, so a "never called" assertion still sees those calls.
     clearMocks: false,
+    // Many files here start daemons, tmux servers and other processes of their own, so one worker per core can
+    // overload a laptop. Local runs are capped; CI keeps Vitest's default. VITEST_MAX_WORKERS and --maxWorkers
+    // still override it.
+    ...(process.env.CI === "true" ? {} : { maxWorkers: Math.max(1, Math.min(4, availableParallelism() - 1)) }),
     setupFiles: ["../../test/hermetic-env.setup.ts"],
     projects: [
       { extends: true, test: { name: "parallel", include: ["test/**/*.test.ts"], exclude: [...configDefaults.exclude, ...isolatedFiles], sequence: { groupOrder: 0 } } },

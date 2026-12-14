@@ -12,7 +12,7 @@
  * contract.
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -103,6 +103,38 @@ async function stopReservedChild(scaffold: HermeticScaffold): Promise<string | u
     for (const deadline = Date.now() + waitMs; !gone() && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 50));
   }
   return gone() ? undefined : `child PID ${pid} is not confirmed to have exited`;
+}
+
+/**
+ * End a scenario daemon and its tmux server, with every agent in it, for a worker that's going away: a stopped run skips
+ * afterAll, and both are detached, so nothing else ends them. A stopping worker may be killed while it waits for
+ * anything, so this waits for nothing: the daemon is signalled first, and the tmux kill runs as its own process.
+ */
+export function reapScenarioDaemon({ openrigHome, tmuxSocketPath }: Pick<HermeticScaffold, "openrigHome" | "tmuxSocketPath">): void {
+  const read = (name: string, parse: (text: string) => (number | undefined)[]) => {
+    try { return parse(readFileSync(join(openrigHome, name), "utf8")); }
+    catch { return []; } // not there, or half written
+  };
+  const pids = [
+    // daemon.json once it's up (one JSON document); the start reservation (a record per line) while it's still starting.
+    ...read("daemon.json", (text) => [JSON.parse(text).pid]),
+    ...read("daemon-start.lock", (text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line).childPid)),
+  ];
+  for (const pid of pids) if (pid !== undefined && pid > 1) try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+  if (existsSync(tmuxSocketPath)) spawn("tmux", ["-S", tmuxSocketPath, "kill-server"], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
+}
+
+/** Reaps the daemon if this worker ends before stop(). Returns what stop() calls to let go. */
+function reapOnWorkerEnd(scaffold: HermeticScaffold): () => void {
+  const reap = () => reapScenarioDaemon(scaffold);
+  const signals = (["SIGTERM", "SIGINT", "SIGHUP"] as const).map((signal) => {
+    // Ahead of the test setup's handlers, which delete the temp home these read.
+    const onSignal = () => { reap(); process.kill(process.pid, signal); };
+    process.prependOnceListener(signal, onSignal);
+    return () => process.removeListener(signal, onSignal);
+  });
+  process.once("exit", reap);
+  return () => { process.removeListener("exit", reap); for (const remove of signals) remove(); };
 }
 
 /** Reserve an ephemeral free port on 127.0.0.1 (closed immediately; best-effort). */
@@ -233,6 +265,7 @@ export async function spawnScenarioDaemon(
     await runRig(["daemon", "stop"], { ...scaffold.env, OPENRIG_URL: baseUrl }, rigBin, timeoutMs).catch(() => {});
   };
 
+  const letGo = reapOnWorkerEnd(scaffold);
   try {
     await startProc();
   } catch (error) {
@@ -245,6 +278,7 @@ export async function spawnScenarioDaemon(
     else if (recorded("daemon-start.lock")) {
       unconfirmed = await stopReservedChild(scaffold).catch((cause: Error) => `its identity couldn't be read: ${cause.message}`);
     }
+    letGo();
     return abandon(error, unconfirmed);
   }
 
@@ -262,6 +296,7 @@ export async function spawnScenarioDaemon(
     stop: async () => {
       await killProc();
       scaffold.cleanup();
+      letGo();
     },
   };
 }

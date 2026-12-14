@@ -26,7 +26,8 @@ import path from "node:path";
 //                         (SIGTERM skips "exit" hooks), kill every fixture whose name
 //                         carries THIS worker's pid.
 //   STARTUP REAP        — on setup start, kill fixtures whose worker pid is dead
-//                         (residue of killed workers, from this run or earlier ones).
+//                         (residue of killed workers, from this run or earlier ones), and the runner
+//                         check's servers whose check pid is dead (a SIGKILLed check can't end its own).
 // Reaping is idempotent, so the first worker of a run sweeps the residue and the rest
 // confirm nothing.
 
@@ -57,6 +58,9 @@ const available = tmuxAvailable();
 
 /** The worker pid sits directly after this prefix and nowhere else; the suffix is opaque. */
 const fixturePattern = /^openrig-fx-(\d+)(?:$|-)/;
+
+/** The runner conformance check (docs/reference/runner-conformance) names its server for its own pid. */
+const runnerCheckPattern = /^openrig-runner-check-(\d+)$/;
 
 /** A fixture socket name for THIS worker: `openrig-fx-<pid>-<suffix>`. */
 export function tmuxFixtureName(suffix: string): string {
@@ -135,8 +139,8 @@ export function sweepStaleTmuxServers(): void {
   if (!available) return;
   for (const dir of tmuxSocketDirs()) {
     for (const name of listSockets(dir)) {
-      const worker = fixtureWorkerPid(name);
-      if (worker === undefined || pidAlive(worker)) continue;
+      const owner = fixtureWorkerPid(name) ?? Number(runnerCheckPattern.exec(name)?.[1] ?? Number.NaN);
+      if (Number.isNaN(owner) || pidAlive(owner)) continue;
       killServer(name, dir);
     }
   }

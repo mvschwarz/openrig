@@ -204,6 +204,18 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
 const launches = [];
+// The tmux server outlives this process, and every runner in it with it, so a check that's stopped (Ctrl-C, a
+// caller's timeout) ends the server before it goes. A stubborn agent ignores the hangup, so it's killed by pid.
+// The listeners stay until that's done: a second signal mustn't cut it short.
+const stopSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
+for (const signal of stopSignals) process.on(signal, () => {
+  const stubborn = launches.filter((h) => h.stubborn).flatMap((h) => h.events("started").map((e) => e.pid));
+  spawnSync("tmux", ["-L", socket, "kill-server"]);
+  for (const pid of stubborn) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
+  for (const each of stopSignals) process.removeAllListeners(each);
+  process.kill(process.pid, signal);
+});
 async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `runner-check-${label}-`));
   const cwd = join(dir, "work");
@@ -214,7 +226,7 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   const h = {
     label, dir, cwd, startedAt: Date.now(), token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
     generation: `gen-${id}`, attempt: `attempt-${id}`, recordPath: join(dir, "launch", "record.json"), agentLog: join(dir, "agent.jsonl"),
-    target: `check-${label}`,
+    target: `check-${label}`, stubborn: Boolean(scenario.stubborn),
   };
   if (asks) h.asks = { script: asks, byKey: new Map(), byId: new Map(), submitted: [] };
   tokens.set(h.token, h);
