@@ -5,7 +5,7 @@ import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { rigIdForHandle } from "../rig-handle.js";
 import { snapshotRigIds } from "../snapshot-rig-handle.js";
-import { compareSnapshots, formatSnapshotDiff, type SavedSnapshot } from "../snapshot-diff.js";
+import { compareSnapshots, formatLiveSnapshotDiff, formatSnapshotDiff, type LiveSnapshotDiff, type SavedSnapshot } from "@openrig/daemon/snapshot-diff";
 
 async function readSnapshot(client: DaemonClient, rigIds: string[], id: string): Promise<SavedSnapshot> {
   // URL normalization would turn these into a different route.
@@ -131,12 +131,48 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
     });
 
   cmd
-    .command("diff <rig> <before> <after>")
-    .description("Compare saved seat and topology records from two rig snapshots")
+    .command("diff <rig> <snapshot> [after]")
+    .description("Compare two saved snapshots, or preview a snapshot against the current rig")
+    .option("--live", "Use the current rig as the baseline and the saved snapshot as the target")
     .option("--json", "Output the comparison as JSON")
-    .action(async (rig: string, beforeId: string, afterId: string, opts: { json?: boolean }) => {
+    .action(async (rig: string, beforeId: string, afterId: string | undefined, opts: { json?: boolean; live?: boolean }) => {
+      if (opts.live ? afterId !== undefined : !afterId) {
+        console.error("Use rig snapshot diff <rig> <before> <after> or rig snapshot diff <rig> <snapshot> --live");
+        process.exitCode = 1;
+        return;
+      }
       const client = await getClient(getDeps());
       if (!client) { process.exitCode = 1; return; }
+
+      if (opts.live) {
+        const target = await rigIdForHandle(client, rig);
+        if (!target.ok) { console.error(target.message); process.exitCode = 1; return; }
+        if ([target.id, beforeId].some(id => id === "." || id === "..")) {
+          console.error("Invalid rig or snapshot ID");
+          process.exitCode = 1;
+          return;
+        }
+        try {
+          const path = `/api/rigs/${encodeURIComponent(target.id)}/snapshots/${encodeURIComponent(beforeId)}/live-diff`;
+          const response = await client.get<LiveSnapshotDiff>(path);
+          if (response.status !== 200) {
+            const error = response.status === 404 ? "rig or snapshot not found for this rig identity"
+              : response.status === 409 ? "snapshot or topology is unusable"
+              : `HTTP ${response.status}`;
+            throw new Error(error);
+          }
+          const report = response.data;
+          if (report?.before?.id !== null || report.before.rigId !== target.id || report.after?.id !== beforeId
+            || report.after.rigId !== target.id || !report.restoreImpact) {
+            throw new Error("unexpected daemon response");
+          }
+          console.log(opts.json ? JSON.stringify(report, null, 2) : formatLiveSnapshotDiff(report));
+        } catch (error) {
+          console.error(`Could not preview snapshot: ${(error as Error).message}`);
+          process.exitCode = 1;
+        }
+        return;
+      }
 
       const target = await snapshotRigIds(client, rig);
       if (target.unreadable) {
@@ -149,7 +185,7 @@ export function snapshotCommand(depsOverride?: StatusDeps): Command {
       let after: SavedSnapshot;
       try {
         before = await readSnapshot(client, target.ids, beforeId);
-        after = beforeId === afterId ? before : await readSnapshot(client, target.ids, afterId);
+        after = beforeId === afterId ? before : await readSnapshot(client, target.ids, afterId!);
       } catch (err) {
         console.error((err as Error).message);
         process.exitCode = 1;

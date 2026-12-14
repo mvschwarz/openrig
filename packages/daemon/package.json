@@ -5,6 +5,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
+    "./snapshot-diff": { "types": "./dist/snapshot-diff.d.ts", "import": "./dist/snapshot-diff.js" },
     "./topology-trace": { "types": "./dist/topology-trace-surface.d.ts", "import": "./dist/topology-trace-surface.js" },
     "./queue-transfer-export": { "types": "./dist/queue-transfer-export-surface.d.ts", "import": "./dist/queue-transfer-export-surface.js" },
     "./queue-transfer-staging": { "types": "./dist/queue-transfer-staging-surface.d.ts", "import": "./dist/queue-transfer-staging-surface.js" },

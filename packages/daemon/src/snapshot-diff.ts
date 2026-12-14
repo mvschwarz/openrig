@@ -1,5 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
+import type { Node } from "./domain/types.js";
+
 const seatFields = ["logicalId", "role", "runtime", "model", "effort", "agentRef", "profile", "restorePolicy", "podId"] as const;
-type Seat = { id: string; logicalId: string } & Partial<Record<typeof seatFields[number], string | null>>;
+const liveSeatFields = ["cwd", "workspace", "env", "effortChoice", "advisor", "launchWrapper", "processLimits",
+  "accountHome", "codexConfigProfile", "claudeMcp", "claudeRemoteControl", "claudeTokenRef", "permissionPolicy", "packageRefs"] as const;
+type Seat = Pick<Node, "id" | "logicalId"> & Partial<Pick<Node, typeof seatFields[number] | typeof liveSeatFields[number]>>;
 type Edge = { sourceId: string; targetId: string; targetRef?: string; kind: string };
 type Pod = { id: string; namespace: string };
 
@@ -14,6 +19,8 @@ export interface SavedSnapshot {
   };
 }
 
+type CurrentTopology = Omit<SavedSnapshot, "id"> & { id: null };
+
 function indexById<T extends { id: string }>(rows: T[]): Map<string, T> {
   if (!Array.isArray(rows) || rows.some(row => typeof row?.id !== "string" || !row.id)) {
     throw new Error("Snapshot contains invalid topology IDs");
@@ -23,7 +30,7 @@ function indexById<T extends { id: string }>(rows: T[]): Map<string, T> {
   return index;
 }
 
-function project(snapshot: SavedSnapshot) {
+function project(snapshot: SavedSnapshot | CurrentTopology) {
   const { nodes, edges, pods, topologyRoster } = snapshot.data;
   const allSeats = indexById(nodes);
   const roster = topologyRoster?.intendedNodeIds;
@@ -61,7 +68,7 @@ function project(snapshot: SavedSnapshot) {
 
 const seatRef = ({ id, logicalId }: Seat) => ({ id, logicalId });
 
-export function compareSnapshots(before: SavedSnapshot, after: SavedSnapshot) {
+export function compareSnapshots(before: SavedSnapshot | CurrentTopology, after: SavedSnapshot) {
   const a = project(before);
   const b = project(after);
   const added = [...b.seats.keys()].sort().filter(id => !a.seats.has(id)).map(id => seatRef(b.seats.get(id)!));
@@ -70,7 +77,9 @@ export function compareSnapshots(before: SavedSnapshot, after: SavedSnapshot) {
     const old = a.seats.get(id);
     if (!old) return [];
     const current = b.seats.get(id)!;
-    const fields = seatFields.filter(field => (old[field] ?? null) !== (current[field] ?? null));
+    const fields = before.id === null
+      ? [...seatFields, ...liveSeatFields].filter(field => !isDeepStrictEqual(old[field] ?? null, current[field] ?? null))
+      : seatFields.filter(field => (old[field] ?? null) !== (current[field] ?? null));
     return fields.length ? [{ ...seatRef(current), fields }] : [];
   });
 
@@ -110,7 +119,7 @@ export function compareSnapshots(before: SavedSnapshot, after: SavedSnapshot) {
 
 export function formatSnapshotDiff(diff: ReturnType<typeof compareSnapshots>): string {
   const lines = [
-    `Before: ${diff.before.id} (rig ${diff.before.rigId}, roster: ${diff.before.rosterSource ?? "legacy node list"})`,
+    `Before: ${diff.before.id ?? "current rig"} (rig ${diff.before.rigId}, roster: ${diff.before.rosterSource ?? (diff.before.id === null ? "current node list" : "legacy node list")})`,
     `After:  ${diff.after.id} (rig ${diff.after.rigId}, roster: ${diff.after.rosterSource ?? "legacy node list"})`,
   ];
   const changes: string[] = [];
@@ -127,5 +136,27 @@ export function formatSnapshotDiff(diff: ReturnType<typeof compareSnapshots>): s
   for (const pod of diff.pods?.renamed ?? []) changes.push(`~ Pod ${pod.id}: ${pod.before} -> ${pod.after}`);
   lines.push(...(changes.length ? changes : ["No changes in compared fields."]));
   if (!diff.pods) lines.push("Pod comparison unavailable: at least one snapshot has no saved pod list.");
+  return lines.join("\n");
+}
+
+export interface LiveSnapshotDiff extends ReturnType<typeof compareSnapshots> {
+  restoreImpact: {
+    intended: Array<{ nodeId: string; logicalId: string; currentNodeId: string | null }>;
+    outsideRoster: Array<{ id: string; logicalId: string }>;
+    uncertainties: string[];
+  };
+}
+
+export function formatLiveSnapshotDiff(diff: LiveSnapshotDiff): string {
+  const lines = [formatSnapshotDiff(diff), "", "Removals above are differences in stored topology.", "Restore membership (from the selected snapshot):"];
+  for (const seat of diff.restoreImpact.intended) {
+    const target = seat.currentNodeId === null ? "no current seat with this logical ID"
+      : seat.currentNodeId === seat.nodeId ? "current seat" : `current seat ${seat.currentNodeId}`;
+    lines.push(`  ${seat.logicalId} (${seat.nodeId}): ${target}`);
+  }
+  for (const seat of diff.restoreImpact.outsideRoster) {
+    lines.push(`  ${seat.logicalId} (${seat.id}): outside saved restore roster`);
+  }
+  for (const uncertainty of diff.restoreImpact.uncertainties) lines.push(`  Unknown: ${uncertainty}`);
   return lines.join("\n");
 }
