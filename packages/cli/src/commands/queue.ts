@@ -1454,7 +1454,7 @@ export function previewBody(
 // Mark the cut inside the body so readers that discard metadata or stderr can request the complete brief.
 // Counts use code points, like the preview.
 export function previewCutMarker(qitemId: string, shownCodePoints: number, totalCodePoints: number, host = ""): string {
-  return `…[cut at ${shownCodePoints} of ${totalCodePoints} chars; rig queue show ${shellQuote(qitemId)}${host} --full]`;
+  return `…[cut at ${shownCodePoints} of ${totalCodePoints} chars; rig queue show ${quoteQueueRecoveryValue(qitemId)}${host} --full]`;
 }
 
 function isRecordWithStringBody(v: unknown): v is Record<string, unknown> & { body: string } {
@@ -3040,7 +3040,7 @@ Examples:
         const { preview, bodyBytes, bodyTruncated } = previewBody(item.body);
         // Append-only additions: keep `body` in place (now the preview) and add
         // the honest size + truncation flag. Object otherwise unchanged.
-        const fullCommand = `rig queue show ${shellQuote(qitemId)}${hostFlag(target)} --full --json`;
+        const fullCommand = `rig queue show ${quoteQueueRecoveryValue(qitemId)}${hostFlag(target)} --full --json`;
         // Everything held back from this preview is declared, so a reader that trusts readView runs --full.
         const omitted = [
           ...(bodyTruncated ? [omittedReadField("body (after preview)", item.body.slice(preview.length))] : []),
@@ -3122,7 +3122,7 @@ Examples:
         if (!opts.full && res.status < 400 && Array.isArray(res.data) && compactOutputEnabled()) {
           const { transitions, earlier } = compactTransitions(res.data as Record<string, unknown>[]);
           printResult(opts.json ?? false, transitions, res.status);
-          if (earlier > 0) console.error(transitionsNotice(earlier, res.data.length, `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full${opts.json ? " --json" : ""}`));
+          if (earlier > 0) console.error(transitionsNotice(earlier, res.data.length, `rig queue transitions ${quoteQueueRecoveryValue(qitemId)}${hostFlag(target)} --full${opts.json ? " --json" : ""}`));
           return;
         }
         await printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status, null, target.remote);
