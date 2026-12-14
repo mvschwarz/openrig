@@ -8,5 +8,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["**/*.mts"]
+  "include": ["*.mts", "shard-balancing/**/*.mts"]
 }

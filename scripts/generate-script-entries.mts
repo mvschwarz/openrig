@@ -58,7 +58,9 @@ const check = process.argv.includes("--check");
 for (const entry of entries) {
   const source = new URL(entry, import.meta.url);
   const destination = new URL(entry.replace(/\.mts$/, ".mjs"), import.meta.url);
-  const { outputText } = ts.transpileModule(readFileSync(source, "utf8"), {
+  // TypeScript preserves source line endings inside multiline template literals.
+  const input = readFileSync(source, "utf8").replaceAll("\r\n", "\n");
+  const { outputText } = ts.transpileModule(input, {
     fileName: path.basename(entry),
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
