@@ -11,7 +11,7 @@ const queue: AcpQueue = {
   create: async () => "qitem-unused",
 };
 const outcome = await runAcpAssignment(queue, {
-  qitemId: "qitem-detach", agent: [process.execPath, agentScript], cwd: process.cwd(), self: "runner@test",
+  qitemId: "qitem-detach", agent: [process.execPath, "--experimental-strip-types", agentScript], cwd: process.cwd(), self: "runner@test",
   runId: `acp-detach-${process.pid}`, logPath, detachRequested: new Promise((resolve) => setTimeout(resolve, 80)), exitWaitMs: 200,
 });
 const pids = /still run \(([\d, ]+)\)/.exec(notes.at(-1) ?? "")?.[1]?.split(", ").map(Number) ?? [];

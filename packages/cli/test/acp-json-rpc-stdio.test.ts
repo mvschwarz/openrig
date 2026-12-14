@@ -3,12 +3,12 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { JsonRpcRequestError, JsonRpcTransportClosed, StdioJsonRpcPeer } from "../src/acp/json-rpc-stdio.js";
 
-const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mts", import.meta.url));
 const children: ChildProcessWithoutNullStreams[] = [];
 afterEach(() => { for (const child of children.splice(0)) child.kill("SIGKILL"); });
 
 function agent(env: Record<string, string> = {}) {
-  const child = spawn(process.execPath, [FAKE_AGENT], { stdio: "pipe", env: { ...process.env, ...env } });
+  const child = spawn(process.execPath, ["--experimental-strip-types", FAKE_AGENT], { stdio: "pipe", env: { ...process.env, ...env } });
   children.push(child);
   const packets: Array<{ direction: string; packet: unknown }> = [];
   const peer = new StdioJsonRpcPeer(child, (direction, packet) => packets.push({ direction, packet }));

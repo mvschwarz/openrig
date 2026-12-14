@@ -11,7 +11,7 @@ import { readRows, writeRows } from "./fixtures/exec-file-queue.js";
 // `rig exec` end to end: each `rig exec …` is its own process that exits as the CLI does, the connector it starts is
 // real and detached, and the adapters are fake installed packages whose program is the fake ACP agent.
 
-const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mts", import.meta.url));
 const RUNNER = fileURLToPath(new URL("./fixtures/exec-cli-runner.ts", import.meta.url));
 const CONNECTOR_ENTRY = fileURLToPath(new URL("./fixtures/exec-connector-entry.ts", import.meta.url));
 const SEAT = "builder@studio";
@@ -24,7 +24,7 @@ function install(root: string, pkg: string, version: string, bin?: string, extra
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version, ...extra }));
   if (!bin) return;
   const program = join(dir, "dist", "index.mjs");
-  writeFileSync(program, `#!/usr/bin/env node\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
+  writeFileSync(program, `#!/usr/bin/env -S node --experimental-strip-types\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
   chmodSync(program, 0o755);
   mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
   symlinkSync(program, join(root, "node_modules", ".bin", bin));
@@ -144,7 +144,7 @@ describe("rig exec", () => {
 
   it("runs an explicit ACP executable and its arguments through the same queue lifecycle", async () => {
     const h = setup();
-    const argv = [process.execPath, FAKE_AGENT];
+    const argv = [process.execPath, "--experimental-strip-types", FAKE_AGENT];
     const started = await rig(h, ["run", "qitem-task", "--", ...argv]);
     expect(started.code).toBe(0);
     const run = await ended(h, startedId(started.out)!);

@@ -1,11 +1,11 @@
-const fs = require('node:fs');
-const path = require('node:path');
-const { isMainThread, workerData } = require('node:worker_threads');
+const fs = require('node:fs') as typeof import('node:fs');
+const path = require('node:path') as typeof import('node:path');
+const { isMainThread, workerData } = require('node:worker_threads') as typeof import('node:worker_threads');
 const dir = process.env.HEARTBEAT_INTERLEAVING_DIR;
 if (dir) {
-  const Database = require('better-sqlite3');
+  const Database = require('better-sqlite3') as typeof import('better-sqlite3');
   const probe = new Database(':memory:');
-  const proto = Object.getPrototypeOf(probe.prepare('SELECT 1'));
+  const proto = Object.getPrototypeOf(probe.prepare('SELECT 1')) as import('better-sqlite3').Statement;
   probe.close();
   const get = proto.get;
   const run = proto.run;
@@ -14,7 +14,7 @@ if (dir) {
   // The heartbeat worker's first write. A test arms only after it, so the race starts with the worker writing.
   const workerBeat = path.join(dir, 'worker-beat');
   const sleep = new Int32Array(new SharedArrayBuffer(4));
-  proto.get = function (...args) {
+  proto.get = function (this: typeof proto, ...args: unknown[]) {
     const value = get.apply(this, args);
     if (!isMainThread || !this.database.inTransaction || !fs.existsSync(path.join(dir, 'armed'))) return value;
     const mode = fs.readFileSync(path.join(dir, 'armed'), 'utf8');
@@ -48,7 +48,7 @@ if (dir) {
     }
     return value;
   };
-  proto.run = function (...args) {
+  proto.run = function (this: typeof proto, ...args: unknown[]) {
     if (isMainThread || !workerData?.sql || this.source !== workerData.sql) return run.apply(this, args);
     if (!fs.existsSync(requested) || fs.existsSync(result)) {
       const value = run.apply(this, args);
@@ -60,7 +60,7 @@ if (dir) {
       fs.writeFileSync(result, 'committed');
       return value;
     } catch (error) {
-      fs.writeFileSync(result, error.code || 'error');
+      fs.writeFileSync(result, (error as NodeJS.ErrnoException).code || 'error');
       throw error;
     }
   };

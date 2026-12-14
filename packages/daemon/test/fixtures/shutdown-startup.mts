@@ -1,11 +1,12 @@
 // Consumer-test assembly seam only. startServer, shutdown, scheduler, recorder,
 // lifecycle store, migration and queue code are the compiled production modules.
 import fs from 'node:fs';
+import type { Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 const root = process.env.S15_SOURCE_ROOT;
 const load = (rel: string) => import(pathToFileURL(`${root}/packages/daemon/dist/${rel}.js`).href);
-const { Hono } = createRequire(`${root}/packages/daemon/package.json`)('hono');
+const { Hono } = createRequire(`${root}/packages/daemon/package.json`)('hono') as typeof import('hono');
 export async function createDaemon({ dbPath }: { dbPath: string }) {
   const { createDb } = await load('db/connection');
   const { migrate } = await load('db/migrate');
@@ -40,8 +41,8 @@ export async function createDaemon({ dbPath }: { dbPath: string }) {
     wakeRecovery: { start() {}, async stop() {} },
     closeWebSocketConnections: async () => {}, closeTerminalSessions: async () => {},
     contextMonitor: { start() {} }, eventLoopMonitor: { stop() {} },
-    injectWebSocket(server) {
-      server.on('upgrade', (req, socket) => {
+    injectWebSocket(server: Server) {
+      server.on('upgrade', (_req, socket) => {
         socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: fixture\r\n\r\n');
         socket.on('end', () => socket.end());
       });

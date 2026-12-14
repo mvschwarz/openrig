@@ -221,8 +221,8 @@ describe("operation correlation", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-crash-"));
     const filename = path.join(directory, "test.db");
     const prepared = createDb(filename); migrate(prepared, ALL_MIGRATIONS); prepared.close();
-    const fixture = fileURLToPath(new URL("./fixtures/operation-crash-child.mjs", import.meta.url));
-    const child = spawn(process.execPath, ["--import", "tsx", fixture, filename], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
+    const fixture = fileURLToPath(new URL("./fixtures/operation-crash-child.mts", import.meta.url));
+    const child = spawn(process.execPath, ["--experimental-strip-types", "--import", "tsx", fixture, filename], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
     let errors = "";
     child.stderr.on("data", (chunk) => { errors += chunk.toString(); });
     try {

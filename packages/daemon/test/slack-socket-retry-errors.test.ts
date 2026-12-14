@@ -12,8 +12,8 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["onope
   (phase) => {
     const home = mkdtempSync(join(tmpdir(), "openrig-slack-retry-child-"));
     try {
-      const result = spawnSync(process.execPath, [
-        fileURLToPath(new URL("./fixtures/slack-retry-storage-fault.mjs", import.meta.url)), phase, home,
+      const result = spawnSync(process.execPath, ["--experimental-strip-types",
+        fileURLToPath(new URL("./fixtures/slack-retry-storage-fault.mts", import.meta.url)), phase, home,
       ], { env: { ...process.env, HOME: home, TMUX: "" }, encoding: "utf8", timeout: 10000 });
       expect(result.error, result.stderr).toBeUndefined();
       expect(result.status, result.stderr).toBe(0);

@@ -9,9 +9,9 @@ import { shellQuote } from "../../src/adapters/shell-quote.js";
 // split across the runner-conformance-*.test.ts files so Vitest can schedule them on separate workers; each check run
 // has its own tmux server, port and temporary folders.
 export const CHECK = resolve(__dirname, "../../../../docs/reference/runner-conformance/check-runner.mjs");
-const RUNNER = resolve(__dirname, "../fixtures/runner-conformance/minimal-acp-runner.mjs");
-export const LATE_TIMERS = resolve(__dirname, "../fixtures/runner-conformance/late-check-timers.cjs");
-export const SCALED_CLOCK = resolve(__dirname, "../fixtures/runner-conformance/scaled-clock.cjs");
+const RUNNER = resolve(__dirname, "../fixtures/runner-conformance/minimal-acp-runner.mts");
+export const LATE_TIMERS = resolve(__dirname, "../fixtures/runner-conformance/late-check-timers.cts");
+export const SCALED_CLOCK = resolve(__dirname, "../fixtures/runner-conformance/scaled-clock.cts");
 export const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
 
 type Check = { name: string; ok: boolean; detail?: string };
@@ -19,7 +19,7 @@ type Result = { id: string; status: "pass" | "fail" | "skip" | "advisory"; met?:
 type Report = { results: Result[]; summary: { pass: number; fail: number; skip: number; advisory: number } };
 
 export async function check(args: string[], runnerFlags = "", nodeArgs: string[] = [], timeoutMs = 90_000, env?: NodeJS.ProcessEnv, runnerPrefix = ""): Promise<{ code: number; report: Report }> {
-  const runner = `${runnerPrefix}${shellQuote(process.execPath)} ${shellQuote(RUNNER)} --agent {agent}${runnerFlags}`;
+  const runner = `${runnerPrefix}${shellQuote(process.execPath)} --experimental-strip-types ${shellQuote(RUNNER)} --agent {agent}${runnerFlags}`;
   try {
     const { stdout } = await promisify(execFile)(process.execPath, [...nodeArgs, CHECK, "--runner", runner, "--name", "minimal", "--json", ...args], { timeout: timeoutMs, env });
     return { code: 0, report: JSON.parse(stdout) };
@@ -33,7 +33,7 @@ export async function check(args: string[], runnerFlags = "", nodeArgs: string[]
 export const failing = (report: Report) => report.results.filter((r) => r.status === "fail")
   .map((r) => `${r.id}: ${r.checks.filter((c) => !c.ok).map((c) => `${c.name} (${c.detail})`).join("; ")}`);
 
-// The check, the double and its fake agent all read one clock that runs `factor` times faster (scaled-clock.cjs), so each
+// The check, the double and its fake agent all read one clock that runs `factor` times faster (scaled-clock.cts), so each
 // window, beat and bound keeps its value in scaled time while the case takes 1/factor of the wall time. Only real I/O
 // latency counts for more in scaled terms, which is why the factor stays small. How long a runner takes to start and open
 // its conversation is such latency, and the check's default bound for it is 8 s: --launch-wait-ms keeps that bound at 8 s of
@@ -42,7 +42,7 @@ const DEFAULT_LAUNCH_WAIT_MS = 8_000;
 export function scaledClock(factor = 4): { args: string[]; env: NodeJS.ProcessEnv } {
   return {
     args: ["--launch-wait-ms", String(DEFAULT_LAUNCH_WAIT_MS * factor), "--pass-env", "NODE_OPTIONS", "--pass-env", "OPENRIG_TEST_CLOCK_SCALE", "--pass-env", "OPENRIG_TEST_CLOCK_EPOCH"],
-    env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(SCALED_CLOCK)}`, OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
+    env: { ...process.env, NODE_OPTIONS: `--experimental-strip-types --require ${JSON.stringify(SCALED_CLOCK)}`, OPENRIG_TEST_CLOCK_SCALE: String(factor), OPENRIG_TEST_CLOCK_EPOCH: String(Date.now()) },
   };
 }
 

@@ -8,7 +8,7 @@ import { runRig, spawnScenarioDaemon } from "./helpers/scenario-daemon.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const rigBin = join(root, "packages/cli/dist/bin-wrapper.js");
-const observer = join(root, "packages/daemon/test/fixtures/heartbeat-interleaving.cjs");
+const observer = join(root, "packages/daemon/test/fixtures/heartbeat-interleaving.cts");
 
 // The read-then-write transactions #4665 left: a launched seat's registration (node-launcher), a terminal member's node at rig up,
 // and rig down's stop request before the kills. As in heartbeat-transaction-race, the observer pauses the daemon at the
@@ -24,7 +24,7 @@ it.each([
   const scaffold = prepareHermeticEnv({ baseEnv: { PATH: process.env.PATH, TERM: "xterm-256color" } });
   const control = join(scaffold.root, "heartbeat-control");
   mkdirSync(control);
-  scaffold.env.NODE_OPTIONS = `--require=${JSON.stringify(observer)}`;
+  scaffold.env.NODE_OPTIONS = `--experimental-strip-types --require=${JSON.stringify(observer)}`;
   scaffold.env.HEARTBEAT_INTERLEAVING_DIR = control;
   cpSync(join(root, "packages/test-system/scenarios/agents/worker"), join(scaffold.root, "worker-agent"), { recursive: true });
   const spec = join(scaffold.root, "race.yaml");
