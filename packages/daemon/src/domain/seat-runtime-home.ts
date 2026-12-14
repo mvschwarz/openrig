@@ -30,13 +30,30 @@ export function seatAccountHome(db: Database.Database, nodeId: string | null | u
   if (!nodeId) return undefined;
   const columns = db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
   if (!columns.some(column => column.name === "account_home")) return undefined;
-  const row = db.prepare("SELECT runtime, account_home FROM nodes WHERE id = ?").get(nodeId) as
-    { runtime: string | null; account_home: unknown } | undefined;
+  const row = db.prepare("SELECT runtime, account_home FROM nodes WHERE id = ?").get(nodeId) as AccountHomeRow | undefined;
+  return accountHomeOf(row, runtime);
+}
+
+type AccountHomeRow = { runtime: string | null; account_home: unknown };
+type SeatEnvRow = { member: string | null; rig: string | null };
+
+function accountHomeOf(row: AccountHomeRow | undefined, runtime: string): string | undefined {
   if (!row || row.runtime !== runtime || row.account_home == null) return undefined;
   if (typeof row.account_home !== "string" || !path.isAbsolute(row.account_home) || /[\0\r\n]/.test(row.account_home)) {
     throw new Error("The stored account-home selection is invalid; no fallback account was selected.");
   }
   return row.account_home;
+}
+
+function declaredRuntimeHome(row: SeatEnvRow | undefined, runtime: HomeRuntime): SeatRuntimeHome {
+  const name = RUNTIME_HOME_VAR[runtime];
+  for (const [source, json] of [["member", row?.member], ["rig", row?.rig]] as const) {
+    const value = parseStoredSeatEnv(json)?.[name];
+    if (value === undefined) continue;
+    // The member's value shadows the rig's in the seat's environment, so the first declaration decides.
+    return path.isAbsolute(value) ? { home: path.normalize(value), source } : { ignored: { source, value } };
+  }
+  return {};
 }
 
 /** A seat's own runtime home, read from its stored `env:` (member, then rig, as the launch merges them). It covers only
@@ -47,19 +64,35 @@ export function seatRuntimeHome(db: Database.Database, nodeId: string | null | u
   if (!nodeId) return {};
   const accountHome = ignoreAccountHome ? undefined : seatAccountHome(db, nodeId, runtime);
   if (accountHome) return { home: accountHome, source: "account-switch" };
-  let row: { member: string | null; rig: string | null } | undefined;
+  let row: SeatEnvRow | undefined;
   try {
     row = db.prepare(`SELECT n.env_json AS member, r.env_json AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?`)
       .get(nodeId) as typeof row;
   } catch { return {}; } // A database from before seat env has no columns to read.
-  const name = RUNTIME_HOME_VAR[runtime];
-  for (const [source, json] of [["member", row?.member], ["rig", row?.rig]] as const) {
-    const value = parseStoredSeatEnv(json)?.[name];
-    if (value === undefined) continue;
-    // The member's value shadows the rig's in the seat's environment, so the first declaration decides.
-    return path.isAbsolute(value) ? { home: path.normalize(value), source } : { ignored: { source, value } };
-  }
-  return {};
+  return declaredRuntimeHome(row, runtime);
+}
+
+/** seatRuntimeHome for many seats at once: the rows of all the given nodes are read together, in two statements, and
+ *  each seat's home is worked out from them when asked for, exactly as seatRuntimeHome works it out (an invalid stored
+ *  account home throws then). For one read that lists many seats; the rows are as fresh as that read. */
+export function seatRuntimeHomeReader(db: Database.Database, nodeIds: readonly string[]): (nodeId: string, runtime: HomeRuntime) => SeatRuntimeHome {
+  const ids = JSON.stringify([...new Set(nodeIds)]);
+  const columns = db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
+  const accounts = columns.some(column => column.name === "account_home")
+    ? new Map((db.prepare("SELECT id, runtime, account_home FROM nodes WHERE id IN (SELECT value FROM json_each(?))")
+      .all(ids) as Array<AccountHomeRow & { id: string }>).map(row => [row.id, row]))
+    : null;
+  let envs: Map<string, SeatEnvRow> | null;
+  try {
+    envs = new Map((db.prepare(`SELECT n.id, n.env_json AS member, r.env_json AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      WHERE n.id IN (SELECT value FROM json_each(?))`).all(ids) as Array<SeatEnvRow & { id: string }>).map(row => [row.id, row]));
+  } catch { envs = null; } // A database from before seat env has no columns to read.
+  return (nodeId, runtime) => {
+    if (!nodeId) return {};
+    const accountHome = accounts ? accountHomeOf(accounts.get(nodeId), runtime) : undefined;
+    if (accountHome) return { home: accountHome, source: "account-switch" };
+    return envs ? declaredRuntimeHome(envs.get(nodeId), runtime) : {};
+  };
 }
 
 /** The home a seat's launches and OpenRig's readers use: its own, else the daemon's explicit value. Undefined means the
