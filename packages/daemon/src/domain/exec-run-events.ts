@@ -66,7 +66,7 @@ const live = new EventEmitter();
 live.setMaxListeners(0);
 
 interface RunRow {
-  run_id: string; qitem_id: string; session: string; claimed_at: string | null; claim_generation: string | null;
+  run_id: string; qitem_id: string; session: string; claimed_at: string | null;
   first_kept_seq: number; last_seq: number; erased_at: string | null;
 }
 
@@ -129,23 +129,26 @@ export class ExecRunEvents {
     const before = this.db.prepare("SELECT * FROM exec_runs WHERE run_id = ?").get(runId) as RunRow | undefined;
     if (before?.erased_at) throw new ExecRunRefusal(409, "run_erased", `Run ${runId}'s row was erased; its events aren't kept.`);
     if (before && before.qitem_id !== batch.qitemId) throw new ExecRunRefusal(409, "run_row_mismatch", `Run ${runId} is ${before.qitem_id}'s run, not ${batch.qitemId}'s.`);
-    if (item.state !== "in-progress") throw new ExecRunRefusal(409, "not_claimed", `Row ${batch.qitemId} isn't claimed (it's ${item.state}).`);
-    if (item.destinationSession !== session) throw new ExecRunRefusal(409, "not_claimant", `Row ${batch.qitemId} is claimed by its destination, not by ${session}.`);
-    // A claim is its time and the claiming generation's id, as the queue keeps them; either missing reads as none.
-    // The generation column is checked before use, as the queue repository does.
-    const withGeneration = (this.db.prepare("SELECT name FROM pragma_table_info('queue_items') WHERE name = 'claimed_by_generation_uuid'").get()) !== undefined;
-    const claim = this.db.prepare(`SELECT claimed_at, ${withGeneration ? "claimed_by_generation_uuid" : "NULL AS claimed_by_generation_uuid"} FROM queue_items WHERE qitem_id = ?`)
-      .get(batch.qitemId) as { claimed_at: string | null; claimed_by_generation_uuid: string | null } | undefined;
-    const claimedAt = claim?.claimed_at ?? null, generation = claim?.claimed_by_generation_uuid ?? null;
-    if (before && (before.claimed_at !== claimedAt || before.claim_generation !== generation)) {
-      throw new ExecRunRefusal(409, "claim_changed", `Row ${batch.qitemId} was claimed again since run ${runId} began; its later events aren't accepted.`);
+    // Once the run is bound, what its own seat sends and the daemon refuses is recorded as a not-received gap: whatever
+    // the connector can't deliver ends as a reported gap, never silence. Another seat's refused batch records nothing.
+    const refuse = (code: string, message: string): never => {
+      if (before && before.session === session) this.recordRefused(runId, batch);
+      throw new ExecRunRefusal(409, code, message);
+    };
+    if (item.state !== "in-progress") refuse("not_claimed", `Row ${batch.qitemId} isn't claimed (it's ${item.state}).`);
+    if (item.destinationSession !== session) refuse("not_claimant", `Row ${batch.qitemId} is claimed by its destination, not by ${session}.`);
+    // A claim is its time: `claimed_at` changes only when the row is claimed and is cleared when it's released. A seat's
+    // runtime switch moves its claims to the successor generation without a new claim, so the generation isn't compared.
+    const claimedAt = (this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(batch.qitemId) as { claimed_at: string | null } | undefined)?.claimed_at ?? null;
+    if (before && before.claimed_at !== claimedAt) {
+      refuse("claim_changed", `Row ${batch.qitemId} was claimed again since run ${runId} began; its later events aren't accepted.`);
     }
     const now = new Date().toISOString();
     const added: ExecRunItem[] = [];
     const store = this.db.transaction(() => {
       if (!before) {
-        this.db.prepare(`INSERT INTO exec_runs (run_id, qitem_id, session, claimed_at, claim_generation, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
-          .run(runId, batch.qitemId, session, claimedAt, generation, now);
+        this.db.prepare(`INSERT INTO exec_runs (run_id, qitem_id, session, claimed_at, created_at) VALUES (?, ?, ?, ?, ?)`)
+          .run(runId, batch.qitemId, session, claimedAt, now);
       }
       const inGap = this.db.prepare("SELECT 1 FROM exec_run_gaps WHERE run_id = ? AND ? BETWEEN from_seq AND to_seq");
       const insert = this.db.prepare(`INSERT OR IGNORE INTO exec_run_events (run_id, seq, qitem_id, type, data_json, truncated, permission_qitem_id, at)
@@ -183,17 +186,43 @@ export class ExecRunEvents {
     return { runId, lastSeq: run.lastSeq, accepted: added.filter((i) => i.kind === "event").length };
   }
 
+  /** The numbers a refused batch from the run's own seat carried (its events and lost ranges), past what the run already
+   *  has, as one `not-received` gap (joined to one that ends just before); streams open on the run hear it. */
+  private recordRefused(runId: string, batch: ExecRunBatch): void {
+    const seqs = [...batch.events.map((e) => e.seq), ...(batch.lost ?? []).flatMap((r) => [r.fromSeq, r.toSeq])];
+    if (seqs.length === 0) return;
+    let gap: ExecRunGap | null = null;
+    this.db.transaction(() => {
+      const run = this.db.prepare("SELECT last_seq FROM exec_runs WHERE run_id = ?").get(runId) as { last_seq: number } | undefined;
+      if (!run) return;
+      const fromSeq = Math.max(Math.min(...seqs), run.last_seq + 1), toSeq = Math.max(...seqs);
+      if (toSeq < fromSeq) return;
+      const joined = this.db.prepare("SELECT from_seq FROM exec_run_gaps WHERE run_id = ? AND reason = 'not-received' AND to_seq = ?").get(runId, fromSeq - 1) as { from_seq: number } | undefined;
+      if (joined) this.db.prepare("UPDATE exec_run_gaps SET to_seq = ? WHERE run_id = ? AND from_seq = ?").run(toSeq, runId, joined.from_seq);
+      else this.db.prepare("INSERT OR IGNORE INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')").run(runId, fromSeq, toSeq);
+      this.db.prepare("UPDATE exec_runs SET last_seq = MAX(last_seq, ?) WHERE run_id = ?").run(toSeq, runId);
+      gap = { runId, fromSeq: joined?.from_seq ?? fromSeq, toSeq, reason: "not-received" };
+    })();
+    if (gap) live.emit(`item:${runId}`, { kind: "gap", gap } satisfies ExecRunItem);
+  }
+
   /** Over the run's bound, deletes its oldest `session.update`s until it's within it, and records them as `trimmed`
    *  gaps (joined to a trimmed gap that ends just before). Returns the gaps it wrote or grew. */
   private trim(runId: string): ExecRunGap[] {
-    const size = () => this.db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(data_json)), 0) AS bytes FROM exec_run_events WHERE run_id = ?")
+    // One scan: the run's size in bytes of stored JSON, then its oldest session.updates in order until it's within bound.
+    const size = this.db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(data_json AS BLOB))), 0) AS bytes FROM exec_run_events WHERE run_id = ?")
       .get(runId) as { n: number; bytes: number };
     const removed: number[] = [];
-    for (let now = size(); now.n > this.maxEvents || now.bytes > this.maxBytes; now = size()) {
-      const oldest = this.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = ? AND type = 'session.update' ORDER BY seq LIMIT 1").get(runId) as { seq: number } | undefined;
-      if (!oldest) break;
-      this.db.prepare("DELETE FROM exec_run_events WHERE run_id = ? AND seq = ?").run(runId, oldest.seq);
-      removed.push(oldest.seq);
+    if (size.n > this.maxEvents || size.bytes > this.maxBytes) {
+      let { n, bytes } = size;
+      for (const row of this.db.prepare(`SELECT seq, LENGTH(CAST(data_json AS BLOB)) AS bytes FROM exec_run_events
+        WHERE run_id = ? AND type = 'session.update' ORDER BY seq`).iterate(runId) as IterableIterator<{ seq: number; bytes: number }>) {
+        if (n <= this.maxEvents && bytes <= this.maxBytes) break;
+        removed.push(row.seq); n -= 1; bytes -= row.bytes;
+      }
+      if (removed.length > 0) {
+        this.db.prepare("DELETE FROM exec_run_events WHERE run_id = ? AND seq IN (SELECT value FROM json_each(?))").run(runId, JSON.stringify(removed));
+      }
     }
     if (removed.length === 0) return [];
     const touched = new Map<number, ExecRunGap>();
@@ -209,6 +238,11 @@ export class ExecRunEvents {
     }
     this.db.prepare("UPDATE exec_runs SET first_kept_seq = MAX(first_kept_seq, ?) WHERE run_id = ?").run(Math.max(...removed) + 1, runId);
     return [...touched.values()];
+  }
+
+  /** The number of the run's `run.outcome`, its terminal event, once it has one. */
+  outcomeSeq(runId: string): number | null {
+    return (this.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = ? AND type = 'run.outcome' ORDER BY seq LIMIT 1").get(runId) as { seq: number } | undefined)?.seq ?? null;
   }
 
   /** What's kept after `afterSeq`, in sequence order: each event, and each gap where events aren't (cut to begin after

@@ -198,6 +198,23 @@ describe("rig exec", () => {
     expect(readRows(h.queueFile)["qitem-task"]!.state).toBe("in-progress");
   }, 30_000);
 
+  it("#4903: reports the run's events in order: started, the session, its updates, finished, then the terminal outcome", async () => {
+    const eventsFile = join(mkdtempSync(join(tmpdir(), "exec-events-")), "events.jsonl");
+    const h = setup("scenario:reply PONG", { EXEC_EVENTS_FILE: eventsFile });
+    const started = await rig(h, ["run", "qitem-task", "--", process.execPath, FAKE_AGENT]);
+    expect(started.code).toBe(0);
+    await ended(h, startedId(started.out)!);
+    const events = await until(() => {
+      if (!existsSync(eventsFile)) return undefined;
+      const lines = readFileSync(eventsFile, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
+      return lines.at(-1)?.type === "run.outcome" ? lines : undefined;
+    });
+    expect(events.map((e) => e.type)).toEqual(["run.state", "session.bound", "session.update", "session.update", "session.update", "run.state", "run.outcome"]);
+    expect(events[0]!.data).toEqual({ state: "started" });
+    expect(events[5]!.data).toEqual({ state: "finished", outcome: "completed" });
+    expect(events[6]!.data).toMatchObject({ kind: "completed", summary: "the agent ended its turn (end_turn)", sessionId: "fake-session-1" });
+  }, 30_000);
+
   it("keeps running after the calling CLI exits, and records the outcome as the agent's report", async () => {
     const h = setup("scenario:slow");
     const started = await rig(h, ["run", "qitem-task", "--harness", "claude"]);

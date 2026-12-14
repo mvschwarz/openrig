@@ -55,11 +55,15 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
     // longer may read the run, the stream ends.
     let refused = false;
     const allowed = () => { if (!refused && opts.allowed && !opts.allowed()) refused = true; return !refused; };
+    // The run's terminal event: once it's written, replayed or live, the stream ends.
+    let ended = false;
     const write = async (item: ExecRunItem) => {
+      if (ended) return;
       if (!allowed()) { finish(); return; }
       await (item.kind === "event"
         ? stream.writeSSE({ id: String(item.event.seq), data: JSON.stringify(item.event) })
         : stream.writeSSE({ event: "gap", data: JSON.stringify(item.gap) }));
+      if (item.kind === "event" && item.event.type === "run.outcome") { ended = true; finish(); }
     };
     const erasedGap = (gap: ExecRunGap) => stream.writeSSE({ event: "gap", data: JSON.stringify(gap) });
     if (run.erasedAt) {
@@ -93,16 +97,19 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
     try {
       const now = events.run(runId);
       sentUpTo = last ?? (replayAll ? 0 : (now?.lastSeq ?? run.lastSeq));
+      // A run whose outcome is already at or before where this stream starts has nothing more to send.
+      const outcome = events.outcomeSeq(runId);
+      if (outcome !== null && outcome <= sentUpTo) return;
       for (const item of events.replay(runId, sentUpTo)) {
-        if (erased || stream.aborted || refused) break;
+        if (erased || stream.aborted || refused || ended) break;
         await write(item);
         sentUpTo = Math.max(sentUpTo, itemEnd(item));
       }
-      while (buffer.length > 0 && !erased) {
+      while (buffer.length > 0 && !erased && !ended) {
         for (const item of buffer.splice(0)) await sendLive(item);
       }
       replaying = false;
-      if (refused) return;
+      if (refused || ended) return;
       if (erased) {
         await erasedGap(erased);
         return;

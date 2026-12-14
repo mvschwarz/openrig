@@ -1,5 +1,5 @@
 // A queue kept in one JSON file, so a test, the `rig exec` CLI process and its detached connector all see the same rows.
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { AcpQueue, AcpQueueRow } from "../../src/acp/connector.js";
 
 export type FileRow = AcpQueueRow & { notes: string[]; summary?: string };
@@ -33,5 +33,10 @@ export function fileQueue(file: string): AcpQueue {
       change((rows) => { rows[id] = { qitemId: id, state: "pending", destinationSession: row.destination, body: row.body, resolution: null, tags: row.tags, notes: [], summary: row.summary }; });
       return id;
     },
+    // #4903: with EXEC_EVENTS_FILE, the run's events as the connector reports them, one JSON line each.
+    ...(process.env.EXEC_EVENTS_FILE ? { runEvents: () => ({
+      emit: (type: string, data: Record<string, unknown>) => appendFileSync(process.env.EXEC_EVENTS_FILE!, `${JSON.stringify({ type, data })}\n`),
+      ready: () => {}, close: async () => {},
+    }) } : {}),
   };
 }

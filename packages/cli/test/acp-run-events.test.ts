@@ -69,15 +69,18 @@ describe("the connector's run event reporter", () => {
     expect(taken.lost).toEqual([{ fromSeq: 1, toSeq: 3 }]);
   });
 
-  it("stops sending once the daemon refuses the run (its row was claimed again or erased)", async () => {
-    const d = daemon(["stop"]);
+  it("once the daemon refuses the run, sends no more events, and at close reports what it couldn't deliver as lost", async () => {
+    const d = daemon(["ok", "stop"]);
     const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
     reporter.ready();
     reporter.emit("run.state", { state: "started" });
     await settle();
     reporter.emit("session.update", { update: {} });
+    await settle();
+    reporter.emit("session.update", { update: {} });
+    reporter.emit("run.outcome", { kind: "completed" });
     await reporter.close();
-    expect(d.batches).toHaveLength(1);
+    expect(d.batches.map((b) => [b.events.map((e) => e.seq), b.lost ?? []])).toEqual([[[1], []], [[2], []], [[], [{ fromSeq: 2, toSeq: 4 }]]]);
   });
 
   it("cuts an oversized event to the cap, keeping its type and shape, marked truncated", async () => {
@@ -140,10 +143,10 @@ describe("the connector reports what it does", () => {
     const outcome = await runAcpAssignment(q.queue, run({ events: e.s }));
     expect(outcome.kind).toBe("completed");
     expect(e.readyAt()).toBe(0);
-    expect(e.events.map((x) => x.type)).toEqual(["session.bound", "session.update", "session.update", "session.update", "run.outcome"]);
+    // run.state and the terminal run.outcome are its callers' (at the run record's start and end), never the connector's.
+    expect(e.events.map((x) => x.type)).toEqual(["session.bound", "session.update", "session.update", "session.update"]);
     expect(e.events[0]!.data).toEqual({ sessionId: "fake-session-1", loaded: false });
     expect(e.events.slice(1, 4).map((x) => x.data.update.sessionUpdate)).toEqual(["agent_message_chunk", "agent_message_chunk", "usage_update"]);
-    expect(e.events[4]!.data).toMatchObject({ kind: "completed", summary: "the agent ended its turn (end_turn)", sessionId: "fake-session-1" });
   });
 
   it("a permission: requested right after its row is created, with that row's id, and answered with the option sent to the agent", async () => {

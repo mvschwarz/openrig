@@ -81,16 +81,18 @@ describe("a run's events, from the real connector to the real daemon and back", 
       events.emit("run.state", { state: "started" });
       const outcome = await runAcpAssignment(queue, { qitemId: task, agent: [process.execPath, FAKE_AGENT], cwd: dir, self: SEAT, runId,
         logPath: join(dir, "run.jsonl"), pollMs: 20, exitWaitMs: 2000, events });
+      // As the callers do at the run record's end: run.state, then the terminal run.outcome.
       events.emit("run.state", { state: "ended" });
+      events.emit("run.outcome", { kind: outcome.kind, summary: outcome.summary });
       await events.close();
       expect(outcome.kind).toBe("completed");
       const replayed = await frames(await fetch(`${url()}/api/exec/runs/${runId}/events?replay=all`), 7);
       expect(replayed.map((f) => [f.id, f.data.type])).toEqual([
-        ["1", "run.state"], ["2", "session.bound"], ["3", "session.update"], ["4", "session.update"], ["5", "session.update"], ["6", "run.outcome"], ["7", "run.state"],
+        ["1", "run.state"], ["2", "session.bound"], ["3", "session.update"], ["4", "session.update"], ["5", "session.update"], ["6", "run.state"], ["7", "run.outcome"],
       ]);
       expect(replayed.every((f) => f.event === "message" && f.data.runId === runId && f.data.qitemId === task)).toBe(true);
       expect(replayed[1]!.data.data).toEqual({ sessionId: "fake-session-1", loaded: false });
-      expect(replayed[5]!.data.data).toMatchObject({ kind: "completed" });
+      expect(replayed[6]!.data.data).toMatchObject({ kind: "completed" });
     } finally { vi.unstubAllEnvs(); }
   });
 });

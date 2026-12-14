@@ -38,7 +38,8 @@ export interface RunEventReporterOptions {
 
 /** Cuts `data` to `max` bytes of JSON by shortening its longest strings, keeping its shape; `{}` when that can't do it. */
 export function cutToSize(data: Record<string, unknown>, max = RUN_EVENT_MAX_BYTES): { data: Record<string, unknown>; truncated: boolean } {
-  if (Buffer.byteLength(JSON.stringify(data)) <= max) return { data, truncated: false };
+  // Most events are small: an upper bound on their JSON size, from string lengths alone, skips serializing them.
+  if (jsonBytesAtMost(data) <= max || Buffer.byteLength(JSON.stringify(data)) <= max) return { data, truncated: false };
   const copy = structuredClone(data) as Record<string, unknown>;
   for (let pass = 0; pass < 64; pass++) {
     const size = Buffer.byteLength(JSON.stringify(copy));
@@ -63,12 +64,27 @@ export function cutToSize(data: Record<string, unknown>, max = RUN_EVENT_MAX_BYT
   return Buffer.byteLength(JSON.stringify(copy)) <= max ? { data: copy, truncated: true } : { data: {}, truncated: true };
 }
 
+/** An upper bound on `value`'s JSON size in bytes, without serializing it: a UTF-16 unit is at most 6 bytes escaped. */
+function jsonBytesAtMost(value: unknown, depth = 0): number {
+  if (depth > 64) return Infinity;
+  if (typeof value === "string") return value.length * 6 + 2;
+  if (value === null || typeof value !== "object") return 32;
+  let total = 2;
+  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+    total += (typeof key === "string" ? key.length * 6 + 3 : 0) + jsonBytesAtMost(item, depth + 1) + 1;
+    if (total > RUN_EVENT_MAX_BYTES) return total;
+  }
+  return total;
+}
+
 export class RunEventReporter implements RunEventSink {
   private seq = 0;
   private buffer: RunEvent[] = [];
   private lost: Array<{ fromSeq: number; toSeq: number }> = [];
   private isReady = false;
   private stopped = false;
+  /** Once the daemon refuses the run: the first number it didn't take. What follows is reported lost at close. */
+  private refusedFrom: number | null = null;
   private sending: Promise<void> | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
   private readonly maxBuffered: number;
@@ -118,7 +134,11 @@ export class RunEventReporter implements RunEventSink {
     } catch {
       result = "retry";
     }
-    if (result === "stop") { this.stopped = true; this.buffer = []; this.lost = []; return; }
+    if (result === "stop") {
+      this.refusedFrom = Math.min(events[0]?.seq ?? Infinity, lost[0]?.fromSeq ?? Infinity, this.seq);
+      this.stopped = true; this.buffer = []; this.lost = [];
+      return;
+    }
     if (result === "retry") {
       this.retry = setTimeout(() => { this.retry = null; this.kick(); }, this.retryMs);
       this.retry.unref?.();
@@ -142,6 +162,14 @@ export class RunEventReporter implements RunEventSink {
       await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, Math.min(this.retryMs, Math.max(1, deadline - Date.now()))))]);
     }
     if (this.retry) { clearTimeout(this.retry); this.retry = null; }
+    // Refused: what it couldn't deliver ends as a reported gap, never silence. The daemon records what the run's own
+    // seat sends it after a refusal as not received.
+    if (this.refusedFrom !== null && this.seq >= this.refusedFrom) {
+      const left = Math.max(1, deadline - Date.now());
+      await Promise.race([this.send({ qitemId: this.options.qitemId, events: [], lost: [{ fromSeq: this.refusedFrom, toSeq: this.seq }] }).catch(() => "retry"),
+        new Promise((resolve) => setTimeout(resolve, left))]);
+      this.refusedFrom = null;
+    }
     this.stopped = true;
   }
 }

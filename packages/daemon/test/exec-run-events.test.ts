@@ -252,3 +252,69 @@ describe("exec run events: the daemon's routes", () => {
     expect(await write.json()).toMatchObject({ ok: false, code: "row_not_found" });
   });
 });
+
+describe("exec run events: review of m1+m2", () => {
+  it("S1: a claim moved to the seat's successor generation (a runtime switch) is the same claim: the run's batches still land", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running")] });
+    // What transferClaimsByGeneration does on a runtime switch: the generation moves, claimed_at doesn't.
+    f.db.prepare("UPDATE queue_items SET claimed_by_generation_uuid = 'successor-gen' WHERE qitem_id = 'qitem-a'").run();
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [update(2)] })).status).toBe(200);
+  });
+
+  it("S1: what the daemon refuses from the run's own seat once its row is claimed again is recorded as a gap, never silence", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2)] });
+    f.repo.unclaim("qitem-a", SEAT, "test");
+    f.repo.claim({ qitemId: "qitem-a", destinationSession: SEAT });
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [update(3), update(4)], lost: [{ fromSeq: 5, toSeq: 5 }] })).status).toBe(409);
+    // Another seat's refused batch records nothing.
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [update(9)] }, OTHER)).status).toBe(409);
+    const replayed = await frames(await f.get("run-a", "?replay=all"), 3);
+    expect(replayed.map((e) => e.id ?? e.event)).toEqual(["1", "2", "gap"]);
+    expect(replayed[2]!.data).toEqual({ runId: "run-a", fromSeq: 3, toSeq: 5, reason: "not-received" });
+  });
+
+  it("S2: a replay of a finished run sends everything through run.outcome, then the stream ends", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2), state(3, "finished"),
+      { seq: 4, type: "run.outcome", at: NOW, data: { kind: "completed", summary: "done" } }] });
+    const response = await f.get("run-a", "?replay=all");
+    const started = Date.now();
+    const replayed = await frames(response, 10, 1500);
+    expect(replayed.map((e) => e.id)).toEqual(["1", "2", "3", "4"]);
+    expect(Date.now() - started).toBeLessThan(1000); // it ended, rather than waiting out the read
+    // Resuming at the outcome gets nothing, and ends at once.
+    const resumed = Date.now();
+    expect(await frames(await f.get("run-a", "", { "Last-Event-ID": "4" }), 1, 1500)).toEqual([]);
+    expect(Date.now() - resumed).toBeLessThan(1000);
+  });
+
+  it("S2: a live stream ends after the run.outcome it receives", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running")] });
+    const reading = frames(await f.get("run-a"), 10, 1500);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const started = Date.now();
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(2, "finished"), { seq: 3, type: "run.outcome", at: NOW, data: { kind: "completed" } }] });
+    expect((await reading).map((e) => e.id)).toEqual(["2", "3"]);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it("S3: events a client already has are never sent again, nor reported trimmed once the bound trims them", async () => {
+    const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2), update(3)] });
+    const reading = frames(await f.get("run-a", "?replay=all"), 10, 600);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // Over the bound, 2 and 3 (already sent) are trimmed; the client gets only what's new.
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(4), update(5)] });
+    expect((await reading).map((e) => e.id ?? `${e.event} ${e.data.fromSeq}-${e.data.toSeq}`)).toEqual(["1", "2", "3", "4", "5"]);
+  });
+
+  it("bounds a run by bytes, not characters", async () => {
+    const f = fixture({ maxBytes: 1_000 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2, "é".repeat(450)), update(3, "é".repeat(450))] });
+    const bytes = f.db.prepare("SELECT SUM(LENGTH(CAST(data_json AS BLOB))) AS bytes FROM exec_run_events WHERE run_id = 'run-a'").get() as { bytes: number };
+    expect(bytes.bytes).toBeLessThanOrEqual(1_000);
+  });
+});

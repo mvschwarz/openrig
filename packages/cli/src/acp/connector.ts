@@ -53,7 +53,8 @@ export interface AcpRunOptions {
   /** How long to wait for the agent to exit after its stdin closes (default 5 s). */
   exitWaitMs?: number;
   /** #4903: where the run's events are reported (the run's stream on its daemon). It's told `ready` once the run holds
-   *  its row; the caller closes it. Reporting acts on nothing: the transcript and the row's notes are as before. */
+   *  its row; the caller reports the run's end (`run.state`, then the terminal `run.outcome`) and closes it. Reporting
+   *  acts on nothing: the transcript and the row's notes are as before. */
   events?: RunEventSink;
   /** A harness's own evidence that a `session/load` error means that session doesn't exist. Without it, or when it
    *  doesn't match, the load error reads `failed` with the agent's code and message: no code means missing by itself. */

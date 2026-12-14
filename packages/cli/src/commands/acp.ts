@@ -285,22 +285,27 @@ Guide: rig context get reference/acp-agents.md`)
       // #4903: the run's events, from its run record's start to its end.
       const events = queue.runEvents?.(runId, qitemId);
       events?.emit("run.state", { state: "started" });
+      let ended: { kind: string; summary: string; sessionId?: string; usage?: unknown } = { kind: "failed", summary: "the run ended before its outcome was known" };
       try {
         const outcome = await runAcpAssignment(queue, {
           qitemId, agent, cwd: resolve(opts.cwd), self: seat, permissionsTo: opts.permissionsTo, loadSession: opts.loadSession,
           runId, logPath: join(runsDir(), `${runId}.jsonl`), pollMs: Math.max(1, Number(opts.pollSeconds) || 2) * 1000,
           progress: (text) => process.stdout.write(text), cancelRequested, detachRequested, events,
         });
+        ended = { kind: outcome.kind, summary: outcome.summary, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}), usage: outcome.usage };
         console.log(`\n[rig acp] ${outcome.kind}: ${outcome.summary}`);
         if (outcome.kind !== "completed") process.exitCode = 2;
       } catch (error) {
+        ended = { kind: "failed", summary: (error as Error).message };
         console.error(`rig acp run: ${(error as Error).message}`);
         process.exitCode = 1;
       } finally {
         stopCancelWatch();
         process.removeListener("SIGINT", onInterrupt);
         writeRun({ ...runFile, endedAt: new Date().toISOString() });
+        // The run's end, then its outcome: the terminal event, after which its stream ends.
         events?.emit("run.state", { state: "ended" });
+        events?.emit("run.outcome", ended);
         await events?.close();
       }
     });

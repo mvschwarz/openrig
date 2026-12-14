@@ -1,7 +1,7 @@
 import type { Migration } from "../migrate.js";
 
 /** #4903: what an exec run's connector reported, for its event stream. A run is bound to its queue row's claim at its
- *  first batch (`claimed_at`, `claim_generation`): later batches are accepted only while that claim stands.
+ *  first batch (`claimed_at`): later batches are accepted only while that claim stands.
  *  `exec_run_events` keeps each numbered event once, bounded per run; `exec_run_gaps` says what isn't there and why
  *  (`trimmed` by the bound, `not-received` from the connector). Erasing the run's row deletes both and sets `erased_at`. */
 export const execRunEventsSchema: Migration = {
@@ -12,7 +12,6 @@ CREATE TABLE exec_runs (
   qitem_id TEXT NOT NULL,
   session TEXT NOT NULL,
   claimed_at TEXT,
-  claim_generation TEXT,
   first_kept_seq INTEGER NOT NULL DEFAULT 1,
   last_seq INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,

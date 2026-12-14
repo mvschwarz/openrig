@@ -345,6 +345,10 @@ export function describeRun(run: ExecRun): string {
   ].filter((line) => line !== undefined).join("\n");
 }
 
+/** #4903: a run's terminal event, from how it ended. */
+const outcomeEvent = (ended: Partial<ExecRun>) => ({ kind: ended.outcome ?? "unknown", summary: ended.summary ?? "",
+  ...(ended.sessionId ? { sessionId: ended.sessionId } : {}), ...(ended.usage ? { usage: ended.usage } : {}) });
+
 /** Tests only: points where a test acts as a concurrent reconciler would. */
 export interface ConnectorHooks { afterGuard?: () => Promise<void>; afterStart?: () => Promise<void>; beforeEnd?: () => Promise<void> }
 
@@ -385,11 +389,14 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) {
       writeRun(readRun(runId)!);
       events?.emit("run.state", { state: ended.state ?? "finished", ...(ended.outcome ? { outcome: ended.outcome } : {}) });
+      events?.emit("run.outcome", outcomeEvent(ended));
       await events?.close();
       return;
     }
-    await events?.close();
+    // Recorded first by a reconciler: its record stands, and the run's stream ends with what this connector saw.
     const recorded = readRun(runId);
+    events?.emit("run.outcome", { ...outcomeEvent(ended), recorded: recorded?.state ?? null });
+    await events?.close();
     console.error(`${runId} was recorded ${recorded?.state} before this connector finished; its own outcome was ${ended.outcome}`);
     await queue?.update(run.qitemId, { note: `rig exec run ${runId}: its connector finished with outcome ${ended.outcome} (${ended.summary}) after the run had been recorded ${recorded?.state}; that record stands` }).catch(() => {});
   };
