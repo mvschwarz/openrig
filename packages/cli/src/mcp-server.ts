@@ -3109,7 +3109,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           if (res.status >= 400) return mapResult(scope ? scopedRootUnknown(res, scope) : res);
           return mapResult({ status: 200, data: artifactView(source, (res.data ?? {}) as FileRead, offset ?? 0) }, undefined, { structured: true });
         };
-        if (scope && root && !scope.root(root)) return outOfScope(`Root ${root}`);
+        // A network member reads a room item's evidence through the item: that item's evidenceRef, in whichever shared root
+        // holds it, and nothing else. A root or path of its own choosing isn't its room's.
+        const throughItem = !!access?.room && !!qitemId;
+        if (scope && root && !scope.root(root) && !throughItem) return outOfScope(`Root ${root}`);
         if (scope && !scope.paths && !qitemId) return outOfScope("A file named by root and path");
         if (!qitemId) {
           if (root && path) return await read("path", root, path);
@@ -3122,9 +3125,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const ref = ((item.data ?? {}) as { evidenceRef?: unknown }).evidenceRef;
         const rootsRes = await client.get("/api/files/roots");
         if (rootsRes.status >= 400) return mapResult(rootsRes);
-        const roots = (((rootsRes.data ?? {}) as { roots?: SharedRoot[] }).roots ?? []).filter((entry) => !scope || scope.root(entry.name));
+        const roots = (((rootsRes.data ?? {}) as { roots?: SharedRoot[] }).roots ?? []).filter((entry) => !scope || throughItem || scope.root(entry.name));
+        // The roots named back are those the caller may read as roots: none for a member, which reads only through items.
         const unavailable = (reason: string) => mapResult({ status: 200, data: {
-          available: false, qitemId, reason, evidenceRef: typeof ref === "string" ? ref : null, roots: roots.map((entry) => entry.name),
+          available: false, qitemId, reason, evidenceRef: typeof ref === "string" ? ref : null, roots: throughItem ? [] : roots.map((entry) => entry.name),
         } }, undefined, { structured: true });
         const plan = planItemArtifact(ref, roots, root);
         if ("unavailable" in plan) return unavailable(plan.unavailable);

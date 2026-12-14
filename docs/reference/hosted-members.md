@@ -512,8 +512,13 @@ A grant answered with `connection: "member"` is a member of a network this insta
   - Inside the room, it has a teammate's reach: it hands work to any room seat or a person, reads any item a room seat
     sends or is sent, and changes any item addressed to a room seat. The daemon's claim still lets only the item's own
     seat claim it.
-  - Rig-wide tools (a rig's roster, its chatroom, its nodes) and shared roots aren't open to it, because a rig can hold
-    seats outside the room.
+  - **What a member can read:** every room item and its evidence. A file attached to a room item (its `evidenceRef`) is
+    the room's: `rig_artifact_read` with the item's `qitemId` reads it, from whichever shared root holds it. Only that
+    item's evidence is read through it, never a root or path of the member's own choosing.
+  - **What isn't in the room yet:** this instance's own workspace: its missions, slices, context packs, shared roots and
+    lifecycle tools. Nobody brought them into the network, so they aren't the room's; sharing them into a room is a later
+    feature. Rig-wide tools (a rig's roster, its chatroom, its nodes) aren't open either, because a rig can hold seats
+    outside the room.
 - **The tools it's offered** are the work tools and the question tools, not the grant's object/action pairs. When the
   service narrows the grant to reads (no `queue`/`create`), only the reading tools are offered.
 - **A person's questions in its room:** `rig_question_list` lists every open question to a person that a room seat asked

@@ -45,6 +45,8 @@ const active = (who: typeof A, objects: Record<string, string[]>) => ({
 describe("agent network increment A: OAuth-connected assistants work with each other and the team", () => {
   let db: Database.Database;
   let home: string;
+  /** The daemon's one shared root (proof): where a room item's evidence is read from. */
+  let shared: string;
   let repo: QueueRepository;
   let daemon: ServerType;
   let daemonUrl: string;
@@ -70,7 +72,8 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     repo = new QueueRepository(db, bus, { validateRig: () => true });
     // The question tools answer through Mission Control's action route, as on a running daemon.
     const missionControlWriteContract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
-    setup = createTestApp(db, { appDeps: { queueRepo: repo, missionControlWriteContract } });
+    shared = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-shared-")));
+    setup = createTestApp(db, { appDeps: { queueRepo: repo, missionControlWriteContract, filesAllowlist: [{ name: "proof", canonicalPath: shared }] } });
     daemon = await new Promise<ServerType>((resolve) => { const s = serve({ fetch: setup.app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(s)); });
     daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
     setSelfHostId(INSTANCE);
@@ -101,6 +104,7 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     setSelfHostId(null);
     db.close();
     fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(shared, { recursive: true, force: true });
     if (saved.home === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved.home;
     if (saved.session === undefined) delete process.env.OPENRIG_SESSION_NAME; else process.env.OPENRIG_SESSION_NAME = saved.session;
   });
@@ -721,6 +725,36 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     const listed = (await m("rig_question_list")).structured;
     expect(listed.items.map((item: any) => item.qitemId)).toEqual([inRoom]);
     expect(listed).not.toHaveProperty("more");
+  });
+
+  it("a member reads a room item's evidence through the item, and nothing else: another room's item, a root or a path of its own isn't its", async () => {
+    twoNetworks();
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    const withEvidence = async (sourceSession: string, ref: string) => {
+      const { qitemId } = await repo.create({ sourceSession, destinationSession: LEAD, body: "Done; the result is attached.", nudge: false } as never);
+      db.prepare("UPDATE queue_items SET evidence_ref = ? WHERE qitem_id = ?").run(ref, qitemId);
+      return qitemId as string;
+    };
+    fs.writeFileSync(path.join(shared, "result.md"), "THE ROOM'S RESULT");
+    fs.writeFileSync(path.join(shared, "other.md"), "ANOTHER NETWORK'S RESULT");
+    const inRoom = await withEvidence("scout@team-b", path.join(shared, "result.md"));
+    const otherRoom = await withEvidence("other@team-b", path.join(shared, "other.md"));
+    const read = await m("rig_artifact_read", { qitemId: inRoom });
+    expect(read.isError).toBe(false);
+    expect(read.text).toContain("THE ROOM'S RESULT");
+    // The root a relative evidenceRef is under may be named with the item.
+    const relative = await withEvidence("scout@team-b", "result.md");
+    expect((await m("rig_artifact_read", { qitemId: relative, root: "proof" })).text).toContain("THE ROOM'S RESULT");
+    expect(await m("rig_artifact_read", { qitemId: otherRoom })).toMatchObject(refusedHere);
+    expect(await m("rig_artifact_read", { root: "proof", path: "other.md" })).toMatchObject(refusedHere);
+    // A room item's evidence outside every shared root isn't read, and no root is named to the member as its own.
+    const outsideDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-outside-")));
+    closers.push(async () => fs.rmSync(outsideDir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(outsideDir, "private.md"), "NOT SHARED");
+    const outside = await m("rig_artifact_read", { qitemId: await withEvidence("scout@team-b", path.join(outsideDir, "private.md")) });
+    expect(outside.structured).toMatchObject({ available: false, roots: [] });
+    expect(outside.text).not.toContain("NOT SHARED");
   });
 
   it("another member's identical answer under the same principal isn't reported as this member's: only its own seat's step is", async () => {
