@@ -1,8 +1,7 @@
 // 51-08 A4 — `rig usage`: the CLI face of the ONE telemetry projection
 // (PM decision 4; the daemon's /api/telemetry/usage/* routes). Facts only:
 // tokens/hour, window velocities, honest-unknown rail — thresholds and
-// judgments belong to the consumer (the oversight detector). --json is
-// verbatim route payload for the scripted detector.
+// judgments belong to the consumer (the oversight detector).
 import { Command } from "commander";
 import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard } from "../daemon-lifecycle.js";
@@ -40,6 +39,139 @@ interface TopPayload {
 interface CostPayload {
   seats: Array<Record<string, unknown> & { seatSession: string; status: string }>;
   note: string;
+}
+
+interface ContextSample {
+  seatSession: string;
+  capturedAt: string;
+  nodeId: string | null;
+  source: string | null;
+  nativeSessionId?: string | null;
+  totalInputTokens: number | null;
+  totalOutputTokens: number | null;
+  currentRig?: { id: string; name: string } | null;
+}
+
+const COMPARE_SAMPLE_LIMIT = 20_000;
+
+function observedBurn(rows: ContextSample[]) {
+  const previous = new Map<string, { at: string; input: number; output: number }>();
+  let tokens = 0;
+  let pairs = 0;
+  let resets = 0;
+  for (const row of rows) {
+    const { totalInputTokens: input, totalOutputTokens: output, capturedAt: at } = row;
+    if (input === null || output === null) continue;
+    const key = JSON.stringify([row.nodeId, row.source, row.nativeSessionId ?? null]);
+    const prior = previous.get(key);
+    previous.set(key, { at, input, output });
+    if (!prior) continue;
+    if (input < prior.input || output < prior.output) {
+      resets += 1;
+    } else if (prior.at < at) {
+      tokens += (input - prior.input) + (output - prior.output);
+      pairs += 1;
+    }
+  }
+  const status = pairs > 0 ? "observed" : rows.length === 0 ? "no_samples" : "insufficient_samples";
+  return { status, tokens: pairs > 0 ? tokens : null, samples: rows.length, pairs, resets };
+}
+
+function tokenChange(previous: number | null, current: number | null) {
+  const deltaTokens = previous === null || current === null ? null : current - previous;
+  const percentChange = deltaTokens !== null && previous !== null && previous > 0 ? (deltaTokens / previous) * 100 : null;
+  return { deltaTokens, percentChange };
+}
+
+function compareSamples(rows: ContextSample[], split: string) {
+  const bySeat = new Map<string, { identity: ContextSample; previous: ContextSample[]; current: ContextSample[] }>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.nodeId, row.seatSession]);
+    let seat = bySeat.get(key);
+    if (!seat) {
+      seat = { identity: row, previous: [], current: [] };
+      bySeat.set(key, seat);
+    }
+    (row.capturedAt < split ? seat.previous : seat.current).push(row);
+  }
+  return Array.from(bySeat.values(), (seat) => {
+    const { seatSession, nodeId, currentRig = null } = seat.identity;
+    const previous = observedBurn(seat.previous);
+    const current = observedBurn(seat.current);
+    return { seatSession, nodeId, currentRig, previous, current, ...tokenChange(previous.tokens, current.tokens) };
+  }).sort((a, b) => a.seatSession.localeCompare(b.seatSession) || (a.nodeId ?? "").localeCompare(b.nodeId ?? ""));
+}
+
+type SeatComparison = ReturnType<typeof compareSamples>[number];
+
+function groupWindow(members: SeatComparison[], window: "previous" | "current") {
+  let observedTokens: number | null = null;
+  let observedMembers = 0;
+  let resets = 0;
+  for (const member of members) {
+    const burn = member[window];
+    resets += burn.resets;
+    if (burn.tokens !== null) {
+      observedTokens = (observedTokens ?? 0) + burn.tokens;
+      observedMembers += 1;
+    }
+  }
+  return { observedTokens, observedMembers, resets };
+}
+
+function compareGroups(seats: SeatComparison[]) {
+  const groups = new Map<string, { rig: NonNullable<SeatComparison["currentRig"]>; members: SeatComparison[] }>();
+  for (const seat of seats) {
+    const rig = seat.currentRig;
+    if (!rig) continue;
+    let group = groups.get(rig.id);
+    if (!group) {
+      group = { rig, members: [] };
+      groups.set(rig.id, group);
+    }
+    group.members.push(seat);
+  }
+  return Array.from(groups.values(), ({ rig, members }) => {
+    const previous = groupWindow(members, "previous");
+    const current = groupWindow(members, "current");
+    const change = tokenChange(previous.observedMembers === members.length ? previous.observedTokens : null,
+      current.observedMembers === members.length ? current.observedTokens : null);
+    members.sort((a, b) => (b.current.tokens ?? -1) - (a.current.tokens ?? -1));
+    const share = (tokens: number | null, total: number | null) =>
+      tokens !== null && total !== null && total > 0 ? (tokens / total) * 100 : null;
+    return {
+      rig, previous, current, ...change,
+      members: members.map((seat, i) => ({
+        ...seat,
+        currentRank: seat.current.tokens === null ? null : i + 1,
+        previousSharePercent: share(seat.previous.tokens, previous.observedTokens),
+        currentSharePercent: share(seat.current.tokens, current.observedTokens),
+      })),
+    };
+  }).sort((a, b) => a.rig.name.localeCompare(b.rig.name) || a.rig.id.localeCompare(b.rig.id));
+}
+
+function changeText({ deltaTokens, percentChange }: ReturnType<typeof tokenChange>): string {
+  if (deltaTokens === null) return "unknown";
+  const delta = `${deltaTokens > 0 ? "+" : ""}${deltaTokens.toLocaleString()} tokens`;
+  return percentChange === null ? `${delta} (% unavailable: zero previous burn)`
+    : `${delta} (${percentChange > 0 ? "+" : ""}${percentChange.toFixed(1)}%)`;
+}
+
+function groupWindowText(window: ReturnType<typeof groupWindow>, memberCount: number): string {
+  const tokens = window.observedTokens === null ? "unknown" : `${window.observedTokens.toLocaleString()} observed tokens`;
+  return `${tokens} [${window.observedMembers}/${memberCount} members observed, ${window.resets} resets]`;
+}
+
+function observedBurnText(burn: ReturnType<typeof observedBurn>): string {
+  const value = burn.tokens !== null ? `${burn.tokens.toLocaleString()} tokens`
+    : burn.status === "no_samples" ? "unknown (no samples)" : "unknown (no comparable samples)";
+  const resets = burn.resets ? `, ${burn.resets} resets` : "";
+  return `${value} [${burn.samples} samples, ${burn.pairs} pairs${resets}]`;
+}
+
+function seatComparisonText(seat: SeatComparison, identity: string): string {
+  return `${seat.seatSession} [${identity}]  previous: ${observedBurnText(seat.previous)}  current: ${observedBurnText(seat.current)}  change: ${changeText(seat)}`;
 }
 
 const tok = (t: unknown): string => {
@@ -111,7 +243,7 @@ export function costLine(seat: CostPayload["seats"][number]): string {
 
 export function usageCommand(depsOverride?: StatusDeps): Command {
   const cmd = new Command("usage").description(
-    "Per-seat token telemetry over time (series + top-N burn) — facts for the oversight detector",
+    "Per-seat token telemetry over time (series, top-N burn and window comparison)",
   );
   const getDeps = (): StatusDeps =>
     depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
@@ -177,6 +309,73 @@ export function usageCommand(depsOverride?: StatusDeps): Command {
       }
       for (const u of body.unknown) {
         console.log(`?  ${u.seatSession}  unknown (${u.reason})`); // honest rail — never a 0 row
+      }
+    });
+
+  cmd
+    .command("compare")
+    .description("compare observed token burn per seat and rig across two adjacent windows")
+    .option("--window <duration>", "length of each window (90m, 1h, 2d, or bare hours)", "1h")
+    .option("--seat <session>", "filter to one seat session")
+    .option("--json", "machine-readable comparison with null for unknown values")
+    .action(async (opts: { window: string; seat?: string; json?: boolean }) => {
+      const hours = parseWindowToHours(opts.window);
+      const windowMs = Math.round((hours ?? 0) * 3_600_000);
+      const end = Date.now();
+      const start = new Date(end - 2 * windowMs);
+      if (windowMs < 1 || !Number.isFinite(start.getTime())) {
+        console.error(`invalid --window "${opts.window}" — use a duration of at least 1 ms within the supported date range, such as 90m, 1h, or 2d`);
+        process.exitCode = 1;
+        return;
+      }
+      const client = await getClient(getDeps());
+      if (!client) return;
+      const since = start.toISOString();
+      const split = new Date(end - windowMs).toISOString();
+      const until = new Date(end).toISOString();
+      const params = new URLSearchParams({
+        lane: "context", since, until, limit: String(COMPARE_SAMPLE_LIMIT + 1), include_rig: "true",
+      });
+      if (opts.seat) params.set("seat", opts.seat);
+      const res = await client.get<{ rows: ContextSample[] }>(`/api/telemetry/usage/series?${params}`);
+      if (handleHttpError(res, "usage compare", opts.json)) return;
+      if (res.data.rows.length > COMPARE_SAMPLE_LIMIT) {
+        const error = `usage compare found more than ${COMPARE_SAMPLE_LIMIT} samples — use a shorter --window or an individual --seat`;
+        if (opts.json) console.log(JSON.stringify({ error }, null, 2));
+        else console.error(error);
+        process.exitCode = 1;
+        return;
+      }
+      const seats = compareSamples(res.data.rows, split);
+      const attribution = res.data.rows.some((row) => row.currentRig === undefined) ? "unavailable" : "current_registry";
+      const groups = compareGroups(seats);
+      if (opts.json) {
+        console.log(JSON.stringify({
+          previous: { since, until: split }, current: { since: split, until }, attribution, groups, seats,
+        }, null, 2));
+        return;
+      }
+      console.log(`OBSERVED TOKEN BURN — previous [${since}, ${split}), current [${split}, ${until})`);
+      if (seats.length === 0) console.log("no context samples in either window");
+      if (attribution === "unavailable") console.log("Rig attribution unavailable from this daemon.");
+      if (groups.length) {
+        console.log("RIGS (current membership, seats sampled in either window)");
+        for (const group of groups) {
+          const count = group.members.length;
+          console.log(`${group.rig.name} [${group.rig.id}]  previous: ${groupWindowText(group.previous, count)}  current: ${groupWindowText(group.current, count)}  change: ${changeText(group)}`);
+          for (const seat of group.members) {
+            const share = (value: number | null) => value === null ? "unknown" : `${value.toFixed(1)}%`;
+            const rank = seat.currentRank === null ? "?" : String(seat.currentRank);
+            console.log(`  ${rank}. ${seatComparisonText(seat, seat.nodeId!)}  share of observed tokens: ${share(seat.previousSharePercent)} → ${share(seat.currentSharePercent)}`);
+          }
+        }
+      }
+      const unassigned = seats.filter((seat) => seat.currentRig === null);
+      if (unassigned.length) console.log("SEATS WITHOUT RIG ATTRIBUTION");
+      for (const seat of unassigned) {
+        const rig = attribution === "unavailable" ? "rig unknown" : "unassigned";
+        const identity = [rig, seat.nodeId].filter(Boolean).join(", ");
+        console.log(seatComparisonText(seat, identity));
       }
     });
 
