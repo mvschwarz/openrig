@@ -187,7 +187,8 @@ export function blockerReleasesWaiters(closedId: string, isPerson: (id: string) 
 export type BlockerOutcome =
   /** The work moved on to a live successor held by someone else: wait on that instead. */
   | { kind: "rebind"; to: string }
-  /** The block is over: the waiting item goes back to work (Core: pending; the hub: its state before the block). */
+  /** The block is over: the waiting item goes back to work (Core: pending; the hub: its state before the block when that
+   *  is pending or in-progress, else in-progress). */
   | { kind: "release" };
 
 /**

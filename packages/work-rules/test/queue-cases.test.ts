@@ -9,7 +9,12 @@ import {
 
 type Host = "core" | "hub";
 
-function setup(host: Host, store = new ReferenceStore()) {
+/** The hub's release rule: back to the state before the block when that state is pending or in-progress, otherwise to
+ *  in-progress (a failed or denied item, say, comes back in progress). */
+const hubReleaseTo = (item: WorkItem) =>
+  item.stateBeforeBlock === "pending" || item.stateBeforeBlock === "in-progress" ? item.stateBeforeBlock : "in-progress";
+
+function setup(host: Host, store = new ReferenceStore(), releaseTo?: WorkHost["releaseTo"]) {
   let ids = 0;
   let clock = 0;
   const workHost: WorkHost = {
@@ -22,7 +27,7 @@ function setup(host: Host, store = new ReferenceStore()) {
       ? { ...CORE_CLAIM_POLICY, isDestination: (item, claimant) => item.destination === claimant }
       : { claimable: ["pending"], reclaimIsHeld: true, isDestination: (item, claimant) => item.destination === claimant },
     isPerson: (id) => id.startsWith("person:"),
-    releaseTo: (item) => (host === "core" ? "pending" : item.stateBeforeBlock ?? "pending"),
+    releaseTo: releaseTo ?? ((item) => (host === "core" ? "pending" : hubReleaseTo(item))),
   };
   return { queue: new WorkQueue(workHost), store, data: store.data };
 }
@@ -55,6 +60,22 @@ describe.each(["core", "hub"] as const)(`the shared case table (work-rules ${WOR
   it.each(QUEUE_CASES.map((c) => [c.name, c] as const))("%s", async (_name, c) => {
     await c.run(caseStore(host), { equal: (actual, expected, what) => expect(actual, what).toEqual(expected) }, host);
   });
+});
+
+// Synthetic: neither Core nor the hub releases a waiter into a closed state (Core releases to pending; the hub to the
+// open state before the block, else in-progress). A host whose releaseTo does close one gets its waiters released too.
+it("on a synthetic host that releases a waiter into a closed state, that waiter's own waiters are released too", () => {
+  const { queue, data } = setup("hub", new ReferenceStore(), (item) => item.stateBeforeBlock ?? "pending");
+  queue.create({ id: "q-b", source: "s@r", destination: "b@r", body: "do it" });
+  queue.create({ id: "q-a", source: "s@r", destination: "a@r", body: "failed, then parked on b" });
+  queue.create({ id: "q-c", source: "s@r", destination: "c@r", body: "waits on a" });
+  data.items.get("q-a")!.state = "failed";
+  queue.block("q-a", "a@r", "q-b");
+  queue.block("q-c", "c@r", "q-a");
+  const done = queue.finish("q-b", "b@r", { reason: "no-follow-on" });
+  expect([data.items.get("q-a")?.state, data.items.get("q-c")?.state, data.items.get("q-c")?.blockedOn]).toEqual(["failed", "pending", null]);
+  expect(done.intents.map((i) => i.itemId)).toEqual(["q-a", "q-c"]);
+  expect(transitionsOf(data, "q-c").at(-1)).toBe("auto-unparked: blocker q-a reached terminal state 'failed'");
 });
 
 describe.each(["core", "hub"] as const)("the reference store's faults, %s rules", (host) => {
