@@ -32,7 +32,16 @@ try {
 
   for (const file of files(output)) {
     const path = relative(output, file);
-    const body = generatedFile(readFileSync(file, "utf8"));
+    const compiled = readFileSync(file, "utf8");
+    // The existing CommonJS entries use Node's native module wrapper and module.exports.
+    // Drop the compiler's interop prelude so strictness and the export shape stay as authored.
+    let source = compiled;
+    if (path.endsWith(".cjs")) {
+      const authored = readFileSync(join(import.meta.dirname, path.replace(/\.cjs$/, ".cts")), "utf8");
+      const strict = /^["']use strict["'];/m.test(authored) ? '"use strict";\n' : "";
+      source = compiled.replace(/^(#![^\n]*\n)?"use strict";\nObject\.defineProperty\(exports, "__esModule", \{ value: true \}\);\n/, `$1${strict}`);
+    }
+    const body = generatedFile(source);
     // The plugin can run independently of the daemon. Ship the same bridge at both entry points.
     const destinations = path === "claude-hook-bridge.cjs"
       ? [path, "plugins/openrig/hooks/scripts/claude-hook-bridge.cjs"]

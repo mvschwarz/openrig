@@ -1,6 +1,4 @@
 // Generated from packages/daemon/asset-sources. Do not edit.
-"use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
 // Shared by installed daemon consumers and the standalone plugin distribution.
 const fs = require("node:fs");
 const path = require("node:path");

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Generated from packages/daemon/asset-sources. Do not edit.
 "use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
 // Refocus is deliberately a long-session feature, not startup orientation.
 // Claude observes transcript growth; both runtimes observe their exact
 // PostCompact event; either accepts an explicit request. Stop/PostCompact

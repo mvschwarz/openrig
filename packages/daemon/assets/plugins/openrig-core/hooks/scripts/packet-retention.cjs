@@ -1,6 +1,5 @@
 // Generated from packages/daemon/asset-sources. Do not edit.
 "use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
 // Restore-packet claims and the opt-in per-session count limit (#4249).
 //
 // One module, loaded by the compaction bridge hook, the PreCompact finisher and the daemon (through its route and the

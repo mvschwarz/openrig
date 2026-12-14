@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Generated from packages/daemon/asset-sources. Do not edit.
 "use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
 // OpenRig Claude compaction restore bridge (reader/deliverer).
 //
 // The per-seat pending marker is WRITTEN on PreCompact by the product-plugin

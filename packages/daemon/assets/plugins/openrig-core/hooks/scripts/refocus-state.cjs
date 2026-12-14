@@ -1,6 +1,5 @@
 // Generated from packages/daemon/asset-sources. Do not edit.
 "use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");

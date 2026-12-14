@@ -1,6 +1,4 @@
 // Generated from packages/daemon/asset-sources. Do not edit.
-"use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
 // Pi uses proper-lockfile with realpath:false. Redirect only the managed auth
 // link's lock operations, so seat aliases and the account owner use one lock.
 const fs = require('node:fs');
