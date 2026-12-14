@@ -1065,7 +1065,8 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
     if (access?.readOnly && operation?.effect !== "read") return false;
     if (external) return external.has(tool);
     if (operation?.access === "grant") return false;
-    if (operation?.access === "person") return Boolean(personOf(access));
+    // A network member answers the room's questions as its own agent seat, with or without a person.
+    if (operation?.access === "person") return Boolean(personOf(access)) || Boolean(access?.room);
     if (!access || access.owner) return true;
     return operation?.access === "work" || (operation?.access === "workspace" && access.workspace);
   };
@@ -3141,7 +3142,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   const person = personOf(access);
   const personAddress = person ? `${person}@external` : undefined;
   type Answerable = { qitemId: string; verb: "answer" | "approve" | "resolve"; item: Record<string, any> };
+  const room = access?.room;
   const answerable = async (): Promise<Answerable[] | TextResult> => {
+    // A network member's questions are the room's: every open question to a person, whoever it's addressed to, narrowed
+    // to the room's items when each is read (questionView). The member's person, if any, chooses nothing here.
+    if (room) {
+      const all = await client.get(`/api/attention?view=all`);
+      if (all.status >= 400) return mapResult(all);
+      return (((all.data ?? {}) as { items?: Array<Record<string, any>> }).items ?? []).flatMap((item) => {
+        const qitemId = typeof item.id === "string" && item.id.startsWith("queue:") ? item.id.slice("queue:".length) : "";
+        const verb = item.answer?.verb;
+        const toPerson = typeof item.recipient === "string" && /^[^@]+@external$/.test(item.recipient);
+        return qitemId && toPerson && (verb === "answer" || verb === "approve" || verb === "resolve") ? [{ qitemId, verb, item }] : [];
+      });
+    }
     const res = await client.get(`/api/attention?view=${encodeURIComponent(person ?? "")}`);
     if (res.status >= 400) return mapResult(res);
     const data = (res.data ?? {}) as { items?: Array<Record<string, any>>; perspective?: { viewing?: unknown; basis?: unknown } };
@@ -3171,7 +3185,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       if (res.status >= 400) return null;
       row = (res.data ?? {}) as Record<string, any>;
     }
-    if (!stillListed(entry, row)) return null;
+    if (!stillListed(entry, row) || (room && !scope?.item(row))) return null;
     const questions = Array.isArray(row.humanQuestions) && row.humanQuestions.length > 0 ? row.humanQuestions : null;
     return {
       qitemId: entry.qitemId,
@@ -3228,18 +3242,21 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         errorResult(JSON.stringify({ ok: false, error: code, message, ...extra }), code, message, extra);
       try {
         if ((choices === undefined) === (words === undefined)) return refuse("answer_shape", "Give either the options the person chose or exactly what they typed, not both.");
-        const personClient = options.personClient;
-        if (!personClient) return refuse("person_unavailable", "This connection can't act for its person here.");
+        // A network member's agent answers as itself, through its own seat's client; any other grant as its person.
+        const writer = room ? client : options.personClient;
+        if (!writer) return refuse("person_unavailable", "This connection can't act for its person here.");
         const found = await answerable();
         if (!Array.isArray(found)) return found;
         const read = await client.get(`/api/queue/${encodeURIComponent(qitemId)}`);
         const row = read.status < 400 ? (read.data ?? {}) as Record<string, any> : null;
         const listed = found.find((candidate) => candidate.qitemId === qitemId);
-        const entry = listed && row && stillListed(listed, row) ? listed : undefined;
+        const entry = listed && row && stillListed(listed, row) && (!room || scope?.item(row)) ? listed : undefined;
         // What became of a question is said only when it was addressed to, or parked on, this person.
-        const theirs = row !== null && (row.destinationSession === personAddress || row.blockedOn === personAddress);
+        // The person the question went to: this connection's own, or for a network member, the row's.
+        const askedOf = room ? (row?.state === "blocked" ? row?.blockedOn : row?.destinationSession) : personAddress;
+        const theirs = row !== null && (room ? scope?.item(row) === true : (row.destinationSession === personAddress || row.blockedOn === personAddress));
         const notWaiting = (): TextResult => theirs
-          ? refuse("not_waiting_on_person", `That question isn't waiting on ${personAddress} any more: it's ${row!.state}.`, { state: row!.state, answered: row!.humanAnswers ?? null })
+          ? refuse("not_waiting_on_person", `That question isn't waiting on ${askedOf ?? personAddress} any more: it's ${row!.state}.`, { state: row!.state, answered: row!.humanAnswers ?? null })
           : refuse("not_waiting_on_person", "That question isn't waiting on this connection's person: it was answered or closed, or it isn't theirs.");
         // Out of the person's view, only a row no longer open for any answer is asked about: an identical retry there
         // learns whether this same operation settled it. An open row out of view is never answered.
@@ -3265,7 +3282,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         // The route the answer came by, recorded beside it: never the person, and never the caller's own judgment.
         const grant = access?.external?.grant;
-        const route = { route: access?.external ? "external-assistant" : access?.room ? "network-member" : "file-grant", assistantSeat: seatOf(), principal: access?.principal, ...(grant ? { grant: grant.id, grantVersion: grant.version } : {}), person: personAddress };
+        const route = { route: access?.external ? "external-assistant" : room ? "network-member" : "file-grant", assistantSeat: seatOf(), principal: access?.principal, ...(grant ? { grant: grant.id, grantVersion: grant.version } : {}),
+          // A member's person is its association, never the actor; any other grant answers as its person.
+          ...(room ? { association: room.person ? `${room.person}@external` : null } : { person: personAddress }) };
         // One operation per submission, one id per step: a retry of the same answer to the same revision is recognised by
         // these ids, never by equal answers.
         const operation = `assistant:${createHash("sha256").update(JSON.stringify([grant?.id ?? access?.principal, qitemId, revision, choices ?? null, words ?? null])).digest("hex").slice(0, 24)}`;
@@ -3306,7 +3325,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         while (next < steps.length) {
           let res: DaemonResponse<Record<string, any>>;
           try {
-            res = await personClient.post<Record<string, any>>("/api/mission-control/action", {
+            res = await writer.post<Record<string, any>>("/api/mission-control/action", {
               verb, qitemId, ...steps[next], expectedRevision: expected, auditNotes: { operationId: `${operation}:${next}`, ...route },
             }, operatorAuth);
           } catch (err) {
@@ -3357,6 +3376,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const outcome = fresh === 0 ? "already-recorded" : open ? "recorded" : "answered";
         const message = outcome === "already-recorded" ? "This answer was already recorded; nothing new was sent."
           : open ? "Recorded. The question still has parts the person hasn't answered."
+            : room ? `Recorded as this agent's answer (${seatOf()}) to ${askedOf}'s question. The team's work continues.`
             : `Recorded as ${personAddress}'s answer, given through this connection. The team's work continues.`;
         return mapResult({ status: 200, data: { ok: true, outcome, qitemId, submitted: choices ?? { words }, message } }, undefined, { structured: true });
       } catch (err) {

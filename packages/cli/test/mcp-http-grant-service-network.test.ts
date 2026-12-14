@@ -18,7 +18,10 @@ import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { MissionControlWriteContract } from "../../daemon/src/domain/mission-control/mission-control-write-contract.js";
+import { MissionControlActionLog } from "../../daemon/src/domain/mission-control/mission-control-action-log.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
+import { addHumanFragment } from "../../daemon/src/domain/gateway/human-registry.js";
 import { startMcpHttpServer } from "../src/mcp-http.js";
 
 const SCHEMA = "openrig.grant/v1";
@@ -63,8 +66,11 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     home = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-network-"));
     process.env.OPENRIG_HOME = home;
     process.env.OPENRIG_SESSION_NAME = "env-seat@elsewhere";
-    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
-    setup = createTestApp(db, { appDeps: { queueRepo: repo } });
+    const bus = new EventBus(db);
+    repo = new QueueRepository(db, bus, { validateRig: () => true });
+    // The question tools answer through Mission Control's action route, as on a running daemon.
+    const missionControlWriteContract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
+    setup = createTestApp(db, { appDeps: { queueRepo: repo, missionControlWriteContract } });
     daemon = await new Promise<ServerType>((resolve) => { const s = serve({ fetch: setup.app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(s)); });
     daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
     setSelfHostId(INSTANCE);
@@ -590,19 +596,83 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     }
   });
 
-  it("a member is offered the work tools, its person's question tools only with a person, and only reads while the service narrows it to reads", async () => {
+  it("a member is offered the work tools and the room's question tools, with or without a person, and only reads while the service narrows it to reads", async () => {
     twoNetworks();
     const served = await listen();
     answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
     const plain = await (await connect(served.url, M)).tools();
-    expect(plain).toEqual(expect.arrayContaining(["rig_queue_create", "rig_queue_show", "rig_queue_list", "rig_queue_claim", "rig_queue_update", "rig_send", "rig_whoami"]));
-    expect(plain).not.toContain("rig_question_list");
+    expect(plain).toEqual(expect.arrayContaining(["rig_queue_create", "rig_queue_show", "rig_queue_list", "rig_queue_claim", "rig_queue_update", "rig_send", "rig_whoami",
+      "rig_question_list", "rig_question_answer"]));
     answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA], { person: { entity_id: "sam" } }));
     expect(await (await connect(served.url, M)).tools()).toEqual(expect.arrayContaining(["rig_question_list", "rig_question_answer"]));
     answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA], { objects: { queue: ["show", "list"], team: ["list"], question: ["read"] } }));
     const reads = await (await connect(served.url, M)).tools();
-    expect(reads).toEqual(expect.arrayContaining(["rig_queue_show", "rig_queue_list"]));
+    expect(reads).toEqual(expect.arrayContaining(["rig_queue_show", "rig_queue_list", "rig_question_list"]));
     expect(reads).not.toContain("rig_queue_create");
     expect(reads).not.toContain("rig_queue_update");
+    expect(reads).not.toContain("rig_question_answer");
+  });
+
+  // A person's question in the room: a member's agent reads and answers it as itself, with or without a person it's
+  // associated with, and the record never shows that person answering.
+  const LAYOUT = { id: "layout", question: "Which layout?", options: [{ id: "a", label: "Cards" }, { id: "b", label: "List" }] };
+  const person = (entityId: string) => expect(addHumanFragment({ entityId, class: "human", displayName: entityId, address: `${entityId}@external`,
+    connectorBindings: [], prefs: { deliveryClass: "B" } } as never, home)).toMatchObject({ ok: true });
+  const personAsk = async (sourceSession: string) => (await repo.create({ sourceSession, destinationSession: "pat@external", summary: "Pick a layout",
+    body: "Which layout should the landing page use?", evidenceRef: "/proof/layout.md", humanIntent: "decision", humanQuestions: [LAYOUT], nudge: false } as never)).qitemId;
+  const answersTo = (qitemId: string) => (db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE reply_to = ? AND tags LIKE '%human-answer%'").get(qitemId) as { n: number }).n;
+  const actions = (qitemId: string) => db.prepare("SELECT actor_session AS actor, audit_notes_json AS notes FROM mission_control_actions WHERE qitem_id = ? ORDER BY rowid")
+    .all(qitemId).map((r: any) => ({ actor: r.actor, notes: JSON.parse(r.notes ?? "{}") }));
+
+  it("a member with no person reads and answers its room's question to a person as its own agent; another network's isn't listed, and a retry sends nothing new", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const inRoom = await personAsk("scout@team-b");
+    const otherNetwork = await personAsk("other@team-b");
+    const notRoom = await personAsk(LEAD);
+    const listed = await m("rig_question_list");
+    expect(listed.isError).toBe(false);
+    const ids = listed.structured.items.map((item: any) => item.qitemId);
+    expect(ids).toEqual([inRoom]);
+    const revision = listed.structured.items[0].revision;
+    const answered = await m("rig_question_answer", { qitemId: inRoom, revision, choices: [{ questionId: "layout", optionId: "b" }] });
+    expect(answered.structured).toMatchObject({ ok: true, outcome: "answered" });
+    expect(answered.structured.message).toContain(`helper@${RIG}`);
+    expect(row(inRoom)).toMatchObject({ state: "done", humanAnswers: { layout: "b" } });
+    expect(answersTo(inRoom)).toBe(1);
+    expect(actions(inRoom)).toEqual([{ actor: `helper@${RIG}`, notes: expect.objectContaining({ route: "network-member", assistantSeat: `helper@${RIG}`, asked: "pat@external", association: null }) }]);
+    expect(actions(inRoom)[0].notes).not.toHaveProperty("person");
+    // The same answer again is already recorded: nothing new is sent.
+    const again = await m("rig_question_answer", { qitemId: inRoom, revision, choices: [{ questionId: "layout", optionId: "b" }] });
+    expect(again.structured).toMatchObject({ ok: true, outcome: "already-recorded" });
+    expect(answersTo(inRoom)).toBe(1);
+    // Questions outside the room are neither listed nor answered.
+    for (const qitemId of [otherNetwork, notRoom]) {
+      expect((await m("rig_question_answer", { qitemId, revision: "dr1-0000000000000000", choices: [{ questionId: "layout", optionId: "a" }] })).isError).toBe(true);
+      expect(row(qitemId).state).toBe("pending");
+      expect(answersTo(qitemId)).toBe(0);
+    }
+  });
+
+  it("a member associated with a person answers as its own agent, the association named beside it, never as that person", async () => {
+    twoNetworks();
+    person("pat");
+    person("sam");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA], { person: { entity_id: "sam" } }));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const inRoom = await personAsk("scout@team-b");
+    const [item] = (await m("rig_question_list")).structured.items;
+    expect(item.qitemId).toBe(inRoom);
+    expect((await m("rig_question_answer", { qitemId: inRoom, revision: item.revision, words: "List, please" })).structured).toMatchObject({ ok: true, outcome: "answered" });
+    expect(row(inRoom).state).toBe("done");
+    expect(actions(inRoom)).toEqual([{ actor: `helper@${RIG}`, notes: expect.objectContaining({ route: "network-member", asked: "pat@external", association: "sam@external" }) }]);
+    const reply = db.prepare("SELECT source_session AS source, body FROM queue_items WHERE reply_to = ? AND tags LIKE '%human-answer%'").get(inRoom) as { source: string; body: string };
+    expect(reply.source).toBe(`helper@${RIG}`);
+    expect(reply.body).toContain(`Answered by helper@${RIG}, a network member's agent associated with sam@external, on pat@external's ask`);
+    expect(reply.body).not.toContain("Answered by sam@external");
   });
 });

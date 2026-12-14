@@ -514,9 +514,14 @@ A grant answered with `connection: "member"` is a member of a network this insta
     seat claim it.
   - Rig-wide tools (a rig's roster, its chatroom, its nodes) and shared roots aren't open to it, because a rig can hold
     seats outside the room.
-- **The tools it's offered** are the work tools, not the grant's object/action pairs. When the service narrows the grant
-  to reads (no `queue`/`create`), only the reading tools are offered. The question tools come with the grant's person, who
-  is the member's own person, used for routing and attribution.
+- **The tools it's offered** are the work tools and the question tools, not the grant's object/action pairs. When the
+  service narrows the grant to reads (no `queue`/`create`), only the reading tools are offered.
+- **A person's questions in its room:** `rig_question_list` lists every open question to a person that a room seat asked
+  or parked on, and `rig_question_answer` answers one as the member's own agent seat, whether or not the grant names a
+  person. The answer is recorded as that seat's ("a network member's agent"), with the asked person kept. A grant's person
+  is the member's association, recorded beside the answer ("associated with sam@external"), never shown as the one who
+  answered. The daemon takes such an answer from a seat while its network binding is active; a disconnected or revoked
+  seat's answer is refused and nothing is recorded.
 - **Any other value of `connection`, or none,** keeps the outside-assistant behaviour above. A missing or unknown value
   never makes a caller a member.
 
@@ -525,4 +530,4 @@ A grant answered with `connection: "member"` is a member of a network this insta
 - **Webhook triggers only:** OpenRig rings a webhook. Email and other triggers aren't supported yet. A member without a trigger
   isn't rung; work it leaves unclaimed past the unclaimed age is listed in one notice instead, which goes to its person, else
   its rows' shared creator, the operator agent or the member itself.
-- **It can't act as a person:** it works rows addressed to its seat, a person's request to it included. It can't settle an ask addressed to a person, or hand work to one, except through a grant that names its person (a grant service's, or a token-file grant with `--person`), which records that person's own answers (above).
+- **It can't act as a person:** it works rows addressed to its seat, a person's request to it included. It can't settle an ask addressed to a person, or hand work to one, except through a grant that names its person (a grant service's, or a token-file grant with `--person`), which records that person's own answers (above). A network member answers a person's question in its room as its own agent, never as a person (above).

@@ -4803,13 +4803,27 @@ export class QueueRepository {
     return registry.ok ? resolveRegisteredHumanAddress(address, registry.entities) : null;
   }
 
-  /** Who may answer an ask: the asked person, and any other registered person in this workspace, who's recorded as
-   *  themselves with the asked person kept (one trusted workspace, equal authority). A shared channel never answers. */
+  /** Who may answer an ask: the asked person, any other registered person in this workspace, and a network member's
+   *  agent, each recorded as themselves with the asked person kept (one trusted workspace, equal authority). A shared
+   *  channel never answers. */
   answersAsk(item: QueueItem, actorSession: string): boolean {
     if (item.destinationSession === actorSession) return true;
     if (this.isSharedChannel(actorSession)) return false;
     const registry = this.readHumanRegistry();
-    return registry.ok && resolveRegisteredHumanAddress(actorSession, registry.entities) !== null;
+    if (registry.ok && resolveRegisteredHumanAddress(actorSession, registry.entities) !== null) return true;
+    return this.isNetworkMember(actorSession);
+  }
+
+  /** A seat here with an active network binding: a network member's agent, which answers a person's question in its
+   *  room as itself, never as a person (the room is its grant's; this record knows the binding). A revoked or removed
+   *  binding isn't one. */
+  isNetworkMember(actorSession: string): boolean {
+    try {
+      return this.db.prepare(`SELECT 1 FROM network_bindings b JOIN sessions s ON s.node_id = b.node_id
+        WHERE s.session_name = ? AND b.state = 'active' LIMIT 1`).get(actorSession) !== undefined;
+    } catch {
+      return false; // a database from before the network has no bindings
+    }
   }
 
   /** A registered shared channel. It takes correspondence, so it never answers, approves, resolves or denies (0.7.3). */
@@ -7299,6 +7313,7 @@ export class QueueRepository {
       : primaryUser && actor === UNATTRIBUTED_ACTOR
         ? `reply from someone at the terminal OpenRig can't name (${UNATTRIBUTED_ACTOR}), unattributed, on ${asked}'s ask; not answered by ${asked}`
       : primaryUser ? `reply from ${actor}, the primary user at the terminal, on ${asked}'s ask; not answered by ${asked}`
+      : this.isNetworkMember(actor) ? `reply from ${actor}, a network member's agent, on ${asked}'s ask; not answered by ${asked}`
       : runnerPermissionOrigin(item) ? `reply from ${actor}, a registered person, on the runner permission request asked of ${asked}`
       : `reply from ${actor}, a registered person, on ${asked}'s ask; not answered by ${asked}`;
     const placed = this.placeTypedReply(item, decision);

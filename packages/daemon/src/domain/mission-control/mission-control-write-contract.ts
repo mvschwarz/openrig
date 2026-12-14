@@ -815,6 +815,7 @@ export class MissionControlWriteContract {
     const unattributed = primaryUser && input.actorSession === UNNAMED_PRIMARY_USER;
     const answeredBy = !forAsked ? `Answered by ${input.actorSession}`
       : unattributed ? `Answered at the terminal by someone OpenRig can't name (${UNNAMED_PRIMARY_USER}), unattributed, on ${forAsked}'s ask`
+      : this.queueRepo.isNetworkMember(input.actorSession) ? `Answered by ${input.actorSession}, a network member's agent${typeof input.auditNotes?.association === "string" ? ` associated with ${input.auditNotes.association}` : ""}, on ${forAsked}'s ask`
       : `Answered by ${input.actorSession}, ${primaryUser ? "the primary user at the terminal" : "a registered person"}, on ${forAsked}'s ask`;
     const operation =
       typeof input.auditNotes?.operation === "string" && input.auditNotes.operation.length > 0
@@ -1046,6 +1047,14 @@ export class MissionControlWriteContract {
         throw new MissionControlWriteContractError("answer_not_recorded",
           `${input.actorSession} is a shared channel, and a channel never acts on a row: its messages are correspondence. Nothing was recorded on qitem ${input.qitemId}; the asking seat or the person at the terminal acts on it.`,
           { qitemId: input.qitemId, channel: input.actorSession });
+      }
+      // A network member's agent acts as itself: the actor stays its seat, and the record names whose ask it was and the
+      // person it's associated with, if any (the route's `association`), never presenting the act as that person's.
+      if (this.queueRepo.isNetworkMember(input.actorSession)) {
+        const association = typeof input.auditNotes?.association === "string" ? input.auditNotes.association : null;
+        const forAsked = asked && asked !== input.actorSession ? asked : null;
+        return { input: { ...input, auditNotes: { ...input.auditNotes, asked: forAsked, association } },
+          note: forAsked ? `; by ${input.actorSession}, a network member's agent${association ? ` associated with ${association}` : ""}, on ${forAsked}'s ask` : "" };
       }
       const someoneElse = SETTLING_VERBS.has(input.verb) ? this.queueRepo.askedSomeoneElse(input.actorSession, asked) : null;
       if (!someoneElse) return { input, note: "" };
