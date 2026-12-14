@@ -204,14 +204,25 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
 const launches = [];
+const starting = new Set(); // tmux calls that are still starting a runner
+let stopping = false;
+// A launch begun now would start a server after the stop handler has ended it, so it waits for the process to go.
+const heldWhileStopping = async () => { if (stopping) await new Promise(() => {}); };
 // The tmux server outlives this process, and every runner in it with it, so a check that's stopped (Ctrl-C, a
 // caller's timeout) ends the server before it goes. A stubborn agent ignores the hangup, so it's killed by pid.
 // The listeners stay until that's done: a second signal mustn't cut it short.
 const stopSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
-for (const signal of stopSignals) process.on(signal, () => {
-  const stubborn = launches.filter((h) => h.stubborn).flatMap((h) => h.events("started").map((e) => e.pid));
+for (const signal of stopSignals) process.on(signal, async () => {
+  if (stopping) return;
+  stopping = true;
+  // A launch tmux still has in hand could start the server after it's ended, and a stubborn agent's pid is in its log
+  // only once it has started. Both waits are bounded: whoever sent the signal may not wait long.
+  await Promise.race([Promise.all(starting), sleep(2000)]);
+  const stubborn = launches.filter((h) => h.stubborn);
+  await waitFor(() => stubborn.every((h) => h.events("started").length > 0), 2000);
+  const pids = stubborn.flatMap((h) => h.events("started").map((e) => e.pid));
   spawnSync("tmux", ["-L", socket, "kill-server"]);
-  for (const pid of stubborn) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
   if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
   for (const each of stopSignals) process.removeAllListeners(each);
   process.kill(process.pid, signal);
@@ -253,8 +264,6 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   const command = opts.runner.replaceAll("{agent}", sh(agent));
   writeFileSync(join(dir, "launch.sh"), `#!/bin/sh\ncd ${sh(cwd)} || exit 1\nexec /usr/bin/env -i ${assignments} /bin/sh -c ${sh(command)}\n`);
   chmodSync(join(dir, "launch.sh"), 0o755);
-  const started = await tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
-  if (started.status !== 0) throw new Error(`tmux couldn't start the runner: ${started.stderr.trim()}`);
   Object.assign(h, {
     log: () => !existsSync(h.agentLog) ? [] : readFileSync(h.agentLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)),
     received: (method) => h.log().filter((e) => e.dir === "in" && e.msg.method === method),
@@ -280,7 +289,13 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
     stop: () => tmux("kill-session", "-t", h.target),
     screen: async () => (await tmux("capture-pane", "-p", "-t", h.target)).stdout ?? "",
   });
+  await heldWhileStopping();
   launches.push(h);
+  const call = tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
+  starting.add(call);
+  const started = await call;
+  starting.delete(call);
+  if (started.status !== 0) throw new Error(`tmux couldn't start the runner: ${started.stderr.trim()}`);
   return h;
 }
 
@@ -836,6 +851,7 @@ const cases = {
     const gone = await waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, scale(5000));
     r.check("closing the pane ends the agent process", gone, `agent pid ${pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`);
     if (!gone) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    h.stubborn = false; // ended: a later stop mustn't signal a pid another process may now hold
     return r;
   },
 
@@ -899,6 +915,7 @@ try {
   if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left in the temp folder */ }
 }
 
+await heldWhileStopping(); // the stop handler ends this process with its signal
 // A proposed duty's result is advisory: it says whether the runner met it, outside pass, fail and the exit status.
 for (const r of results) if (r.proposed && r.status !== "skip") { r.met = r.status === "pass"; r.status = "advisory"; }
 const summary = Object.fromEntries(["pass", "fail", "skip", "advisory"].map((s) => [s, results.filter((r) => r.status === s).length]));

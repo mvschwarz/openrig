@@ -35,6 +35,8 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
       writeFileSync(join(root, file), record(daemon.pid!, startToken));
       reapScenarioDaemon({ openrigHome: root, tmuxSocketPath: socket },
         file === "daemon.json" ? { daemon: { pid: daemon.pid!, startToken } } : {});
+      // The test setup deletes the temp home, socket and all, as soon as this returns.
+      rmSync(socket, { force: true });
       expect(await Promise.race([exited, sleep(5_000).then(() => "still running")])).toBe("SIGTERM");
       expect(await goes(pane)).toBe(true);
     } finally {
@@ -65,6 +67,36 @@ describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teard
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("ends the tmux server on exit, ahead of a remover registered before it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sd-"));
+    const socket = join(root, "s");
+    const rigBin = join(root, "rig.cjs");
+    writeFileSync(rigBin, `if (process.argv[3] !== "stop") setInterval(() => {}, 1000);`);
+    const scaffold = {
+      root, openrigHome: root, stateDir: root, tmuxSocketPath: socket, env: { PATH: process.env.PATH },
+      cleanup: () => {}, retain: () => {},
+    } as unknown as HermeticScaffold;
+    const before = process.listeners("exit");
+    // Stands in for the test setup, which registers its remover before any scenario starts.
+    const remover = () => rmSync(socket, { force: true });
+    let failed: Promise<unknown> | undefined;
+    let pane = 0;
+    process.once("exit", remover);
+    try {
+      expect(spawnSync("tmux", ["-S", socket, "new-session", "-d", "sleep 60"]).status).toBe(0);
+      pane = Number(spawnSync("tmux", ["-S", socket, "list-panes", "-F", "#{pane_pid}"], { encoding: "utf8" }).stdout);
+      failed = spawnScenarioDaemon(scaffold, { rigBin, port: 1, timeoutMs: 5_000 }).then(() => "started", () => "failed");
+      await sleep(500);
+      for (const listener of process.listeners("exit").filter((each) => !before.includes(each))) (listener as () => void)();
+      expect(await goes(pane)).toBe(true);
+    } finally {
+      process.removeListener("exit", remover);
+      if (pane && alive(pane)) process.kill(pane, "SIGKILL");
+      await failed;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   // The start command can be stopped before it has recorded anything about the daemon.
   it.each([

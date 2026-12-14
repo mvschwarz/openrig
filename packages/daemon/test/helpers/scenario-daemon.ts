@@ -12,7 +12,7 @@
  * contract.
  */
 
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -146,8 +146,8 @@ function reservedChild(openrigHome: string): number | undefined {
 /**
  * End a scenario daemon and its tmux server, with every agent in it, for a worker that's going away: a stopped run skips
  * afterAll, and both are detached, so nothing else ends them. Only processes shown to be this run's are signalled: a
- * recorded PID alone may belong to another process by now. A stopping worker may be killed while it waits for anything,
- * so this waits for nothing: the daemon is signalled first, and the tmux kill runs as its own process.
+ * recorded PID alone may belong to another process by now. The daemon is signalled first. The tmux kill is waited for,
+ * briefly: the test setup removes the temp home, and the tmux socket in it, as soon as this returns.
  */
 export function reapScenarioDaemon(
   { openrigHome, tmuxSocketPath }: Pick<HermeticScaffold, "openrigHome" | "tmuxSocketPath">,
@@ -157,7 +157,7 @@ export function reapScenarioDaemon(
   if (daemon && processStartToken(daemon.pid) === daemon.startToken) send(daemon.pid, "SIGTERM");
   const reserved = reservedChild(openrigHome);
   if (reserved) send(reserved, "SIGTERM");
-  if (existsSync(tmuxSocketPath)) spawn("tmux", ["-S", tmuxSocketPath, "kill-server"], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
+  if (existsSync(tmuxSocketPath)) spawnSync("tmux", ["-S", tmuxSocketPath, "kill-server"], { stdio: "ignore", timeout: 2_000 });
 }
 
 /** Reaps the daemon if this worker ends before stop(). Returns what stop() calls to let go. */
@@ -169,7 +169,7 @@ function reapOnWorkerEnd(scaffold: HermeticScaffold, owned: OwnedProcesses): () 
     process.prependOnceListener(signal, onSignal);
     return () => process.removeListener(signal, onSignal);
   });
-  process.once("exit", reap);
+  process.prependOnceListener("exit", reap);
   return () => { process.removeListener("exit", reap); for (const remove of signals) remove(); };
 }
 

@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import { CHECK, check, hasTmux, stopLiveChecks } from "./helpers/runner-conformance.js";
@@ -62,6 +62,41 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       rmSync(bin, { recursive: true, force: true });
     }
   });
+
+  // A stubborn agent ignores the hangup, so a stop that lands while its launch is still starting has to know of it.
+  it.each([
+    ["is about to reach the server", `touch "$MARK"; sleep 1; exec 'TMUX_BIN' "$@"`],
+    ["has started its agent and not returned", `'TMUX_BIN' "$@"; status=$?; sleep 1; touch "$MARK"; sleep 1; exit $status`],
+  ])("a check stopped while a launch %s leaves no agent behind", async (_when, launch) => {
+    const bin = mkdtempSync(join(tmpdir(), "slow-tmux-"));
+    const mark = join(bin, "mark");
+    const real = execFileSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
+    // The mark says where the launch is: before the server has it, or after the agent has had time to start.
+    const script = launch.replace("TMUX_BIN", real);
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\nMARK='${mark}'\ncase "$*" in *new-session*) ${script};; *) exec '${real}' "$@";; esac\n`, { mode: 0o755 });
+    // The check gets its own temp folder, so the agent looked for below can't be another check's.
+    const child = spawn(process.execPath, [CHECK, "--runner", "{agent}", "--name", "minimal", "--cases", "7c", "--launch-wait-ms", "60000"],
+      { stdio: "ignore", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: bin } });
+    const agents = () => spawnSync("pgrep", ["-f", `${basename(bin)}/runner-check-7c-.*scenario.json`], { encoding: "utf8" })
+      .stdout.split("\n").filter(Boolean).map(Number);
+    const socket = `openrig-runner-check-${child.pid}`;
+    let pids: number[] = [];
+    try {
+      expect(await until(() => existsSync(mark))).toBe(true);
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await exited;
+      await sleep(1500);
+      pids = await panes(socket);
+      expect(pids).toEqual([]);
+      expect(agents()).toEqual([]);
+    } finally {
+      child.kill("SIGKILL");
+      for (const pid of [...await panes(socket), ...agents()]) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      spawnSync("tmux", ["-L", socket, "kill-server"]);
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("stopping live checks ends a check a test left running", async () => {
     const running = check(["--cases", "1", "--launch-wait-ms", "60000"], "", [], 90_000, undefined, "exec sleep 60 # ");
