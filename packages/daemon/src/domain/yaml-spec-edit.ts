@@ -120,17 +120,48 @@ export function retargetedJobSpec(specYaml: string, session: string): string | n
   }
 }
 
-/** Deep equality that also compares each value's type, and follows a cycle (a recursive alias) once. */
-export function sameValue(a: unknown, b: unknown, seen = new Map<object, object>()): boolean {
+/** The pairs a comparison takes as equal, each once: those it compares now, and those it has found equal. `log` holds
+ *  them in the order taken, so a failed try at a Set member can take back its own. `failed` holds the pairs found
+ *  unequal: a pair taken as equal can only make a comparison succeed, so a pair that failed is unequal in any case. */
+interface Pairs { taken: Map<object, Set<object>>; failed: Map<object, Set<object>>; log: [object, object][] }
+
+/** Deep equality that also compares each value's type, and a Set's members in any order. It follows a cycle (a
+ *  recursive alias) of any shape: a pair met again counts as equal, and a pair found unequal stays unequal, so a pair
+ *  of nodes is compared again only after a failed Set member try took it back. */
+export function sameValue(a: unknown, b: unknown, pairs: Pairs = { taken: new Map(), failed: new Map(), log: [] }): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-  if (seen.get(a) === b) return true;
-  seen.set(a, b);
+  if (pairs.failed.get(a)?.has(b)) return false;
+  const others = pairs.taken.get(a) ?? new Set<object>();
+  if (others.has(b)) return true;
+  pairs.taken.set(a, others.add(b));
+  pairs.log.push([a, b]);
+  if (sameContents(a, b, pairs)) return true;
+  pairs.failed.set(a, (pairs.failed.get(a) ?? new Set<object>()).add(b));
+  return false;
+}
+
+function sameContents(a: object, b: object, pairs: Pairs): boolean {
   if (a instanceof Date) return a.getTime() === (b as Date).getTime();
-  if (a instanceof Map || a instanceof Set) return sameValue([...a], [...(b as Map<unknown, unknown> | Set<unknown>)], seen);
-  if (ArrayBuffer.isView(a)) return sameValue([...(a as Uint8Array)], [...(b as Uint8Array)], seen);
+  if (a instanceof Set) {
+    const members = [...a];
+    const others = [...(b as Set<unknown>)];
+    return members.every((member) => others.some((other) => sameMember(member, other, pairs)))
+      && others.every((other) => members.some((member) => sameMember(member, other, pairs)));
+  }
+  if (a instanceof Map) return sameValue([...a], [...(b as Map<unknown, unknown>)], pairs);
+  if (ArrayBuffer.isView(a)) return sameValue([...(a as Uint8Array)], [...(b as Uint8Array)], pairs);
   const keys = Reflect.ownKeys(a);
   return keys.length === Reflect.ownKeys(b).length && keys.every((key) => Object.prototype.hasOwnProperty.call(b, key))
-    && keys.every((key) => sameValue((a as Record<PropertyKey, unknown>)[key], (b as Record<PropertyKey, unknown>)[key], seen));
+    && keys.every((key) => sameValue((a as Record<PropertyKey, unknown>)[key], (b as Record<PropertyKey, unknown>)[key], pairs));
+}
+
+/** A try at one Set member against another. Any other failure fails the whole comparison, but a Set tries the next
+ *  member, so a failed try takes back every pair it took: none of them was shown equal. */
+function sameMember(member: unknown, other: unknown, pairs: Pairs): boolean {
+  const mark = pairs.log.length;
+  if (sameValue(member, other, pairs)) return true;
+  for (const [left, right] of pairs.log.splice(mark)) pairs.taken.get(left)?.delete(right);
+  return false;
 }
