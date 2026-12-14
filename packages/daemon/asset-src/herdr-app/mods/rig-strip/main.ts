@@ -15,18 +15,30 @@
 //   <app home>/openrig/ack.json. OpenRig ends a viewer only after that record shows its cell is gone.
 //
 // props: { stack, main, revision, views: [{ id, name, rows: [[terminal|null, ...], ...] }] }
-import { View, div } from "gpui-kit";
+import { View, div, type ViewContext } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { props, theme, run, focused, layout, nextCommand, appHome, readTextFile, writeTextFile } from "herdr";
+import { type LayoutNode, props, theme, run, focused, layout, nextCommand, appHome, readTextFile, writeTextFile } from "herdr";
 
-function find(node, id) {
+interface RigView { id: string; name: string; rows: Array<Array<string | null>> }
+interface StripProps { stack?: string; main?: string; revision?: string; views?: RigView[] }
+interface StripState {
+  cells: Record<string, string>;
+  revision?: string | null;
+  shown?: string | null;
+}
+
+const directions: Partial<Record<string, readonly [number, number]>> = {
+  left: [0, -1], right: [0, 1], up: [-1, 0], down: [1, 0],
+};
+
+function find(node: LayoutNode | null, id: string | undefined): LayoutNode | null {
   if (!node || typeof node !== "object") return null;
   if (node.id === id) return node;
   for (const child of node.children ?? []) { const hit = find(child, id); if (hit) return hit; }
   return null;
 }
 
-function terminalsIn(node, out = []) {
+function terminalsIn(node: LayoutNode | null, out: string[] = []) {
   if (!node || typeof node !== "object") return out;
   if (typeof node.content?.terminal === "string") out.push(node.content.terminal);
   for (const child of node.children ?? []) terminalsIn(child, out);
@@ -34,17 +46,26 @@ function terminalsIn(node, out = []) {
 }
 
 export default class RigStrip extends View {
-  init(_p, cx) {
+  declare saved: string | null;
+  declare state: StripState;
+  declare loaded: boolean;
+  declare settled: boolean;
+  declare saving: boolean;
+  declare dirty: boolean;
+  declare acked: string | undefined;
+  declare acking: boolean;
+
+  init(_p: unknown, cx: ViewContext) {
     const path = `${appHome()}/openrig/strip.json`;
     readTextFile(path)
       .then((text) => {
-        const state = JSON.parse(text);
+        const state = JSON.parse(text!) as Partial<StripState>;
         if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("strip.json root is not an object");
         this.saved = text;
-        this.state = state;
+        this.state = { ...state, cells: state.cells ?? {} };
       })
-      .catch(() => { this.saved = null; this.state = {}; })
-      .finally(() => { this.state ??= {}; this.state.cells ??= {}; this.loaded = true; cx.notify(); });
+      .catch(() => { this.saved = null; this.state = { cells: {} }; })
+      .finally(() => { this.loaded = true; cx.notify(); });
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -55,27 +76,28 @@ export default class RigStrip extends View {
   }
 
   shown() {
-    const p = props() ?? {};
+    const p = props<StripProps>() ?? {};
     return find(layout(), p.stack)?.active ?? null;
   }
 
-  view(id) {
-    return ((props() ?? {}).views ?? []).find((v) => v.id === id) ?? null;
+  view(id: string | null) {
+    return ((props<StripProps>() ?? {}).views ?? []).find((v) => v.id === id) ?? null;
   }
 
-  move(dir) {
+  move(dir: string) {
     const view = this.view(this.shown());
     const at = focused()?.terminal;
-    const step = { left: [0, -1], right: [0, 1], up: [-1, 0], down: [1, 0] }[dir];
+    const step = directions[dir];
     if (!view || !at || !step) return;
     const rows = view.rows;
     let r = rows.findIndex((row) => row.includes(at));
     if (r < 0) return;
-    let c = rows[r].indexOf(at);
+    let c = rows[r]!.indexOf(at);
     for (;;) {
       r += step[0]; c += step[1];
-      if (r < 0 || r >= rows.length || c < 0 || c >= rows[r].length) return;
-      if (rows[r][c]) { run("pane.focus", { terminal: rows[r][c] }); return; }
+      if (r < 0 || r >= rows.length || c < 0 || c >= rows[r]!.length) return;
+      const terminal = rows[r]![c];
+      if (terminal) { run("pane.focus", { terminal }); return; }
     }
   }
 
@@ -92,10 +114,10 @@ export default class RigStrip extends View {
       .finally(() => { this.saving = false; if (this.dirty) { this.dirty = false; this.persist(); } });
   }
 
-  enter(view) {
+  enter(view: RigView) {
     const live = view.rows.flat().filter(Boolean);
     const remembered = this.state.cells[view.id];
-    const target = live.includes(remembered) ? remembered : live[0];
+    const target = remembered && live.includes(remembered) ? remembered : live[0];
     if (target) { run("pane.focus", { terminal: target }); this.state.cells[view.id] = target; }
   }
 
@@ -104,7 +126,7 @@ export default class RigStrip extends View {
   // has just ended while they are in that view: then the keyboard goes to a live cell instead of a dead one.
   follow() {
     if (!this.loaded) return;
-    const shown = this.shown(), view = this.view(shown), revision = (props() ?? {}).revision ?? null;
+    const shown = this.shown(), view = this.view(shown), revision = (props<StripProps>() ?? {}).revision ?? null;
     const remembered = view ? this.state.cells[view.id] : undefined;
     const lost = !!(view && remembered && !view.rows.flat().includes(remembered));
     if (!this.settled) {
@@ -121,7 +143,7 @@ export default class RigStrip extends View {
   }
 
   acknowledge() {
-    const p = props() ?? {};
+    const p = props<StripProps>() ?? {};
     if (!p.revision || p.revision === this.acked || this.acking) return;
     const shown = layout();
     // The shown layout carries this very write: its strip props hold the revision being acknowledged.
@@ -138,11 +160,11 @@ export default class RigStrip extends View {
   }
 
   render() {
-    const t = theme(), p = props() ?? {};
+    const t = theme(), p = props<StripProps>() ?? {};
     this.follow();
     this.acknowledge();
     const active = this.shown();
-    const pill = (id, name) => div().id(`v-${id}`).px(10).h(24).flex().items_center().rounded(6).text_size(12)
+    const pill = (id: string, name: string) => div().id(`v-${id}`).px(10).h(24).flex().items_center().rounded(6).text_size(12)
       .bg(id === active ? t.selected : t.chrome).text_color(id === active ? t.foreground : t.muted)
       .hover((s) => s.bg(t.hover))
       .on_click(() => run("layout.select", { stack: p.stack, child: id })).child(name);

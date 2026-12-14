@@ -13,10 +13,31 @@ const HOOK_TIMEOUT_MS = 25_000;
 const MAX_LOOKUP_BUDGET_MS = HOOK_TIMEOUT_MS - 2_000;
 export const REFOCUS_MESSAGE_TYPE = "openrig-refocus";
 
-const text = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+type HookEvent = "OmpRefocusAccepted" | "UserPromptSubmit" | "PostCompact";
+interface HookFields { omp_delivery_id?: string; prompt?: string; omp_prepare?: boolean }
+interface HookInput extends HookFields {
+  hook_event_name: HookEvent;
+  session_id?: string;
+  transcript_path?: string;
+  cwd?: string;
+}
+interface HookOptions {
+  env?: NodeJS.ProcessEnv;
+  spawn?: typeof spawn;
+  script?: string;
+  now?: boolean;
+  timeoutMs?: number;
+}
+interface HookOutput {
+  hookSpecificOutput?: { additionalContext?: unknown };
+  ompRevision?: unknown;
+  ompComplete?: boolean;
+}
+
+const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
 
 /** The hook input OMP's session supplies, in the field names the hook script reads from every runtime. */
-export function hookInput(event, ctx, extra = {}) {
+export function hookInput(event: HookEvent, ctx: OmpContext, extra: HookFields = {}): HookInput {
   const manager = ctx?.sessionManager;
   return {
     hook_event_name: event,
@@ -31,10 +52,10 @@ export function hookInput(event, ctx, extra = {}) {
  * Run the refocus hook once. Resolves with its pending revision and custom message, or null: nothing due, the feature off,
  * a failure, or a timeout. It never rejects, so a refocus problem can't fail a prompt.
  */
-export function runRefocus(input, options = {}) {
+export function runRefocus(input: HookInput, options: HookOptions = {}) {
   const env = options.env ?? process.env;
   const command = text(env.OPENRIG_NODE) ?? "node";
-  const { promise, resolve } = Promise.withResolvers();
+  const { promise, resolve } = Promise.withResolvers<{ revision: string | null; message: OmpRefocusMessage } | null>();
   let child;
   try {
     child = (options.spawn ?? spawn)(command, [options.script ?? REFOCUS_SCRIPT, "--runtime", "omp"], {
@@ -57,12 +78,12 @@ export function runRefocus(input, options = {}) {
     clearTimeout(timer);
     if (code !== 0) { resolve(null); return; }
     try {
-      const output = JSON.parse((stdout + decoder.end()) || "{}");
+      const output: HookOutput | null = JSON.parse((stdout + decoder.end()) || "{}");
       const content = text(output?.hookSpecificOutput?.additionalContext);
       const revision = text(output?.ompRevision);
       if (!content) { resolve(null); return; }
-      const message = { customType: REFOCUS_MESSAGE_TYPE, content, display: true };
-      if (revision && output.ompComplete === true) message.details = { openrigRefocusId: revision };
+      const message: OmpRefocusMessage = { customType: REFOCUS_MESSAGE_TYPE, content, display: true };
+      if (revision && output?.ompComplete === true) message.details = { openrigRefocusId: revision };
       resolve({ revision, message });
     } catch {
       resolve(null);
@@ -77,19 +98,19 @@ export function runRefocus(input, options = {}) {
   return promise;
 }
 
-const isSeat = (env) => text(env.OPENRIG_SESSION_NAME) !== null;
-const isMainSession = (ctx) => !ctx?.agent || ctx.agent.kind === undefined || ctx.agent.kind === "main";
+const isSeat = (env: NodeJS.ProcessEnv) => text(env.OPENRIG_SESSION_NAME) !== null;
+const isMainSession = (ctx: OmpContext) => !ctx?.agent || ctx.agent.kind === undefined || ctx.agent.kind === "main";
 
 /** OMP's extension entry point. */
-export default function openrigCore(pi, options = {}) {
+export default function openrigCore(pi: OmpExtension, options: { env?: NodeJS.ProcessEnv; runRefocus?: typeof runRefocus } = {}) {
   const env = options.env ?? process.env;
   const refocus = options.runRefocus ?? runRefocus;
   pi.setLabel?.("OpenRig Core");
 
-  const acknowledge = (ctx, deliveryId) =>
+  const acknowledge = (ctx: OmpContext, deliveryId: string) =>
     refocus(hookInput("OmpRefocusAccepted", ctx, { omp_delivery_id: deliveryId }), { env });
 
-  async function prepare(ctx, prompt, now = false) {
+  async function prepare(ctx: OmpContext, prompt: string, now = false) {
     const input = hookInput("UserPromptSubmit", ctx, { prompt, omp_prepare: true });
     const prepared = await refocus(input, { env, now });
     if (!prepared || (input.session_id && input.session_id !== text(ctx?.sessionManager?.getSessionId?.()))) return;

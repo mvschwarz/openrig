@@ -7,7 +7,7 @@ import { props, theme } from "herdr";
 
 export default class RigCellHeader extends View {
   render() {
-    const t = theme(), p = props() ?? {};
+    const t = theme(), p = props<{ title?: string; detail?: string }>() ?? {};
     return h_flex().id("rig-cell-header").size_full().px(10).gap(8).items_center().bg(t.background).text_size(12)
       .child(div().flex_none().truncate().max_w(320).font_medium().text_color(t.foreground).child(p.title ?? ""))
       .child(div().flex_1().truncate().text_color(t.dim).child(p.detail ?? ""));
