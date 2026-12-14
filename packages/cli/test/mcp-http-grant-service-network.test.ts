@@ -545,7 +545,44 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     for (const destination of [LEAD, `worker@${RIG}`, "other@team-b"]) {
       expect(await m("rig_queue_create", { destination, body: "outside the room" })).toMatchObject(refusedHere);
     }
-    expect(await m("rig_team", { rigId: RIG })).toMatchObject(refusedHere);
+    // Its team is its room, on every rig the room has a seat on.
+    expect((await m("rig_team")).structured).toMatchObject({ rigs: [RIG, "team-b"] });
+  });
+
+  it("a member's team is its room: each rig's room seats only, its lead only when in the room; whoami and capture stay in the room", async () => {
+    twoNetworks();
+    seat("team-c", "solo");
+    const nodeOf = (rigName: string, member: string) => db.prepare("SELECT n.id AS id, n.rig_id AS rigId FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE r.name = ? AND n.logical_id = ?")
+      .get(rigName, `pod.${member}`) as { id: string; rigId: string };
+    // team-a's lead delegates to helper, so the daemon names lead as the rig's lead.
+    setup.rigRepo.addEdge(nodeOf(RIG, "lead").rigId, nodeOf(RIG, "lead").id, nodeOf(RIG, "helper").id, "delegates_to");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const sessions = (result: { structured: Record<string, any> }) => (result.structured.seats as Array<{ session: string }>).map((s) => s.session).sort();
+    const own = await m("rig_team", { rigId: RIG });
+    expect(own.isError).toBe(false);
+    // The lead, the ended binding and the other connections share the rig and aren't in the room.
+    expect(sessions(own)).toEqual([`helper@${RIG}`]);
+    expect(own.structured).toMatchObject({ lead: null, leadNote: "The rig's lead isn't in this network's room." });
+    expect(own.structured.seats[0]).toMatchObject({ reportsTo: [], delegatesTo: [] });
+    for (const outside of [LEAD, `worker@${RIG}`]) expect(own.text).not.toContain(outside);
+    expect(sessions(await m("rig_team", { rigId: "team-b" }))).toEqual(["scout@team-b"]);
+    expect(await m("rig_team", { rigId: "team-c" })).toMatchObject(refusedHere);
+    const who = await m("rig_whoami");
+    expect(who.isError).toBe(false);
+    expect(who.structured).toMatchObject({ identity: { sessionName: `helper@${RIG}` }, peers: [], edges: { outgoing: [], incoming: [] },
+      room: { hubSeat: `sam-helper@${ALPHA}`, networks: [ALPHA], seats: expect.arrayContaining([`helper@${RIG}`, "scout@team-b"]) } });
+    for (const outside of [LEAD, `worker@${RIG}`, "other@team-b"]) expect(who.text).not.toContain(outside);
+    expect(m.instructions()).toContain("This connection is a network member's agent");
+    expect(m.instructions()).toContain("read it with rig_artifact_read and the item's qitemId");
+    // A room seat's terminal is reachable by its session; a seat outside the room, or a whole rig, isn't.
+    expect(await m("rig_capture", { session: "scout@team-b" })).not.toMatchObject(refusedHere);
+    for (const args of [{ session: LEAD }, { rig: RIG }]) expect(await m("rig_capture", args)).toMatchObject(refusedHere);
+    // Another network's member on the same Core sees only its own room.
+    answers.set(M.key, memberAnswer(`other@${BETA}`, [BETA]));
+    const beta = await connect(served.url, M);
+    expect(sessions(await beta("rig_team"))).toEqual(["other@team-b"]);
   });
 
   it("a member reads any item a room seat sends or is sent, and changes those addressed to a room seat; nothing outside the room", async () => {

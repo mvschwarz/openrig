@@ -593,7 +593,8 @@ function scopeFor(access: McpAccess, seatOf: () => string | undefined): Scope {
  *  the member has a teammate's reach, the same for every member: any room seat, and any item a room seat sends or is sent
  *  (a person's ask to or from one included); it may change any item addressed to a room seat (the daemon's claim still
  *  keeps one executor), and send to a room seat or a person. A seat that only shares a rig or a host with a room seat,
- *  and another network's seats, are outside: no rig-wide tool (roster, chatroom, nodes) and no shared root opens to it. */
+ *  and another network's seats, are outside: no whole-rig tool (chatroom, nodes, a rig's capture) and no shared root opens
+ *  to it. Its roster is the room's own seats (rig_team, rig_whoami). */
 function roomScope(room: NonNullable<McpAccess["room"]>): Scope {
   const seats = new Set(room.seats);
   const inRoom = (value: unknown): boolean => typeof value === "string" && seats.has(value);
@@ -612,6 +613,36 @@ function roomScope(room: NonNullable<McpAccess["room"]>): Scope {
     paths: false,
     ownListsOnly: false,
   };
+}
+
+/** The rigs a network member's room has seats in, by name: rig_team's choices for a member. */
+function roomRigs(room: NonNullable<McpAccess["room"]>): string[] {
+  return [...new Set(room.seats.map((seat) => seat.slice(seat.indexOf("@") + 1)))].sort();
+}
+
+/** rig_whoami for a network member: its bound seat as the daemon reports it, with the room's seats as its only peers, edges
+ *  and examples, and the room itself. A seat that only shares this rig is left out, as everywhere else in the room. */
+function roomWhoami(data: unknown, room: NonNullable<McpAccess["room"]>): Record<string, unknown> {
+  const seats = new Set(room.seats);
+  const named = (value: unknown): boolean => typeof value === "string" && seats.has(value);
+  const out: Record<string, unknown> = { ...((data ?? {}) as Record<string, unknown>) };
+  if (Array.isArray(out.peers)) out.peers = out.peers.filter((peer) => named((peer as { sessionName?: unknown } | null)?.sessionName));
+  const edges = out.edges as { outgoing?: unknown; incoming?: unknown } | null | undefined;
+  if (edges && typeof edges === "object") {
+    const kept = (list: unknown, end: "to" | "from") => (Array.isArray(list) ? list : [])
+      .filter((edge) => named(((edge as Record<string, { sessionName?: unknown } | undefined> | null)?.[end])?.sessionName));
+    out.edges = { outgoing: kept(edges.outgoing, "to"), incoming: kept(edges.incoming, "from") };
+  }
+  const commands = out.commands as Record<string, unknown> | null | undefined;
+  if (commands && typeof commands === "object") {
+    out.commands = Object.fromEntries(Object.entries(commands).map(([key, list]) =>
+      [key, Array.isArray(list) ? list.filter((line) => typeof line === "string" && line.split(" ").some(named)) : list]));
+  }
+  out.peersNote = "This connection is a network member's agent. peers are the seats of this network's room on this seat's rig, "
+    + "and room.seats is the whole room on this instance, this seat included. A seat that only shares a rig with a room seat "
+    + "isn't in the room. rig_team lists a room rig's seats.";
+  out.room = { hubSeat: room.hubSeat, networks: room.networks, seats: room.seats };
+  return out;
 }
 
 /** The grant service names each connected assistant's seat cus-<id>-<connection>@<rig> (an existing connection's is
@@ -1057,6 +1088,9 @@ function externalInboxInstructions(tools: ReadonlySet<string>): string {
 /** For a token-file grant bound to a person: the same rule as an external grant's person, beside the member's instructions. */
 const FILE_PERSON_INSTRUCTION = "This connection is bound to a person: the team's questions to them are in rig_question_list. Submit only the answer they explicitly give you, with rig_question_answer (the qitemId, the revision you showed them, and the options they chose or exactly what they typed), and never choose for them.";
 
+/** For a network member's agent: what its room is, how to see it, and how its answer to a person's question is recorded. */
+const ROOM_INSTRUCTION = "This connection is a network member's agent, acting as its own seat in the network's room: this instance's seats bound to the same network (rig_whoami's room.seats). rig_team without rigId shows the room's seats and their activity. Any item a room seat sends or is sent is the room's to read and help with, and so is its attached file: read it with rig_artifact_read and the item's qitemId. This instance's own workspace (its missions, context and shared roots) isn't in the room yet. The team's questions to a person in the room are in rig_question_list. Answer one only with what you know or what your person tells you: it's recorded as your agent's answer, beside your person if the grant names one, and never shown as the person's.";
+
 function offeredTools(access: McpAccess | undefined): (tool: string) => boolean {
   const operations = new Map(MCP_OPERATIONS.map(op => [op.tool, op]));
   const external = access?.external ? externalTools(access.external) : null;
@@ -1076,6 +1110,7 @@ function instructionsFor(access: McpAccess | undefined, frontDoor = false): stri
   if (access?.readOnly) return ["This connection offers read operations only.", ...sharedInstructions(offeredTools(access))].join("\n");
   if (!access?.external) {
     const base = frontDoor ? FRONT_DOOR_INSTRUCTIONS : INSTRUCTIONS;
+    if (access?.room) return `${base}\n${ROOM_INSTRUCTION}`;
     return access?.person ? `${base}\n${FILE_PERSON_INSTRUCTION}` : base;
   }
   const tools = externalTools(access.external);
@@ -2848,7 +2883,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           }
         }
         if (res.status >= 400) return mapResult(res);
-        return mapResult({ ...res, data: { ...(res.data as Record<string, unknown>), caller } }, undefined, { structured: true });
+        const identity = access?.room ? roomWhoami(res.data, access.room) : res.data as Record<string, unknown>;
+        return mapResult({ ...res, data: { ...identity, caller } }, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }
@@ -2866,19 +2902,23 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ rigId }) => {
       try {
-        const inferred = rigId === undefined && !!access?.external;
+        // A network member's team is its room: the room's seats on each rig that has one, by the rig's name.
+        const room = access?.room;
+        const inferred = rigId === undefined && (!!access?.external || !!room);
         if (rigId === undefined) {
-          if (!access?.external) {
+          if (!access?.external && !room) {
             const message = "Pass a rig name or identifier as rigId.";
             return errorResult(message, "rig_required", message);
           }
-          const rigs = [...new Set(externalRigNames(access, seatOf()))];
+          const rigs = room ? roomRigs(room) : access?.external ? [...new Set(externalRigNames(access, seatOf()))] : [];
           if (rigs.length !== 1) return mapResult({ status: 200, data: { rigs,
-            message: rigs.length ? "Choose one of this grant's rigs and pass its name as rigId." : "This grant names no rigs; ask the connection operator to check its scope." } }, undefined, { structured: true });
+            message: room ? "This network's room has seats on several rigs here: choose one and pass its name as rigId."
+              : rigs.length ? "Choose one of this grant's rigs and pass its name as rigId." : "This grant names no rigs; ask the connection operator to check its scope." } }, undefined, { structured: true });
           rigId = rigs[0]!;
         }
         // An external caller names one of its grant's rigs, so a lookup never answers about another workspace's rig.
         if (access?.external && !scope?.rig(rigId)) return outOfScope(`Rig ${rigId}`, "Leave rigId out to see this connection's own team.");
+        if (room && !roomRigs(room).includes(rigId)) return outOfScope(`Rig ${rigId}`, "Leave rigId out to see this network's room.");
         const rig = await rigIdFor(client, rigId);
         if ("content" in rig) return rig;
         if (inferred && !rig.resolved) {
@@ -2888,7 +2928,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const id = encodeURIComponent(rig.id);
         const detail = await client.get(`/api/rigs/${id}`);
         if (detail.status >= 400) return mapResult(detail);
-        if (scope && !scope.rig(((detail.data ?? {}) as RigDetail).rig?.name)) return outOfScope(`Rig ${rigId}`);
+        const detailName = ((detail.data ?? {}) as RigDetail).rig?.name;
+        if (scope && !(room ? typeof detailName === "string" && roomRigs(room).includes(detailName) : scope.rig(detailName))) return outOfScope(`Rig ${rigId}`);
         const nodes = await client.get(`/api/rigs/${id}/nodes`);
         if (nodes.status >= 400) return mapResult(nodes);
         const view = teamView((detail.data ?? {}) as RigDetail, nodes.data);
@@ -2896,11 +2937,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const inventory = Array.isArray(nodes.data) ? nodes.data as Array<{ logicalId?: string; canonicalSessionName?: string | null; hostSelfId?: string | null }> : [];
         // A node is a seat whether or not it has a session yet: its address derives from its logical id (pod.member).
         const logicalAddress = (logicalId: unknown) => typeof logicalId === "string" ? `${logicalId.replace(".", "-")}@${rigName}` : null;
-        const exactPeers = access?.external?.peerSeats !== undefined;
+        // An exact peer list, or a member's room, names the seats shown: the rest of the rig is left out.
+        const exactPeers = access?.external?.peerSeats !== undefined || !!room;
+        const roomSeats = room ? new Set(room.seats) : null;
+        const peerNamed = (name: unknown): boolean => typeof name === "string" && (roomSeats ? roomSeats.has(name) : !!scope?.names?.(name));
         if (exactPeers) {
           const selected: Array<Record<string, unknown>> = (view.seats as Array<Record<string, unknown>>).flatMap(seat => {
             const address = logicalAddress(seat.logicalId);
-            const name = scope?.names?.(seat.session as string) ? seat.session : address && scope?.names?.(address) ? address : null;
+            const name = peerNamed(seat.session) ? seat.session : address && peerNamed(address) ? address : null;
             return name ? [{ ...seat, session: name }] : [];
           });
           const ids = new Set(selected.map(seat => seat.logicalId));
@@ -2910,7 +2954,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           if (lead) {
             const visible = selected.find(seat => seat.logicalId === lead.logicalId || seat.session === lead.session);
             view.lead = visible ? { ...lead, session: visible.session } : null;
-            if (!visible) view.leadNote = "The rig's lead is outside this connection's peer scope.";
+            if (!visible) view.leadNote = room ? "The rig's lead isn't in this network's room." : "The rig's lead is outside this connection's peer scope.";
           }
         }
         const nodeSeats = new Set(inventory.flatMap((seat) => [seat.canonicalSessionName, logicalAddress(seat.logicalId)])
@@ -2951,14 +2995,17 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const note = hosted.note ? { hostedMembersNote: hosted.note } : {};
         // A declared entry point names the lead only where the daemon names no single lead; a lead it names always wins.
         // One per seat (either of its names) and team: the same seat declaring two teams is two declarations.
-        const resolved = (hosted.declaredLeads ?? []).filter(d => !exactPeers || scope?.names?.(d.session)).map((d) => ({ ...d, logicalId: inventory.find((seat) =>
+        const resolved = (hosted.declaredLeads ?? []).filter(d => !exactPeers || peerNamed(d.session)).map((d) => ({ ...d, logicalId: inventory.find((seat) =>
           seat.canonicalSessionName === d.session || logicalAddress(seat.logicalId) === d.session)?.logicalId ?? null }));
         const declaredSeat = (d: { session: string; logicalId: string | null }) => d.logicalId ?? d.session;
         const led = declaredLead(view, resolved.filter((d, i) =>
           resolved.findIndex((e) => declaredSeat(e) === declaredSeat(d) && e.team === d.team) === i), !!hosted.note);
         // The names a person knows the team by are for a person's assistant on an external grant; an internal caller's
         // answer is as it was.
-        if (!access?.external) return mapResult({ status: 200, data: { ...view, ...led, hostedMembers: hosted.members, ...note } }, undefined, { structured: true });
+        if (!access?.external) {
+          const hostedMembers = hosted.members.filter(member => !exactPeers || peerNamed(member.session));
+          return mapResult({ status: 200, data: { ...view, ...led, hostedMembers, ...note } }, undefined, { structured: true });
+        }
         // The caller's own entry keeps its address and identity, with no line about its own activity.
         // A node seat on a roster carries its authored entry and presence; a seat on none is as the daemon reports it.
         const seats = (view.seats as Array<Record<string, unknown>>).map((seat) => {
@@ -2972,7 +3019,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const { activity: _activity, sessionStatus: _status, ...identity } = merged;
           return identity;
         });
-        const hostedMembers = hosted.members.filter(member => !exactPeers || scope?.names?.(member.session)).map((member) => {
+        const hostedMembers = hosted.members.filter(member => !exactPeers || peerNamed(member.session)).map((member) => {
           if (!ownNames.has(member.session)) return member;
           const { activity: _activity, ...identity } = member;
           return identity;

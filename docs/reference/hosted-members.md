@@ -512,6 +512,10 @@ A grant answered with `connection: "member"` is a member of a network this insta
   - Inside the room, it has a teammate's reach: it hands work to any room seat or a person, reads any item a room seat
     sends or is sent, and changes any item addressed to a room seat. The daemon's claim still lets only the item's own
     seat claim it.
+  - **Its room's roster:** with no `rigId`, `rig_team` shows the room's seats on its only rig, or names the room's rigs
+    to choose from. With a room rig's name, it lists only that rig's room seats, with the rig's lead only when the lead is
+    in the room (`leadNote` says when it isn't). `rig_whoami` shows its seat with only room seats as peers and edges, and
+    `room` names the whole room. `rig_capture` reads a room seat's terminal by its session.
   - **What a member can read:** every room item and its evidence. A file attached to a room item (its `evidenceRef`) is
     the room's: `rig_artifact_read` with the item's `qitemId` reads it, from whichever shared root holds it. Only that
     item's evidence is read through it, never a root or path of the member's own choosing. It's read where the writer
@@ -520,8 +524,8 @@ A grant answered with `connection: "member"` is a member of a network this insta
     through it.
   - **What isn't in the room yet:** this instance's own workspace: its missions, slices, context packs, shared roots and
     lifecycle tools. Nobody brought them into the network, so they aren't the room's; sharing them into a room is a later
-    feature. Rig-wide tools (a rig's roster, its chatroom, its nodes) aren't open either, because a rig can hold seats
-    outside the room.
+    feature. Tools that act on a whole rig (capturing every seat of a rig, its chatroom, its node list) aren't open
+    either, because a rig can hold seats outside the room.
 - **The tools it's offered** are the work tools and the question tools, not the grant's object/action pairs. When the
   service narrows the grant to reads (no `queue`/`create`), only the reading tools are offered.
 - **A person's questions in its room:** `rig_question_list` lists every open question to a person that a room seat asked
@@ -545,3 +549,7 @@ A grant answered with `connection: "member"` is a member of a network this insta
   isn't rung; work it leaves unclaimed past the unclaimed age is listed in one notice instead, which goes to its person, else
   its rows' shared creator, the operator agent or the member itself.
 - **It can't act as a person:** it works rows addressed to its seat, a person's request to it included. It can't settle an ask addressed to a person, or hand work to one, except through a grant that names its person (a grant service's, or a token-file grant with `--person`), which records that person's own answers (above). A network member answers a person's question in its room as its own agent, never as a person (above).
+- **What isn't in a network's room yet: this instance's own workspace.** Its shared roots, missions, slices, context
+  packs, snapshots and telemetry belong to the whole instance; nobody brought them into the network, so a member isn't
+  offered them. What a member can read is every room item and its evidence (above). Sharing the workspace into a room
+  is a later feature.
