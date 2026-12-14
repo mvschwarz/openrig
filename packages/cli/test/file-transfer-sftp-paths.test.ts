@@ -4,6 +4,9 @@ import { buildRsyncArgv, checkRemoteSftpPath, planFileCopy } from "../src/lib/fi
 it.each(["/C:/Users/acceptance/space 中文/file.txt", "/srv/space 中文/report.txt", "/srv/literal;$()'[]*.txt"])("retains binary SFTP path bytes: %s", raw => {
   expect(checkRemoteSftpPath(raw, "owned")).toEqual({ ok: true, normalizedPath: raw });
 });
+it("enforces the SFTP tilde restriction on a synthetic path", () => {
+  expect(checkRemoteSftpPath("/C:/fixture/report~draft.txt", "owned").ok).toBe(false);
+});
 it.each(["C:/relative", "/srv/../secret", "/C:/x:stream", "/srv/line\nname", "/srv/back\\slash", "/srv/.SSH/key", "/C:/Users/x/.codex./auth.json", "/srv/.openrig /db"])("refuses unsafe or protected SFTP path: %s", raw => {
   expect(checkRemoteSftpPath(raw, "owned").ok).toBe(false);
 });

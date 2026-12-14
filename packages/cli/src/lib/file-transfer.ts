@@ -213,6 +213,9 @@ export function checkRemoteSftpPath(raw: string, hostId: string): PathCheck {
   if (raw.split("/").includes("..")) return { ok: false, error: "refused: SFTP path contains a '..' traversal segment" };
   const normalized = path.posix.normalize(raw.endsWith("/.") ? raw.slice(0, -1) : raw);
   for (const part of normalized.split("/")) {
+    if (part.includes("~")) {
+      return { ok: false, error: "refused: SFTP path segments containing '~' are not supported" };
+    }
     // Also refuse Windows case/Win32 trailing-dot aliases of protected directories.
     if ((DENIED_SEGMENTS as readonly string[]).includes(part.replace(/[ .]+$/, "").toLowerCase())) {
       return { ok: false, error: `refused: SFTP path contains denied directory segment '${part}'` };

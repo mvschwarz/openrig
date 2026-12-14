@@ -15,6 +15,57 @@ async function cleanup(root:string){
   await rm(canonical,{recursive:true,force:true});
 }
 
+it.skipIf(!existsSync(server)).each([false, true])("qualifies actual receiver names before publication (normalization collision=%s)", async collision => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "openrig-dir-names-"));
+  const source = path.join(root, "source"), destination = path.join(root, "destination");
+  const names = ["\u00e9.txt", "e\u0301.txt"];
+  const original = SftpClient.prototype.lstat;
+  const lookup = vi.spyOn(SftpClient.prototype, "lstat").mockImplementation(async function(file) {
+    const attrs = await original.call(this, file);
+    if (attrs || !collision || !file.includes("/.openrig-probe-")) return attrs;
+    const index = names.indexOf(path.posix.basename(file));
+    return index < 0 ? undefined : original.call(this, path.posix.join(path.posix.dirname(file), names[1 - index]!));
+  });
+  try {
+    await mkdir(source);
+    await mkdir(destination);
+    for (const [index, name] of names.entries()) await writeFile(path.join(source, name), String(index));
+    await utimes(source, 1400000000, 1400000000);
+    expect(await readdir(source)).toHaveLength(2);
+    if (process.platform !== "win32") {
+      await chmod(source, 0o500);
+      await chmod(destination, 0o500);
+    }
+    const plan = {
+      src: { kind: "local" as const, path: source + path.sep },
+      dst: { kind: "remote" as const, path: remote(destination), host: { id: "owned", target: "owned", transport: "ssh" as const } },
+      dryRun: false,
+    };
+    const run = () => runNativeSftpCopy(plan, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
+    const first = await run();
+    if (process.platform !== "win32") expect((await lstat(destination)).mode & 0o7777).toBe(0o500);
+    if (collision) {
+      expect(first.ok).toBe(false);
+      expect(first.stderr).toContain("colliding names");
+      expect(await readdir(destination)).toEqual([]);
+    } else {
+      expect(first.ok, first.stderr).toBe(true);
+      for (const [index, name] of names.entries()) expect(await readFile(path.join(destination, name), "utf8")).toBe(String(index));
+      const repeat = await run();
+      expect(repeat.ok, repeat.stderr).toBe(true);
+      expect(repeat.stdout).not.toMatch(/^\.d\.\.t/m);
+      expect(repeat.filesTransferred).toBe(0);
+    }
+  } finally {
+    lookup.mockRestore();
+    if (process.platform !== "win32") {
+      await chmod(source, 0o700);
+      await chmod(destination, 0o700);
+    }
+    await cleanup(root);
+  }
+});
+
 it.skipIf(!existsSync(server)).each(["time-noop","type-change"])("refuses unqualified directory finalization before replacing the original file (%s)",async mode=>{
   const root=await mkdtemp(path.join(os.tmpdir(),"openrig-dir-metadata-")),source=path.join(root,"source"),destination=path.join(root,"destination");
   const original=SftpClient.prototype.setTimes;
