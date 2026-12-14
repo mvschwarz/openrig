@@ -63,19 +63,20 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
     }
   });
 
-  // A stubborn agent ignores the hangup, so a stop that lands while its launch is still starting has to know of it.
+  // A stubborn agent ignores the hangup, so a stop that lands while its launch is still starting has to end it.
   it.each([
-    ["is about to reach the server", `touch "$MARK"; sleep 1; exec 'TMUX_BIN' "$@"`],
-    ["has started its agent and not returned", `'TMUX_BIN' "$@"; status=$?; sleep 1; touch "$MARK"; sleep 1; exit $status`],
-  ])("a check stopped while a launch %s leaves no agent behind", async (_when, launch) => {
+    ["is about to reach the server", [], `touch "$MARK"; sleep 1; 'TMUX_BIN' "$@"`],
+    ["has started its agent and not returned", [], `'TMUX_BIN' "$@"; sleep 1; touch "$MARK"; sleep 1`],
+    ["reaches the server long after the stop, with its files kept", ["--keep"], `touch "$MARK"; sleep 6; 'TMUX_BIN' "$@"`],
+  ])("a check stopped while a launch %s leaves no agent behind", async (_when, args, launch) => {
     const bin = mkdtempSync(join(tmpdir(), "slow-tmux-"));
     const mark = join(bin, "mark");
     const real = execFileSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" }).trim();
-    // The mark says where the launch is: before the server has it, or after the agent has had time to start.
-    const script = launch.replace("TMUX_BIN", real);
+    // The first mark says where the launch is when the check is stopped, the second that tmux has had its call.
+    const script = `${launch.replaceAll("TMUX_BIN", real)}; touch "$MARK.ran"`;
     writeFileSync(join(bin, "tmux"), `#!/bin/sh\nMARK='${mark}'\ncase "$*" in *new-session*) ${script};; *) exec '${real}' "$@";; esac\n`, { mode: 0o755 });
     // The check gets its own temp folder, so the agent looked for below can't be another check's.
-    const child = spawn(process.execPath, [CHECK, "--runner", "{agent}", "--name", "minimal", "--cases", "7c", "--launch-wait-ms", "60000"],
+    const child = spawn(process.execPath, [CHECK, "--runner", "{agent}", "--name", "minimal", "--cases", "7c", "--launch-wait-ms", "60000", ...args],
       { stdio: "ignore", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: bin } });
     const agents = () => spawnSync("pgrep", ["-f", `${basename(bin)}/runner-check-7c-.*scenario.json`], { encoding: "utf8" })
       .stdout.split("\n").filter(Boolean).map(Number);
@@ -86,6 +87,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("runner conformance ch
       const exited = new Promise((resolve) => child.once("exit", resolve));
       child.kill("SIGTERM");
       await exited;
+      expect(await until(() => existsSync(`${mark}.ran`))).toBe(true);
       await sleep(1500);
       pids = await panes(socket);
       expect(pids).toEqual([]);

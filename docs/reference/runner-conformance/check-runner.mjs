@@ -204,25 +204,20 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
 const launches = [];
-const starting = new Set(); // tmux calls that are still starting a runner
-let stopping = false;
-// A launch begun now would start a server after the stop handler has ended it, so it waits for the process to go.
-const heldWhileStopping = async () => { if (stopping) await new Promise(() => {}); };
 // The tmux server outlives this process, and every runner in it with it, so a check that's stopped (Ctrl-C, a
-// caller's timeout) ends the server before it goes. A stubborn agent ignores the hangup, so it's killed by pid.
+// caller's timeout) ends the server before it goes. A stubborn agent ignores the hangup, so its pane's process group
+// is killed first, and by the pid it logged. A launch tmux still has in hand can reach a server after this process has
+// gone, so its launch script finds the mark left here and ends at once. Nothing is waited for: a caller may not wait.
 // The listeners stay until that's done: a second signal mustn't cut it short.
 const stopSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
-for (const signal of stopSignals) process.on(signal, async () => {
-  if (stopping) return;
-  stopping = true;
-  // A launch tmux still has in hand could start the server after it's ended, and a stubborn agent's pid is in its log
-  // only once it has started. Both waits are bounded: whoever sent the signal may not wait long.
-  await Promise.race([Promise.all(starting), sleep(2000)]);
+for (const signal of stopSignals) process.on(signal, () => {
+  for (const h of launches) try { writeFileSync(join(h.dir, "stopped"), ""); } catch { /* the folder is already gone */ }
   const stubborn = launches.filter((h) => h.stubborn);
-  await waitFor(() => stubborn.every((h) => h.events("started").length > 0), 2000);
+  const panes = spawnSync("tmux", ["-L", socket, "list-panes", "-a", "-F", "#{session_name} #{pane_pid}"], { encoding: "utf8" }).stdout ?? "";
+  const groups = panes.split("\n").map((line) => line.split(" ")).filter(([name]) => stubborn.some((h) => h.target === name)).map(([, pid]) => -Number(pid));
   const pids = stubborn.flatMap((h) => h.events("started").map((e) => e.pid));
+  for (const pid of [...groups, ...pids]) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
   spawnSync("tmux", ["-L", socket, "kill-server"]);
-  for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
   if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
   for (const each of stopSignals) process.removeAllListeners(each);
   process.kill(process.pid, signal);
@@ -262,7 +257,7 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   };
   const assignments = Object.entries(vars).filter(([, value]) => value !== undefined).map(([key, value]) => `${key}=${sh(value)}`).join(" ");
   const command = opts.runner.replaceAll("{agent}", sh(agent));
-  writeFileSync(join(dir, "launch.sh"), `#!/bin/sh\ncd ${sh(cwd)} || exit 1\nexec /usr/bin/env -i ${assignments} /bin/sh -c ${sh(command)}\n`);
+  writeFileSync(join(dir, "launch.sh"), `#!/bin/sh\n[ -e ${sh(join(dir, "stopped"))} ] && exit 0\ncd ${sh(cwd)} || exit 1\nexec /usr/bin/env -i ${assignments} /bin/sh -c ${sh(command)}\n`);
   chmodSync(join(dir, "launch.sh"), 0o755);
   Object.assign(h, {
     log: () => !existsSync(h.agentLog) ? [] : readFileSync(h.agentLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)),
@@ -289,12 +284,8 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
     stop: () => tmux("kill-session", "-t", h.target),
     screen: async () => (await tmux("capture-pane", "-p", "-t", h.target)).stdout ?? "",
   });
-  await heldWhileStopping();
-  launches.push(h);
-  const call = tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
-  starting.add(call);
-  const started = await call;
-  starting.delete(call);
+  launches.push(h); // before tmux has it, so a stop knows of a launch that's still starting
+  const started = await tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
   if (started.status !== 0) throw new Error(`tmux couldn't start the runner: ${started.stderr.trim()}`);
   return h;
 }
@@ -915,7 +906,6 @@ try {
   if (!opts.keep) for (const h of launches) try { rmSync(h.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left in the temp folder */ }
 }
 
-await heldWhileStopping(); // the stop handler ends this process with its signal
 // A proposed duty's result is advisory: it says whether the runner met it, outside pass, fail and the exit status.
 for (const r of results) if (r.proposed && r.status !== "skip") { r.met = r.status === "pass"; r.status = "advisory"; }
 const summary = Object.fromEntries(["pass", "fail", "skip", "advisory"].map((s) => [s, results.filter((r) => r.status === s).length]));
