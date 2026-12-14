@@ -514,7 +514,10 @@ A grant answered with `connection: "member"` is a member of a network this insta
     seat claim it.
   - **What a member can read:** every room item and its evidence. A file attached to a room item (its `evidenceRef`) is
     the room's: `rig_artifact_read` with the item's `qitemId` reads it, from whichever shared root holds it. Only that
-    item's evidence is read through it, never a root or path of the member's own choosing.
+    item's evidence is read through it, never a root or path of the member's own choosing. It's read where the writer
+    who attached it could attach from, as Slack attaches it: a teammate's seat here attaches from any shared root, a
+    scoped grant from its own roots, and a member from none, so a path a member names on an item isn't read back
+    through it.
   - **What isn't in the room yet:** this instance's own workspace: its missions, slices, context packs, shared roots and
     lifecycle tools. Nobody brought them into the network, so they aren't the room's; sharing them into a room is a later
     feature. Rig-wide tools (a rig's roster, its chatroom, its nodes) aren't open either, because a rig can hold seats

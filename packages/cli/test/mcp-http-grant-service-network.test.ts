@@ -757,6 +757,34 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect(outside.text).not.toContain("NOT SHARED");
   });
 
+  it("a path a member names as evidence is never read back through the item; a teammate's attached result is, and a scoped writer's only from its roots", async () => {
+    twoNetworks();
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const m = await connect((await listen()).url, M);
+    fs.writeFileSync(path.join(shared, "other.md"), "ANOTHER NETWORK'S RESULT");
+    fs.writeFileSync(path.join(shared, "result.md"), "THE TEAMMATE'S RESULT");
+    // The member closes a room item addressed to its own seat, naming another network's file as its evidence.
+    const { qitemId: mine } = await repo.create({ sourceSession: "scout@team-b", destinationSession: `helper@${RIG}`, body: "Check this.", nudge: false } as never);
+    expect((await m("rig_queue_claim", { qitemId: mine })).isError).toBe(false);
+    expect((await m("rig_queue_update", { qitemId: mine, state: "done", closureReason: "no-follow-on", resolution: "Done.",
+      evidenceRef: path.join(shared, "other.md") })).isError).toBe(false);
+    expect(row(mine)).toMatchObject({ evidenceRef: path.join(shared, "other.md"), evidenceRefRoots: [] });
+    const named = await m("rig_artifact_read", { qitemId: mine });
+    expect(named.structured).toMatchObject({ available: false });
+    expect(named.text).not.toContain("ANOTHER NETWORK'S RESULT");
+    // A teammate's seat here parks its own room item on a person with its result: the writer has no root limit, so the
+    // member reads it.
+    person("pat");
+    const { qitemId: theirs } = await repo.create({ sourceSession: `helper@${RIG}`, destinationSession: "scout@team-b", body: "Run it.", nudge: false } as never);
+    repo.update({ qitemId: theirs, actorSession: "scout@team-b", state: "blocked", blockedOn: "pat@external", summary: "Is this result right?",
+      evidenceRef: path.join(shared, "result.md"), transitionNote: "Attaching the result." } as never);
+    expect(row(theirs).evidenceRefRoots).toBeUndefined();
+    expect((await m("rig_artifact_read", { qitemId: theirs })).text).toContain("THE TEAMMATE'S RESULT");
+    // A scoped writer's evidence (recorded roots) is read only from those roots: here none of them is "proof".
+    db.prepare("UPDATE queue_items SET evidence_ref_roots = ? WHERE qitem_id = ?").run(JSON.stringify(["acct-b"]), theirs);
+    expect((await m("rig_artifact_read", { qitemId: theirs })).structured).toMatchObject({ available: false });
+  });
+
   it("another member's identical answer under the same principal isn't reported as this member's: only its own seat's step is", async () => {
     twoNetworks();
     person("pat");

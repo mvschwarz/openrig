@@ -3125,7 +3125,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const ref = ((item.data ?? {}) as { evidenceRef?: unknown }).evidenceRef;
         const rootsRes = await client.get("/api/files/roots");
         if (rootsRes.status >= 400) return mapResult(rootsRes);
-        const roots = (((rootsRes.data ?? {}) as { roots?: SharedRoot[] }).roots ?? []).filter((entry) => !scope || throughItem || scope.root(entry.name));
+        // Through an item, the evidence is read where the writer who attached it could attach from, as Slack attaches it:
+        // its recorded roots, or any shared root for a writer with no root limit (a seat here, the owner, an older row). So a
+        // path a member names on an item (recorded with no roots) is never read, and a teammate's attached result is.
+        const writerRoots = ((item.data ?? {}) as { evidenceRefRoots?: unknown }).evidenceRefRoots;
+        const attachedFrom = (name: string) => !Array.isArray(writerRoots) || writerRoots.includes(name);
+        const roots = (((rootsRes.data ?? {}) as { roots?: SharedRoot[] }).roots ?? [])
+          .filter((entry) => !scope || (throughItem ? attachedFrom(entry.name) : scope.root(entry.name)));
         // The roots named back are those the caller may read as roots: none for a member, which reads only through items.
         const unavailable = (reason: string) => mapResult({ status: 200, data: {
           available: false, qitemId, reason, evidenceRef: typeof ref === "string" ? ref : null, roots: throughItem ? [] : roots.map((entry) => entry.name),
