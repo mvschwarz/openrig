@@ -27,7 +27,7 @@ invoker + a live container replace the injection — the leg no source-only proo
 scripts/build-testbed-image.sh                                   # -> dist/testbed-image/manifest.json
 GIT_SHA="$(git rev-parse HEAD)"; IMAGE="openrig-testbed:${GIT_SHA}"
 EVID="dist/testbed-image/evidence/${GIT_SHA}"; mkdir -p "${EVID}"
-# Built HOST rig bin for the read side (the same bin run-scenarios.mjs uses).
+# Built HOST rig bin for the read side (the same bin run-scenarios.mts uses).
 npm run build -w packages/cli && npm run build -w packages/daemon
 test -x packages/cli/dist/bin-wrapper.js || { echo "BLOCKER: build the CLI bin first"; exit 1; }
 command -v docker >/dev/null || { echo "BLOCKER: docker not on PATH"; exit 1; }
@@ -89,7 +89,7 @@ cross-surface scenario is not expected green until its normalizer ships; pick a 
 Run the IDENTICAL scenario in **host-mode** (no `daemon` override, no `imageId`) and compare verdicts:
 
 ```bash
-L6_MODE=host node --import tsx packages/daemon/scripts/run-scenarios.mjs \
+L6_MODE=host node --import tsx packages/daemon/scripts/run-scenarios.mts \
   packages/daemon/test/fixtures/scenarios/scenario-02-baton.yaml | tee "${EVID}/L6-host.txt"
 ```
 

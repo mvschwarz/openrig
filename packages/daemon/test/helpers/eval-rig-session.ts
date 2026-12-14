@@ -1,6 +1,6 @@
 /**
  * Test-A preflight blocker 3 (row testa-provider) — the LIVE RigSeatSession
- * wiring behind `run-evals.mjs --provider rig`. Drives ONE persistent real seat
+ * wiring behind `run-evals.mts --provider rig`. Drives ONE persistent real seat
  * through the supported rig CLI surfaces only:
  *
  *   spawn   — attach to a named seat (--seat) or `rig up` a scratch spec
@@ -271,7 +271,7 @@ export function createRigCliSession(options: RigCliSessionOptions): { spawn: () 
       // The live daemon can be briefly unresponsive under load (its CLI probe
       // gives up at 5s and tries to spawn a SECOND daemon, which port-conflicts)
       // — retry with backoff instead of churning rigs.
-      const withRetry = async (fn: () => Promise<string>, attempts = 6, backoffMs = 10_000): Promise<string> => {
+      const withRetry = async <T>(fn: () => Promise<T>, attempts = 6, backoffMs = 10_000): Promise<T> => {
         let lastErr: unknown;
         for (let i = 0; i < attempts; i++) {
           try {
@@ -328,7 +328,7 @@ export function createRigCliSession(options: RigCliSessionOptions): { spawn: () 
           throw new Error(`cannot derive a stable seat generation from rig whoami for '${sessionName}' — got identity keys ${Object.keys(identity).join(",")}`);
         }
       } catch (err) {
-        await cleanupOnFailure(err);
+        return cleanupOnFailure(err);
       }
 
       // Round-6 boundary (desk ruling Option B): the seat's CURRENT-generation APPEND-ONLY conversation

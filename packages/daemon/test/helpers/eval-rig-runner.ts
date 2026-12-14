@@ -1,8 +1,8 @@
 /**
  * Test-A preflight blocker 3, round 6/7 — the LIVE runner wiring behind
- * `run-evals.mjs --provider rig`. review-r2 round-6 HIGH-1: the current-generation record reader must
+ * `run-evals.mts --provider rig`. review-r2 round-6 HIGH-1: the current-generation record reader must
  * be wired into the SHIPPED entry, not only injected in tests, or the runner refuses before the first
- * Test-A prompt. This module factors the runner's rig-provider construction out of run-evals.mjs so the
+ * Test-A prompt. This module factors the runner's rig-provider construction out of run-evals.mts so the
  * public seam — reader injection + one-natural-send + current-generation suffix capture — is unit-pinned.
  *
  * The boundary is the seat's CURRENT-generation APPEND-ONLY Claude conversation record (desk ruling
