@@ -311,6 +311,44 @@ function earlierHandoffAdvisories(qitemId: string, records: readonly KeptHandoff
   });
 }
 
+/** #4541: a park whose blocker is blank (as sent, or restored from the park before a claim). It names nothing that can
+ *  finish or be resolved, so only a timed wake brings the row back: the reply says what the row's own waiting view
+ *  reports about one, and says so when it can't tell. Context, not a refusal: the park and its timer stand. */
+export function blankBlockerAdvisory(item: QueueItem) {
+  if (item.state !== "blocked" || typeof item.blockedOn !== "string" || item.blockedOn.trim().length > 0) return null;
+  const backstop = item.waiting?.nextBackstop;
+  const wake = !backstop
+    ? "Whether a timed wake will bring it back could not be established."
+    : backstop.mechanism === NO_TIMED_BACKSTOP
+      ? `No timed wake is set, so nothing brings ${item.qitemId} back to ${item.destinationSession} on its own.`
+      : backstop.mechanism.startsWith("watchdog:")
+        ? `Its timed wake (${backstop.mechanism}) is due ${backstop.dueAt ?? "at a time that could not be established"} and wakes ${backstop.owner}.`
+        : `Whether a timed wake will bring it back could not be established (next backstop: ${backstop.mechanism}).`;
+  return {
+    code: "blank_blocker",
+    qitemId: item.qitemId,
+    blockedOn: item.blockedOn,
+    message: `${item.qitemId} is parked on a blank blocker, which names nothing that can clear it. ${wake} To name what it waits on, park it again with --on <blocker>.`,
+  };
+}
+/** #4868: a park on an untyped name that is not a person and names no queue item on this daemon. The name is kept as a
+ *  legacy gate name, as before, so nothing here resumes the row when that wait ends; a task on another machine has a
+ *  typed gate for it. Context, not a refusal: the park and any timer stand. A missing "qitem-…" id is refused before
+ *  this (blocker_not_found), and a typed gate, a blank blocker or a person keeps its own handling. The update has
+ *  already committed when this reads the blocker, so a failed read leaves the advice out rather than failing the park. */
+export function blockerNoLocalItemAdvisory(repo: QueueRepository, item: QueueItem) {
+  const blockedOn = item.blockedOn;
+  // A blank blocker's advice is blankBlockerAdvisory's, which also says what will wake the row.
+  if (item.state !== "blocked" || typeof blockedOn !== "string" || blockedOn.trim().length === 0) return null;
+  try {
+    // The shared classification of a park's blocker gives this advice for a legacy gate name.
+    const park = decideBlocker(blockedOn, item.qitemId, (id) => { const row = repo.getById(id); return row ? workItemOf(row) : null; },
+      (id) => repo.isPersonAddress(id));
+    if (park.kind !== "admit" || park.advisory?.code !== "blocker_no_local_item") return null;
+    return { code: park.advisory.code, qitemId: item.qitemId, blockedOn, message: park.advisory.message };
+  } catch { return null; }
+}
+
 export function queueRoutes(): Hono {
   const app = new Hono();
 
@@ -405,43 +443,6 @@ export function queueRoutes(): Hono {
       blockedOn: item.blockedOn,
       message: `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
     };
-  }
-  /** #4541: a park whose blocker is blank (as sent, or restored from the park before a claim). It names nothing that can
-   *  finish or be resolved, so only a timed wake brings the row back: the reply says what the row's own waiting view
-   *  reports about one, and says so when it can't tell. Context, not a refusal: the park and its timer stand. */
-  function blankBlockerAdvisory(item: QueueItem) {
-    if (item.state !== "blocked" || typeof item.blockedOn !== "string" || item.blockedOn.trim().length > 0) return null;
-    const backstop = item.waiting?.nextBackstop;
-    const wake = !backstop
-      ? "Whether a timed wake will bring it back could not be established."
-      : backstop.mechanism === NO_TIMED_BACKSTOP
-        ? `No timed wake is set, so nothing brings ${item.qitemId} back to ${item.destinationSession} on its own.`
-        : backstop.mechanism.startsWith("watchdog:")
-          ? `Its timed wake (${backstop.mechanism}) is due ${backstop.dueAt ?? "at a time that could not be established"} and wakes ${backstop.owner}.`
-          : `Whether a timed wake will bring it back could not be established (next backstop: ${backstop.mechanism}).`;
-    return {
-      code: "blank_blocker",
-      qitemId: item.qitemId,
-      blockedOn: item.blockedOn,
-      message: `${item.qitemId} is parked on a blank blocker, which names nothing that can clear it. ${wake} To name what it waits on, park it again with --on <blocker>.`,
-    };
-  }
-  /** #4868: a park on an untyped name that is not a person and names no queue item on this daemon. The name is kept as a
-   *  legacy gate name, as before, so nothing here resumes the row when that wait ends; a task on another machine has a
-   *  typed gate for it. Context, not a refusal: the park and any timer stand. A missing "qitem-…" id is refused before
-   *  this (blocker_not_found), and a typed gate, a blank blocker or a person keeps its own handling. The update has
-   *  already committed when this reads the blocker, so a failed read leaves the advice out rather than failing the park. */
-  function blockerNoLocalItemAdvisory(repo: QueueRepository, item: QueueItem) {
-    const blockedOn = item.blockedOn;
-    // A blank blocker's advice is blankBlockerAdvisory's, which also says what will wake the row.
-    if (item.state !== "blocked" || typeof blockedOn !== "string" || blockedOn.trim().length === 0) return null;
-    try {
-      // The shared classification of a park's blocker gives this advice for a legacy gate name.
-      const park = decideBlocker(blockedOn, item.qitemId, (id) => { const row = repo.getById(id); return row ? workItemOf(row) : null; },
-        (id) => repo.isPersonAddress(id));
-      if (park.kind !== "admit" || park.advisory?.code !== "blocker_no_local_item") return null;
-      return { code: park.advisory.code, qitemId: item.qitemId, blockedOn, message: park.advisory.message };
-    } catch { return null; }
   }
   /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
    *  owner needs it now, a message or a row of its own reaches them, so the reply says so to whoever wrote the note. It
