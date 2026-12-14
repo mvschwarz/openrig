@@ -1,6 +1,11 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+
+const testEntries = readdirSync(new URL(".", import.meta.url), { withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".test.mts"))
+  .map((entry) => entry.name)
+  .sort();
 
 // These public JavaScript paths also run on a fresh checkout with Node 22.14.
 const entries = [
@@ -21,6 +26,7 @@ const entries = [
   "testbed-build-inputs.mts",
   "testbed-emit-manifest.mts",
   "testbed-manifest.mts",
+  ...testEntries,
 ];
 const check = process.argv.includes("--check");
 
