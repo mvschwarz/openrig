@@ -469,7 +469,10 @@ export class PsmuxAdapter extends TmuxAdapter {
     }
     let created = false;
     try {
-      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n`, { mode: 0o600, flag: "wx" });
+      // A bridge runs in a separate PowerShell process. Its default exit code
+      // reflects script evaluation, so explicitly return the launch's child status.
+      const exit = paneShell === "cmd" || posix ? "if ($?) { exit $LASTEXITCODE }; exit 1\n" : "";
+      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n${exit}`, { mode: 0o600, flag: "wx" });
       created = true;
       const prompt = await this.launchPrompt(observedPane);
       const text = await this.guardedInput(target, (pane, check) => this.sendTextUnchecked(pane, invocation,
