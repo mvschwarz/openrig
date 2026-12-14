@@ -7,6 +7,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 
+// A filesystem error injected into the store's read only (everything else passes through): the close error comes after
+// the real close, so no descriptor is left open.
+type Fault = "open" | "stat" | "read" | "close" | "read+close";
+const fault = vi.hoisted(() => ({ on: null as Fault | null }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const eio = (name: string) => Object.assign(new Error(`injected ${name}`), { code: "EIO" });
+  return { ...fs,
+    openSync: ((...args: Parameters<typeof fs.openSync>) => { if (fault.on === "open") throw eio("openSync"); return fs.openSync(...args); }) as typeof fs.openSync,
+    statSync: ((...args: Parameters<typeof fs.statSync>) => { if (fault.on === "stat") throw eio("statSync"); return fs.statSync(...args); }) as typeof fs.statSync,
+    fstatSync: ((...args: Parameters<typeof fs.fstatSync>) => { if (fault.on === "stat") throw eio("fstatSync"); return fs.fstatSync(...args); }) as typeof fs.fstatSync,
+    readSync: ((...args: Parameters<typeof fs.readSync>) => { if (fault.on === "read" || fault.on === "read+close") throw eio("readSync"); return fs.readSync(...args); }) as typeof fs.readSync,
+    closeSync: ((fd: number) => { fs.closeSync(fd); if (fault.on === "close" || fault.on === "read+close") throw eio("closeSync"); }) as typeof fs.closeSync,
+  };
+});
+
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
@@ -28,7 +44,7 @@ function wholeTailRead(file: string): unknown {
   return null;
 }
 
-function seat(text: string) {
+function seat(text: string, injected: Fault | null = null) {
   const root = mkdtempSync(join(tmpdir(), "codex-token-tail-")); roots.push(root);
   const home = join(root, ".codex"); mkdirSync(home);
   const rollout = join(home, "rollout.jsonl");
@@ -39,8 +55,10 @@ function seat(text: string) {
   native.close();
   const db = new BetterSqlite3(":memory:");
   const store = new ContextUsageStore(db, { stateDir: root, codexHomeDir: root });
-  const usage = store.readCodexAndNormalize({ threadId: "thread", sessionName: "seat@rig" });
-  db.close();
+  fault.on = injected;
+  let usage: ReturnType<ContextUsageStore["readCodexAndNormalize"]>;
+  try { usage = store.readCodexAndNormalize({ threadId: "thread", sessionName: "seat@rig" }); }
+  finally { fault.on = null; db.close(); }
   return { usage, rollout };
 }
 
@@ -93,5 +111,18 @@ describe("the Codex token read from a widening tail", () => {
       expect(usage).toMatchObject({ availability: "known", sampledAt: at(9) });
     } finally { spy.mockRestore(); }
     expect(largest).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  it("a failure to open, stat, read or close the rollout is no reading (unknown, no_data), never an error, as before", () => {
+    const text = [token(100, at(1)), token(800, at(8))].join("\n") + "\n";
+    // What the read gives, or the error it lets out.
+    const outcome = (injected: Fault | null) => {
+      try { const { usage } = seat(text, injected); return { availability: usage.availability, reason: usage.reason, sampledAt: usage.sampledAt }; }
+      catch (error) { return { escaped: (error as Error).message }; }
+    };
+    expect(outcome(null), "no fault: the newest measurement").toEqual({ availability: "known", reason: null, sampledAt: at(8) });
+    for (const injected of ["open", "stat", "read", "close", "read+close"] as const) {
+      expect(outcome(injected), injected).toEqual({ availability: "unknown", reason: "no_data", sampledAt: null });
+    }
   });
 });

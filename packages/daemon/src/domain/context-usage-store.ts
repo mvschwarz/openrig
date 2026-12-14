@@ -637,29 +637,28 @@ export class ContextUsageStore {
    *  costs a short read instead of decoding megabytes. Each window's answer is the whole tail's: every line after the
    *  one found lies inside the window, and a narrower window's first line, which may be cut, is never used. */
   private readLatestCodexTokenCount(rolloutPath: string): CodexTokenCountEvent | null {
-    let fd: number;
+    // Any failure to open, read or close the rollout is no reading (null), as it was when the tail was read in one call:
+    // the close is inside this catch, so a close that fails after a good read still gives null.
     try {
-      fd = openSync(rolloutPath, "r");
-    } catch {
-      return null;
-    }
-    try {
-      const size = fstatSync(fd).size;
-      for (let window = Math.min(CODEX_TOKEN_FIRST_WINDOW_BYTES, CODEX_TOKEN_TAIL_BYTES); ; window = Math.min(CODEX_TOKEN_TAIL_BYTES, window * 4)) {
-        const start = Math.max(0, size - window);
-        const buffer = Buffer.alloc(size - start);
-        readSync(fd, buffer, 0, buffer.length, start);
-        const whole = start === 0 || window >= CODEX_TOKEN_TAIL_BYTES;
-        const lines = buffer.toString("utf-8").trimEnd().split("\n");
-        // The whole tail keeps its first line, as this read always did.
-        if (!whole) lines.shift();
-        const found = latestCodexTokenCount(lines);
-        if (found || whole) return found;
+      const fd = openSync(rolloutPath, "r");
+      try {
+        const size = fstatSync(fd).size;
+        for (let window = Math.min(CODEX_TOKEN_FIRST_WINDOW_BYTES, CODEX_TOKEN_TAIL_BYTES); ; window = Math.min(CODEX_TOKEN_TAIL_BYTES, window * 4)) {
+          const start = Math.max(0, size - window);
+          const buffer = Buffer.alloc(size - start);
+          readSync(fd, buffer, 0, buffer.length, start);
+          const whole = start === 0 || window >= CODEX_TOKEN_TAIL_BYTES;
+          const lines = buffer.toString("utf-8").trimEnd().split("\n");
+          // The whole tail keeps its first line, as this read always did.
+          if (!whole) lines.shift();
+          const found = latestCodexTokenCount(lines);
+          if (found || whole) return found;
+        }
+      } finally {
+        closeSync(fd);
       }
     } catch {
       return null;
-    } finally {
-      closeSync(fd);
     }
   }
 }
