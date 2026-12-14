@@ -352,6 +352,20 @@ function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
   return current.state === "handed-off" ? null : current;
 }
 
+/** The bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the item
+ *  it was handed on from, up the same chain `finalItem` follows down. Only a final state is a result; a handoff isn't. */
+export function networkBindingsReadyAfter(db: Database.Database, qitemId: string): string[] {
+  const item = db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string } | undefined;
+  if (!item || !FINAL.has(item.state)) return [];
+  return (db.prepare(`WITH RECURSIVE up(id, hop) AS (
+      SELECT ?, 0
+      UNION ALL
+      SELECT q.handed_off_from, up.hop + 1 FROM up JOIN queue_items q ON q.qitem_id = up.id
+        WHERE q.handed_off_from IS NOT NULL AND up.hop < ${FINAL_ITEM_HOPS})
+    SELECT DISTINCT r.binding_id FROM network_receipts r JOIN up ON r.local_qitem_id = up.id WHERE r.settled_at IS NULL`)
+    .all(qitemId) as Array<{ binding_id: string }>).map((row) => row.binding_id);
+}
+
 /** What the hub hears as the result: the resolution, else the closer's own note on the close itself. The close is read
  *  with `closingTransition`, since later notes on a closed item repeat its state. Other notes on the item can be
  *  OpenRig's or another seat's, and name local seats, so they're never sent. A handoff-and-complete with no note of the
@@ -523,7 +537,8 @@ export interface NetworkConnectorSnapshot {
 /** The connector the daemon runs: one pass per active binding when it's due, one round at a time, off the event loop's
  *  hot path (the hub calls are async network I/O). Each pass is bounded by its deadline, and stop closes a pass in
  *  flight. A binding that fails backs off, doubling to a cap, with jitter. With no active binding it makes no network
- *  call at all. */
+ *  call at all. A local item whose close makes a binding's result ready makes that binding due at once, unless it's
+ *  backing off, so a waiting requester gets the answer without waiting for the next poll. */
 export class NetworkConnectorService {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private removalTimer: ReturnType<typeof setTimeout> | null = null;
@@ -532,6 +547,16 @@ export class NetworkConnectorService {
   private stopped = false;
   private stopping: AbortController | null = null;
   private readonly due = new Map<string, { at: number; backoffMs: number; last: NetworkPassResult | null }>();
+  /** Per binding, how many ready results have made it due. A pass compares the count from before it ran, so a result
+   *  that became ready while the pass was in flight isn't overwritten by that pass's own next-due time. */
+  private readonly readySignals = new Map<string, number>();
+  /** A result became ready while a round ran: the next round starts as soon as this one ends. */
+  private roundWanted = false;
+  /** Whether the latest round found an active binding: set before its passes run. */
+  private hasBindings = false;
+  private unsubscribeChanges: (() => void) | null = null;
+  private readonly changed = new Set<string>();
+  private changeTimer: ReturnType<typeof setTimeout> | null = null;
   readonly intervalMs: number;
   private readonly maxBackoffMs: number;
 
@@ -550,6 +575,10 @@ export class NetworkConnectorService {
     const swept = this.deps.bindings.sweepCredentials();
     if (swept.removed.length) this.deps.log?.(`network connector: removed the credentials of ended bindings ${swept.removed.join(", ")}`);
     if (swept.failed.length) this.deps.log?.(`network connector: couldn't remove the credentials of ended bindings ${swept.failed.join(", ")}`);
+    // A local item that closes is a result to send now, not at the binding's next poll. The queue event only names the
+    // item; which binding it makes due is read after the commit, outside the event's callback.
+    this.unsubscribeChanges?.();
+    this.unsubscribeChanges = this.deps.queueRepo.subscribeChanges((qitemId) => this.noteChange(qitemId));
     this.schedule(0);
     this.scheduleRemovals(0);
   }
@@ -557,10 +586,55 @@ export class NetworkConnectorService {
   async stop(): Promise<void> {
     this.stopped = true;
     this.stopping?.abort();
+    this.unsubscribeChanges?.();
+    this.unsubscribeChanges = null;
     if (this.timer) clearTimeout(this.timer);
     if (this.removalTimer) clearTimeout(this.removalTimer);
-    this.timer = null; this.removalTimer = null;
+    if (this.changeTimer) clearTimeout(this.changeTimer);
+    this.timer = null; this.removalTimer = null; this.changeTimer = null;
+    this.changed.clear();
     await Promise.all([this.inFlight, this.removalInFlight]);
+  }
+
+  /** A result became ready for these bindings: each that's active and not backing off is due now, and a round starts as
+   *  soon as the connector's one-round-at-a-time order allows. A failing binding keeps its backoff; its result goes
+   *  with its next pass. Exposed for tests. */
+  resultReady(bindingIds: string[]): void {
+    if (this.stopped || !bindingIds.length) return;
+    const at = (this.deps.now ?? (() => new Date()))().getTime();
+    let wanted = false;
+    for (const id of bindingIds) {
+      this.readySignals.set(id, (this.readySignals.get(id) ?? 0) + 1);
+      const due = this.due.get(id);
+      if (due && due.backoffMs > this.intervalMs) continue;
+      if (due) due.at = Math.min(due.at, at);
+      wanted = true;
+    }
+    // A connector that was never started runs no rounds of its own; only `start` begins the schedule.
+    if (!wanted || !this.stopping) return;
+    if (this.inFlight) { this.roundWanted = true; return; }
+    if (this.timer) clearTimeout(this.timer);
+    this.schedule(0);
+  }
+
+  private noteChange(qitemId: string): void {
+    // While the last round found no active binding, no queue change can be a network result: an install without the
+    // network pays nothing per change. A new binding's first pass, which comes within a round, sends what closed before it.
+    if (this.stopped || !this.hasBindings) return;
+    this.changed.add(qitemId);
+    if (this.changeTimer) return;
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null;
+      const ids = [...this.changed];
+      this.changed.clear();
+      try {
+        this.resultReady([...new Set(ids.flatMap((id) => networkBindingsReadyAfter(this.deps.db, id)))]);
+      } catch (error) {
+        // The binding's next scheduled pass still sends the result.
+        this.deps.log?.(`network connector: couldn't read which binding a closed item belongs to: ${(error as Error).message}`);
+      }
+    }, 0);
+    this.changeTimer.unref?.();
   }
 
   /** One round: a pass for each active binding that's due. Exposed for tests and status. */
@@ -569,12 +643,16 @@ export class NetworkConnectorService {
     this.inFlight = (async () => {
       const at = (this.deps.now ?? (() => new Date()))().getTime();
       const active = this.deps.bindings.active();
+      this.hasBindings = active.length > 0;
       for (const id of [...this.due.keys()]) if (!active.some((b) => b.id === id)) this.due.delete(id);
       for (const binding of active) {
         if (this.stopped) break;
         const due = this.due.get(binding.id);
         if (due && due.at > at) continue;
+        const signalsBefore = this.readySignals.get(binding.id) ?? 0;
         const pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal });
+        // A result that became ready during this pass may have been read before it closed; it keeps the binding due.
+        const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
         // Soon after connect, a network still setting the participant up isn't a failure to back off from.
         if (pass.settingUp && at - Date.parse(binding.createdAt) < SETUP_WINDOW_MS) {
           this.due.set(binding.id, { at: at + Math.min(SETUP_RETRY_MS, this.intervalMs), backoffMs: due?.backoffMs ?? this.intervalMs, last: pass });
@@ -583,7 +661,8 @@ export class NetworkConnectorService {
         const failing = pass.error === "unavailable" || pass.error === "refused" || pass.error === "credential" || pass.error === "local";
         const backoffMs = failing ? Math.min(this.maxBackoffMs, (due?.backoffMs ?? this.intervalMs) * 2) : this.intervalMs;
         const jitter = 1 + (this.random() * 0.4 - 0.2);
-        this.due.set(binding.id, { at: at + Math.round(backoffMs * jitter), backoffMs, last: pass });
+        this.due.set(binding.id, { at: readyMeanwhile && !failing ? at : at + Math.round(backoffMs * jitter), backoffMs, last: pass });
+        if (readyMeanwhile && !failing) this.roundWanted = true;
       }
     })();
     try { await this.inFlight; } finally { this.inFlight = null; }
@@ -626,7 +705,11 @@ export class NetworkConnectorService {
     if (this.stopped) return;
     this.timer = setTimeout(() => {
       void this.round().catch((error) => this.deps.log?.(`network connector round failed: ${(error as Error).message}`))
-        .finally(() => this.schedule(Math.min(this.intervalMs, 5_000)));
+        .finally(() => {
+          const now = this.roundWanted;
+          this.roundWanted = false;
+          this.schedule(now ? 0 : Math.min(this.intervalMs, 5_000));
+        });
     }, ms);
     this.timer.unref?.();
   }

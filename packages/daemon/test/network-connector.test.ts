@@ -19,7 +19,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { connectMcpHub, HubError, hubFailure, parseHubToolResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { NetworkConnectorService, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
@@ -353,6 +353,130 @@ describe("network connector", () => {
     await service.round();
     expect(service.snapshot().bindings[0]!.backoffMs).toBe(30_000);
     expect(bindings.get(b.id)!.lastError).toBeNull();
+  });
+
+  describe("a result that becomes ready goes back at once, not at the binding's next poll", () => {
+    // The connector polls a healthy binding every 30 s (with jitter). A chat waiting on the answer waits about 40 s, so a
+    // close that sat until the next poll could miss it. Every case here runs the started connector: a real queue close,
+    // its committed event, then a round on the connector's own one-at-a-time schedule.
+    let service: NetworkConnectorService | null = null;
+    afterEach(async () => { await service?.stop(); service = null; });
+    const PROMPT = { timeout: 2_000, interval: 20 };
+    const started = (extra: Partial<NetworkConnectorDeps> = {}) => {
+      service = new NetworkConnectorService({ ...deps, ...extra }, { intervalMs: 30_000, random: () => 0.5 });
+      service.start();
+      return service;
+    };
+    const taken = async (hubId: string) => { await vi.waitFor(() => expect(runs(hubId)).toHaveLength(1), PROMPT); return runs(hubId)[0]!; };
+
+    it("a local close reaches the hub within moments, though the binding's next poll is 30 s away", async () => {
+      const b = bind();
+      hub.add("hub-ready-1");
+      const s = started();
+      const local = await taken("hub-ready-1");
+      expect(Date.parse(s.snapshot().bindings[0]!.nextPassAt!) - Date.now()).toBeGreaterThan(20_000);
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The answer." });
+      await vi.waitFor(() => expect(hub.items.get("hub-ready-1")).toMatchObject({ state: "done", resolution: "The answer." }), PROMPT);
+      expect(hub.closes).toBe(1);
+      expect(runs("hub-ready-1")).toHaveLength(1);
+      expect(db.prepare("SELECT binding_id, outcome FROM network_receipts WHERE hub_qitem_id = 'hub-ready-1'").get()).toEqual({ binding_id: b.id, outcome: "done" });
+    });
+
+    it("a handed-on item's result goes back as soon as its successor closes, and the handoff itself isn't a result", async () => {
+      bind();
+      hub.add("hub-ready-2");
+      started();
+      const local = await taken("hub-ready-2");
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      const { created } = await repo.handoff({ qitemId: local.qitemId, fromSession: "dev-impl@lab", toSession: "review@lab", nudge: false });
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+      expect(networkBindingsReadyAfter(db, created.qitemId)).toEqual([]);
+      repo.claim({ qitemId: created.qitemId, destinationSession: "review@lab" });
+      await repo.update({ qitemId: created.qitemId, actorSession: "review@lab", state: "done", closureReason: "no-follow-on", resolution: "Reviewed: fine." });
+      await vi.waitFor(() => expect(hub.items.get("hub-ready-2")).toMatchObject({ state: "done", resolution: "Reviewed: fine." }), PROMPT);
+      expect(hub.closes).toBe(1);
+    });
+
+    it("a result ready while a pass is in flight keeps the binding due: that pass's next-due time doesn't bury it", async () => {
+      // One receipt per pass, so the item that closes mid-pass isn't the one that pass reports.
+      bind();
+      hub.add("hub-ready-3a");
+      hub.add("hub-ready-3b");
+      started({ reportLimit: 1 });
+      const first = await taken("hub-ready-3a");
+      const second = await taken("hub-ready-3b");
+      let closedSecond = false;
+      hub.duringShow = async (id) => {
+        if (id !== "hub-ready-3a" || closedSecond) return;
+        closedSecond = true;
+        await repo.update({ qitemId: second.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Second." });
+        // Let the committed event reach the connector while this pass is still in flight.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      };
+      await repo.update({ qitemId: first.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "First." });
+      await vi.waitFor(() => expect(hub.items.get("hub-ready-3a")).toMatchObject({ state: "done", resolution: "First." }), PROMPT);
+      expect(closedSecond).toBe(true);
+      await vi.waitFor(() => expect(hub.items.get("hub-ready-3b")).toMatchObject({ state: "done", resolution: "Second." }), PROMPT);
+      expect(hub.closes).toBe(2);
+    });
+
+    it("a failing binding keeps its backoff: the close waits for its next pass, then goes back once", async () => {
+      const b = bind();
+      hub.add("hub-ready-4");
+      let now = new Date();
+      const s = started({ now: () => now });
+      const local = await taken("hub-ready-4");
+      hub.down = true;
+      s.resultReady([b.id]);
+      await vi.waitFor(() => expect(s.snapshot().bindings[0]).toMatchObject({ backoffMs: 60_000, lastPass: expect.objectContaining({ error: "unavailable" }) }), PROMPT);
+      const attempts = hub.tokens.length;
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Later." });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(hub.tokens.length).toBe(attempts);
+      expect(hub.items.get("hub-ready-4")!.state).toBe("in-progress");
+      hub.down = false;
+      now = new Date(now.getTime() + 60_001);
+      await s.round();
+      expect(hub.items.get("hub-ready-4")).toMatchObject({ state: "done", resolution: "Later." });
+      expect(hub.closes).toBe(1);
+    });
+
+    it("a close while the connector is stopped goes with its first round after a restart; a lost close answer is retried on the same receipt, once", async () => {
+      bind();
+      hub.add("hub-ready-5");
+      let now = new Date();
+      const first = started({ now: () => now });
+      const local = await taken("hub-ready-5");
+      await first.stop();
+      const attempts = hub.tokens.length;
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "After restart." });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(hub.tokens.length).toBe(attempts);
+      hub.loseCloseAnswer.add("hub-ready-5");
+      const second = started({ now: () => now });
+      await vi.waitFor(() => expect(second.snapshot().bindings[0]).toMatchObject({ lastPass: expect.objectContaining({ error: "unavailable" }) }), PROMPT);
+      expect(hub.items.get("hub-ready-5")).toMatchObject({ state: "done", resolution: "After restart." });
+      now = new Date(now.getTime() + 60_001);
+      await second.round();
+      expect(db.prepare("SELECT count(*) AS n, MAX(outcome) AS outcome FROM network_receipts WHERE hub_qitem_id = 'hub-ready-5'").get()).toEqual({ n: 1, outcome: "done" });
+      expect(hub.closes).toBe(1);
+      expect(runs("hub-ready-5")).toHaveLength(1);
+    });
+
+    it("an item that isn't the network's, or whose result was already sent, makes no binding due", async () => {
+      bind();
+      hub.add("hub-ready-6");
+      await new NetworkConnectorService(deps, { intervalMs: 30_000 }).round();
+      const local = runs("hub-ready-6")[0]!;
+      const own = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "a local note", nudge: false });
+      await repo.update({ qitemId: own.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "mine" });
+      expect(networkBindingsReadyAfter(db, own.qitemId)).toEqual([]);
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "sent" });
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toHaveLength(1);
+      await new NetworkConnectorService(deps, { intervalMs: 30_000 }).round();
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+    });
   });
 
   const SETTING_UP = "The network is still finishing setup for this agent. Try again in a moment.";
