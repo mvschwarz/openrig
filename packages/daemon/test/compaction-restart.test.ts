@@ -64,7 +64,7 @@ async function stateOf(e:ClaudeCompactionEnforcer){
  const app=new Hono();
  app.use('*',async(c,next)=>{
   c.set('compactionEnforcer' as never,e);
-  c.set('db' as never,{prepare:()=>({get:()=>({node_id:'node-one',runtime:'claude-code',cwd:null})})});
+  c.set('db' as never,{prepare:()=>({get:()=>({node_id:'node-one',runtime:'claude-code',cwd:null}),all:()=>[]})});
   await next();
  });
  app.route('/api/compaction',compactionRoutes());

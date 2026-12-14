@@ -3080,9 +3080,19 @@ export class SessionTransport {
     // Only the caller's own input-effect callback is a write-time contract; this observer alone isn't (bridgeable).
     if (!opts?.onInputEffect) evidenceOnlyObservers.add(observer);
     let bridgeUnavailable: string | null = null;
-    const observed: SendOpts | undefined = seat ? { ...opts, onInputEffect: observer, onHookBridgeUnavailable: (reason) => { bridgeUnavailable = reason; } } : opts;
+    // A combined wake's recheck can drop members before anything is written: the evidence admits only those it kept.
+    let members: string[] | null = null;
+    const recheck = opts?.recheckMembers;
+    const tracked: Pick<SendOpts, "recheckMembers"> = recheck ? { recheckMembers: (holds, held) => {
+      const kept = recheck(holds, held);
+      members = kept === false ? [] : kept.outboxIds;
+      return kept;
+    } } : {};
+    const observed: SendOpts | undefined = seat
+      ? { ...opts, ...tracked, onInputEffect: observer, onHookBridgeUnavailable: (reason) => { bridgeUnavailable = reason; } } : opts;
     const result = await this.sendMarkingUrgent(sessionName, text, observed);
-    this.recordDeliveryEvidence(sessionName, seat, opts, result, wire, bridgeUnavailable, limit && reachedInput(result) ? limit : null);
+    this.recordDeliveryEvidence(sessionName, seat, members ? { ...opts, committedOutboxIds: members } : opts, result, wire, bridgeUnavailable,
+      limit && reachedInput(result) ? limit : null);
     return result;
   }
 

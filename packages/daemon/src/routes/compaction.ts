@@ -241,7 +241,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     if (!enforcer || !transport || !db) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
     const body = await c.req.json<{ session?: string }>().catch(() => ({} as { session?: string }));
     if (!body.session) return c.json({ ok: false, error: "Missing required field: session" }, 400);
-    const seat = resolveSeatNode(db, body.session);
+    const seat = resolveSeatNode(db, physicalSessionName(db, body.session));
     const session = seat?.sessionName ?? body.session;
     const resolved = await transport.resolveSessions({ session });
     if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
@@ -260,7 +260,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     }
     // After a restart, the first look at a seat picks up its record, as the context monitor's first poll would.
     const db = c.get("db" as never) as Database.Database | undefined;
-    const resolved = db ? resolveSeatNode(db, session) : undefined;
+    const resolved = db ? resolveSeatNode(db, physicalSessionName(db, session)) : undefined;
     const seat = resolved?.node;
     if (resolved?.node.runtime === "pi") {
       const service = c.get("piCompactionService" as never) as PiCompactionService | undefined;
@@ -268,12 +268,18 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
       return c.json({ ok: true, session, runtime: "pi", state: service.getState(resolved.sessionName, resolved.node.node_id) });
     }
     if (!enforcer) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
-    if (seat) enforcer.recoverSeat({ sessionName: resolved!.sessionName, cwd: seat.cwd, runtime: seat.runtime });
+    // #4839: the context monitor polls a seat by its physical session name, and the delay is kept under that name.
+    const physical = resolved?.sessionName ?? session;
+    if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.cwd, runtime: seat.runtime });
+    if (seat && physical !== session) enforcer.recoverSeat({ sessionName: physical, cwd: seat.cwd, runtime: seat.runtime });
     const preparation = enforcer.getPreparationState(session);
     const stranded = enforcer.getStrandedCompaction(session);
     const owedRestore = enforcer.getOwedRestore(session);
     const preparationNotice = enforcer.getPreparationNotice(session);
-    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(resolved?.sessionName ?? session), state: enforcer.getManualCompactionState(session), preparation,
+    // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
+    const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
+    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(session), preparation,
+      ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),

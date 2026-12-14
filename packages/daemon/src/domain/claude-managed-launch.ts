@@ -80,6 +80,13 @@ export function fileStartsWithShebang(file: string): boolean {
  */
 const MANAGED_LAUNCH_KEYS = ["PATH", "HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"];
 
+/** Claude Code's optional session-quality survey asks for a rating in the terminal, where it can take input meant for an
+ *  unattended seat. OpenRig starts Claude with it off (`1`), or with the daemon's own value when OpenRig was started with
+ *  this variable set, unless the seat's environment names it: its rig or member `env:` or a one-off `rig up --env` name.
+ *  A named value is the seat's choice and is passed as any other, `0` included (Claude Code reads only 1, true, yes and on
+ *  as turning it off). */
+export const CLAUDE_FEEDBACK_SURVEY_ENV = "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY";
+
 const PANE_TERMINAL_KEYS = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
   "LC_COLLATE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY"];
 
@@ -138,6 +145,25 @@ export class ClaudeManagedLaunch {
       } catch { /* No one-off names. */ }
     }
     return [...keys].filter(key => validateSeatEnvName(key) === null && !MANAGED_LAUNCH_KEYS.includes(key));
+  }
+
+  /** Whether `names` holds the survey variable, by the platform's own name matching. */
+  private namesFeedbackSurvey(names: readonly string[]): boolean {
+    return names.some(key => (this.platform === "win32" ? key.toUpperCase() : key) === CLAUDE_FEEDBACK_SURVEY_ENV);
+  }
+
+  /** The value a launch gives the survey variable when the seat's environment doesn't name it: the daemon's own, when
+   *  OpenRig was started with it set (it arrives with the daemon's other Claude launch settings), else `1`. */
+  private feedbackSurveyValue(): string {
+    return readPlatformEnv(this.rendererEnv, CLAUDE_FEEDBACK_SURVEY_ENV, this.platform) ?? "1";
+  }
+
+  /** The survey default a classic launch adds as a command-scoped assignment, or nothing when the seat's environment
+   *  names the variable, so the pane's value reaches Claude as before. A managed launch decides it in `command`. */
+  async feedbackSurveyDefault(nodeId: string, session?: string | null): Promise<Record<string, string>> {
+    const launchNames = Object.keys(this.sessionEnv).filter(key => this.sessionEnv[key] !== undefined);
+    if (this.namesFeedbackSurvey(launchNames) || this.namesFeedbackSurvey(await this.seatEnvKeys(nodeId, session ?? undefined))) return {};
+    return { [CLAUDE_FEEDBACK_SURVEY_ENV]: this.feedbackSurveyValue() };
   }
 
   private target(nodeId: string, runtime = "claude-code"): TargetSnapshot {
@@ -554,12 +580,18 @@ export class ClaudeManagedLaunch {
           .filter(key => !boundNames.has(nativeName(key)));
         const terminalNames = [...PANE_TERMINAL_KEYS, "EDITOR", "VISUAL", ...SEAT_PROXY_CA_ENV_VARS];
         const allowedLaunchEnv = Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !isCredentialKey(key)));
-        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames,
+        // The survey default, for a seat whose environment doesn't name it (CLAUDE_FEEDBACK_SURVEY_ENV).
+        const survey: Record<string, string> = this.namesFeedbackSurvey([...selectedKeys, ...Object.keys(allowedLaunchEnv)]) ? {} : { [CLAUDE_FEEDBACK_SURVEY_ENV]: this.feedbackSurveyValue() };
+        return renderWindowsManagedLaunch(wrapper[0] ?? context.executable, [...(wrapper.length ? [...wrapper.slice(1), context.executable] : []), ...context.prefix, ...args], cwd, { ...context.env, ...publicEnv, ...identity, ...survey, ...allowedLaunchEnv }, [...forwardedNames, ...terminalNames, ...(loadsCorePlugin ? [SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] : [])], token?.step, terminalNames,
           // A terminal, proxy or CA name the seat selected stays even when empty, as `otherwise` keeps it on POSIX.
           selectedKeys);
       }
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
-      const keep = [...selectedKeys, ...terminalKeys, "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+      // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV): a name this launch already forwards keeps its own value.
+      const survey = this.namesFeedbackSurvey([...selectedKeys, ...Object.keys(launchEnv).filter(key => !credentialKeys.includes(key))])
+        ? [] : [CLAUDE_FEEDBACK_SURVEY_ENV];
+      launch.push(...survey.map(key => `export ${shellQuote(`${key}=${this.feedbackSurveyValue()}`)}`));
+      const keep = [...selectedKeys, ...survey, ...terminalKeys, "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
         ...Object.keys(launchEnv).filter(key => !credentialKeys.includes(key)), ...(token ? [token.ref.kind === "api-key" ? "ANTHROPIC_API_KEY" : "CLAUDE_CODE_OAUTH_TOKEN"] : []),
         ...paneLogin];
       // env -0 keeps multiline values out of the name parser. The existing daemon's Node reads

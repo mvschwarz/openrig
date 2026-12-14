@@ -159,7 +159,9 @@ import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
 import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
 import { issuedConversationTeaching, selfRoutedConversationTeaching } from "./domain/gateway/destination-resolver.js";
-import { describeDefaultReceiver, permissionDeciderFor } from "./domain/default-receiver.js";
+import { describeDefaultReceiver, KERNEL_OPERATOR_SESSION, permissionDeciderFor } from "./domain/default-receiver.js";
+import { createLastConversationMessageAt } from "./domain/live-conversation-signal.js";
+import { readReceivingAgentSetting } from "./domain/queue-owner.js";
 import { createWorkflowFrontierPredicate } from "./domain/workflow-frontier-guard.js";
 import { InboxHandler } from "./domain/inbox-handler.js";
 import { HELD_SENDER_NOTICE_PREFIX, OutboxHandler } from "./domain/outbox-handler.js";
@@ -979,6 +981,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
   const claudeManagedLaunch = new ClaudeManagedLaunch(db, { ...launchSessionEnv, CLAUDE_CONFIG_DIR: configuredClaudeHome }, {
     OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN: process.env.OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN,
+    // A survey choice OpenRig itself was started with is the value its Claude launches give a seat that names none.
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
   // The executable a seat's next launch reuses (claude-code-adapter's seatStartPath): capability checks ask that one too.
@@ -3511,6 +3515,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
           compactSignalSince: (sessionName, sinceMs, generation) =>
             agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),
+          lastConversationMessageAt: createLastConversationMessageAt(db, eventBus, {
+            isPerson: (address) => queueRepoInstance.isPersonAddress(address) && !queueRepoInstance.isSharedChannel(address),
+            operatorSession: () => readReceivingAgentSetting().session ?? KERNEL_OPERATOR_SESSION,
+            addresses: (sessionName) => sessionRegistry.sessionAddresses(sessionName),
+          }),
           onPostRestoreComplete: (receipt) => {
             recordManagedWidthReceipt(
               receipt,

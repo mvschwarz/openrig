@@ -38,7 +38,7 @@ to `main`. In the PR description, say which layers you ran and which you could n
 | Layer | Command | What it proves | What it cannot prove | When to run it |
 |---|---|---|---|---|
 | Typecheck | `npm run lint` | Builds the daemon, then `tsc --noEmit` passes for daemon, ui, cli and tui | Any runtime behaviour. Formatting. | Every change |
-| Build | `npm run build` | All four workspaces compile (the UI also runs `vite build`) | That the *published* package is complete (see Packaging) | Every change |
+| Build | `npm run build` | All five workspaces compile, `work-rules` first (the UI also runs `vite build`) | That the *published* package is complete (see Packaging) | Every change |
 | Repo checks | `npm run test:repo` | Builds the daemon, then runs `node --test --test-concurrency=1 scripts/*.test.mjs`, `scripts/check-first-run-references.mjs`, `scripts/check-docs-guard.mjs`, `mirror-skills --check` (skill homes, generated copies, layout and digests) and `generate-context-packs --check` | Package behaviour | Every change. It matters most when you touch `scripts/`, `docs/` or skills. |
 | Package suites | `npm run test:workspaces`. One package: `npm run test -w packages/cli`. One file, from the repo root: `npx vitest run packages/cli/test/<file>.test.ts` | Vitest unit and integration tests for daemon, cli and tui. Some of them start real scenario daemons, tmux sessions and stub runners. | The installed package. Real Claude Code or Codex. CI's sandbox conditions (see CI). | Every change (`npm test` covers it) |
 | Web UI suite | `npm run test:ui` | jsdom unit tests for `packages/ui` | Real browser rendering | When you touch `packages/ui`, or a daemon API the UI reads. The web UI is in maintenance mode, so this suite is advisory locally and is not part of `npm test`. |
@@ -68,6 +68,10 @@ The TUI has its own vitest suite (`npm run test -w packages/tui`, which builds t
 and runs in the `tui` leg of `package-tests`; `npm run test:tui-package` launches the packed
 TUI in demo mode. The `tui_socket` scenario surface exists, but the only scenarios that use it
 are not yet runnable checks.
+
+The daemon imports `@openrig/work-rules` from that package's build, so on a fresh clone run
+`npm run build -w packages/work-rules` before `npm run test -w packages/daemon` on its own.
+`npm run build`, `npm test` and `npm run lint` build it first already.
 
 ### Gotchas that cost people time
 
@@ -166,15 +170,19 @@ set of CLI test files on `windows-latest`: the native local-copy tests for `rig 
 (they skip on Linux), and the Windows Terminal and `rig ui open` tests, whose platform and
 launcher are injected. It runs on manual dispatch and on pull requests that change those
 sources or tests. It builds the daemon package for its imports and then runs the files with
-`npm run test -w packages/cli`. The same job runs four daemon test files with
+`npm run test -w packages/cli`. The same job runs five daemon test files with
 `npm run test -w packages/daemon`. They cover file replacement with a Unicode `TEMP`,
 the seat shell's working directory and
 Pi and OMP runner launch, resume and recovery with PowerShell, fixtures and loopback RPC.
+The OMP TUI tests use a fixture pane and OMP launcher entry with real PowerShell and the
+Windows process table to verify launch, resume, early exit and pane process detection.
 A separate step tests in-memory PowerShell compilation for job probes and Claude launch
 with a Unicode `TEMP` and a synthetic key file. The Windows PowerShell 5.1 cases
 require a non-ANSI path with a usable short name. The API-key launch also runs in
 PowerShell 7 without that requirement. Local runs skip this case if `pwsh.exe`
 is absent from PATH.
+The community Pi RPC step runs a fixture runner through Windows PowerShell and checks
+how the runner resolves an explicit executable and an npm-installed command shim.
 The job needs no desktop, psmux download, running daemon or team. Add new Windows test
 files to both the job's file list and its path filter.
 

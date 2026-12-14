@@ -86,8 +86,17 @@ export function defaultWindowDeps(): WindowDeps {
       } catch { /* A detached shell tool may still name its hosting tmux pane. */ }
       if (process.env["TMUX"] && process.env["TMUX_PANE"]) {
         try {
-          const size = await run("tmux", ["display-message", "-p", "-t", process.env["TMUX_PANE"], "#{window_width}"], { encoding: "utf8", timeout: 1000 });
-          const width = Number(size.stdout.trim());
+          const pane = process.env["TMUX_PANE"];
+          const isWindows = process.platform === "win32";
+          // With no target, psmux uses the session from TMUX. List every window in that
+          // session because the caller's pane may be in an inactive window.
+          const args = isWindows
+            ? ["list-panes", "-s", "-F", "#{pane_id} #{window_width}"]
+            : ["display-message", "-p", "-t", pane, "#{window_width}"];
+          const size = await run("tmux", args, { encoding: "utf8", timeout: 1000 });
+          const width = Number(isWindows
+            ? size.stdout.split(/\r?\n/).find(line => line.startsWith(`${pane} `))?.slice(pane.length + 1)
+            : size.stdout.trim());
           if (Number.isSafeInteger(width) && width > 0) return width;
         } catch { /* An ancestor may still own the person's terminal. */ }
       }

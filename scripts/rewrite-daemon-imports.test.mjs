@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { rewriteDaemonImports } from "./rewrite-daemon-imports.mjs";
+import { rewriteDaemonImports, rewriteWorkRulesImports } from "./rewrite-daemon-imports.mjs";
 
 // A miniature staged CLI package: daemon exports map, staged daemon/dist and compiled CLI/TUI JS.
 function fixture(files) {
@@ -199,6 +199,7 @@ function miniatureRepo(parent, name, compiled) {
   copyFileSync(SCRIPT, join(root, "scripts", "rewrite-daemon-imports.mjs"));
   symlinkSync(REPO_NODE_MODULES, join(root, "node_modules")); // the build's TypeScript, read-only
   write("packages/daemon/package.json", JSON.stringify({ exports: { "./attention": { import: "./dist/attention-surface.js" } } }));
+  write("packages/work-rules/package.json", JSON.stringify({ exports: {} })); // the direct run rewrites its imports too
   write("packages/cli/daemon/dist/attention-surface.js", "export const a = 1;\n");
   write("packages/cli/dist/x.js", compiled);
   return root;
@@ -260,4 +261,32 @@ test("rewrites declaration imports, re-exports and import types using the staged
     assert.deepEqual(rewriteDaemonImports({ cliDir: f.cliDir, daemonPackageJsonPath: f.daemonPackageJsonPath }),
       { rewritten: 0, files: 0 });
   } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("points the shipped daemon's and CLI's @openrig/work-rules imports at the staged work-rules copy", () => {
+  const f = fixture({
+    "daemon/dist/domain/queue-repository.js": 'import { validateClosure } from "@openrig/work-rules/hot-potato-enforcer";\n',
+    "dist/commands/scope.js": 'import { parseHumanQuestions } from "@openrig/work-rules/human-questions";\n',
+    "work-rules/dist/hot-potato-enforcer.js": "export const validateClosure = () => null;\n",
+    "work-rules/dist/human-questions.js": "export const parseHumanQuestions = () => [];\n",
+  });
+  const workRulesPackageJsonPath = join(f.root, "work-rules-src", "package.json");
+  mkdirSync(dirname(workRulesPackageJsonPath), { recursive: true });
+  writeFileSync(workRulesPackageJsonPath, JSON.stringify({
+    name: "@openrig/work-rules",
+    exports: {
+      "./hot-potato-enforcer": { types: "./dist/hot-potato-enforcer.d.ts", import: "./dist/hot-potato-enforcer.js" },
+      "./human-questions": { types: "./dist/human-questions.d.ts", import: "./dist/human-questions.js" },
+    },
+  }));
+  try {
+    assert.deepEqual(rewriteWorkRulesImports({ cliDir: f.cliDir, workRulesPackageJsonPath }), { rewritten: 2, files: 2 });
+    assert.equal(f.read("daemon/dist/domain/queue-repository.js"), 'import { validateClosure } from "../../../work-rules/dist/hot-potato-enforcer.js";\n');
+    assert.equal(f.read("dist/commands/scope.js"), 'import { parseHumanQuestions } from "../../work-rules/dist/human-questions.js";\n');
+    assert.deepEqual(rewriteWorkRulesImports({ cliDir: f.cliDir, workRulesPackageJsonPath }), { rewritten: 0, files: 0 });
+    writeFileSync(join(f.cliDir, "daemon", "dist", "late.js"), 'import "@openrig/work-rules/not-exported";\n');
+    assert.throws(() => rewriteWorkRulesImports({ cliDir: f.cliDir, workRulesPackageJsonPath }), /@openrig\/work-rules\/not-exported has no entry in the work-rules exports map/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
 });

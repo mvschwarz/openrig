@@ -15,6 +15,7 @@ import type { RecoveryVerificationInput } from "../domain/runtime-recovery.js";
 
 import nodePath from "node:path";
 import { randomUUID } from "node:crypto";
+import { sameSessionFile } from "./same-session-file.js";
 import type { TmuxAdapter } from "./tmux.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
 import { piTrust, yoloEnabled } from "./yolo-mode.js";
@@ -461,13 +462,13 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       if (!sessionFile) {
         return { ok: false, error: `${this.runtime} launch: the runner became ready but reported no session file` };
       }
-      if (opts.resumeToken && sessionFile !== opts.resumeToken) {
+      if (opts.resumeToken && !sameSessionFile(sessionFile, opts.resumeToken)) {
         // An exact resume must continue the requested history; a runner
         // that came up on any other file started a different session. Same
         // contract as the separate resume adapter's verifyResume.
         return { ok: false, error: `${this.runtime} resume: the runner is ready but does not report the requested session file` };
       }
-      if (forkRef && sessionFile === forkRef) {
+      if (forkRef && sameSessionFile(sessionFile, forkRef)) {
         // The adapter contract requires the NEW post-fork token, never the
         // parent's (runtime-adapter.ts fork rule).
         return { ok: false, error: `${this.runtime} fork: the runner reported the parent session file instead of the post-fork child` };

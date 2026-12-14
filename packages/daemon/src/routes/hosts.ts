@@ -64,7 +64,7 @@ import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { UNATTRIBUTED_ACTOR, type QueueItem, type QueueRepository } from "../domain/queue-repository.js";
 import { askBackRoute } from "../domain/receiver-context.js";
 import { KERNEL_OPERATOR_SESSION, resolveDefaultReceiver } from "../domain/default-receiver.js";
-import { MAX_QUESTION_TEXT, type HumanQuestion } from "../domain/human-questions.js";
+import { MAX_QUESTION_TEXT, type HumanQuestion } from "@openrig/work-rules/human-questions";
 import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../domain/hosts/pairing-ask.js";
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";

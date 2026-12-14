@@ -17,11 +17,11 @@ import { ActivityGrantStore } from "./activity-grants.js";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { isHumanSeatSessionRef } from "./session-name.js";
-import { handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
+import { currentWorkReturnRoute, handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
 import { redactTranscriptContent } from "./transcript-redaction.js";
 import { resolveRegisteredHumanAddress, type LoadResult } from "./gateway/human-registry.js";
 import { resolveDefaultPerson } from "./gateway/participants.js";
-import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "./human-questions.js";
+import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "@openrig/work-rules/human-questions";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { EventBus } from "./event-bus.js";
 import type { StreamStore } from "./stream-store.js";
@@ -647,7 +647,7 @@ export class RunnerPermissions {
   }
 
   /** Who answers a native prompt: the person chosen for the seat (`rig seat set-permissions-to`), else the return route of
-   *  the work the seat is running (the person's own conversation; `seatReturnRoute`). With neither, nothing is asked: the
+   *  the seat's unambiguous in-progress work (`seatReturnRoute`). With neither, nothing is asked: the
    *  default person isn't asked by implication, since an open ask would hold back the seat's usual prompt escalation (its
    *  prompt alert and routed relay). A runner's request still goes to the default person (`resolve`). */
   private nativeOwner(seat: RunnerPermissionSeat): { ok: true; address: string; source: "chosen-person" | "return-route"; why: string }
@@ -667,41 +667,26 @@ export class RunnerPermissions {
     if (route?.handedOnMinutesAgo !== undefined) return { ok: true, address: route.address, source: "return-route",
       why: `your conversation's work (${route.row}) was handed off by ${seat.sessionName} ${route.handedOnMinutesAgo} min ago, and this address is that work's return route; the seat holds no open work with a route and nothing in progress, so its prompt comes to the conversation it last worked for` };
     if (route) return { ok: true, address: route.address, source: "return-route",
-      why: route.routes > 1 && !route.inProgress
-        ? `your conversation handed ${seat.sessionName} its newest open work (${route.row}), and this address is that work's return route; it holds open work from ${route.routes} conversations, and none is in progress`
-        : `your conversation handed ${seat.sessionName} the work it's running (${route.row}), and this address is that work's return route${route.routes > 1 ? `; it holds open work from ${route.routes} conversations, and this one's is in progress` : ""}` };
+      why: `${seat.sessionName}'s in-progress work (${route.row}) all carries this return route; this identifies a conversation to ask, not which task caused the prompt` };
     return { ok: false, why: chosenProblem
-      ? `no one can be asked (the person chosen for this seat: ${chosenProblem}), and the seat's work carries no return route on this host; the prompt goes through the seat's usual escalation instead`
-      : "no one is chosen for this seat (rig seat set-permissions-to) and its work carries no return route on this host, so no one is asked by implication; the prompt goes through the seat's usual escalation instead" };
+      ? `no one can be asked (the person chosen for this seat: ${chosenProblem}), and the seat's work identifies no unambiguous return route on this host; the prompt goes through the seat's usual escalation instead`
+      : "no one is chosen for this seat (rig seat set-permissions-to) and its work identifies no unambiguous return route on this host, so no one is asked by implication; the prompt goes through the seat's usual escalation instead" };
   }
 
-  /** The return route of the open work addressed to the seat (pending, in progress or blocked), with the row that carries
-   *  it and how many conversations' work is open there. One route is that route. Work from several conversations gives the
-   *  route of the work the seat is on, its newest in-progress row, else of its newest open row: a seat's prompt is about
-   *  the work in its hands, and an older row it never claimed (a review's result, say) doesn't silence the conversation
-   *  that handed it that work. A route that is the seat's own address is never one; when the chosen work's route names
-   *  another host, there's none. */
-  private seatReturnRoute(sessionName: string):
-    { address: string; row: string; routes: number; inProgress: boolean; handedOnMinutesAgo?: number } | null {
-    let rows: Array<{ qitem_id: string; return_route: string; state: string }>;
-    try {
-      rows = this.deps.db.prepare(`SELECT qitem_id, return_route, state FROM queue_items WHERE destination_session = ?
-        AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL
-        ORDER BY state = 'in-progress' DESC, ts_created DESC, rowid DESC`).all(sessionName) as typeof rows;
-    } catch { return null; }
-    const routed = rows.filter((row) => routeOnThisHost(row.return_route) !== sessionName);
-    const chosen = routed[0];
-    if (!chosen) return this.handedOnRoute(sessionName);
-    const address = routeOnThisHost(chosen.return_route);
-    if (!address) return null;
-    return { address, row: chosen.qitem_id, routes: new Set(routed.map((row) => row.return_route)).size, inProgress: chosen.state === "in-progress" };
+  /** The same all-in-progress reading used by new-task inheritance; no newest-row guess. A native question still
+   *  needs a route on this host. The separately supported recent-handoff fallback excludes any new active work. */
+  private seatReturnRoute(sessionName: string): { address: string; row: string; handedOnMinutesAgo?: number } | null {
+    const current = currentWorkReturnRoute(this.deps.db, sessionName);
+    if (!current) return this.handedOnRoute(sessionName);
+    const address = routeOnThisHost(current.route);
+    return address ? { address, row: current.rows.join(", ") } : null;
   }
 
   /** With no open routed work, the route of the routed work this seat just handed on (handedOnRoutedRow). */
-  private handedOnRoute(sessionName: string): { address: string; row: string; routes: number; inProgress: boolean; handedOnMinutesAgo: number } | null {
+  private handedOnRoute(sessionName: string): { address: string; row: string; handedOnMinutesAgo: number } | null {
     const handed = handedOnRoutedRow(this.deps.db, sessionName);
     const address = handed ? routeOnThisHost(handed.route) : null;
-    return handed && address ? { address, row: handed.qitemId, routes: 1, inProgress: false, handedOnMinutesAgo: handed.minutes } : null;
+    return handed && address ? { address, row: handed.qitemId, handedOnMinutesAgo: handed.minutes } : null;
   }
 
   /** A grant's seat carries its launch generation: it reads only its own launch's requests. Only the current

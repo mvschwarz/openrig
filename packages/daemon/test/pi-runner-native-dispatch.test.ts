@@ -12,7 +12,7 @@ import { verifyPiRecovery } from "../src/adapters/pi-runtime-recovery.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { resolveWindowsPiCommand } from "../src/adapters/pi-runner.js";
+import { resolveWindowsPiCommand, RunnerCore } from "../src/adapters/pi-runner.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -75,11 +75,14 @@ it.runIf(process.platform === "win32")("starts and resumes the Pi runner from a 
 
   const resume = new PiResumeAdapter(tmux, io, { stateRoot, runnerEntryPath: entry },
     { seatLaunchEnvironment, newLaunchId: () => "owned-resume", launchPath, sleep });
-  expect(await resume.resume(session, "pi_session_file", sessionFile, cwd, model, "floor")).toMatchObject({ ok: true });
+  const resumePath = sessionFile.replaceAll("\\", "/");
+  expect(resumePath).not.toBe(sessionFile);
+  const resumed = await resume.resume(session, "pi_session_file", resumePath, cwd, model, "floor");
+  expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true });
   run = read();
   expect(run.node).toBe(process.execPath);
   expect(run.nodeId).toBe("pi-node");
-  expect(value(run.args, "--session")).toBe(sessionFile);
+  expect(value(run.args, "--session")).toBe(resumePath);
   expect(value(run.args, "--launch-id")).toBe("owned-resume");
   // Neither launch typed the POSIX `env … node` form into the PowerShell pane.
   expect(commands).toHaveLength(2);
@@ -87,11 +90,40 @@ it.runIf(process.platform === "win32")("starts and resumes the Pi runner from a 
     expect(command.startsWith("& {\n")).toBe(true);
     expect(command).not.toContain("$openrigStart.FileName = 'env'");
   }
+  const resumeLaunch = await adapter.launchHarness({ nodeId: "pi-node", launchGeneration: "7", tmuxSession: session, cwd, model, launchPosture: "floor" } as NodeBinding,
+    { name: session, resumeToken: resumePath });
+  expect(resumeLaunch, JSON.stringify(resumeLaunch)).toMatchObject({ ok: true, resumeToken: sessionFile });
+  expect(value(read().args, "--session")).toBe(resumePath);
+  const forkLaunch = await adapter.launchHarness({ nodeId: "pi-node", launchGeneration: "7", tmuxSession: session, cwd, model, launchPosture: "floor" } as NodeBinding,
+    { name: session, forkSource: { kind: "native_id", value: resumePath } });
+  expect(forkLaunch).toMatchObject({ ok: false, error: expect.stringContaining("reported the parent session file") });
+  expect(value(read().args, "--fork")).toBe(resumePath);
   const binding = { tmuxSession: session, cwd } as NodeBinding;
   paneCommand = "node";
   expect(await adapter.checkReady(binding)).toEqual({ ready: true });
   paneCommand = "PowerShell.EXE";
   expect(await adapter.checkReady(binding)).toMatchObject({ ready: false, code: "runner_exited" });
+});
+
+it.runIf(process.platform === "win32").each([true, false])("Pi runner posts the requested native history identity only for the same file (%s)", sameFile => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-resume-identity-")); roots.push(root);
+  const original = path.join(root, "original.jsonl");
+  const different = path.join(root, "different.jsonl");
+  fs.writeFileSync(original, "original fixture history");
+  fs.writeFileSync(different, "different fixture history");
+
+  const reported = sameFile ? original.replaceAll("\\", "/") : different;
+  const postActivity = vi.fn();
+  const runner = new RunnerCore({
+    sendRpc() {}, mirrorLine() {}, mirrorAppend() {}, writeSidecar() {},
+    now: () => new Date().toISOString(), postActivity,
+  }, { sessionName: "pi@native", nodeId: "owned" }, { requestedSessionFile: original });
+  runner.handlePiLine(JSON.stringify({
+    type: "response", id: "pi-runner-get-state", data: { sessionId: "owned", sessionFile: reported },
+  }));
+
+  const identities = postActivity.mock.calls.map(([payload]) => payload).filter(payload => payload.eventFamily === "session_identity");
+  expect(identities).toEqual(sameFile ? [expect.objectContaining({ sessionFile: reported })] : []);
 });
 
 it.runIf(process.platform === "win32")("proves a native Pi recovery through pane lineage, the daemon's Node and a loopback RPC", async () => {

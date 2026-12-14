@@ -4,6 +4,7 @@ import { providerCommand } from "../src/commands/provider.js";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { allowFetchTarget } from "./fetch-guard.js";
 
 // Slice-04 (OPR.0.5.0.4) seam A — the `rig provider` CLI grammar, daemon-backed via DaemonClient
 // (packet 3ffa3c22 §3). These prove the CLI reaches the real routes and its --json is stable and
@@ -28,6 +29,7 @@ function runningState(port: number): DaemonState {
   return { pid: 123, port, db: "test.sqlite", startedAt: "2026-03-26T00:00:00Z" };
 }
 function runningDeps(port: number): StatusDeps {
+  allowFetchTarget(`http://127.0.0.1:${port}`);
   return {
     lifecycleDeps: mockLifecycleDeps({
       exists: vi.fn((p: string) => p === STATE_FILE),
@@ -779,6 +781,13 @@ describe("rig provider assign (#3625 slices 2 and 3: the plan, and applying it)"
   it("quotes a value with a space in the apply command it prints", async () => {
     const { logs } = await run(["assign", "fleet", "--provider", "codex", "--account", "team", "--account-home", "/homes/My Team"], fake(async () => undefined));
     expect(logs.at(-1)).toBe("A plan only: nothing was changed. Apply exactly this plan with: rig provider assign fleet --provider codex --account team --account-home '/homes/My Team' --apply --plan 0123456789ab");
+  });
+
+  it.runIf(process.platform === "win32")("prints an apply command with a PowerShell-literal account home", async () => {
+    const home = String.raw`C:\Users\O'Neil\My Team`;
+    const { logs } = await run(["assign", "fleet", "--provider", "codex", "--account", "team", "--account-home", home], fake(async () => undefined));
+
+    expect(logs.at(-1)).toContain(`--account-home '${home.replace("O'Neil", "O''Neil")}' --apply --plan 0123456789ab`);
   });
 
   it("with --host, the plan is that machine's, and the apply command from here keeps --host; the remote command never gets it", async () => {
