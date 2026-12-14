@@ -25,6 +25,7 @@ on:
       - packages/cli/test/exec.test.ts
       - packages/cli/test/fixtures/acp-cancel-runner.ts
       - packages/cli/test/fixtures/exec-*.ts
+      - packages/cli/test/fixtures/exec-private-console.py
       - packages/cli/test/fixtures/fake-acp-agent.mjs
       - packages/cli/src/commands/file.ts
       - packages/cli/src/commands/ui.ts
@@ -99,7 +100,7 @@ jobs:
         run: >
           npm run test -w packages/cli --
           test/acp-cancel-identity.test.ts test/exec.test.ts
-          --testNamePattern 'rig acp cancel|relative PATH entry|starting connector discoverable|cancel asks the agent'
+          --testNamePattern 'rig acp cancel|relative PATH entry|starting connector discoverable|cancel asks the agent|Ctrl-C'
       - name: Test native file replacement, seat working directories and Pi and OMP runner launches
         run: >
           npm run test -w packages/daemon --

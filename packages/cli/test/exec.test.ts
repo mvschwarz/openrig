@@ -15,6 +15,7 @@ import { readRows, writeRows } from "./fixtures/exec-file-queue.js";
 const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
 const RUNNER = fileURLToPath(new URL("./fixtures/exec-cli-runner.ts", import.meta.url));
 const CONNECTOR_ENTRY = fileURLToPath(new URL("./fixtures/exec-connector-entry.ts", import.meta.url));
+const PRIVATE_CONSOLE = fileURLToPath(new URL("./fixtures/exec-private-console.py", import.meta.url));
 const SEAT = "builder@studio";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0)) fn(); });
@@ -53,13 +54,24 @@ function setup(body = "scenario:reply PONG", env: Record<string, string> = {}, p
 type Home = ReturnType<typeof setup>;
 
 function start(h: Home, args: string[], options: { group?: boolean } = {}) {
-  const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", RUNNER, ...args], { env: h.env, stdio: ["ignore", "pipe", "pipe"], detached: options.group });
+  const privateConsole = options.group && process.platform === "win32";
+  const command = [process.execPath, "--import", "tsx", RUNNER, ...args];
+  const child: ChildProcess = privateConsole
+    ? spawn("python", [PRIVATE_CONSOLE, ...command], { env: h.env, windowsHide: true })
+    : spawn(command[0]!, command.slice(1), { env: h.env, stdio: ["ignore", "pipe", "pipe"], detached: options.group });
   let out = "";
   child.stdout!.on("data", (data: Buffer) => { out += data.toString(); });
   child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
-  const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
-  cleanup.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
-  return { child, exited, out: () => out };
+  const exited = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)));
+  cleanup.push(() => {
+    if (privateConsole) child.stdin!.end();
+    else if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  function interrupt() {
+    if (privateConsole) child.stdin!.end("interrupt\n");
+    else process.kill(-child.pid!, "SIGINT");
+  }
+  return { exited, interrupt, out: () => out };
 }
 async function rig(h: Home, args: string[]) {
   const run = start(h, args);
@@ -75,7 +87,14 @@ async function until<T>(check: () => T | undefined, timeoutMs = 20_000): Promise
   throw new Error("timed out");
 }
 const runFile = (h: Home, runId: string) => JSON.parse(readFileSync(join(h.home, "acp", "runs", `${runId}.json`), "utf8")) as ExecRun;
-const ended = (h: Home, runId: string) => until(() => { const run = runFile(h, runId); return run.endedAt ? run : undefined; });
+const ended = async (h: Home, runId: string) => {
+  try {
+    return await until(() => { const run = runFile(h, runId); return run.endedAt ? run : undefined; });
+  } catch (error) {
+    const run = runFile(h, runId);
+    throw new Error(`Waiting for ${runId} in state ${run.state}:\n${readFileSync(run.connectorLog, "utf8")}`, { cause: error });
+  }
+};
 const notes = (h: Home) => readRows(h.queueFile)["qitem-task"]!.notes;
 const runIds = (h: Home) => readdirSync(join(h.home, "acp", "runs")).filter((f) => /^exec-[^.]+\.json$/.test(f)).map((f) => f.slice(0, -5));
 const startedId = (out: string) => /\[rig exec\] (exec-\S+) for qitem-task/.exec(out)?.[1];
@@ -199,27 +218,28 @@ describe("rig exec", () => {
     expect(status.out).toContain("Usage as the agent reported it: tokens unknown");
   }, 40_000);
 
-  it("leaving --wait, even by a Ctrl-C to its whole process group, stops only the wait", async () => {
-    const h = setup("scenario:slow");
+  it.each([
+    { when: "while polling", stall: "0" },
+    { when: "while stalled just after announcing the run", stall: "1500" },
+  ])("Ctrl-C $when stops only the wait", async ({ stall }) => {
+    const h = setup(undefined, { EXEC_TEST_STALL_MS: stall });
+    const release = join(h.home, "release-agent");
+    const rows = readRows(h.queueFile);
+    rows["qitem-task"]!.body = `scenario:wait-file ${release}`;
+    writeRows(h.queueFile, rows);
     const waiter = start(h, ["run", "qitem-task", "--harness", "codex", "--wait"], { group: true });
     await until(() => (/for qitem-task on codex: started/.test(waiter.out()) ? true : undefined));
-    process.kill(-waiter.child.pid!, "SIGINT"); // what a terminal's Ctrl-C sends: the connector is in its own session
-    expect(await waiter.exited).toBe(3);
-    expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
-    const run = await ended(h, startedId(waiter.out())!);
-    expect(run.outcome).toBe("completed");
-    expect(notes(h).join("\n")).not.toContain("cancel requested");
-  }, 40_000);
-
-  it("a Ctrl-C that lands just after the run is announced, while the CLI is stalled there, still stops only the wait", async () => {
-    const h = withEnv(setup("scenario:slow"), { EXEC_TEST_STALL_MS: "1500" });
-    const waiter = start(h, ["run", "qitem-task", "--harness", "codex", "--wait"], { group: true });
-    await until(() => (/for qitem-task on codex: started/.test(waiter.out()) ? true : undefined));
-    process.kill(-waiter.child.pid!, "SIGINT"); // arrives during the stall, before the CLI's next step
-    expect(await waiter.exited).toBe(3);
-    expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
+    try {
+      waiter.interrupt();
+      expect(await waiter.exited, waiter.out()).toBe(3);
+      expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
+      expect(runFile(h, startedId(waiter.out())!).endedAt).toBeUndefined();
+    } finally {
+      writeFileSync(release, "");
+    }
     expect((await ended(h, startedId(waiter.out())!)).outcome).toBe("completed");
-  }, 40_000);
+    expect(notes(h).join("\n")).not.toContain("cancel requested");
+  }, 55_000);
 
   it("starts a row's task once: a second start or a retry returns the same run, and --again starts another after it ends", async () => {
     const h = setup();
