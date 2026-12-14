@@ -1,5 +1,6 @@
 export interface UsageBudgetPayload {
-  scope: { kind: "seat"; seat: string } | { kind: "rig"; name: string; id: string };
+  scope: { kind: "seat"; seat: string } | { kind: "rig"; name: string; id: string; role?: string; pod?: string }
+    | { kind: "queue" | "qitem"; target: string; seat: string };
   since: string;
   until: string;
   tokenLimit: number;
@@ -23,7 +24,10 @@ export interface UsageBudgetPayload {
 
 export function renderUsageBudget(report: UsageBudgetPayload): string {
   const { scope } = report;
-  const target = scope.kind === "seat" ? `seat ${scope.seat}` : `rig ${scope.name} (${scope.id}, current membership)`;
+  const target = scope.kind === "seat" ? `seat ${scope.seat}`
+    : scope.kind === "rig" ? [`rig ${scope.name} (${scope.id}, current membership)`,
+      scope.pod && `pod ${scope.pod}`, scope.role && `role ${scope.role}`].filter(Boolean).join(" / ")
+    : `${scope.kind} ${scope.target} (estimate)`;
   const count = (value: number | null) => value === null ? "unknown" : value.toLocaleString();
   const lines = [
     `TOKEN BUDGET — ${target}`,
@@ -32,6 +36,7 @@ export function renderUsageBudget(report: UsageBudgetPayload): string {
     `Rate: ${report.tokensPerHour === null ? "unknown" : `${report.tokensPerHour.toLocaleString(undefined, { maximumSignificantDigits: 6 })} tokens/hour`}`,
   ];
   if (report.status === "reached") lines.push("Allowance reached in sampled growth.");
+  else if (scope.kind === "queue" || scope.kind === "qitem") lines.push("No wall-clock forecast for intermittent work.");
   else if (report.projectedExhaustionAt) {
     lines.push(`Projected exhaustion: ${report.projectedExhaustionAt} (from ${report.asOf}${report.projectedWithinPeriod ? "" : ", outside this period"})`);
   } else {

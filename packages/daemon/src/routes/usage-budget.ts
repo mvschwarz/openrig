@@ -14,10 +14,19 @@ function normalizeInstant(value: string | undefined): string | null {
 export function usageBudgetRoutes(db: () => Database): Hono {
   const app = new Hono();
   app.get("/usage/budget", (c) => {
-    const { seat, rig, since, until, tokens } = c.req.query();
-    const scope = seat?.trim() && rig === undefined ? { kind: "seat", target: seat.trim() } as const
-      : rig?.trim() && seat === undefined ? { kind: "rig", target: rig.trim() } as const : null;
-    if (!scope) return c.json({ error: "Specify exactly one of --seat or --rig." }, 400);
+    const params = c.req.query();
+    const { since, until, tokens } = params;
+    const selected = (["seat", "rig", "queue", "qitem"] as const).filter(key => params[key] !== undefined);
+    const kind = selected[0];
+    if (selected.length !== 1 || !kind || !params[kind]?.trim()) {
+      return c.json({ error: "Specify exactly one of --seat, --rig, --queue or --qitem." }, 400);
+    }
+    const role = params.role?.trim();
+    const pod = params.pod?.trim();
+    if (role === "" || pod === "" || (kind !== "rig" && (role || pod))) {
+      return c.json({ error: "Use nonempty --role and --pod filters with --rig only." }, 400);
+    }
+    const scope = { kind, target: params[kind].trim(), role, pod };
 
     const sinceIso = normalizeInstant(since);
     const untilIso = normalizeInstant(until);

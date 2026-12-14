@@ -140,16 +140,21 @@ export function usageCommand(depsOverride?: StatusDeps): Command {
     .description("report sampled token growth against a user-supplied allowance")
     .option("--seat <session>", "one seat session")
     .option("--rig <name-or-id>", "one rig's current members")
+    .option("--role <role>", "filter --rig by current declared role")
+    .option("--pod <namespace>", "filter --rig by current pod namespace")
+    .option("--queue <session>", "estimate usage during this queue's active work")
+    .option("--qitem <id>", "estimate usage while this task was the only active item")
     .requiredOption("--since <iso>", "inclusive period start (ISO timestamp with time zone)")
     .requiredOption("--until <iso>", "exclusive period end (ISO timestamp with time zone)")
     .requiredOption("--tokens <count>", "positive integer token allowance")
     .option("--json", "machine-readable (verbatim route payload)")
-    .action(async (opts: { seat?: string; rig?: string; since: string; until: string; tokens: string; json?: boolean }) => {
+    .action(async (opts: { seat?: string; rig?: string; role?: string; pod?: string; queue?: string; qitem?: string; since: string; until: string; tokens: string; json?: boolean }) => {
       const client = await getClient(getDeps());
       if (!client) return;
       const params = new URLSearchParams({ since: opts.since, until: opts.until, tokens: opts.tokens });
-      if (opts.seat !== undefined) params.set("seat", opts.seat);
-      if (opts.rig !== undefined) params.set("rig", opts.rig);
+      for (const key of ["seat", "rig", "role", "pod", "queue", "qitem"] as const) {
+        if (opts[key] !== undefined) params.set(key, opts[key]);
+      }
       const res = await client.get<UsageBudgetPayload>(`/api/telemetry/usage/budget?${params}`);
       if (handleHttpError(res, "usage budget", opts.json)) return;
       console.log(opts.json ? JSON.stringify(res.data, null, 2) : renderUsageBudget(res.data));

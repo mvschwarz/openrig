@@ -1022,7 +1022,7 @@ See [Token budget reports](../reference/usage-budget.md) for sampling and foreca
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig usage` | — | — |
-| `rig usage budget` | — | `--seat <session>` or `--rig <name-or-id>`<br>`--since <iso>`<br>`--until <iso>`<br>`--tokens <count>`<br>`--json` |
+| `rig usage budget` | — | `--seat <session>`, `--rig <name-or-id> [--pod <namespace>] [--role <role>]`, `--queue <session>` or `--qitem <id>`<br>`--since <iso>`<br>`--until <iso>`<br>`--tokens <count>`<br>`--json` |
 | `rig usage top` | — | `--window <duration>`<br>`--top <n>`<br>`--json` |
 | `rig usage cost` | — | `--seat <session>`<br>`--json` |
 | `rig usage series` | — | `--seat <session>`<br>`--lane <lane>`<br>`--since <iso>`<br>`--until <iso>`<br>`--limit <n>`<br>`--json` |
