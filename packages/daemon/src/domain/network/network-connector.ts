@@ -47,6 +47,8 @@ const SETTING_UP = "The network is still finishing setup for this agent. Try aga
 const INBOUND_CHECK_MS = 10_000;
 const INBOUND_CHECK_TIMEOUT_MS = 8_000;
 const INBOUND_CHECK_LIMIT = 5;
+/** How many signalled hub ids a binding's looks remember, newest kept: ten looks' worth. */
+const INBOUND_SEEN_LIMIT = 50;
 
 /** The local item for a hub item, by what it is. A retry, a restart or a new binding for the same seat, hub and
  *  participant lands on the same item. */
@@ -87,9 +89,11 @@ export interface NetworkPassResult {
 export type NetworkInboundCheck = { pending: string[] } | { error: HubError["kind"] | "credential" | "http_not_allowed" | "ended" };
 
 /** A read-only look for new work: the first waiting hub items the hub lists for this binding's participant, read through
- *  one connection bounded by its own deadline and the caller's signal. It claims, creates and records nothing; the
- *  binding's ordinary pass takes the work. An answer that arrives after a stop, an unbind or a credential change reads
- *  `ended`; one that arrives after the look's own deadline reads `unavailable`, as a timed-out look does. */
+ *  one connection bounded by its own deadline and the caller's signal. It claims and creates nothing and records nothing
+ *  here; the binding's ordinary pass takes the work. An OpenRig daemon hub counts the participant's own inbox read as its
+ *  inbox check-in, for this look as for a pass's read, and the look is a real read of that inbox. An answer that arrives
+ *  after a stop, an unbind or a credential change reads `ended`; one that arrives after the look's own deadline reads
+ *  `unavailable`, as a timed-out look does. */
 export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: NetworkBinding,
   opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<NetworkInboundCheck> {
   const current = () => {
@@ -100,8 +104,10 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
   if (binding.unencrypted && !binding.allowHttp) return { error: "http_not_allowed" };
   let token: string;
   try { token = readNetworkCredential(deps.home, binding.id, binding.credentialRevision); } catch { return { error: "credential" }; }
+  const timeoutMs = opts.timeoutMs ?? INBOUND_CHECK_TIMEOUT_MS;
+  const startedAt = performance.now();
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), opts.timeoutMs ?? INBOUND_CHECK_TIMEOUT_MS);
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
   timer.unref?.();
   const onStop = () => deadline.abort();
   opts.signal?.addEventListener("abort", onStop, { once: true });
@@ -111,7 +117,8 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     const items = await hub.listOwned("pending", INBOUND_CHECK_LIMIT);
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
-    if (deadline.signal.aborted) return { error: "unavailable" };
+    // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
+    if (deadline.signal.aborted || performance.now() - startedAt >= timeoutMs) return { error: "unavailable" };
     return { pending: items.filter((item) => item.destinationSession === binding.hubSeat).map((item) => item.qitemId) };
   } catch (error) {
     if (opts.signal?.aborted || !current()) return { error: "ended" };
@@ -399,8 +406,9 @@ function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
   return current.state === "handed-off" ? null : current;
 }
 
-/** The bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the item
- *  it was handed on from, up the same chain `finalItem` follows down. Only a final state is a result; a handoff isn't. */
+/** The active bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the
+ *  item it was handed on from, up the same chain `finalItem` follows down. Only a final state is a result; a handoff isn't.
+ *  A binding that has ended keeps its receipts, but no pass runs for it, so its close makes nothing due. */
 export function networkBindingsReadyAfter(db: Database.Database, qitemId: string): string[] {
   const item = db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string } | undefined;
   if (!item || !FINAL.has(item.state)) return [];
@@ -409,7 +417,9 @@ export function networkBindingsReadyAfter(db: Database.Database, qitemId: string
       UNION ALL
       SELECT q.handed_off_from, up.hop + 1 FROM up JOIN queue_items q ON q.qitem_id = up.id
         WHERE q.handed_off_from IS NOT NULL AND up.hop < ${FINAL_ITEM_HOPS})
-    SELECT DISTINCT r.binding_id FROM network_receipts r JOIN up ON r.local_qitem_id = up.id WHERE r.settled_at IS NULL`)
+    SELECT DISTINCT r.binding_id FROM network_receipts r JOIN up ON r.local_qitem_id = up.id
+      JOIN network_bindings b ON b.id = r.binding_id
+      WHERE r.settled_at IS NULL AND b.state = 'active'`)
     .all(qitemId) as Array<{ binding_id: string }>).map((row) => row.binding_id);
 }
 
@@ -609,8 +619,8 @@ export class NetworkConnectorService {
   private activeBindings: NetworkBinding[] = [];
   private passing: string | null = null;
   /** Per receiving binding, its look for new work between passes: when the next is due, the one in flight (at most one) and
-   *  the credential revision it was asked with, and the waiting hub items already signalled, so an item a pass couldn't
-   *  take doesn't make it due again and again. */
+   *  the credential revision it was asked with, and a bounded history of the waiting hub items already signalled, so an
+   *  item a pass couldn't take doesn't make it due again and again. */
   private readonly inbound = new Map<string, { nextAt: number; failures: number; seen: Set<string>;
     check: Promise<void> | null; abort: AbortController | null; revision: number }>();
   private inboundTimer: ReturnType<typeof setTimeout> | null = null;
@@ -727,8 +737,12 @@ export class NetworkConnectorService {
       return;
     }
     look.failures = 0;
+    // A look sees only the first page, so an item missing from it may still be waiting behind newer ones. Signalled ids are
+    // remembered across pages, those seen again moved to the newest end, and the oldest dropped past the limit: one that
+    // comes back to the page isn't taken for new, and a new id still is.
     const fresh = found.pending.filter((qitemId) => !look.seen.has(qitemId));
-    look.seen = new Set(found.pending);
+    for (const qitemId of found.pending) { look.seen.delete(qitemId); look.seen.add(qitemId); }
+    for (const oldest of look.seen) { if (look.seen.size <= INBOUND_SEEN_LIMIT) break; look.seen.delete(oldest); }
     if (fresh.length) this.workWaiting([id]);
   }
 
@@ -782,6 +796,7 @@ export class NetworkConnectorService {
       this.hasBindings = active.length > 0;
       this.activeBindings = active;
       for (const id of [...this.due.keys()]) if (!active.some((b) => b.id === id)) this.due.delete(id);
+      for (const id of [...this.readySignals.keys()]) if (!active.some((b) => b.id === id)) this.readySignals.delete(id);
       for (const binding of active) {
         if (this.stopped) break;
         const due = this.due.get(binding.id);

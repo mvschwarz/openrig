@@ -473,6 +473,34 @@ describe("network connector", () => {
       expect(hub.closes).toBe(2);
     });
 
+    it("a close on an ended binding's unsent receipt starts no round, and that binding's signal count isn't kept", async () => {
+      // The binding that ends took the work; another binding stays active, so the connector still reads queue changes.
+      const ended = bind();
+      hub.add("hub-ready-7");
+      const s = started();
+      const local = await taken("hub-ready-7");
+      const rigs = new RigRepository(db);
+      const node2 = rigs.addNode(rigs.createRig("lab2").id, "impl", { runtime: "claude-code" });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s2', ?, 'dev-impl@lab2', 'running')").run(node2.id);
+      bindings.create({ session: "dev-impl@lab2", hubUrl: "https://hub.example/mcp", hubSeat: "sam@team", token: "tok-2" });
+      bindings.disconnect(ended.id);
+      // A round reads the active list again: only the other binding, and the ended one's schedule is dropped.
+      await s.round();
+      const signals = (s as unknown as { readySignals: Map<string, number> }).readySignals;
+      signals.set(ended.id, 1);
+      await s.round();
+      expect(signals.has(ended.id)).toBe(false);
+      const rounds = vi.spyOn(bindings, "active");
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "After the end." });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(rounds).not.toHaveBeenCalled();
+      expect(signals.has(ended.id)).toBe(false);
+      // The local work and its receipt stay; nothing goes to the hub through the ended binding.
+      expect(repo.getById(local.qitemId)).toMatchObject({ state: "done" });
+      expect(db.prepare("SELECT settled_at FROM network_receipts WHERE hub_qitem_id = 'hub-ready-7'").get()).toEqual({ settled_at: null });
+      expect(hub.items.get("hub-ready-7")!.state).toBe("in-progress");
+    });
+
     it("a close while the connector is stopped goes with its first round after a restart; a lost close answer is retried on the same receipt, once", async () => {
       bind();
       hub.add("hub-ready-5");
@@ -602,6 +630,28 @@ describe("network connector", () => {
       await vi.waitFor(() => expect(counts.passes).toBe(3), PROMPT);
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(counts.passes).toBe(3);
+    });
+
+    it("an item signalled before isn't taken for new when it comes back to the page after newer ones hid it", async () => {
+      // The look's page as the hub would order it, newest first: A alone, then five newer items that push A off the page,
+      // then A again once those are gone. None is on the hub, so no pass takes anything.
+      bind();
+      const pages = [["hub-old-a"], ["hub-new-1", "hub-new-2", "hub-new-3", "hub-new-4", "hub-new-5"], ["hub-old-a"]];
+      let looks = 0;
+      const item = (qitemId: string): HubItem => ({ qitemId, sourceSession: "assistant@team", destinationSession: PARTICIPANT, state: "pending",
+        body: "Waiting.", summary: "Waiting.", resolution: null, closureReason: null } as HubItem);
+      const s = started({ connect: async (url, token, signal) => {
+        const session = await hub.connect(url, token, signal);
+        return { ...session, listOwned: async (state, limit) => {
+          if (state === "pending" && limit === LOOK_LIMIT) return pages[Math.min(looks++, pages.length - 1)]!.map(item);
+          return session.listOwned(state, limit);
+        } };
+      } });
+      const signals = vi.spyOn(s, "workWaiting");
+      await firstPass(s);
+      await vi.waitFor(() => expect(looks).toBeGreaterThanOrEqual(5), { timeout: 4_000, interval: 20 });
+      // One signal for A, one for the newer five; A's return to the page isn't a third.
+      expect(signals).toHaveBeenCalledTimes(2);
     });
 
     it("a failing binding gets no looks while it backs off, and another binding's work is still found", async () => {
@@ -739,6 +789,23 @@ describe("network connector", () => {
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 50 })).toEqual({ error: "unavailable" });
       // Within its deadline the same look finds the item.
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-late"] });
+    });
+
+    it("an answer read after the look's deadline but before its timer has run isn't used either", async () => {
+      const b = bind();
+      hub.add("hub-look-busy");
+      // A busy process: the answer is read by 80 ms of synchronous work, so the 50 ms deadline's timer can't have run yet.
+      const connect: HubConnect = async (url, token, signal) => {
+        const session = await hub.connect(url, token, signal);
+        return { ...session, listOwned: async (state, limit) => {
+          const until = performance.now() + 80;
+          while (performance.now() < until) { /* the event loop is held */ }
+          return session.listOwned(state, limit);
+        } };
+      };
+      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 50 })).toEqual({ error: "unavailable" });
+      // The same busy read inside a longer deadline is used.
+      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-busy"] });
     });
 
     it("counts one look's actual MCP HTTP requests against a real Streamable HTTP hub", async () => {
