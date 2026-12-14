@@ -17,6 +17,7 @@ import {
   PHASE_C_POLICIES,
   WatchdogJobsError,
   WatchdogJobsRepository,
+  sameSpecApartFromRecipient,
 } from "../src/domain/watchdog-jobs-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
@@ -774,5 +775,24 @@ describe("WatchdogJobsRepository — duplicate auto-registration rows (#3437)", 
     const warnings: string[] = [];
     expect(repo.ensureAutoRegistrationResolvingDuplicates(job("daemon@kernel"), (m) => warnings.push(m)).jobId).toBe(first.jobId);
     expect(warnings).toEqual([]);
+  });
+});
+
+// The maintainer, on the #4420 follow-up: a canonical comparison, so key order alone doesn't make otherwise equal
+// schedules differ; it reads the stored YAML and writes nothing back.
+describe("sameSpecApartFromRecipient", () => {
+  const spec = "target:\n  session: a@rig\nmessage: check CI\ncontext:\n  steps: !!set { build, test }\n  tries: 3\n";
+  it.each([
+    { name: "the same spec", other: spec, same: true },
+    { name: "only the recipient changed", other: spec.replace("a@rig", "b@rig"), same: true },
+    { name: "a target name in place of a target mapping", other: spec.replace("target:\n  session: a@rig\n", "target: b@rig\n"), same: true },
+    { name: "the same keys in another order", other: "context:\n  tries: 3\n  steps: !!set { build, test }\nmessage: check CI\ntarget:\n  session: b@rig\n", same: true },
+    { name: "another message", other: spec.replace("check CI", "check the release"), same: false },
+    { name: "a set with other members", other: spec.replace("{ build, test }", "{ build, lint }"), same: false },
+    { name: "a number written as a string", other: spec.replace("tries: 3", "tries: \"3\""), same: false },
+    { name: "another target fact beside the session", other: spec.replace("  session: a@rig\n", "  session: a@rig\n  pane: \"%2\"\n"), same: false },
+  ])("compares two specs apart from the recipient: $name", ({ other, same }) => {
+    expect(sameSpecApartFromRecipient(spec, other)).toBe(same);
+    expect(sameSpecApartFromRecipient(other, spec)).toBe(same);
   });
 });
