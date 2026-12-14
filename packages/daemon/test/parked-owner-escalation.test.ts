@@ -4,7 +4,7 @@ import * as humanSelection from "../src/domain/workflow-human-destination.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry, resolveCurrentSessionAddress } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { QueueRepository } from "../src/domain/queue-repository.js";
+import { QueueRepository, hasLinkedSuccessor } from "../src/domain/queue-repository.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { escalateUnclaimedReminder } from "../src/domain/parked-owner-escalation.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
@@ -190,10 +190,48 @@ describe("who hears that a delivered reminder's row is still unclaimed", () => {
     return { ...f, sources, notice, episodeKey, sweep };
   }
 
+
+  it.each(["pending", "retired"] as const)(
+    "a %s notice is not successor work for a source closed onto its recipient", async noticeState => {
+      const f = await representedWork();
+      try {
+        const source = f.sources[0]!;
+        f.queue.update({ qitemId: source.qitemId, actorSession: seat, state: "done",
+          closureReason: "handed_off_to", closureTarget: asker });
+        if (noticeState === "retired") {
+          f.queue.update({ qitemId: f.sources[1]!.qitemId, actorSession: seat, state: "done", closureReason: "no-follow-on" });
+        }
+        const result = await f.sweep();
+        expect(result.findings).toContainEqual(expect.objectContaining({
+          kind: "dangling-closure", qitemId: source.qitemId, action: "created",
+        }));
+        expect(f.queue.getById(f.notice.qitemId)?.state).toBe(noticeState === "retired" ? "done" : "pending");
+        expect(hasLinkedSuccessor(f.db, source.qitemId, asker)).toBe(false);
+      } finally { f.db.close(); }
+    });
+
+  it.each(["in-progress", "blocked"] as const)("retires a %s notice after all its sources end", async state => {
+    const f = await representedWork();
+    try {
+      f.queue.claim({ qitemId: f.notice.qitemId, destinationSession: asker });
+      if (state === "blocked") f.queue.update({ qitemId: f.notice.qitemId, actorSession: asker,
+        state: "blocked", blockedOn: f.sources[0]!.qitemId });
+      // End the source facts without a dependency wake changing the notice before the sweep reads it.
+      for (const row of f.sources) f.db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id=?").run(row.qitemId);
+      expect(f.queue.getById(f.notice.qitemId)?.state).toBe(state);
+      await f.sweep();
+      expect(f.queue.getById(f.notice.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      expect(f.queue.transitionLog.listForQitem(f.notice.qitemId).at(-1)).toMatchObject({
+        actorSession: "watchdog@system", transitionNote: expect.stringContaining(f.episodeKey),
+      });
+    } finally { f.db.close(); }
+  });
+
   it("records the reminder sources and episode without reading its prose", async () => {
     const f = await representedWork();
     try {
-      expect(f.notice.chainOfRecord).toEqual(f.sources.map(row => row.qitemId));
+      expect(f.notice.chainOfRecord ?? null).toBeNull();
+      expect(f.notice.tags).toEqual(expect.arrayContaining(f.sources.map(row => `parked-owner-source:${row.qitemId}`)));
       expect(f.notice.tags).toContain(`parked-owner-episode:${f.episodeKey}`);
     } finally { f.db.close(); }
   });
@@ -203,7 +241,7 @@ describe("who hears that a delivered reminder's row is still unclaimed", () => {
       const f = await representedWork();
       try {
         for (const row of f.sources) f.db.prepare("UPDATE queue_items SET state=? WHERE qitem_id=?").run(state, row.qitemId);
-        // Prose can be edited or scrubbed without losing the producer-owned lineage.
+        // Prose can be edited or scrubbed without losing the recorded source ids.
         f.db.prepare("UPDATE queue_items SET body=? WHERE qitem_id=?").run("Information removed", f.notice.qitemId);
         await f.sweep();
         expect(f.queue.getById(f.notice.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
@@ -220,10 +258,12 @@ describe("who hears that a delivered reminder's row is still unclaimed", () => {
       const f = await representedWork();
       try {
         for (const row of f.sources) f.db.prepare("UPDATE queue_items SET state=? WHERE qitem_id=?").run("done", row.qitemId);
-        if (condition === "legacy") f.db.prepare("UPDATE queue_items SET chain_of_record=NULL WHERE qitem_id=?").run(f.notice.qitemId);
-        else if (condition === "missing") f.db.prepare("UPDATE queue_items SET chain_of_record=? WHERE qitem_id=?")
-          .run(JSON.stringify([f.sources[0]!.qitemId, "missing-source@remote"]), f.notice.qitemId);
-        else if (condition === "unreadable") f.db.prepare("UPDATE queue_items SET chain_of_record=? WHERE qitem_id=?")
+        const tags = f.notice.tags!.filter(tag => !tag.startsWith("parked-owner-source:"));
+        if (condition === "legacy") f.db.prepare("UPDATE queue_items SET tags=?, chain_of_record=? WHERE qitem_id=?")
+          .run(JSON.stringify(tags), JSON.stringify(f.sources.map(row => row.qitemId)), f.notice.qitemId);
+        else if (condition === "missing") f.db.prepare("UPDATE queue_items SET tags=? WHERE qitem_id=?")
+          .run(JSON.stringify([...tags, `parked-owner-source:${f.sources[0]!.qitemId}`, "parked-owner-source:missing-source@remote"]), f.notice.qitemId);
+        else if (condition === "unreadable") f.db.prepare("UPDATE queue_items SET tags=? WHERE qitem_id=?")
           .run("not-json", f.notice.qitemId);
         else f.db.prepare("UPDATE queue_items SET state=? WHERE qitem_id=?").run(condition, f.sources[1]!.qitemId);
         await f.sweep();

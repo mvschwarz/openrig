@@ -11,6 +11,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 
 export const PARKED_UNCLAIMED_TAG = "parked-owner-escalation";
 const EPISODE_TAG = "parked-owner-episode:";
+const SOURCE_TAG = "parked-owner-source:";
 
 /** Who hears that a delivered reminder's row is still unclaimed: the row's creator when that is a local seat, else the
  *  parked seat's escalation owner, else the default receiver, else the registered person. Skip known terminal seats and the parked seat itself,
@@ -47,8 +48,7 @@ export async function escalateUnclaimedReminder(db: Database.Database, queue: Qu
     const one = ids.length === 1;
     await queue.create({
       qitemId, sourceSession: input.seat, destinationSession: recipient, wakeTrigger: "openrig",
-      tags: [PARKED_UNCLAIMED_TAG, `${EPISODE_TAG}${input.episodeKey}`],
-      chainOfRecord: ids,
+      tags: [PARKED_UNCLAIMED_TAG, `${EPISODE_TAG}${input.episodeKey}`, ...ids.map(id => `${SOURCE_TAG}${id}`)],
       summary: `${input.seat} was reminded of ${rows} at ${input.deliveredAt}; ${one ? "it is" : "they are"} still unclaimed`,
       body: `${rows} ${one ? "was" : "were"} named in a parked-owner reminder delivered to ${input.seat} at ${input.deliveredAt}, and ${one ? "is" : "are"} still pending and unclaimed. ${input.nextReminderAt
         ? `The seat reads idle, and its minimum reminder interval holds its next reminder until ${input.nextReminderAt}.`
@@ -58,17 +58,16 @@ export async function escalateUnclaimedReminder(db: Database.Database, queue: Qu
   return [...byRecipient.keys()];
 }
 
-/** Only the producer's original informational row has this id and complete source lineage.
- * A handoff's new row is independent work; missing/legacy lineage needs an owner's disposition. */
+/** Only the producer's original informational row has this id and recorded sources.
+ * Source tags are notice metadata, not successor lineage. A handoff's new row is independent work. */
 export function retireUnclaimedReminder(queue: QueueRepository, qitemId: string): void {
   if (!qitemId.startsWith("qitem-parked-unclaimed-")) return;
   const notice = queue.getById(qitemId, { waiting: false });
   if (!notice || !["pending", "in-progress", "blocked"].includes(notice.state)
     || !notice.tags?.includes(PARKED_UNCLAIMED_TAG)) return;
   const episode = notice.tags.find(tag => tag.startsWith(EPISODE_TAG))?.slice(EPISODE_TAG.length);
-  const sources = notice.chainOfRecord;
-  if (!episode || !Array.isArray(sources) || sources.length === 0
-    || sources.some(id => typeof id !== "string" || !id.trim() || id === qitemId)) return;
+  const sources = notice.tags.filter(tag => tag.startsWith(SOURCE_TAG)).map(tag => tag.slice(SOURCE_TAG.length));
+  if (!episode || sources.length === 0 || sources.some(id => !id.trim() || id === qitemId)) return;
   // These reads and the repository closure are synchronous: no other task runs between them.
   if (!sources.every(id => {
     const source = queue.getById(id, { waiting: false });
