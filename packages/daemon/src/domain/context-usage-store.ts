@@ -101,6 +101,16 @@ interface CodexTokenCountEvent {
   };
 }
 
+/** How long one unqualified Codex state database search list is reused: within a single 30-second poll, not across polls. */
+const CODEX_STATE_PATHS_TTL_MS = 5_000;
+
+interface CodexStateReader {
+  dev: number;
+  ino: number;
+  db: Database.Database;
+  select: Database.Statement;
+}
+
 export class ContextUsageStore {
   readonly db: Database.Database;
   private stateDir: string;
@@ -109,6 +119,12 @@ export class ContextUsageStore {
 
   private readonly runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
+  /** Readonly connections to Codex state databases, kept across reads. The context monitor looks up every Codex
+   *  seat's thread on every poll; opening a database costs far more than the lookup, and a readonly open of a WAL
+   *  database no other process holds rebuilds its index. A connection is reused only while its path names the same file. */
+  private readonly codexStateReaders = new Map<string, CodexStateReader>();
+  /** The unqualified Codex state database search list, reused within one poll's run of seats. */
+  private codexStatePathsCache: { at: number; paths: string[] } | null = null;
   constructor(db: Database.Database, opts: ContextUsageStoreOpts) {
     this.db = db;
     this.runnerObservations = opts.runnerObservations;
@@ -604,23 +620,64 @@ export class ContextUsageStore {
   private readCodexThread(threadId: string, codexHome?: string): CodexThreadRow | null {
     // A qualified seat read is confined to the same home as its PID/start-time evidence.
     // Unqualified telemetry readers keep their existing multi-home discovery.
-    const paths = codexHome ? resolveCodexDbPaths("", "state", undefined, codexHome) : this.resolveCodexStateDbPaths();
+    if (codexHome) return this.findCodexThread(threadId, resolveCodexDbPaths("", "state", undefined, codexHome));
+    const cached = this.codexStatePathsCache;
+    const fresh = !cached || Date.now() - cached.at >= CODEX_STATE_PATHS_TTL_MS || Date.now() < cached.at;
+    const paths = fresh ? this.resolveCodexStateDbPaths() : cached.paths;
+    if (fresh) this.codexStatePathsCache = { at: Date.now(), paths };
+    const row = this.findCodexThread(threadId, paths);
+    if (row || fresh) return row;
+    // A home declared since the list was made may hold the thread: search afresh before answering none.
+    const current = this.resolveCodexStateDbPaths();
+    this.codexStatePathsCache = { at: Date.now(), paths: current };
+    return this.findCodexThread(threadId, current.filter(path => !paths.includes(path)));
+  }
+
+  private findCodexThread(threadId: string, paths: string[]): CodexThreadRow | null {
     for (const dbPath of paths) {
+      const reader = this.codexStateReader(dbPath);
+      if (!reader) continue;
       try {
-        const codexDb = new Database(dbPath, { readonly: true });
-        try {
-          const row = codexDb.prepare(
-            "SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1",
-          ).get(threadId) as CodexThreadRow | undefined;
-          if (row?.rollout_path) return row;
-        } finally {
-          codexDb.close();
-        }
+        const row = reader.select.get(threadId) as CodexThreadRow | undefined;
+        if (row?.rollout_path) return row;
       } catch {
-        continue;
+        this.dropCodexStateReader(dbPath);
       }
     }
     return null;
+  }
+
+  private codexStateReader(dbPath: string): CodexStateReader | null {
+    let file: { dev: number; ino: number };
+    try {
+      file = statSync(dbPath);
+    } catch {
+      this.dropCodexStateReader(dbPath);
+      return null;
+    }
+    const kept = this.codexStateReaders.get(dbPath);
+    if (kept && kept.dev === file.dev && kept.ino === file.ino) return kept;
+    this.dropCodexStateReader(dbPath);
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const reader = { dev: file.dev, ino: file.ino, db, select: db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1") };
+        this.codexStateReaders.set(dbPath, reader);
+        return reader;
+      } catch {
+        db.close();
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  private dropCodexStateReader(dbPath: string): void {
+    const kept = this.codexStateReaders.get(dbPath);
+    if (!kept) return;
+    this.codexStateReaders.delete(dbPath);
+    try { kept.db.close(); } catch { /* Already closed. */ }
   }
 
   private resolveCodexStateDbPaths(): string[] {
