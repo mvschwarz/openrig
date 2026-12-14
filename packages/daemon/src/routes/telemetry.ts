@@ -8,6 +8,7 @@ import { queryUsageSeries, computeTopBurn, computeCostView } from "../domain/usa
 import { readTelemetryPage, TelemetryInputError, type TelemetrySource, type TelemetryStream } from "../domain/finite-telemetry.js";
 import { timeBoundAdvisory } from "../domain/time-bound-advisory.js";
 import { SQL_LIMIT_BOUND } from "./query-limit.js";
+import { usageBudgetRoutes } from "./usage-budget.js";
 
 export interface TelemetryRouteDeps {
   db: () => Database;
@@ -19,6 +20,7 @@ export interface TelemetryRouteDeps {
 export function telemetryRoutes(deps: TelemetryRouteDeps): Hono {
   const app = new Hono();
   const now = deps.nowIso ?? (() => new Date().toISOString());
+  app.route("/", usageBudgetRoutes(deps.db));
 
   for (const [path, stream] of [["/v1/events", "events"], ["/v1/queue-transitions", "queue-transitions"], ["/v1/nodes/:nodeId/tenures", "tenures"]] as const) {
     app.get(path, (c) => {

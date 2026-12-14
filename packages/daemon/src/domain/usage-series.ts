@@ -19,6 +19,7 @@ import { openRouterChargeTarget } from "./openrouter-charge.js";
 import { sameReset } from "./provider/usage-windows.js";
 
 export interface UsageSeriesQuery {
+  nodeId?: string;
   seatSession?: string;
   lane?: "context" | "provider_window";
   sinceIso?: string;
@@ -71,9 +72,10 @@ export function queryUsageSeries(db: Database, q: UsageSeriesQuery): UsageSeries
 }
 
 /** Complete internal projections must not inherit the public raw-row page cap. */
-function readUsageSeries(db: Database, q: UsageSeriesQuery, complete: boolean): UsageSeriesRow[] {
+export function readUsageSeries(db: Database, q: UsageSeriesQuery, complete: boolean): UsageSeriesRow[] {
   const where: string[] = [];
   const params: unknown[] = [];
+  if (q.nodeId) { where.push("usage_samples.node_id = ?"); params.push(q.nodeId); }
   if (q.seatSession) { where.push("seat_session = ?"); params.push(q.seatSession); }
   if (q.lane) { where.push("lane = ?"); params.push(q.lane); }
   if (q.sinceIso) { where.push("captured_at >= ?"); params.push(capturedAtBound(q.sinceIso)); }
