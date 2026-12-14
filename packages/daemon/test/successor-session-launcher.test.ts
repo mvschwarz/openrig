@@ -265,6 +265,25 @@ describe("SuccessorSessionLauncher", () => {
     expect(createSession.mock.calls[0]![2]).toMatchObject({ OPENRIG_PERMISSION_POLICY: "builtin:locked" });
   });
 
+  it("a handover carries the member's logical ID forward too - the scoped tmux launch clears env, so it cannot rely on inheriting it", async () => {
+    const res = await launcher().createSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", logicalId: "dev1-impl" },
+      departingSessionName: "dev-impl@rig",
+    });
+    expect(res.ok).toBe(true);
+    expect(respawnPane.mock.calls[0]![2].env).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
+  });
+
+  it("a staged runtime-switch successor's env carries the member's logical ID too", async () => {
+    const res = await launcher().stageSuccessor({
+      node: { id: "node-1", runtime: "codex", cwd: "/w", logicalId: "dev1-impl" },
+      canonicalSession: "dev-impl@rig", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
+      onPaneCreated: () => {}, staged: { prepare: async () => [] },
+    });
+    expect(res.ok).toBe(true);
+    expect(createSession.mock.calls[0]![2]).toMatchObject({ OPENRIG_AGENT_LOGICAL_ID: "dev1-impl" });
+  });
+
   it("MONEY PROOF (0.5.2-07): the successor's launch binding carries the SPEC-pinned model, not the runtime default", async () => {
     // Boot cheap → hand over → the successor LAUNCH must carry the spec's model. The adapter emits
     // -m/--model from binding.model (51-07 A1); this pins that the handover FEEDS it the spec model.
