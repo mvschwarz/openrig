@@ -142,17 +142,26 @@ export class SftpClient {
     return packet.text();
   }
   async readdir(file: string): Promise<string[]> {
-    const handle = (await this.request(11, str(file), 102)).bytes(), names: string[] = [];
+    return (await this.readDirectory(file)).map(entry => entry.name);
+  }
+  async readDirectory(file: string): Promise<Array<{ name: string; mode?: number }>> {
+    const handle = (await this.request(11, str(file), 102)).bytes();
+    const entries: Array<{ name: string; mode?: number }> = [];
     try {
       for (;;) {
         let packet: Packet;
         try { packet = await this.request(12, str(handle), 104); }
         catch (error) { if (error instanceof SftpStatusError && error.code === 1) break; throw error; }
         const count = packet.uint();
-        for (let i = 0; i < count; i++) { const name = packet.text(); packet.text(); packet.attrs(); if (name !== "." && name !== "..") names.push(name); }
+        for (let i = 0; i < count; i++) {
+          const name = packet.text();
+          packet.text();
+          const { mode } = packet.attrs();
+          if (name !== "." && name !== "..") entries.push({ name, mode });
+        }
       }
     } finally { await this.request(4, str(handle), 101); }
-    return names;
+    return entries;
   }
   async mkdir(file: string): Promise<void> { await this.request(14, Buffer.concat([str(file), u32(4), u32(0o700)]), 101); }
   async rmdir(file: string): Promise<void> { await this.request(15, str(file), 101); }
@@ -177,7 +186,7 @@ export class SftpClient {
       }
     } finally { await this.request(4, str(handle), 101); }
   }
-  async write(file: string, chunks: AsyncIterable<Buffer>, metadata?: SftpAttrs, modeMask: 0o200 | 0o7777 = 0o7777, onCreated?: () => void): Promise<void> {
+  async write(file: string, chunks: AsyncIterable<Buffer>, metadata?: SftpAttrs, modeMask: 0o200 | 0o7777 = 0o7777, onCreated?: () => void, originalOwner?: SftpAttrs): Promise<SftpAttrs | undefined> {
     const finalMetadata = metadata && modeTimeAttrs(metadata);
     // Restrict at OPEN, before yielding source bytes. Final source permissions
     // are installed only after the complete staged file has been written.
@@ -186,13 +195,26 @@ export class SftpClient {
       onCreated?.();
       let offset = 0;
       for await (const data of chunks) { await this.request(6, Buffer.concat([str(handle), u64(offset), str(data)]), 101); offset += data.length; }
+      if (originalOwner?.uid !== undefined && originalOwner.gid !== undefined) {
+        const staged = (await this.request(8, str(handle), 105)).attrs();
+        if (staged.uid !== originalOwner.uid || staged.gid !== originalOwner.gid) {
+          try {
+            await this.request(10, Buffer.concat([str(handle), u32(2), u32(originalOwner.uid), u32(originalOwner.gid)]), 101);
+          } catch (error) {
+            // An ordinary uploader may replace a file without permission to
+            // assign its old owner or group. Verify the effective IDs below.
+            if (!(error instanceof SftpStatusError) || ![3, 4, 8].includes(error.code)) throw error;
+          }
+        }
+      }
       if (finalMetadata) await this.request(10,Buffer.concat([str(handle),finalMetadata]),101);
-      if (finalMetadata) {
+      if (finalMetadata || originalOwner) {
         const verified = (await this.request(8,str(handle),105)).attrs();
         if (metadata && (metadata.mode !== undefined && (verified.mode === undefined || (verified.mode & modeMask) !== (metadata.mode & modeMask))
           || metadata.atime !== undefined && metadata.mtime !== undefined && (verified.atime !== metadata.atime || verified.mtime !== metadata.mtime))) {
           throw new Error("SFTP staged file mode or timestamps were not preserved");
         }
+        return verified;
       }
     } finally { await this.request(4, str(handle), 101); }
   }

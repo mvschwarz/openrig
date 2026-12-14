@@ -350,6 +350,7 @@ export interface FileCopyResult {
   bytesTransferred?: number;
   filesTransferred?: number;
   hint?: string;
+  warnings?: string[];
 }
 
 type SpawnFn = typeof nodeSpawn;

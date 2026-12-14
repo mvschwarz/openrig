@@ -104,6 +104,16 @@ describe("rig file copy — success + dry-run rendering", () => {
     expect(process.exitCode).toBe(0);
   });
 
+  it("reports successful SFTP ownership warnings in text and JSON", async () => {
+    const warning = "Destination ownership for /srv/a.md: GID 42 → 2.";
+    const result = async () => okResult({ transport: "sftp", warnings: [warning] });
+    await runCopy(["./a.md", "vps-a:/srv/a.md"], result);
+    expect(errs).toEqual([`Warning: ${warning}`]);
+    await runCopy(["--json", "./a.md", "vps-a:/srv/a.md"], result);
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({ ok: true, warnings: [warning] });
+    expect(process.exitCode).toBe(0);
+  });
+
   it("dry-run prints the planned transfer and moves nothing (native rsync --dry-run rides the plan)", async () => {
     const { runs } = await runCopy(
       ["--dry-run", "./a.md", "vps-a:/srv/a.md"],

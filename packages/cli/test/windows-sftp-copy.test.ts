@@ -4,12 +4,115 @@ import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { chmod, link, lstat, lutimes, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { runNativeSftpCopy } from "../src/lib/native-sftp-copy.js";
 import type { CopyPlan } from "../src/lib/file-transfer.js";
 import { planFileCopy } from "../src/lib/file-transfer.js";
 
 const server = process.env.OPENRIG_TEST_SFTP_SERVER ?? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "sftp-server.exe");
+const fixtureHost = { id: "fixture", target: "fixture", transport: "ssh" } as const;
+const windowsRemotePath = (file: string) => "/" + file.replaceAll("\\", "/");
+const wslServer = process.env.OPENRIG_TEST_WSL_SFTP_SERVER;
+const wslArgs = ["--distribution", process.env.OPENRIG_TEST_WSL_DISTRIBUTION ?? "Ubuntu-24.04",
+  "--user", process.env.OPENRIG_TEST_WSL_USER ?? "codexqa", "--exec"];
+const startWsl = () => spawn("wsl.exe", [...wslArgs, wslServer!], { stdio: "pipe", windowsHide: true });
+function wsl(command: string, ...args: string[]): string {
+  const result = spawnSync("wsl.exe", [...wslArgs, command, ...args], { encoding: "utf8", windowsHide: true });
+  if (result.status !== 0) throw new Error(result.stderr || String(result.error));
+  return result.stdout.trim();
+}
+
 describe.skipIf(process.platform !== "win32" || !existsSync(server))("native recursive SFTP copy", () => {
+  it.skipIf(!wslServer)("rejects overlap through a POSIX-style WSL mount", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-wsl-overlap-"));
+    const nested = path.join(root, "nested");
+    try {
+      await mkdir(nested);
+      await writeFile(path.join(nested, "witness"), "same mounted entry");
+      const mount = wsl("wslpath", "-a", root.replaceAll("\\", "/"));
+      expect(wsl("cat", mount + "/nested/witness")).toBe("same mounted entry");
+      const result = await runNativeSftpCopy({
+        src: { kind: "local", path: root + path.sep },
+        dst: { kind: "remote", path: mount + "/nested/output", host: fixtureHost },
+        dryRun: false,
+      }, startWsl);
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toMatch(/overlap on a shared filesystem/i);
+      expect(await readdir(nested)).toEqual(["witness"]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(!wslServer)("keeps actual POSIX modes on replacement and quick-check skips", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-wsl-posix-mode-"));
+    const source = path.join(root, "payload");
+    const remote = wsl("mktemp", "-d", "/tmp/openrig-sftp-mode-XXXXXXXX");
+    const run = (name: string) => runNativeSftpCopy({
+      src: { kind: "local", path: source },
+      dst: { kind: "remote", path: remote + "/" + name, host: fixtureHost },
+      dryRun: false,
+    }, startWsl);
+    const mode = (name: string) => wsl("stat", "-c", "%a", remote + "/" + name);
+    try {
+      await writeFile(source, "replacement bytes");
+      const fresh = await run("new");
+      expect(fresh.ok, fresh.stderr).toBe(true);
+      expect(mode("new")).toBe("600");
+
+      wsl("touch", remote + "/existing");
+      wsl("chmod", "640", remote + "/existing");
+      const replacement = await run("existing");
+      expect(replacement.ok, replacement.stderr).toBe(true);
+      expect(wsl("cat", remote + "/existing")).toBe("replacement bytes");
+      expect(mode("existing")).toBe("640");
+
+      wsl("chmod", "644", remote + "/existing");
+      const skipped = await run("existing");
+      expect(skipped.ok, skipped.stderr).toBe(true);
+      expect(skipped.filesTransferred).toBe(0);
+      expect(mode("existing")).toBe("644");
+    } finally {
+      wsl("rm", "-f", "--", remote + "/new", remote + "/existing");
+      wsl("rmdir", "--", remote);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["file", "directory", "directory contents"])("honors an upload directory suffix for a %s", async type => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-upload-directory-suffix-"));
+    const source = path.join(root, "source"), target = path.join(root, "target");
+    const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
+    try {
+      if (type === "file") await writeFile(source, "report bytes");
+      else {
+        await mkdir(source);
+        await writeFile(path.join(source, "report.txt"), "report bytes");
+      }
+      const sourceArg = type === "directory contents" ? source + path.sep : source;
+      const planned = planFileCopy(sourceArg, `fixture:${windowsRemotePath(target)}/`, {
+        dryRun: true, registryLoader: () => ({ ok: true, registry: { hosts: [fixtureHost] } }),
+      });
+      if (!planned.ok) throw new Error(planned.error);
+      const relative = type === "file" ? "source" : type === "directory" ? "source/report.txt" : "report.txt";
+      const preview = await runNativeSftpCopy(planned.plan, start);
+      expect(preview.ok, preview.stderr).toBe(true);
+      expect(preview.stdout).toContain(`>f ${windowsRemotePath(target)}/${relative}`);
+      expect(existsSync(target)).toBe(false);
+      const result = await runNativeSftpCopy({ ...planned.plan, dryRun: false }, start);
+      expect(result.ok, result.stderr).toBe(true);
+      expect(await readFile(path.join(target, relative), "utf8")).toBe("report bytes");
+
+      const file = path.join(root, "existing-file");
+      await writeFile(file, "original bytes");
+      for (const dryRun of [true, false]) {
+        const refused = await runNativeSftpCopy({
+          ...planned.plan, dryRun, dst: { ...planned.plan.dst, path: windowsRemotePath(file) + "/" },
+        }, start);
+        expect(refused.ok).toBe(false);
+        expect(refused.stderr).toContain("Destination must be a directory");
+        expect(await readFile(file, "utf8")).toBe("original bytes");
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
   it("downloads into a new directory when the local destination ends in a separator", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "sftp-trailing-destination-"));
     try {
@@ -84,7 +187,7 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
       const linuxSource = "/mnt/" + source[0]!.toLowerCase() + source.slice(2).replaceAll("\\", "/");
       const plan: CopyPlan = { src: { kind: "remote", path: linuxSource + "/", host: { id: "owned", target: "owned", transport: "ssh" } },
         dst: { kind: "local", path: destination }, dryRun: true };
-      const start = () => spawn("wsl.exe", ["--distribution", "Ubuntu-24.04", "--user", "codexqa", "--", process.env.OPENRIG_TEST_WSL_SFTP_SERVER!], { stdio: "pipe", windowsHide: true, windowsVerbatimArguments: true });
+      const start = startWsl;
       const preview = await runNativeSftpCopy(plan, start); expect(preview.ok, preview.stderr).toBe(true);
       expect(await readdir(destination)).toEqual([]);
       const copied = await runNativeSftpCopy({ ...plan, dryRun: false }, start); expect(copied.ok, copied.stderr).toBe(true);
@@ -202,17 +305,23 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
       expect(await readFile(path.join(destination,"K.txt"),"utf8")).toBe("Latin K");expect(await readFile(path.join(destination,"K.txt"),"utf8")).toBe("Kelvin sign");
     }finally{await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
   });
-  it("retains case-distinct names only in a confirmed case-sensitive destination", async context => {
+  for (const direction of ["upload", "download"]) it(`retains case-distinct names only in a case-sensitive destination (${direction})`, async context => {
     const root=await mkdtemp(path.join(os.tmpdir(),"sftp-case-distinct-"));
     const source=path.join(root,"source"),strict=path.join(root,"strict"),ordinary=path.join(root,"ordinary");
     try{
       for(const dir of [source,strict,ordinary])await mkdir(dir);
       for(const dir of [source,strict])if(spawnSync(path.join(process.env.SystemRoot!,"System32","fsutil.exe"),["file","setCaseSensitiveInfo",dir,"enable"],{windowsHide:true}).status!==0)context.skip();
       await writeFile(path.join(source,"Name.txt"),"upper");await writeFile(path.join(source,"name.txt"),"lower");
-      const plan=(dst:string,dryRun=false):CopyPlan=>({src:{kind:"remote",path:"/"+source.replaceAll("\\","/")+"/",host:{id:"fixture",target:"fixture",transport:"ssh"}},dst:{kind:"local",path:dst},dryRun});
+      for (const name of ["Name.txt", "name.txt"]) await utimes(path.join(source, name), 1700000000, 1700000000);
+      const upload = direction === "upload";
+      const plan = (dst: string, dryRun = false): CopyPlan => ({
+        src: upload ? { kind: "local", path: source + path.sep } : { kind: "remote", path: windowsRemotePath(source) + "/", host: fixtureHost },
+        dst: upload ? { kind: "remote", path: windowsRemotePath(dst), host: fixtureHost } : { kind: "local", path: dst },
+        dryRun,
+      });
       const start=()=>spawn(server,[],{stdio:"pipe",windowsHide:true});
       const refused=await runNativeSftpCopy(plan(ordinary),start);
-      expect(refused.ok).toBe(false);expect(refused.stderr).toContain("collide");expect(await readdir(ordinary)).toEqual([]);
+      expect(refused.ok).toBe(false);expect(refused.stderr).toMatch(/collid/);expect(await readdir(ordinary)).toEqual([]);
       const preview=await runNativeSftpCopy(plan(strict,true),start);
       expect(preview.ok,preview.stderr).toBe(true);expect(preview.filesTransferred).toBe(2);expect(await readdir(strict)).toEqual([]);
       for(const dst of [strict,path.join(strict,"new-directory")]){
@@ -344,12 +453,41 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
         dryRun: true, registryLoader: () => ({ ok: true, registry: { hosts: [{ id: "fixture", target: "fixture", transport: "ssh" }] } }),
       });
       if (!planned.ok) throw new Error(planned.error);
-      for (const dryRun of [true, false]) {
-        const result = await runNativeSftpCopy({ ...planned.plan, dryRun }, start);
-        expect(result.ok).toBe(false);
-        expect(result.stderr).toMatch(/overlap/i);
-        expect(await readdir(root)).toEqual([]);
-      }
+      const preview = await runNativeSftpCopy(planned.plan, start);
+      expect(preview.ok, preview.stderr).toBe(true);
+      expect(preview.warnings?.[0]).toMatch(/could not verify.*overlap/);
+      expect(await readdir(root)).toEqual([]);
+      const result = await runNativeSftpCopy({ ...planned.plan, dryRun: false }, start);
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toMatch(/overlap on a shared filesystem/i);
+      expect(await readdir(root)).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["upload", "download"])("keeps matching path spellings in disjoint endpoint namespaces (%s)", async direction => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sftp-disjoint-namespaces-"));
+    const clientRoot = path.join(root, "client"), serverRoot = path.join(root, "server");
+    try {
+      await mkdir(clientRoot);
+      await mkdir(serverRoot);
+      const upload = direction === "upload";
+      const source = upload ? clientRoot : serverRoot;
+      const destination = upload ? serverRoot : clientRoot;
+      await writeFile(path.join(source, "payload"), direction);
+      const remoteRoot = windowsRemotePath(clientRoot);
+      const proxy = fileURLToPath(new URL("./helpers/sftp-fault-proxy.cjs", import.meta.url));
+      const start = () => spawn(process.execPath, [proxy, JSON.stringify({
+        server, namespace: { from: remoteRoot, to: windowsRemotePath(serverRoot) },
+      })], { stdio: "pipe", windowsHide: true });
+      const result = await runNativeSftpCopy({
+        src: upload ? { kind: "local", path: clientRoot + path.sep } : { kind: "remote", path: remoteRoot + "/", host: fixtureHost },
+        dst: upload ? { kind: "remote", path: remoteRoot + "/output", host: fixtureHost } : { kind: "local", path: path.join(clientRoot, "output") },
+        dryRun: false,
+      }, start);
+      expect(result.ok, result.stderr).toBe(true);
+      expect(result.warnings?.[0]).toContain("Whether the endpoints share a filesystem is unknown");
+      expect(await readFile(path.join(destination, "output", "payload"), "utf8")).toBe(direction);
+      expect(await readdir(source)).toEqual(["payload"]);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

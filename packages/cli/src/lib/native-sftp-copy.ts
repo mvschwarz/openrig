@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { chmod, lstat, lutimes, stat, mkdir, open, readdir, readlink, realpath, rename, rmdir, symlink, unlink, utimes } from "node:fs/promises";
+import { chmod, lstat, lutimes, stat, mkdir, open, readdir, readlink, rename, rmdir, symlink, unlink, utimes } from "node:fs/promises";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -22,7 +22,7 @@ interface Endpoint {
   remove(file: string): Promise<void>;
   symlink(target: string, file: string, directory?: boolean): Promise<void>;
   read(file: string): AsyncIterable<Buffer>;
-  write(file: string, data: AsyncIterable<Buffer>, metadata?: SftpAttrs): Promise<void>;
+  write(file: string, data: AsyncIterable<Buffer>, metadata?: SftpAttrs, originalOwner?: SftpAttrs): Promise<SftpAttrs | void>;
   times(file: string, attrs: SftpAttrs): Promise<void>;
   linkTimes?(file: string, attrs: SftpAttrs): Promise<void>;
   rename(src: string, dst: string, replacing: boolean): Promise<void>;
@@ -81,6 +81,31 @@ const local: Endpoint = {
 const kind = (attrs: SftpAttrs | undefined) => (attrs?.mode ?? 0) & 0o170000;
 const windowsSftpAliasesName = (name: string) => /[. ]$/.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name);
 
+async function withDirectoryProbe<T>(side: Endpoint, parent: string, inspect: (name: string) => Promise<T>): Promise<T | undefined> {
+  const name = `.openrig-probe-${randomUUID()}`;
+  const dir = side.paths.join(parent, name);
+  try { await side.mkdir(dir); }
+  catch (error) {
+    if (error instanceof SftpStatusError ? [2, 3, 4, 8].includes(error.code)
+      : ["EACCES", "EPERM", "ENOENT", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined;
+    throw new Error(`Could not confirm creation of SFTP copy probe ${dir}: ${String(error)}`, { cause: error });
+  }
+  try { return await inspect(name); }
+  finally {
+    try { await side.rmdir(dir); }
+    catch (error) { throw new Error(`Could not remove SFTP copy probe ${dir}: ${String(error)}`, { cause: error }); }
+  }
+}
+
+function ownershipWarning(file: string, before: SftpAttrs, after: SftpAttrs): string | undefined {
+  const differences = (["uid", "gid"] as const).flatMap(key => {
+    const oldId = before[key], newId = after[key];
+    if (oldId !== undefined && oldId === newId) return [];
+    return [`${key.toUpperCase()} ${oldId ?? "unknown"} → ${newId ?? "unknown"}`];
+  });
+  if (differences.length) return `Destination ownership for ${file}: ${differences.join(", ")}.`;
+}
+
 export function buildSftpArgv(plan: CopyPlan): string[] {
   const remote = plan.src.kind === "remote" ? plan.src : plan.dst;
   if (!remote.host) throw new Error("SFTP requires one remote endpoint");
@@ -97,7 +122,7 @@ export function spawnSftpTransport(file: string, argv: string[]): ChildProcessWi
 export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) => ChildProcessWithoutNullStreams = argv => spawnSftpTransport("ssh", argv)): Promise<FileCopyResult> {
   const remotePlan = plan.src.kind === "remote" ? plan.src : plan.dst;
   const hasDrive = (file: string) => /^\/?[A-Za-z]:[\\/]/.test(file);
-  const windowsRemote = hasDrive(remotePlan.path);
+  const driveQualified = hasDrive(remotePlan.path);
   const hasAliasedComponent = remotePlan.path.split(/[\\/]/).some(name => name !== "." && name !== ".." && windowsSftpAliasesName(name));
   let client: SftpClient | undefined;
   let stderr = "", staged: string | undefined, filesTransferred = 0, bytesTransferred = 0;
@@ -108,8 +133,9 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
   let originalConfirmed = false;
   let originalMoveAttempted = false;
   const changes: string[] = [];
+  const warnings: string[] = [];
   try {
-    if (windowsRemote && hasAliasedComponent) {
+    if (driveQualified && hasAliasedComponent) {
       throw new Error(`Unqualified Windows SFTP path: ${JSON.stringify(remotePlan.path)}`);
     }
     const child = start(buildSftpArgv(plan));
@@ -120,9 +146,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     client = new SftpClient(child);
     await client.ready;
     let remotePathStyle: Promise<boolean> | undefined;
-    const usesWindowsPaths = () => remotePathStyle ??= windowsRemote
-      ? Promise.resolve(true)
-      : client!.realpath(".").then(hasDrive);
+    const usesWindowsPaths = () => remotePathStyle ??= client!.realpath(".").then(hasDrive);
     if (hasAliasedComponent && await usesWindowsPaths()) {
       throw new Error(`Unqualified Windows SFTP path: ${JSON.stringify(remotePlan.path)}`);
     }
@@ -130,14 +154,16 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
       paths: path.posix, stat: file => client!.lstat(file), names: file => client!.readdir(file),
       followsDirectory: async file => { const attrs=await client!.stat(file); return attrs ? kind(attrs) === 0o040000 : undefined; },
       link: file => client!.readlink(file), mkdir: file => client!.mkdir(file), rmdir: file => client!.rmdir(file), remove: file => client!.remove(file), symlink: (target, file) => client!.symlink(target, file),
-      read: file => client!.read(file), write: (file, data, metadata) => client!.write(file, data, metadata, windowsRemote ? 0o200 : 0o7777),
+      read: file => client!.read(file),
+      write: async (file, data, metadata, originalOwner) =>
+        client!.write(file, data, metadata, await usesWindowsPaths() ? 0o200 : 0o7777, undefined, originalOwner),
       times: async (file, attrs) => {
         if (kind(attrs) === 0o040000 && kind(await client!.lstat(file)) !== 0o040000) throw new Error(`SFTP directory metadata target changed: ${file}`);
         await client!.setTimes(file, attrs);
         if (kind(attrs) === 0o040000) {
           const verified = await client!.lstat(file);
           if (kind(verified) !== 0o040000
-            || !windowsRemote && attrs.mode !== undefined && (verified!.mode! & 0o7777) !== (attrs.mode & 0o7777)
+            || !await usesWindowsPaths() && attrs.mode !== undefined && (verified!.mode! & 0o7777) !== (attrs.mode & 0o7777)
             || attrs.atime !== undefined && attrs.mtime !== undefined && (verified?.atime !== attrs.atime || verified.mtime !== attrs.mtime)) {
             throw new Error(`SFTP directory metadata was not preserved: ${file}`);
           }
@@ -148,6 +174,29 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     };
     const source = plan.src.kind === "local" ? local : remote;
     const destination = plan.dst.kind === "local" ? local : remote;
+    const posixUpload = destination === remote && process.platform === "win32" && !await usesWindowsPaths();
+    const directories = new Map<string, string[]>();
+    const snapshotSource = async (dir: string, marker?: string): Promise<void> => {
+      const entries = source === local
+        ? (await readdir(dir, { withFileTypes: true })).map(entry => ({ name: entry.name, directory: entry.isDirectory() }))
+        : (await client!.readDirectory(dir)).map(({ name, mode }) => ({ name, directory: mode === undefined ? undefined : (mode & 0o170000) === 0o040000 }));
+      if (marker && entries.some(({ name }) => name.toLowerCase() === marker)) {
+        throw new Error("Source and destination overlap on a shared filesystem; choose a destination outside the source tree");
+      }
+      directories.set(dir, entries.map(entry => entry.name));
+      for (const { name, directory } of entries) {
+        // SFTP normalizes certain Windows names and transports both separators.
+        if (windowsSftpAliasesName(name) && await usesWindowsPaths()) {
+          throw new Error(`Unqualified Windows SFTP directory entry: ${JSON.stringify(name)}`);
+        }
+        if (!name || name === "." || name === ".." || /[\/\\\0]/.test(name)
+          || (destination === local && process.platform === "win32" && /[\x01-\x1f<>:"|?*]/.test(name))) {
+          throw new Error(`Unrepresentable directory entry: ${JSON.stringify(name)}`);
+        }
+        const child = source.paths.join(dir, name);
+        if (directory ?? (kind(await source.stat(child)) === 0o040000)) await snapshotSource(child, marker);
+      }
+    };
     const copy = async (src: string, dst: string): Promise<void> => {
       const attrs = await source.stat(src), existing = await destination.stat(dst);
       if (!attrs) throw new Error(`Source not found: ${src}`);
@@ -156,9 +205,11 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
           if (kind(existing) !== 0o100000 && kind(existing) !== 0o120000) throw new Error(`Unsupported destination type: ${dst}`);
           const directoryStage = destination.paths.join(destination.paths.dirname(dst), `.openrig-copy-${randomUUID()}`);
           const firstChange = changes.length;
+          const firstWarning = warnings.length;
           try { await copy(src, directoryStage); }
           catch (error) { staged ??= directoryStage; throw error; }
           for (let i = firstChange; i < changes.length; i++) changes[i] = changes[i]!.replace(directoryStage, dst);
+          for (let i = firstWarning; i < warnings.length; i++) warnings[i] = warnings[i]!.replace(directoryStage, dst);
           if (plan.dryRun) return;
           staged = directoryStage;
           const original = destination.paths.join(destination.paths.dirname(dst), `.openrig-replaced-${randomUUID()}`);
@@ -188,8 +239,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
         // DACL information. Keep known remote directory permissions, or the
         // private creation mode for a new directory, until identity/ACL mapping
         // can provide an actual permission translation.
-        const directoryAttrs = source === local && process.platform === "win32" && destination === remote && !windowsRemote
-          ? {...attrs,mode:existing?.mode ?? 0o040700} : attrs;
+        const directoryAttrs = posixUpload ? { ...attrs, mode: existing?.mode ?? 0o040700 } : attrs;
         if (!existing) { changes.push(`cd ${dst}`); if (!plan.dryRun) await destination.mkdir(dst); }
         else {
           const timeChanged = attrs.mtime !== undefined && attrs.mtime !== existing.mtime;
@@ -197,13 +247,23 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
           const modeChanged = directoryAttrs.mode !== undefined && existing.mode !== undefined && (directoryAttrs.mode & mask) !== (existing.mode & mask);
           if (timeChanged || modeChanged) changes.push(`.d..${timeChanged ? "t" : "."}${modeChanged ? "p" : "."} ${dst}`);
         }
-        const names = await source.names(src);
+        const names = directories.get(src);
+        if (!names) throw new Error(`Source directory changed during copy: ${src}`);
         if (destination === local && process.platform === "win32" && windowsNamesCollide(names)) {
           let selected=dst;
           while(!await local.stat(selected)){
             const parent=path.dirname(selected);if(parent===selected)throw new Error("Cannot establish destination case sensitivity");selected=parent;
           }
           if(!isWindowsDirectoryCaseSensitive(selected))throw new Error(`Directory contains names that collide on Windows: ${src}`);
+        }
+        if (destination === remote && process.platform === "win32" && windowsNamesCollide(names)) {
+          if (plan.dryRun) {
+            warnings.push(`Cannot verify case sensitivity without writing to ${dst}; source contains case-colliding names.`);
+          } else {
+            const preservesCase = await withDirectoryProbe(remote, dst, async name =>
+              !await remote.stat(remote.paths.join(dst, name.replace("probe", "PROBE"))));
+            if (!preservesCase) throw new Error(`Cannot preserve case-colliding names on the SFTP destination: ${dst}`);
+          }
         }
         const borrowedMode = !plan.dryRun && !(destination === local && process.platform === "win32")
           && existing?.mode !== undefined && names.length && (existing.mode & 0o700) !== 0o700 ? existing.mode & 0o7777 : undefined;
@@ -218,16 +278,6 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
         let childError: unknown;
         try {
           for (const name of names) {
-            // Windows OpenSSH can normalize these names to a different source
-            // entry. Namespace-aware local I/O cannot repair a remote alias.
-            if (windowsSftpAliasesName(name) && await usesWindowsPaths()) {
-              throw new Error(`Unqualified Windows SFTP directory entry: ${JSON.stringify(name)}`);
-            }
-            // A remote directory entry must remain exactly one native filename.
-            if (!name || name === "." || name === ".." || /[\/\\\0]/.test(name)
-              || (destination === local && process.platform === "win32" && /[\x01-\x1f<>:"|?*]/.test(name))) {
-              throw new Error(`Unrepresentable directory entry: ${JSON.stringify(name)}`);
-            }
             await copy(source.paths.join(src, name), destination.paths.join(dst, name));
           }
         } catch (error) { childError = error; }
@@ -261,7 +311,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
       }
       if (!isLink && kind(existing) === 0o100000 && attrs.size === existing?.size && attrs.mtime === existing?.mtime) {
         const mask = destination === local && process.platform === "win32" ? 0o200 : 0o7777;
-        if (attrs.mode !== undefined && existing?.mode !== undefined && (attrs.mode & mask) !== (existing.mode & mask)) {
+        if (!posixUpload && attrs.mode !== undefined && existing?.mode !== undefined && (attrs.mode & mask) !== (existing.mode & mask)) {
           changes.push(`.f...p ${dst}`);
           if (!plan.dryRun) await destination.times(dst, attrs);
         }
@@ -271,6 +321,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
       if (!isLink) { filesTransferred++; bytesTransferred += attrs.size ?? 0; }
       if (plan.dryRun) return;
       staged = destination.paths.join(destination.paths.dirname(dst), `.openrig-copy-${randomUUID()}`);
+      let ownerWarning: string | undefined;
       if (isLink) {
         // NTFS distinguishes directory and file links. Inspect only target type;
         // copy the original link text, never recursively copy its referent.
@@ -291,17 +342,12 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
           // advertised more bytes. Refuse before metadata/rename publication.
           if (attrs.size !== undefined && observedBytes !== attrs.size) throw sizeMismatch();
         };
-        await destination.write(staged, verifiedSource(), destination === remote ? attrs : undefined);
+        const fileAttrs = posixUpload ? { ...attrs, mode: kind(existing) === 0o100000 ? existing!.mode : 0o600 } : attrs;
+        const originalOwner = destination === remote && kind(existing) === 0o100000 && !await usesWindowsPaths() ? existing : undefined;
+        const stagedAttrs = await destination.write(staged, verifiedSource(), fileAttrs, originalOwner);
         if (attrs.size === undefined) bytesTransferred += observedBytes;
         if (destination !== remote) await destination.times(staged, attrs);
-        if (destination === remote && !windowsRemote && kind(existing) === 0o100000) {
-          const current = await destination.stat(dst);
-          const stagedAttrs = await destination.stat(staged);
-          if (kind(current) !== 0o100000 || current?.uid === undefined || current.gid === undefined
-            || stagedAttrs?.uid !== current.uid || stagedAttrs.gid !== current.gid) {
-            throw new Error(`Cannot preserve destination owner and group: ${dst}`);
-          }
-        }
+        if (originalOwner && stagedAttrs) ownerWarning = ownershipWarning(dst, originalOwner, stagedAttrs);
       }
       if (replacingDirectory) {
         directoryReplacementAttempted = true;
@@ -332,52 +378,53 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
         retainedOriginal = undefined;
       } else await destination.rename(staged, dst, existing !== undefined);
       staged = undefined;
+      if (ownerWarning) warnings.push(ownerWarning);
     };
     // Local native I/O must retain literal NTFS names rather than Win32 device
     // aliases or trailing-dot/space normalization. All descendants inherit this
     // namespace prefix; remote SFTP paths keep their original protocol syntax.
-    const src = source === local && process.platform === "win32" ? path.toNamespacedPath(path.resolve(plan.src.path)) : source.paths.normalize(plan.src.path);
-    const dst = destination === local && process.platform === "win32" ? path.toNamespacedPath(path.resolve(plan.dst.path)) : destination.paths.normalize(plan.dst.path);
+    const normalize = (side: Endpoint, file: string) => side === local && process.platform === "win32"
+      ? path.toNamespacedPath(path.resolve(file)) : side.paths.normalize(file);
+    const src = normalize(source, plan.src.path);
+    const destinationPath = normalize(destination, plan.dst.path);
+    // The suffix is an instruction, so LSTAT must inspect the entry itself.
+    const dst = destinationPath === "/" || /^\/?[A-Za-z]:\/$/.test(destinationPath)
+      ? destinationPath : destinationPath.replace(/\/$/, "");
     const attrs = await source.stat(src), existing = await destination.stat(dst);
     if (!attrs) throw new Error(`Source not found: ${src}`);
     const contents = /[\\/]$/.test(plan.src.path) && kind(attrs) === 0o040000;
-    const directoryRequested = destination === local && (process.platform === "win32" ? /[\\/]$/ : /\/$/).test(plan.dst.path);
+    const directoryRequested = (destination === local && process.platform === "win32" ? /[\\/]$/ : /\/$/).test(plan.dst.path);
     if (directoryRequested && existing && kind(existing) !== 0o040000) {
       throw new Error(`Destination must be a directory: ${dst}`);
     }
     const appendSource = (directoryRequested || kind(existing) === 0o040000) && !contents;
-    if (kind(attrs) === 0o040000 && process.platform === "win32" && await usesWindowsPaths()) {
-      // SFTP v3 has no cross-endpoint file IDs. Treat matching Windows trees as
-      // possible loopback copies, regardless of the registered SSH alias.
-      const canonical = async (side: Endpoint, file: string) => {
-        if (side === local) return realpath(file);
-        const resolved = (await client!.realpath(file)).replace(/^\/(?=[a-z]:)/i, "");
-        // OpenSSH can retain an 8.3 spelling. Expand only the caller's own
-        // drive-qualified operand locally, never a server-supplied path.
-        if (hasDrive(file)) {
-          try { return await realpath(file.replace(/^\//, "")); }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          }
-        }
-        return resolved;
-      };
-      const root = path.toNamespacedPath(await canonical(source, src));
-      const base = kind(existing) === 0o040000
-        ? await canonical(destination, dst)
-        : path.join(await canonical(destination, destination.paths.dirname(dst)), destination.paths.basename(dst));
-      const target = path.toNamespacedPath(appendSource ? path.join(base, source.paths.basename(src)) : base);
-      const relative = path.relative(root, target);
-      if (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep)) {
-        throw new Error("Source and destination Windows paths may overlap; choose a destination outside the source tree");
+    const target = appendSource ? destination.paths.join(dst, source.paths.basename(src)) : dst;
+    if (kind(attrs) === 0o040000) {
+      // SFTP v3 doesn't expose file identities comparable to local ones.
+      // Only a fresh marker visible through both endpoints proves overlap,
+      // even when their spellings differ (for example Windows and a WSL mount).
+      let checked = false;
+      if (!plan.dryRun) {
+        const targetAttrs = target === dst ? existing : existing && await destination.stat(target);
+        const parent = kind(targetAttrs) === 0o040000 ? target : destination.paths.dirname(existing ? target : dst);
+        checked = await withDirectoryProbe(destination, parent, async marker => {
+          await snapshotSource(src, marker);
+          return true;
+        }) ?? false;
+      }
+      if (!checked) {
+        warnings.push("SFTP could not verify whether the source and destination overlap on a shared filesystem.");
+        await snapshotSource(src);
+      } else {
+        warnings.push("SFTP found no overlap in the source tree. Whether the endpoints share a filesystem is unknown.");
       }
     }
     if (directoryRequested && !existing && !contents) {
       changes.push(`cd ${dst}`);
       if (!plan.dryRun) await destination.mkdir(dst);
     }
-    await copy(src, appendSource ? destination.paths.join(dst, source.paths.basename(src)) : dst);
-    return { ok: true, failedStep: "none", transport: "sftp", exitCode: 0, stdout: changes.join("\n"), stderr, filesTransferred, bytesTransferred };
+    await copy(src, target);
+    return { ok: true, failedStep: "none", transport: "sftp", exitCode: 0, stdout: changes.join("\n"), stderr, filesTransferred, bytesTransferred, ...(warnings.length ? { warnings } : {}) };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // Node filesystem errors carry their local path and syscall. SFTP status
@@ -388,7 +435,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
       && typeof localError.syscall === "string" && !localError.syscall.startsWith("spawn");
     const missingSsh = spawnError?.code === "ENOENT" || localError?.code === "ENOENT" && localError.syscall?.startsWith("spawn");
     const failedStep = missingSsh ? "ssh-missing" : localFilesystemFailure ? "local-copy-failed" : looksLikePermissionGate(stderr) ? "permission-gate" : transportExit === 255 ? "ssh-unreachable" : "remote-command-failed";
-    return { ok: false, failedStep, transport: "sftp", exitCode: transportExit || 1, stdout: changes.join("\n"), stderr: [stderr, message].filter(Boolean).join("\n"), ...(staged || retainedOriginal ? { hint: [staged ? `Staging path may contain incomplete data: ${staged}; ${directoryReplacementAttempted || originalMoveAttempted ? "inspect the destination after the attempted type replacement." : "existing destination was not removed."}` : "",
+    return { ok: false, failedStep, transport: "sftp", exitCode: transportExit || 1, stdout: changes.join("\n"), stderr: [stderr, message].filter(Boolean).join("\n"), ...(warnings.length ? { warnings } : {}), ...(staged || retainedOriginal ? { hint: [staged ? `Staging path may contain incomplete data: ${staged}; ${directoryReplacementAttempted || originalMoveAttempted ? "inspect the destination after the attempted type replacement." : "existing destination was not removed."}` : "",
       retainedOriginal ? `${originalConfirmed ? "Original entry retained at" : "Original recovery path (existence unconfirmed)"}: ${retainedOriginal}` : ""].filter(Boolean).join(" ") } : {}) };
   } finally { await client?.close(); }
 }

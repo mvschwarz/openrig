@@ -39,6 +39,8 @@ export function fileCommand(deps: FileCommandDeps = {}): Command {
     .addHelpText("after", `
 Native Windows uses OpenSSH's SFTP subsystem. To address a remote Windows drive,
 use an absolute path such as windows-box:/C:/Users/me/report.txt.
+End a destination with a separator to copy into a directory, creating it if missing.
+Windows uploads to POSIX keep existing file modes and create new files with mode 0600.
 
 IPv6 targets when using rsync:
   Literal IPv6 addresses need GNU rsync. macOS's bundled openrsync does
@@ -78,6 +80,7 @@ IPv6 targets when using rsync:
             exitCode: result.exitCode,
             error: result.ok ? null : result.stderr.trim() || `file copy failed (${result.failedStep})`,
             hint: result.hint ?? null,
+            ...(result.warnings?.length ? { warnings: result.warnings } : {}),
             transport: result.transport ?? "rsync",
             rsyncArgv: result.transport && result.transport !== "rsync" ? null : buildRsyncArgv(plan),
             ...(result.transport === "sftp" ? { sshArgv: buildSftpArgv(plan) } : {}),
@@ -87,6 +90,7 @@ IPv6 targets when using rsync:
         return;
       }
 
+      for (const warning of result.warnings ?? []) console.error(`Warning: ${warning}`);
       if (result.ok) {
         if (plan.dryRun) {
           console.log(`DRY RUN — nothing moved. Planned transfer:`);
