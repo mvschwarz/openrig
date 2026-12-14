@@ -410,7 +410,7 @@ export class SeatLaunchEnvironment {
           // The community adapter emits nested /usr/bin/env calls. Apply their
           // assignments and removals to the native child instead.
           const words = parseLiteralLaunchWords(target.launcherPrefix);
-          const remove: string[] = [];
+          const remove: string[] = accountHome ? [...scrub] : [];
           for (let i = 0; i < words.length; i++) {
             const word = words[i]!;
             if (word === "/usr/bin/env") continue;

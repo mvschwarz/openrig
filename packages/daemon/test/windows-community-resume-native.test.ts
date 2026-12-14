@@ -29,6 +29,7 @@ it.runIf(process.platform === "win32").each(["absolute executable", "npm on PATH
         '  cwd: process.cwd(), ref: process.env.OPENRIG_RESUME_REF,',
         '  model: process.env.OPENRIG_MODEL, input: process.env.OPENRIG_FIRST_INPUT,',
         '  wrapper: process.env.OPENRIG_LAUNCH_WRAPPER, shim: process.env.SYNTH_SHIM_RAN, args,',
+        '  providerKey: process.env.OPENAI_API_KEY,',
         '}));',
       ].join("\n"));
       fs.writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ name: "synth", bin: "fixture.cjs" }));
@@ -56,14 +57,15 @@ it.runIf(process.platform === "win32").each(["absolute executable", "npm on PATH
           const encoded = Buffer.from(script, "utf16le").toString("base64");
           execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
             cwd,
-            env: { ...process.env, OPENRIG_FIRST_INPUT: "stale input", OPENRIG_LAUNCH_WRAPPER: "stale wrapper" },
+            env: { ...process.env, OPENAI_API_KEY: "fixture-provider-key", OPENRIG_FIRST_INPUT: "stale input", OPENRIG_LAUNCH_WRAPPER: "stale wrapper" },
             timeout: 15_000,
           });
           return { ok: true };
         },
       } satisfies Pick<TmuxAdapter, "hasSession" | "getSessionEnv" | "getPaneCommand" | "sendShellCommand">;
       const searchPath = [npmDir, path.dirname(process.execPath)].join(path.delimiter);
-      const launch = new SeatLaunchEnvironment(tmux as TmuxAdapter, { PATH: searchPath, OPENRIG_HOME: root }, root, cli, undefined, "win32");
+      const accountHome = launcher === "relative npm launcher" ? path.join(root, "account") : undefined;
+      const launch = new SeatLaunchEnvironment(tmux as TmuxAdapter, { PATH: searchPath, OPENRIG_HOME: root }, root, cli, undefined, "win32", () => accountHome);
       const app = new CommunityHarnessRuntimeAdapter("synth", { tmux: tmux as TmuxAdapter, presetsDir: () => root, seatLaunchEnvironment: launch });
       const binding: NodeBinding = {
         id: "binding", nodeId: "node", tmuxSession: "seat@rig", cwd, model: "model's value",
@@ -72,8 +74,9 @@ it.runIf(process.platform === "win32").each(["absolute executable", "npm on PATH
       const resumeToken = "saved conversation's id";
       const result = await app.launchHarness(binding, { name: "seat@rig", resumeToken, resumeType: "community:synth" });
       expect(result).toMatchObject({ ok: true, resumeToken, resumeProvenance: "passed" });
-      const { cwd: childCwd, ...observed } = JSON.parse(fs.readFileSync(output, "utf8"));
+      const { cwd: childCwd, providerKey, ...observed } = JSON.parse(fs.readFileSync(output, "utf8"));
       expect(fs.realpathSync.native(childCwd).toLowerCase()).toBe(fs.realpathSync.native(cwd).toLowerCase());
+      expect(providerKey).toBe(accountHome ? undefined : "fixture-provider-key");
       expect(observed).toEqual({ ref: resumeToken, model: binding.model, args: ["two words", "", "literal $value"] });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
