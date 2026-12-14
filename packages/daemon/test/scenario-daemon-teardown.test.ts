@@ -1,37 +1,113 @@
-import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { reapScenarioDaemon } from "./helpers/scenario-daemon.js";
+import { processStartToken } from "../../cli/src/daemon-start-lock.js";
+import type { HermeticScaffold } from "./helpers/hermetic-env.js";
+import { reapScenarioDaemon, spawnScenarioDaemon } from "./helpers/scenario-daemon.js";
 
 // A run that's stopped skips afterAll. The scenario daemon and its tmux server are detached, so unless the helper ends
 // them they outlive the run, with every agent started in them.
 const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const goes = async (pid: number) => { for (let i = 0; i < 50 && alive(pid); i++) await sleep(100); return !alive(pid); };
+const idle = () => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+const signalled = (child: ChildProcess) => new Promise((resolve) => child.once("exit", (_code, signal) => resolve(signal)));
+const pidNamespace = () => process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "host";
+type Record_ = (pid: number, startToken: string) => string;
 
 describe.skipIf(!hasTmux || process.platform === "win32")("scenario daemon teardown", () => {
-  it.each([
-    ["a started daemon", "daemon.json", (pid: number) => JSON.stringify({ pid }, null, 2)],
-    ["a daemon still starting", "daemon-start.lock", (pid: number) => `{}\n${JSON.stringify({ childPid: pid })}\n`],
+  it.each<[string, "daemon.json" | "daemon-start.lock", Record_]>([
+    ["a started daemon", "daemon.json", (pid) => JSON.stringify({ pid }, null, 2)],
+    ["a daemon left starting", "daemon-start.lock",
+      (pid, startToken) => `{}\n${JSON.stringify({ childPid: pid, startToken, pidNamespace: pidNamespace() })}\n`],
   ])("ends %s and the tmux server with what runs in it", async (_name, file, record) => {
     const root = mkdtempSync(join(tmpdir(), "sd-"));
     const socket = join(root, "s");
-    const daemon = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-    const exited = new Promise((resolve) => daemon.once("exit", (_code, signal) => resolve(signal)));
+    const daemon = idle();
+    const exited = signalled(daemon);
     try {
       expect(spawnSync("tmux", ["-S", socket, "new-session", "-d", "sleep 60"]).status).toBe(0);
       const pane = Number(spawnSync("tmux", ["-S", socket, "list-panes", "-F", "#{pane_pid}"], { encoding: "utf8" }).stdout);
-      writeFileSync(join(root, file), record(daemon.pid!));
-      reapScenarioDaemon({ openrigHome: root, tmuxSocketPath: socket });
+      const startToken = processStartToken(daemon.pid!)!;
+      writeFileSync(join(root, file), record(daemon.pid!, startToken));
+      reapScenarioDaemon({ openrigHome: root, tmuxSocketPath: socket },
+        file === "daemon.json" ? { daemon: { pid: daemon.pid!, startToken } } : {});
       expect(await Promise.race([exited, sleep(5_000).then(() => "still running")])).toBe("SIGTERM");
-      for (let i = 0; i < 50 && alive(pane); i++) await sleep(100);
-      expect(alive(pane)).toBe(false);
+      expect(await goes(pane)).toBe(true);
     } finally {
       daemon.kill("SIGKILL");
       spawnSync("tmux", ["-S", socket, "kill-server"]);
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // A recorded PID can belong to another process by the time the run stops.
+  it.each<[string, "daemon.json" | "daemon-start.lock", Record_]>([
+    ["only daemon.json names", "daemon.json", (pid) => JSON.stringify({ pid }, null, 2)],
+    ["a reservation names with another start token", "daemon-start.lock",
+      (pid) => `${JSON.stringify({ childPid: pid, startToken: "lstart:another", pidNamespace: pidNamespace() })}\n`],
+    ["a reservation names from another pid namespace", "daemon-start.lock",
+      (pid, startToken) => `${JSON.stringify({ childPid: pid, startToken, pidNamespace: "pid:[1]" })}\n`],
+  ])("leaves alone a process %s", async (_name, file, record) => {
+    const root = mkdtempSync(join(tmpdir(), "sd-"));
+    const other = idle();
+    try {
+      writeFileSync(join(root, file), record(other.pid!, processStartToken(other.pid!)!));
+      reapScenarioDaemon({ openrigHome: root, tmuxSocketPath: join(root, "s") },
+        { daemon: { pid: other.pid!, startToken: "lstart:another" } });
+      await sleep(200);
+      expect(alive(other.pid!)).toBe(true);
+    } finally {
+      other.kill("SIGKILL");
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The start command can be stopped before it has recorded anything about the daemon.
+  it.each([
+    ["has spawned its daemon and not recorded it", 0],
+    ["has not spawned its daemon yet", 1_500],
+  ])("ends a start that %s", async (_name, delayMs) => {
+    const root = mkdtempSync(join(tmpdir(), "sd-"));
+    const rigBin = join(root, "rig.cjs");
+    const launcherFile = join(root, "launcher");
+    const childFile = join(root, "child");
+    writeFileSync(rigBin, `
+      const { spawn } = require("node:child_process");
+      const fs = require("node:fs");
+      if (process.argv[3] === "stop") process.exit(0);
+      fs.writeFileSync(${JSON.stringify(launcherFile)}, String(process.pid));
+      setTimeout(() => {
+        const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+        fs.writeFileSync(${JSON.stringify(childFile)}, String(child.pid));
+      }, ${delayMs});
+      setInterval(() => {}, 1000);
+    `);
+    const scaffold = {
+      root, openrigHome: root, stateDir: root, tmuxSocketPath: join(root, "s"), env: { PATH: process.env.PATH },
+      cleanup: () => {}, retain: () => {},
+    } as unknown as HermeticScaffold;
+    const written = (file: string) => existsSync(file) ? Number(readFileSync(file, "utf8")) : 0;
+    const before = process.listeners("exit");
+    let failed: Promise<unknown> | undefined;
+    try {
+      failed = spawnScenarioDaemon(scaffold, { rigBin, port: 1 }).then(() => "started", () => "failed");
+      for (let i = 0; i < 100 && !written(delayMs ? launcherFile : childFile); i++) await sleep(50);
+      // What the worker runs when it ends.
+      const hooks = process.listeners("exit").filter((listener) => !before.includes(listener));
+      expect(hooks).toHaveLength(1);
+      (hooks[0] as () => void)();
+      expect(await goes(written(launcherFile))).toBe(true);
+      if (delayMs) await sleep(delayMs + 500);
+      else expect(await goes(written(childFile))).toBe(true);
+      if (delayMs) expect(written(childFile)).toBe(0);
+    } finally {
+      for (const file of [launcherFile, childFile]) if (written(file)) try { process.kill(written(file), "SIGKILL"); } catch { /* gone */ }
+      await failed;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

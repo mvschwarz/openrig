@@ -12,7 +12,7 @@
  * contract.
  */
 
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -105,28 +105,64 @@ async function stopReservedChild(scaffold: HermeticScaffold): Promise<string | u
   return gone() ? undefined : `child PID ${pid} is not confirmed to have exited`;
 }
 
+/** What this process knows is its own run's: the start command while it runs, and the daemon it brought up. */
+export interface OwnedProcesses {
+  launcher?: ChildProcess;
+  daemon?: { pid: number; startToken: string };
+}
+
+const send = (pid: number, signal: NodeJS.Signals) => { try { process.kill(pid, signal); } catch { /* already gone */ } };
+
+/**
+ * Ends a start command that's still running, with what it has spawned. A daemon it hasn't recorded yet is found by
+ * parentage, so each process is frozen before its children are listed: nothing is spawned behind the list.
+ */
+function endStart(launcher: ChildProcess | undefined): void {
+  if (!launcher?.pid || launcher.exitCode !== null || launcher.signalCode !== null) return;
+  const tree = [launcher.pid];
+  try {
+    for (let i = 0; i < tree.length; i++) {
+      send(tree[i]!, "SIGSTOP");
+      for (const line of execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 2_000 }).split("\n")) {
+        const [pid, parent] = line.trim().split(/\s+/).map(Number);
+        if (parent === tree[i] && pid) tree.push(pid);
+      }
+    }
+  } catch { /* no ps: the start command itself is still ended */ }
+  for (const pid of tree.reverse()) send(pid, "SIGKILL");
+}
+
+/** The child a pending start's reservation names, if its start token and pid namespace still read as recorded. */
+function reservedChild(openrigHome: string): number | undefined {
+  try {
+    const { childPid: pid, startToken, pidNamespace } = readFileSync(join(openrigHome, "daemon-start.lock"), "utf8")
+      .split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((record) => record.childPid !== undefined) ?? {};
+    const ownNamespace = process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "host";
+    const same = Number.isSafeInteger(pid) && pid > 1 && startToken && pidNamespace === ownNamespace;
+    return same && processStartToken(pid) === startToken ? pid : undefined;
+  } catch { return undefined; } // not there, or half written
+}
+
 /**
  * End a scenario daemon and its tmux server, with every agent in it, for a worker that's going away: a stopped run skips
- * afterAll, and both are detached, so nothing else ends them. A stopping worker may be killed while it waits for
- * anything, so this waits for nothing: the daemon is signalled first, and the tmux kill runs as its own process.
+ * afterAll, and both are detached, so nothing else ends them. Only processes shown to be this run's are signalled: a
+ * recorded PID alone may belong to another process by now. A stopping worker may be killed while it waits for anything,
+ * so this waits for nothing: the daemon is signalled first, and the tmux kill runs as its own process.
  */
-export function reapScenarioDaemon({ openrigHome, tmuxSocketPath }: Pick<HermeticScaffold, "openrigHome" | "tmuxSocketPath">): void {
-  const read = (name: string, parse: (text: string) => (number | undefined)[]) => {
-    try { return parse(readFileSync(join(openrigHome, name), "utf8")); }
-    catch { return []; } // not there, or half written
-  };
-  const pids = [
-    // daemon.json once it's up (one JSON document); the start reservation (a record per line) while it's still starting.
-    ...read("daemon.json", (text) => [JSON.parse(text).pid]),
-    ...read("daemon-start.lock", (text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line).childPid)),
-  ];
-  for (const pid of pids) if (pid !== undefined && pid > 1) try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+export function reapScenarioDaemon(
+  { openrigHome, tmuxSocketPath }: Pick<HermeticScaffold, "openrigHome" | "tmuxSocketPath">,
+  { launcher, daemon }: OwnedProcesses,
+): void {
+  endStart(launcher);
+  if (daemon && processStartToken(daemon.pid) === daemon.startToken) send(daemon.pid, "SIGTERM");
+  const reserved = reservedChild(openrigHome);
+  if (reserved) send(reserved, "SIGTERM");
   if (existsSync(tmuxSocketPath)) spawn("tmux", ["-S", tmuxSocketPath, "kill-server"], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
 }
 
 /** Reaps the daemon if this worker ends before stop(). Returns what stop() calls to let go. */
-function reapOnWorkerEnd(scaffold: HermeticScaffold): () => void {
-  const reap = () => reapScenarioDaemon(scaffold);
+function reapOnWorkerEnd(scaffold: HermeticScaffold, owned: OwnedProcesses): () => void {
+  const reap = () => reapScenarioDaemon(scaffold, owned);
   const signals = (["SIGTERM", "SIGINT", "SIGHUP"] as const).map((signal) => {
     // Ahead of the test setup's handlers, which delete the temp home these read.
     const onSignal = () => { reap(); process.kill(process.pid, signal); };
@@ -156,13 +192,14 @@ export function runRig(
   env: Record<string, string | undefined>,
   rigBin: string,
   timeoutMs = 30_000,
+  onSpawn?: (child: ChildProcess) => void,
 ): Promise<RigResult> {
   // execFile replaces the environment wholesale — drop undefined values so a
   // scrubbed (deleted) var never leaks back in as the literal string "undefined".
   const cleanEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) if (v !== undefined) cleanEnv[k] = v;
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       "node",
       [rigBin, ...args],
       { env: cleanEnv, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
@@ -176,6 +213,7 @@ export function runRig(
         resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code });
       },
     );
+    onSpawn?.(child);
   });
 }
 
@@ -242,18 +280,26 @@ export async function spawnScenarioDaemon(
   // `rig daemon start` waits for its daemon's readiness for up to its own budget (DAEMON_START_COMMAND_TIMEOUT_MS, as the
   // TUI's start uses). Cutting it off at the per-invocation timeout reported a slow but healthy start as a failure, and
   // left its daemon child running.
+  const owned: OwnedProcesses = {};
   const startProc = async () => {
     const start = await runRig(
       ["daemon", "start", "--port", String(port), "--db", db, "--no-kernel"],
       scaffold.env,
       rigBin,
       DAEMON_START_COMMAND_TIMEOUT_MS,
+      (child) => { owned.launcher = child; },
     );
     if (start.code !== 0) {
       throw new Error(
         `scenario-local daemon failed to start (exit ${start.code}) on port ${port}: ${start.stderr || start.stdout}`,
       );
     }
+    // The daemon this start published, identified now, while the PID is known to be its own.
+    try {
+      const { pid } = JSON.parse(readFileSync(join(scaffold.openrigHome, "daemon.json"), "utf8"));
+      const startToken = processStartToken(pid);
+      owned.daemon = startToken ? { pid, startToken } : undefined;
+    } catch { owned.daemon = undefined; }
   };
   const baseUrl = `http://127.0.0.1:${port}`;
   const killProc = async () => {
@@ -265,7 +311,7 @@ export async function spawnScenarioDaemon(
     await runRig(["daemon", "stop"], { ...scaffold.env, OPENRIG_URL: baseUrl }, rigBin, timeoutMs).catch(() => {});
   };
 
-  const letGo = reapOnWorkerEnd(scaffold);
+  const letGo = reapOnWorkerEnd(scaffold, owned);
   try {
     await startProc();
   } catch (error) {
