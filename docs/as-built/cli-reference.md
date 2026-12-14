@@ -195,6 +195,16 @@ address (with the fix); `rig doctor`'s `daemon_exposure` check gives the same pu
 |---|---|---|
 | `rig snapshot <rig>` | — | `--intended-seats <ids>` |
 | `rig snapshot list <rig>` | — | — |
+| `rig snapshot diff <rig> <before> <after>` | — | `--json` |
+
+Use `rig snapshot list <rig>` to find the two IDs, then pass the baseline first. A rig name can
+include archived identities. An exact rig ID scopes both reads to that identity. Seats match
+by saved node ID, so recreating a seat with the same name appears as a removal and an addition.
+The comparison uses the intended roster, or the saved node list for legacy snapshots. It reports
+seat membership, changed seat setting names, links from intended seats, and saved pod membership
+and namespaces when both captures record pods. JSON represents an address-based link target as
+`null` and groups indistinguishable links by count. A successful comparison exits zero whether
+or not it found changes.
 
 ### restore
 
