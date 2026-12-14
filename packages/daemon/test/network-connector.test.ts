@@ -748,6 +748,108 @@ describe("network connector", () => {
       release();
     });
 
+    // A look goes only with a credential that a pass has found takes work. The idle round reads a replaced credential, but
+    // its pass isn't due yet: no look may ask with the new credential before that pass, and the pass qualifies it again.
+    const rotate = (id: string, token: string) => bindings.rotateCredential(id, { expectedRevision: bindings.get(id)!.credentialRevision ?? 0, token });
+
+    it("a credential replaced during a receiving pass gets no look until a pass with it finds the binding takes work", async () => {
+      const b = bind();
+      const counts = { looks: 0, passes: 0 };
+      let rotateInPass = false;
+      const inner = lookConnect({ counts });
+      const s = started({ connect: async (url, token, signal) => {
+        const session = await inner(url, token, signal);
+        return { ...session, listOwned: async (state, limit) => {
+          // The pass's own page of new work: the credential is replaced while the pass is still reading the hub.
+          if (rotateInPass && state === "pending" && limit !== LOOK_LIMIT) { rotateInPass = false; rotate(b.id, "tok-2"); }
+          return session.listOwned(state, limit);
+        } };
+      } });
+      await firstPass(s);
+      rotateInPass = true;
+      s.resultReady([b.id]);
+      await vi.waitFor(() => expect(s.snapshot().bindings[0]!.lastPass).toMatchObject({ error: "credential_changed", receives: true }), PROMPT);
+      // The change isn't a failure: no backoff, and the next pass keeps its ordinary time.
+      expect(s.snapshot().bindings[0]).toMatchObject({ backoffMs: 30_000 });
+      const looks = counts.looks;
+      await s.round(); // an idle round: it reads the new credential, and the pass isn't due
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      expect(counts.looks).toBe(looks);
+      expect(hub.tokens.filter((t) => t === "tok-2")).toHaveLength(0);
+      // A pass with the new credential finds it takes work, and the looks resume with it.
+      s.resultReady([b.id]);
+      await vi.waitFor(() => {
+        const last = s.snapshot().bindings[0]!.lastPass;
+        expect(last?.receives).toBe(true);
+        expect(last?.error).toBeUndefined();
+      }, PROMPT);
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThan(looks), PROMPT);
+      expect(hub.tokens.filter((t) => t === "tok-2").length).toBeGreaterThanOrEqual(2);
+    });
+
+    it("a credential replaced after a receiving pass, before the next one, gets no look until a pass with it", async () => {
+      const b = bind();
+      const counts = { looks: 0, passes: 0 };
+      const s = started({ connect: lookConnect({ counts }) });
+      await firstPass(s);
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThan(0), PROMPT);
+      rotate(b.id, "tok-2");
+      await s.round(); // the idle round reads the new credential; its pass is 30 s away
+      await new Promise((resolve) => setTimeout(resolve, 300)); // a look already under way ends
+      const looks = counts.looks;
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      expect(counts.looks).toBe(looks);
+      expect(hub.tokens.filter((t) => t === "tok-2")).toHaveLength(0);
+      s.resultReady([b.id]);
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThan(looks), PROMPT);
+    });
+
+    // A look that has its answer can still be closed while its connection to the hub closes. Its answer then belongs to no one:
+    // it marks nothing seen and makes nothing due. The same look, left open, still signals.
+    it.each(["credential", "pass", "none"] as const)("a look whose connection is still closing when %s happens publishes only if nothing closed it", async (cause) => {
+      const b = bind();
+      let hold = false;
+      let releaseEnd!: () => void;
+      let reachedEnd!: () => void;
+      const atEnd = new Promise<void>((resolve) => { reachedEnd = resolve; });
+      const s = started({ connect: async (url, token, signal) => {
+        const session = await hub.connect(url, token, signal);
+        let found = false;
+        return { ...session,
+          listOwned: async (state, limit) => {
+            const items = await session.listOwned(state, limit);
+            if (hold && state === "pending" && limit === LOOK_LIMIT && items.some((item) => item.qitemId === "hub-look-end")) found = true;
+            return items;
+          },
+          end: async () => {
+            if (found) { hold = false; reachedEnd(); await new Promise<void>((resolve) => { releaseEnd = resolve; }); }
+            await session.end();
+          } };
+      } });
+      const signals = vi.spyOn(s, "workWaiting");
+      await firstPass(s);
+      hold = true;
+      hub.add("hub-look-end");
+      await atEnd; // the look listed the item and is closing its connection
+      // The look's own controller: what a stop, a pass, an unbind or a credential change closes it with.
+      const inbound = (s as unknown as { inbound: Map<string, { seen: Set<string>; abort: AbortController | null }> }).inbound;
+      const closedBy = inbound.get(b.id)!.abort!.signal;
+      if (cause === "credential") rotate(b.id, "tok-2");
+      if (cause === "pass") s.resultReady([b.id]); // the ordinary pass starts and closes the look
+      if (cause !== "none") await vi.waitFor(() => expect(closedBy.aborted).toBe(true), PROMPT);
+      else expect(closedBy.aborted).toBe(false);
+      releaseEnd();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const seen = inbound.get(b.id)?.seen;
+      if (cause === "none") {
+        expect(signals).toHaveBeenCalledTimes(1);
+        expect(seen?.has("hub-look-end")).toBe(true);
+      } else {
+        expect(signals).not.toHaveBeenCalled();
+        expect(seen?.has("hub-look-end") ?? false).toBe(false);
+      }
+    });
+
     it("after a restart the same work isn't taken twice, and the result goes back once", async () => {
       bind();
       const first = started({ connect: lookConnect() });

@@ -606,8 +606,11 @@ export class NetworkConnectorService {
   private stopped = false;
   private stopping: AbortController | null = null;
   /** Each binding's next pass. `failing` is whether its last pass failed and it's backing off: kept apart from `backoffMs`,
-   *  which can equal the interval when the interval is at the backoff cap. */
-  private readonly due = new Map<string, { at: number; backoffMs: number; failing: boolean; last: NetworkPassResult | null }>();
+   *  which can equal the interval when the interval is at the backoff cap. `receivesRevision` is the credential revision
+   *  whose pass found the binding takes work, or null: looks go only to that revision, so a replaced credential gets none
+   *  until a pass with it finds the same. A pass that ended on the credential change qualifies nothing. */
+  private readonly due = new Map<string, { at: number; backoffMs: number; failing: boolean; last: NetworkPassResult | null;
+    receivesRevision: number | null }>();
   /** Per binding, how many ready results have made it due. A pass compares the count from before it ran, so a result
    *  that became ready while the pass was in flight isn't overwritten by that pass's own next-due time. */
   private readonly readySignals = new Map<string, number>();
@@ -690,7 +693,8 @@ export class NetworkConnectorService {
   }
 
   /** Starts a look for new work for each receiving binding whose look is due. Nothing runs for a binding that isn't active,
-   *  doesn't take work, is backing off, is already due for its pass, or has its pass or a look in flight. A look still
+   *  hasn't had a pass find that it takes work with its current credential, is backing off, is already due for its pass, or
+   *  has its pass or a look in flight. A look still
    *  waiting on the hub for a binding that has ended or had its credential replaced since is closed. Exposed for tests. */
   checkInbound(): void {
     if (this.stopped || !this.stopping) return;
@@ -707,7 +711,7 @@ export class NetworkConnectorService {
     if (!this.hasBindings) return;
     for (const binding of this.activeBindings) {
       const due = this.due.get(binding.id);
-      if (!due?.last?.receives || due.failing || due.at <= at || this.passing === binding.id) continue;
+      if (due?.receivesRevision == null || due.failing || due.at <= at || this.passing === binding.id) continue;
       let state = this.inbound.get(binding.id);
       if (!state) {
         // Spread first looks over the interval, so bindings don't all ask at once.
@@ -715,18 +719,25 @@ export class NetworkConnectorService {
         this.inbound.set(binding.id, state);
       }
       if (state.check || state.nextAt > at) continue;
+      // A look goes only with the credential a pass found takes work: the binding as it is now must still be active with
+      // that revision. A replaced credential waits for its own pass, which may find a different set of tools.
+      const now = this.deps.bindings.get(binding.id);
+      if (!now || now.state !== "active" || (now.credentialRevision ?? 0) !== due.receivesRevision) continue;
       const look = state;
       look.nextAt = at + Math.round(this.inboundCheckMs * (1 + (this.random() * 0.4 - 0.2)));
-      look.abort = new AbortController();
-      look.revision = binding.credentialRevision ?? 0;
-      look.check = checkNetworkInbound(this.deps, binding, { signal: look.abort.signal })
-        .then((found) => this.afterInboundCheck(binding.id, look, found))
+      const abort = new AbortController();
+      const revision = now.credentialRevision ?? 0;
+      look.abort = abort;
+      look.revision = revision;
+      look.check = checkNetworkInbound(this.deps, now, { signal: abort.signal })
+        .then((found) => this.afterInboundCheck(binding.id, look, found, abort.signal, revision))
         .catch(() => {})
         .finally(() => { look.check = null; look.abort = null; });
     }
   }
 
-  private afterInboundCheck(id: string, look: { nextAt: number; failures: number; seen: Set<string> }, found: NetworkInboundCheck): void {
+  private afterInboundCheck(id: string, look: { nextAt: number; failures: number; seen: Set<string> }, found: NetworkInboundCheck,
+    signal: AbortSignal, revision: number): void {
     if (this.stopped || this.inbound.get(id) !== look) return;
     if ("error" in found) {
       if (found.error === "ended") return;
@@ -736,6 +747,12 @@ export class NetworkConnectorService {
       look.nextAt = at + Math.min(this.intervalMs, this.inboundCheckMs * 2 ** look.failures);
       return;
     }
+    // The answer was read, but the look can still be closed while its connection closes: by a stop, a pass starting, an
+    // unbind or a new credential. A closed look's answer is no one's to use, and neither is one for a binding that's no
+    // longer active with the credential it was asked with: it marks nothing seen and makes nothing due.
+    if (signal.aborted) return;
+    const now = this.deps.bindings.get(id);
+    if (!now || now.state !== "active" || (now.credentialRevision ?? 0) !== revision) return;
     look.failures = 0;
     // A look sees only the first page, so an item missing from it may still be waiting behind newer ones. Signalled ids are
     // remembered across pages, those seen again moved to the newest end, and the oldest dropped past the limit: one that
@@ -810,15 +827,19 @@ export class NetworkConnectorService {
         // A result that became ready during this pass may have been read before it closed; it keeps the binding due.
         const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
         // Soon after connect, a network still setting the participant up isn't a failure to back off from.
+        // A pass qualifies its own credential revision for looks when it found the binding takes work, unless it ended on
+        // the credential's change: the replacement is qualified by a pass of its own.
+        const receivesRevision = pass.receives && pass.error !== "credential_changed" ? binding.credentialRevision ?? 0 : null;
         if (pass.settingUp && at - Date.parse(binding.createdAt) < SETUP_WINDOW_MS) {
           this.due.set(binding.id, { at: at + Math.min(SETUP_RETRY_MS, this.intervalMs), backoffMs: due?.backoffMs ?? this.intervalMs,
-            failing: due?.failing ?? false, last: pass });
+            failing: due?.failing ?? false, last: pass, receivesRevision });
           continue;
         }
         const failing = pass.error === "unavailable" || pass.error === "refused" || pass.error === "credential" || pass.error === "local";
         const backoffMs = failing ? Math.min(this.maxBackoffMs, (due?.backoffMs ?? this.intervalMs) * 2) : this.intervalMs;
         const jitter = 1 + (this.random() * 0.4 - 0.2);
-        this.due.set(binding.id, { at: readyMeanwhile && !failing ? at : at + Math.round(backoffMs * jitter), backoffMs, failing, last: pass });
+        this.due.set(binding.id, { at: readyMeanwhile && !failing ? at : at + Math.round(backoffMs * jitter), backoffMs, failing, last: pass,
+          receivesRevision });
         if (readyMeanwhile && !failing) this.roundWanted = true;
       }
     })();
