@@ -24,6 +24,8 @@ import {
   resolveStuckSweepIntervalSeconds,
   runStuckSweep,
 } from "./domain/queue-stuck-sweep.js";
+import { runRemoteBlockerPass, type RemoteHostReads } from "./domain/remote-blocker.js";
+import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { seatEvidenceReader } from "./domain/seat-evidence.js";
 import { seatSignedOut } from "./domain/agent-activity-store.js";
 import {
@@ -189,6 +191,8 @@ export function startStuckSweepScheduler(deps: {
   contextUsageStore?: import("./domain/context-usage-store.js").ContextUsageStore;
   /** A seat signed out of its provider gets no finding of its own (seatSignedOut). */
   agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "latestUnsupersededProviderFailure">;
+  /** How the check of `host:` blockers reaches other hosts (set by createApp; absent: the registry and global fetch). */
+  remoteHostReads?: RemoteHostReads;
 }): { stop(): void } | null {
   const queueRepo = deps.queueRepo;
   if (!queueRepo) return null;
@@ -203,9 +207,20 @@ export function startStuckSweepScheduler(deps: {
   let skipped = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  // The check of rows waiting on another host's item runs on the same tick, with its own one-at-a-time flag: a slow host
+  // never holds back the local sweep, and a long local sweep never holds back the check.
+  let remoteRunningSince: string | null = null;
+  const runRemoteOnce = (): void => {
+    if (remoteRunningSince) return;
+    remoteRunningSince = new Date().toISOString();
+    void Promise.resolve(runRemoteBlockerPass({ repo: queueRepo, loadRegistry: loadHostRegistry, ...deps.remoteHostReads })).catch((err: unknown) => {
+      console.error(`[remote-blocker] pass error: ${err instanceof Error ? err.message : String(err)}`);
+    }).finally(() => { remoteRunningSince = null; });
+  };
   const runOnce = (): void => {
     if (stopped) return;
     timer = setTimeout(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
+    runRemoteOnce();
     if (runningSince) {
       // Never silent: a pass that hangs (an awaited send that never settles) shows up here on every tick.
       skipped++;

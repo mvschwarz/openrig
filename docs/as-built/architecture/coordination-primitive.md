@@ -454,6 +454,30 @@ message-passing closure (never 2PC).**
   create and close in process. The
   hot-potato validation contract (§3) is unweakened across the boundary: the
   cross-host close always records `handed_off_to` with a target.
+- **Parking on another host's item.** A park may name an item a registered
+  host keeps as `host:<hostId>/<full qitemId>` (`--on`, `--blocked-on`,
+  `blockedOn`); `--host` still names where the ROW is, so the blocker host is
+  resolved from that row's daemon registry. It is a typed gate
+  (`work-rules/src/queue-blocker.ts:2`, `:17`): no local lookup, no `blocker`
+  wake arm, and no `blocker_no_local_item` advisory. The
+  park route reads the item from its host first
+  (`remoteBlockerParkCheck`, `routes/queue.ts:434`): an unknown, pull or ssh
+  host, this daemon itself, a missing item or a closed one is refused as a
+  local blocker is; no answer (unreachable, auth-failed, remote-error) still
+  parks, with the `remote_blocker_state_unknown` advisory. Nothing is pushed
+  between daemons: `runRemoteBlockerPass` (`domain/remote-blocker.ts:164`)
+  runs on the stuck-sweep tick with its own in-flight flag
+  (`index.ts:213`), at most 50 reads per pass under a 60 s deadline, one read
+  per ref, and a per-host backoff capped at 1 h after an unreachable read. A
+  closed item ends or moves the wait through the same per-row step as a local
+  blocker's close (`applyRemoteBlockerOutcome` →
+  `releaseOrRebindWaiter`, `queue-repository.ts:6804`, `:6724`; a session
+  on that host is never the waiting row's owner), fenced on
+  `state = 'blocked' AND blocked_on = <ref>`; a 404 found by a pass, or a
+  handoff whose host doesn't say which row it made, keeps the wait. What was
+  last read is in memory only, shown as `waiting.blocker.remote`
+  (`unknown`/`unchecked` after a restart until the boot pass), and a `host:` park's response carries `backstopArmed` for the
+  `--wake-after`/`--wake-watchdog` that covers an unreachable host.
 
 ## 4. Coordination events
 
