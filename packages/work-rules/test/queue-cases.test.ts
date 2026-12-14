@@ -3,9 +3,10 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
-  closureFieldsRefusal, CORE_CLAIM_POLICY, QUEUE_CASES, ReferenceStore, refusalOf, reopenRefusal, WORK_RULES_VERSION,
-  WorkQueue, type CaseStore, type WorkHost, type WorkItem,
+  closureFieldsRefusal, CORE_CLAIM_POLICY, ReferenceStore, reopenRefusal, WORK_RULES_VERSION, WorkQueue, type WorkHost,
+  type WorkItem,
 } from "../src/index.js";
+import { QUEUE_CASES, refusalOf, type CaseStore } from "../src/queue-case-table.js";
 
 type Host = "core" | "hub";
 
