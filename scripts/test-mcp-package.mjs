@@ -1,5 +1,4 @@
-// After building daemon, CLI and TUI: exercise the packed public entry without workspace aliases or a live daemon.
-import assert from "node:assert/strict";
+// Generated from test-mcp-package.mts by npm run generate:script-entries.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +6,6 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { rewriteDaemonImports, rewriteWorkRulesImports } from "./rewrite-daemon-imports.mjs";
 import { packEntry } from "./npm-pack-json.mjs";
-
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "packages/cli");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-mcp-package-"));
@@ -15,49 +13,50 @@ const stage = path.join(temp, "stage");
 const consumer = path.join(temp, "consumer");
 const home = path.join(temp, "home");
 const env = { PATH: process.env.PATH, HOME: home, OPENRIG_HOME: path.join(home, ".openrig"),
-  ...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}) };
+    ...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}) };
 const run = (cmd, args, cwd = consumer, childEnv = env) => execFileSync(cmd, args, { cwd, env: childEnv, encoding: "utf8", timeout: 60_000 });
-
 try {
-  fs.mkdirSync(stage);
-  fs.copyFileSync(path.join(cli, "package.json"), path.join(stage, "package.json"));
-  for (const name of ["mcp.js", "mcp.d.ts"]) fs.copyFileSync(path.join(cli, name), path.join(stage, name));
-  fs.cpSync(path.join(cli, "dist"), path.join(stage, "dist"), { recursive: true });
-  fs.mkdirSync(path.join(stage, "daemon"));
-  fs.cpSync(path.join(root, "packages/daemon/dist"), path.join(stage, "daemon/dist"), { recursive: true });
-  // The release ships daemon/assets beside daemon/dist (build-package.sh), and compiled daemon modules import its
-  // top-level runtime modules (for example ../assets/claude-hook-bridge.cjs). Stage those, and the Windows runtime that
-  // compiled daemon modules import from its plugin folder (platform-env.ts, windows-command.ts) on every platform.
-  fs.mkdirSync(path.join(stage, "daemon/assets"));
-  const daemonAssets = path.join(root, "packages/daemon/assets");
-  for (const name of fs.readdirSync(daemonAssets)) {
-    if (/\.(cjs|d\.cts)$/.test(name)) fs.copyFileSync(path.join(daemonAssets, name), path.join(stage, "daemon/assets", name));
-  }
-  const windowsRuntime = "plugins/openrig/hooks/scripts/windows-runtime.cjs";
-  fs.mkdirSync(path.join(stage, "daemon/assets", path.dirname(windowsRuntime)), { recursive: true });
-  fs.copyFileSync(path.join(daemonAssets, windowsRuntime), path.join(stage, "daemon/assets", windowsRuntime));
-  fs.mkdirSync(path.join(stage, "tui"));
-  fs.cpSync(path.join(root, "packages/tui/dist"), path.join(stage, "tui/dist"), { recursive: true });
-  // The release ships the work rules beside the daemon (build-package.sh), and the daemon imports them.
-  fs.mkdirSync(path.join(stage, "work-rules"));
-  fs.cpSync(path.join(root, "packages/work-rules/dist"), path.join(stage, "work-rules/dist"), { recursive: true });
-  // Use the actual release import rewrites, including declaration imports, on the staged compiled bytes.
-  rewriteDaemonImports({ cliDir: stage, daemonPackageJsonPath: path.join(root, "packages/daemon/package.json") });
-  rewriteWorkRulesImports({ cliDir: stage, workRulesPackageJsonPath: path.join(root, "packages/work-rules/package.json") });
-  const packed = packEntry(run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", temp], stage,
-    { ...env, HOME: path.join(temp, "pack-home"), npm_config_cache: path.join(temp, "npm-cache") }));
-  const modules = path.join(consumer, "node_modules");
-  fs.mkdirSync(path.join(modules, "@openrig"), { recursive: true });
-  fs.mkdirSync(home);
-  run("tar", ["-xzf", path.join(temp, packed.filename), "-C", temp], temp);
-  fs.renameSync(path.join(temp, "package"), path.join(modules, "@openrig/cli"));
-  // Reuse installed third-party dependencies only. In particular no @openrig/daemon workspace link is visible here.
-  for (const name of fs.readdirSync(path.join(root, "node_modules"))) {
-    if (name.startsWith(".") || name === "@openrig") continue;
-    fs.symlinkSync(path.join(root, "node_modules", name), path.join(modules, name), "dir");
-  }
-  fs.writeFileSync(path.join(consumer, "package.json"), '{"type":"module"}\n');
-  fs.writeFileSync(path.join(consumer, "import.mjs"), `
+    fs.mkdirSync(stage);
+    fs.copyFileSync(path.join(cli, "package.json"), path.join(stage, "package.json"));
+    for (const name of ["mcp.js", "mcp.d.ts"])
+        fs.copyFileSync(path.join(cli, name), path.join(stage, name));
+    fs.cpSync(path.join(cli, "dist"), path.join(stage, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(stage, "daemon"));
+    fs.cpSync(path.join(root, "packages/daemon/dist"), path.join(stage, "daemon/dist"), { recursive: true });
+    // The release ships daemon/assets beside daemon/dist (build-package.sh), and compiled daemon modules import its
+    // top-level runtime modules (for example ../assets/claude-hook-bridge.cjs). Stage those, and the Windows runtime that
+    // compiled daemon modules import from its plugin folder (platform-env.ts, windows-command.ts) on every platform.
+    fs.mkdirSync(path.join(stage, "daemon/assets"));
+    const daemonAssets = path.join(root, "packages/daemon/assets");
+    for (const name of fs.readdirSync(daemonAssets)) {
+        if (/\.(cjs|d\.cts)$/.test(name))
+            fs.copyFileSync(path.join(daemonAssets, name), path.join(stage, "daemon/assets", name));
+    }
+    const windowsRuntime = "plugins/openrig/hooks/scripts/windows-runtime.cjs";
+    fs.mkdirSync(path.join(stage, "daemon/assets", path.dirname(windowsRuntime)), { recursive: true });
+    fs.copyFileSync(path.join(daemonAssets, windowsRuntime), path.join(stage, "daemon/assets", windowsRuntime));
+    fs.mkdirSync(path.join(stage, "tui"));
+    fs.cpSync(path.join(root, "packages/tui/dist"), path.join(stage, "tui/dist"), { recursive: true });
+    // The release ships the work rules beside the daemon (build-package.sh), and the daemon imports them.
+    fs.mkdirSync(path.join(stage, "work-rules"));
+    fs.cpSync(path.join(root, "packages/work-rules/dist"), path.join(stage, "work-rules/dist"), { recursive: true });
+    // Use the actual release import rewrites, including declaration imports, on the staged compiled bytes.
+    rewriteDaemonImports({ cliDir: stage, daemonPackageJsonPath: path.join(root, "packages/daemon/package.json") });
+    rewriteWorkRulesImports({ cliDir: stage, workRulesPackageJsonPath: path.join(root, "packages/work-rules/package.json") });
+    const packed = packEntry(run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", temp], stage, { ...env, HOME: path.join(temp, "pack-home"), npm_config_cache: path.join(temp, "npm-cache") }));
+    const modules = path.join(consumer, "node_modules");
+    fs.mkdirSync(path.join(modules, "@openrig"), { recursive: true });
+    fs.mkdirSync(home);
+    run("tar", ["-xzf", path.join(temp, packed.filename), "-C", temp], temp);
+    fs.renameSync(path.join(temp, "package"), path.join(modules, "@openrig/cli"));
+    // Reuse installed third-party dependencies only. In particular no @openrig/daemon workspace link is visible here.
+    for (const name of fs.readdirSync(path.join(root, "node_modules"))) {
+        if (name.startsWith(".") || name === "@openrig")
+            continue;
+        fs.symlinkSync(path.join(root, "node_modules", name), path.join(modules, name), "dir");
+    }
+    fs.writeFileSync(path.join(consumer, "package.json"), '{"type":"module"}\n');
+    fs.writeFileSync(path.join(consumer, "import.mjs"), `
     import assert from "node:assert/strict";
     import { fileURLToPath } from "node:url";
     import fs from "node:fs";
@@ -87,8 +86,8 @@ try {
     assert.equal(JSON.parse(fs.readFileSync(fileURLToPath(import.meta.resolve("@openrig/cli/package.json")), "utf8")).name, "@openrig/cli");
     assert.deepEqual(fs.readdirSync(process.env.HOME), []);
   `);
-  run(process.execPath, [path.join(consumer, "import.mjs")]);
-  fs.writeFileSync(path.join(consumer, "consumer.ts"), `
+    run(process.execPath, [path.join(consumer, "import.mjs")]);
+    fs.writeFileSync(path.join(consumer, "consumer.ts"), `
     import { startMcpHttpServer, McpHttpConfigError, type McpHttpOptions, type McpAccess, type CallerResolver, type CallerResolution, type McpInstructionExtension, type BindingLeaveRequest, type BindingLeaveResult } from "@openrig/cli/mcp.js";
     const options: McpHttpOptions = { daemonUrl: "http://127.0.0.1:1", host: "127.0.0.1", port: 0, tokenFile: "local.json" };
     // @ts-expect-error a typed endpoint port must not degrade to any through the package declarations
@@ -122,9 +121,10 @@ try {
     const error: Error = new McpHttpConfigError("configuration");
     void endpoint; void error; void invalidPort; void invalidAccess;
   `);
-  run(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict",
-    "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "consumer.ts"]);
-  console.log("Packed MCP ESM import, legacy paths, side-effect checks and typed consumer passed (no live server).");
-} finally {
-  fs.rmSync(temp, { recursive: true, force: true });
+    run(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict",
+        "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "consumer.ts"]);
+    console.log("Packed MCP ESM import, legacy paths, side-effect checks and typed consumer passed (no live server).");
+}
+finally {
+    fs.rmSync(temp, { recursive: true, force: true });
 }
