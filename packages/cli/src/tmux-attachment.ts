@@ -4,7 +4,7 @@ import { hostname, networkInterfaces } from "node:os";
 import path from "node:path";
 import type { DaemonClient } from "./client.js";
 import { tmuxServerStartCommand } from "@openrig/daemon/tmux-server-start";
-import { bindNativeSessionName, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "@openrig/daemon/windows-launch";
+import { bindNativeSessionName, isPsmuxSessionAbsence, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "@openrig/daemon/windows-launch";
 
 export interface TmuxAttachment {
   session: string;
@@ -122,8 +122,7 @@ export async function resolveNativeAttachment(target: TmuxAttachment, exec: (fil
     exists: async name => {
       try { await run(["has-session", "-t", `=${name}`]); return true; }
       catch (error) {
-        const e = error as { code?: unknown; stdout?: unknown; stderr?: unknown; signal?: unknown; killed?: boolean };
-        if (e.code === 1 && e.stdout === "" && e.stderr === "" && !e.signal && !e.killed) return false;
+        if (isPsmuxSessionAbsence(error)) return false;
         throw error;
       }
     },

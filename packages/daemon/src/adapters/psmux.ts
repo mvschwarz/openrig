@@ -11,11 +11,12 @@ import { parentSessionEnvKeys } from "../domain/parent-session-env.js";
 import { windowsCmdBridgeInvocation, windowsPosixBridgeInvocation } from "../domain/windows-cmd-bridge.js";
 import { windowsPowerShell } from "../domain/windows-executables.js";
 import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
+import { isPsmuxSessionAbsence, isSilentPsmuxAbsence } from "./tmux-diagnostics.js";
 import { tmuxFormatLiteral, tmuxSessionNameFormat } from "./tmux-format.js";
 import { exactTarget } from "./tmux-server.js";
 import {
-  classifyWriteError, defaultTmuxFileOps, escapeTmuxCommandSeparator, isNoServerError, isSessionAbsenceError,
-  isTmuxTransportAbsentError, PANE_FORMAT, parseLines, parsePaneLine, shellQuote, TmuxAdapter, tmuxReportedError,
+  classifyWriteError, defaultTmuxFileOps, escapeTmuxCommandSeparator, isNoServerError,
+  isTmuxTransportAbsentError, PANE_FORMAT, parseLines, parsePaneLine, shellQuote, TmuxAdapter,
   type ArgvExecFn, type ExecFn, type SessionProbe, type StopPhase, type TmuxFileOps, type TmuxPane, type TmuxResult,
   type TmuxShellCommandOptions,
 } from "./tmux.js";
@@ -46,13 +47,6 @@ export function defaultPsmuxFileOps(): PsmuxFileOps {
 
 const SCOPED_TARGET = /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/;
 const CONSOLE_INPUT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-input.ps1");
-
-/** An empty exit 1 is psmux has-session's answer for an absent session; spawn, permission and
- *  transport failures carry diagnostics or another code. */
-function isSilentAbsence(error: unknown): boolean {
-  const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown; signal?: unknown; killed?: boolean };
-  return failure.code === 1 && failure.stdout === "" && failure.stderr === "" && !failure.signal && !failure.killed;
-}
 
 /**
  * The native Windows multiplexer (psmux). It speaks tmux's commands, but runs one server per session, so
@@ -98,7 +92,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   private async nativeSessionExists(physical: string): Promise<boolean> {
     try { await this.nativeRaw(["tmux", "has-session", "-t", `=${physical}`]); return true; }
     catch (error) {
-      if (isSilentAbsence(error) || isSessionAbsenceError(tmuxReportedError(error))) return false;
+      if (isPsmuxSessionAbsence(error)) return false;
       throw error;
     }
   }
@@ -384,7 +378,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   override async probeSession(name: string): Promise<SessionProbe> {
     try { return await super.probeSession(name); }
     catch (error) {
-      if (isSilentAbsence(error)) return { state: "absent" };
+      if (isSilentPsmuxAbsence(error)) return { state: "absent" };
       throw error;
     }
   }

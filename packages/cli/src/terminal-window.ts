@@ -10,6 +10,7 @@ import { DaemonTimeoutError, terminalAuthHeaders, type DaemonClient } from "./cl
 import { shellQuote } from "./cross-host-executor.js";
 import { prepareHerdrLaunchConfig } from "./herdr-launch-config.js";
 import { assertLocalTmux, isLocalTmuxHost, readTmuxServerArgs, tmuxAttachArgv, resolveNativeAttachment } from "./tmux-attachment.js";
+import { NativeSessionBindingError } from "@openrig/daemon/windows-launch";
 import { openRexView } from "./terminal-window-rex.js";
 import { findLiveHerdrWorkspace, fixedSizeWorkspaceNote, type HerdrTab, type LiveWorkspaceSearch } from "@openrig/daemon/herdr-live-workspace";
 import type { FollowControls, OpenAllResult, OpenAllRigResult, OpenViewResult } from "./commands/terminal.js";
@@ -241,17 +242,21 @@ async function windowsTerminal(deps: WindowDeps): Promise<string | { terminal: s
 async function windowsTerminalWindow(composed: Preview["composed"], deps: WindowDeps) {
   const server = readTmuxServerArgs(composed.localTmuxServer);
   const degraded = [...composed.degraded];
-  const opened: string[] = [];
   const pages = (await Promise.all(composed.pages.map(async page => (await Promise.all(page.map(async pane => {
     if (pane.host) {
       degraded.push({ seat: pane.seat, host: pane.host, reason: "Windows Terminal views attach local seats only; open this seat on its own host." });
       return [];
     }
-    opened.push(pane.seat);
     // A local tile's argv carries its session and the daemon's tmux (tile-attach.ts: sh,-c,script,name,session,tmux,...server).
     const argv = pane.attachArgv!;
-    const target = await resolveNativeAttachment({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, deps.exec);
-    return [{ title: pane.label, argv: tmuxAttachArgv(target, "win32") }];
+    try {
+      const target = await resolveNativeAttachment({ session: argv[4]!, command: [argv[5]!], serverArgs: server, readOnly: pane.readOnly }, deps.exec);
+      return [{ seat: pane.seat, title: pane.label, argv: tmuxAttachArgv(target, "win32") }];
+    } catch (error) {
+      if (!(error instanceof NativeSessionBindingError)) throw error;
+      degraded.push({ seat: pane.seat, host: "local", reason: error.message });
+      return [];
+    }
   }))).flat()))).filter(page => page.length);
   // wt.exe splits its command line at every unescaped ';'.
   const literal = (word: string) => word.replaceAll(";", "\\;");
@@ -272,7 +277,7 @@ async function windowsTerminalWindow(composed: Preview["composed"], deps: Window
     }
   }
   if (pages.length > 1) args.push(";", "focus-tab", "--target", "0");
-  return { args, opened, degraded, pages: pages.length };
+  return { args, opened: pages.flatMap(page => page.map(tile => tile.seat)), degraded, pages: pages.length };
 }
 
 /** One Windows Terminal window: a tab per composed page, a pane per seat attached in place with psmux. Source sessions stay intact. */
@@ -341,7 +346,14 @@ async function openAllWindowsTerminalWindows(client: DaemonClient, deps: WindowD
       continue;
     }
     const { composed, skipped = [] } = previewRes.data;
-    const { args, opened, degraded, pages } = await windowsTerminalWindow(composed, deps);
+    let window: Awaited<ReturnType<typeof windowsTerminalWindow>>;
+    try {
+      window = await windowsTerminalWindow(composed, deps);
+    } catch (err) {
+      failed(err instanceof Error ? err.message : String(err), { code: "terminal_window_failed", absent: composed.absent, degraded: composed.degraded, skipped });
+      continue;
+    }
+    const { args, opened, degraded, pages } = window;
     if (!pages) {
       const outcome = skipped.length > 0 && composed.absent.length === 0 ? "skipped" : "absent";
       rigs.push({ rig, rigId: identity.id, view, outcome, opened: [], absent: composed.absent, degraded, skipped });

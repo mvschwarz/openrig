@@ -42,12 +42,18 @@ it.skipIf(process.platform !== "win32" || !process.env.OPENRIG_TEST_PSMUX)("open
     await run(["set-option", "-t", `=${binding.physical}:`, NATIVE_LOGICAL_SESSION_OPTION, binding.marker!]);
     launch.mockClear();
     const ambiguous = await openTerminalWindow(client, "saved:legacy", undefined, deps);
-    expect(ambiguous).toMatchObject({ ok: false });
+    expect(ambiguous).toMatchObject({
+      ok: false, opened: [], windowAttempted: false,
+      degraded: [{ seat: name, reason: expect.stringContaining("Ambiguous native logical session name") }],
+    });
     expect(launch).not.toHaveBeenCalled();
     await run(["kill-session", "-t", `=${name}`]);
     await run(["set-option", "-t", `=${binding.physical}:`, NATIVE_LOGICAL_SESSION_OPTION, "wrong"]);
     const untrusted = await openTerminalWindow(client, "saved:legacy", undefined, deps);
-    expect(untrusted).toMatchObject({ ok: false });
+    expect(untrusted).toMatchObject({
+      ok: false, opened: [], windowAttempted: false,
+      degraded: [{ seat: name, reason: expect.stringContaining("no matching logical identity marker") }],
+    });
     expect(launch).not.toHaveBeenCalled();
   } finally {
     await run(["kill-session", "-t", `=${binding.physical}`]).catch(() => {});

@@ -82,6 +82,38 @@ describe("Windows Terminal view", () => {
     expect(steps.flat()).not.toContain("ssh");
   });
 
+  it.each([true, false])("degrades an absent mapped seat with a healthy seat present: %s", async mixed => {
+    const seats = mixed ? ["missing|mapped", "healthy"] : ["missing|mapped"];
+    const composed = composeView("saved:degraded", seats.map(seat => ({
+      seat, label: seat, tmuxSession: seat, host: null, readOnly: false, alive: true,
+    })), { resolveHost: () => null, localTmux: psmux, localTmuxServer: server });
+    const { deps, client, launch } = setup(composed);
+    const exec = deps.exec;
+    deps.exec = async (file, args) => {
+      if (file === psmux && args.includes("has-session")) {
+        throw Object.assign(new Error("Command failed: psmux has-session\ncan't find session: mapped"), {
+          code: 1, stdout: "", stderr: "can't find session: mapped",
+        });
+      }
+      return exec(file, args);
+    };
+
+    const result = await openTerminalWindow(client, "saved:degraded", undefined, deps);
+
+    expect(result).toMatchObject({
+      ok: mixed, opened: mixed ? ["healthy"] : [],
+      degraded: [{ seat: "missing|mapped", reason: "can't find session: missing|mapped" }],
+    });
+    if (mixed) {
+      expect(launch).toHaveBeenCalledOnce();
+      expect(commands(launch.mock.calls[0]![1])).toHaveLength(1);
+      expect(launch.mock.calls[0]![1].at(-1)).toBe("=healthy:");
+    } else {
+      expect(result).toMatchObject({ windowAttempted: false });
+      expect(launch).not.toHaveBeenCalled();
+    }
+  });
+
   it.each([
     [{ SystemRoot: "C:\\Windows", CI: "true" }, "This is a CI run."],
     [{ SystemRoot: "C:\\Windows", SSH_CONNECTION: "1 2 3 4" }, "SSH session"],
@@ -159,6 +191,28 @@ describe("Windows Terminal --all", () => {
       { rig: "empty", outcome: "absent" },
     ] });
     expect(launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains an earlier window request and continues when a later rig's session probe fails", async () => {
+    const { deps, client, launch } = setupAll({
+      "rig:r-a": { composed: local("r-a", ["a1"]) },
+      "rig:r-b": { composed: local("r-b", ["b|mapped"]) },
+      "rig:r-e": { composed: local("r-e", ["e1"]) },
+    });
+    const exec = deps.exec;
+    deps.exec = async (file, args) => {
+      if (file === psmux && args.includes("has-session")) throw new Error("psmux transport failed");
+      return exec(file, args);
+    };
+
+    const result = await openAllTerminalWindows(client, undefined, deps);
+
+    expect(result).toMatchObject({ ok: true, windowAttempted: true, rigs: [
+      { rig: "alpha", outcome: "opened", opened: ["a1"] },
+      { rig: "beta", outcome: "failed", opened: [], error: "psmux transport failed" },
+      { rig: "empty", outcome: "opened", opened: ["e1"] },
+    ] });
+    expect(launch.mock.calls.map(([, args]) => args.at(-1))).toEqual(["=a1:", "=e1:"]);
   });
 
   it("opens nothing and reads no rigs without a local desktop", async () => {
