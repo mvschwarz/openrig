@@ -8450,6 +8450,12 @@ export class QueueRepository {
     }
   }
 
+  /** A remembered routing result is reusable only when both registries were read, including a known empty registry. */
+  routingInputsReadable(): boolean {
+    const loaded = this.readHumanRegistry();
+    return (loaded.ok || loaded.noHumans === true) && !this.hostedRosterUnreadable();
+  }
+
   classifyDestinationOf(destinationSession: string): DestinationClass {
     const loaded = this.readHumanRegistry();
     // An address that once routed work to itself may still be a person's alias or a hosted member, which an unread
