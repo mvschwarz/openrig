@@ -7,8 +7,14 @@ const entries = [
   "npm-command.mts",
   "npm-pack-json.mts",
   "prepare-workspace-build.mts",
+  "rewrite-daemon-imports.mts",
   "run-package-build.mts",
+  "shard-balancing/history.mts",
   "shard-balancing/model.mts",
+  "shard-balancing/pilot-contract.mts",
+  "shard-balancing/pilot.mts",
+  "shard-balancing/plan.mts",
+  "shard-balancing/sequencer.mts",
 ];
 const check = process.argv.includes("--check");
 
@@ -23,7 +29,10 @@ for (const entry of entries) {
       newLine: ts.NewLineKind.LineFeed,
     },
   });
-  const output = `// Generated from ${path.basename(entry)} by npm run generate:script-entries.\n${outputText}`;
+  const banner = `// Generated from ${path.basename(entry)} by npm run generate:script-entries.\n`;
+  const output = outputText.startsWith("#!")
+    ? outputText.replace(/^#![^\n]*\n/, (shebang) => shebang + banner)
+    : banner + outputText;
   if (check) {
     if (readFileSync(destination, "utf8").replaceAll("\r\n", "\n") !== output) {
       console.error(`Stale generated entry: ${entry}. Run npm run generate:script-entries.`);

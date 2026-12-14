@@ -151,7 +151,7 @@ export function verifyShardCompleteness({
   shardReports,
   expectedShardCount,
   packageDir,
-  isolatedFiles = [],
+  isolatedFiles = /** @type {string[]} */ ([]),
 }) {
   const errors = [];
   const expected = [...new Set(expectedFiles.map((f) => normalizeTestPath(f, packageDir)))].sort();
