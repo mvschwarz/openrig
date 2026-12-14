@@ -24,7 +24,7 @@
 // connected to this machine shows them. Nothing local can see that window, so the result says placed, not seen; core
 // views never enter the Rig layout file, and closing one ends its verified viewers directly.
 import { mkdirSync } from "node:fs";
-import { mkdir, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { resumeScript, writeResumeScript } from "./rex-tile-files.js";
@@ -181,6 +181,9 @@ export interface HerdrAppProviderDeps {
   spacesDir?: string;
   /** Where each viewer's resume file goes (default: `tiles` beside `viewerCwd`). */
   tilesDir?: string;
+  /** How long a reconcile waits for a resumed viewer to write its pid before reading a different pid as another
+   *  program (default 1 s). */
+  resumeSettleMs?: number;
   /** Installs or checks OpenRig's mods in this app home; never replaces a mod the person changed. `ok: false` only when a
    *  needed mod is missing and could not be installed; a folder left as the person's is a note, and the view opens. */
   ensureMods(): Promise<{ ok: true; notes?: string[] } | { ok: false; error: string }>;
@@ -251,6 +254,19 @@ export class HerdrAppProvider implements TerminalProvider {
   private gatePath(nonce: string): string { return join(this.deps.viewerCwd, `${nonce}.shown`); }
   /** This viewer's resume file. */
   private tilePath(nonce: string): string { return join(this.deps.tilesDir ?? join(dirname(this.deps.viewerCwd), "tiles"), `${nonce}.sh`); }
+  /** The pid this viewer's resume file wrote at its last start. */
+  private pidPath(nonce: string): string { return join(this.deps.tilesDir ?? join(dirname(this.deps.viewerCwd), "tiles"), `${nonce}.pid`); }
+
+  /** Whether a kept terminal whose program herdr-core restarted runs this viewer again. herdr-core reports a recovered
+   *  terminal's argv as its shell whether it ran the resume command or fell back to a shell (herdr-core 0.1.23
+   *  `kept.rs`), but its resume launch execs into the command, so the resumed viewer keeps the terminal's pid, which
+   *  the viewer's script wrote at its start. A pid that differs is a different program; anything unreadable is unknown. */
+  private async resumedAs(nonce: string, pid: unknown): Promise<"viewer" | "other" | "unknown"> {
+    if (typeof pid !== "number") return "unknown";
+    const written = await readFile(this.pidPath(nonce), "utf8").then((text) => Number(text.trim()), () => Number.NaN);
+    if (!Number.isInteger(written) || written <= 0) return "unknown";
+    return written === pid ? "viewer" : "other";
+  }
 
   /** How hc runs a viewer so herdr-core can restart it: `/bin/sh <file>`, where the file reports that command as the
    *  terminal's resume record (OSC 7577) and then runs `program`. After herdr-core loses the program (a core restart, a
@@ -260,11 +276,14 @@ export class HerdrAppProvider implements TerminalProvider {
   private resumable(nonce: string, program: string[], label?: string): { argv: string[]; keep?: true } {
     const file = this.tilePath(nonce);
     const launcher = ["/bin/sh", "-c", 'exec /bin/sh "$1"', "openrig-viewer", file];
-    const argv = label ? tabLabelledArgv(launcher, label) : launcher;
+    // herdr-core refuses a resume record whose arguments hold control characters (herdr-core 0.1.23 `resume/protocol.rs`),
+    // so the tab name in the record has them as spaces; the viewer program keeps the label as it is.
+    const argv = label ? tabLabelledArgv(launcher, label.replace(/[\u0000-\u001f\u007f]/g, " ")) : launcher;
     try {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       writeResumeScript(file, resumeScript(argv, program,
-        "# An OpenRig viewer in herdr-core: tells herdr-core how to restart it, then runs the viewer. Written by the OpenRig daemon."));
+        "# An OpenRig viewer in herdr-core: tells herdr-core how to restart it, then runs the viewer. Written by the OpenRig daemon.",
+        this.pidPath(nonce)));
       return { argv, keep: true };
     } catch {
       return { argv: program };
@@ -401,7 +420,8 @@ export class HerdrAppProvider implements TerminalProvider {
    *  running the tile composed now, with the same title, and no gate past its window (that cell says to open the view
    *  again); otherwise they're stale, and the open replaces them. Records of any other view are never touched. */
   private earlierOpen(state: ClientState, view: ComposedView, core: boolean): { reuse: ViewRecord[] | null; stale: string[] } {
-    const records = state.views.filter((r) => r.source.view === view.id && (r.placement === "core") === core)
+    // An open already replaced, waiting for its successor to show, is neither reused nor replaced again.
+    const records = state.views.filter((r) => r.source.view === view.id && (r.placement === "core") === core && !r.supersededBy)
       .sort((a, b) => a.source.page - b.source.page);
     if (!records.length) return { reuse: null, stale: [] };
     const same = records.length === view.pages.length && records.every((record, i) => {
@@ -471,8 +491,28 @@ export class HerdrAppProvider implements TerminalProvider {
           }
         } else if (Array.isArray(seen.record.argv) && JSON.stringify(seen.record.argv) !== JSON.stringify(viewer.argv)) {
           // herdr-core gives a kept terminal whose program it lost (a core restart, a reboot) its resume command, which
-          // runs this viewer again with the same argv, or else a shell in the same place, with the same address: no
-          // longer this viewer. It's left running and never typed into, and a Rig layout cell stops showing it.
+          // runs this viewer again, or else a shell in the same place, with the same address, and reports the shell's
+          // argv either way. A viewer that resumed is this viewer; one that can't be told apart is left as it is and
+          // said once; anything else is no longer this viewer. That is left running and never typed into, and a Rig
+          // layout cell stops showing it.
+          let resumed = viewer.keep ? await this.resumedAs(viewer.nonce, seen.record.pid) : "other";
+          // The resumed viewer writes its pid as it starts, which can be just after herdr-core reports the restart.
+          if (resumed === "other" && viewer.keep) {
+            await this.sleep(this.deps.resumeSettleMs ?? 1_000);
+            resumed = await this.resumedAs(viewer.nonce, seen.record.pid);
+          }
+          if (resumed === "viewer") {
+            if (viewer.resumeUnknown) { delete viewer.resumeUnknown; journalChanged = true; }
+            continue;
+          }
+          if (resumed === "unknown") {
+            if (!viewer.resumeUnknown) {
+              viewer.resumeUnknown = true;
+              journalChanged = true;
+              notes.push(`${viewer.label}: viewer ${viewer.terminal} came back after herdr-core lost its program, and OpenRig can't tell whether it runs the viewer again; it's left as it is.`);
+            }
+            continue;
+          }
           viewer.state = "replaced";
           if (inCore) {
             journalChanged = true;
@@ -496,6 +536,16 @@ export class HerdrAppProvider implements TerminalProvider {
       await this.deps.files.save(state);
     }
     if (state.pendingEnds.length) notes.push(...await this.endPending(state));
+    // Earlier opens a reopen replaced go once herdr-app shows their successor (or the successor is gone).
+    const superseded = state.views.filter((v) => v.supersededBy);
+    if (superseded.length) {
+      const shown = new Set((await this.deps.files.readAck().catch(() => null))?.terminals ?? []);
+      const done = superseded.filter((old) => {
+        const next = state.views.find((v) => v.id === old.supersededBy);
+        return !next || next.viewers.some((v) => v.state === "live" && v.terminal && shown.has(v.terminal));
+      });
+      if (done.length) notes.push(...await this.retire(state, done.map((v) => v.id)));
+    }
     return notes;
   }
 
@@ -596,7 +646,13 @@ export class HerdrAppProvider implements TerminalProvider {
     const revealed = await this.reveal(records, revision);
     notes.push(...revealed.notes);
     await this.deps.files.save(state);
-    if (stale.length) notes.push(...await this.retire(state, stale));
+    if (stale.length && revealed.confirmed) notes.push(...await this.retire(state, stale));
+    else if (stale.length) {
+      // Not shown yet: the earlier open stays, marked, and a later reconcile retires it once herdr-app shows this one.
+      for (const view of state.views) if (stale.includes(view.id)) view.supersededBy = records[0]!.id;
+      await this.deps.files.save(state);
+      notes.push("The earlier open of this view stays until herdr-app shows this one; OpenRig closes it then.");
+    }
     // Viewers this write released (kept from an earlier failed rewrite) end now, once the app shows it.
     if (state.pendingEnds.length) notes.push(...await this.endPending(state));
     // `opened` is what the app is known to show (terminal-provider.ts); an unconfirmed view keeps its journal and
@@ -922,10 +978,11 @@ export class HerdrAppProvider implements TerminalProvider {
     return notes;
   }
 
-  /** Removes a viewer's gate and resume files once the viewer is gone. */
+  /** Removes a viewer's gate, resume and pid files once the viewer is gone. */
   private async forget(nonce: string): Promise<void> {
     await rm(this.gatePath(nonce), { force: true }).catch(() => {});
     await rm(this.tilePath(nonce), { force: true }).catch(() => {});
+    await rm(this.pidPath(nonce), { force: true }).catch(() => {});
   }
 
   /** Ends a viewer only when the journal, its labels and its exact argv all say it is this OpenRig's. `kept`: still
@@ -955,9 +1012,10 @@ export class HerdrAppProvider implements TerminalProvider {
     if (seen.state === "gone") { await this.forget(end.nonce); return { kept: false }; }
     if (seen.state === "unknown") return { kept: true, note: `Viewer ${terminal} was left running for now: core could not be asked (${seen.reason}).` };
     const t = seen.record;
+    // A viewer herdr-core resumed reports its shell's argv; it's still this viewer when it runs as the pid it wrote.
     const ours = t.labels?.["openrig.role"] === "viewer" && t.labels?.["openrig.op"] === end.nonce
       && t.labels?.["openrig.daemon"] === this.deps.daemonInstance
-      && JSON.stringify(t.argv) === JSON.stringify(end.argv);
+      && (JSON.stringify(t.argv) === JSON.stringify(end.argv) || await this.resumedAs(end.nonce, t.pid) === "viewer");
     if (!ours) return { kept: false, left: true, note: `Viewer ${terminal} was left in place: it can't be verified as this OpenRig's.` };
     const killed = await this.deps.hc(["kill", terminal]);
     if (killed.exit === 0) await this.forget(end.nonce);

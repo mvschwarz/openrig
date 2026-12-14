@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,19 +29,35 @@ const composed = (panes: ComposedPane[]): ComposedView => ({
 
 /** The resume file a viewer's argv runs (`/bin/sh -c 'exec /bin/sh "$1"' … <file>`): its last word. */
 const resumeFileOf = (argv: readonly string[]) => argv[argv.length - 1]!;
-/** The viewer program a resume file runs: its `exec` line, unquoted. */
+/** The viewer program a resume file runs: its `exec` command, unquoted. It's the file's last command, and a quoted word
+ *  can hold a newline, so it runs to the end of the file. */
 function programOf(t: { argv: readonly string[] }): string[] {
-  const line = readFileSync(resumeFileOf(t.argv), "utf8").split("\n").find((l) => l.startsWith("exec "))!.slice(5);
+  const text = readFileSync(resumeFileOf(t.argv), "utf8");
+  const line = text.slice(text.indexOf("\nexec ") + "\nexec ".length).replace(/\n$/, "");
   const words: string[] = [];
   let word = "";
   for (let i = 0; i < line.length; i++) {
     if (line[i] === " ") { words.push(word); word = ""; continue; }
     if (line.startsWith(`"'"`, i)) { word += "'"; i += 2; continue; }
     const end = line.indexOf("'", i + 1);
+    if (end < 0) throw new Error(`unterminated quote in ${resumeFileOf(t.argv)}`);
     word += line.slice(i + 1, end);
     i = end;
   }
   return [...words, word];
+}
+/** A shell herdr-core runs in a recovered terminal, and reports as its argv whatever it ran (herdr-core 0.1.23 kept.rs). */
+const CORE_SHELL = ["/bin/bash", "-l"];
+/** Runs a viewer's resume file as herdr-core's resume launch does, which execs into it, with the viewer program itself
+ *  left out: the file writes its own pid, and that is the terminal's pid. */
+function runResume(argv: readonly string[]): number {
+  const file = resumeFileOf(argv);
+  const stub = `${file}.run`;
+  const text = readFileSync(file, "utf8");
+  writeFileSync(stub, `${text.slice(0, text.indexOf("\nexec "))}\nexit 0\n`);
+  const run = spawnSync("/bin/sh", [stub], { env: { PATH: process.env["PATH"] } });
+  rmSync(stub, { force: true });
+  return run.pid!;
 }
 /** The command a resume file reports as its OSC 7577 resume record, or null without a file. */
 function recordOf(argv: readonly string[]): string[] | null {
@@ -57,7 +73,8 @@ class World {
   /** The strip renders new writes (the app's watcher applied them). */
   applies = true;
   statusKind: AppReply["kind"] = "ok";
-  terminals = new Map<string, { state: string; argv: string[]; labels: Record<string, string>; keep?: boolean }>();
+  terminals = new Map<string, { state: string; argv: string[]; labels: Record<string, string>; keep?: boolean; pid?: number; resumeArgv?: string[] }>();
+  nextPid = 50_000;
   next = 10;
   failRun = new Set<number>();
   failRunKind = "invalid_params";
@@ -76,13 +93,16 @@ class World {
   onRun: (() => void) | null = null;
   constructor(readonly home: string) {}
 
-  /** herdr-core restarts (`hc server stop`, then start): a terminal started without --keep is gone; a kept one comes
-   *  back at its address running the command its resume record names, or a plain shell when it reported none. */
+  /** herdr-core restarts (`hc server stop`, then start), as 0.1.23 does: a terminal started without --keep is gone. A
+   *  kept one comes back at its address with its shell as its reported argv either way; it runs its resume record's
+   *  command (here: the resume file, which writes its pid) when it reported one, else a plain shell with a new pid. */
   restart() {
     for (const [address, t] of this.terminals) {
       if (t.state !== "live") continue;
       if (!t.keep) { this.terminals.delete(address); continue; }
-      t.argv = recordOf(t.argv) ?? ["/bin/bash"];
+      const record = t.resumeArgv ? recordOf(t.resumeArgv) : null;
+      t.argv = CORE_SHELL;
+      t.pid = record ? runResume(record) : this.nextPid++;
     }
     this.log.push("core:restart");
   }
@@ -134,7 +154,10 @@ class World {
         return { exit: -1, json: null, stdout: "", error: { message: "hc timed out" } };
       }
       const address = `t${this.next++}`;
-      this.terminals.set(address, { state: "live", argv, labels, keep: args.includes("--keep") });
+      const keep = args.includes("--keep");
+      // A kept viewer's program is its resume file, which writes its pid as it starts.
+      this.terminals.set(address, { state: "live", argv, labels, keep,
+        ...(keep ? { resumeArgv: argv, pid: runResume(argv) } : { pid: this.nextPid++ }) });
       this.log.push(`run:${address}`);
       this.onRun?.();
       return { exit: 0, json: { address, state: "live" }, stdout: "" };
@@ -143,7 +166,7 @@ class World {
       if (this.coreDown) return { exit: -1, json: null, stdout: "", error: { message: "timed out" } };
       const t = this.terminals.get(args[2]!);
       if (!t) return { exit: 3, json: null, stdout: "", error: { kind: "not_found" } };
-      return { exit: 0, json: { address: args[2], ...t, pid: 4000, foreground: { pid: 4000 } }, stdout: "" };
+      return { exit: 0, json: { address: args[2], ...t, pid: t.pid ?? 4000, foreground: { pid: t.pid ?? 4000 } }, stdout: "" };
     }
     if (verb === "kill") { this.terminals.get(args[1]!)!.state = "finished"; this.log.push(`kill:${args[1]}`); return { exit: 0, json: null, stdout: "" }; }
     if (verb === "ls") {
@@ -182,6 +205,7 @@ function makeProvider(opts: { ackTimeoutMs?: number; gateWindowMs?: number; gate
   provider = new HerdrAppProvider({
     files, app: world.app(files) as never, hc, daemonInstance: "inst1", viewerCwd: join(home, "viewers"),
     ensureMods: opts.ensureMods ?? (async () => ({ ok: true })), ackTimeoutMs: opts.ackTimeoutMs ?? 300, nonce: () => `n${++n}`, now: () => world.clock,
+    resumeSettleMs: 0,
     ...(opts.hostname ? { hostname: () => opts.hostname! } : {}),
     gatePollMs: opts.gatePollMs ?? 20, ...(opts.gateWindowMs !== undefined ? { gateWindowMs: opts.gateWindowMs } : {}),
   });
@@ -744,7 +768,7 @@ describe("HerdrAppProvider core placement: no window on this machine, a herdr-co
     const opened = await coreOpen([pane("dev.build@demo"), pane("dev.qa@demo")]);
     world.log = [];
     world.terminals.get("t10")!.state = "finished"; // its tab was closed
-    world.terminals.get("t11")!.argv = ["/bin/bash"]; // core kept it and lost its program
+    Object.assign(world.terminals.get("t11")!, { argv: ["/bin/bash"], pid: 99_999 }); // core kept it and lost its program: a shell, a new process
     expect(await provider.reconcile()).toEqual([
       "dev.build · S1: its viewer ended outside OpenRig (its tab was closed, or herdr-core ended it).",
       "dev.qa · S1: viewer t11 came back as a plain shell after herdr-core lost its program; OpenRig left it running, close its tab.",
@@ -766,7 +790,7 @@ describe("HerdrAppProvider core placement: no window on this machine, a herdr-co
     makeProvider({ hostname: "box" });
     const opened = await coreOpen([pane("dev.build@demo"), pane("dev.qa@demo")]);
     const folder = join(home, "spaces", `demo-${opened.space!.id}`);
-    world.terminals.get("t11")!.argv = ["/bin/bash"]; // core lost its program after the last reconcile
+    Object.assign(world.terminals.get("t11")!, { argv: ["/bin/bash"], pid: 99_999 }); // core lost its program after the last reconcile: a shell, a new process
     world.log = [];
     const closed = await provider.closeView(opened.space!.id);
     const said = closed.notes?.join(" ") ?? "";
@@ -866,6 +890,53 @@ describe("HerdrAppProvider across a herdr-core restart, and opening a view again
     world.restart();
     expect(await provider.reconcile()).toEqual([]);
     expect((await files.load()).views.flatMap((v) => v.viewers).map((v) => v.state)).toEqual(["live", "live", "live"]);
+    // herdr-core reports a resumed terminal's argv as its shell; it's still OpenRig's viewer, so closing the view ends it.
+    expect(world.terminals.get("t10")!.argv).toEqual(CORE_SHELL);
+    world.statusKind = "ok";
+    const rigView = (await files.load()).views.find((v) => v.placement !== "core")!;
+    await provider.closeView(rigView.id);
+    expect([world.terminals.get("t10")!.state, world.terminals.get("t11")!.state]).toEqual(["finished", "finished"]);
+  });
+
+  it("a kept viewer herdr-core restarted whose pid it can't check is left as it is and said once, never removed", async () => {
+    await provider.openView(composed([pane("dev.build@demo")]));
+    rmSync(join(home, "tiles", "n2.pid"));
+    world.restart();
+    // The resumed viewer writes its pid again as it starts; take that away to leave nothing to check against.
+    rmSync(join(home, "tiles", "n2.pid"));
+    const notes = await provider.reconcile();
+    expect(notes).toEqual([expect.stringContaining("dev.build · S1: viewer t10 came back after herdr-core lost its program, and OpenRig can't tell whether it runs the viewer again; it's left as it is.")]);
+    expect(await provider.reconcile()).toEqual([]);
+    expect((await files.load()).views[0]!.viewers.map((v) => [v.terminal, v.state])).toEqual([["t10", "live"]]);
+    expect(shownTerminals()).toEqual(["t10"]);
+  });
+
+  it("a reopen whose new view herdr-app hasn't shown keeps the earlier open, and closes it once the app shows the new one", async () => {
+    const first = await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo")]));
+    world.terminals.get("t10")!.state = "finished"; // a viewer ended, so the earlier open is stale
+    world.applies = false;
+    const again = await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo")]));
+    expect(again).toMatchObject({ ok: false, opened: [] });
+    expect(again.notes?.join(" ")).toContain("The earlier open of this view stays until herdr-app shows this one");
+    expect((await files.load()).views.map((v) => [v.id, v.supersededBy])).toEqual([[first.space!.id, again.space!.id], [again.space!.id, undefined]]);
+    expect(world.terminals.get("t11")!.state).toBe("live");
+    // The app shows the new view later: the next reconcile closes the earlier open, through the usual close.
+    world.applies = true;
+    world.render(files);
+    await provider.reconcile();
+    expect((await files.load()).views.map((v) => v.id)).toEqual([again.space!.id]);
+    expect(world.terminals.get("t11")!.state).toBe("finished");
+    expect(shownTerminals()).toEqual(["t12", "t13"]);
+  });
+
+  it("a tab name with control characters still makes a resume record herdr-core accepts; the viewer keeps its label", async () => {
+    const odd: ComposedPane = { ...pane("dev.build@demo"), label: "dev.build\t·\nS1" };
+    await coreOpen([odd]);
+    const t = world.terminals.get("t10")!;
+    const record = recordOf(t.argv)!;
+    expect(record.some((word) => /[\u0000-\u001f\u007f]/.test(word))).toBe(false);
+    expect(record[4]).toBe("dev.build · S1");
+    expect(programOf(t).slice(4, 5)).toEqual(["dev.build\t·\nS1"]);
   });
 
   it("a kept viewer herdr-core brings back as a plain shell (no resume record) is never shown as the viewer: its cell is rewritten without it, and the shell is left running", async () => {

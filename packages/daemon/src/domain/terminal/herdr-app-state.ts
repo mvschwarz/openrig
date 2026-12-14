@@ -28,6 +28,8 @@ export interface ViewerRecord {
   /** The pane's attach program as the view composed it (its tile, or its ssh command). A later open of the same view
    *  reuses this viewer only while that is unchanged. */
   tile?: string[];
+  /** herdr-core restarted this kept viewer's terminal, and whether it runs the viewer again couldn't be told: said once. */
+  resumeUnknown?: true;
   /** As the view composed the pane: a read-only tile only shows its seat; an interactive one takes typed keys. */
   readOnly: boolean;
   /** Interactive local viewers only. pending: the app hasn't shown it yet, so it takes no input; open: its gate file is
@@ -53,6 +55,8 @@ export interface ViewRecord {
   /** core: placed in herdr-core for a window on another machine, in no layout file. Absent: a view in the Rig layout. */
   placement?: "core";
   columns?: number;
+  /** A later open of the same view replaced this one, and herdr-app hasn't shown that open yet: this stays until it does. */
+  supersededBy?: string;
   viewers: ViewerRecord[];
 }
 
