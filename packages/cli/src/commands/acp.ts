@@ -349,7 +349,8 @@ Guide: rig context get reference/acp-agents.md#openrig-as-an-agent-in-acp-apps`)
       const run = readRun(runId);
       if (!run || !liveConnector(run)) { console.error(`No running rig acp run ${runId}`); process.exitCode = 1; return; }
       if (process.platform === "win32") {
-        requestCancel(join(runsDir(), `${canonicalRunId(runId, runsDir())}.cancel.json`), run.processStart);
+        if (!/^acp-[\w-]+$/.test(run.runId)) { console.error(`Invalid recorded ACP run ID for ${runId}`); process.exitCode = 1; return; }
+        requestCancel(join(runsDir(), `${run.runId}.cancel.json`), run.processStart);
       } else process.kill(run.pid, "SIGINT");
       console.log(`Cancel requested for ${runId}; its row ${run.qitemId} records what the agent acknowledges`);
     });

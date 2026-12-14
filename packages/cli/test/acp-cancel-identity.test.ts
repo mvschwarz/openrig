@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,7 +49,9 @@ it("rig acp cancel signals only the live run that wrote the record, never a reus
   expect(child.signalCode).toBeNull();
 
   record("acp-live", { processStart: start });
-  expect(await cancel("acp-live")).toBeUndefined();
+  linkSync(join(runs, "acp-live.json"), join(runs, "alias.json"));
+  expect(await cancel("alias")).toBeUndefined();
+  expect(existsSync(join(runs, "alias.cancel.json"))).toBe(false);
   expect(await exited).toBe(process.platform === "win32" ? null : "SIGINT");
   if (process.platform === "win32") {
     expect(child.exitCode).toBe(0);

@@ -7,6 +7,9 @@ import { findWindowsRunProcesses } from "@openrig/daemon/windows-process-facts";
  *  (PPID 1), which is how a run finds what it started without touching anything it didn't. */
 export const RUN_MARKER = "OPENRIG_ACP_RUN";
 
+/** Identifies a detached exec connector before it records its pid. */
+export const CONNECTOR_MARKER = "OPENRIG_EXEC_CONNECTOR";
+
 /** Only the pid: on macOS the listing carries the environment, which may hold secrets, so nothing else leaves here. */
 export interface RunProcess { pid: number }
 

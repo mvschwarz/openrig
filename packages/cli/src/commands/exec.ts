@@ -10,7 +10,7 @@ import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf } from "../session-name.js";
 import { describeUsage, runAcpAssignment, type AcpOutcomeKind, type AcpQueue, type AcpUsage } from "../acp/connector.js";
 import type { JsonRpcErrorObject } from "../acp/json-rpc-stdio.js";
-import { findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
+import { CONNECTOR_MARKER, findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
 import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
 import { resolveAcpAgentCommand } from "../acp/agent-command.js";
 import { readPlatformEnv } from "@openrig/daemon/windows-launch";
@@ -23,9 +23,6 @@ import type { StatusDeps } from "./status.js";
 // their maintained adapters), run by a detached connector that outlives the calling CLI. The connector owns the run,
 // the run file is its registry, and the row stays the custody record: the outcome is the agent's report, and accepting
 // the work stays with the row's custodian. `rig acp run` is the synchronous form and is unchanged.
-
-/** Set only in the connector's own environment, so a run's connector can be found before it records its pid. */
-export const CONNECTOR_MARKER = "OPENRIG_EXEC_CONNECTOR";
 
 export interface Harness {
   name: string;
@@ -82,7 +79,7 @@ function onPath(bin: string, path = "", pathExt = ".COM;.EXE;.BAT;.CMD"): string
   for (const dir of path.split(delimiter)) {
     if (!dir) continue;
     for (const suffix of process.platform === "win32" ? pathExt.split(";").filter(Boolean) : [""]) {
-      const file = join(dir.replace(/^"(.*)"$/, "$1"), bin + suffix);
+      const file = resolve(dir.replace(/^"(.*)"$/, "$1"), bin + suffix);
       try {
         accessSync(file, constants.X_OK);
         if (statSync(file).isFile()) return file;
@@ -361,7 +358,6 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     console.error(`${runId} is ${run.state}${run.state === "requested" ? ", and this process wasn't started for it" : ""}; rig exec connector runs only the run rig exec run started it for`);
     return 1;
   }
-  delete process.env[CONNECTOR_MARKER]; // the agent doesn't inherit it; this process's own environment still shows it
   // Before the run names this process, so a `rig exec cancel` that reads the record can't reach a default SIGINT.
   let cancel!: () => void;
   let detach!: () => void;

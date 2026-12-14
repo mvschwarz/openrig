@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
+import { CONNECTOR_MARKER, findRunProcesses } from "../src/acp/run-processes.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { processStart } from "../src/commands/acp.js";
 import { claimRow, HARNESSES, readRun, resolveHarness, rowRun, settleRun, type ExecRun } from "../src/commands/exec.js";
@@ -33,8 +34,8 @@ function install(root: string, pkg: string, version: string, bin?: string, extra
 }
 
 /** An OpenRig home with both adapters installed and one row owned by this seat, whose body picks the agent's scenario. */
-function setup(body = "scenario:reply PONG", env: Record<string, string> = {}) {
-  const home = mkdtempSync(join(tmpdir(), "rig-exec-"));
+function setup(body = "scenario:reply PONG", env: Record<string, string> = {}, parent = tmpdir()) {
+  const home = mkdtempSync(join(parent, "rig-exec-"));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   install(home, "@agentclientprotocol/claude-agent-acp", "0.101.0", "claude-agent-acp");
   install(home, "@anthropic-ai/claude-agent-sdk", "0.3.318", undefined, { claudeCodeVersion: "2.1.318" });
@@ -97,6 +98,30 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it("keeps the adapter from a relative PATH entry when the run changes directory", async () => {
+    const h = setup(undefined, {}, process.cwd());
+    const cwd = join(h.home, "work");
+    mkdirSync(cwd);
+    const bin = join(h.home, "node_modules", ".bin");
+    h.env.PATH = [relative(process.cwd(), bin), dirname(process.execPath), process.env.PATH].join(delimiter);
+    const result = await rig(h, ["run", "qitem-task", "--harness", "claude", "--cwd", cwd, "--wait"]);
+    expect(result.code).toBe(0);
+    const run = runFile(h, startedId(result.out)!);
+    expect(run).toMatchObject({ cwd, outcome: "completed" });
+    expect(run.agent).toEqual([join(bin, "claude-agent-acp" + (process.platform === "win32" ? ".CMD" : ""))]);
+  }, 40_000);
+
+  it.skipIf(process.platform !== "win32")("keeps the starting connector discoverable without marking its agent", async () => {
+    const h = setup("scenario:slow", { EXEC_TEST_HOOK: "scan-before-start" });
+    const result = await rig(h, ["run", "qitem-task", "--harness", "claude"]);
+    const runId = startedId(result.out)!;
+    expect(runFile(h, runId).state).toBe("started");
+    await until(() => (notes(h).some((note) => note.includes("executor")) ? true : undefined));
+    expect(await findRunProcesses(runId, CONNECTOR_MARKER)).toEqual([{ pid: runFile(h, runId).pid }]);
+    expect((await rig(h, ["cancel", runId])).code).toBe(0);
+    expect(await ended(h, runId)).toMatchObject({ outcome: "cancelled" });
+  }, 40_000);
+
   it.skipIf(process.platform === "win32")("skips a non-executable adapter ahead of the installed one on PATH", async () => {
     const h = setup();
     writeFileSync(join(h.home, "claude-agent-acp"), "", { mode: 0o644 });

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { JsonRpcRequestError, JsonRpcTransportClosed, StdioJsonRpcPeer, type JsonRpcErrorObject } from "./json-rpc-stdio.js";
-import { findRunProcesses, RUN_MARKER } from "./run-processes.js";
+import { CONNECTOR_MARKER, findRunProcesses, RUN_MARKER } from "./run-processes.js";
 import { resolveAcpAgentCommand } from "./agent-command.js";
 
 // `rig acp run`: one queue row's task to one ACP agent turn, with the outcome back on that row. OpenRig carries the
@@ -102,8 +102,11 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
   let executable: ReturnType<typeof resolveAcpAgentCommand>;
   try { executable = resolveAcpAgentCommand(options.agent[0]!, options.cwd); }
   catch (error) { return record({ kind: "failed", text: "", summary: `the agent couldn't be run: ${(error as Error).message}` }); }
+  // Leave the marker on the connector for process discovery, but exclude it from the agent and its descendants.
+  const env: NodeJS.ProcessEnv = { ...process.env, [RUN_MARKER]: options.runId };
+  delete env[CONNECTOR_MARKER];
   const child = spawn(executable.command, [...executable.prefix, ...options.agent.slice(1)], {
-    cwd: options.cwd, stdio: "pipe", env: { ...process.env, [RUN_MARKER]: options.runId },
+    cwd: options.cwd, stdio: "pipe", env,
     // A Windows agent must own its process group to survive the connector's
     // console closing after detach. Pipes still carry ACP until release().
     ...(process.platform === "win32" ? { detached: true, windowsHide: true } : {}),
