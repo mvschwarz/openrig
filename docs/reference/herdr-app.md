@@ -131,11 +131,14 @@ ended. Seats are never touched. Anything uncertain is left running and named in 
 
 If a viewer ends some other way (killed outside OpenRig), OpenRig rewrites its cell as an ended cell straight away. A
 viewer herdr-core restarts comes back by itself. herdr-core then reports the terminal's command as its shell, whether
-the viewer came back or a plain shell did, so OpenRig looks at the process itself: a viewer runs as its terminal's own
-process for as long as it runs, with the viewer's id on its command line, so OpenRig reads the process at the pid
-herdr-core reports from the OS process table. A program that was given the same pid number later isn't the viewer. If
-herdr-core brings back a plain shell instead, because the viewer's file in `tiles/` was removed, OpenRig stops showing
-it in the cell, leaves the shell running in herdr-core and says so. Any other terminal OpenRig can't recognise as its
+the viewer came back or a plain shell did, so OpenRig looks at the process itself: a viewer's wrapper is its terminal's
+own process until the terminal ends, with the viewer's id on its command line, also while it waits after its tile ends or
+its gate's window does (that wait is the wrapper's child). So OpenRig reads the process at the pid herdr-core reports
+from the OS process table. A program that was given the same pid number later isn't the viewer. If the viewer's file
+in `tiles/` was removed, herdr-core 0.1.23 still runs the recorded resume, which fails, and the terminal ends: OpenRig
+records the viewer as ended, its cell says so, and opening the view again starts a new one. A herdr-core that brings
+back a plain shell in that case instead is shown no longer in the cell; OpenRig leaves the shell running in herdr-core
+and says so. Any other terminal OpenRig can't recognise as its
 viewer yet (a resume still on its way to the viewer, a process table that can't be read, or a herdr-core that doesn't
 read OSC 7577 resume records; 0.1.23 does) keeps its cell, is said once, and is looked at again at the next reconcile.
 Views OpenRig recorded keep that owner across a daemon restart: when the daemon starts, it
@@ -176,8 +179,9 @@ Limits:
 - Nothing on the daemon's machine can see the window, so OpenRig never reports a view as seen.
 - herdr's labels give each seat a tab, with no split direction, sizes or order of OpenRig's choosing.
 - Each viewer is kept from its start, so if herdr-core loses its program (a core restart, a reboot, or a signal other
-  than `hc kill`, such as an out-of-memory kill), the same viewer starts again in the same tab. If herdr-core brings the
-  terminal back as a plain shell instead (as above), the daemon logs that as soon as it notices, or at its next start
+  than `hc kill`, such as an out-of-memory kill), the same viewer starts again in the same tab. Without its file in
+  `tiles/`, herdr-core 0.1.23 ends the terminal, and the viewer is recorded as ended (as above). If a herdr-core brings the
+  terminal back as a plain shell instead, the daemon logs that as soon as it notices, or at its next start
   if it was down ("<seat>: viewer <t> came back as a plain shell after herdr-core lost its program …"), leaves the shell
   running and never types into it. Close its tab.
 - A window that is there but doesn't answer isn't placed past: the open fails, as before.

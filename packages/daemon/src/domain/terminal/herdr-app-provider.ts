@@ -54,8 +54,9 @@ const DEFINITE_HC_ERROR_KINDS = new Set(["invalid_params", "not_found", "conflic
  *  with "open terminal failed: terminal does not support clear". When the inherited TERM can't be verified as
  *  clear-capable, use xterm-256color. */
 const TERM_GUARD = 'if ! (command -v infocmp >/dev/null 2>&1 && infocmp "$TERM" 2>/dev/null | grep -q "clear="); then TERM=xterm-256color; export TERM; fi;';
-/** Waits after the tile ends, so the terminal never ends on its own; OpenRig rewrites the cell, then ends it. */
-const VIEWER_ENDED = 'status=$?; printf "\\r\\n%s\\r\\n" "The seat session ended here (exit $status). OpenRig will update this view; nothing else runs in this cell."; exec tail -f /dev/null';
+/** Waits after the tile ends, so the terminal never ends on its own; OpenRig rewrites the cell, then ends it. The wait is
+ *  the wrapper's child, not an exec, so the wrapper stays the terminal's own process with its command line (`resumedAs`). */
+const VIEWER_ENDED = 'status=$?; printf "\\r\\n%s\\r\\n" "The seat session ended here (exit $status). OpenRig will update this view; nothing else runs in this cell."; tail -f /dev/null';
 const VIEWER_WRAPPER = `shift; ${TERM_GUARD} "$@"; ${VIEWER_ENDED}`;
 /** herdr-core runs a terminal that no pane shows at its headless size, 200x120 unless the person configured another
  *  (herdr-core `config.rs`), and a client of the seat at that size would size the seat's window for everyone else. */
@@ -95,8 +96,9 @@ const GATED_WRAPPER = [
   'if [ -t 0 ]; then stty -icanon min 0 time 0 2>/dev/null; while [ "$(dd bs=65536 count=1 2>/dev/null | wc -c)" -gt 0 ]; do :; done; stty sane 2>/dev/null; fi;',
   HEADLESS_WATCH,
   '"$a" "$b" "$c" "$@"; s=$?; if [ -n "$w" ]; then kill "$w" 2>/dev/null; fi; (exit "$s");',
-  // The window ended with the gate still closed: no tile at all from here, and the cell says why.
-  'elif kill -0 "$v" 2>/dev/null; then kill "$v" 2>/dev/null; wait "$v" 2>/dev/null; printf "\\033[H\\033[2J\\r\\n%s\\r\\n" "$m"; exec tail -f /dev/null;',
+  // The window ended with the gate still closed: no tile at all from here, and the cell says why. It waits as the wrapper's
+  // child, as VIEWER_ENDED does, and the wrapper ends when the wait does.
+  'elif kill -0 "$v" 2>/dev/null; then kill "$v" 2>/dev/null; wait "$v" 2>/dev/null; printf "\\033[H\\033[2J\\r\\n%s\\r\\n" "$m"; tail -f /dev/null; exit;',
   'else wait "$v"; fi;',
   VIEWER_ENDED,
 ].join(" ");
@@ -266,9 +268,10 @@ export class HerdrAppProvider implements TerminalProvider {
 
   /** Whether a kept terminal whose program herdr-core restarted runs this viewer again. herdr-core reports a recovered
    *  terminal's argv as its shell whether it ran the resume command or fell back to a shell (herdr-core 0.1.23
-   *  `kept.rs`). Its resume launch execs into the command, and the viewer's wrapper runs as the terminal's process for
-   *  the viewer's whole life (`/bin/sh -c … openrig-viewer [<tab name>] <nonce> …`), so the live process at the pid herdr-core
-   *  reports, as the OS table shows it now, is the evidence: our nonce there is this viewer, in this process's lifetime.
+   *  `kept.rs`). Its resume launch execs into the command, and from then until its terminal ends the viewer's wrapper is the
+   *  terminal's process (`/bin/sh -c … openrig-viewer [<tab name>] <nonce> …`): its tiles, and its wait once a tile ends or its
+   *  gate's window does, run as its children. So the live process at the pid herdr-core reports, as the OS table shows it
+   *  now, is the evidence: our nonce there is this viewer, in this process's lifetime.
    *  A program that only reused the number, or a resume that hasn't reached the viewer yet, shows no nonce. Without a
    *  resume file herdr-core can't have run the viewer, so that is another program; anything else is unknown, and is read
    *  again at the next reconcile. */

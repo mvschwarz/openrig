@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { readProcessTable } from "../src/domain/process-table.js";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -248,7 +249,7 @@ describe("HerdrAppProvider.openView", () => {
     // The interactive viewer: its gate file, the same seat's read-only tile, then the view's writable tile, unchanged.
     const gate = join(home, "viewers", "n2.shown");
     const program = programOf(t);
-    expect(program.slice(0, 9)).toEqual(["/bin/sh", "-c", expect.stringContaining("exec tail -f /dev/null"), "openrig-viewer", "n2", gate,
+    expect(program.slice(0, 9)).toEqual(["/bin/sh", "-c", expect.stringContaining("tail -f /dev/null"), "openrig-viewer", "n2", gate,
       expect.stringMatching(/^\d+$/), "herdr-app did not show this view within 10 minutes of its open, so this cell takes no input. Reopen it with: rig terminal open rig:demo --provider herdr-app",
       tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "dev.build@demo", true)[2]]);
     expect(Number(program[6])).toBeGreaterThan(Math.floor(Date.now() / 1000) + 9 * 60);
@@ -965,6 +966,67 @@ describe("HerdrAppProvider across a herdr-core restart, and opening a view again
     const closed = await provider.closeView(opened.space!.id);
     expect(closed.notes?.join(" ")).toContain("Viewer t10 was left in place: it can't be verified as this OpenRig's.");
     expect([world.terminals.get("t10")!.state, world.terminals.get("t11")!.state]).toEqual(["live", "finished"]);
+    expect(world.log).not.toContain("kill:t10");
+  });
+
+  // A viewer's wrapper waits once its tile ends, or once its gate's window does. Each wrapper runs here in a real shell, as its
+  // terminal runs it, with stand-ins for its tiles, and the provider reads the OS process table's command at its pid.
+  it("a resumed viewer is still the viewer once its tile ends or its gate's window does, and closing ends it, in both placements", async () => {
+    const rig = await provider.openView(composed([pane("dev.build@demo"), pane("dev.qa@demo")])); // t10, t11 in the Rig layout
+    await coreOpen([pane("dev.ops@demo")]); // t12 in core
+    world.restart();
+    const viewers = (await files.load()).views.flatMap((v) => v.viewers);
+    const started: number[] = [];
+    const waitAt = async (terminal: string, gateExpired: boolean) => {
+      const nonce = viewers.find((v) => v.terminal === terminal)!.nonce;
+      const program = programOf({ argv: [join(home, "tiles", `${nonce}.sh`)] });
+      program[program.lastIndexOf("openrig-tile") - 1] = "exit 3"; // the writable tile's attach returns at once
+      if (program[2]!.includes("g=$1")) {
+        program[8] = "exec sleep 30"; // the read-only tile runs until the wrapper stops it
+        if (gateExpired) { program[5] = join(home, "never-opened.shown"); program[6] = "1"; } // the window ended, gate closed
+        else writeFileSync(program[5]!, ""); // the gate is open
+      }
+      const child = spawn(program[0]!, program.slice(1), { detached: true, stdio: "ignore", env: { PATH: process.env["PATH"] } });
+      started.push(child.pid!);
+      // It waits once a `tail -f /dev/null` runs at its pid or as its child.
+      for (const deadline = Date.now() + 10_000; Date.now() < deadline;) {
+        const rows = await readProcessTable();
+        if (rows.some((r) => (r.pid === child.pid || r.ppid === child.pid) && /(?:^|\/)tail -f \/dev\/null$/.test(r.command))) {
+          const command = rows.find((r) => r.pid === child.pid)?.command;
+          expect(command).toContain(`openrig-viewer `);
+          // herdr-core reports the terminal at its pid: the provider reads this command there.
+          world.processes.set(world.terminals.get(terminal)!.pid!, command!);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error(`${terminal}'s wrapper never reached its wait`);
+    };
+    try {
+      await waitAt("t10", false);
+      await waitAt("t11", true);
+      await waitAt("t12", false);
+      expect(await provider.reconcile()).toEqual([]);
+      world.log = [];
+      world.statusKind = "ok";
+      await provider.closeView(rig.space!.id);
+      await provider.closeView((await files.load()).views.find((v) => v.placement === "core")!.id);
+      expect(["t10", "t11", "t12"].map((t) => world.terminals.get(t)!.state)).toEqual(["finished", "finished", "finished"]);
+      expect(world.log).toEqual(expect.arrayContaining(["kill:t10", "kill:t11", "kill:t12"]));
+    } finally {
+      for (const pid of started) try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  });
+
+  it("a bare wait at a resumed viewer's pid, with no viewer id on its command line, is never ended on close", async () => {
+    const opened = await provider.openView(composed([pane("dev.build@demo")]));
+    world.restart();
+    world.processes.set(world.terminals.get("t10")!.pid!, "tail -f /dev/null");
+    world.log = [];
+    world.statusKind = "ok";
+    const closed = await provider.closeView(opened.space!.id);
+    expect(closed.notes?.join(" ")).toContain("Viewer t10 was left in place: it can't be verified as this OpenRig's.");
+    expect(world.terminals.get("t10")!.state).toBe("live");
     expect(world.log).not.toContain("kill:t10");
   });
 
