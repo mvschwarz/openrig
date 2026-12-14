@@ -632,6 +632,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue wait` | — | `--seat <session>`<br>`--since <cursor>`<br>`--timeout <seconds>`<br>`--json` |
 | `rig queue fallback <qitemId>` | — | `--destination <session>` **required**<br>`--reason <text>`<br>`--reason-file <path>`<br>`--json` |
 | `rig queue show <qitemId>` | — | `--full`<br>`--json`<br>`--host <id>` |
+| `rig queue dependencies` | — | `--json` |
 | `rig queue artifact <qitemId>` | — | `--root <name>`<br>`--json` |
 | `rig queue transitions <qitemId>` | — | `--json`<br>`--full`<br>`--host <id>` |
 | `rig queue list` | — | `-a, --all`<br>`-A, --all-rigs`<br>`--full`<br>`--owned`<br>`--mine`<br>`-o <format>`<br>`--destination <session>`<br>`--source <session>`<br>`--state <state>`<br>`--target-repo <name>`<br>`--tag <tag>` (repeatable, AND)<br>`--mission <id>` (repeatable)<br>`--slice <id>` (repeatable)<br>`--updated-since <time>`<br>`--limit <n>`<br>`--json`<br>`--host <id>` |
@@ -660,6 +661,10 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue transfer reconcile` | — | `--archive <file>` **required**<br>`--receipt <file>` **required**<br>`--out <file>`<br>`--json`<br>`--host <registered host>`<br>`--actor <name>` |
 | `rig queue transfer replay <file>` | — | `--host <registered host>` |
 | `rig queue transfer status` | — | `--host <registered host>`<br>`--archive <file>`<br>`--json` |
+
+`rig queue dependencies` groups blocked items by the root of their recorded `blockedOn` chain across seats on the connected daemon. Live queue items and typed gates appear first, with the largest groups first. Each affected item includes its destination seat and chain. The report distinguishes recorded cycles, closed blockers, missing queue IDs, unresolved names, and remote references whose state is unknown. It reads local records only and does not change queue state or contact other daemons.
+
+Use `rig queue dependencies --json` for the same report in structured form. The report starts from at most 200 blocked items in ID order and follows at most 32 references per item. When either limit is reached with work left to inspect, the report identifies the limit and the counts cover the inspected items only.
 
 `rig queue list` accepts repeated exact, case-sensitive `--tag <tag>` filters and requires every tag to match before the result limit. `--mission <id>` and `--slice <id>` add the exact `mission:<id>` and `slice:<id>` tags. Exact duplicates collapse; blank values are rejected; commas inside a tag are literal. The CLI and MCP report a visibly unfiltered nonempty response from an older daemon, but an empty response cannot establish whether the daemon applied the filter.
 

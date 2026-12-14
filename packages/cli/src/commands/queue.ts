@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { queueDependencies } from "@openrig/daemon/queue-dependencies";
 import { randomBytes } from "node:crypto";
 import { Command, InvalidArgumentError } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, DaemonResponseError, operatorAuthHeaders, remoteDaemonClient, type DaemonResponse } from "../client.js";
@@ -3010,6 +3011,26 @@ Examples:
           reason: reason ?? "manual",
         });
         await printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
+      });
+    });
+
+  cmd
+    .command("dependencies")
+    .description("Trace current queue blockers across seats and group waiting items by root (read-only)")
+    .option("--json", "Print the complete dependency report as JSON")
+    .action(async (opts: { json?: boolean }) => {
+      await withClient(getDeps(), async (client) => {
+        const res = await client.get<ReturnType<typeof queueDependencies>>("/api/queue/dependencies/report");
+        if (opts.json || res.status >= 400) return printResult(opts.json ?? false, res.data, res.status);
+        const report = res.data;
+        console.log(`Queue dependencies on this daemon: ${report.inspected} blocked item(s)`);
+        if (report.partial) console.log(`Partial report: ${report.partialReasons.join(", ")}`);
+        for (const { root, affected } of report.groups) {
+          const owner = "destinationSession" in root ? ` (${root.destinationSession}, ${root.state})` : "";
+          const cycle = root.kind === "cycle" ? ` [${[...root.cycle, root.ref].join(" -> ")}]` : "";
+          console.log(`  ${root.kind}: ${root.ref}${owner}${cycle} · ${affected.length} waiting`);
+          for (const item of affected) console.log(`    ${item.destinationSession}: ${item.chain.join(" -> ")}`);
+        }
       });
     });
 
