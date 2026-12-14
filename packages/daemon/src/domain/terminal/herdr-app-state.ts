@@ -55,8 +55,11 @@ export interface ViewRecord {
   /** core: placed in herdr-core for a window on another machine, in no layout file. Absent: a view in the Rig layout. */
   placement?: "core";
   columns?: number;
-  /** A later open of the same view replaced this one, and herdr-app hasn't shown that open yet: this stays until it does. */
+  /** A later open of the same view replaced this one, and herdr-app hasn't shown that open yet: this stays until it does.
+   *  It names that open's first page; `opening` finds its other pages. */
   supersededBy?: string;
+  /** A Rig layout open's first page id, on each of its pages, so a replaced open is retired against all of them. */
+  opening?: string;
   viewers: ViewerRecord[];
 }
 

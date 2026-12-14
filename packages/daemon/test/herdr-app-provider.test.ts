@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HerdrAppProvider, UNKNOWN_START_TTL_MS, readOnlyTile, viewerArgv } from "../src/domain/terminal/herdr-app-provider.js";
+import { HERDR_APP_GATE_EXPIRED_REASON, HERDR_APP_UNVERIFIED_REASON, HerdrAppProvider, UNKNOWN_START_TTL_MS, readOnlyTile, viewerArgv } from "../src/domain/terminal/herdr-app-provider.js";
 import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { HerdrAppClientFiles } from "../src/domain/terminal/herdr-app-state.js";
 import { describeModInstall, installRigMods } from "../src/domain/terminal/herdr-app-install.js";
@@ -808,7 +808,9 @@ describe("HerdrAppProvider core placement: no window on this machine, a herdr-co
     world.log = [];
     const closed = await provider.closeView(opened.space!.id);
     const said = closed.notes?.join(" ") ?? "";
-    expect(said).toContain("Viewer t11 was left in place: it can't be verified as this OpenRig's.");
+    // Its resume file is still there, so it can't be told apart yet: its end stays pending, and it's never killed.
+    expect(said).toContain("Viewer t11 was left running for now: herdr-core restarted it, and OpenRig can't tell yet whether it runs the viewer again");
+    expect((await files.load()).pendingEnds.map((p) => p.terminal)).toEqual(["t11"]);
     expect(said).toContain("removes the tabs of the viewers OpenRig ended, not those left running, when it next refreshes");
     expect(said).not.toContain("removes its tabs");
     expect([world.terminals.get("t10")!.state, world.terminals.get("t11")!.state]).toEqual(["finished", "live"]);
@@ -964,8 +966,12 @@ describe("HerdrAppProvider across a herdr-core restart, and opening a view again
     world.log = [];
     world.statusKind = "ok";
     const closed = await provider.closeView(opened.space!.id);
-    expect(closed.notes?.join(" ")).toContain("Viewer t10 was left in place: it can't be verified as this OpenRig's.");
+    // Its resume file is still there, so it can't be told apart from a resume on its way: its end stays pending, unkilled.
+    expect(closed.notes?.join(" ")).toContain("Viewer t10 was left running for now: herdr-core restarted it, and OpenRig can't tell yet whether it runs the viewer again");
     expect([world.terminals.get("t10")!.state, world.terminals.get("t11")!.state]).toEqual(["live", "finished"]);
+    expect((await files.load()).pendingEnds.map((p) => p.terminal)).toEqual(["t10"]);
+    await provider.reconcile();
+    expect(world.terminals.get("t10")!.state).toBe("live");
     expect(world.log).not.toContain("kill:t10");
   });
 
@@ -1025,7 +1031,9 @@ describe("HerdrAppProvider across a herdr-core restart, and opening a view again
     world.log = [];
     world.statusKind = "ok";
     const closed = await provider.closeView(opened.space!.id);
-    expect(closed.notes?.join(" ")).toContain("Viewer t10 was left in place: it can't be verified as this OpenRig's.");
+    expect(closed.notes?.join(" ")).toContain("Viewer t10 was left running for now: herdr-core restarted it, and OpenRig can't tell yet whether it runs the viewer again");
+    expect(world.terminals.get("t10")!.state).toBe("live");
+    await provider.reconcile();
     expect(world.terminals.get("t10")!.state).toBe("live");
     expect(world.log).not.toContain("kill:t10");
   });
@@ -1096,16 +1104,20 @@ describe("HerdrAppProvider across a herdr-core restart, and opening a view again
     expect(again.space!.id).not.toBe(first.space!.id);
     expect((await files.load()).views.map((v) => v.id)).toEqual([again.space!.id]);
     expect(world.terminals.get("t11")!.state).toBe("finished");
-    expect(world.log.indexOf("kill:t11")).toBeGreaterThan(world.log.findIndex((e) => e.startsWith("do:layout.select")));
+    // The new view is selected (it must be there at all), and only then does the old one's viewer end.
+    const selected = world.log.indexOf(`do:layout.select:{"stack":"rig-work","child":"${again.space!.id}"}`);
+    expect(selected).toBeGreaterThanOrEqual(0);
+    expect(world.log.indexOf("kill:t11")).toBeGreaterThan(selected);
     expect(shownTerminals()).toEqual(["t12", "t13"]);
     expect([existsSync(join(home, "tiles", "n2.sh")), existsSync(join(home, "tiles", "n3.sh"))]).toEqual([false, false]);
   });
 
   it("a reopen replaces an earlier open whose cell gave up waiting for herdr-app (its cell says to open the view again)", async () => {
-    makeProvider({ gateWindowMs: 50 });
+    // Long enough for the reopen's own cell to be shown inside its window, short enough for the first to end.
+    makeProvider({ gateWindowMs: 400 });
     world.applies = false;
     const first = await provider.openView(composed([pane("dev.build@demo")]));
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 500));
     world.applies = true;
     const again = await provider.openView(composed([pane("dev.build@demo")]));
     expect(again).toMatchObject({ ok: true, opened: ["dev.build@demo"] });
@@ -1149,6 +1161,97 @@ describe("HerdrAppProvider across a herdr-core restart, and opening a view again
     const t = world.terminals.get("t10")!;
     expect(t.keep).toBe(false);
     expect(t.argv.slice(3, 5)).toEqual(["openrig-viewer", "n2"]);
+  });
+
+  it("a reopen while a viewer herdr-core restarted can't be told apart yet, or core can't be asked, reuses the view without calling its seats opened, and ends nothing", async () => {
+    const panes = () => [pane("dev.build@demo"), pane("dev.qa@demo", true)];
+    const first = await provider.openView(composed(panes()));
+    const unverified = (seat: string) => ({ seat, code: "pane_unconfirmed", reason: HERDR_APP_UNVERIFIED_REASON });
+    world.restart({ slow: true });
+    world.log = [];
+    const during = await provider.openView(composed(panes()));
+    expect(during).toMatchObject({ ok: false, space: first.space, opened: [], degraded: [unverified("dev.build@demo"), unverified("dev.qa@demo")] });
+    expect(world.runs).toBe(2);
+    expect(world.log.filter((e) => /^(run|kill):/.test(e))).toEqual([]);
+    expect((await files.load()).views.map((v) => [v.id, v.viewers.map((viewer) => viewer.state)])).toEqual([[first.space!.id, ["live", "live"]]]);
+    // The resumes reach their viewers: the same reopen now calls both seats opened.
+    world.finishResumes();
+    expect(await provider.openView(composed(panes()))).toMatchObject({ ok: true, space: first.space, opened: ["dev.build@demo", "dev.qa@demo"], degraded: [] });
+    // herdr-core can't be asked about them: the same as an unknown resume, and nothing is started or ended.
+    world.coreDown = true;
+    world.log = [];
+    expect(await provider.openView(composed(panes()))).toMatchObject({ ok: false, space: first.space, opened: [], degraded: [unverified("dev.build@demo"), unverified("dev.qa@demo")] });
+    expect(world.log.filter((e) => /^(run|kill):/.test(e))).toEqual([]);
+  });
+
+  it("in herdr-core placement, a reopen while a restarted viewer can't be told apart yet places nothing new and doesn't call the seat placed", async () => {
+    const first = await coreOpen([pane("dev.ops@demo")]);
+    world.restart({ slow: true });
+    const during = await coreOpen([pane("dev.ops@demo")]);
+    expect(during).toMatchObject({ ok: false, space: first.space, opened: [], degraded: [{ seat: "dev.ops@demo", code: "pane_unconfirmed", reason: HERDR_APP_UNVERIFIED_REASON }] });
+    expect(world.runs).toBe(1);
+    world.finishResumes();
+    expect(await coreOpen([pane("dev.ops@demo")])).toMatchObject({ ok: true, space: first.space, opened: ["dev.ops@demo"], degraded: [] });
+  });
+
+  it("a replaced open goes once herdr-app shows any page of the open that replaced it, even after that open's first page ended", async () => {
+    const build = pane("dev.build@demo");
+    const qa = pane("dev.qa@demo");
+    const twoPages = (): ComposedView => ({ ...composed([build, qa]), pages: [[build], [qa]] });
+    await provider.openView(twoPages()); // t10 on page 1, t11 on page 2
+    world.terminals.get("t10")!.state = "finished"; // a viewer ended, so this open is stale
+    world.applies = false;
+    const again = await provider.openView(twoPages()); // t12 on page 1, t13 on page 2, not shown yet
+    expect((await files.load()).views.map((v) => v.supersededBy)).toEqual([again.space!.id, again.space!.id, undefined, undefined]);
+    // The new open's first page ends before herdr-app shows anything; its second page is live, and the app shows it.
+    world.terminals.get("t12")!.state = "finished";
+    world.applies = true;
+    await provider.reconcile();
+    const views = (await files.load()).views;
+    expect(views.map((v) => [v.opening, v.supersededBy])).toEqual([[again.space!.id, undefined], [again.space!.id, undefined]]);
+    expect(views[0]!.id).toBe(again.space!.id);
+    expect(world.terminals.get("t11")!.state).toBe("finished");
+    expect(world.terminals.get("t13")!.state).toBe("live");
+    expect(shownTerminals()).toEqual(["t13"]);
+  });
+
+  it("herdr-app showing a view only after a cell stopped waiting leaves that cell closed and unconfirmed, and a reopen replaces it", async () => {
+    makeProvider({ gateWindowMs: 50, ackTimeoutMs: 3_000 });
+    world.applies = false;
+    let shownAt = 0;
+    // The app shows the write after the cell's own deadline: the journal's, rounded up to a whole second.
+    const late = new Promise<void>((resolve) => setTimeout(() => { shownAt = Date.now(); world.applies = true; world.render(files); resolve(); }, 1_300));
+    const result = await provider.openView(composed([pane("dev.build@demo")]));
+    await late;
+    expect(shownAt / 1000).toBeGreaterThanOrEqual(Number(programOf(world.terminals.get("t10")!)[6]));
+    expect(result).toMatchObject({ ok: false, opened: [], degraded: [{ seat: "dev.build@demo", code: "pane_unconfirmed", reason: HERDR_APP_GATE_EXPIRED_REASON }] });
+    expect(result.notes?.join(" ")).toContain("dev.build · S1: herdr-app showed this view only after that cell stopped waiting for it");
+    expect(existsSync(join(home, "viewers", "n2.shown"))).toBe(false);
+    expect((await files.load()).views[0]!.viewers[0]).toMatchObject({ gate: "pending", gateUntil: expect.any(String) });
+    // A reopen replaces it, rather than showing that cell as the view.
+    const again = await provider.openView(composed([pane("dev.build@demo")]));
+    expect(again.space!.id).not.toBe(result.space!.id);
+    expect(world.terminals.get("t10")!.state).toBe("finished");
+  });
+
+  it.each([
+    ["its resume is still on its way to the viewer", () => world.restart({ slow: true }), () => world.finishResumes()],
+    ["the process table can't be read", () => { world.restart(); world.processTable = "unknown"; }, () => { world.processTable = "ok"; }],
+  ])("closing a view while a viewer herdr-core restarted can't be told apart (%s) keeps its end pending, and ends it once it's the viewer", async (_why, before, after) => {
+    const opened = await provider.openView(composed([pane("dev.build@demo")]));
+    before();
+    world.log = [];
+    const closed = await provider.closeView(opened.space!.id);
+    expect(closed.notes?.join(" ")).toContain("Viewer t10 was left running for now: herdr-core restarted it, and OpenRig can't tell yet whether it runs the viewer again");
+    expect(world.terminals.get("t10")!.state).toBe("live");
+    expect((await files.load()).pendingEnds.map((p) => p.terminal)).toEqual(["t10"]);
+    expect(world.log).not.toContain("kill:t10");
+    // It's the viewer now: the next reconcile ends it through the same verified close, and its files go with it.
+    after();
+    await provider.reconcile();
+    expect(world.terminals.get("t10")!.state).toBe("finished");
+    expect((await files.load()).pendingEnds).toEqual([]);
+    expect(existsSync(join(home, "tiles", "n2.sh"))).toBe(false);
   });
 });
 
@@ -1247,10 +1350,14 @@ describe("HerdrAppProvider: every viewer it starts is ended or still tracked", (
     world.timeoutRun.add(world.runs + 1);
     await provider.openView(composed([pane("dev.build@demo")]));
     world.lateQueue.shift(); // never spawns in core
+    const abandoned = (await files.load()).pendingEnds[0]!.nonce;
+    expect(existsSync(join(home, "tiles", `${abandoned}.sh`))).toBe(true); // kept through the retry window
     world.clock = new Date(world.clock.getTime() + UNKNOWN_START_TTL_MS + 1_000);
     const expiredNotes = await provider.reconcile();
     expect(expiredNotes.join(" ")).toContain("dev.build@demo: its viewer never appeared in the daemon's herdr-core; no longer tracked.");
     expect((await files.load()).pendingEnds).toEqual([]);
+    expect(existsSync(join(home, "tiles", `${abandoned}.sh`))).toBe(false); // and removed once it's given up
+
 
     // (f) a definite pre-spawn hc run error (invalid_params / not_found / conflict) tracks nothing
     for (const definiteKind of ["invalid_params", "not_found", "conflict"]) {

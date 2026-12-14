@@ -76,13 +76,17 @@ What an open does, in order:
    reports a view herdr-app hasn't confirmed as unconfirmed, not opened; its viewers keep running and it stays in the
    Rig layout, and its local interactive cells take input once herdr-app shows it. OpenRig keeps watching for 10
    minutes, across a daemon restart; if herdr-app hasn't shown it by then, each local interactive cell says so, takes
-   no input, and names the command that opens the view again (`rig terminal open <view> --provider herdr-app`).
+   no input, and names the command that opens the view again (`rig terminal open <view> --provider herdr-app`). A cell
+   whose window ends while the open waits for herdr-app stays closed too: the open reports that seat as unconfirmed,
+   and opening the view again replaces it.
 
 Opening the same view again shows the view it opened before, and starts nothing, while each of its viewers still runs
-and shows the same seats in the same order. Otherwise (a viewer ended, a seat joined or left, a cell gave up waiting
-for herdr-app), the open starts a new view and, once that shows, closes the earlier one as a close does. If herdr-app
-hasn't shown the new view by the end of the open, the earlier one stays, and OpenRig closes it at its first reconcile
-after herdr-app shows the new one. Only the earlier opens of that same view are reused or closed this way.
+and shows the same seats in the same order. A viewer OpenRig can't verify at that moment (herdr-core doesn't answer,
+or a viewer herdr-core restarted can't be told apart yet) is left as it is, and the open reports its seat as
+unconfirmed, not opened. Otherwise (a viewer ended, a seat joined or left, a cell gave up waiting for herdr-app), the
+open starts a new view and, once that shows, closes the earlier one as a close does. If herdr-app hasn't shown the new
+view by the end of the open, the earlier one stays, and OpenRig closes it at its first reconcile after herdr-app shows
+the new one (a live viewer on any of its pages). Only the earlier opens of that same view are reused or closed this way.
 
 Other layouts and other herdr-app windows don't show Rig views. Each window (app home) has its own.
 
@@ -127,7 +131,9 @@ rig terminal close <rv-id> [--app-home <dir>]     # the id is in the open result
 The view's cells leave `rig.json` first. A viewer ends only after herdr-app confirms it shows a layout without it, or
 when the Rig layout isn't shown (herdr-app then reads the new file when it is). Only viewers OpenRig started (its
 record, its labels and its exact command all match, or, for a viewer herdr-core restarted, its process, below) are
-ended. Seats are never touched. Anything uncertain is left running and named in the result.
+ended. Seats are never touched. Anything uncertain is left running and named in the result. A viewer herdr-core
+restarted that can't be told apart yet (below) stays on OpenRig's list to end: a later reconcile ends it once it's
+verifiably the viewer, and never ends anything else.
 
 If a viewer ends some other way (killed outside OpenRig), OpenRig rewrites its cell as an ended cell straight away. A
 viewer herdr-core restarts comes back by itself. herdr-core then reports the terminal's command as its shell, whether
