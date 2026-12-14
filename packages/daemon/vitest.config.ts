@@ -21,7 +21,7 @@ export default defineConfig({
   test: {
     // The host reads emitted files directly, outside Vitest's import graph.
     watchTriggerPatterns: [{
-      pattern: /\/asset-src\/.*\.ts$/,
+      pattern: /\/asset-src\/.*\.ts$|\/tsconfig\.assets\.json$/,
       testsToRun: () => [
         "test/herdr-app-install.test.ts", "test/herdr-app-strip.test.ts",
         "test/omp-seat-extension.test.ts", "test/omp-core-plugin.test.ts",
@@ -30,7 +30,7 @@ export default defineConfig({
     // Vitest 5 defaults clearMocks to true. Keep Vitest 4's behavior: mock-call history made at module scope, in a
     // setup file or in a beforeAll survives into each test, so a "never called" assertion still sees those calls.
     clearMocks: false,
-    setupFiles: ["../../test/hermetic-env.setup.ts"],
+    setupFiles: ["../../test/hermetic-env.setup.ts", "./test/host-assets-check.ts"],
     projects: [
       { extends: true, test: { name: "parallel", globalSetup: ["./test/host-assets-watch.ts"], include: ["test/**/*.test.ts"], exclude: [...configDefaults.exclude, ...isolatedFiles], sequence: { groupOrder: 0 } } },
       ...isolatedGroups.map((group, index) => ({ extends: true as const, test: { name: group.name, include: group.files, sequence: { groupOrder: index + 1 } } })),
