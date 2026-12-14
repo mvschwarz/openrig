@@ -33,7 +33,7 @@ describe("0.7.19 D5: the nine C7 entries", () => {
     // Item 6 is D12's whole set; item 9 is the run's --tmux option.
     for (const c of D12 as Case[]) expect(ids).toContain(c.id);
     expect(C7_0719_ITEMS.find((i) => i.item === 9)).toMatchObject({ runOption: "--tmux" });
-    const run = readFileSync(join(DELIVERY, "run.mjs"), "utf8");
+    const run = readFileSync(join(DELIVERY, "run.mts"), "utf8");
     expect(run).toMatch(/hostPins\(typeof opts\.tmux === "string" \? opts\.tmux : null\)/);
     expect(run).toMatch(/tmux isn't available: \$\{pins\.host\.tmuxUnavailable\}/);
   });
@@ -42,7 +42,7 @@ describe("0.7.19 D5: the nine C7 entries", () => {
     const c = registered.find((x) => x.id === "C7-3339-withdrawal")!;
     expect(c.notRun).toMatch(/on main \(26598a18\), runner-channel\.ts:7-11/);
     expect(c.notRun).toMatch(/runner_unavailable/);
-    expect(readFileSync(join(DELIVERY, "run.mjs"), "utf8")).toMatch(/if \(c\.notRun\) \{ cells\.push\(\{ \.\.\.base, result: "NOT RUN", reason: c\.notRun \}\); continue; \}/);
+    expect(readFileSync(join(DELIVERY, "run.mts"), "utf8")).toMatch(/if \(c\.notRun\) \{ cells\.push\(\{ \.\.\.base, result: "NOT RUN", reason: c\.notRun \}\); continue; \}/);
     await expect(c.run.call(c, {})).rejects.toMatchObject({ notRun: true });
     // No other C7 case is short-circuited but #3176's conditional leg (round 1, F1).
     expect(registered.filter((x) => x.id.startsWith("C7-") && x.notRun).map((x) => x.id)).toEqual(["C7-3339-withdrawal", "C7-3176-conditional"]);

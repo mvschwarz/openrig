@@ -75,7 +75,7 @@ cp -R packages/daemon/test/fixtures/scenarios "$CONTEXT/scenarios"
 cp -R packages/test-system/scenarios "$CONTEXT/library"
 # esbuild already ships in the lockfile through tsx. Bundle the existing helper
 # closure (including YAML) so the container needs no source tree or dev install.
-node_modules/.bin/esbuild packages/test-system/ci/run.mjs --bundle --platform=node \
+node_modules/.bin/esbuild packages/test-system/ci/run.mts --bundle --platform=node \
   --format=esm --banner:js='import { createRequire as nodeRequire } from "node:module"; const require = nodeRequire(import.meta.url);' \
   --outfile="$CONTEXT/runner.mjs" --metafile="$OUT/runner-inputs.json"
 docker build --network none --platform "$TARGET_PLATFORM" --build-arg TESTBED_IMAGE="$BASE" -t "$IMAGE" "$CONTEXT"

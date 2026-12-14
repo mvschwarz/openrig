@@ -123,7 +123,7 @@ async function runExpect(
     now: deps.now,
     sleep: deps.sleep,
   });
-  return res.ok ? null : { diff: res.diff, observation: { surface, value: res.lastObserved } };
+  return res.ok === true ? null : { diff: res.diff, observation: { surface, value: res.lastObserved } };
 }
 
 function buildSingleSurfacePredicate(exp: Record<string, unknown>): {
