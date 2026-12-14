@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 const root = process.env.S15_SOURCE_ROOT;
-const load = rel => import(pathToFileURL(`${root}/packages/daemon/dist/${rel}.js`));
+const load = (rel: string) => import(pathToFileURL(`${root}/packages/daemon/dist/${rel}.js`).href);
 const { Hono } = createRequire(`${root}/packages/daemon/package.json`)('hono');
-export async function createDaemon({ dbPath }) {
+export async function createDaemon({ dbPath }: { dbPath: string }) {
   const { createDb } = await load('db/connection');
   const { migrate } = await load('db/migrate');
   const { ALL_MIGRATIONS } = await load('db/all-migrations');

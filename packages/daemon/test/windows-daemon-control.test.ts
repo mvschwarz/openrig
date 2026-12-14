@@ -20,8 +20,8 @@ describe.skipIf(process.platform !== "win32")("native Windows drain request", ()
     const home = mkdtempSync(path.join(tmpdir(), "openrig-control-drain-"));
     const root = path.resolve(import.meta.dirname, "../../..");
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
-    const child = spawn(process.execPath, ["--experimental-loader", pathToFileURL(path.join(import.meta.dirname, "fixtures/shutdown-loader.mjs")).href,
-      path.join(import.meta.dirname, "fixtures/shutdown-child.mjs")], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    const child = spawn(process.execPath, ["--experimental-strip-types", "--experimental-loader", pathToFileURL(path.join(import.meta.dirname, "fixtures/shutdown-loader.mts")).href,
+      path.join(import.meta.dirname, "fixtures/shutdown-child.mts")], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, S15_SOURCE_ROOT: root, S15_CASE: "clean", OPENRIG_HOME: home, OPENRIG_DB: path.join(home, "db.sqlite"), OPENRIG_NO_KERNEL: "1", OPENRIG_URL: "" } });
     let diagnostics = "";
     child.stdout.on("data", chunk => { diagnostics += chunk; });
