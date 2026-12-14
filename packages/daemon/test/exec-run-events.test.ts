@@ -115,8 +115,9 @@ describe("exec run events: the stream", () => {
     const f = fixture(); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2), update(3)] });
     const all = await frames(await f.get("run-a", "?replay=all"), 3);
-    expect(all.map((e) => [e.id, e.data.type, e.data.seq])).toEqual([["1", "run.state", 1], ["2", "session.update", 2], ["3", "session.update", 3]]);
-    expect(all[1]!.data).toMatchObject({ runId: "run-a", qitemId: "qitem-a", data: { update: { sessionUpdate: "agent_message_chunk" } } });
+    // Each event is named for its type; its data is flat, as the issue's table has it: no envelope, no seq (that's the id).
+    expect(all.map((e) => [e.id, e.event])).toEqual([["1", "run.state"], ["2", "session.update"], ["3", "session.update"]]);
+    expect(all[1]!.data).toEqual({ runId: "run-a", at: NOW, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "chunk 2" } } });
     const resumed = await frames(await f.get("run-a", "", { "Last-Event-ID": "2" }), 1);
     expect(resumed.map((e) => e.id)).toEqual(["3"]);
     // Live: an event posted while the stream is open arrives once, after the replay.
@@ -129,27 +130,35 @@ describe("exec run events: the stream", () => {
     controller.abort();
   });
 
-  it("without replay or Last-Event-ID, sends only what arrives from now on", async () => {
+  it("replays what's kept by default, with neither ?replay nor Last-Event-ID", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2)] });
+    expect((await frames(await f.get("run-a"), 2)).map((e) => e.id)).toEqual(["1", "2"]);
+  });
+
+  it("with ?replay=none, sends only what arrives from now on", async () => {
     const f = fixture(); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running")] });
     const controller = new AbortController();
-    const reading = frames(await f.get("run-a", "", {}, controller.signal), 1);
+    const reading = frames(await f.get("run-a", "?replay=none", {}, controller.signal), 1);
     await new Promise((resolve) => setTimeout(resolve, 20));
     await f.post("run-a", { qitemId: "qitem-a", events: [update(2)] });
     expect((await reading).map((e) => e.id)).toEqual(["2"]);
     controller.abort();
   });
 
-  it("answers 404 for a run it has never seen", async () => {
+  it("answers 404 with no content for a run it has never seen", async () => {
     const f = fixture();
-    expect((await f.get("run-nothing", "?replay=all")).status).toBe(404);
+    const missing = await f.get("run-nothing", "?replay=all");
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toBe("");
   });
 
   it("reports events the connector couldn't deliver as a gap, in place", async () => {
     const f = fixture(); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(5)], lost: [{ fromSeq: 2, toSeq: 4 }] });
     const replayed = await frames(await f.get("run-a", "?replay=all"), 3);
-    expect(replayed.map((e) => [e.event, e.id ?? null])).toEqual([["message", "1"], ["gap", null], ["message", "5"]]);
+    expect(replayed.map((e) => [e.event, e.id ?? null])).toEqual([["run.state", "1"], ["gap", null], ["session.update", "5"]]);
     expect(replayed[1]!.data).toEqual({ runId: "run-a", fromSeq: 2, toSeq: 4, reason: "not-received" });
   });
 
@@ -183,7 +192,7 @@ describe("exec run events: erasure", () => {
       const f = fixture(); await f.claimed("qitem-a");
       await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2)], lost: [{ fromSeq: 3, toSeq: 3 }] });
       const controller = new AbortController();
-      const live = frames(await f.get("run-a", "", {}, controller.signal), 1);
+      const live = frames(await f.get("run-a", "?replay=none", {}, controller.signal), 1);
       await new Promise((resolve) => setTimeout(resolve, 20));
       await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action }] }, apply: true, nowIso: NOW });
       expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_run_events WHERE run_id = 'run-a'").get()).toEqual({ n: 0 });
@@ -246,7 +255,7 @@ describe("exec run events: the daemon's routes", () => {
     const { app } = createTestApp(db, { appDeps: { queueRepo } });
     const read = await app.request("/api/exec/runs/run-unknown/events?replay=all");
     expect(read.status).toBe(404);
-    expect(await read.json()).toMatchObject({ ok: false, code: "run_not_found" });
+    expect(await read.text()).toBe("");
     const write = await app.request("/api/exec/runs/run-unknown/events", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": SEAT },
       body: JSON.stringify({ qitemId: "qitem-missing", events: [] }) });
     expect(write.status).toBe(404);
@@ -280,7 +289,7 @@ describe("exec run events: review of m1+m2", () => {
   it("S2: a replay of a finished run sends everything through run.outcome, then the stream ends", async () => {
     const f = fixture(); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2), state(3, "finished"),
-      { seq: 4, type: "run.outcome", at: NOW, data: { kind: "completed", summary: "done" } }] });
+      { seq: 4, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
     const response = await f.get("run-a", "?replay=all");
     const started = Date.now();
     const replayed = await frames(response, 10, 1500);
@@ -295,10 +304,10 @@ describe("exec run events: review of m1+m2", () => {
   it("S2: a live stream ends after the run.outcome it receives", async () => {
     const f = fixture(); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running")] });
-    const reading = frames(await f.get("run-a"), 10, 1500);
+    const reading = frames(await f.get("run-a", "?replay=none"), 10, 1500);
     await new Promise((resolve) => setTimeout(resolve, 20));
     const started = Date.now();
-    await f.post("run-a", { qitemId: "qitem-a", events: [state(2, "finished"), { seq: 3, type: "run.outcome", at: NOW, data: { kind: "completed" } }] });
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(2, "finished"), { seq: 3, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
     expect((await reading).map((e) => e.id)).toEqual(["2", "3"]);
     expect(Date.now() - started).toBeLessThan(1000);
   });
@@ -322,9 +331,9 @@ describe("exec run events: review of m1+m2", () => {
 });
 
 describe("exec run events: a run whose connector is gone", () => {
-  const ending = (fromSeq: number) => [["gap", `${fromSeq}-${fromSeq} not-received`], ["message", `${fromSeq + 1} run.outcome`]];
-  const shown = (frame: { event: string; data: any }) => frame.event === "gap"
-    ? ["gap", `${frame.data.fromSeq}-${frame.data.toSeq} ${frame.data.reason}`] : ["message", `${frame.data.seq} ${frame.data.type}`];
+  const ending = (fromSeq: number) => [["gap", `${fromSeq}-${fromSeq} not-received`], ["run.outcome", `${fromSeq + 1}`]];
+  const shown = (frame: { id?: string; event: string; data: any }) => frame.event === "gap"
+    ? ["gap", `${frame.data.fromSeq}-${frame.data.toSeq} ${frame.data.reason}`] : [frame.event, frame.id];
 
   for (const [how, act] of [
     ["released", (f: ReturnType<typeof fixture>) => { f.repo.unclaim("qitem-a", SEAT, "test"); }],
@@ -334,19 +343,20 @@ describe("exec run events: a run whose connector is gone", () => {
       const f = fixture(); await f.claimed("qitem-a");
       await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
       // The connector is killed: it sends nothing more. The stream stays open while the row is still claimed.
-      const live = frames(await f.get("run-a"), 10, 1500);
+      const live = frames(await f.get("run-a", "?replay=none"), 10, 1500);
       await new Promise((resolve) => setTimeout(resolve, 30));
       const started = Date.now();
       await act(f);
       expect((await live).map(shown)).toEqual(ending(3));
       expect(Date.now() - started).toBeLessThan(1000);
       const outcome = (await frames(await f.get("run-a", "?replay=all"), 10, 1500)).at(-1)!;
-      expect(outcome.data).toMatchObject({ seq: 4, type: "run.outcome", data: { kind: "unknown", endedBy: "daemon" } });
+      expect([outcome.id, outcome.event]).toEqual(["4", "run.outcome"]);
+      expect(outcome.data).toEqual({ runId: "run-a", outcome: "unknown", endedBy: "daemon", at: expect.any(String) });
       // The old connector's later batches are refused, and nothing more is recorded.
       const late = await f.post("run-a", { qitemId: "qitem-a", events: [update(3), update(5)] });
       expect(late.status).toBe(409);
       expect(await late.json()).toMatchObject({ code: "run_ended" });
-      expect((await frames(await f.get("run-a", "?replay=all"), 10, 1500)).map(shown)).toEqual([["message", "1 run.state"], ["message", "2 session.update"], ...ending(3)]);
+      expect((await frames(await f.get("run-a", "?replay=all"), 10, 1500)).map(shown)).toEqual([["run.state", "1"], ["session.update", "2"], ...ending(3)]);
     });
   }
 
@@ -360,7 +370,7 @@ describe("exec run events: a run whose connector is gone", () => {
 
   it("adds nothing to a run that reported its outcome, when its row is closed after", async () => {
     const f = fixture(); await f.claimed("qitem-a");
-    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), { seq: 2, type: "run.outcome", at: NOW, data: { kind: "completed" } }] });
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), { seq: 2, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
     await f.repo.update({ qitemId: "qitem-a", actorSession: SEAT, state: "done", closureReason: "no-follow-on", transitionNote: "test" } as never);
     expect(f.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all()).toEqual([{ seq: 1 }, { seq: 2 }]);
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_run_gaps WHERE run_id = 'run-a'").get()).toEqual({ n: 0 });
@@ -373,5 +383,23 @@ describe("exec run events: a run whose connector is gone", () => {
     f.db.prepare("UPDATE queue_items SET state = 'pending', claimed_at = NULL WHERE qitem_id = 'qitem-a'").run();
     const restarted = new ExecRunEvents(f.db, f.repo, {});
     expect(restarted.outcomeSeq("run-a")).toBe(3);
+  });
+});
+
+describe("exec run events: the issue's data shape", () => {
+  it("each event's data carries its runId and at, and run.state's its qitemId, as the issue's table has them", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
+    const replayed = await frames(await f.get("run-a", "?replay=all"), 2);
+    expect(replayed[0]!.data).toEqual({ runId: "run-a", qitemId: "qitem-a", state: "started", at: NOW });
+    expect(replayed[1]!.data).toMatchObject({ runId: "run-a", at: NOW, update: { sessionUpdate: "agent_message_chunk" } });
+  });
+
+  it("marks a cut event truncated in its data, and only then", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(1, "x".repeat(70 * 1024)), update(2)] });
+    const replayed = await frames(await f.get("run-a"), 2);
+    expect(replayed[0]!.data).toMatchObject({ runId: "run-a", truncated: true });
+    expect(replayed[1]!.data).not.toHaveProperty("truncated");
   });
 });

@@ -35,7 +35,7 @@ export function fileQueue(file: string): AcpQueue {
     },
     // #4903: with EXEC_EVENTS_FILE, the run's events as the connector reports them, one JSON line each.
     ...(process.env.EXEC_EVENTS_FILE ? { runEvents: () => ({
-      emit: (type: string, data: Record<string, unknown>) => appendFileSync(process.env.EXEC_EVENTS_FILE!, `${JSON.stringify({ type, data })}\n`),
+      emit: (type: string, data: Record<string, unknown>, at?: string) => appendFileSync(process.env.EXEC_EVENTS_FILE!, `${JSON.stringify({ type, data, ...(at ? { at } : {}) })}\n`),
       ready: () => {}, close: async () => {},
     }) } : {}),
   };

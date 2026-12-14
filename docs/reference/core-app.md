@@ -246,7 +246,7 @@ POST /api/apps/v1/credentials
 `?replay=all`, gaps, and the end after `run.outcome`). It answers only while the credential has `run-read`, the run's
 row is in one of its rigs (rigs on this daemon: the rig of the row's destination), and neither the row nor the run is
 erased. Anything else,
-including a run that never existed, is the same 404 `{error: "not_found"}`, so run ids can't be probed. As with
+including a run that never existed, is the same 404 with no content, so run ids can't be probed. As with
 `/v1/events`, the credential, its actors and the grant are checked again as events go out (at most once a second) and
 every 15 s, and the stream ends once it no longer may read the run: within a second of a revocation while events
 flow. Nothing here writes, and internal reads are unchanged.

@@ -15,6 +15,7 @@ import { execRunRoutes } from "../../daemon/src/routes/exec-runs.js";
 import { DaemonClient } from "../src/client.js";
 import { daemonAcpQueue } from "../src/commands/acp.js";
 import { runAcpAssignment } from "../src/acp/connector.js";
+import { runOutcome } from "../src/acp/run-events.js";
 
 /** #4903 end to end: the real connector reports to a real daemon's routes, and the run's stream gives it back. */
 const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
@@ -82,17 +83,23 @@ describe("a run's events, from the real connector to the real daemon and back", 
       const outcome = await runAcpAssignment(queue, { qitemId: task, agent: [process.execPath, FAKE_AGENT], cwd: dir, self: SEAT, runId,
         logPath: join(dir, "run.jsonl"), pollMs: 20, exitWaitMs: 2000, events });
       // As the callers do at the run record's end: run.state, then the terminal run.outcome.
-      events.emit("run.state", { state: "ended" });
-      events.emit("run.outcome", { kind: outcome.kind, summary: outcome.summary });
+      events.emit("run.state", { state: "finished" });
+      events.emit("run.outcome", runOutcome(outcome));
       await events.close();
       expect(outcome.kind).toBe("completed");
-      const replayed = await frames(await fetch(`${url()}/api/exec/runs/${runId}/events?replay=all`), 7);
-      expect(replayed.map((f) => [f.id, f.data.type])).toEqual([
-        ["1", "run.state"], ["2", "session.bound"], ["3", "session.update"], ["4", "session.update"], ["5", "session.update"], ["6", "run.state"], ["7", "run.outcome"],
+      const replayed = await frames(await fetch(`${url()}/api/exec/runs/${runId}/events?replay=all`), 8);
+      expect(replayed.map((f) => [f.id, f.event])).toEqual([
+        ["1", "run.state"], ["2", "session.bound"], ["3", "prompt.started"], ["4", "session.update"], ["5", "session.update"], ["6", "session.update"],
+        ["7", "run.state"], ["8", "run.outcome"],
       ]);
-      expect(replayed.every((f) => f.event === "message" && f.data.runId === runId && f.data.qitemId === task)).toBe(true);
-      expect(replayed[1]!.data.data).toEqual({ sessionId: "fake-session-1", loaded: false });
-      expect(replayed[6]!.data.data).toMatchObject({ kind: "completed" });
+      // Each event's data is the issue's: runId and at in it, and run.state's qitemId.
+      expect(replayed[0]!.data).toEqual({ runId, qitemId: task, state: "started", at: expect.any(String) });
+      expect(replayed[2]!.data).toEqual({ runId, promptId: `${runId}:1`, at: expect.any(String) });
+      expect(replayed[3]!.data).toMatchObject({ runId, sessionId: "fake-session-1", at: expect.any(String), update: expect.any(Object) });
+      expect(replayed.every((f) => f.data.runId === runId)).toBe(true);
+      expect(replayed[1]!.data).toEqual({ runId, sessionId: "fake-session-1", loaded: false, at: expect.any(String) });
+      expect(replayed[6]!.data).toEqual({ runId, qitemId: task, state: "finished", at: expect.any(String) });
+      expect(replayed[7]!.data).toMatchObject({ runId, outcome: "completed", stopReason: "end_turn", at: expect.any(String) });
     } finally { vi.unstubAllEnvs(); }
   });
 });

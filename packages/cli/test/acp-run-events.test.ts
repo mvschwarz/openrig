@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RunEventReporter, RUN_EVENT_MAX_BYTES, type RunEventBatch, type RunEventSendResult, type RunEventSink, type RunEventType } from "../src/acp/run-events.js";
+import { RunEventReporter, RUN_EVENT_MAX_BYTES, runOutcome, type RunEventBatch, type RunEventSendResult, type RunEventSink, type RunEventType } from "../src/acp/run-events.js";
 import { runAcpAssignment, type AcpQueue, type AcpQueueRow } from "../src/acp/connector.js";
 
 const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
@@ -144,9 +144,13 @@ describe("the connector reports what it does", () => {
     expect(outcome.kind).toBe("completed");
     expect(e.readyAt()).toBe(0);
     // run.state and the terminal run.outcome are its callers' (at the run record's start and end), never the connector's.
-    expect(e.events.map((x) => x.type)).toEqual(["session.bound", "session.update", "session.update", "session.update"]);
+    expect(e.events.map((x) => x.type)).toEqual(["session.bound", "prompt.started", "session.update", "session.update", "session.update"]);
+    expect(e.events[1]!.data).toEqual({ promptId: expect.stringMatching(/:1$/) });
+    expect(e.events.slice(2).every((x) => x.data.sessionId === "fake-session-1")).toBe(true);
+    // The outcome carries what the issue's run.outcome needs: the stop reason, and on failure the error.
+    expect(outcome.stopReason).toBe("end_turn");
     expect(e.events[0]!.data).toEqual({ sessionId: "fake-session-1", loaded: false });
-    expect(e.events.slice(1, 4).map((x) => x.data.update.sessionUpdate)).toEqual(["agent_message_chunk", "agent_message_chunk", "usage_update"]);
+    expect(e.events.slice(2, 5).map((x) => x.data.update.sessionUpdate)).toEqual(["agent_message_chunk", "agent_message_chunk", "usage_update"]);
   });
 
   it("a permission: requested right after its row is created, with that row's id, and answered with the option sent to the agent", async () => {
@@ -175,5 +179,26 @@ describe("the connector reports what it does", () => {
     const answered = e.events.filter((x) => x.type === "permission.answered");
     expect(answered.at(-1)!.data).toMatchObject({ outcome: "cancelled" });
     expect(e.events.filter((x) => x.type === "permission.requested").length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("run.outcome, as the issue's table has it", () => {
+  it("maps the connector's outcome to the issue's five values, with the stop reason and the error", () => {
+    expect(runOutcome({ kind: "completed", summary: "the agent ended its turn (end_turn)", stopReason: "end_turn", usage: { tokens: { total: 5 } } }))
+      .toEqual({ outcome: "completed", stopReason: "end_turn", usage: { tokens: { total: 5 } } });
+    expect(runOutcome({ kind: "missing", summary: "session s-1 doesn't exist for this agent" }))
+      .toEqual({ outcome: "failed", error: { code: "session_missing", message: "session s-1 doesn't exist for this agent" } });
+    expect(runOutcome({ kind: "failed", summary: "session/prompt returned error -32603 Internal error", error: { code: "-32603", message: "Internal error" } }))
+      .toEqual({ outcome: "failed", error: { code: "-32603", message: "Internal error" } });
+    expect(runOutcome({ kind: "failed", summary: "the agent couldn't be run: ENOENT" }))
+      .toEqual({ outcome: "failed", error: { code: "failed", message: "the agent couldn't be run: ENOENT" } });
+    for (const kind of ["stopped", "cancelled", "unknown"] as const) expect(runOutcome({ kind, summary: "x" }).outcome).toBe(kind);
+  });
+
+  it("an agent's JSON-RPC error reaches the outcome as its code and message", async () => {
+    const q = memoryQueue("scenario:error");
+    const outcome = await runAcpAssignment(q.queue, run());
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.error).toEqual({ code: "-32603", message: "Internal error" });
   });
 });

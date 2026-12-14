@@ -71,7 +71,13 @@ export interface AcpUsage {
   /** The last `usage_update` cost: the agent's own cumulative figure for the whole session, in its unit. */
   cost?: { amount: number; currency: string };
 }
-export interface AcpOutcome { kind: AcpOutcomeKind; summary: string; text: string; sessionId?: string; usage?: AcpUsage }
+export interface AcpOutcome {
+  kind: AcpOutcomeKind; summary: string; text: string; sessionId?: string; usage?: AcpUsage;
+  /** The agent's own stop reason, when it ended the turn. */
+  stopReason?: string;
+  /** An agent's JSON-RPC error, when that's how the run failed. */
+  error?: { code: string; message: string };
+}
 
 /** Agent text that reports a failed turn while still ending it `end_turn` (OpenClaw #178057; its #44294 is open). */
 export const INTERRUPTION_MARKERS = ["[OpenClaw interruption]"];
@@ -136,7 +142,7 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
   peer.onNotification("session/update", (params) => {
     const { sessionId: from, update } = params as { sessionId?: string; update?: Record<string, unknown> };
     if (!update || from !== sessionId) return; // another session's events never reach this row
-    events?.emit("session.update", { update }); // every kind, as received
+    events?.emit("session.update", { sessionId, update }); // every kind, as received
     if (update.sessionUpdate === "agent_message_chunk") {
       const content = update.content as { type?: string; text?: string } | undefined;
       if (content?.type === "text" && content.text) { text += content.text; progress(content.text); }
@@ -238,6 +244,8 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
       void options.detachRequested?.then(() => { void peer.end(0); reject(new DetachedBeforeTurnEnd()); });
     });
     detached.catch(() => {});
+    // One prompt per run: its id is the run's, numbered.
+    events?.emit("prompt.started", { promptId: `${options.runId}:1` });
     const response = await Promise.race([peer.request("session/prompt", { sessionId, prompt: [{ type: "text", text: row.body }] }), detached]) as { stopReason?: string; usage?: Record<string, unknown> };
     turnOver = true;
     const tokens = response.usage;
@@ -245,11 +253,12 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
       const count = (key: string) => (typeof tokens[key] === "number" ? tokens[key] as number : undefined);
       reported.tokens = { total: count("totalTokens"), input: count("inputTokens"), output: count("outputTokens"), thought: count("thoughtTokens"), cachedRead: count("cachedReadTokens"), cachedWrite: count("cachedWriteTokens") };
     }
-    return await record(classify(response.stopReason, text, usage, cancelRequestedAt, sessionId));
+    return await record({ ...classify(response.stopReason, text, usage, cancelRequestedAt, sessionId), ...(response.stopReason ? { stopReason: response.stopReason } : {}) });
   } catch (error) {
     turnOver = true;
     if (error instanceof JsonRpcRequestError) {
-      return await record({ kind: "failed", sessionId, text, summary: `${error.method} returned error ${describeError(error.error)}` });
+      return await record({ kind: "failed", sessionId, text, summary: `${error.method} returned error ${describeError(error.error)}`,
+        error: { code: String(error.error.code), message: error.error.message } });
     }
     if (error instanceof DetachedBeforeTurnEnd) {
       return await record({ kind: "unknown", sessionId, text, summary: "detached before the turn ended; the agent may still be working" });

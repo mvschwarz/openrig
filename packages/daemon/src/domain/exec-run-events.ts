@@ -14,7 +14,7 @@ import type { EventBus } from "./event-bus.js";
  */
 
 /** The event types a connector reports; anything else is refused. */
-export const EXEC_RUN_EVENT_TYPES = ["run.state", "session.bound", "session.update", "permission.requested", "permission.answered", "run.outcome"] as const;
+export const EXEC_RUN_EVENT_TYPES = ["run.state", "session.bound", "prompt.started", "session.update", "permission.requested", "permission.answered", "run.outcome"] as const;
 export type ExecRunEventType = (typeof EXEC_RUN_EVENT_TYPES)[number];
 
 /** One stored event's data at most: a larger one is kept as `{}` with `truncated` (the connector cuts it first, knowing
@@ -131,14 +131,14 @@ export class ExecRunEvents {
     for (const run of runs) {
       if (this.outcomeSeq(run.run_id) !== null) continue;
       if (row && row.state === "in-progress" && row.destinationSession === run.session && claimedAt === run.claimed_at) continue;
-      const how = !row ? "its row is gone" : row.state !== "in-progress" ? `its row is ${row.state}` : "its row was claimed again";
       const added: ExecRunItem[] = [];
       this.db.transaction(() => {
         const now = (this.db.prepare("SELECT last_seq FROM exec_runs WHERE run_id = ?").get(run.run_id) as { last_seq: number }).last_seq;
         const gap: ExecRunGap = { runId: run.run_id, fromSeq: now + 1, toSeq: now + 1, reason: "not-received" };
         this.db.prepare("INSERT OR IGNORE INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')").run(run.run_id, gap.fromSeq, gap.toSeq);
         const at = new Date().toISOString();
-        const data = { kind: "unknown", summary: `the run's connector reported no outcome, and ${how}`, endedBy: "daemon" };
+        // The issue's run.outcome, plus `endedBy` so a reader can tell the daemon ended it, not the run's connector.
+        const data = { outcome: "unknown", endedBy: "daemon" };
         this.db.prepare(`INSERT INTO exec_run_events (run_id, seq, qitem_id, type, data_json, truncated, permission_qitem_id, at)
           VALUES (?, ?, ?, 'run.outcome', ?, 0, NULL, ?)`).run(run.run_id, now + 2, run.qitem_id, JSON.stringify(data), at);
         this.db.prepare("UPDATE exec_runs SET last_seq = ?, ended_at = COALESCE(ended_at, ?) WHERE run_id = ?").run(now + 2, at, run.run_id);

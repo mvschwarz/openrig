@@ -5,7 +5,21 @@
  * the daemon is away, and bounded: what it has to drop is reported as lost, never skipped silently.
  */
 
-export type RunEventType = "run.state" | "session.bound" | "session.update" | "permission.requested" | "permission.answered" | "run.outcome";
+export type RunEventType = "run.state" | "session.bound" | "prompt.started" | "session.update" | "permission.requested" | "permission.answered" | "run.outcome";
+
+/** The issue's run.outcome values. */
+export type RunOutcomeValue = "completed" | "stopped" | "cancelled" | "failed" | "unknown";
+
+/** A run's terminal event as the issue's table has it, from the connector's outcome: `missing` (the session to load
+ *  doesn't exist) is a failure with its own code, and every failure says why in `error`. */
+export function runOutcome(ended: { kind: string; summary?: string; stopReason?: string; error?: { code: string; message: string }; usage?: unknown }): Record<string, unknown> {
+  const known: RunOutcomeValue[] = ["completed", "stopped", "cancelled", "failed", "unknown"];
+  const outcome: RunOutcomeValue = ended.kind === "missing" ? "failed" : known.includes(ended.kind as RunOutcomeValue) ? ended.kind as RunOutcomeValue : "unknown";
+  const error = outcome !== "failed" ? undefined
+    : ended.kind === "missing" ? { code: "session_missing", message: ended.summary ?? "" }
+      : ended.error ?? { code: "failed", message: ended.summary ?? "" };
+  return { outcome, ...(ended.stopReason ? { stopReason: ended.stopReason } : {}), ...(error ? { error } : {}), ...(ended.usage && Object.keys(ended.usage).length > 0 ? { usage: ended.usage } : {}) };
+}
 
 /** One event's data at most, as the daemon keeps it; a larger one is cut, marked `truncated`. */
 export const RUN_EVENT_MAX_BYTES = 64 * 1024;
@@ -19,7 +33,8 @@ export type RunEventSendResult = "ok" | "retry" | "stop";
 /** Where the connector reports. `ready` once the run holds its row: nothing is sent before (the daemon accepts a run's
  *  events only while its row is claimed). `close` sends what's left, waiting a bounded time. */
 export interface RunEventSink {
-  emit(type: RunEventType, data: Record<string, unknown>): void;
+  /** `at` defaults to now; a caller reporting an earlier moment (the run's request) gives its time. */
+  emit(type: RunEventType, data: Record<string, unknown>, at?: string): void;
   ready(): void;
   close(): Promise<void>;
 }
@@ -99,11 +114,11 @@ export class RunEventReporter implements RunEventSink {
     this.closeWaitMs = options.closeWaitMs ?? 5_000;
   }
 
-  emit(type: RunEventType, data: Record<string, unknown>): void {
+  emit(type: RunEventType, data: Record<string, unknown>, at?: string): void {
     const seq = ++this.seq;
     if (this.stopped) return;
     const cut = cutToSize(data);
-    this.buffer.push({ seq, type, at: new Date().toISOString(), data: cut.data, ...(cut.truncated ? { truncated: true as const } : {}) });
+    this.buffer.push({ seq, type, at: at ?? new Date().toISOString(), data: cut.data, ...(cut.truncated ? { truncated: true as const } : {}) });
     while (this.buffer.length > this.maxBuffered) {
       const dropped = this.buffer.shift()!;
       const last = this.lost.at(-1);

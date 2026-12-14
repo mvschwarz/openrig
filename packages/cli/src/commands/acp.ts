@@ -9,7 +9,7 @@ import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, stat
 import { processIdentity } from "../local-daemon-owner.js";
 import { getOpenRigHome, readOpenRigEnv } from "../openrig-compat.js";
 import { answerCommand, runAcpAssignment, type AcpQueue } from "../acp/connector.js";
-import { RunEventReporter } from "../acp/run-events.js";
+import { RunEventReporter, runOutcome } from "../acp/run-events.js";
 import { findRunProcesses } from "../acp/run-processes.js";
 import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
 import { serveAcpAgent, SESSION_TAG, TeamRefused, type TeamAsk, type TeamConnection, type TeamQueue } from "../acp/agent-server.js";
@@ -285,14 +285,14 @@ Guide: rig context get reference/acp-agents.md`)
       // #4903: the run's events, from its run record's start to its end.
       const events = queue.runEvents?.(runId, qitemId);
       events?.emit("run.state", { state: "started" });
-      let ended: { kind: string; summary: string; sessionId?: string; usage?: unknown } = { kind: "failed", summary: "the run ended before its outcome was known" };
+      let ended: Parameters<typeof runOutcome>[0] = { kind: "failed", summary: "the run ended before its outcome was known" };
       try {
         const outcome = await runAcpAssignment(queue, {
           qitemId, agent, cwd: resolve(opts.cwd), self: seat, permissionsTo: opts.permissionsTo, loadSession: opts.loadSession,
           runId, logPath: join(runsDir(), `${runId}.jsonl`), pollMs: Math.max(1, Number(opts.pollSeconds) || 2) * 1000,
           progress: (text) => process.stdout.write(text), cancelRequested, detachRequested, events,
         });
-        ended = { kind: outcome.kind, summary: outcome.summary, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}), usage: outcome.usage };
+        ended = outcome;
         console.log(`\n[rig acp] ${outcome.kind}: ${outcome.summary}`);
         if (outcome.kind !== "completed") process.exitCode = 2;
       } catch (error) {
@@ -304,8 +304,8 @@ Guide: rig context get reference/acp-agents.md`)
         process.removeListener("SIGINT", onInterrupt);
         writeRun({ ...runFile, endedAt: new Date().toISOString() });
         // The run's end, then its outcome: the terminal event, after which its stream ends.
-        events?.emit("run.state", { state: "ended" });
-        events?.emit("run.outcome", ended);
+        events?.emit("run.state", { state: "finished" });
+        events?.emit("run.outcome", runOutcome(ended));
         await events?.close();
       }
     });

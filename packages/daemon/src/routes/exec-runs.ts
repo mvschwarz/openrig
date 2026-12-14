@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
-import { ExecRunRefusal, type ExecRunEvents, type ExecRunGap, type ExecRunItem } from "../domain/exec-run-events.js";
+import { ExecRunRefusal, type ExecRunEvent, type ExecRunEvents, type ExecRunGap, type ExecRunItem } from "../domain/exec-run-events.js";
 import { requireSenderIdentity } from "./require-sender-identity.js";
 
 /**
@@ -35,18 +35,26 @@ function unavailable(c: Context) {
 /** Where an item ends in the run's sequence: an event's number, a gap's last. */
 const itemEnd = (item: ExecRunItem) => (item.kind === "event" ? item.event.seq : item.gap.toSeq);
 
+/** An event as the issue's table has it: named for its type, `id:` its number, its data flat with the run's id and its
+ *  time (and `run.state`'s row), `truncated: true` only when cut. */
+const eventFrame = (event: ExecRunEvent) => ({
+  event: event.type, id: String(event.seq),
+  data: JSON.stringify({ runId: event.runId, ...(event.type === "run.state" ? { qitemId: event.qitemId } : {}), ...event.data, at: event.at,
+    ...(event.truncated ? { truncated: true } : {}) }),
+});
+
 /**
- * One run's events as SSE. Each event carries `id: <seq>`; a gap is `event: gap` with `{runId, fromSeq, toSeq, reason}`,
- * in place. `Last-Event-ID` resumes after it; `?replay=all` sends what's kept, then live events; with neither, only what
- * arrives from now on. Live events are subscribed before the replay is read, and sent once. An erased run's stream says
- * so (`gap`, `erased`) and closes. A run never seen is 404.
+ * One run's events as SSE (frames above); a gap is `event: gap` with `{runId, fromSeq, toSeq, reason}`, in place, with no
+ * id. What's kept is replayed by default (`?replay=all`), then live events; `Last-Event-ID` resumes after it, and
+ * `?replay=none` sends only what arrives from now on. Live events are subscribed before the replay is read, and sent once.
+ * An erased run's stream says so (`gap`, `erased`) and closes. A run never seen is 404 with no content.
  */
 export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, runId: string,
   opts: { allowed?: () => boolean; recheckMs?: number } = {}) {
   if (!events) return unavailable(c);
   const run = events.run(runId);
-  if (!run) return c.json({ ok: false, code: "run_not_found", message: `There's no exec run ${runId}.` }, 404);
-  const replayAll = c.req.query("replay") === "all";
+  if (!run) return c.body(null, 404);
+  const replayAll = c.req.query("replay") !== "none";
   const lastRaw = c.req.header("Last-Event-ID");
   const last = lastRaw !== undefined && /^\d+$/.test(lastRaw.trim()) ? Number(lastRaw.trim()) : null;
 
@@ -61,7 +69,7 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
       if (ended) return;
       if (!allowed()) { finish(); return; }
       await (item.kind === "event"
-        ? stream.writeSSE({ id: String(item.event.seq), data: JSON.stringify(item.event) })
+        ? stream.writeSSE(eventFrame(item.event))
         : stream.writeSSE({ event: "gap", data: JSON.stringify(item.gap) }));
       if (item.kind === "event" && item.event.type === "run.outcome") { ended = true; finish(); }
     };

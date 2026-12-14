@@ -86,7 +86,8 @@ export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: st
       const rig = run && !run.erasedAt ? opts.runEvents!.rowRig(runId) : null;
       return Boolean(rig && granted.grant.jobs.includes("run-read") && granted.grant.runs?.rigs.includes(rig));
     };
-    if (!readable(credential(c))) throw new CoreAppError("not_found", 404);
+    // 404 with no content, as for a run that never existed (the issue's own answer), whatever the reason.
+    if (!readable(credential(c))) return c.body(null, 404);
     // Checked at most once a second while items flow (a full replay is thousands of them), and on the stream's 15 s timer.
     let checkedAt = Date.now(), still = true;
     return streamRunEvents(c, opts.runEvents, runId, { allowed: () => {

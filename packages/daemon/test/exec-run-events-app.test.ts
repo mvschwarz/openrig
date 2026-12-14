@@ -131,8 +131,9 @@ describe("reading a run's events with the app credential", () => {
     const f = fixture();
     await f.run("run-a", "qitem-a");
     const reader = (await f.issue({ job: "run-read", runs: { rigs: ["test"] } })).body.token;
-    const replayed = await frames(await f.send("/v1/runs/run-a/events?replay=all", undefined, reader), 1);
-    expect(replayed.map((e) => [e.id, e.data.type])).toEqual([["1", "run.state"]]);
+    const replayed = await frames(await f.send("/v1/runs/run-a/events", undefined, reader), 1);
+    expect(replayed.map((e) => [e.id, e.event])).toEqual([["1", "run.state"]]);
+    expect(replayed[0]!.data).toMatchObject({ runId: "run-a", qitemId: "qitem-a" });
   });
 
   it("answers 404, the same as for a run that never existed, without run-read, outside the rigs, or once erased; 401 without a credential", async () => {
@@ -143,10 +144,11 @@ describe("reading a run's events with the app credential", () => {
     const answerer = (await f.issue({ job: "human-answer" })).body.token;
     const notFound = async (path: string, token: string) => {
       const response = await f.send(path, undefined, token);
-      return { status: response.status, body: await response.json() };
+      return { status: response.status, body: await response.text() };
     };
+    // 404 with no content, as the issue has it for a run that never existed, whatever the reason.
     const never = await notFound("/v1/runs/run-nothing/events", reader);
-    expect(never).toEqual({ status: 404, body: { error: "not_found" } });
+    expect(never).toEqual({ status: 404, body: "" });
     expect(await notFound("/v1/runs/run-a/events", answerer)).toEqual(never);
     expect(await notFound("/v1/runs/run-b/events", reader)).toEqual(never);
     await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action: "scrub" }] }, apply: true, nowIso: NOW });
@@ -159,7 +161,7 @@ describe("reading a run's events with the app credential", () => {
     await f.run("run-a", "qitem-a");
     const issued = (await f.issue({ job: "run-read", runs: { rigs: ["test"] } })).body;
     const controller = new AbortController();
-    const reading = frames(await f.send("/v1/runs/run-a/events", undefined, issued.token, "GET", controller.signal), 2, 2000);
+    const reading = frames(await f.send("/v1/runs/run-a/events?replay=none", undefined, issued.token, "GET", controller.signal), 2, 2000);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect((await f.send(`/v1/credentials/${issued.credentialId}`, undefined, "operator", "DELETE")).status).toBe(200);
     // The credential is checked at most once a second as items go out: past that, nothing more reaches the app.
