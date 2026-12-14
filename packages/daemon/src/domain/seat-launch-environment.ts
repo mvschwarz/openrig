@@ -10,7 +10,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
-import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
+import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsLaunchArgv, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
 import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
@@ -405,6 +405,27 @@ export class SeatLaunchEnvironment {
         if (target.nativeOmp) {
           return buildWindowsOmpLaunch(target.nativeOmp, { searchPath, pathExt: readPlatformEnv(this.sessionEnv, "PATHEXT", platform),
             resolveCwd: this.daemonCwd, seatEnv: env, wrapper: wrapperArgv, prependPath: binDir });
+        }
+        if (target.launcherPrefix) {
+          // The community adapter emits nested /usr/bin/env calls. Apply their
+          // assignments and removals to the native child instead.
+          const words = parseLiteralLaunchWords(target.launcherPrefix);
+          const remove: string[] = [];
+          for (let i = 0; i < words.length; i++) {
+            const word = words[i]!;
+            if (word === "/usr/bin/env") continue;
+            if (word === "-u") {
+              const key = words[++i]!;
+              delete env[key];
+              remove.push(key);
+            } else {
+              const equals = word.indexOf("=");
+              env[word.slice(0, equals)] = word.slice(equals + 1);
+            }
+          }
+          const argv = resolveWindowsCommand(parseLiteralLaunchWords(command), `${binDir}${path.delimiter}${searchPath}`,
+            readPlatformEnv(this.sessionEnv, "PATHEXT", platform), target.cwd);
+          return renderWindowsLaunchArgv([...wrapperArgv, ...argv], env, { prependPath: binDir, remove });
         }
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
         // Classic Claude prefixes command-scoped assignments (renderer, resume
