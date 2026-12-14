@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { shellQuote } from "../adapters/shell-quote.js";
+import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
@@ -309,7 +310,10 @@ function earlierHandoffAdvisories(qitemId: string, records: readonly KeptHandoff
   });
 }
 
-export function queueRoutes(): Hono {
+export function queueRoutes(opts: {
+  /** This daemon's operator bearer (OPENRIG_AUTH_BEARER_TOKEN), which a paired machine holds: its pull lists and acks. */
+  operatorToken?: string | null;
+} = {}): Hono {
   const app = new Hono();
 
   function getRepo(c: { get: (key: string) => unknown }): QueueRepository {
@@ -1851,14 +1855,20 @@ export function queueRoutes(): Hono {
   });
 
   // #3269 — queue delivery pulled over SSH (domain/queue-pull.ts; docs/reference/queue-pull.md). The receiving host
-  // reaches a sender only through `rig` run over its own SSH access, so all three routes take a client on this
-  // machine only: another host's daemon, a proxy or an MCP HTTP caller can't list, clear or inject pulled work.
+  // reaches a sender through `rig` run over its own SSH access, so these routes take a client on this machine: another
+  // host's daemon, a proxy or an MCP HTTP caller can't list, clear or inject pulled work.
   const localPullClient = (c: Context): Response | null => fromLocalClient(c) ? null
     : c.json({ error: "pull_local_client_required", message: "Queue pull routes take a client on this machine (the rig CLI, run here or over SSH)." }, 403);
+  // A paired machine also lists and acknowledges its own rows over HTTP: it holds this daemon's operator token (pairing
+  // hands it over), which already reaches the whole API. Without a configured operator token these stay local-only.
+  const pullReceiverClient = (c: Context): Response | null => {
+    const presented = /^Bearer\s+(\S+)\s*$/i.exec(c.req.header("Authorization") ?? "")?.[1];
+    return opts.operatorToken && presented && constantTimeEqual(presented, opts.operatorToken) ? null : localPullClient(c);
+  };
 
   // GET /pull/staged — rows staged on this host for a pull receiver (for=<entry id or hostId>), or all of them.
   app.get("/pull/staged", (c) => {
-    const refused = localPullClient(c);
+    const refused = pullReceiverClient(c);
     if (refused) return refused;
     const token = c.req.query("for")?.trim();
     const stateParam = c.req.query("state") ?? "awaiting-pull";
@@ -1898,7 +1908,7 @@ export function queueRoutes(): Hono {
   // this daemon still reports the sender id the listing did. The path is new with that check, so an OpenRig without it
   // has no route here and clears nothing.
   app.post("/pull/v2/ack", async (c) => {
-    const refused = localPullClient(c);
+    const refused = pullReceiverClient(c);
     if (refused) return refused;
     const raw = await c.req.json<unknown>().catch(() => ({}));
     // A JSON root that isn't an object (null, a list) is invalid input, never read for its fields.
@@ -2011,8 +2021,8 @@ export function queueRoutes(): Hono {
     const reg = registryLoader();
     if (!reg.ok) return c.json({ error: "registry", message: reg.error }, 500);
     const entry = reg.registry.hosts.find((h) => h.id === body.entry);
-    if (!entry || entry.transport !== "ssh" || entry.queue_pull !== true) {
-      return c.json({ error: "pull_entry_not_opted_in", message: `'${body.entry}' is not an ssh entry with queue_pull: true in this host's registry.` }, 400);
+    if (!entry || (entry.transport !== "ssh" && entry.transport !== "http") || entry.queue_pull !== true) {
+      return c.json({ error: "pull_entry_not_opted_in", message: `'${body.entry}' is not an ssh or http entry with queue_pull: true in this host's registry.` }, 400);
     }
     if (pullPayloadDigest(payload) !== item.digest) {
       return c.json({ error: "pull_digest_mismatch", message: `item ${item.qitemId} does not match its digest; it was not accepted.` }, 400);

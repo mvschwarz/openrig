@@ -10,9 +10,9 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type { CrossHostResult, RunCrossHostCommandOpts } from "../src/cross-host-executor.js";
-import type { HostEntry, HostRegistryLoadResult, SshHostEntry } from "../src/host-registry.js";
+import type { HostEntry, HostRegistryLoadResult, HttpHostEntry, SshHostEntry } from "../src/host-registry.js";
 import {
   filePullCursorStore,
   formatQueuePullReport,
@@ -762,21 +762,21 @@ describe("rig queue pull: which entries, and which receiver name", () => {
   it.each([
     ["an unknown id", ["vm-z"], "vm-z"],
     ["an ssh entry without queue_pull", ["vm-plain"], "vm-plain"],
-    ["an http entry", ["vps"], "vps"],
+    ["an http entry without queue_pull", ["vps"], "vps"],
     ["one good id and one bad one", ["vm-a", "vm-plain"], "vm-plain"],
   ])("--host naming %s is an error before any connection", async (_label, ids, named) => {
     const w = world(hosts(), {});
 
     const r = await runQueuePull(w.deps, { hosts: ids });
 
-    expect(r).toEqual({ ok: false, error: `not an ssh entry with queue_pull: true: ${named}. Opt an entry in with: rig host edit <id> --queue-pull` });
+    expect(r).toEqual({ ok: false, error: `not an ssh or http entry with queue_pull: true: ${named}. Opt an entry in with: rig host edit <id> --queue-pull` });
     expect(w.calls).toEqual([]);
   });
 
   it("no opted-in entry is an error", async () => {
     const w = world([{ id: "vm-plain", transport: "ssh", target: "plain.lan" }], {});
 
-    expect(await runQueuePull(w.deps)).toEqual({ ok: false, error: "no ssh entry in hosts.yaml has queue_pull: true. Opt a sender in with: rig host edit <id> --queue-pull" });
+    expect(await runQueuePull(w.deps)).toEqual({ ok: false, error: "no ssh or http entry in hosts.yaml has queue_pull: true. Opt a sender in with: rig host edit <id> --queue-pull" });
     expect(w.calls).toEqual([]);
   });
 
@@ -1426,5 +1426,85 @@ describe("rig queue pull: two entries that reach the same sender", () => {
     expect(entryOf(report, "team-lan").configFinding).toBe("entries team-lan, team-third reached a sender reporting the same id 'host-team'; each lists that sender's items, which arrive once. Keep queue_pull on one of them");
     expect(entryOf(report, "team-third").configFinding).toMatch(/^entries team-third, team-lan reached/);
     expect(entryOf(report, "team-vpn").configFinding).toBeUndefined();
+  });
+});
+
+// A paired machine pulls from its home over http: the same two calls, made on the sender's pull routes with the entry's
+// bearer (the home's operator token, which pairing gives) instead of `rig` run over ssh.
+describe("rig queue pull over an http entry", () => {
+  const TOKEN = "home-operator-token";
+  /** The sender's routes in front of a FakeSender: they take the call only with its operator token, as the daemon does. */
+  function httpSender(sender: FakeSender) {
+    const seen: Array<{ method: string; path: string; auth: string | undefined }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      seen.push({ method: init?.method ?? "GET", path: url.pathname, auth });
+      if (auth !== `Bearer ${TOKEN}`) {
+        return new Response(JSON.stringify({ error: "pull_local_client_required" }), { status: 403 });
+      }
+      let result: CrossHostResult;
+      if (url.pathname === "/api/queue/pull/staged") {
+        const q = url.searchParams;
+        result = await sender.run(["rig", "queue", "staged", "--for", q.get("for")!, "--limit", q.get("limit")!, ...(q.get("after") ? ["--after", q.get("after")!] : []), "--json"]);
+      } else if (url.pathname === "/api/queue/pull/v2/ack" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { for: string; acks: unknown[]; expectedSenderHostId: string };
+        result = await sender.run(["rig", "queue", "staged-ack", "--for", body.for, "--sender", body.expectedSenderHostId, "--json"], { stdin: JSON.stringify({ acks: body.acks }) });
+      } else {
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+      }
+      const text = "stdout" in result ? result.stdout.trim() : "";
+      return new Response(text || "{}", { status: result.ok ? 200 : 400 });
+    }) as typeof fetch;
+    return { fetchImpl, seen };
+  }
+  const httpEntry = (id: string, extra: Partial<HttpHostEntry> = {}): HttpHostEntry =>
+    ({ id, transport: "http", url: `https://${id}.example:7433/`, bearer_env: "HOME_PULL_TOKEN", queue_pull: true, ...extra });
+
+  it("lists, accepts and acknowledges with the entry's bearer, as over ssh; nothing runs over ssh", async () => {
+    vi.stubEnv("HOME_PULL_TOKEN", TOKEN);
+    try {
+      const home = new FakeSender("host-home");
+      home.stage("qitem-h1", "laptop-host");
+      home.stage("qitem-h2", "laptop-host");
+      home.stage("qitem-h-other", "phone");
+      const http = httpSender(home);
+      const w = world([httpEntry("home", { hostId: "host-home" })], {});
+      const report = asReport(await runQueuePull({ ...w.deps, fetchImpl: http.fetchImpl }));
+      expect(entryOf(report, "home")).toMatchObject({ outcome: "pulled", target: "https://home.example:7433/", receiver: "laptop-host",
+        senderHostId: "host-home", listed: 2, accepted: 2, acked: 2 });
+      expect(w.calls).toEqual([]);
+      expect(http.seen.map((s) => [s.method, s.path, s.auth])).toEqual([
+        ["GET", "/api/queue/pull/staged", `Bearer ${TOKEN}`],
+        ["POST", "/api/queue/pull/v2/ack", `Bearer ${TOKEN}`],
+      ]);
+      expect(home.awaiting()).toEqual(["qitem-h-other"]);
+      expect(w.local.rows.map((r) => [r.entry, r.remoteQitemId, r.senderHostId])).toEqual([["home", "qitem-h1", "host-home"], ["home", "qitem-h2", "host-home"]]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("a bearer the sender doesn't take is reported plainly, and nothing is accepted or cleared", async () => {
+    vi.stubEnv("HOME_PULL_TOKEN", "not-the-operator-token");
+    try {
+      const home = new FakeSender("host-home");
+      home.stage("qitem-h1", "laptop-host");
+      const http = httpSender(home);
+      const w = world([httpEntry("home")], {});
+      const entry = entryOf(asReport(await runQueuePull({ ...w.deps, fetchImpl: http.fetchImpl })), "home");
+      expect(entry).toMatchObject({ outcome: "failed", accepted: 0, acked: 0 });
+      expect(entry.error).toContain("operator token");
+      expect(home.awaiting()).toEqual(["qitem-h1"]);
+      expect(w.local.rows).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("only an entry with queue_pull is pulled: --host naming an http entry without it is refused", async () => {
+    const w = world([httpEntry("home", { queue_pull: undefined }), sshEntry("vm-a")], { "vm-a": new FakeSender("host-a") });
+    const refused = await runQueuePull(w.deps, { hosts: ["home"] });
+    expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("not an ssh or http entry with queue_pull: true: home") });
   });
 });

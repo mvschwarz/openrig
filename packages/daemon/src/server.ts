@@ -999,7 +999,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/hook-bridge", hookBridgeRoutes);
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
-  app.route("/api/queue", queueRoutes());
+  app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
     bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/workspace", workspaceRoutes());
