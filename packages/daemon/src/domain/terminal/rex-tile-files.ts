@@ -22,14 +22,12 @@ export function rexTileScript(file: string, attachArgv: readonly string[]): stri
 
 /** A script that reports `resumeArgv` as its program-resume record (OSC 7577) when its terminal host gave it a token,
  *  then execs `program`. Rex and herdr-core read the same record; `resumeArgv` is the short command that runs this
- *  script again. With `pidFile`, each start first writes its own pid there: the program keeps that pid through exec, so
- *  a host that reports its terminal's pid can tell this program from something else in the same terminal. */
-export function resumeScript(resumeArgv: readonly string[], program: readonly string[], comment: string, pidFile?: string): string {
+ *  script again. */
+export function resumeScript(resumeArgv: readonly string[], program: readonly string[], comment: string): string {
   const argv = resumeArgv.map((arg) => Buffer.from(arg, "utf8").toString("base64")).join(",");
   return [
     "#!/bin/sh",
     comment,
-    ...(pidFile ? [`{ printf '%s' "$$" > ${shellQuote(pidFile)}; } 2>/dev/null`] : []),
     'if [ -n "$OSC7577_TOKEN" ]; then',
     `  body="pid=$$:time=$(date +%s):argv=${argv}"`,
     '  mac=$(printf \'%s:%s\' "$body" "$OSC7577_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)',
