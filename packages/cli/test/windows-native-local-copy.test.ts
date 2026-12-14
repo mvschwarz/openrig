@@ -61,6 +61,33 @@ describe.skipIf(process.platform !== "win32")("native Windows local transfer", (
     }
   }));
 
+  it("reports literal destination names when merging a directory over a file", () => fixture(async root => {
+    const src = path.join(root, "source");
+    const dst = path.join(root, "destination");
+    const name = "folder-$&";
+    const target = path.join(dst, name);
+    const child = path.join(target, "child.txt");
+    await mkdir(path.join(src, name), { recursive: true });
+    await mkdir(dst);
+    await writeFile(path.join(src, name, "child.txt"), "new");
+    await writeFile(target, "old");
+    await writeFile(path.join(dst, "extra.txt"), "keep");
+
+    const preview = await copy(src + path.sep, dst, true);
+    expect(await readFile(target, "utf8")).toBe("old");
+    expect(await readdir(dst)).toEqual(["extra.txt", name]);
+
+    const result = await copy(src + path.sep, dst);
+    for (const report of [preview, result]) {
+      expect(report).toMatchObject({ ok: true, filesTransferred: 1, bytesTransferred: 3 });
+      expect(report.stdout.split("\n")).toContain(`cd ${target}`);
+      expect(report.stdout.split("\n")).toContain(`>f ${child}`);
+    }
+    expect(await readFile(child, "utf8")).toBe("new");
+    expect(await readFile(path.join(dst, "extra.txt"), "utf8")).toBe("keep");
+    expect(await readdir(dst)).toEqual(["extra.txt", name]);
+  }));
+
   it("copies Unicode file data, overwrites a destination, and skips unchanged data", () => fixture(async root => {
     const src = path.join(root, "source 日本語.txt"), dst = path.join(root, "destination.txt");
     const data = Buffer.from("native 🙂\n");
