@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
 import type { RigRepository } from "./rig-repository.js";
-import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory, getNodeInventoryEntry } from "./node-inventory.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
 import { recordedRunner, resolveCurrentSessionAddress, sessionCommunityRunnerSelect } from "./session-registry.js";
@@ -172,7 +172,7 @@ export class SeatStatusService {
     if (!id) return { ok: false, code: "seat_ref_required", message: "node ID is required", guidance: SEAT_LOOKUP_GUIDANCE };
     const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE n.id = ? AND r.archived_at IS NULL`).get(id) as { rig_id: string } | undefined;
-    const entry = row && this.entriesForRig(row.rig_id).find(candidate => candidate.nodeId === id);
+    const entry = row && this.entryForNode(row.rig_id, id);
     if (!entry) return { ok: false, code: "seat_not_found", message: `Node "${id}" not found in an active rig.`, guidance: SEAT_LOOKUP_GUIDANCE };
     return { ok: true, status: this.projectStatus(entry.canonicalSessionName ?? deriveCanonicalFromEntry(entry) ?? entry.logicalId, entry) };
   }
@@ -215,7 +215,15 @@ export class SeatStatusService {
     if (!current) return null;
     const row = this.rigRepo.db.prepare(`SELECT n.rig_id FROM nodes n JOIN rigs r ON r.id = n.rig_id
       WHERE n.id = ? AND r.archived_at IS NULL`).get(current.nodeId) as { rig_id: string } | undefined;
-    return (row && this.entriesForRig(row.rig_id).find((entry) => entry.nodeId === current!.nodeId)) ?? null;
+    return (row && this.entryForNode(row.rig_id, current.nodeId)) ?? null;
+  }
+
+  private entryForNode(rigId: string, nodeId: string): NodeInventoryEntry | undefined {
+    const db = this.rigRepo.db;
+    const entry = getNodeInventoryEntry(db, rigId, nodeId);
+    return entry && this.seatActivity
+      ? attachTerminalActivityAndWork([entry], { db, seatActivity: this.seatActivity })[0]
+      : entry;
   }
 
   private entriesForRig(rigId: string): NodeInventoryEntry[] {

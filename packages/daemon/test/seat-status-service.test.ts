@@ -51,6 +51,25 @@ describe("SeatStatusService", () => {
     } });
   });
 
+  it("projects activity only for the selected node on direct status reads", () => {
+    const rig = rigRepo.createRig("direct-status");
+    const nodes = ["selected", "other"].map((name) => {
+      const node = rigRepo.addNode(rig.id, name, { runtime: "pi" });
+      const session = sessionRegistry.registerSession(node.id, `${name}@direct-status`);
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateBinding(node.id, { tmuxSession: session.sessionName });
+      return node;
+    });
+    const oracle = new SeatActivityService({ tmux: { readPaneLastActivity: async () => { throw new Error("no pane reads"); } } });
+    const observed: string[] = [];
+    oracle.getSeatActivity = (session) => { observed.push(session); return null; };
+    const service = new SeatStatusService({ rigRepo, seatActivity: oracle });
+    const byName = service.getStatus("selected@direct-status");
+    expect(byName).toMatchObject({ ok: true, status: { logical_id: "selected" } });
+    expect(service.getStatusByNodeId(nodes[0]!.id)).toEqual(byName);
+    expect(observed).toEqual(["selected@direct-status", "selected@direct-status"]);
+  });
+
   it("reports a recorded standby only for the stopped session that owns the pane", () => {
     const rig = rigRepo.createRig("standby-status");
     const node = rigRepo.addNode(rig.id, "worker", { runtime: "pi" });
