@@ -1,3 +1,4 @@
+// Generated from build-codex-plugin.mts by npm run generate:script-entries.
 // The openrig plugin's Codex root, made at package time from the shared plugin folder: build-codex-plugin.mjs <shared> <out>.
 //
 // Codex 0.171 loads a plugin by its root plugin.json when that file's $schema is Agent Plugins, the manifest VS Code,
@@ -12,21 +13,20 @@
 import { cpSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 /** [path in the shared folder, path in the Codex root] */
 export const CODEX_ROOT_FILES = [
-  ['.codex-plugin/plugin.json', '.codex-plugin/plugin.json'],
-  ['.claude-plugin/marketplace.json', '.agents/plugins/marketplace.json'],
-  ['skills', 'skills'],
-  ['hooks/codex.json', 'hooks/codex.json'],
-  ['hooks/scripts/claude-hook-bridge.cjs', 'hooks/scripts/claude-hook-bridge.cjs'],
-  ['hooks/scripts/windows-runtime.cjs', 'hooks/scripts/windows-runtime.cjs'],
-  ['assets', 'assets'],
-  ['LICENSE', 'LICENSE'],
+    ['.codex-plugin/plugin.json', '.codex-plugin/plugin.json'],
+    ['.claude-plugin/marketplace.json', '.agents/plugins/marketplace.json'],
+    ['skills', 'skills'],
+    ['hooks/codex.json', 'hooks/codex.json'],
+    ['hooks/scripts/claude-hook-bridge.cjs', 'hooks/scripts/claude-hook-bridge.cjs'],
+    ['hooks/scripts/windows-runtime.cjs', 'hooks/scripts/windows-runtime.cjs'],
+    ['assets', 'assets'],
+    ['LICENSE', 'LICENSE'],
 ];
-
 export function buildCodexPlugin(shared, out) {
-  for (const [from, to] of CODEX_ROOT_FILES) cpSync(join(shared, from), join(out, to), { recursive: true });
+    for (const [from, to] of CODEX_ROOT_FILES)
+        cpSync(join(shared, from), join(out, to), { recursive: true });
 }
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) buildCodexPlugin(process.argv[2], process.argv[3]);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+    buildCodexPlugin(process.argv[2], process.argv[3]);

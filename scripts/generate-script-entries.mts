@@ -4,6 +4,9 @@ import ts from "typescript";
 
 // These public JavaScript paths also run on a fresh checkout with Node 22.14.
 const entries = [
+  "build-codex-plugin.mts",
+  "check-packaged-plugin-versions.mts",
+  "ci-vitest-summary.mts",
   "npm-command.mts",
   "npm-pack-json.mts",
   "prepare-workspace-build.mts",
@@ -15,6 +18,9 @@ const entries = [
   "shard-balancing/pilot.mts",
   "shard-balancing/plan.mts",
   "shard-balancing/sequencer.mts",
+  "testbed-build-inputs.mts",
+  "testbed-emit-manifest.mts",
+  "testbed-manifest.mts",
 ];
 const check = process.argv.includes("--check");
 
