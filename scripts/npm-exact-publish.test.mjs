@@ -15,7 +15,7 @@ import {
   PACKAGES, classifyPublish, compareVersions, digests, emptyLedger, planRelease, planUpload, readInputs,
   readTarEntries, runRelease, stageTag, validateInputs, verifyArchive, verifyTag, fetchVerify, ReleaseStop,
   uploadStatus, reserveRun, recordRun, main, NPM_CALL_MINUTES, MAX_OBSERVE_MINUTES, mergeLedgers,
-  validateLedger, observeSafely, registryClient, npmRunner, observePackage, REQUEST_TIMEOUT_MS,
+  validateLedger, observeSafely, registryClient, npmRunner, observePackage, REQUEST_TIMEOUT_MS, githubApi,
 } from "./npm-exact-publish.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -23,6 +23,21 @@ const TREE = "b".repeat(40);
 const V = "0.7.28";
 const PREV = "0.7.27";
 const REPO = "mvschwarz/openrig";
+
+test("ledger upload sends only the selected buffer bytes", async () => {
+  const api = githubApi({
+    repository: REPO,
+    token: undefined,
+    fetchImpl: async (url, init) => {
+      const request = new Request(url, init);
+      assert.equal(request.method, "POST");
+      assert.equal(await request.text(), '{"run":42}');
+      return Response.json({ id: 42 });
+    },
+  });
+  const bytes = Buffer.from('prefix{"run":42}suffix');
+  assert.deepEqual(await api.uploadAsset("1", "ledger.json", bytes.subarray(6, -6)), { id: 42 });
+});
 
 // ---------- archive fixtures (a minimal ustar writer) ----------
 

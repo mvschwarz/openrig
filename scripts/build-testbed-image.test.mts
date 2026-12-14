@@ -121,7 +121,7 @@ test("image-load success, failure and deadline all retain status and remove only
     copyFileSync(join(HERE, "scenario-executor.mjs"), join(root, "scripts/scenario-executor.mjs"));
     writeFileSync(join(root, "scripts/build-package.sh"), "#!/bin/sh\nexit 0\n");
     writeFileSync(join(root, "scripts/testbed-build-inputs.mjs"), "export const readBaseImage = () => ({ref:'fixture@sha256:abc'});\n");
-    writeFileSync(join(root, "scripts/testbed-emit-manifest.mjs"), "import fs from 'node:fs';fs.writeFileSync(process.argv[3]+'/manifest.json','{}');\n");
+    writeFileSync(join(root, "scripts/testbed-emit-manifest.mjs"), "import fs from 'node:fs';fs.writeFileSync(process.argv[3]+'/manifest.json',JSON.stringify({attempt:process.env.BUILD_ATTEMPT}));\n");
     writeFileSync(join(root, "docker/testbed/Dockerfile"), "ARG NODE_VERSION=22.22.1\n");
     for (const p of ["docker/testbed/entrypoint.sh", "docker/testbed/base-image", "docker/testbed/stub-assets.list"]) writeFileSync(join(root, p), "");
     writeFileSync(join(root, "bin/git"), "#!/bin/sh\nprintf 'fake-source\\n'\n", { mode: 0o755 });
@@ -157,10 +157,11 @@ else if(args[0]==='rm'){
   fs.unlinkSync(marker);
 }else process.exit(8);
 `, { mode: 0o755 });
-    for (const [mode, status] of [["success", 0], ["success", 0], ["failure", 7], ["timeout", 124], ["retain", 2]] as const) {
+    const cases = [["success", 0], ["success", 0], ["failure", 7], ["timeout", 124], ["retain", 2]] as const;
+    for (const [attempt, [mode, status]] of cases.entries()) {
       const out = join(root, mode), marker = join(root, "container");
       const run = spawnSync("/bin/bash", [join(root, "scripts/build-testbed-image.sh"), out], {
-        env: { PATH: `${join(root, "bin")}:/usr/bin:/bin`, HOME: root, TMPDIR: root, LOAD_CASE: mode, FAKE_CONTAINER: marker },
+        env: { PATH: `${join(root, "bin")}:/usr/bin:/bin`, HOME: root, TMPDIR: root, LOAD_CASE: mode, FAKE_CONTAINER: marker, BUILD_ATTEMPT: String(attempt) },
         encoding: "utf8", timeout: 8000,
       });
       assert.equal(run.status, status, `${mode}: ${run.stderr}`);
@@ -169,6 +170,9 @@ else if(args[0]==='rm'){
       assert.equal(existsSync(marker), mode === "retain", `${mode}: only confirmed removal clears the container`);
       assert.equal(existsSync(join(out, "image-load.cid")), mode === "retain", `${mode}: cidfile follows confirmed removal`);
       assert.equal(existsSync(join(out, "manifest.json")), status === 0);
+      if (status === 0) {
+        assert.deepEqual(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8")), { attempt: String(attempt) });
+      }
       if (mode === "retain") {
         const retry = spawnSync("/bin/bash", [join(root, "scripts/build-testbed-image.sh"), out], {
           env: { PATH: `${join(root, "bin")}:/usr/bin:/bin`, HOME: root, TMPDIR: root, LOAD_CASE: mode, FAKE_CONTAINER: marker },
