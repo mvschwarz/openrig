@@ -110,7 +110,12 @@ export function probeTmuxCapture(exec: (cmd: string, opts: { timeoutMs: number; 
   }
 }
 
-export function buildTmuxCaptureFailure(version: string | null, detail: string): { message: string; reason: string; fix: string } {
+export function buildTmuxCaptureFailure(version: string | null, detail: string, platform: string = process.platform): { message: string; reason: string; fix: string } {
+  if (platform === "win32") return {
+    message: `This tmux (${version ?? "unknown version"}) can't capture a pane: \`capture-pane -p\` failed on a throwaway server (${detail}).`,
+    reason: "OpenRig reads each agent's screen with `capture-pane -p`; a failure can prevent seats from launching.",
+    fix: "Check that psmux and its tmux.exe shim are first on PATH, then repair or update psmux and retry the check before restarting the daemon.",
+  };
   return {
     message: `This tmux (${version ?? "unknown version"}) can't capture a pane: \`capture-pane -p\` failed on a throwaway server (${detail}).`,
     reason: "OpenRig reads each agent's screen with `capture-pane -p`. A tmux whose server exits on it makes every seat fail at launch. " +
