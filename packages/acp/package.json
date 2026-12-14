@@ -11,6 +11,9 @@
     "LICENSE",
     "README.md"
   ],
+  "scripts": {
+    "build:launcher": "tsc -p src"
+  },
   "engines": {
     "node": ">=22"
   },

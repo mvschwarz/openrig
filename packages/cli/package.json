@@ -44,6 +44,7 @@
   ],
   "scripts": {
     "build": "tsc && node ../../scripts/prepare-workspace-build.mjs cli",
+    "build:abi-check": "tsc -p scripts-src",
     "postinstall": "node scripts/check-abi.mjs",
     "prepublishOnly": "node ../../scripts/run-package-build.mjs",
     "test": "vitest run",
