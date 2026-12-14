@@ -288,6 +288,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
       "retention.stream_max_items",
+      "retention.exec_run_events_days", // #4903: exec run events, by age after the run's outcome
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",

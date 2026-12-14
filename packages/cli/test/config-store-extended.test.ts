@@ -249,6 +249,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
       "retention.stream_max_items",
+      "retention.exec_run_events_days", // #4903: exec run events, by age after the run's outcome
       "retention.events_days", // the history-only event types of events
       "retention.closed_content_days", // closed-work erasure: content
       "retention.closed_metadata_days", // closed-work erasure: the row, keeping its id

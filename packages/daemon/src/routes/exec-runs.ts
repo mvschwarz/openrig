@@ -1,0 +1,105 @@
+import { Hono, type Context } from "hono";
+import { streamSSE } from "hono/streaming";
+import { ExecRunRefusal, type ExecRunEvents, type ExecRunGap, type ExecRunItem } from "../domain/exec-run-events.js";
+import { requireSenderIdentity } from "./require-sender-identity.js";
+
+/**
+ * #4903: an exec run's events. `POST /runs/<runId>/events` is the connector's report (internal, on the same terms as its
+ * queue writes: the sender header names the seat, which must hold the run's row); `GET /runs/<runId>/events` is the run's
+ * stream for local callers, on the same terms as the queue's reads.
+ */
+export function execRunRoutes(deps: { events?: ExecRunEvents }): Hono {
+  const app = new Hono();
+
+  app.post("/runs/:runId/events", async (c) => {
+    if (!deps.events) return unavailable(c);
+    const identity = requireSenderIdentity(c, { verb: "exec run events" });
+    if (!identity.ok) return identity.response;
+    const body = await c.req.json().catch(() => null);
+    try {
+      return c.json({ ok: true, ...deps.events.ingest(c.req.param("runId"), identity.session, body) });
+    } catch (error) {
+      if (error instanceof ExecRunRefusal) return c.json({ ok: false, code: error.code, message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.get("/runs/:runId/events", (c) => streamRunEvents(c, deps.events, c.req.param("runId")));
+  return app;
+}
+
+function unavailable(c: Context) {
+  return c.json({ ok: false, code: "exec_run_events_unavailable", message: "This daemon doesn't keep exec run events." }, 503);
+}
+
+/** Where an item ends in the run's sequence: an event's number, a gap's last. */
+const itemEnd = (item: ExecRunItem) => (item.kind === "event" ? item.event.seq : item.gap.toSeq);
+
+/**
+ * One run's events as SSE. Each event carries `id: <seq>`; a gap is `event: gap` with `{runId, fromSeq, toSeq, reason}`,
+ * in place. `Last-Event-ID` resumes after it; `?replay=all` sends what's kept, then live events; with neither, only what
+ * arrives from now on. Live events are subscribed before the replay is read, and sent once. An erased run's stream says
+ * so (`gap`, `erased`) and closes. A run never seen is 404.
+ */
+export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, runId: string) {
+  if (!events) return unavailable(c);
+  const run = events.run(runId);
+  if (!run) return c.json({ ok: false, code: "run_not_found", message: `There's no exec run ${runId}.` }, 404);
+  const replayAll = c.req.query("replay") === "all";
+  const lastRaw = c.req.header("Last-Event-ID");
+  const last = lastRaw !== undefined && /^\d+$/.test(lastRaw.trim()) ? Number(lastRaw.trim()) : null;
+
+  return streamSSE(c, async (stream) => {
+    const write = (item: ExecRunItem) => item.kind === "event"
+      ? stream.writeSSE({ id: String(item.event.seq), data: JSON.stringify(item.event) })
+      : stream.writeSSE({ event: "gap", data: JSON.stringify(item.gap) });
+    const erasedGap = (gap: ExecRunGap) => stream.writeSSE({ event: "gap", data: JSON.stringify(gap) });
+    if (run.erasedAt) {
+      await erasedGap({ runId, fromSeq: 1, toSeq: Math.max(1, run.lastSeq), reason: "erased" });
+      return;
+    }
+
+    let finish = () => {};
+    const done = new Promise<void>((resolve) => { finish = resolve; stream.onAbort(() => resolve()); });
+    const buffer: ExecRunItem[] = [];
+    let replaying = true;
+    let sentUpTo = 0;
+    let erased: ExecRunGap | null = null;
+    // Live items are sent once each, after anything already sent; a gap reaching back over what was sent is cut to start
+    // after it.
+    const sendLive = (item: ExecRunItem) => {
+      if (itemEnd(item) <= sentUpTo) return Promise.resolve();
+      const shown: ExecRunItem = item.kind === "gap" ? { kind: "gap", gap: { ...item.gap, fromSeq: Math.max(item.gap.fromSeq, sentUpTo + 1) } } : item;
+      sentUpTo = itemEnd(item);
+      return write(shown);
+    };
+    const unsubscribe = events.subscribe(runId, (item) => {
+      if (replaying) buffer.push(item);
+      else sendLive(item).catch(() => {});
+    }, (gap) => {
+      erased = gap;
+      if (!replaying) erasedGap(gap).catch(() => {}).finally(finish);
+      else finish();
+    });
+    try {
+      const now = events.run(runId);
+      sentUpTo = last ?? (replayAll ? 0 : (now?.lastSeq ?? run.lastSeq));
+      for (const item of events.replay(runId, sentUpTo)) {
+        if (erased || stream.aborted) break;
+        await write(item);
+        sentUpTo = Math.max(sentUpTo, itemEnd(item));
+      }
+      while (buffer.length > 0 && !erased) {
+        for (const item of buffer.splice(0)) await sendLive(item);
+      }
+      replaying = false;
+      if (erased) {
+        await erasedGap(erased);
+        return;
+      }
+      await done;
+    } finally {
+      unsubscribe();
+    }
+  });
+}

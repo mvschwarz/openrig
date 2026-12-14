@@ -176,6 +176,7 @@ export function startQueueRetentionScheduler(deps: {
       eventsRetentionDays: num("retention.events_days", RETENTION_DEFAULTS.eventsRetentionDays),
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
+      execRunEventsRetentionDays: num("retention.exec_run_events_days", RETENTION_DEFAULTS.execRunEventsRetentionDays),
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
     }).catch((err: unknown) => {
       console.error(`[queue-retention] sweep error: ${err instanceof Error ? err.message : String(err)}`);
