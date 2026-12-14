@@ -142,6 +142,72 @@ export function sweepStaleTmuxServers(): void {
   }
 }
 
+// Ad hoc `tmux -S <path>` servers a test starts under the worker's own TMPDIR (an `o-XXXXXX` folder,
+// see hermetic-env.setup.ts) carry no fixture name. Removing that folder deletes their socket and
+// leaves them running unreachable, so they are found by process instead: a tmux process whose `-S`
+// argument names a path inside the folder. tmux keeps its argv on Linux and macOS.
+
+/** The file in a worker TMPDIR naming the worker that made it. */
+export const OWNER_PID_FILE = ".owner-pid";
+
+/** The `-S` socket path in a tmux command line, or undefined. Only options before the command are read. */
+export function tmuxSocketArg(args: string[]): string | undefined {
+  if (path.basename(args[0] ?? "") !== "tmux") return undefined;
+  for (let i = 1; i < args.length && args[i]!.startsWith("-"); i++) {
+    const flag = args[i]!;
+    if (flag === "--") break;
+    if (flag === "-S") return args[i + 1];
+    if (flag.startsWith("-S")) return flag.slice(2);
+    if (["-L", "-f", "-c", "-T"].includes(flag)) i++;
+  }
+  return undefined;
+}
+
+/** Running tmux processes started with `-S`, with their socket path. */
+function socketTmuxProcesses(): { pid: number; socketPath: string }[] {
+  if (process.platform !== "linux" && process.platform !== "darwin") return [];
+  const ps = spawnSync("ps", ["-A", "-o", "pid=,args="], { encoding: "utf8", timeout: 5_000 });
+  if (ps.error || ps.status !== 0) return [];
+  const found: { pid: number; socketPath: string }[] = [];
+  for (const line of String(ps.stdout).split("\n")) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const socketPath = tmuxSocketArg(match[2]!.trim().split(/\s+/));
+    if (socketPath && pid !== process.pid) found.push({ pid, socketPath: path.resolve(socketPath) });
+  }
+  return found;
+}
+
+function stop(pid: number): void {
+  try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+}
+
+/** Stop every tmux server (or client) whose `-S` socket lives under `root`. */
+export function killTmuxServersUnder(root: string): void {
+  const prefix = path.resolve(root) + path.sep;
+  for (const { pid, socketPath } of socketTmuxProcesses()) {
+    if (socketPath.startsWith(prefix)) stop(pid);
+  }
+}
+
+/** Stop `-S` servers inside dead workers' TMPDIRs (`<base>/o-*` carrying an owner pid that is gone): the
+ *  residue of a worker killed before its own cleanup ran. A folder without an owner file, or one a test
+ *  retained (`.openrig-retained`), is left alone. */
+export function sweepStaleTmpdirTmuxServers(base: string): void {
+  const root = path.resolve(base);
+  for (const { pid, socketPath } of socketTmuxProcesses()) {
+    if (!socketPath.startsWith(root + path.sep)) continue;
+    const [top, entry] = path.relative(root, socketPath).split(path.sep);
+    if (!top?.startsWith("o-")) continue;
+    let owner: number;
+    try { owner = Number(fs.readFileSync(path.join(root, top, OWNER_PID_FILE), "utf8").trim()); } catch { continue; }
+    if (!Number.isInteger(owner) || owner <= 0 || pidAlive(owner)) continue;
+    if (entry && fs.existsSync(path.join(root, top, entry, ".openrig-retained"))) continue;
+    stop(pid);
+  }
+}
+
 const installed = Symbol.for("openrig.test.tmux-sweep-installed");
 
 /** Idempotent per worker (setupFiles run per test FILE; `process` outlives re-imports). */

@@ -2,8 +2,12 @@ import { afterEach, beforeEach, describe, it, expect } from "vitest";
 import { promisify } from "node:util";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { fixtureWorkerPid, killOwnTmuxServers, killServer, sweepStaleTmuxServers, tmuxFixtureName, tmuxFixtureNameFor, tmuxSocketDirs } from "../../../test/tmux-fixture-sweep.js";
+import {
+  OWNER_PID_FILE, fixtureWorkerPid, killOwnTmuxServers, killServer, killTmuxServersUnder, sweepStaleTmpdirTmuxServers,
+  sweepStaleTmuxServers, tmuxFixtureName, tmuxFixtureNameFor, tmuxSocketArg, tmuxSocketDirs,
+} from "../../../test/tmux-fixture-sweep.js";
 
 // The sweep keeps the native suites from leaking tmux servers: every test-spawned server is named
 // `openrig-fx-<worker pid>-<suffix>` (tmuxFixtureName), the worker's exit sweep kills the fixtures named
@@ -245,6 +249,71 @@ describe("tmux fixture sweep", () => {
       await exec(`tmux -S ${q(socketPath)} kill-server 2>/dev/null || true`);
       fs.rmSync(overrideDir, { recursive: true, force: true });
       fs.rmSync(socketPath, { force: true });
+    }
+  });
+});
+
+// Ad hoc `tmux -S` servers under a worker's TMPDIR (an `o-` folder) carry no fixture name: removing the folder
+// used to delete their socket and leave them running. They are stopped before the removal, and a dead worker's
+// are reaped at the next startup through the folder's owner pid.
+describe("tmux -S servers under a worker TMPDIR", () => {
+  const startSocketServer = async (socketPath: string): Promise<number> => {
+    await exec(`tmux -S ${q(socketPath)} new-session -d -x 80 -y 24 ${q("sleep 300")}`);
+    return Number((await exec(`tmux -S ${q(socketPath)} list-panes -a -F '#{pane_pid}'`)).trim());
+  };
+  const pidState = (pid: number) => { try { process.kill(pid, 0); return "alive"; } catch { return "dead"; } };
+  let base: string;
+  const started: { socketPath: string; panePid: number }[] = [];
+  const start = async (socketPath: string): Promise<number> => {
+    const panePid = await startSocketServer(socketPath);
+    started.push({ socketPath, panePid });
+    return panePid;
+  };
+  beforeEach(() => { base = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "b-")); });
+  afterEach(async () => {
+    for (const { socketPath, panePid } of started.splice(0)) {
+      await exec(`tmux -S ${q(socketPath)} kill-server 2>/dev/null || true`);
+      try { process.kill(panePid, "SIGKILL"); } catch { /* already dead */ }
+    }
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  it("reads the -S socket path from a tmux command line, and nothing else", () => {
+    expect(tmuxSocketArg(["tmux", "-S", "/tmp/o-1/s", "new-session", "-d"])).toBe("/tmp/o-1/s");
+    expect(tmuxSocketArg(["/usr/bin/tmux", "-f", "/dev/null", "-S/tmp/o-1/s"])).toBe("/tmp/o-1/s");
+    expect(tmuxSocketArg(["tmux", "-L", "-S", "new-session"])).toBeUndefined();
+    expect(tmuxSocketArg(["tmux", "new-session", "-S", "/tmp/o-1/s"])).toBeUndefined();
+    expect(tmuxSocketArg(["sleep", "-S", "/tmp/o-1/s"])).toBeUndefined();
+  });
+
+  it.runIf(available)("stops the servers whose socket is under the folder and leaves the others", async () => {
+    const inside = path.join(base, "o-own");
+    const outside = path.join(base, "elsewhere");
+    fs.mkdirSync(path.join(inside, "nested"), { recursive: true });
+    fs.mkdirSync(outside);
+    const insidePane = await start(path.join(inside, "nested", "s"));
+    const outsidePane = await start(path.join(outside, "s"));
+    killTmuxServersUnder(inside);
+    await expect.poll(() => pidState(insidePane), { timeout: 10_000 }).toBe("dead");
+    expect(pidState(outsidePane)).toBe("alive");
+  });
+
+  it.runIf(available && deadPid !== undefined)("reaps a dead worker's folder at startup, never a live worker's or an unowned one", async () => {
+    const holder = spawn("sleep", ["300"], { stdio: "ignore" });
+    try {
+      const folders = { dead: path.join(base, "o-dead"), live: path.join(base, "o-live"), unowned: path.join(base, "o-none") };
+      for (const dir of Object.values(folders)) fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(folders.dead, OWNER_PID_FILE), String(deadPid));
+      fs.writeFileSync(path.join(folders.live, OWNER_PID_FILE), String(holder.pid));
+      const deadPane = await start(path.join(folders.dead, "s"));
+      const livePane = await start(path.join(folders.live, "s"));
+      const unownedPane = await start(path.join(folders.unowned, "s"));
+      sweepStaleTmpdirTmuxServers(base);
+      await expect.poll(() => pidState(deadPane), { timeout: 10_000 }).toBe("dead");
+      expect(pidState(livePane)).toBe("alive");
+      expect(pidState(unownedPane)).toBe("alive");
+    } finally {
+      holder.kill("SIGKILL");
     }
   });
 });
