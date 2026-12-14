@@ -675,4 +675,20 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect(reply.body).toContain(`Answered by helper@${RIG}, a network member's agent associated with sam@external, on pat@external's ask`);
     expect(reply.body).not.toContain("Answered by sam@external");
   });
+
+  it("a room seat's runner permission request stays the person's: a member neither lists nor answers it", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const ordinary = await personAsk("scout@team-b");
+    const permission = (await repo.create({ sourceSession: "scout@team-b", destinationSession: "pat@external", summary: "Allow a command?",
+      body: "Run the migration?", humanIntent: "decision", humanQuestions: [LAYOUT], nudge: false,
+      tags: ["runner-permission", "permission-node:fixture-node", "permission-generation:g1"] } as never)).qitemId;
+    expect((await m("rig_question_list")).structured.items.map((item: any) => item.qitemId)).toEqual([ordinary]);
+    expect((await m("rig_question_answer", { qitemId: permission, revision: "dr1-0000000000000000", choices: [{ questionId: "layout", optionId: "a" }] })).isError).toBe(true);
+    expect(row(permission).state).toBe("pending");
+    expect(answersTo(permission)).toBe(0);
+  });
 });

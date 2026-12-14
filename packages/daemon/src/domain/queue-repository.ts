@@ -4804,25 +4804,34 @@ export class QueueRepository {
   }
 
   /** Who may answer an ask: the asked person, any other registered person in this workspace, and a network member's
-   *  agent, each recorded as themselves with the asked person kept (one trusted workspace, equal authority). A shared
-   *  channel never answers. */
+   *  agent in its room (the asking seat is bound to one of the agent's networks), each recorded as themselves with the
+   *  asked person kept (one trusted workspace, equal authority). An agent's answer isn't a person's consent, so a
+   *  runner's permission request and a host pairing request stay a person's. A shared channel never answers. */
   answersAsk(item: QueueItem, actorSession: string): boolean {
     if (item.destinationSession === actorSession) return true;
     if (this.isSharedChannel(actorSession)) return false;
     const registry = this.readHumanRegistry();
     if (registry.ok && resolveRegisteredHumanAddress(actorSession, registry.entities) !== null) return true;
-    return this.isNetworkMember(actorSession);
+    if (runnerPermissionOrigin(item) || isHostPairingAsk(item)) return false;
+    const mine = this.boundNetworks(actorSession);
+    return [...this.boundNetworks(item.sourceSession)].some((network) => mine.has(network));
   }
 
   /** A seat here with an active network binding: a network member's agent, which answers a person's question in its
-   *  room as itself, never as a person (the room is its grant's; this record knows the binding). A revoked or removed
-   *  binding isn't one. */
+   *  room as itself, never as a person. A revoked or removed binding isn't one. */
   isNetworkMember(actorSession: string): boolean {
+    return this.boundNetworks(actorSession).size > 0;
+  }
+
+  /** The networks a seat here is bound to: each active binding's network, from its hub address (`member@<network>`), as
+   *  a member grant's room is read. */
+  private boundNetworks(session: string): Set<string> {
     try {
-      return this.db.prepare(`SELECT 1 FROM network_bindings b JOIN sessions s ON s.node_id = b.node_id
-        WHERE s.session_name = ? AND b.state = 'active' LIMIT 1`).get(actorSession) !== undefined;
+      const bound = this.db.prepare(`SELECT b.hub_seat AS hubSeat FROM network_bindings b JOIN sessions s ON s.node_id = b.node_id
+        WHERE s.session_name = ? AND b.state = 'active'`).all(session) as Array<{ hubSeat: string }>;
+      return new Set(bound.map(({ hubSeat }) => hubSeat.slice(hubSeat.lastIndexOf("@") + 1)));
     } catch {
-      return false; // a database from before the network has no bindings
+      return new Set(); // a database from before the network has no bindings
     }
   }
 

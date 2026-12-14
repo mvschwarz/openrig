@@ -3176,6 +3176,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   const stillListed = (entry: Answerable, row: Record<string, any>): boolean => entry.verb === "resolve"
     ? row.state === "blocked" && row.blockedOn === entry.item.recipient
     : row.state === "pending" && row.destinationSession === entry.item.recipient;
+  /** For a network member, whether a row is its room's question: a room seat's, and not a runner's permission request,
+   *  which stays the person's (an agent's answer isn't their consent). Any other caller isn't narrowed here. */
+  const roomQuestion = (row: Record<string, any>): boolean =>
+    !room || (scope?.item(row) === true && !(Array.isArray(row.tags) && row.tags.includes("runner-permission")));
   /** One question as Steering shows it to the person, with the revision their answer must name, or null once the row is
    *  no longer the question the view named. */
   const questionView = async (entry: Answerable, read?: Record<string, any>): Promise<Record<string, unknown> | null> => {
@@ -3185,7 +3189,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       if (res.status >= 400) return null;
       row = (res.data ?? {}) as Record<string, any>;
     }
-    if (!stillListed(entry, row) || (room && !scope?.item(row))) return null;
+    if (!stillListed(entry, row) || !roomQuestion(row)) return null;
     const questions = Array.isArray(row.humanQuestions) && row.humanQuestions.length > 0 ? row.humanQuestions : null;
     return {
       qitemId: entry.qitemId,
@@ -3250,7 +3254,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const read = await client.get(`/api/queue/${encodeURIComponent(qitemId)}`);
         const row = read.status < 400 ? (read.data ?? {}) as Record<string, any> : null;
         const listed = found.find((candidate) => candidate.qitemId === qitemId);
-        const entry = listed && row && stillListed(listed, row) && (!room || scope?.item(row)) ? listed : undefined;
+        const entry = listed && row && stillListed(listed, row) && roomQuestion(row) ? listed : undefined;
         // What became of a question is said only when it was addressed to, or parked on, this person.
         // The person the question went to: this connection's own, or for a network member, the row's.
         const askedOf = room ? (row?.state === "blocked" ? row?.blockedOn : row?.destinationSession) : personAddress;

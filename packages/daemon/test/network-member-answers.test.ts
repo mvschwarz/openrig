@@ -1,8 +1,10 @@
-// A network member's agent answers a person's question as itself: a seat here with an active network binding settles a
-// person's ask, recorded as the agent (never as a person), with the asked person kept and the person it's associated
-// with, if any, named beside it; a retry finds the first answer; a seat whose binding ended, or that never had one, is
-// refused as any agent seat is. Real SQLite (all migrations), people registered in a temporary home, and the real Mission
-// Control route and write contract.
+// A network member's agent answers a person's question in its room as itself: a seat here with an active network binding
+// settles a person's ask from a seat bound to the same network, recorded as the agent (never as a person), with the asked
+// person kept and the person it's associated with, if any, named beside it; a retry finds the first answer; a seat whose
+// binding ended, or that never had one, is refused as any agent seat is. An ask from another network's seat or an unbound
+// seat isn't its room's, and a runner's permission request or a host pairing request stays a person's (an agent's answer
+// isn't their consent). Real SQLite (all migrations), people registered in a temporary home, and the real Mission Control
+// route and write contract.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -21,6 +23,8 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const ASKER = "writer@team";
 const AGENT = "helper-agent@team";
+const OTHER_NETWORK = "scout@team";
+const UNBOUND = "lead@team";
 
 describe("a network member's agent answers a person's question as itself", () => {
   let db: Database.Database;
@@ -28,6 +32,7 @@ describe("a network member's agent answers a person's question as itself", () =>
   let home: string;
   let app: Hono;
   let agentNode: string;
+  let askerNode: string;
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "network-member-answers-"));
@@ -39,21 +44,30 @@ describe("a network member's agent answers a person's question as itself", () =>
     app = new Hono();
     app.use("*", async (c, next) => { c.set("queueRepo" as never, repo as never); c.set("eventBus" as never, bus as never); c.set("missionControlWriteContract" as never, contract as never); await next(); });
     app.route("/api/mission-control", missionControlRoutes());
-    // The agent's seat here, bound to its network's hub seat.
+    // The agent's seat and the asking seat here, both bound to the network "crew" (a hub address is member@<network>), and
+    // a seat bound to another network. The unbound seat has no binding.
     const rigs = new RigRepository(db);
     const rig = rigs.createRig("team");
-    agentNode = rigs.addNode(rig.id, "helper.agent", { role: "worker", runtime: "claude-code" }).id;
-    new SessionRegistry(db).registerSession(agentNode, AGENT);
+    const seat = (logicalId: string, session: string) => {
+      const nodeId = rigs.addNode(rig.id, logicalId, { role: "worker", runtime: "claude-code" }).id;
+      new SessionRegistry(db).registerSession(nodeId, session);
+      return nodeId;
+    };
+    agentNode = seat("helper.agent", AGENT);
+    askerNode = seat("writer.ask", ASKER);
     bind("active");
+    bindTo(askerNode, ASKER, "writer@crew");
+    bindTo(seat("scout.other", OTHER_NETWORK), OTHER_NETWORK, "scout@elsewhere");
   });
   afterEach(() => { vi.unstubAllEnvs(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
-  function bind(state: "active" | "revoked" | "disconnected") {
-    db.prepare("UPDATE network_bindings SET state = 'disconnected' WHERE node_id = ? AND state = 'active'").run(agentNode);
+  function bindTo(nodeId: string, session: string, hubSeat: string, state: "active" | "revoked" | "disconnected" = "active") {
+    db.prepare("UPDATE network_bindings SET state = 'disconnected' WHERE node_id = ? AND state = 'active'").run(nodeId);
     db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at)
-      VALUES (?, ?, ?, 'https://hub.example/mcp', 'helper@team', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
-      .run(`netb-${Math.random().toString(16).slice(2)}`, agentNode, AGENT, state);
+      VALUES (?, ?, ?, 'https://hub.example/mcp', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
+      .run(`netb-${Math.random().toString(16).slice(2)}`, nodeId, session, hubSeat, state);
   }
+  const bind = (state: "active" | "revoked" | "disconnected") => bindTo(agentNode, AGENT, "helper@crew", state);
   const register = (...ids: string[]) => {
     for (const entityId of ids) expect(addHumanFragment({
       entityId, class: "human", displayName: entityId, address: `${entityId}@external`,
@@ -61,8 +75,9 @@ describe("a network member's agent answers a person's question as itself", () =>
       prefs: { deliveryClass: "B" },
     }, home)).toMatchObject({ ok: true });
   };
-  const ask = (to: string) => repo.create({ sourceSession: ASKER, destinationSession: to, body: "Ship the draft?",
-    summary: "Ship the draft?", humanIntent: "decision", evidenceRef: "/fixture/ask", nudge: false } as never);
+  const ask = (to: string, from = ASKER, extra: Record<string, unknown> = {}) => repo.create({ sourceSession: from, destinationSession: to,
+    body: "Ship the draft?", summary: "Ship the draft?", humanIntent: "decision", evidenceRef: "/fixture/ask", nudge: false, ...extra } as never);
+  const SHIP = [{ id: "ship", question: "Ship the draft?", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }];
   async function act(body: Record<string, unknown>) {
     const response = await app.request("/api/mission-control/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
@@ -127,5 +142,40 @@ describe("a network member's agent answers a person's question as itself", () =>
     expect(await act({ verb: "answer", qitemId: sams.qitemId, actorSession: "other-agent@team", decision: "Ship it" }))
       .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
     expect(replies(sams.qitemId)).toHaveLength(0);
+  });
+
+  it("only its room's asks: one from another network's seat or an unbound seat is refused on every answer path, while a registered person still answers it", async () => {
+    register("sam", "pat");
+    for (const asker of [OTHER_NETWORK, UNBOUND]) {
+      const sams = await ask("sam@external", asker, { humanQuestions: SHIP });
+      expect(repo.answersAsk(sams, AGENT)).toBe(false);
+      expect(await act({ verb: "answer", qitemId: sams.qitemId, actorSession: AGENT, decision: "Ship it" }))
+        .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+      // The queue's own answer record, as a click arrives, refuses it too.
+      expect(await repo.recordHumanAnswer({ qitemId: sams.qitemId, actorSession: AGENT, questionId: "ship", optionId: "yes" }))
+        .toMatchObject({ status: "not-applicable", reason: "not-the-asked-human" });
+      expect(repo.getById(sams.qitemId)?.state).toBe("pending");
+      expect(replies(sams.qitemId)).toHaveLength(0);
+      expect(repo.answersAsk(sams, "pat@external")).toBe(true);
+    }
+  });
+
+  it("a runner's permission request or a host pairing request from its room stays a person's: the agent's approve, deny or answer is refused, and nothing is recorded", async () => {
+    register("sam", "pat");
+    const permission = await ask("sam@external", ASKER, { summary: "Allow a command?", body: "Run the migration?",
+      tags: ["runner-permission", `permission-node:${askerNode}`, "permission-generation:g1"] });
+    // The same asking seat's ordinary ask is the agent's to answer; its permission request isn't.
+    expect(repo.answersAsk(await ask("sam@external"), AGENT)).toBe(true);
+    expect(repo.answersAsk(permission, AGENT)).toBe(false);
+    expect(repo.answersAsk(permission, "pat@external")).toBe(true);
+    for (const body of [{ verb: "approve" }, { verb: "deny" }, { verb: "answer", decision: "yes" }]) {
+      const result = await act({ ...body, qitemId: permission.qitemId, actorSession: AGENT });
+      expect(result.status).toBeGreaterThanOrEqual(400);
+      expect(repo.getById(permission.qitemId)?.state).toBe("pending");
+    }
+    expect(replies(permission.qitemId)).toHaveLength(0);
+    const pairing = await ask("sam@external", "host-pair@kernel", { evidenceRef: "pair-request:fixture" });
+    expect(repo.answersAsk(pairing, AGENT)).toBe(false);
+    expect(repo.answersAsk(pairing, "pat@external")).toBe(true);
   });
 });

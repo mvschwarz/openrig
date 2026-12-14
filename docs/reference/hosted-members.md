@@ -520,8 +520,12 @@ A grant answered with `connection: "member"` is a member of a network this insta
   or parked on, and `rig_question_answer` answers one as the member's own agent seat, whether or not the grant names a
   person. The answer is recorded as that seat's ("a network member's agent"), with the asked person kept. A grant's person
   is the member's association, recorded beside the answer ("associated with sam@external"), never shown as the one who
-  answered. The daemon takes such an answer from a seat while its network binding is active; a disconnected or revoked
-  seat's answer is refused and nothing is recorded.
+  answered. The daemon takes such an answer from a seat while its network binding is active, and only on an ask from a
+  seat bound to the same network, by any route: another network's ask, or an unbound seat's, isn't its room's. A
+  disconnected or revoked seat's answer is refused and nothing is recorded.
+- **What stays a person's:** a runner's permission request and a host pairing request. An agent's answer isn't a
+  person's consent, so a member's agent never sees or answers one; the asked person, or another registered person,
+  does.
 - **Any other value of `connection`, or none,** keeps the outside-assistant behaviour above. A missing or unknown value
   never makes a caller a member.
 
