@@ -1,6 +1,6 @@
 // Run after building daemon and CLI. Uses compiled product code, a disposable
 // database/home and an ephemeral listener; no managed seats or real connector.
-// Usage: node --experimental-strip-types packages/daemon/scripts/probe-health-diagnosis.mts
+// Usage: node --import tsx packages/daemon/scripts/probe-health-diagnosis.mts
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync } from "node:fs";

@@ -441,7 +441,7 @@ After daemon/CLI/TUI builds, run the calibration probe with a sealed replay
 export and an optional output directory.
 
 ```sh
-node --experimental-strip-types packages/daemon/scripts/probe-health-calibration.mts replay.json results
+node --import tsx packages/daemon/scripts/probe-health-calibration.mts replay.json results
 ```
 
 The probe drives the compiled

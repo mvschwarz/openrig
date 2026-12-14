@@ -1,6 +1,6 @@
 // Build daemon, CLI and TUI first. Replay input is a sealed read-only export;
 // every product write below targets a new disposable home/database/listener.
-// Usage: node --experimental-strip-types scripts/probe-health-calibration.mts <replay.json> [output-directory]
+// Usage: node --import tsx packages/daemon/scripts/probe-health-calibration.mts <replay.json> [output-directory]
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs';

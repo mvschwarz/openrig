@@ -14,7 +14,7 @@ export interface ReplayQueueHistory {
     handed_off_from: string | null;
   }[];
   transitions: {
-    transition_id: string;
+    transition_id: number;
     qitem_id: string;
     ts: string;
     state: string;

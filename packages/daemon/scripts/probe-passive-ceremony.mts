@@ -1,6 +1,6 @@
 // Build daemon/CLI/TUI first. Inputs are a sealed normal-evidence export and
 // separately attributed agent responses. No checkpoint/census ingestion occurs.
-// Usage: node --experimental-strip-types packages/daemon/scripts/probe-passive-ceremony.mts <replay.json> <responses.json> [output-directory]
+// Usage: node --import tsx packages/daemon/scripts/probe-passive-ceremony.mts <replay.json> <responses.json> [output-directory]
 // Every write and transport double is confined to a disposable home/listener.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -110,9 +110,10 @@ for (const test of replay.cases) {
     const wire = JSON.parse(await cli('--instance', '--json')) as Omit<HealthSnapshot, "availability">;
     assert.deepEqual(wire, projection.list());
     if (!finding) return;
-    assert.deepEqual(JSON.parse(await cli('explain', finding.id, '--json')), finding);
+    const explained = JSON.parse(await cli('explain', finding.id, '--json')) as HealthSnapshot["records"][number];
+    assert.deepEqual(explained, finding);
     const human = await cli('explain', finding.id); assert.ok(human.includes(finding.ceremony!.stage));
-    const snap = demoSnapshot(); snap.health = { availability: 'loaded', ...wire, records: wire.records.filter((record) => record.id === finding.id) };
+    const snap = demoSnapshot(); snap.health = { availability: 'loaded', ...wire, records: [explained] };
     const detail = healthDetailLines(snap, finding.id, 140).map((l) => l.text).join('\n'); assert.ok(detail.includes(finding.ceremony!.stage));
     assert.ok(healthListLines(snap, { kind: 'instance', local: true }, 140).some((l) => l.action?.type === "health-open" && l.action.findingId === finding.id));
     writeFileSync(join(output, `${test.name}-${label}.json`), JSON.stringify(finding, null, 2)); writeFileSync(join(output, `${test.name}-${label}.txt`), human + '\n' + detail);
