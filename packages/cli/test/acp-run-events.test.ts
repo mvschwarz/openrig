@@ -1,0 +1,176 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { RunEventReporter, RUN_EVENT_MAX_BYTES, type RunEventBatch, type RunEventSendResult, type RunEventSink, type RunEventType } from "../src/acp/run-events.js";
+import { runAcpAssignment, type AcpQueue, type AcpQueueRow } from "../src/acp/connector.js";
+
+const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+const SEAT = "builder@studio";
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+/** A daemon that answers each batch with the next result given (the last one from then on), recording what it got. */
+function daemon(results: RunEventSendResult[] = ["ok"]) {
+  const batches: RunEventBatch[] = [];
+  const send = async (batch: RunEventBatch): Promise<RunEventSendResult> => {
+    batches.push(structuredClone(batch));
+    return results.length > 1 ? results.shift()! : results[0]!;
+  };
+  return { batches, send };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+describe("the connector's run event reporter", () => {
+  it("numbers events from 1 and sends nothing until the run holds its row, then sends them in order", async () => {
+    const d = daemon();
+    const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.emit("run.state", { state: "started" });
+    reporter.emit("session.bound", { sessionId: "s-1", loaded: false });
+    await settle();
+    expect(d.batches).toEqual([]);
+    reporter.ready();
+    reporter.emit("session.update", { update: { sessionUpdate: "agent_message_chunk" } });
+    await reporter.close();
+    const sent = d.batches.flatMap((b) => b.events);
+    expect(sent.map((e) => [e.seq, e.type])).toEqual([[1, "run.state"], [2, "session.bound"], [3, "session.update"]]);
+    expect(d.batches.every((b) => b.qitemId === "qitem-task")).toBe(true);
+    expect(sent.every((e) => typeof e.at === "string")).toBe(true);
+  });
+
+  it("retries a batch the daemon didn't take, with the same numbers, and never skips or repeats one once taken", async () => {
+    const d = daemon(["retry", "retry", "ok"]);
+    const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.ready();
+    reporter.emit("run.state", { state: "started" });
+    reporter.emit("session.update", { update: {} });
+    await reporter.close();
+    expect(d.batches.length).toBeGreaterThanOrEqual(3);
+    const taken = d.batches.at(-1)!;
+    expect(taken.events.map((e) => e.seq)).toEqual([1, 2]);
+    // Each attempt starts where nothing was taken yet: from 1, with no number skipped.
+    for (const batch of d.batches) expect(batch.events.map((e) => e.seq)).toEqual(batch.events.map((_, i) => i + 1));
+  });
+
+  it("keeps a bounded buffer while the daemon is away, and reports what it dropped as lost, never silently", async () => {
+    let up = false;
+    const batches: RunEventBatch[] = [];
+    const reporter = new RunEventReporter(async (batch) => { batches.push(structuredClone(batch)); return up ? "ok" : "retry"; },
+      { qitemId: "qitem-task", retryMs: 5, maxBuffered: 3 });
+    reporter.ready();
+    for (let i = 1; i <= 6; i++) reporter.emit("session.update", { update: { n: i } });
+    await settle();
+    up = true;
+    await reporter.close();
+    const taken = batches.at(-1)!;
+    expect(taken.events.map((e) => e.seq)).toEqual([4, 5, 6]);
+    expect(taken.lost).toEqual([{ fromSeq: 1, toSeq: 3 }]);
+  });
+
+  it("stops sending once the daemon refuses the run (its row was claimed again or erased)", async () => {
+    const d = daemon(["stop"]);
+    const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.ready();
+    reporter.emit("run.state", { state: "started" });
+    await settle();
+    reporter.emit("session.update", { update: {} });
+    await reporter.close();
+    expect(d.batches).toHaveLength(1);
+  });
+
+  it("cuts an oversized event to the cap, keeping its type and shape, marked truncated", async () => {
+    const d = daemon();
+    const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.ready();
+    reporter.emit("session.update", { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(200 * 1024) } } });
+    await reporter.close();
+    const event = d.batches[0]!.events[0]!;
+    expect(event.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(event.data))).toBeLessThanOrEqual(RUN_EVENT_MAX_BYTES);
+    expect(event.data).toMatchObject({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text" } } });
+  });
+
+  it("gives up waiting at close when the daemon never answers, so a run never hangs on its report", async () => {
+    const reporter = new RunEventReporter(() => new Promise<RunEventSendResult>(() => {}), { qitemId: "qitem-task", retryMs: 5, closeWaitMs: 50 });
+    reporter.ready();
+    reporter.emit("run.state", { state: "started" });
+    const started = Date.now();
+    await reporter.close();
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
+
+/** A queue where the task row exists for the calling seat, and each permission row it creates is answered `answer`. */
+function memoryQueue(body: string, answer = "allow-once") {
+  const rows = new Map<string, AcpQueueRow & { notes: string[] }>([["qitem-task", { qitemId: "qitem-task", state: "pending", destinationSession: SEAT, body, resolution: null, tags: [], notes: [] }]]);
+  let asks = 0;
+  const queue: AcpQueue = {
+    show: async (id) => ({ ...rows.get(id)! }),
+    claim: async (id) => { rows.get(id)!.state = "in-progress"; },
+    update: async (id, change) => { const row = rows.get(id)!; if (change.state) row.state = change.state; row.notes.push(change.note); },
+    create: async (row) => {
+      const id = `qitem-ask-${++asks}`;
+      rows.set(id, { qitemId: id, state: "done", destinationSession: row.destination, body: row.body, resolution: answer, tags: row.tags, notes: [] });
+      return id;
+    },
+  };
+  return { queue, rows };
+}
+
+/** What the connector emitted, and when it said the run holds its row. */
+function sink() {
+  const events: Array<{ type: RunEventType; data: Record<string, any> }> = [];
+  let readyAt = -1;
+  const s: RunEventSink = { emit: (type, data) => { events.push({ type, data }); }, ready: () => { readyAt = events.length; }, close: async () => {} };
+  return { s, events, readyAt: () => readyAt };
+}
+
+function run(extra: Record<string, unknown> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "acp-events-")); dirs.push(dir);
+  return { qitemId: "qitem-task", agent: [process.execPath, FAKE_AGENT], cwd: dir, self: SEAT, runId: `acp-events-${dirs.length}-${process.pid}`,
+    logPath: join(dir, "run.jsonl"), pollMs: 10, exitWaitMs: 2000, ...extra };
+}
+
+describe("the connector reports what it does", () => {
+  it("a run: ready once the row is held, then the session binding, every update as received, and the outcome", async () => {
+    const q = memoryQueue("scenario:reply PONG");
+    const e = sink();
+    const outcome = await runAcpAssignment(q.queue, run({ events: e.s }));
+    expect(outcome.kind).toBe("completed");
+    expect(e.readyAt()).toBe(0);
+    expect(e.events.map((x) => x.type)).toEqual(["session.bound", "session.update", "session.update", "session.update", "run.outcome"]);
+    expect(e.events[0]!.data).toEqual({ sessionId: "fake-session-1", loaded: false });
+    expect(e.events.slice(1, 4).map((x) => x.data.update.sessionUpdate)).toEqual(["agent_message_chunk", "agent_message_chunk", "usage_update"]);
+    expect(e.events[4]!.data).toMatchObject({ kind: "completed", summary: "the agent ended its turn (end_turn)", sessionId: "fake-session-1" });
+  });
+
+  it("a permission: requested right after its row is created, with that row's id, and answered with the option sent to the agent", async () => {
+    const q = memoryQueue("scenario:permission");
+    const e = sink();
+    expect((await runAcpAssignment(q.queue, run({ events: e.s }))).kind).toBe("completed");
+    const requested = e.events.find((x) => x.type === "permission.requested")!;
+    const answered = e.events.find((x) => x.type === "permission.answered")!;
+    expect(requested.data).toMatchObject({ permissionQitemId: "qitem-ask-1", toolCall: { toolCallId: "call-fake-session-1", title: "Write notes.txt" },
+      options: [{ optionId: "allow-once" }, { optionId: "reject-once" }] });
+    expect(typeof requested.data.requestId).not.toBe("undefined");
+    expect(answered.data).toEqual({ requestId: requested.data.requestId, permissionQitemId: "qitem-ask-1", outcome: "selected", optionId: "allow-once" });
+    expect(e.events.indexOf(requested)).toBeLessThan(e.events.indexOf(answered));
+  });
+
+  it("a permission whose turn was cancelled is answered cancelled", async () => {
+    const q = memoryQueue("scenario:permission", "not-an-option");
+    // An answer that isn't an offered option makes the connector ask again; a cancel ends the wait.
+    let cancel!: () => void;
+    const cancelRequested = new Promise<void>((resolve) => { cancel = resolve; });
+    const e = sink();
+    const running = runAcpAssignment(q.queue, run({ events: e.s, cancelRequested }));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    cancel();
+    await running;
+    const answered = e.events.filter((x) => x.type === "permission.answered");
+    expect(answered.at(-1)!.data).toMatchObject({ outcome: "cancelled" });
+    expect(e.events.filter((x) => x.type === "permission.requested").length).toBeGreaterThanOrEqual(1);
+  });
+});

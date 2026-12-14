@@ -375,11 +375,20 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
   }
   const started = readRun(runId)!;
   writeRun(started);
+  // #4903: the run's events, from its start slot to its end slot.
+  const events = queue?.runEvents?.(runId, run.qitemId);
+  events?.emit("run.state", { state: "started" });
   await hooks.afterStart?.();
   /** Records the end only if nothing recorded one first; a reconciler's record stands, and the row hears what happened. */
   const end = async (ended: Partial<ExecRun>): Promise<void> => {
     await hooks.beforeEnd?.();
-    if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) { writeRun(readRun(runId)!); return; }
+    if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) {
+      writeRun(readRun(runId)!);
+      events?.emit("run.state", { state: ended.state ?? "finished", ...(ended.outcome ? { outcome: ended.outcome } : {}) });
+      await events?.close();
+      return;
+    }
+    await events?.close();
     const recorded = readRun(runId);
     console.error(`${runId} was recorded ${recorded?.state} before this connector finished; its own outcome was ${ended.outcome}`);
     await queue?.update(run.qitemId, { note: `rig exec run ${runId}: its connector finished with outcome ${ended.outcome} (${ended.summary}) after the run had been recorded ${recorded?.state}; that record stands` }).catch(() => {});
@@ -396,7 +405,7 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     const outcome = await runAcpAssignment(queue, {
       qitemId: run.qitemId, agent: run.agent, cwd: run.cwd, self: run.self, permissionsTo: run.permissionsTo,
       loadSession: run.loadSession, runId, logPath: run.transcript, pollMs: run.pollMs,
-      progress: (text) => process.stdout.write(text), cancelRequested, detachRequested,
+      progress: (text) => process.stdout.write(text), cancelRequested, detachRequested, events,
       missingSession: HARNESSES[run.harness]?.missingSession, onSettled: (report) => { settle = report; },
     });
     await end({ state: "finished", outcome: outcome.kind, summary: outcome.summary, sessionId: outcome.sessionId, usage: outcome.usage, settle, endedAt: now() });

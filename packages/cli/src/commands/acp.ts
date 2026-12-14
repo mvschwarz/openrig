@@ -9,6 +9,7 @@ import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, stat
 import { processIdentity } from "../local-daemon-owner.js";
 import { getOpenRigHome, readOpenRigEnv } from "../openrig-compat.js";
 import { answerCommand, runAcpAssignment, type AcpQueue } from "../acp/connector.js";
+import { RunEventReporter } from "../acp/run-events.js";
 import { findRunProcesses } from "../acp/run-processes.js";
 import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
 import { serveAcpAgent, SESSION_TAG, TeamRefused, type TeamAsk, type TeamConnection, type TeamQueue } from "../acp/agent-server.js";
@@ -48,7 +49,19 @@ export function daemonAcpQueue(client: DaemonClient): AcpQueue {
       ok(await client.post("/api/queue/create", { qitemId, destinationSession: row.destination, body: row.body, summary: row.summary, tags: row.tags }), `queue create for ${row.destination}`);
       return qitemId;
     },
+    runEvents: (runId, qitemId) => daemonRunEvents(client, runId, qitemId),
   };
+}
+
+/** #4903: a run's events, reported to the daemon's `POST /api/exec/runs/<runId>/events` on the queue's terms. Taken (2xx);
+ *  refused for good (400, 404, 409: the run's row was claimed again or erased, or the daemon has no such route), after
+ *  which nothing more is sent; anything else, or an unreachable daemon, is tried again. */
+export function daemonRunEvents(client: DaemonClient, runId: string, qitemId: string): RunEventReporter {
+  return new RunEventReporter(async (batch) => {
+    const response = await client.post(`/api/exec/runs/${encodeURIComponent(runId)}/events`, batch);
+    if (response.status >= 200 && response.status < 300) return "ok";
+    return [400, 404, 409].includes(response.status) ? "stop" : "retry";
+  }, { qitemId });
 }
 
 /** rig acp serve's queue verbs over the daemon API, acting as the caller the client was built for. */
@@ -268,11 +281,15 @@ Guide: rig context get reference/acp-agents.md`)
           cancel();
         }) : () => {};
       console.error(`[rig acp] run ${runId} for ${qitemId}; cancel with Ctrl-C or rig acp cancel ${runId}`);
+      const queue = daemonAcpQueue(client);
+      // #4903: the run's events, from its run record's start to its end.
+      const events = queue.runEvents?.(runId, qitemId);
+      events?.emit("run.state", { state: "started" });
       try {
-        const outcome = await runAcpAssignment(daemonAcpQueue(client), {
+        const outcome = await runAcpAssignment(queue, {
           qitemId, agent, cwd: resolve(opts.cwd), self: seat, permissionsTo: opts.permissionsTo, loadSession: opts.loadSession,
           runId, logPath: join(runsDir(), `${runId}.jsonl`), pollMs: Math.max(1, Number(opts.pollSeconds) || 2) * 1000,
-          progress: (text) => process.stdout.write(text), cancelRequested, detachRequested,
+          progress: (text) => process.stdout.write(text), cancelRequested, detachRequested, events,
         });
         console.log(`\n[rig acp] ${outcome.kind}: ${outcome.summary}`);
         if (outcome.kind !== "completed") process.exitCode = 2;
@@ -283,6 +300,8 @@ Guide: rig context get reference/acp-agents.md`)
         stopCancelWatch();
         process.removeListener("SIGINT", onInterrupt);
         writeRun({ ...runFile, endedAt: new Date().toISOString() });
+        events?.emit("run.state", { state: "ended" });
+        await events?.close();
       }
     });
 

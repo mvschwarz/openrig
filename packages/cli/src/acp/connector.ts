@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { RunEventSink } from "./run-events.js";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { JsonRpcRequestError, JsonRpcTransportClosed, StdioJsonRpcPeer, type JsonRpcErrorObject } from "./json-rpc-stdio.js";
@@ -25,6 +26,8 @@ export interface AcpQueue {
   /** A note, optionally with a state change. A note-only update stores no resolution (the queue keeps one only on close). */
   update(qitemId: string, change: { note: string; state?: string }): Promise<void>;
   create(row: { destination: string; body: string; summary: string; tags: string[] }): Promise<string>;
+  /** #4903: a reporter for a run's events on the same daemon; a queue without it reports none. */
+  runEvents?(runId: string, qitemId: string): RunEventSink;
 }
 
 export interface AcpRunOptions {
@@ -49,6 +52,9 @@ export interface AcpRunOptions {
   detachRequested?: Promise<void>;
   /** How long to wait for the agent to exit after its stdin closes (default 5 s). */
   exitWaitMs?: number;
+  /** #4903: where the run's events are reported (the run's stream on its daemon). It's told `ready` once the run holds
+   *  its row; the caller closes it. Reporting acts on nothing: the transcript and the row's notes are as before. */
+  events?: RunEventSink;
   /** A harness's own evidence that a `session/load` error means that session doesn't exist. Without it, or when it
    *  doesn't match, the load error reads `failed` with the agent's code and message: no code means missing by itself. */
   missingSession?: (error: JsonRpcErrorObject, sessionId: string) => boolean;
@@ -87,6 +93,8 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
   }
   if (row.state === "pending") { await queue.claim(options.qitemId); row = await queue.show(options.qitemId); }
   if (row.state !== "in-progress") throw new Error(`${options.qitemId} is ${row.state}; rig acp runs an in-progress or pending row`);
+  const events = options.events;
+  events?.ready();
 
   mkdirSync(dirname(options.logPath), { recursive: true });
   const log = (entry: Record<string, unknown>) => appendFileSync(options.logPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
@@ -127,6 +135,7 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
   peer.onNotification("session/update", (params) => {
     const { sessionId: from, update } = params as { sessionId?: string; update?: Record<string, unknown> };
     if (!update || from !== sessionId) return; // another session's events never reach this row
+    events?.emit("session.update", { update }); // every kind, as received
     if (update.sessionUpdate === "agent_message_chunk") {
       const content = update.content as { type?: string; text?: string } | undefined;
       if (content?.type === "text" && content.text) { text += content.text; progress(content.text); }
@@ -149,34 +158,40 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
     if (request.sessionId !== sessionId) throw Object.assign(new Error(`no turn of session ${request.sessionId} is running here`), { code: -32602 });
     const offered = request.options ?? [];
     const toolCall = request.toolCall ?? {};
+    let askId: string | undefined;
+    const answered = (outcome: { outcome: "cancelled" } | { outcome: "selected"; optionId: string }) => {
+      events?.emit("permission.answered", { requestId, ...(askId ? { permissionQitemId: askId } : {}), ...outcome });
+      return { outcome };
+    };
     for (;;) {
-      if (turnOver || cancelRequestedAt) return { outcome: { outcome: "cancelled" } };
-      const askId = await queue.create({
+      if (turnOver || cancelRequestedAt) return answered({ outcome: "cancelled" });
+      askId = await queue.create({
         destination: permissionsTo,
         summary: `Permission for ${row.qitemId}: ${String(toolCall.title ?? toolCall.toolCallId ?? "a tool call")} (${String(toolCall.kind ?? "other")})`,
         tags: ["acp-permission", ...(row.tags ?? []).filter((tag) => /^(project|mission|slice):/.test(tag))],
         body: permissionBody(row.qitemId, options.runId, sessionId!, requestId, toolCall, offered, options.logPath),
       });
+      events?.emit("permission.requested", { requestId, toolCall, options: offered, permissionQitemId: askId });
       await queue.update(row.qitemId, { note: `ACP request ${requestId} (session ${sessionId}): permission asked of ${permissionsTo} as ${askId}; the turn waits for that answer` });
       progress(`\n[permission] asked ${permissionsTo} as ${askId}\n`);
       for (;;) {
         await new Promise((resolve) => setTimeout(resolve, pollMs));
         if (turnOver || cancelRequestedAt) {
-          await queue.update(askId, { state: "canceled", note: `Stale: the turn of ${row.qitemId} was cancelled before an answer; any answer here is not sent` }).catch(() => {});
-          return { outcome: { outcome: "cancelled" } };
+          await queue.update(askId!, { state: "canceled", note: `Stale: the turn of ${row.qitemId} was cancelled before an answer; any answer here is not sent` }).catch(() => {});
+          return answered({ outcome: "cancelled" });
         }
-        const ask = await queue.show(askId);
+        const ask = await queue.show(askId!);
         // The answer point: a cancel that landed during the read above still wins, and nothing is awaited between here and the reply.
         if (turnOver || cancelRequestedAt) {
           const stale = `Stale: the turn of ${row.qitemId} was cancelled; ${FINAL_STATES.has(ask.state) ? "this answer was" : "any answer here is"} not sent`;
-          await queue.update(askId, FINAL_STATES.has(ask.state) ? { note: stale } : { state: "canceled", note: stale }).catch(() => {});
-          return { outcome: { outcome: "cancelled" } };
+          await queue.update(askId!, FINAL_STATES.has(ask.state) ? { note: stale } : { state: "canceled", note: stale }).catch(() => {});
+          return answered({ outcome: "cancelled" });
         }
         if (!FINAL_STATES.has(ask.state)) continue;
         const chosen = chooseOption(offered, ask.resolution);
         if (chosen) {
           void queue.update(row.qitemId, { note: `ACP request ${requestId}: ${permissionsTo} answered ${chosen.optionId} on ${askId}; sent to the agent once` }).catch(() => {});
-          return { outcome: { outcome: "selected", optionId: chosen.optionId } };
+          return answered({ outcome: "selected", optionId: chosen.optionId });
         }
         await queue.update(row.qitemId, { note: `ACP request ${requestId}: ${askId} closed ${ask.state} without an offered option (${JSON.stringify(ask.resolution ?? null)}); asking again` });
         break;
@@ -202,6 +217,7 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
     } else {
       sessionId = (await peer.request("session/new", { cwd: options.cwd, mcpServers: [] }) as { sessionId: string }).sessionId;
     }
+    events?.emit("session.bound", { sessionId, loaded: Boolean(options.loadSession) });
     const agent = `${init.agentInfo?.name ?? options.agent[0]} ${init.agentInfo?.version ?? "(no version reported)"}`;
     await queue.update(row.qitemId, {
       note: `ACP run ${options.runId}: executor ${agent} (protocol ${init.protocolVersion ?? "?"}, loadSession ${loads ? "advertised" : "not advertised"}), session ${sessionId} ${options.loadSession ? "loaded" : "new"}, custodian ${options.self}; transcript ${options.logPath}`,

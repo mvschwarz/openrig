@@ -1,0 +1,96 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type Database from "better-sqlite3";
+import { createFullTestDb } from "../../daemon/test/helpers/test-app.js";
+import { EventBus } from "../../daemon/src/domain/event-bus.js";
+import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { ExecRunEvents } from "../../daemon/src/domain/exec-run-events.js";
+import { queueRoutes } from "../../daemon/src/routes/queue.js";
+import { execRunRoutes } from "../../daemon/src/routes/exec-runs.js";
+import { DaemonClient } from "../src/client.js";
+import { daemonAcpQueue } from "../src/commands/acp.js";
+import { runAcpAssignment } from "../src/acp/connector.js";
+
+/** #4903 end to end: the real connector reports to a real daemon's routes, and the run's stream gives it back. */
+const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+const SEAT = "builder@studio";
+let db: Database.Database;
+let repo: QueueRepository;
+let server: any;
+let port = 0;
+let dir = "";
+const url = () => `http://127.0.0.1:${port}`;
+
+beforeAll(async () => {
+  db = createFullTestDb();
+  const bus = new EventBus(db);
+  repo = new QueueRepository(db, bus, { validateRig: () => true });
+  const app = new Hono();
+  app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); await next(); });
+  app.route("/api/queue", queueRoutes());
+  app.route("/api/exec", execRunRoutes({ events: new ExecRunEvents(db, repo) }));
+  await new Promise<void>((resolve) => { server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, (info: { port: number }) => { port = info.port; resolve(); }); });
+  dir = mkdtempSync(join(tmpdir(), "acp-run-events-real-"));
+});
+
+afterAll(async () => {
+  if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+  db?.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** The stream's frames, until `count` are in or a second passes. */
+async function frames(response: Response, count: number): Promise<Array<{ id?: string; event: string; data: any }>> {
+  const out: Array<{ id?: string; event: string; data: any }> = [];
+  const reader = response.body!.getReader(); const decoder = new TextDecoder(); let buffer = "";
+  const deadline = Date.now() + 1000;
+  while (out.length < count && Date.now() < deadline) {
+    const { value, done } = await Promise.race([reader.read(),
+      new Promise<{ value: undefined; done: true }>((resolve) => setTimeout(() => resolve({ value: undefined, done: true }), Math.max(1, deadline - Date.now())))]);
+    if (value) buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split("\n\n"); buffer = blocks.pop()!;
+    for (const block of blocks) {
+      const frame: { id?: string; event: string; data: any } = { event: "message", data: null };
+      for (const line of block.split("\n")) {
+        if (line.startsWith("id: ")) frame.id = line.slice(4);
+        else if (line.startsWith("event: ")) frame.event = line.slice(7);
+        else if (line.startsWith("data: ")) frame.data = JSON.parse(line.slice(6));
+      }
+      if (frame.data !== null) out.push(frame);
+    }
+    if (done) break;
+  }
+  await reader.cancel().catch(() => {});
+  return out;
+}
+
+describe("a run's events, from the real connector to the real daemon and back", () => {
+  it("the connector reports each event numbered from 1, and the run's stream replays them all in order", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", SEAT);
+    try {
+      const task = "qitem-run-events-real";
+      await repo.create({ qitemId: task, sourceSession: "reviewer@studio", destinationSession: SEAT, body: "scenario:reply PONG", nudge: false });
+      const queue = daemonAcpQueue(new DaemonClient(url()));
+      const runId = `acp-events-real-${process.pid}`;
+      const events = queue.runEvents!(runId, task);
+      events.emit("run.state", { state: "started" });
+      const outcome = await runAcpAssignment(queue, { qitemId: task, agent: [process.execPath, FAKE_AGENT], cwd: dir, self: SEAT, runId,
+        logPath: join(dir, "run.jsonl"), pollMs: 20, exitWaitMs: 2000, events });
+      events.emit("run.state", { state: "ended" });
+      await events.close();
+      expect(outcome.kind).toBe("completed");
+      const replayed = await frames(await fetch(`${url()}/api/exec/runs/${runId}/events?replay=all`), 7);
+      expect(replayed.map((f) => [f.id, f.data.type])).toEqual([
+        ["1", "run.state"], ["2", "session.bound"], ["3", "session.update"], ["4", "session.update"], ["5", "session.update"], ["6", "run.outcome"], ["7", "run.state"],
+      ]);
+      expect(replayed.every((f) => f.event === "message" && f.data.runId === runId && f.data.qitemId === task)).toBe(true);
+      expect(replayed[1]!.data.data).toEqual({ sessionId: "fake-session-1", loaded: false });
+      expect(replayed[5]!.data.data).toMatchObject({ kind: "completed" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+});

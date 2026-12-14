@@ -1,0 +1,147 @@
+/**
+ * #4903: the connector's report of an exec run to its own daemon, for the run's event stream. It reports what the
+ * connector already does and acts on nothing: events are numbered per run from 1 (the connector is the single writer
+ * under the run's claim, so a missing number is a real gap), sent in batches once the run holds its row, retried while
+ * the daemon is away, and bounded: what it has to drop is reported as lost, never skipped silently.
+ */
+
+export type RunEventType = "run.state" | "session.bound" | "session.update" | "permission.requested" | "permission.answered" | "run.outcome";
+
+/** One event's data at most, as the daemon keeps it; a larger one is cut, marked `truncated`. */
+export const RUN_EVENT_MAX_BYTES = 64 * 1024;
+
+export interface RunEvent { seq: number; type: RunEventType; at: string; data: Record<string, unknown>; truncated?: true }
+export interface RunEventBatch { qitemId: string; events: RunEvent[]; lost?: Array<{ fromSeq: number; toSeq: number }> }
+/** What sending a batch came to: taken; not taken but worth trying again; or refused for good (the run's row was claimed
+ *  again or erased), after which nothing more is sent. */
+export type RunEventSendResult = "ok" | "retry" | "stop";
+
+/** Where the connector reports. `ready` once the run holds its row: nothing is sent before (the daemon accepts a run's
+ *  events only while its row is claimed). `close` sends what's left, waiting a bounded time. */
+export interface RunEventSink {
+  emit(type: RunEventType, data: Record<string, unknown>): void;
+  ready(): void;
+  close(): Promise<void>;
+}
+
+export interface RunEventReporterOptions {
+  qitemId: string;
+  /** Events kept while the daemon is away; past it the oldest are dropped and reported lost. */
+  maxBuffered?: number;
+  /** Events per batch. */
+  batchMax?: number;
+  /** The wait before trying a batch the daemon didn't take again. */
+  retryMs?: number;
+  /** How long `close` waits for what's left to be taken. */
+  closeWaitMs?: number;
+}
+
+/** Cuts `data` to `max` bytes of JSON by shortening its longest strings, keeping its shape; `{}` when that can't do it. */
+export function cutToSize(data: Record<string, unknown>, max = RUN_EVENT_MAX_BYTES): { data: Record<string, unknown>; truncated: boolean } {
+  if (Buffer.byteLength(JSON.stringify(data)) <= max) return { data, truncated: false };
+  const copy = structuredClone(data) as Record<string, unknown>;
+  for (let pass = 0; pass < 64; pass++) {
+    const size = Buffer.byteLength(JSON.stringify(copy));
+    if (size <= max) return { data: copy, truncated: true };
+    // The longest string anywhere in it, and where it is.
+    let longest: { holder: Record<string, unknown> | unknown[]; key: string | number; length: number } | null = null;
+    const visit = (value: unknown) => {
+      if (Array.isArray(value)) value.forEach((item, i) => (typeof item === "string" ? consider(value, i, item) : visit(item)));
+      else if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) typeof item === "string" ? consider(value as Record<string, unknown>, key, item) : visit(item);
+    };
+    const consider = (holder: Record<string, unknown> | unknown[], key: string | number, text: string) => {
+      if (!longest || text.length > longest.length) longest = { holder, key, length: text.length };
+    };
+    visit(copy);
+    const found = longest as { holder: Record<string, unknown> | unknown[]; key: string | number; length: number } | null;
+    if (!found || found.length <= 64) break;
+    const over = size - max;
+    const keep = Math.max(0, Math.min(found.length - over - 64, Math.floor(found.length / 2)));
+    const text = (found.holder as Record<string | number, string>)[found.key]!;
+    (found.holder as Record<string | number, unknown>)[found.key] = `${text.slice(0, keep)}…`;
+  }
+  return Buffer.byteLength(JSON.stringify(copy)) <= max ? { data: copy, truncated: true } : { data: {}, truncated: true };
+}
+
+export class RunEventReporter implements RunEventSink {
+  private seq = 0;
+  private buffer: RunEvent[] = [];
+  private lost: Array<{ fromSeq: number; toSeq: number }> = [];
+  private isReady = false;
+  private stopped = false;
+  private sending: Promise<void> | null = null;
+  private retry: ReturnType<typeof setTimeout> | null = null;
+  private readonly maxBuffered: number;
+  private readonly batchMax: number;
+  private readonly retryMs: number;
+  private readonly closeWaitMs: number;
+
+  constructor(private readonly send: (batch: RunEventBatch) => Promise<RunEventSendResult>, private readonly options: RunEventReporterOptions) {
+    this.maxBuffered = options.maxBuffered ?? 1_000;
+    this.batchMax = options.batchMax ?? 100;
+    this.retryMs = options.retryMs ?? 2_000;
+    this.closeWaitMs = options.closeWaitMs ?? 5_000;
+  }
+
+  emit(type: RunEventType, data: Record<string, unknown>): void {
+    const seq = ++this.seq;
+    if (this.stopped) return;
+    const cut = cutToSize(data);
+    this.buffer.push({ seq, type, at: new Date().toISOString(), data: cut.data, ...(cut.truncated ? { truncated: true as const } : {}) });
+    while (this.buffer.length > this.maxBuffered) {
+      const dropped = this.buffer.shift()!;
+      const last = this.lost.at(-1);
+      if (last && last.toSeq === dropped.seq - 1) last.toSeq = dropped.seq;
+      else this.lost.push({ fromSeq: dropped.seq, toSeq: dropped.seq });
+    }
+    this.kick();
+  }
+
+  ready(): void {
+    this.isReady = true;
+    this.kick();
+  }
+
+  /** Sends what's waiting, a batch at a time, unless a send or a retry is already under way. */
+  private kick(): void {
+    if (!this.isReady || this.stopped || this.sending || this.retry) return;
+    if (this.buffer.length === 0 && this.lost.length === 0) return;
+    this.sending = this.sendBatch().finally(() => { this.sending = null; });
+  }
+
+  private async sendBatch(): Promise<void> {
+    const events = this.buffer.slice(0, this.batchMax);
+    const lost = this.lost.slice();
+    let result: RunEventSendResult;
+    try {
+      result = await this.send({ qitemId: this.options.qitemId, events, ...(lost.length ? { lost } : {}) });
+    } catch {
+      result = "retry";
+    }
+    if (result === "stop") { this.stopped = true; this.buffer = []; this.lost = []; return; }
+    if (result === "retry") {
+      this.retry = setTimeout(() => { this.retry = null; this.kick(); }, this.retryMs);
+      this.retry.unref?.();
+      return;
+    }
+    // Taken: drop exactly what was sent (more may have arrived, or been dropped, meanwhile).
+    const sent = new Set(events.map((e) => e.seq));
+    this.buffer = this.buffer.filter((e) => !sent.has(e.seq));
+    this.lost = this.lost.filter((range) => !lost.some((r) => r.fromSeq === range.fromSeq && r.toSeq === range.toSeq));
+    queueMicrotask(() => this.kick());
+  }
+
+  /** Sends what's left, waiting at most `closeWaitMs`; then stops. A run never hangs on its report. */
+  async close(): Promise<void> {
+    const deadline = Date.now() + this.closeWaitMs;
+    this.isReady = true;
+    while (!this.stopped && (this.buffer.length > 0 || this.lost.length > 0 || this.sending) && Date.now() < deadline) {
+      if (this.retry) { clearTimeout(this.retry); this.retry = null; }
+      this.kick();
+      const pending = this.sending ?? Promise.resolve();
+      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, Math.min(this.retryMs, Math.max(1, deadline - Date.now()))))]);
+    }
+    if (this.retry) { clearTimeout(this.retry); this.retry = null; }
+    this.stopped = true;
+  }
+}
