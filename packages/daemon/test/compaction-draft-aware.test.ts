@@ -530,7 +530,7 @@ it.each(["preparation", "compact"] as const)("records the %s refusal through the
   const state = f.e.getPreparationState(seat)!;
   const expected = stage === "preparation"
     ? { stage, check: "draft-aware", status: "unknown", confidence: null, reason: "pane_in_mode", timedOut: null,
-      cursor: { present: true, valid: true, atEnd: false } }
+      cursor: { present: true, valid: true, atEnd: null } }
     : { stage, check: "composer", status: "unknown", confidence: "unknown", reason: "read_timeout", timedOut: true,
       cursor: { present: false, valid: null, atEnd: null } };
   expect(state).toMatchObject({ inputReadFailure: expected, compact: "not_sent" });

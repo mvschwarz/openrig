@@ -76,7 +76,7 @@ export function attachCommand(depsOverride?: StatusDeps): Command {
     .option("--cwd <path>", "Working directory to record", process.cwd())
     .option("--display-name <name>", "Display label inside tmux; external session address outside tmux (new bare names gain @rig)")
     .option("--print-env", "Print shell assignments for OPENRIG_NODE_ID and OPENRIG_SESSION_NAME")
-    .addOption(new Option("--shell <shell>", "Shell syntax for --print-env").choices(["sh", "powershell"]).default(process.platform === "win32" ? "powershell" : "sh"))
+    .addOption(new Option("--shell <shell>", "Shell syntax for identity assignments").choices(["sh", "powershell"]).default(process.platform === "win32" ? "powershell" : "sh"))
     .option("--json", "JSON output, including the activity env the attached app needs. Its token is a credential: don't print or paste it, and use rig whoami for identity")
     .action(async (opts: {
       self?: boolean;
@@ -188,7 +188,9 @@ export function attachCommand(depsOverride?: StatusDeps): Command {
           ? "tmux"
           : "external_cli (outbound rig commands available; inbound tmux transport unavailable)"
       }`);
-      console.log(`Identity:   rerun with --print-env --shell ${opts.shell} and apply the output in your current shell to persist OPENRIG_NODE_ID/OPENRIG_SESSION_NAME`);
+      console.log("Identity: run these lines in your current shell, and again in each new shell:");
+      for (const line of attachEnvironmentLines(nodeId, sessionName, opts.shell)) console.log(line);
+      console.log("Read back this saved identity: rig whoami --node-id " + nodeId + " --json");
     });
 
   return cmd;

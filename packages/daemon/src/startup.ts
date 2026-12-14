@@ -20,7 +20,7 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
-import { makeWatchdogDeliver } from "./domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
@@ -73,6 +73,7 @@ import { SnapshotCapture } from "./domain/snapshot-capture.js";
 import { RestoreOrchestrator, type RestoreOrchestratorDeps } from "./domain/restore-orchestrator.js";
 import { createDesiredClaudeActivityHooksReader } from "./domain/desired-claude-activity-hooks.js";
 import { ClaudeManagedLaunch } from "./domain/claude-managed-launch.js";
+import { seatStartExecutable } from "./domain/claude-launch-record.js";
 import { folderPresent } from "./domain/cwd-resolution.js";
 import { ClaudeResumeAdapter } from "./adapters/claude-resume.js";
 import { CodexResumeAdapter } from "./adapters/codex-resume.js";
@@ -158,7 +159,9 @@ import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
 import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
 import { issuedConversationTeaching, selfRoutedConversationTeaching } from "./domain/gateway/destination-resolver.js";
-import { describeDefaultReceiver, permissionDeciderFor } from "./domain/default-receiver.js";
+import { describeDefaultReceiver, KERNEL_OPERATOR_SESSION, permissionDeciderFor } from "./domain/default-receiver.js";
+import { createLastConversationMessageAt } from "./domain/live-conversation-signal.js";
+import { readReceivingAgentSetting } from "./domain/queue-owner.js";
 import { createWorkflowFrontierPredicate } from "./domain/workflow-frontier-guard.js";
 import { InboxHandler } from "./domain/inbox-handler.js";
 import { HELD_SENDER_NOTICE_PREFIX, OutboxHandler } from "./domain/outbox-handler.js";
@@ -765,10 +768,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
       return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
     },
-    permissionPromptChanged: (sessionName, confirmed, runtime) => {
+    permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
       const latest = agentActivityStore.getLatestForNode({ sessionName });
+      // The record keeps whether the prompt was seen: an unverified confirmation still holds input as needs_input, and isn't a
+      // wait the person answered (AgentActivityStore.endedPersonWaits).
       agentActivityStore.recordHookEvent({ sessionName, runtime, generation: latest?.generation,
-        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared" });
+        hookEvent: confirmed ? "PermissionPromptConfirmed" : "PermissionPromptCleared", ...(confirmed && !verified ? { subtype: "unverified" } : {}) });
     },
     eventBus,
     // S19 — the Claude self-report rung (pid.json), consulted per sweep for seats whose
@@ -976,8 +981,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
   const claudeManagedLaunch = new ClaudeManagedLaunch(db, { ...launchSessionEnv, CLAUDE_CONFIG_DIR: configuredClaudeHome }, {
     OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN: process.env.OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN,
+    // A survey choice OpenRig itself was started with is the value its Claude launches give a seat that names none.
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY,
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
+  // The executable a seat's next launch reuses (claude-code-adapter's seatStartPath): capability checks ask that one too.
+  claudeManagedLaunch.seatStartExecutable = (nodeId) => {
+    const start = seatStartExecutable(sessionRegistry.latestClaudeLaunch(nodeId));
+    return start ? { executable: start.executable, ...(start.script ? { script: start.script } : {}) } : undefined;
+  };
   const claudeCollectorAssetPath = nodePath.resolve(import.meta.dirname, "../assets/claude-statusline-context.cjs");
   const claudeHooksManifestPath = nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json");
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
@@ -1405,7 +1417,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       }
     }));
   };
-  const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
+  const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, seatStartPath: (nodeId: string) => sessionRegistry.latestClaudeLaunch(nodeId), collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
   const codexConfigChanges = new CodexConfigChanges();
   const codexAdapter = new CodexRuntimeAdapter({ configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
@@ -1812,6 +1824,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     isOccupantContinuedByAdoption: (nodeId, generation) =>
       sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  // The pickup rule's reading of a person's answered permission-prompt waits: one reader for the queue and every view.
+  const personWaitReader = (sessionName: string, sinceMs: number, untilMs: number) =>
+    agentActivityStore.endedPersonWaits({ sessionName, sinceMs, untilMs });
   // Context usage store — constructed ahead of the refresher + ClaimService so the
   // Claude status-line sidecar reader can be injected into BOTH: FR-3
   // adoption-boundary capture (ClaimService) and FR-4 snapshot null-fill (refresher).
@@ -2581,6 +2596,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // sessions.status, never the parallel AgentActivityStore ingest.
       seatActivity: seatActivityService,
       pickupCompaction,
+      // Not an activity source: the pickup rule's answered-wait reader, the one the queue's own reading uses.
+      personWait: personWaitReader,
     });
     const { SliceIndexer } = await import("./domain/slices/slice-indexer.js");
     const { SliceDetailProjector } = await import("./domain/slices/slice-detail-projector.js");
@@ -2690,6 +2707,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       rex: new RexAdapter({
         transport: createRexCliTransport(opts?.rexRun ? { run: opts.rexRun, binary: () => "rex" } : {}),
         tilesOpened: (seats) => rexStatusRelay.tilesOpened(seats),
+        tileDir: nodePath.join(OPENRIG_HOME, "run", "rex-tiles"),
+        exec: (file, args, timeoutMs) => execArgvCommand([file, ...args], timeoutMs === undefined ? undefined : { timeoutMs }),
       }),
     };
 
@@ -2859,6 +2878,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     getCodexPermissionState: (nodeId, raisedAt) => seatActivityService.codexPermissionState(nodeId, raisedAt),
     getSeatState: nodeId => seatActivityService.getSeatState(nodeId),
   }));
+  // The pickup rule's other side of that evidence: a prompt the person has since answered was their time, not the claim's.
+  queueRepoInstance.attachPersonWaitReader(personWaitReader);
   const sessionTransport = deps.sessionTransport;
   let wakeRecovery: WakeRecovery = { start() {}, stop: async () => {} };
   if (sessionTransport) {
@@ -2957,13 +2978,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // #3076: at a queue-only seat a reminder is a note on its parked row or on the job's unclaimed cold row, or one
         // cold row in the seat's queue with no nudge; never typed.
         isQueueOnlySeat: isQueueOnlyGuardSeat,
-        createQueueRow: (row) => queueRepoInstance.create({ ...row, sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" })
-          .then(({ qitemId, state }) => ({ qitemId, state })),
+        ...watchdogQueueWriters(queueRepoInstance),
         resolveParkedRows: ({ jobId, targetSession }) => queueRepoInstance.parkedRowsOwnedBy(jobId, targetSession),
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
-        noteParkedRows: ({ owner, notes }) => queueRepoInstance.noteParkedRows(owner, notes),
-        noteQueuedRow: ({ jobId, destinationSession, note }) => queueRepoInstance.noteOpenWatchdogRow(jobId, destinationSession, note),
       }),
       // (i-c) fire-time target-generation gate: resolve the target's LIVE occupant-generation (P12
       // occupant_tenures) so a generation-bound wake is refused once the target has handed over.
@@ -3494,6 +3512,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
           compactSignalSince: (sessionName, sinceMs, generation) =>
             agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),
+          lastConversationMessageAt: createLastConversationMessageAt(db, eventBus, {
+            isPerson: (address) => queueRepoInstance.isPersonAddress(address) && !queueRepoInstance.isSharedChannel(address),
+            operatorSession: () => readReceivingAgentSetting().session ?? KERNEL_OPERATOR_SESSION,
+            addresses: (sessionName) => sessionRegistry.sessionAddresses(sessionName),
+          }),
           onPostRestoreComplete: (receipt) => {
             recordManagedWidthReceipt(
               receipt,

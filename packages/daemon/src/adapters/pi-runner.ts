@@ -23,6 +23,7 @@ import { PiTurnResults, type TurnMarker, type TurnResult } from "./pi-turn-resul
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { startPiRecoveryServer, type RunnerRecoveryReply } from "./pi-recovery-rpc.js";
+import { sameSessionFile } from "./same-session-file.js";
 import nodePath from "node:path";
 import readline from "node:readline";
 import { PassThrough, Writable } from "node:stream";
@@ -2746,7 +2747,7 @@ export class RunnerCore {
 
   /** A resume that came up on another session file started a different session: the requested one stays the seat's. */
   private resumedElsewhere(): boolean {
-    return !!this.opts.requestedSessionFile && !!this.sessionFile && this.sessionFile !== this.opts.requestedSessionFile;
+    return !!this.opts.requestedSessionFile && !!this.sessionFile && !sameSessionFile(this.sessionFile, this.opts.requestedSessionFile);
   }
 
   private postSessionIdentity(): void {

@@ -252,7 +252,10 @@ export function resolveIdentitySource(
 
     // Step 7: raw tmux session name (weakest fallback)
     try {
-      const sessionName = tmuxExec(`tmux display-message -p -t ${JSON.stringify(tmuxPane)} "#{session_name}"`);
+      // On Windows, psmux can resolve a bare pane target on the default server.
+      // Without a target, it uses the calling pane's TMUX socket.
+      const target = process.platform === "win32" && process.env["TMUX"] ? "" : ` -t ${JSON.stringify(tmuxPane)}`;
+      const sessionName = tmuxExec(`tmux display-message -p${target} "#{session_name}"`);
       if (sessionName) return { sessionName };
     } catch {
       // tmux not available or pane not found — skip

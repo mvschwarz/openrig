@@ -764,6 +764,7 @@ pods:
   - Codex passes only a fixed list of variables to the MCP servers it starts, so a Codex seat's MCP server gets it only when its `config.toml` entry names it, as for any other variable: `env_vars = ["OPENRIG_SEAT_LAUNCH_DIR", "OPENRIG_SESSION_NAME"]`. Claude Code's MCP servers and Codex's hooks and shell commands get it without that.
   - A seat launched without an absolute working directory doesn't get it, because tmux then picks the folder. A handover or kept-pane launch without one also removes the copy from the seat's tmux session. With `terminal.inherit_tmux_environment` on, such a seat can still inherit a value from the tmux server's own environment, if the server was started with one. A folder removed from under a seat can likewise leave tmux in its fallback folder while the variable still names the folder the launch asked for.
   - `OPENRIG_SEAT_PROJECT_DIR` is different: it is set only for a seat that selected the openrig-core plugin, whose hooks check it before they run (see [the refocus channel](refocus-channel.md)).
+- **Claude Code's session survey is off.** OpenRig starts Claude Code seats with `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1`, which turns off Claude Code's optional "How is Claude doing this session?" rating prompt, so it doesn't wait in the terminal of a seat nobody is watching, where it could take input meant for the seat. To keep the survey for a rig or a seat, declare the name in `env:` with a value Claude Code doesn't read as on, such as `"0"`, or pass it with `rig up --env`; a value you name reaches Claude unchanged. To keep it for every seat, start OpenRig with `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=0` in its environment: OpenRig gives that value to each Claude seat that doesn't name its own. It applies at a seat's next launch, restore or handover.
 - `rig export` writes the rig and member `env:` back out.
 
 **Where the declared names reach, by runtime.** Declared values are handed to the seat's terminal as tmux environment, so most seats take them as given:
@@ -1162,8 +1163,11 @@ Choose fresh only when you want a new conversation; it does not continue the cur
   record, so this reads unknown and the restart goes ahead.
 - **Target:** the version the seat's installation selects now, read from the file its launcher resolves to. "The
   installation's launcher" is the native installer's `~/.local/bin/claude`, the npm or Homebrew `bin/claude` link, or
-  a custom wrapper: the one this Claude's launch recorded, else reconstructed from its command line and its own `PATH`
-  (never the daemon's), and labelled as a reconstruction. With no record of its launch, `claude` is looked up on that
+  a custom wrapper: the one this Claude's launch recorded, else the seat's most recent recorded start path (a move's
+  successor, or a launch OpenRig didn't record), else reconstructed from its command line and its own `PATH` (never the
+  daemon's), and labelled as a reconstruction. A launch without a permission mode records the `claude` its pane's shell
+  found, a wrapper or shim first on that shell's `PATH` included. When that was a shell alias or function, the restart
+  can't run it: it relaunches the file the running Claude runs, and the plan lists that under `unknown`. With no record of its launch, `claude` is looked up on that
   `PATH` first: a classic launch typed it, and a managed launch looked it up on the `PATH` it gave Claude, so a managed
   seat running since before OpenRig recorded launches still finds its installation's launcher after an update; a kept
   pane's relaunch carries the same lookup forward. A record that names no launcher (a launch that ran a file it was
@@ -1867,8 +1871,11 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   It also acts when tmux still shows the session but the seat's agent has exited into its shell: once the pane is
   proven to hold an empty shell, the seat is relaunched in that same pane, which keeps its scrollback. The pane is
   checked again before the relaunch starts and once more just before it takes the pane, so a program someone started
-  there in the meantime is left alone. Found at the first of those checks, the attempt isn't counted; found at the
-  last one, it is.
+  there in the meantime is left alone when one of those checks sees it. The last check runs inside each signal to the
+  pane's shell, before HUP and again before KILL, and a program it finds holds that signal back. Reading the pane and
+  sending the signal are still separate steps, so a program started in the small window between them may not be seen,
+  and that signal can still reach the shell.
+  Found at the first of those checks, the attempt isn't counted; found at the last one, it is.
   A retry of a failed relaunch needs the same proof, whatever status that launch left. Anything the check can't settle
   on any of the seat's sessions (a probe that proves nothing, a session tmux still shows, a recorded process still
   running, or one it can't check because the process table can't be read) leaves the seat as it is until a later check

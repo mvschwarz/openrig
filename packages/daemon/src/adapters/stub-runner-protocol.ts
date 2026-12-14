@@ -18,6 +18,7 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+import { renderWindowsLaunchArgv } from "./windows-launch.js";
 
 // ── Readiness sidecar layout ────────────────────────────────────────────────
 // <cwd>/.openrig/stub/state.json → the runner's readiness sidecar (the daemon's
@@ -103,16 +104,23 @@ export interface StubRunnerLaunchOpts {
 /** The command typed into the seat's tmux pane. The runner owns everything past
  *  this boundary (sidecar write, behavior simulation, mirror). */
 export function buildStubRunnerCommand(opts: StubRunnerLaunchOpts): string {
+  return ["node", ...stubRunnerWords(opts, shellQuote)].join(" ");
+}
+
+export function buildWindowsStubRunnerLaunch(opts: StubRunnerLaunchOpts, nodeExecutable: string): string {
+  return renderWindowsLaunchArgv([nodeExecutable, ...stubRunnerWords(opts, word => word)]);
+}
+
+function stubRunnerWords(opts: StubRunnerLaunchOpts, quote: (word: string) => string): string[] {
   const parts = [
-    "node",
-    shellQuote(opts.runnerEntryPath),
-    "--session-name", shellQuote(opts.sessionName),
-    "--cwd", shellQuote(opts.cwd),
-    "--launch-id", shellQuote(opts.launchId),
-    "--posture", shellQuote(opts.posture),
+    quote(opts.runnerEntryPath),
+    "--session-name", quote(opts.sessionName),
+    "--cwd", quote(opts.cwd),
+    "--launch-id", quote(opts.launchId),
+    "--posture", quote(opts.posture),
   ];
   if (opts.resumeToken) {
-    parts.push("--session", shellQuote(opts.resumeToken));
+    parts.push("--session", quote(opts.resumeToken));
   }
-  return parts.join(" ");
+  return parts;
 }

@@ -61,6 +61,21 @@ threshold you can see coming; fall back to compaction only when a transition was
    cadence, on which surface, and who will hold it after cutover. Carry each duty both in this
    packet and in durable seat state, because recurring duties are the content most often lost at
    a generation boundary while urgent one-off work carries cleanly.
+   **Check outbound reviews and decisions before finalizing the packet and recap.**
+   Use `rig queue list --source <seat@rig> --all --limit 20` to find recent requests,
+   including closed ones. For each request you cite, even one outside that list, read
+   `rig queue show <id> --full` and `rig queue transitions <id> --full`. For a remote
+   request, add `--host <host-id>` to all three commands to query the host that holds
+   the row. Use the source address as that host records it. If `show` reports
+   `senderLocalQitemId`, discard the unrelated row and rerun both `show` and
+   `transitions` with that remote ID. If `show` lists `senderLocalQitemIds`,
+   run both commands with `--full` for each listed ID directly on the host holding
+   the rows, without `--host`. One ID can equal the original ID, for which
+   `transitions --host` returns `sender_item_ambiguous` (409). Cite a verdict
+   only after matching the request and its history to the same local ID.
+   Check the closure note and any later corrections in the transition history. Carry the
+   latest verdict, the exact candidate it covers, and who acts next into both documents. For example,
+   a review closed with `REQUEST_CHANGES` leaves the author with revisions to make.
    **Write the seat's recap too:** run `rig context recap-write --file <draft>`
    alongside updating `LEARNED.md`. A `rebuild` reads `RECAP.md` before anything else. The format
    the store checks is in `seat-continuity-and-handover`, "Write the seat's recap before a handover".

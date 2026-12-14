@@ -187,18 +187,24 @@ export function blockerReleasesWaiters(closedId: string, isPerson: (id: string) 
 export type BlockerOutcome =
   /** The work moved on to a live successor held by someone else: wait on that instead. */
   | { kind: "rebind"; to: string }
-  /** The block is over: the waiting item goes back to work (Core: pending; the hub: its state before the block). */
+  /** The block is over: the waiting item goes back to work (Core: pending; the hub: its state before the block when that
+   *  is pending or in-progress, else in-progress). */
   | { kind: "release" };
 
 /**
  * What a waiting item does when its blocker closes. A handoff whose one successor (to the seat the blocker was handed
- * to) is still open and held by another seat moves the wait onto that successor; anything else ends the wait.
+ * to) is still open and held by another seat moves the wait onto that successor; anything else ends the wait. So does
+ * a successor whose id names a typed gate or a person (`isPerson`), since its close would never end the wait: Core
+ * mints every successor id, but a host that takes the caller's id can meet one.
  */
-export function decideBlockerClosed(input: { closed: WorkItem; waiting: WorkItem; successors: readonly WorkItem[] }): BlockerOutcome {
+export function decideBlockerClosed(input: {
+  closed: WorkItem; waiting: WorkItem; successors: readonly WorkItem[]; isPerson?: (id: string) => boolean;
+}): BlockerOutcome {
   if (input.closed.state !== "handed-off") return { kind: "release" };
   const toTarget = input.successors.filter((s) => s.destination === (input.closed.handedOffTo ?? ""));
   const successor = toTarget.length === 1 ? toTarget[0]! : null;
-  if (successor && isBlockerLive(successor.state) && successor.destination !== input.waiting.destination) return { kind: "rebind", to: successor.id };
+  if (successor && isBlockerLive(successor.state) && successor.destination !== input.waiting.destination
+    && blockerReleasesWaiters(successor.id, input.isPerson ?? (() => false))) return { kind: "rebind", to: successor.id };
   return { kind: "release" };
 }
 

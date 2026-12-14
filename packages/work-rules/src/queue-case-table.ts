@@ -44,8 +44,12 @@ export const HOST_DIFFERENCES = {
   claimParked: { core: "in-progress", hub: "qitem_not_claimable" },
   /** The hub answers a repeated claim by the holder with the item; Core refuses it. */
   claimAgain: { core: "qitem_not_claimable", hub: "in-progress" },
-  /** Core releases a waiter to pending; the hub to the state it had before the block. */
+  /** Core releases a waiter to pending; the hub to the state it had before the block, when that state is pending or
+   *  in-progress, and otherwise to in-progress. */
   releasedFromInProgress: { core: "pending", hub: "in-progress" },
+  /** The same for an item parked while failed: Core reopens it to pending, and the hub to in-progress, since failed isn't
+   *  open. Both are open, so the item's own waiters keep waiting on it. */
+  releasedFromFailed: { core: "pending", hub: "in-progress" },
 } as const;
 
 /** The refusal code `fn` threw or rejected with, or "no refusal". */
@@ -197,6 +201,30 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal([ids(done.intents), done.intents.map((i) => [i.itemId, i.to, i.reason])], [["unparked:q-w:<resume>"], [["q-w", "w@r", "unparked"]]], "the wake");
     check.equal([s.item("q-w")?.state, s.item("q-w")?.blockedOn], [HOST_DIFFERENCES.releasedFromInProgress[rules], null], "released");
     check.equal(s.notes("q-w").at(-1), "auto-unparked: blocker q-b reached terminal state 'done'", "the note");
+  } },
+  { name: "a waiter parked while failed is released open by the host's rule, and its own waiters keep waiting on it", async run(s, check, rules) {
+    await create(s, "q-b", "b@r");
+    await create(s, "q-a", "a@r", "failed, then parked on b");
+    await create(s, "q-c", "c@r", "waits on a");
+    s.setState("q-a", "failed");
+    await s.queue.block("q-a", "a@r", "q-b");
+    await s.queue.block("q-c", "c@r", "q-a");
+    const done = await s.queue.finish("q-b", "b@r", { reason: "no-follow-on" });
+    check.equal([s.item("q-a")?.state, s.item("q-a")?.blockedOn], [HOST_DIFFERENCES.releasedFromFailed[rules], null], "a is released");
+    check.equal([s.item("q-c")?.state, s.item("q-c")?.blockedOn], ["blocked", "q-a"], "c still waits on a");
+    check.equal(done.intents.map((i) => i.itemId), ["q-a"], "the wakes");
+  } },
+  { name: "a wait ends rather than moving to a successor whose id names a typed gate or a person", async run(s, check) {
+    // A host that names every successor itself (Core) can't meet this; one that takes the caller's id can.
+    if (!s.takesSuccessorIds) return;
+    for (const [i, successorId] of ["external:remote", s.person].entries()) {
+      await create(s, `q-a${i}`, "a@r");
+      await create(s, `q-w${i}`, "w@r", "waits on a");
+      await s.queue.block(`q-w${i}`, "w@r", `q-a${i}`);
+      const moved = await s.queue.handoff(`q-a${i}`, "a@r", "t@r", { successorId });
+      check.equal([s.item(`q-w${i}`)?.state, s.item(`q-w${i}`)?.blockedOn], ["pending", null], `the wait ends (${successorId})`);
+      check.equal(ids(moved.intents), [`handed-off:${successorId}`, `unparked:q-w${i}:<resume>`], `the wakes (${successorId})`);
+    }
   } },
   { name: "a wait on a gate or a person is left to its own resolution, even when an item id spells one", async run(s, check) {
     await s.queue.create({ id: s.person, source: "s@r", destination: "b@r", body: "an id that names a person" });

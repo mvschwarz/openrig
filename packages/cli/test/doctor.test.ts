@@ -518,6 +518,53 @@ describe("runDoctorChecks", () => {
     expect(nodeCheck?.status).toBe("pass");
   });
 
+  it.each(["OPENRIG_HOME", "RIGGED_HOME"])("checks the real %s and transcripts beside an outside database", (homeKey) => {
+    const home = "/tmp/doctor-home";
+    const transcripts = "/tmp/separate-database/transcripts";
+    const checked: string[] = [];
+    const deps = makeDeps({
+      env: { [homeKey]: home },
+      configStore: { resolve: () => ({ ...defaultConfig,
+        db: { path: "/tmp/separate-database/openrig.sqlite" },
+        transcripts: { enabled: true, path: transcripts },
+      }) },
+      checkWritable: (dir) => { checked.push(dir); if (dir === transcripts) throw new Error("permission denied"); },
+    });
+    const result = runDoctorChecks(deps).checks.find(check => check.name === "writable_home");
+    expect(checked).toContain(home);
+    expect(checked).toContain(transcripts);
+    expect(result).toMatchObject({ status: "fail", message: expect.stringContaining(`${transcripts} (Transcript directory)`) });
+  });
+
+  it("does not check an unwritable transcript folder when capture is disabled", () => {
+    const home = "/tmp/doctor-home";
+    const database = "/tmp/separate-database";
+    const transcripts = `${database}/transcripts`;
+    const created: string[] = [];
+    const checked: string[] = [];
+    const result = runDoctorChecks(makeDeps({
+      env: { OPENRIG_HOME: home },
+      configStore: { resolve: () => ({ ...defaultConfig,
+        db: { path: `${database}/openrig.sqlite` },
+        transcripts: { enabled: false, path: transcripts },
+      }) },
+      mkdirp: (dir) => { created.push(dir); },
+      checkWritable: (dir) => { checked.push(dir); if (dir === transcripts) throw new Error("permission denied"); },
+    })).checks.find(check => check.name === "writable_home");
+    expect(result).toMatchObject({ status: "pass", message: "Writable state paths verified." });
+    expect(created).toEqual([home, database]);
+    expect(checked).toEqual([home, database]);
+  });
+
+  it("reports an unwritable real home even when the separate database folder is writable", () => {
+    const home = "/tmp/doctor-real-home";
+    const result = runDoctorChecks(makeDeps({
+      env: { OPENRIG_HOME: home },
+      checkWritable: (dir) => { if (dir === home) throw new Error("permission denied"); },
+    })).checks.find(check => check.name === "writable_home");
+    expect(result).toMatchObject({ status: "fail", message: expect.stringContaining(`${home} (OpenRig home)`) });
+  });
+
   it("writable_home missing -> fail with guidance", () => {
     const deps = makeDeps({
       checkWritable: () => {

@@ -41,11 +41,12 @@ export function fixedSizeWorkspaceNote(id: string, closeCommand: string): string
   return `Workspace ${id} shows this view with tiles an OpenRig before 0.7.10 opened, which keep a fixed size and attach that way again after every seat restart; it was kept. Close it to remove those tiles (its agents keep running): ${closeCommand}`;
 }
 
-/** One tmux client: the attach commands it can be (compared, never executed), and whether it is a writable client that ignores its size. */
-interface Client { commands: string[]; fixedSize: boolean }
+/** One tmux client: the attach commands it can be (compared, never executed), whether it is a writable client that ignores
+ *  its size, and the session it shows and whether it's read-only. */
+export interface Client { commands: string[]; fixedSize: boolean; session: string; readOnly: boolean }
 
 /** The daemon tmux server's clients by pid. Null when tmux or its client list can't be read. */
-async function readClients({ exec, serverArgs }: LiveWorkspaceReaders): Promise<Map<string, Client> | null> {
+export async function readClients({ exec, serverArgs }: Pick<LiveWorkspaceReaders, "exec" | "serverArgs">): Promise<Map<string, Client> | null> {
   try {
     const tmux = (await exec("/bin/sh", ["-c", "command -v tmux"])).trim();
     if (!path.isAbsolute(tmux)) return null;
@@ -63,7 +64,7 @@ async function readClients({ exec, serverArgs }: LiveWorkspaceReaders): Promise<
       // Compare the composer's exact command, including session aliases and read-only mode.
       // SSH/custom commands cannot be confirmed from this local client inventory.
       const flag = readOnly === "1" ? "-r " : fixedSize ? "-f ignore-size " : "";
-      clients.set(pid, { fixedSize, commands: ["tmux", quote(tmux)].map(binary => `${binary}${server ? ` ${server}` : ""} attach ${flag}-t ${quote(session)}`) });
+      clients.set(pid, { fixedSize, session, readOnly: readOnly === "1", commands: ["tmux", quote(tmux)].map(binary => `${binary}${server ? ` ${server}` : ""} attach ${flag}-t ${quote(session)}`) });
     }
     return clients;
   } catch {

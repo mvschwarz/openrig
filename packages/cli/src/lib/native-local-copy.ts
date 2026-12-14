@@ -206,12 +206,15 @@ export async function runNativeLocalCopy(plan: CopyPlan, moveEntry = moveLocalEn
     const src = path.resolve(plan.src.path);
     const dst = path.resolve(plan.dst.path);
     const source = await entryStat(src);
+    const contentsOnly = plan.src.path.endsWith(path.sep) || plan.src.path.endsWith("/");
+    if (contentsOnly && source.isFile()) {
+      throw new Error(`Source with a trailing separator must be a directory: ${src}`);
+    }
     const destination = await stat(dst);
     const directoryRequired = plan.dst.path.endsWith(path.sep) || plan.dst.path.endsWith("/");
     if (directoryRequired && destination && !destination.isDirectory()) {
       throw new Error(`Destination with a trailing separator must be a directory: ${dst}`);
     }
-    const contentsOnly = plan.src.path.endsWith(path.sep) || plan.src.path.endsWith("/");
     const nestSource = (directoryRequired || destination?.isDirectory()) && !(source.isDirectory() && contentsOnly);
     const target = nestSource ? path.join(dst, path.basename(src)) : dst;
     await rejectOverlap(src, target, source.isDirectory());

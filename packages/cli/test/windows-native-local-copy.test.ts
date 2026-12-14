@@ -45,6 +45,22 @@ describe.skipIf(process.platform !== "win32")("native Windows local transfer", (
     expect(await readdir(flat)).toEqual(["child"]);
   }));
 
+  it.each(["/", "\\", "/.", "\\."])("rejects a regular-file source ending in %s", suffix => fixture(async root => {
+    const src = path.join(root, "note.txt");
+    const dst = path.join(root, "out.txt");
+    await writeFile(src, "source data");
+    await writeFile(dst, "keep");
+
+    for (const dryRun of [true, false]) {
+      expect(await copy(src + suffix, dst, dryRun)).toMatchObject({
+        ok: false,
+        failedStep: "local-copy-failed",
+        stderr: expect.stringContaining("must be a directory"),
+      });
+      expect(await readFile(dst, "utf8")).toBe("keep");
+    }
+  }));
+
   it("copies Unicode file data, overwrites a destination, and skips unchanged data", () => fixture(async root => {
     const src = path.join(root, "source 日本語.txt"), dst = path.join(root, "destination.txt");
     const data = Buffer.from("native 🙂\n");

@@ -6872,7 +6872,7 @@ export class QueueRepository {
 
   /** Notes a queue-only seat's park wake on each parked row it is about (#3076), in one transaction, each only while
    *  the row is still `owner`'s and its current park is still the job's; nothing is typed. Returns the rows noted. */
-  noteParkedRows(owner: string, notes: Array<{ qitemId: string; jobId: string; note: string }>): string[] {
+  noteParkedRows(owner: string, notes: Array<{ qitemId: string; jobId: string; note: string }>, recordDelivery?: () => void): string[] {
     // Each job's eligible rows are read once per call, inside the transaction: a note keeps its row blocked and parked
     // by the same job, so it can't change what a later note of the same job finds.
     const eligible = new Map<string, Set<string>>();
@@ -6881,12 +6881,16 @@ export class QueueRepository {
       if (!rows) eligible.set(jobId, rows = new Set(this.parkedRowsOwnedBy(jobId, owner)));
       return rows;
     };
-    const written = this.db.transaction(() => notes.flatMap(({ qitemId, jobId, note }) => {
-      if (!parkedBy(jobId).has(qitemId)) return [];
-      this.transitionLog.append({ qitemId, state: "blocked", actorSession: "watchdog@system", transitionNote: note });
-      return [{ qitemId, event: this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId, fromState: "blocked", toState: "blocked",
-        closureReason: null, closureTarget: null, actorSession: "watchdog@system", summary: this.getById(qitemId)?.summary ?? null }) }];
-    })).immediate();
+    const written = this.db.transaction(() => {
+      const result = notes.flatMap(({ qitemId, jobId, note }) => {
+        if (!parkedBy(jobId).has(qitemId)) return [];
+        this.transitionLog.append({ qitemId, state: "blocked", actorSession: "watchdog@system", transitionNote: note });
+        return [{ qitemId, event: this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId, fromState: "blocked", toState: "blocked",
+          closureReason: null, closureTarget: null, actorSession: "watchdog@system", summary: this.getById(qitemId)?.summary ?? null }) }];
+      });
+      if (result.length) recordDelivery?.();
+      return result;
+    }).immediate();
     for (const { event } of written) this.eventBus.notifySubscribers(event);
     return written.map(({ qitemId }) => qitemId);
   }
@@ -6894,7 +6898,7 @@ export class QueueRepository {
   /** Notes a later occurrence of a watchdog job on its earlier cold row at a queue-only seat (#3076), while that row is
    *  open (pending, in progress or blocked, claimed or not): the reminder is already in the queue, so no second row. The
    *  row is chosen and noted in one write transaction, so a close can't land between them. Returns the row's id, or null. */
-  noteOpenWatchdogRow(jobId: string, destinationSession: string, note: string): string | null {
+  noteOpenWatchdogRow(jobId: string, destinationSession: string, note: string, recordDelivery?: (qitemId: string) => void): string | null {
     const noted = this.db.transaction(() => {
       const row = this.db.prepare(
         `SELECT qitem_id FROM queue_items
@@ -6905,7 +6909,9 @@ export class QueueRepository {
           ORDER BY ts_created DESC, rowid DESC LIMIT 1`,
       ).get(destinationSession, `watchdog-job:${jobId}`) as { qitem_id: string } | undefined;
       if (!row) return null;
-      return { qitemId: row.qitem_id, ...this.updateInTransactionalContext({ qitemId: row.qitem_id, actorSession: "watchdog@system", transitionNote: note }) };
+      const written = this.updateInTransactionalContext({ qitemId: row.qitem_id, actorSession: "watchdog@system", transitionNote: note });
+      recordDelivery?.(row.qitem_id);
+      return { qitemId: row.qitem_id, ...written };
     }).immediate();
     if (!noted) return null;
     for (const event of noted.persistedEvents) this.eventBus.notifySubscribers(event);
@@ -9956,6 +9962,11 @@ export class QueueRepository {
   private compactionReader?: PickupCompactionReader;
   attachCompactionReader(reader: PickupCompactionReader): void { this.compactionReader = reader; }
 
+  /** The owner's answered permission-prompt waits between two times (AgentActivityStore.endedPersonWaits), for the pickup
+   *  rule: that time was the person's, not the claimant's. Absent or unreadable, a claim reads as before. */
+  private personWaitReader?: (session: string, sinceMs: number, untilMs: number) => { waitedMs: number; lastEndedAt: string } | null;
+  attachPersonWaitReader(reader: (session: string, sinceMs: number, untilMs: number) => { waitedMs: number; lastEndedAt: string } | null): void { this.personWaitReader = reader; }
+
   private workflowGuidance?: (packetId: string) => string[];
   attachWorkflowGuidance(reader: (packetId: string) => string[]): void { this.workflowGuidance = reader; }
 
@@ -10147,6 +10158,7 @@ export class QueueRepository {
       compaction: isTerminalPickupState(row.state) ? null : readPickupCompaction(this.compactionReader, row.destination_session),
       // Under any of the owner's names, as the hosted check-in status reads it.
       inboxCheckInAt: () => { const checkIn = this.lastInboxCheckIn(row.destination_session); return checkIn.state === "seen" ? checkIn.at : null; },
+      personWait: (sinceMs, untilMs) => this.personWaitReader?.(row.destination_session, sinceMs, untilMs) ?? null,
       claimedAt: row.claimed_at,
       lastHeartbeat: row.last_heartbeat,
       postClaimMotionCount: 0, // this reader supplies the current meaningful timestamp

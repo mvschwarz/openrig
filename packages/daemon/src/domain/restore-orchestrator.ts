@@ -47,7 +47,7 @@ import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyCl
 import type { NodeBinding } from "./runtime-adapter.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
-import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo } from "./restore-guidance.js";
+import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo, locatedGuidanceContext } from "./restore-guidance.js";
 import { decideManagedBlock, managedBlockRecords } from "./managed-block-records.js";
 import type { DesiredClaudeActivityHooks } from "./desired-claude-activity-hooks.js";
 import { readFootprintAnswer } from "./footprint-choice.js";
@@ -2147,6 +2147,13 @@ export class RestoreOrchestrator {
     // Launch succeeded — do NOT compensate on post-launch failures
     // (the new session/binding are now the current state)
 
+    // Its tenure is registered now: an OMP seat's saved guidance file follows the folder this launch runs in, for every
+    // reader below (the repair before a resume, the replay and the check after the launch). locatedGuidanceContext.
+    if (savedStartup && data.nodeStartupContext) {
+      data.nodeStartupContext[nodeId] = (await locatedGuidanceContext(savedStartup, opts?.adapters?.["omp-tui"],
+        { ...launchResult.binding, cwd: savedCwd ?? "." })) ?? savedStartup;
+    }
+
     // Propagate launch warnings (includes transcript attach failures)
     if (launchResult.warnings?.length) {
       warnings?.push(...launchResult.warnings);
@@ -2610,7 +2617,7 @@ export class RestoreOrchestrator {
         if (kept) {
           if (kept !== otherwise) {
             warnings?.push(`Restore: ${node.logicalId}: selected ${kept} for this launch (--keep-model) in place of ${otherwise
-              ? `${otherwise}, the model it would otherwise use` : "the runtime's default model"}; the seat's saved model is unchanged.`);
+              ? `${otherwise}, the model it would otherwise use` : "the model it would otherwise resolve (none is recorded on the seat)"}; the seat's saved model is unchanged.`);
           }
           opts?.onKeptModel?.({ model: kept, insteadOf: otherwise });
         } else if (node.model && restoreModel !== node.model) {

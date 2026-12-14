@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, it, expect } from "vitest";
 import { RigSpecSchema, LegacyRigSpecSchema, poolAdvisories } from "../src/domain/rigspec-schema.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
@@ -1191,6 +1192,13 @@ describe("member pool block (#3395 Piece 1)", () => {
       dispatchTag: null, cwdTemplate: null, drain: false,
     });
     expect(member(spec).unusablePool).toBeUndefined();
+  });
+
+  it("keeps a pool with a native absolute working directory template", () => {
+    const template = path.resolve("pool work", "{rig}", "{slot}");
+    const spec = withPool({ max: 3, cwd_template: template });
+    expect(poolAdvisories(spec)).toEqual([]);
+    expect(member(spec).pool).toMatchObject({ max: 3, cwdTemplate: template });
   });
 
   it("`max: 0` and a `cwd_template` without `{slot}` validate with no advisory.", () => {

@@ -333,7 +333,7 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
 
   // 6. Writable state paths (shared with preflight)
   const config = deps.configStore.resolve();
-  const writableCheck = buildWritableHomeCheck(config, path.dirname(config.db.path), {
+  const writableCheck = buildWritableHomeCheck(config, getOpenRigHome(deps.env ?? process.env), {
     mkdirp: deps.mkdirp,
     checkWritable: deps.checkWritable,
   });

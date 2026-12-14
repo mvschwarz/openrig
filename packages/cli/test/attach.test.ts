@@ -123,9 +123,14 @@ describe("Attach CLI", () => {
     return prog;
   }
 
-  it("attach --self --node prints a human summary", async () => {
+  const identityShells = [
+    { shell: "sh", lines: ["export OPENRIG_NODE_ID='node-1'", "export OPENRIG_SESSION_NAME='orch1-lead@rigged-buildout'"] },
+    { shell: "powershell", lines: ["$env:OPENRIG_NODE_ID = 'node-1'", "$env:OPENRIG_SESSION_NAME = 'orch1-lead@rigged-buildout'"] },
+  ];
+
+  it.each(identityShells)("attach success prints usable $shell identity assignments and readback", async ({ shell, lines }) => {
     const { logs, exitCode } = await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "attach", "--self", "--rig", "rig-1", "--node", "orch1.lead"]);
+      await makeCmd().parseAsync(["node", "rig", "attach", "--self", "--rig", "rig-1", "--node", "orch1.lead", "--shell", shell]);
     });
 
     const output = logs.join("\n");
@@ -133,6 +138,12 @@ describe("Attach CLI", () => {
     expect(output).toContain("Attached this shell to node orch1.lead");
     expect(output).toContain("external_cli");
     expect(output).toContain("inbound tmux transport unavailable");
+    expect(output).toContain("Identity: run these lines in your current shell, and again in each new shell:");
+    for (const line of lines) expect(logs).toContain(line);
+    expect(logs).toContain("Read back this saved identity: rig whoami --node-id node-1 --json");
+    expect(output).not.toContain("rerun with --print-env");
+    expect(output).not.toContain("dummy-activity-token");
+    expect(output).not.toContain("OPENRIG_ACTIVITY_HOOK_TOKEN");
   });
 
   it("attach --self --node accepts the advertised runtime guard", async () => {
@@ -145,16 +156,13 @@ describe("Attach CLI", () => {
     expect(receivedBody).toMatchObject({ logicalId: "orch1.lead", runtime: "codex" });
   });
 
-  it("attach --self --print-env prints shell exports only", async () => {
+  it.each(identityShells)("attach --print-env keeps only the two $shell assignments", async ({ shell, lines }) => {
     const { logs, exitCode } = await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "attach", "--self", "--rig", "rig-1", "--node", "orch1.lead", "--print-env"]);
+      await makeCmd().parseAsync(["node", "rig", "attach", "--self", "--rig", "rig-1", "--node", "orch1.lead", "--print-env", "--shell", shell]);
     });
 
     expect(exitCode).toBeUndefined();
-    expect(logs).toEqual([
-      "export OPENRIG_NODE_ID='node-1'",
-      "export OPENRIG_SESSION_NAME='orch1-lead@rigged-buildout'",
-    ]);
+    expect(logs).toEqual(lines);
   });
 
   it("a failed attach keeps the daemon's error first, then names the unjoined route", async () => {

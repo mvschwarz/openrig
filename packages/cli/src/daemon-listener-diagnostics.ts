@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import type { NetworkInterfaceInfo } from "node:os";
 import { classifyListenAddress, wildcardExposure, type BearerChecks, type BindPlan, type ListenAddressClass } from "@openrig/daemon/bind-plan";
 import { formatDaemonHostForUrl } from "./client.js";
+import { DAEMON_RESTART_HINT } from "./daemon-restart-hint.js";
 
 export interface DaemonListenerEvidence {
   plan?: Pick<BindPlan, "mode" | "hosts" | "tailscaleDetected">;
@@ -66,7 +67,7 @@ const RANGE_WORDS: Record<ListenAddressClass, string> = { loopback: "loopback", 
 /** What a local bind check can't see, said on every result so a clean one never reads as "safe from the internet". */
 const FORWARDING_UNKNOWN = "This doesn't show whether a tunnel, reverse proxy or port forward (cloudflared, Tailscale Serve or Funnel, ssh -R, nginx) passes outside traffic to it; forwarded traffic arrives from loopback and looks local.";
 
-export const DAEMON_EXPOSURE_FIX = "Listen on loopback and your tailnet instead: rig config reset daemon.host (or rig config set daemon.host 127.0.0.1 for this machine only), unset OPENRIG_BIND_HOST where the daemon starts, then rig daemon stop && rig daemon start. Use Tailscale ACLs to decide which machines reach the tailnet address. See docs/reference/daemon-http-clients.md.";
+export const DAEMON_EXPOSURE_FIX = `Listen on loopback and your tailnet instead: rig config reset daemon.host (or rig config set daemon.host 127.0.0.1 for this machine only), clear the OPENRIG_BIND_HOST environment variable where the daemon starts, then restart the daemon (${DAEMON_RESTART_HINT}). Use Tailscale ACLs to decide which machines reach the tailnet address. See docs/reference/daemon-http-clients.md.`;
 
 export interface DaemonExposure { status: "pass" | "warn" | "skipped"; message: string; fix?: string }
 

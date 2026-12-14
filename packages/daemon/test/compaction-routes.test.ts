@@ -20,6 +20,7 @@ import { SessionTransport } from "../src/domain/session-transport.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import type { ConversationActivity } from "../src/domain/live-conversation-signal.js";
 import type { ContextUsage } from "../src/domain/types.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { compactionRoutes } from "../src/routes/compaction.js";
@@ -35,8 +36,8 @@ const POLICY: ClaudeCompactionPolicy = {
   postRestoreAuditInstruction: "",
 };
 
-function makeSettings(): SettingsStore {
-  return { resolveClaudeCompactionPolicy: () => POLICY } as unknown as SettingsStore;
+function makeSettings(policy: ClaudeCompactionPolicy = POLICY): SettingsStore {
+  return { resolveClaudeCompactionPolicy: () => policy } as unknown as SettingsStore;
 }
 
 function idleTmux(sendText?: (target: string, text: string) => Promise<{ ok: true }>, sendKeys?: () => Promise<{ ok: true }>): TmuxAdapter {
@@ -119,7 +120,8 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     return { claudeNodeId: claude.id, codexNodeId: codex.id };
   }
 
-  function buildApp(opts?: { wireEnforcer?: boolean; completeMap?: boolean; bearerToken?: string | null; afterPreparation?: () => void; afterPreparationSubmit?: () => void | Promise<void> }): AppParts {
+  function buildApp(opts?: { wireEnforcer?: boolean; completeMap?: boolean; bearerToken?: string | null; afterPreparation?: () => void; afterPreparationSubmit?: () => void | Promise<void>;
+    policy?: ClaudeCompactionPolicy; lastConversationMessageAt?: (session: string, sinceMs: number, occupant: string | null) => ConversationActivity | null }): AppParts {
     const sentTexts: string[] = [];
     let clock = Date.now();
     const sleep = async (ms: number) => { clock += ms; };
@@ -139,10 +141,10 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
       sleep,
       waitForIdlePollMs: 1,
     });
-    const enforcer = new ClaudeCompactionEnforcer(makeSettings(), transport, {
+    const enforcer = new ClaudeCompactionEnforcer(makeSettings(opts?.policy), transport, {
       terminalPolicies: new TerminalPolicyStore(db),
       openrigHome: stateDir, manualPrepWaitMs: 1000, resolveOccupantGeneration: () => "fixture-generation",
-      now: () => clock, sleep,
+      now: () => clock, sleep, lastConversationMessageAt: opts?.lastConversationMessageAt,
     });
     const app = new Hono();
     app.use("*", async (c, next) => {
@@ -422,6 +424,46 @@ describe("compaction routes — POST /api/compaction/trigger", () => {
     expect(sentTexts.filter(t => t.startsWith("/compact"))).toHaveLength(1);
     const state = await app.request("/api/compaction/state?session=dev-impl@my-rig");
     expect((await state.json()).preparation.status).toBe("compact-sent");
+  });
+
+  it("state shows why a new automatic preparation waits for a live conversation, and until when (#4839)", async () => {
+    seed();
+    let messageAt = 0;
+    const { app, sentTexts, enforcer } = buildApp({ policy: { ...POLICY, liveConversationMaxDelayMinutes: 10 },
+      lastConversationMessageAt: () => ({ at: messageAt, sender: "alice@external", route: "written_send" }) });
+    messageAt = Date.now();
+    expect(await enforcer.maybeAutoCompact({ sessionName: "dev-impl@my-rig", runtime: "claude-code", usedPercentage: 90 }))
+      .toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    const body = await (await app.request("/api/compaction/state?session=dev-impl@my-rig")).json();
+    expect(body.preparation).toBeNull();
+    expect(body.liveConversationDelay).toMatchObject({ reason: "live_conversation_delayed", occupantGeneration: "fixture-generation",
+      activity: { route: "written_send", sender: "alice@external", at: new Date(messageAt).toISOString() } });
+    expect(Date.parse(body.liveConversationDelay.deadlineAt) - Date.parse(body.liveConversationDelay.dueSince)).toBe(10 * 60_000);
+    expect(sentTexts).toHaveLength(0);
+  });
+
+  it("state asked by a seat's address shows the delay kept under its physical session name (#4839)", async () => {
+    // The context monitor polls by the physical session name; `rig compact <seat> --state` asks by the address.
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const s = sessionRegistry.registerSession(node.id, "phys-dev-tmux", "initial", null, { keptBoundName: true });
+    sessionRegistry.updateStatus(s.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: "phys-dev-tmux" });
+    const messageAt = Date.now();
+    const { app, sentTexts, enforcer } = buildApp({ policy: { ...POLICY, liveConversationMaxDelayMinutes: 10 },
+      lastConversationMessageAt: () => ({ at: messageAt, sender: "alice@external", route: "written_send" }) });
+    expect(await enforcer.maybeAutoCompact({ sessionName: "phys-dev-tmux", runtime: "claude-code", usedPercentage: 90 }))
+      .toEqual({ triggered: false, reason: "live_conversation_delayed" });
+    const body = await (await app.request("/api/compaction/state?session=dev-impl@my-rig")).json();
+    expect(body.session).toBe("dev-impl@my-rig");
+    expect(body.liveConversationDelay).toMatchObject({ reason: "live_conversation_delayed", occupantGeneration: "fixture-generation" });
+    expect(sentTexts).toHaveLength(0);
+    // After a daemon restart, before any poll: the first look by the address picks up the physical name's record.
+    const restarted = buildApp({ policy: { ...POLICY, liveConversationMaxDelayMinutes: 10 },
+      lastConversationMessageAt: () => ({ at: messageAt, sender: "alice@external", route: "written_send" }) });
+    const after = await (await restarted.app.request("/api/compaction/state?session=dev-impl@my-rig")).json();
+    expect(after.liveConversationDelay).toMatchObject({ reason: "live_conversation_delayed",
+      dueSince: body.liveConversationDelay.dueSince, deadlineAt: body.liveConversationDelay.deadlineAt });
   });
 
   it("cancel disarms a waiting attempt; state reads do not submit compact", async () => {

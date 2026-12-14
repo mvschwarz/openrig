@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "./session-name.js";
 import type { FailedStep } from "./cross-host-types.js";
-import { DaemonClient, RemoteOutcomeUnconfirmedError, headersFileFor, operatorAuthHeaders } from "./client.js";
+import { DaemonClient, DaemonHttpRefusalError, RemoteOutcomeUnconfirmedError, headersFileFor, operatorAuthHeaders } from "./client.js";
 
 export type { FailedStep };
 
@@ -74,6 +74,7 @@ export function classifyHttpFailedStep(status: number, body?: { error?: string }
 }
 
 export function classifyHttpError(err: unknown): FailedStep {
+  if (err instanceof DaemonHttpRefusalError) return classifyHttpFailedStep(err.status);
   // 202 unconfirmed from a remote (client.ts): it may have arrived, so the outcome is unknown, never "unreachable".
   if (err instanceof RemoteOutcomeUnconfirmedError) return "remote-outcome-unknown";
   return "remote-daemon-unreachable";

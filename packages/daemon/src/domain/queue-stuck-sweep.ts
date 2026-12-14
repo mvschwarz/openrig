@@ -33,7 +33,7 @@ import { reconcilePendingTurnFailureNoticesForSeats } from "./turn-failure-notic
 import { resolveOperatorSeat, resolveRecoveryAgentSeat, resolveSessionNodeId } from "./queue-owner.js";
 import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { isBoundTerminalSeat } from "./terminal-seat.js";
-import { unclaimedReminderRecipient } from "./parked-owner-escalation.js";
+import { retireUnclaimedReminder, unclaimedReminderRecipient } from "./parked-owner-escalation.js";
 import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
 import type Database from "better-sqlite3";
 import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type InboxCheckIn, type QueueItem, type QueueRepository } from "./queue-repository.js";
@@ -1270,6 +1270,15 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       lastYieldAt = performance.now();
       othersMayHaveRun();
     };
+    // Retire informational reminders before collecting backlog, using their recorded source ids.
+    const parkedNotices = deps.db.prepare(
+      "SELECT qitem_id FROM queue_items WHERE qitem_id GLOB 'qitem-parked-unclaimed-*' AND state IN ('pending', 'in-progress', 'blocked')",
+    ).all() as Array<{ qitem_id: string }>;
+    for (const notice of parkedNotices) {
+      if (dueToYield()) await yieldLoop();
+      try { retireUnclaimedReminder(deps.queueRepo, notice.qitem_id); }
+      catch (error) { deps.log?.(`Parked-owner reminder ${notice.qitem_id} kept: source reconciliation failed: ${String(error)}`); }
+    }
     const suppressionMinutes = deps.ladderSuppressionMinutes ?? resolveLadderSuppressionMinutes();
     /** The dedup tags of the candidates the LADDER suppressed in this pass, and only those:
      *  a row the ladder alone would have stopped. A finding for such a row stays open,
@@ -3373,8 +3382,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const work = deps.queueRepo.getById(stuckId, { waiting: false });
         if (work && deps.queueRepo.claimedWorkWaitsOnPerson(work)) continue;
       }
-      // #2661: a claim working only on a grace (a background shell, a pending managed restore) is not resolved: the
-      // grace stops new detection, and an open stall recovery stays open, so the ceiling's expiry stays actionable.
+      // #2661: a claim working only on a grace (a background shell, a pending managed restore, or only because a person's
+      // answered permission wait isn't counted) is not resolved: the grace stops new detection, and an open stall recovery
+      // stays open, so the ceiling's expiry stays actionable.
       if (kind === "stalled-after-claim" && stuckId && deps.queueRepo.getById(stuckId, { waiting: false })?.pickup?.grace) continue;
       let resolution = "no longer detected";
       if (stuckId && (kind === "undelivered-wake" || kind === "undelivered-human-notice" || kind === "unclaimed-obligation")) {

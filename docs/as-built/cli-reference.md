@@ -177,7 +177,11 @@ Root: `rig`; declared option: `-V, --version`.
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
-the sections that were not read are `null`. On `running` and `unverified`, `daemon.bearerChecks` says what the
+the sections that were not read are `null`. `daemon.eventLoop` appears only when `daemon.healthy` is `false` and
+`/healthz` answered with event-loop evidence, and it never includes the ten-minute `recent` window. `/healthz`'s own
+`eventLoop.healthy: true` doesn't rule out a recent stall: to see recent completed gaps, read
+`eventLoop.recent.maxGapMs` from the daemon's `/healthz`
+(see [Daemon HTTP clients](../reference/daemon-http-clients.md)). On `running` and `unverified`, `daemon.bearerChecks` says what the
 daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
 and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
 [Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
@@ -1369,6 +1373,17 @@ for a discovered successor); `sourceOutcome` lists the rebuild artifacts and gap
 The legacy `continuityTransferred` field is always `false`, not a transfer verdict. A complete binding
 does not prove a lineage write: `sideEffects.provenanceRecordWritten` reads back this handover's occupant
 tenure. If it is false, inspect the daemon log; do not repeat a handover whose seat is already bound.
+
+A `fresh` or `rebuild` successor's first message lists the seat's startup files by path (its role file first, then the
+other files a fresh start sends it) and asks it to read each. A `fork:<seat>` successor carries the seat's conversation
+instead and isn't pointed to them. To keep the conversation after a role or startup file changed, fork as usual, then
+send the seat the changed files by their paths, in a message (`rig send`) or a queue item (`rig queue create`). The
+seat keeps its address across the handover. Ask it to read the files, reconcile them with the work it's carrying and
+report any conflict before going on. If only the instructions changed, sending the files to the current occupant this
+way may make the handover unnecessary. A delivered message isn't proof the agent read it, so check its reply. Sending
+files isn't a relaunch either: settings the agent reads only when it starts aren't reloaded. `rig seat continue`
+doesn't cover this. It delivers startup context still pending in the same fresh or forked conversation, not changed
+files after a completed fork.
 
 Before the successor starts in the same pane, the previous occupant exits through its own shutdown where it has one:
 TERM to Claude Code itself (not to its pane's shell), `/exit` typed into Codex only while its input box is empty with

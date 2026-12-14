@@ -70,7 +70,11 @@ export interface TmuxShellCommandOptions {
  * Windows/psmux no POSIX quoting or `/dev/null` redirections to depend on.
  * When absent every method uses the legacy shell-string path unchanged.
  */
-export type ArgvExecFn = ((argv: string[], options?: { env?: Readonly<Record<string,string|undefined>> }) => Promise<string>) & {
+export type ArgvExecFn = ((argv: string[], options?: {
+  env?: Readonly<Record<string,string|undefined>>;
+  /** A shorter deadline for this one call; the command is ended at it, as at the usual one. */
+  timeoutMs?: number;
+}) => Promise<string>) & {
   supportsEnvironment?: true;
 };
 

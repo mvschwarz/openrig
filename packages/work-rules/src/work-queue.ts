@@ -7,7 +7,7 @@ import {
   blockerReleasesWaiters, decideAnswer, decideBlocker, decideBlockerClosed, decideClaim, decideCreate, reopenRefusal,
   type AnswerDecision, type ClaimPolicy, type WorkItem, type WorkRefusal,
 } from "./queue-decisions.js";
-import { isTerminalState, type QueueState } from "./queue-states.js";
+import { isBlockerLive, isTerminalState, type QueueState } from "./queue-states.js";
 import type { HumanQuestion } from "./human-questions.js";
 
 /** One change of an item's state, as both hosts record it. */
@@ -48,7 +48,8 @@ export interface WorkHost {
   sameRequest(existing: WorkItem, attempt: { source: string; destination: string }): boolean;
   claim: ClaimPolicy;
   isPerson(id: string): boolean;
-  /** The state a released item goes back to. Core: pending. The hub: the state it had before the block. */
+  /** The state a released item goes back to. Core: pending. The hub: the state it had before the block when that is
+   *  pending or in-progress, else in-progress. */
   releaseTo(item: WorkItem): QueueState;
 }
 
@@ -233,7 +234,7 @@ export class WorkQueue {
     const successors = this.store.successorsOf(closed.id);
     for (const waiting of this.store.waitingOn(closed.id)) {
       if (waiting.state !== "blocked") continue;
-      const outcome = decideBlockerClosed({ closed, waiting, successors });
+      const outcome = decideBlockerClosed({ closed, waiting, successors, isPerson: (id) => this.host.isPerson(id) });
       if (outcome.kind === "rebind") {
         // A waiter that changed since it was read isn't moved, and no move is recorded: the whole change rolls back.
         if (!this.store.patch(waiting.id, { blockedOn: outcome.to }, "blocked")) {
@@ -252,6 +253,11 @@ export class WorkQueue {
       const resumed = this.store.appendTransition({ itemId: waiting.id, at: this.host.now(), actor, from: "blocked", to,
         note: `auto-unparked: blocker ${closed.id} reached terminal state '${closed.state}'` });
       this.stage({ id: `unparked:${waiting.id}:${resumed}`, itemId: waiting.id, to: waiting.destination, reason: "unparked" }, out);
+      // A waiter released to a state that isn't live has closed, so its own waiters are released too, as Core releases an
+      // item's waiters whenever it reaches such a state. Neither Core nor the hub releases into one today (Core releases to
+      // pending; the hub to the open state before the block, else in-progress), but a host's releaseTo may. Each release
+      // clears the waiter's blocker, so this ends.
+      if (!isBlockerLive(to)) this.releaseWaiters(this.must(waiting.id), actor, out);
     }
   }
 }
