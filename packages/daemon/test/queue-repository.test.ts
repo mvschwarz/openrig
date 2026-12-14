@@ -324,6 +324,37 @@ describe("QueueRepository", () => {
     expect(repo.getById(onAbsent.qitemId)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-not-here" });
   });
 
+  // A caller's own id can be blank (spaces only): that row is a queue item like any other, so a park on it gets the same
+  // liveness check, and only a blank name no row answers to is the blank blocker with its own advice.
+  it("a row whose custom id is only spaces is a blocker like any other: a park on it closed is refused, live is kept and released by its close", async () => {
+    const blankId = "   ";
+    await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "blocker", qitemId: blankId });
+    expect(repo.getById(blankId)).toMatchObject({ qitemId: blankId, state: "pending" });
+    // Live: the park is kept, and the blocker's close releases it, as for any local item.
+    const onLive = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onLive.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: blankId });
+    expect(repo.getById(onLive.qitemId)).toMatchObject({ state: "blocked", blockedOn: blankId });
+    repo.claim({ qitemId: blankId, destinationSession: "bob@rig" });
+    repo.update({ qitemId: blankId, actorSession: "bob@rig", state: "done", closureReason: "no-follow-on" });
+    expect(repo.getById(onLive.qitemId)!.state, "released by its blocker's close").toBe("pending");
+    // Closed: a new park on it is refused, as on a closed qitem- or custom id; it would never be released.
+    const onClosed = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    let caught: unknown;
+    try {
+      repo.update({ qitemId: onClosed.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: blankId });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(QueueRepositoryError);
+    expect((caught as QueueRepositoryError).code).toBe("blocker_not_live");
+    expect((caught as QueueRepositoryError).meta).toMatchObject({ rejectedBlocker: blankId, blockerState: "done" });
+    expect(repo.getById(onClosed.qitemId)!.state, "the refused park writes nothing").toBe("pending");
+    // A blank name with no row is still the blank blocker: the park is kept (its advice is the route's).
+    const onUnmatched = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onUnmatched.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: "  " });
+    expect(repo.getById(onUnmatched.qitemId)).toMatchObject({ state: "blocked", blockedOn: "  " });
+  });
+
   // 0.5.1-53 Atom 1b(iii) — propagate-completion. blocked_on PROMISES "A waits until B completes";
   // that promise never fired (the desk sat on a done blocker for hours). When B reaches a terminal
   // state, the rows blocked ON it must auto-unpark — the semantic blocked_on always owed.
