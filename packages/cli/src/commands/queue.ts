@@ -2438,7 +2438,9 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // update did (a learned self-id routes queue verbs only; send reads the registry alone).
           const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
-          const hostRow = withHostTransitionsCommand(verified.row, writtenId, target);
+          // Whether a park on another host's item has a timed backstop comes with the write only; the stored row doesn't say.
+          const armed = (res.data as { backstopArmed?: unknown } | null)?.backstopArmed;
+          const hostRow = { ...withHostTransitionsCommand(verified.row, writtenId, target), ...(typeof armed === "boolean" ? { backstopArmed: armed } : {}) };
           const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...hostRow, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...hostRow, ...sentAs };
           await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           await printAfterReceipt(after.map((advisory) => advisory.message));

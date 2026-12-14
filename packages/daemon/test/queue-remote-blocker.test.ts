@@ -283,6 +283,44 @@ describe("a park on host:<host>/<id> (the reference and the park check)", () => 
     expect((await create()).body).toMatchObject({ error: "blocker_not_live", blockerState: "done", blockerHost: "far" });
   });
 
+  it("a same-id create retry naming a host: blocker that can't be reached gets the stored park back, with no unknown-state advisory about a blocker it doesn't wait on", async () => {
+    const local = await home.repo.create({ sourceSession: "orch@rig", destinationSession: "dev@rig", body: "here", nudge: false });
+    const qitemId = "qitem-20261214000000-retry002";
+    const create = (blockedOn: string) => post(home.app, "/api/queue/create", { qitemId, sourceSession: "orch@rig",
+      destinationSession: "worker@rig", body: "starts parked", blockedOn, nudge: false }, "orch@rig");
+    expect((await create(local.qitemId)).body).toMatchObject({ qitemId, state: "blocked", blockedOn: local.qitemId });
+    down.add("far.test");
+    const retry = await create("host:far/qitem-somewhere");
+    expect(retry.status).toBeLessThan(400);
+    expect(retry.body).toMatchObject({ qitemId, state: "blocked", blockedOn: local.qitemId, parkWarning: { code: "qitem_park_not_confirmed" } });
+    expect(advisory(retry.body, "remote_blocker_state_unknown")).toBeUndefined();
+  });
+
+  it("the park's own read is bounded at 3 s, inside a writer's 5 s: a host that never answers gives the park back with its state unknown", async () => {
+    // A fetch that honours its abort signal and never answers on its own.
+    const hangs = (async (_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+    })) as typeof fetch;
+    const slow = makeDaemon(hangs);
+    try {
+      const row = await slow.repo.create({ sourceSession: "orch@rig", destinationSession: "worker@rig", body: "waits on far", nudge: false });
+      slow.repo.claim({ qitemId: row.qitemId, destinationSession: "worker@rig" });
+      vi.useFakeTimers();
+      let reply: { status: number; body: Record<string, any> } | undefined;
+      const running = post(slow.app, `/api/queue/${row.qitemId}/update`, { state: "blocked", blockedOn: "host:far/qitem-slow", transitionNote: "parked" })
+        .then((r) => { reply = r; });
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(reply).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(reply).toMatchObject({ status: 200, body: { state: "blocked", blockedOn: "host:far/qitem-slow" } });
+      expect(advisory(reply!.body, "remote_blocker_state_unknown")).toMatchObject({ blockerHost: "far", failureClass: "unreachable" });
+      await running;
+    } finally {
+      await vi.advanceTimersByTimeAsync(5_000);
+      slow.db.close();
+    }
+  });
+
   it("a re-park with no blockedOn that restores a claimed row's host: blocker reads it: closed → blocker_not_live, nothing written", async () => {
     const upstream = await remoteItem();
     const id = await waiter();
@@ -466,6 +504,18 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     expect(wakeIntents(id)).toBe(0);
   });
 
+  it("more than 1000 rows waiting on a live item don't keep another row's closed blocker from being read", async () => {
+    const live = await remoteItem();
+    const onNear = await remoteItem(near);
+    for (let i = 0; i < 1000; i++) parkDirect(await waiter(), `host:far/${live}`);
+    const id = await waiter();
+    parkDirect(id, `host:near/${onNear}`);
+    closeRemote(onNear, near);
+    await pass();
+    expect(calls).toEqual(expect.arrayContaining([`http://near.test/api/queue/${onNear}`]));
+    expect(home.repo.getById(id)).toMatchObject({ state: "pending", blockedOn: null });
+  }, 120_000);
+
   it("60 refs, 3 rows sharing one ref → exactly 50 GETs, the shared ref read once", async () => {
     const shared = "host:far/qitem-a-shared";
     for (let i = 0; i < 3; i++) parkDirect(await waiter(), shared);
@@ -622,6 +672,43 @@ describe("idempotence: the waiting row is changed only while it still waits on t
     // The handoff leaves blocked_on in place: only the state fence keeps the pass from setting the row back to pending.
     expect(home.repo.getById(id, { waiting: false })).toMatchObject({ state: "handed-off", blockedOn: `host:far/${upstream}` });
     expect(transitionCount(id)).toBe(afterHandoff);
+    expect(wakeIntents(id)).toBe(0);
+  });
+});
+
+describe("an answer ends only the park that was in place when it was read", () => {
+  it("claimed and parked again on the same ref while the read was out → that later park stays; the next pass reads it for itself", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    closeRemote(upstream);
+    let afterRepark = 0;
+    beforeAnswer = () => {
+      home.repo.claim({ qitemId: id, destinationSession: "worker@rig" });
+      parkDirect(id, `host:far/${upstream}`);
+      afterRepark = transitionCount(id);
+    };
+    await pass();
+    expect(home.repo.getById(id, { waiting: false })).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(transitionCount(id)).toBe(afterRepark);
+    expect(wakeIntents(id)).toBe(0);
+    clock += INTERVAL * 1000;
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "pending", blockedOn: null });
+  });
+
+  it("a row held for a transfer to another host is left as it is when its blocker closes", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    closeRemote(upstream);
+    const unfenced = home.repo.transferFence.bind(home.repo);
+    vi.spyOn(home.repo, "transferFence").mockImplementation((qitemId: string) => qitemId === id
+      ? { fenced: true as const, destinationHostId: "near", archiveDigest: "d".repeat(64), reconciledAt: null } : unfenced(qitemId));
+    const before = transitionCount(id);
+    await pass();
+    expect(home.repo.getById(id, { waiting: false })).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(transitionCount(id)).toBe(before);
     expect(wakeIntents(id)).toBe(0);
   });
 });

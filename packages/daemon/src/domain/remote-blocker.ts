@@ -22,8 +22,9 @@ export const REMOTE_BLOCKER_MAX_BYTES = 1024 * 1024;
 export const REMOTE_BLOCKER_MAX_READS_PER_PASS = 50;
 /** A pass stops reading here, whatever is still in flight. */
 export const REMOTE_BLOCKER_PASS_DEADLINE_MS = 60_000;
-/** The waiting rows one pass looks at. */
-const REMOTE_BLOCKER_CANDIDATES = 1000;
+/** A park's own read of its blocker: inside the 5 s a CLI or MCP write waits for its reply, so a host that never answers
+ *  still gives the writer the park, with the item's state unknown. */
+export const REMOTE_BLOCKER_PARK_READ_TIMEOUT_MS = 3_000;
 /** The longest a host that couldn't be reached waits before it is read again. */
 const REMOTE_BLOCKER_MAX_BACKOFF_SECONDS = 3600;
 /** How the queue read's successor face starts its note when its own lookup failed (routes/queue.ts handoffSuccessorsMany). */
@@ -90,11 +91,11 @@ const text = (value: unknown): string | null => (typeof value === "string" ? val
 
 /** One read of `ref`'s item from its host. Never throws. */
 export async function readRemoteBlocker(deps: RemoteHostReads, ref: { hostId: string; qitemId: string },
-  opts: { signal?: AbortSignal } = {}): Promise<RemoteBlockerRead> {
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<RemoteBlockerRead> {
   const target = resolveRemoteBlockerHost(deps, ref);
   if (!target.ok) return { kind: "refused", code: target.code, message: target.message };
   const res = await remoteJsonRequest(target.host, `/api/queue/${encodeURIComponent(ref.qitemId)}`, {
-    method: "GET", timeoutMs: READ_THROUGH_TIMEOUT_MS, maxBytes: REMOTE_BLOCKER_MAX_BYTES, fetchImpl: deps.fetchImpl, signal: opts.signal,
+    method: "GET", timeoutMs: opts.timeoutMs ?? READ_THROUGH_TIMEOUT_MS, maxBytes: REMOTE_BLOCKER_MAX_BYTES, fetchImpl: deps.fetchImpl, signal: opts.signal,
   });
   if (!res.ok) {
     // Only the queue's own answers mean "no such item": its 404, and a hub alias that names several items (409).
@@ -164,13 +165,14 @@ export interface RemoteBlockerPassDeps extends RemoteHostReads {
 export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise<void> {
   const { repo } = deps;
   const now = deps.now ?? Date.now;
+  // Every waiting row, so the reads below, which take the items read longest ago first, reach each one in turn.
   const rows = repo.db.prepare(`SELECT qitem_id, blocked_on FROM queue_items
-    WHERE blocked_on >= 'host:' AND blocked_on < 'host;' AND state = 'blocked' LIMIT ${REMOTE_BLOCKER_CANDIDATES}`)
+    WHERE blocked_on >= 'host:' AND blocked_on < 'host;' AND state = 'blocked'`)
     .all() as Array<{ qitem_id: string; blocked_on: string }>;
   const waiting = new Map<string, string[]>();
   for (const row of rows) if (parseHostBlockerRef(row.blocked_on)) waiting.set(row.blocked_on, [...(waiting.get(row.blocked_on) ?? []), row.qitem_id]);
   const seen = repo.remoteBlockerObservations;
-  if (rows.length < REMOTE_BLOCKER_CANDIDATES) for (const ref of [...seen.keys()]) if (!waiting.has(ref)) seen.delete(ref);
+  for (const ref of [...seen.keys()]) if (!waiting.has(ref)) seen.delete(ref);
   if (waiting.size === 0) return;
   const interval = deps.intervalSeconds ?? resolveStuckSweepIntervalSeconds();
   const random = deps.random ?? Math.random;
@@ -191,6 +193,8 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
       const held = backoff.get(parsed.hostId);
       if (stopped.has(parsed.hostId) || (held && held.dueAt > now())) continue;
       reads++;
+      // The park each row is in as the read goes out: an answer ends that park only, never a later one on the same ref.
+      const parks = waiting.get(ref)!.map((qitemId) => ({ qitemId, parkTransitionId: repo.newestTransitionId(qitemId) }));
       const answered = await Promise.race([readRemoteBlocker(deps, parsed, { signal: controller.signal }), deadline]);
       // A handoff whose successors that host didn't give decides nothing: the wait keeps going, the item's state unknown.
       const read: RemoteBlockerRead = !answered
@@ -208,9 +212,9 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
       seen.set(ref, remoteBlockerObservation(seen.get(ref), read, at, new Date(backoff.get(parsed.hostId)?.dueAt ?? at + interval * 1000).toISOString()));
       if (read.kind === "found" && !isBlockerLive(read.item.state)) {
         const onward = onwardSuccessor(deps, read.item);
-        for (const qitemId of waiting.get(ref)!) {
+        for (const { qitemId, parkTransitionId } of parks) {
           try {
-            repo.applyRemoteBlockerOutcome({ qitemId, expectBlockedOn: ref, remote: read.item, onward });
+            repo.applyRemoteBlockerOutcome({ qitemId, expectBlockedOn: ref, parkTransitionId, remote: read.item, onward });
           } catch (err) {
             console.error(`[remote-blocker] ${qitemId} waiting on ${ref}: ${err instanceof Error ? err.message : String(err)}`);
           }

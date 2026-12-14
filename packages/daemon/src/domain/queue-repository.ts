@@ -6798,9 +6798,11 @@ export class QueueRepository {
    * live successor the handoff made on that host when someone else holds it, else released. A handoff to another host
    * names its successor there (`onward`): one on this daemon is checked here as a local successor would be; one on another
    * registered host is waited on in turn, and read by the next check. Written only while the row still waits on the ref
-   * that was read, in one transaction, so a second application, a claim, a resolve or a new park in between writes nothing.
+   * that was read, in the park it was in when the read went out (`parkTransitionId`, its newest transition then), and isn't
+   * held for a transfer to another host, in one transaction: a second application, a claim, a resolve, a new park in
+   * between (on the same ref too) or a transfer writes nothing.
    */
-  applyRemoteBlockerOutcome(input: { qitemId: string; expectBlockedOn: string; remote: RemoteBlockerItem;
+  applyRemoteBlockerOutcome(input: { qitemId: string; expectBlockedOn: string; parkTransitionId: number; remote: RemoteBlockerItem;
     onward?: { localId: string } | { ref: string } | null; actorSession?: string }): { applied: boolean } {
     const ref = parseHostBlockerRef(input.expectBlockedOn);
     // A handoff decides nothing without the rows it made on that host (the read gives them, or null when that host didn't).
@@ -6808,7 +6810,8 @@ export class QueueRepository {
     const events: PersistedEvent[] = [];
     const applied = this.db.transaction(() => {
       const row = this.getById(input.qitemId, { waiting: false });
-      if (!row || row.state !== "blocked" || row.blockedOn !== input.expectBlockedOn) return false;
+      if (!row || row.state !== "blocked" || row.blockedOn !== input.expectBlockedOn
+        || this.newestTransitionId(row.qitemId) !== input.parkTransitionId || this.transferFence(row.qitemId)) return false;
       // A session on another host is another seat: that host's sessions are named with it (`<session>@<host>`, as a
       // cross-host handoff target is), so none of them is ever the waiting row's owner here.
       const work = (item: { qitemId: string; state: string; destinationSession: string; handedOffTo?: string | null }, host?: string): WorkItem => ({

@@ -322,6 +322,20 @@ describe("queue write receipt (output.compact)", () => {
       expect((json.receipt as Row).omitted).not.toContain("backstopArmed");
     });
 
+    it("an update that parks on another host's item keeps the write's backstopArmed, which the stored row doesn't carry", async () => {
+      const ref = "host:far/qitem-20261010170000-ffff";
+      const parkedRow = row({ state: "blocked", blockedOn: ref }, { blocker: { ref, owner: null, state: null },
+        nextBackstop: { owner: "worker@r", mechanism: "watchdog:job-1", intervalSeconds: 900, dueAt: "2026-10-10T18:15:00.000Z" } });
+      const routes = () => ({
+        "POST /api/queue/qitem-20261010180000-aaaa/update": { status: 200, data: { ...parkedRow, backstopArmed: true } },
+        "GET /api/queue/qitem-20261010180000-aaaa": { status: 200, data: parkedRow },
+      });
+      const argv = ["update", "qitem-20261010180000-aaaa", "--state", "blocked", "--blocked-on", ref, "--wake-after", "15m"];
+      expect(await run(argv, routes())).toContain("owner worker@r · armed");
+      logs = [];
+      expect((JSON.parse(await run([...argv, "--json"], routes())) as Row).backstopArmed).toBe(true);
+    });
+
     it("a park with no backstopArmed in the response prints the backstop line as before", async () => {
       const v = VERBS.find((x) => x.verb === "block")!;
       const plain = await run(v.argv, { [v.route]: { status: v.status, data: v.data } });

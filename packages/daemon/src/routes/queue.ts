@@ -64,7 +64,7 @@ import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
 import type { HumanQuestion } from "@openrig/work-rules/human-questions";
 import { hostBlockerFormHint, parseHostBlockerRef } from "@openrig/work-rules/queue-blocker";
 import { isBlockerLive } from "@openrig/work-rules/queue-states";
-import { readRemoteBlocker, remoteBlockerObservation, type RemoteHostReads } from "../domain/remote-blocker.js";
+import { readRemoteBlocker, remoteBlockerObservation, REMOTE_BLOCKER_PARK_READ_TIMEOUT_MS, type RemoteHostReads } from "../domain/remote-blocker.js";
 import { sharedChannelFor } from "../domain/gateway/participants.js";
 import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
 import { listCommitTransitions } from "../domain/queue-commit-transitions.js";
@@ -426,7 +426,7 @@ export function queueRoutes(): Hono {
       fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
     };
   }
-  type RemoteBlockerUnknown = { blockerHost: string; failureClass: string; detail: string };
+  type RemoteBlockerUnknown = { blockedOn: string; blockerHost: string; failureClass: string; detail: string };
   /** A park on another host's item (`host:<host>/<id>`) reads that item from its host before the park is written, as a
    *  local blocker is looked up: a host this daemon can't read items from, an item that host doesn't have, or one that has
    *  closed is refused. A host that gives no answer about it doesn't stop the park: its state is unknown, and this daemon
@@ -436,7 +436,7 @@ export function queueRoutes(): Hono {
     const ref = parseHostBlockerRef(blockedOn);
     if (!ref) return null;
     const repo = getRepo(c);
-    const read = await readRemoteBlocker(remoteHostReadsOf(c), ref);
+    const read = await readRemoteBlocker(remoteHostReadsOf(c), ref, { timeoutMs: REMOTE_BLOCKER_PARK_READ_TIMEOUT_MS });
     const refuse = (code: string, message: string, meta: Record<string, unknown> = {}) =>
       ({ refusal: errorResponse(c, new QueueRepositoryError(code, message, { rejectedBlocker: blockedOn, blockerHost: ref.hostId, ...meta })) });
     if (read.kind === "refused") return refuse(read.code, read.message);
@@ -454,12 +454,13 @@ export function queueRoutes(): Hono {
     const key = String(blockedOn);
     repo.remoteBlockerObservations.set(key, remoteBlockerObservation(repo.remoteBlockerObservations.get(key), read, now,
       new Date(now + resolveStuckSweepIntervalSeconds() * 1000).toISOString()));
-    return read.kind === "unknown" ? { unknown: { blockerHost: ref.hostId, failureClass: read.failureClass, detail: read.detail } } : null;
+    return read.kind === "unknown" ? { unknown: { blockedOn: key, blockerHost: ref.hostId, failureClass: read.failureClass, detail: read.detail } } : null;
   }
   /** The park on another host's item stands, but that item's state couldn't be read: the reply says so, when it is checked
-   *  again, and whether a timed wake is armed meanwhile. */
+   *  again, and whether a timed wake is armed meanwhile. Only about the blocker the row waits on (a same-id create retry
+   *  returns the stored row, whatever blocker the retry named). */
   function remoteBlockerUnknownAdvisory(repo: QueueRepository, item: QueueItem, check: Awaited<ReturnType<typeof remoteBlockerParkCheck>>) {
-    if (!check || !("unknown" in check) || item.state !== "blocked") return null;
+    if (!check || !("unknown" in check) || item.state !== "blocked" || item.blockedOn !== check.unknown.blockedOn) return null;
     const { blockerHost, failureClass, detail } = check.unknown;
     return {
       code: "remote_blocker_state_unknown",
