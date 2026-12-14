@@ -52,6 +52,8 @@ describe("agent network increment A: OAuth-connected assistants work with each o
   let grants: Map<string, Record<string, string[]> | "revoked">;
   /** The keys whose active answer carries the grant service's fair-use throttle on new work. */
   let throttled: Set<string>;
+  /** Further keys and the whole answer the service gives each (the network-member cases). */
+  let answers: Map<string, Record<string, unknown>>;
   const closers: Array<() => Promise<void>> = [];
   const saved = { home: process.env.OPENRIG_HOME, session: process.env.OPENRIG_SESSION_NAME };
 
@@ -68,13 +70,14 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     setSelfHostId(INSTANCE);
     grants = new Map([[A.key, NETWORK], [B.key, NETWORK]]);
     throttled = new Set();
+    answers = new Map();
     service = http.createServer((req, res) => {
       req.resume();
       req.on("end", () => {
         const key = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
         const who = key === A.key ? A : key === B.key ? B : null;
         const objects = who ? grants.get(who.key) : undefined;
-        const body = !who || !objects ? { schema: SCHEMA, status: "unknown" }
+        const body = answers.has(key) ? answers.get(key)! : !who || !objects ? { schema: SCHEMA, status: "unknown" }
           : objects === "revoked" ? { schema: SCHEMA, status: "revoked" }
           : { ...active(who, objects), ...(throttled.has(who.key) ? { throttle: { new_work: true, retry_after_seconds: 20 } } : {}) };
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
@@ -100,6 +103,7 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     const rig = setup.rigRepo.listRigs?.().find((r: { name: string }) => r.name === rigName) ?? setup.rigRepo.createRig(rigName);
     const node = setup.rigRepo.addNode(rig.id, `pod.${member}`, { role: "worker" });
     setup.sessionRegistry.registerSession(node.id, `${member}@${rigName}`);
+    return node.id as string;
   }
 
   async function listen() {
@@ -487,5 +491,118 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect(await a("rig_queue_create", { destination: B.seat, body: "v1 can't" })).toMatchObject(refused);
     const fromB = (await repo.create({ sourceSession: B.seat, destinationSession: A.seat, body: "from another caller", nudge: false } as never)).qitemId;
     expect(await a("rig_queue_show", { qitemId: fromB })).toMatchObject(refused);
+  });
+
+  // Same-room access: an answer with connection "member" acts as the caller's own bound seat on this instance, and its
+  // room is this instance's seats bound to its network. Absent, "conversation" and unknown values keep the profile above.
+  const M = { key: `${"8977f2dc0000aaaa3333dddd"}.cus_VVMAexample01.${"ef".repeat(24)}`, grant: "8977f2dc0000aaaa3333dddd", seat: "" };
+  const ALPHA = "n-netalpha01";
+  const BETA = "n-netbeta02";
+  const refusedHere = { isError: true, structured: { code: "out_of_scope" } };
+  const memberAnswer = (hubSeat: string, rigs: string[], extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    ...active({ ...M, seat: hubSeat }, { ...NETWORK, question: ["read", "answer"] }),
+    environment: { id: rigs[0], core_instance: INSTANCE, studio: "", lead: "" }, rigs, connection: "member", ...extra,
+  });
+  let bindingIds = 0;
+  const bind = (nodeId: string, localSession: string, hubSeat: string, state = "active") => {
+    const at = "2026-12-14T00:00:00.000Z";
+    db.prepare("INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(`netb-room${++bindingIds}`, nodeId, localSession, "https://hub.example", hubSeat, state, at, at);
+  };
+  /** One Core in two networks: team-a's helper and team-b's scout are bound to alpha, team-b's other to beta. team-a's
+   *  lead and worker share helper's rig and aren't in alpha's room: lead was never bound, and worker's binding ended. */
+  const twoNetworks = () => {
+    bind(seat(RIG, "helper"), `helper@${RIG}`, `sam-helper@${ALPHA}`);
+    bind(seat("team-b", "scout"), "scout@team-b", `scout@${ALPHA}`);
+    bind(seat("team-b", "other"), "other@team-b", `other@${BETA}`);
+    bind(seat(RIG, "worker"), `worker@${RIG}`, `worker@${ALPHA}`, "disconnected");
+  };
+  /** The server's answer to an MCP initialize with this key, before any tool runs. */
+  const initialize = async (url: string, key: string) => {
+    const res = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "network-test", version: "1.0.0" } } }) });
+    return { status: res.status, body: await res.json().catch(() => null) as Record<string, unknown> | null };
+  };
+
+  it("a member acts as its own bound seat and reaches its room's seats on any rig, never an unbound sibling or another network's seat", async () => {
+    twoNetworks();
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const toScout = createdId(await m("rig_queue_create", { destination: "scout@team-b", body: "for the room's scout" }));
+    expect(row(toScout)).toMatchObject({ sourceSession: `helper@${RIG}`, destinationSession: "scout@team-b" });
+    for (const destination of [LEAD, `worker@${RIG}`, "other@team-b"]) {
+      expect(await m("rig_queue_create", { destination, body: "outside the room" })).toMatchObject(refusedHere);
+    }
+    expect(await m("rig_team", { rigId: RIG })).toMatchObject(refusedHere);
+  });
+
+  it("a member reads any item a room seat sends or is sent, and changes those addressed to a room seat; nothing outside the room", async () => {
+    twoNetworks();
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const make = async (sourceSession: string, destinationSession: string, body: string) =>
+      (await repo.create({ sourceSession, destinationSession, body, nudge: false } as never)).qitemId;
+    const toRoom = await make(LEAD, "scout@team-b", "to a room seat");
+    const fromRoom = await make("scout@team-b", LEAD, "from a room seat");
+    const outside = await make(LEAD, `worker@${RIG}`, "team-internal, outside the room");
+    const otherNetwork = await make("other@team-b", LEAD, "from another network's seat");
+    for (const qitemId of [toRoom, fromRoom]) expect((await m("rig_queue_show", { qitemId })).isError).toBe(false);
+    for (const qitemId of [outside, otherNetwork]) expect(await m("rig_queue_show", { qitemId })).toMatchObject(refusedHere);
+    // A teammate's item is the room's to work on; one a room seat sent out of the room isn't.
+    expect((await m("rig_queue_update", { qitemId: toRoom, state: "done", closureReason: "no-follow-on" })).isError).toBe(false);
+    expect(row(toRoom).state).toBe("done");
+    expect(await m("rig_queue_update", { qitemId: fromRoom, state: "done", closureReason: "no-follow-on" })).toMatchObject(refusedHere);
+    expect(row(fromRoom).state).toBe("pending");
+    const listed = await m("rig_queue_list", { destination: "scout@team-b", all: true });
+    expect(JSON.stringify(listed.structured)).toContain(toRoom);
+    expect(await m("rig_queue_list", { destination: LEAD })).toMatchObject(refusedHere);
+  });
+
+  it("two networks on one Core: a member of one reaches neither the other's seats nor its items", async () => {
+    twoNetworks();
+    answers.set(M.key, memberAnswer(`other@${BETA}`, [BETA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const alphaItem = (await repo.create({ sourceSession: `helper@${RIG}`, destinationSession: "scout@team-b", body: "alpha's work", nudge: false } as never)).qitemId;
+    for (const destination of ["scout@team-b", `helper@${RIG}`]) {
+      expect(await m("rig_queue_create", { destination, body: "into alpha" })).toMatchObject(refusedHere);
+    }
+    expect(await m("rig_queue_show", { qitemId: alphaItem })).toMatchObject(refusedHere);
+    const own = createdId(await m("rig_queue_create", { destination: "other@team-b", body: "beta's own seat" }));
+    expect(row(own).sourceSession).toBe("other@team-b");
+  });
+
+  it("an absent, conversation or unknown connection gains no membership, and a member with no active binding here has no seat", async () => {
+    twoNetworks();
+    const served = await listen();
+    for (const connection of [undefined, "conversation", "Member", "owner"]) {
+      const answer = memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]);
+      if (connection === undefined) delete answer.connection; else answer.connection = connection;
+      answers.set(M.key, answer);
+      // The external profile takes the hub address for a seat of this instance, and there is none.
+      expect(await initialize(served.url, M.key)).toMatchObject({ status: 503, body: { error: "seat_unavailable" } });
+    }
+    for (const hubSeat of [`ghost@${ALPHA}`, `worker@${ALPHA}`]) {
+      answers.set(M.key, memberAnswer(hubSeat, [ALPHA]));
+      expect(await initialize(served.url, M.key)).toMatchObject({ status: 503, body: { error: "seat_unavailable" } });
+    }
+  });
+
+  it("a member is offered the work tools, its person's question tools only with a person, and only reads while the service narrows it to reads", async () => {
+    twoNetworks();
+    const served = await listen();
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const plain = await (await connect(served.url, M)).tools();
+    expect(plain).toEqual(expect.arrayContaining(["rig_queue_create", "rig_queue_show", "rig_queue_list", "rig_queue_claim", "rig_queue_update", "rig_send", "rig_whoami"]));
+    expect(plain).not.toContain("rig_question_list");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA], { person: { entity_id: "sam" } }));
+    expect(await (await connect(served.url, M)).tools()).toEqual(expect.arrayContaining(["rig_question_list", "rig_question_answer"]));
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA], { objects: { queue: ["show", "list"], team: ["list"], question: ["read"] } }));
+    const reads = await (await connect(served.url, M)).tools();
+    expect(reads).toEqual(expect.arrayContaining(["rig_queue_show", "rig_queue_list"]));
+    expect(reads).not.toContain("rig_queue_create");
+    expect(reads).not.toContain("rig_queue_update");
   });
 });

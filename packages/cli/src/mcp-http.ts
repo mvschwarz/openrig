@@ -309,9 +309,13 @@ function fairUseThrottle(value: unknown): number | undefined | "unusable" {
   return Math.min(600, Math.max(1, Math.ceil(seconds)));
 }
 
+/** A member grant (`connection: "member"`) before its room is read from this daemon: the participant's hub address
+ *  (`seat`), the networks it's a member of (`rigs`, each the network's rig name in the hub), and the member's person. */
+type MemberGrant = { hubSeat: string; networks: readonly string[]; person?: string };
+
 /** One request's caller from the grant service's answer for its key. A refusal never falls back to the token file or
  *  the env's seat. */
-async function grantServiceCaller(service: GrantServiceOptions, url: URL, key: string, instance: string): Promise<{ seat: string; seats?: string[]; access: McpAccess; principal: McpPrincipal } | Refusal> {
+async function grantServiceCaller(service: GrantServiceOptions, url: URL, key: string, instance: string): Promise<{ seat: string; seats?: string[]; access: McpAccess; principal: McpPrincipal; member?: MemberGrant } | Refusal> {
   let res: Response;
   try {
     res = await fetch(url, {
@@ -367,6 +371,17 @@ async function grantServiceCaller(service: GrantServiceOptions, url: URL, key: s
   if (seatList !== undefined && seatList !== null && further.length === 0 && !(Array.isArray(seatList) && seatList.every((s) => s === seat))) {
     console.error(`rig mcp serve --http: grant ${grant.id} names unusable seats, so this connection acts as its one seat`);
   }
+  // The same-room discriminator: exactly "member" puts the caller inside its network's room on this instance, as one of
+  // the room's seats. Absent, "conversation", or any other value keeps the external profile below, so it never widens
+  // access. For a member, `objects` isn't its tool list; only the service's narrowing to reads (no queue create, as for
+  // an account that isn't working) carries over.
+  if (body.connection === "member") {
+    const reads = !(objects.queue ?? []).includes("create");
+    return { seat, member: { hubSeat: seat, networks: rigs, ...(personId ? { person: personId } : {}) },
+      access: { principal: principal.id, owner: false, rigs: [], roots: [], workspace: false, ...(reads ? { readOnly: true } : {}),
+        ...(typeof throttle === "number" ? { newWorkRetryAfterMs: throttle * 1_000 } : {}) },
+      principal: { source: "grant-service", id: principal.id, grant: grant.id, ...version } };
+  }
   return { seat, ...(further.length > 0 ? { seats: further } : {}), access: { principal: principal.id, owner: false, rigs, roots, workspace: false,
       external: { objects, grant: { id: grant.id, ...version }, ...(personId ? { person: personId } : {}),
         ...(typeof throttle === "number" ? { throttle: { retryAfterSeconds: throttle } } : {}) } },
@@ -399,6 +414,56 @@ async function nodeSeat(client: DaemonClient, seat: string): Promise<"found" | "
     if (canonicalSeat(logicalId, rigName) === seat) matches += 1;
   }
   return matches === 1 ? "found" : matches === 0 ? "absent" : unavailable(`${matches} nodes are named ${seat}`);
+}
+
+/** A member grant's room on this instance, read from the daemon's network bindings: the seats with an active binding to
+ *  a participant of one of the grant's networks (a participant's hub address is `member@<network>`), and the caller's own
+ *  seat, the one bound to the grant's hub address. A binding follows its node, so each seat is that node's current
+ *  session, from whoami; a bound node with no session isn't in the room until it has one. Another network's bindings,
+ *  and seats that only share a rig or a host with a bound seat, are never in it. */
+async function memberRoom(daemonUrl: string, member: MemberGrant, signal?: AbortSignal): Promise<{ seat: string; seats: string[] } | Refusal> {
+  const base = daemonUrl.replace(/\/+$/, "");
+  const get = (path: string) => fetch(`${base}${path}`, { signal: signal ?? AbortSignal.timeout(5_000) });
+  let listed: unknown;
+  try {
+    const res = await get("/api/network/bindings");
+    if (!res.ok) return unavailable(`the network bindings answered HTTP ${res.status}`);
+    listed = ((await res.json()) as { bindings?: unknown }).bindings;
+  } catch (err) {
+    return unavailable(`the network bindings couldn't be read: ${(err as Error).message}`);
+  }
+  if (!Array.isArray(listed)) return unavailable("the network bindings answered without a list");
+  const bound = listed.filter((binding): binding is { nodeId: string; hubSeat: string } => {
+    const { state, hubSeat, nodeId } = (binding ?? {}) as Record<string, unknown>;
+    return state === "active" && typeof nodeId === "string" && typeof hubSeat === "string"
+      && member.networks.includes(hubSeat.slice(hubSeat.lastIndexOf("@") + 1));
+  });
+  const own = bound.find((binding) => binding.hubSeat === member.hubSeat);
+  const notHere = { status: 503, error: "seat_unavailable", message: "This connection's seat isn't connected on this instance.",
+    log: `The member grant named ${member.hubSeat}, which no active network binding here has a session for` };
+  if (!own) return notHere;
+  const sessionOf = async (nodeId: string): Promise<string | null | Refusal> => {
+    try {
+      const res = await get(`/api/whoami?${new URLSearchParams({ nodeId, compact: "1" }).toString()}`);
+      if (res.status === 404) return null;
+      if (!res.ok) return unavailable(`the seat of node ${nodeId} answered HTTP ${res.status}`);
+      const name = ((await res.json()) as { identity?: { sessionName?: unknown } }).identity?.sessionName;
+      return typeof name === "string" && name !== "" ? name : null;
+    } catch (err) {
+      return unavailable(`the seat of node ${nodeId} couldn't be read: ${(err as Error).message}`);
+    }
+  };
+  const seat = await sessionOf(own.nodeId);
+  if (seat === null) return notHere;
+  if (typeof seat !== "string") return seat;
+  // Another room seat that can't be read now is left out of this request's room, never put in on a guess.
+  const seats = new Set([seat]);
+  for (const nodeId of new Set(bound.map((binding) => binding.nodeId))) {
+    if (nodeId === own.nodeId) continue;
+    const other = await sessionOf(nodeId);
+    if (typeof other === "string") seats.add(other);
+  }
+  return { seat, seats: [...seats] };
 }
 
 /** Provider-owned removal, separate from ordinary MCP work grants. Core treats every reference/token as opaque. */
@@ -554,7 +619,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     // Never a default seat: a request reaches the handler only with its caller decided.
     if (!caller) throw new Error("a request reached the MCP handler without its caller");
     // A grant that names its person gets a client acting as them, which records only their answers to the team.
-    const person = caller.access?.external ? caller.access.external.person : caller.access?.person;
+    const person = caller.access?.external ? caller.access.external.person : caller.access?.room ? caller.access.room.person : caller.access?.person;
     const client = makeClient(opts.daemonUrl, caller.seat, caller.principal, evidenceRoots(caller.access));
     const proofSeat = caller.credential && caller.access?.external ? caller.seat : undefined;
     return createMcpServer(client, { seat: caller.seat, access: caller.access, principalSource: caller.principal?.source,
@@ -606,7 +671,14 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     const self = await instanceId();
     if (!self) return unavailable("this daemon reports no self id, so a grant key can't be checked against this instance");
     const caller = await grantServiceCaller(service!, serviceUrl!, key, self);
-    return "seat" in caller ? checkedSeat(caller) : caller;
+    if (!("seat" in caller)) return caller;
+    if (!caller.member) return checkedSeat(caller);
+    // A member acts as its own bound seat here, inside its room: the seat check is the binding's.
+    const room = await memberRoom(opts.daemonUrl, caller.member);
+    if ("status" in room) return room;
+    return { seat: room.seat, principal: caller.principal, access: { ...caller.access,
+      room: { seats: room.seats, hubSeat: caller.member.hubSeat, networks: caller.member.networks,
+        ...(caller.member.person ? { person: caller.member.person } : {}) } } };
   };
 
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {

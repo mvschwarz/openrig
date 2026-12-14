@@ -498,6 +498,28 @@ id or version. Revoking the grant stops both tools on its next request.
 - **What it never does:** answer another person's question, reach a team-internal row, or record a decision of its own. A
   delegated decision (`rig_queue_decide`) isn't offered to a grant-service caller.
 
+### A member of the network
+
+A grant answered with `connection: "member"` is a member of a network this instance's seats are bound to (with
+`rig network connect`), not an outside assistant. Its `seat` is the participant's address in the network's hub
+(`member@<network>`), and `rigs` names the networks it belongs to.
+
+- **Its seat is its own bound seat here:** the seat with an active network binding to that hub address. Without one (no
+  binding, or one that was disconnected or revoked), the request is refused with `seat_unavailable`.
+- **Its room** is every seat on this instance with an active binding to one of its networks. A seat that only shares a rig
+  or a machine with a bound seat isn't in it, and neither is another network's seat.
+- **What it reaches:**
+  - Inside the room, it has a teammate's reach: it hands work to any room seat or a person, reads any item a room seat
+    sends or is sent, and changes any item addressed to a room seat. The daemon's claim still lets only the item's own
+    seat claim it.
+  - Rig-wide tools (a rig's roster, its chatroom, its nodes) and shared roots aren't open to it, because a rig can hold
+    seats outside the room.
+- **The tools it's offered** are the work tools, not the grant's object/action pairs. When the service narrows the grant
+  to reads (no `queue`/`create`), only the reading tools are offered. The question tools come with the grant's person, who
+  is the member's own person, used for routing and attribution.
+- **Any other value of `connection`, or none,** keeps the outside-assistant behaviour above. A missing or unknown value
+  never makes a caller a member.
+
 ## Limits today
 
 - **Webhook triggers only:** OpenRig rings a webhook. Email and other triggers aren't supported yet. A member without a trigger

@@ -560,6 +560,7 @@ function withoutDaemonLinkedRows<T>(row: T): T {
  *  the items they own (to change), and its shared roots. A person (<entityId>@external) is never in a non-owner's scope. */
 function scopeFor(access: McpAccess, seatOf: () => string | undefined): Scope {
   if (access.external) return externalScope(access, seatOf);
+  if (access.room) return roomScope(access.room);
   const rigs = new Set(access.rigs);
   const session = (value: unknown): boolean => {
     if (typeof value !== "string" || !value) return false;
@@ -584,6 +585,31 @@ function scopeFor(access: McpAccess, seatOf: () => string | undefined): Scope {
     successor: session,
     artifact: item,
     paths: true,
+    ownListsOnly: false,
+  };
+}
+
+/** A network member's room: this instance's seats bound to the member's network, the caller's own among them. Inside it
+ *  the member has a teammate's reach, the same for every member: any room seat, and any item a room seat sends or is sent
+ *  (a person's ask to or from one included); it may change any item addressed to a room seat (the daemon's claim still
+ *  keeps one executor), and send to a room seat or a person. A seat that only shares a rig or a host with a room seat,
+ *  and another network's seats, are outside: no rig-wide tool (roster, chatroom, nodes) and no shared root opens to it. */
+function roomScope(room: NonNullable<McpAccess["room"]>): Scope {
+  const seats = new Set(room.seats);
+  const inRoom = (value: unknown): boolean => typeof value === "string" && seats.has(value);
+  const person = (value: unknown): boolean => typeof value === "string" && /^[^@]+@external$/.test(value);
+  const field = (row: unknown, name: "sourceSession" | "destinationSession"): unknown => ((row ?? {}) as Record<string, unknown>)[name];
+  const item = (row: unknown): boolean => inRoom(field(row, "sourceSession")) || inRoom(field(row, "destinationSession"));
+  return {
+    session: inRoom,
+    item,
+    owner: (row) => inRoom(field(row, "destinationSession")),
+    rig: () => false,
+    root: () => false,
+    destination: (value) => inRoom(value) || person(value),
+    successor: (value) => inRoom(value) || person(value),
+    artifact: item,
+    paths: false,
     ownListsOnly: false,
   };
 }
@@ -810,6 +836,11 @@ export type McpAccess = {
     /** Exact peer membership, when supplied; otherwise retain the existing rig-scoped behavior. */
     peerSeats?: readonly string[];
     throttle?: { retryAfterSeconds: number } };
+  /** A member of a network this instance's seats are bound to (openrig.grant/v1 `connection: "member"`), acting as its own
+   *  bound seat: `seats`, the room, are this instance's seats bound to that network (the caller's among them), and
+   *  `person`, when the grant service names one, is the member's own person, for routing and attribution only. Never
+   *  beside `external`. See roomScope. */
+  room?: { seats: readonly string[]; hubSeat: string; networks: readonly string[]; person?: string };
 };
 
 /** The tool each external object/action pair offers. A pair not listed here offers nothing. */
@@ -827,9 +858,10 @@ export function toolForGrantOperation(object: string, action: string): string | 
   return actions && Object.hasOwn(actions, action) ? actions[action] : undefined;
 }
 
-/** The person a caller's grant names: an external grant's, or a token-file grant's own binding. */
+/** The person a caller's grant names: an external grant's, a network member's own person, or a token-file grant's own
+ *  binding. */
 const personOf = (access: McpAccess | undefined): string | undefined =>
-  access?.external ? access.external.person : access?.person;
+  access?.external ? access.external.person : access?.room ? access.room.person : access?.person;
 
 /** A person tool (access class `person`) acts for the person an external grant names, so a grant without a person isn't
  *  offered it, whatever its objects say. The caller's seat is never taken for a person. */
@@ -1033,7 +1065,7 @@ function offeredTools(access: McpAccess | undefined): (tool: string) => boolean 
     if (access?.readOnly && operation?.effect !== "read") return false;
     if (external) return external.has(tool);
     if (operation?.access === "grant") return false;
-    if (operation?.access === "person") return Boolean(access?.person);
+    if (operation?.access === "person") return Boolean(personOf(access));
     if (!access || access.owner) return true;
     return operation?.access === "work" || (operation?.access === "workspace" && access.workspace);
   };
@@ -2556,7 +2588,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           if (destination && !owned && !scope.session(destination)) return outOfScope(`Destination ${destination}`);
           if (source && !scope.session(source)) return outOfScope(`Source ${source}`);
           const defaultRig = sessionName?.split("@")[1];
-          if (!owned && !mine && !destination && !source && !handedOffFrom && !scope.rig(defaultRig)) return outOfScope(`Rig ${defaultRig ?? "(none)"}`);
+          // A network member's default list is its own rig's items, narrowed below to the room's.
+          if (!owned && !mine && !destination && !source && !handedOffFrom && !scope.rig(defaultRig) && !access?.room) return outOfScope(`Rig ${defaultRig ?? "(none)"}`);
         }
         if (owned) params.set("destinationSession", sessionName!);
         else if (mine) params.set("as", sessionName!);
@@ -3232,7 +3265,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         }
         // The route the answer came by, recorded beside it: never the person, and never the caller's own judgment.
         const grant = access?.external?.grant;
-        const route = { route: access?.external ? "external-assistant" : "file-grant", assistantSeat: seatOf(), principal: access?.principal, ...(grant ? { grant: grant.id, grantVersion: grant.version } : {}), person: personAddress };
+        const route = { route: access?.external ? "external-assistant" : access?.room ? "network-member" : "file-grant", assistantSeat: seatOf(), principal: access?.principal, ...(grant ? { grant: grant.id, grantVersion: grant.version } : {}), person: personAddress };
         // One operation per submission, one id per step: a retry of the same answer to the same revision is recognised by
         // these ids, never by equal answers.
         const operation = `assistant:${createHash("sha256").update(JSON.stringify([grant?.id ?? access?.principal, qitemId, revision, choices ?? null, words ?? null])).digest("hex").slice(0, 24)}`;
