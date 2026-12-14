@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
-import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlEntranceProblem, openRigUrlHeaders, openRigUrlRefusalProblem } from "./client.js";
+import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders, openRigUrlRefusalProblem } from "./client.js";
 import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
 import { readHostHeaders, redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { blockedConnectionGuidance, daemonMayAnswer, isBlockedConnectionCode } from "./daemon-reachability.js";
@@ -1862,8 +1862,13 @@ export async function getDaemonStatus(
       if (probeHeaders && res.status !== undefined && res.status >= 300 && res.status < 400) {
         return { state: "unverified", ...endpoint, entranceRedirect: res.status };
       }
-      // A 401 there likewise: the daemon doesn't refuse /healthz itself, so the daemon behind it wasn't checked. Unverified, never down.
-      const refused = probeHeaders && res.status !== undefined ? openRigUrlRefusalProblem(probeHeaders, res.status, { frontDoor: res.frontDoor }) : undefined;
+      // A 401, or the door's distinctive 403 body, leaves the daemon behind it unchecked. The health probe already
+      // consumed its finite body inside its deadline; a failed JSON read keeps the original HTTP status meaning.
+      let refusalBody: string | undefined;
+      if (probeHeaders && Object.keys(probeHeaders).length > 0 && res.status === 403) {
+        try { refusalBody = JSON.stringify(await res.json?.()); } catch { /* Not an identifiable door response. */ }
+      }
+      const refused = probeHeaders && res.status !== undefined ? openRigUrlRefusalProblem(probeHeaders, res.status, { frontDoor: res.frontDoor, body: refusalBody }) : undefined;
       if (refused) return { state: "unverified", ...endpoint, entranceRefusal: refused };
       const ev = await readHealthEvidence(res);
       const url = new URL(openrigUrl);
@@ -1875,6 +1880,7 @@ export async function getDaemonStatus(
         healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop,
         ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}),
         ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
+        ...(recorded && recorded.port === probedPort && ev.pid === recorded.pid ? { pid: recorded.pid } : {}),
         ...(recorded && recorded.port === probedPort ? describedBearerChecks(recorded, ev.pid) : {}),
       };
     } catch (err) {
@@ -2302,7 +2308,7 @@ export async function waitForKernelReady(
         ...(Object.keys(door).length > 0 ? { headers: door } : {}), ...(redirect ? { redirect } : {}),
       });
       // The entrance redirected or refused (an expired pass, say): no poll will get past it, so say so now rather than at the deadline.
-      const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true });
+      const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true, body: await readOpenRigUrlRefusalBody(door, res) });
       if (redirected) return { ...last, detail: `kernel status ${redirected}`, entrance: `kernel status ${redirected}` };
       if (res.ok) {
         const body = (await res.json()) as {

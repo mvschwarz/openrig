@@ -24,7 +24,7 @@ describe("daemon.allowed_hosts / daemon.allowed_origins", () => {
     expect(store.resolveOne("daemon.allowed_hosts")).toMatchObject({ value: "me.example.ts.net, 100.64.0.5", source: "file" });
     expect(() => store.set("daemon.allowed_hosts", "me.example.ts.net:8443")).toThrow(/"me\.example\.ts\.net:8443" isn't a host name/);
     expect(() => store.set("daemon.allowed_origins", "https://me.example.ts.net/app")).toThrow(/must be an origin alone/);
-    // An entry the boundary reads as written and ignores is saved as written (decision-20261208-0053), and the save says so once.
+    // An entry the boundary reads as written and ignores is saved as written, and the save says so once.
     const err = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
       store.set("daemon.allowed_origins", "https:///me.example.ts.net, https://me.example.ts.net");

@@ -1262,7 +1262,9 @@ describe("one item across push and pull: identity is the sending daemon and its 
         expect(out.chainOfRecord).toEqual([`pushed:host-laptop:${id}`]);
       });
 
-      it("a relay's receipt for the id beside an unclassified row under it: neither a pulled nor a relay's reply links", async () => {
+      // #4658 follow-up (maintainer 7597739853): the relay's receipt says the moved item is the relay's, so both replies
+      // link to it, whatever the row beside it is.
+      it("a relay's receipt for the id beside an unclassified row under it: a pulled and a relay's reply both link to the relay's moved item", async () => {
         const id = "qitem-self-receipt-beside-unknown";
         expect((await relayed(id)).status).toBe(201);
         laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
@@ -1270,10 +1272,10 @@ describe("one item across push and pull: identity is the sending daemon and its 
         expect(moved.qitemId).not.toBe(id);
         const pulled = await outcome(await acceptFrom("dell", `${id}-r1`, { ...BASE, ...reply, body: "pulled reply", replyTo: id }, "host-laptop"));
         expect(pulled.outcome).toBe("accepted");
-        expect(laptop.repo.getById(pulled.localQitemId!)?.replyTo ?? null).toBeNull();
+        expect(laptop.repo.getById(pulled.localQitemId!)?.replyTo).toBe(moved.qitemId);
         const res = await push(`${id}-r2`, { ...reply, body: "relay's reply", replyTo: id }, "host-laptop");
         expect(res.status).toBe(201);
-        expect(((await res.json()) as { replyTo: string | null }).replyTo ?? null).toBeNull();
+        expect(((await res.json()) as { replyTo: string | null }).replyTo).toBe(moved.qitemId);
       });
 
       it("a reply pulled from this host's own id naming a relay's moved local id stays unresolved", async () => {
@@ -1654,6 +1656,65 @@ describe("one item across push and pull: identity is the sending daemon and its 
         const res = await as("host-laptop", () => laptop.app.request(`/api/queue/by-sender/qitem-rb-other-host?sender=host-sender&side=relay`, {}, LOCAL));
         expect(res.status).toBe(200);
         expect(await res.json()).toMatchObject({ qitemId: "qitem-rb-other-host", senderQitemId: "qitem-rb-other-host", sideApplied: null });
+      });
+
+      // #4658 follow-up (maintainer 7597739853, items 1 and 2): a relay's create under the id of a row without a digest
+      // moves, with a relay receipt. That receipt says whose the moved item is, so the relay side reaches it, whatever
+      // the row beside it is: its read-back, its reply and lineage, and a reply pulled from this host's own id in either
+      // order. The seat side still never confirms from the row without a digest.
+      it("a relay's moved item beside a row without a digest: the relay side's read-back, reply and lineage reach it", async () => {
+        const id = "qitem-rb-unknown-row-relay";
+        expect((await local(id)).status).toBe(201);
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+        const theirs = (await (await relayed(id)).json()) as Created;
+        expect(theirs.qitemId).not.toBe(id);
+        const res = await readBack(id, "relay");
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ qitemId: theirs.qitemId, senderQitemId: id, sideApplied: "relay" });
+        const seat = await readBack(id, "seat");
+        expect(seat.status).toBe(404);
+        expect(await seat.json()).toMatchObject({ error: "qitem_not_found", rowUnderId: "unchecked", sideApplied: "seat" });
+        const reply = await push(`${id}-r`, { destinationSession: "human-founder@external", humanIntent: "update", summary: "Status",
+          evidenceRef: "/proof.md", body: "relay's reply", replyTo: id, chainOfRecord: [id] }, "host-laptop");
+        expect(reply.status).toBe(201);
+        expect(await reply.json()).toMatchObject({ replyTo: theirs.qitemId, chainOfRecord: [theirs.qitemId] });
+        expect(((await (await relayed(id)).json()) as Created).qitemId).toBe(theirs.qitemId);
+      });
+
+      it.each(["before", "after"] as const)(
+        "a reply pulled from this host's own id %s the relay's create beside a row without a digest is linked to its moved item", async (order) => {
+          const id = `qitem-rb-unknown-row-pulled-${order}`;
+          expect((await local(id)).status).toBe(201);
+          laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = ?").run(id);
+          const pull = async () => outcome(await acceptFrom("dell", `${id}-r`, { ...BASE, destinationSession: "human-founder@external",
+            humanIntent: "update", summary: "Status", evidenceRef: "/proof.md", body: "pulled reply", replyTo: id }, "host-laptop"));
+          const early = order === "before" ? await pull() : null;
+          const theirs = (await (await relayed(id)).json()) as Created;
+          expect(theirs.qitemId).not.toBe(id);
+          const out = early ?? await pull();
+          expect(out.outcome).toBe("accepted");
+          expect(laptop.repo.getById(out.localQitemId!)?.replyTo).toBe(theirs.qitemId);
+          expect(await as("host-laptop", () => resolvePulledReference(laptop.db, id, "host-laptop"))).toBe(theirs.qitemId);
+        },
+      );
+
+      // A pull from an entry that reports this host's own id is on the relay side: its own receipt for the id names its
+      // item beside a row without a digest too. The pull comes first; the row under the id is then an older build's, with
+      // this host as origin and no digest.
+      it("a pull's own item beside a row without a digest: a later pulled reply and the relay side's read-back reach it", async () => {
+        const id = "qitem-rb-unknown-row-pull";
+        const pulled = await outcome(await acceptFrom("dell", id, { ...BASE, body: "pulled work" }, "host-laptop"));
+        expect(pulled.outcome).toBe("accepted");
+        expect(pulled.localQitemId).not.toBe(id);
+        await laptop.repo.create({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "older work", nudge: false, qitemId: id } as never);
+        laptop.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, 'host-laptop', NULL, '2026-12-07T00:00:00.000Z')").run(id);
+        const reply = await outcome(await acceptFrom("dell", `${id}-r`, { ...BASE, destinationSession: "human-founder@external",
+          humanIntent: "update", summary: "Status", evidenceRef: "/proof.md", body: "pulled reply", replyTo: id }, "host-laptop"));
+        expect(reply.outcome).toBe("accepted");
+        expect(laptop.repo.getById(reply.localQitemId!)?.replyTo).toBe(pulled.localQitemId);
+        const res = await readBack(id, "relay");
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ qitemId: pulled.localQitemId, senderQitemId: id, sideApplied: "relay" });
       });
     });
 

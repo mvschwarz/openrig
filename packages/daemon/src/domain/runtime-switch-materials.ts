@@ -21,8 +21,9 @@ import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 /** A seat's runtime for a switch: a built-in one, or a community harness's name, which its installed preset defines. */
 export type SwitchRuntime = "codex" | "claude-code" | "pi" | "omp" | "omp-tui" | (string & {});
 
-/** Where an effective target setting came from. `native_default` means OpenRig passes no flag. */
-export type RuntimeSwitchSettingSource = "explicit" | "agent_spec" | "native_default";
+/** Where an effective target setting came from. `kept`: the seat's own value, which an account move within one runtime keeps.
+ *  `native_default` means OpenRig passes no flag. */
+export type RuntimeSwitchSettingSource = "explicit" | "kept" | "agent_spec" | "native_default";
 export interface RuntimeSwitchSetting { value: string | null; source: RuntimeSwitchSettingSource }
 export interface RuntimeSwitchSettings {
   model: RuntimeSwitchSetting;
@@ -74,7 +75,8 @@ const IDENTITY_RUNTIME_LINE = /^- runtime: .*$/m;
 /**
  * Plan the target runtime's launch as if the seat had been declared on it: explicit options first, then the seat's own
  * agent spec resolved for the target, otherwise the target's native default. Source-runtime settings are cleared and
- * listed, never mapped. Planning reads only; `prepare` writes, and only into the target runtime's own seat storage and
+ * listed, never mapped. An account move within one runtime instead keeps the seat's own model, effort, advisor and Codex
+ * profile where none is given, and clears nothing. Planning reads only; `prepare` writes, and only into the target runtime's own seat storage and
  * projection targets (the predecessor's storage is keyed by its runtime and is not touched). Throws a message that
  * names what is missing when the target can't be planned.
  */
@@ -136,8 +138,10 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     throw new Error("This seat has saved projections but no agent spec to resolve them from, so its materials can't be planned for the target runtime.");
   }
 
-  const settings = resolveSettings(input.explicit, runtime, { model: specModel, effort: specEffort, advisor: specAdvisor });
-  const dropped = [...droppedSourceSettings(input.db, node), ...otherRuntimeSpecSettings];
+  const sameRuntime = node.runtime === runtime;
+  const settings = resolveSettings(input.explicit, runtime, { model: specModel, effort: specEffort, advisor: specAdvisor },
+    sameRuntime ? ownSettings(input.db, node) : {});
+  const dropped = sameRuntime ? [] : [...droppedSourceSettings(input.db, node), ...otherRuntimeSpecSettings];
 
   // Saved startup files are runtime-neutral except the seat-skills pointer and a Codex seat's catalog; those are rebuilt
   // for the target. Managed guidance the target projects isn't also delivered as a file (the launch's own rule).
@@ -255,10 +259,21 @@ function findAgentSource(node: Node, saved: ParsedStartupContext, fsOps: AgentRe
   if (node.agentRef?.startsWith("path:")) savedRoots.add(node.agentRef.slice("path:".length));
   for (const entry of saved.plan.entries) savedRoots.add(reanchorShippedProjectionEntry(entry).sourcePath);
   for (const file of saved.resolvedStartupFiles) savedRoots.add(reanchorBuiltinStartupFile(file).ownerRoot);
-  const sources = (roots: Set<string>) => [...roots]
-    .filter((root) => nodePath.isAbsolute(root) && fsOps.exists(nodePath.join(root, "agent.yaml")))
-    .map((root) => resolveAgentRef(`path:${root}`, root, fsOps))
-    .flatMap((result) => result.ok && result.resolved.spec.name === node.resolvedSpecName ? [result] : []);
+  // #2341: each place looked, and why it didn't give the seat's spec (no such folder, no agent.yaml, a spec that didn't
+  // resolve, or a spec with another name), so a refusal says what failed where rather than calling every place empty.
+  const looked = new Map<string, string>();
+  const sources = (roots: Set<string>) => [...roots].flatMap((root) => {
+    if (!nodePath.isAbsolute(root)) { looked.set(root, "not an absolute path"); return []; }
+    if (!fsOps.exists(nodePath.join(root, "agent.yaml"))) { looked.set(root, fsOps.exists(root) ? "no agent.yaml" : "no such folder"); return []; }
+    const result = resolveAgentRef(`path:${root}`, root, fsOps);
+    if (!result.ok) {
+      looked.set(root, `its agent.yaml didn't resolve: ${result.code}, ${"errors" in result ? result.errors.join("; ") : result.error}`);
+      return [];
+    }
+    if (result.resolved.spec.name !== node.resolvedSpecName) { looked.set(root, `its agent.yaml is the spec ${result.resolved.spec.name}`); return []; }
+    looked.delete(root);
+    return [result];
+  });
   const fromSaved = sources(savedRoots);
   // A `local:` ref resolves against the rig root, which isn't recorded. Its remainder is taken two ways: as an absolute
   // path, and against a root — first the one the rig recorded (`rigs.install_root`), since that is the root its launch
@@ -289,8 +304,10 @@ function findAgentSource(node: Node, saved: ParsedStartupContext, fsOps: AgentRe
   const found = fromSaved.length ? fromSaved : sources(refRoots);
   const unique = new Map(found.map((source) => [source.resolved.sourcePath, source]));
   if (unique.size !== 1) {
+    const where = [...looked].map(([root, why]) => `${root} (${why})`);
     throw new Error(unique.size === 0
-      ? `The seat's agent spec (${node.resolvedSpecName ?? node.agentRef}) wasn't found where its last launch read it.`
+      ? `The seat's agent spec (${node.resolvedSpecName ?? node.agentRef}) wasn't found where its last launch read it. ${where.length
+        ? `Where it looked: ${where.join("; ")}.` : "Its saved startup context names no folder to look in."}`
       : `The seat's agent spec (${node.resolvedSpecName}) was found in more than one place: ${[...unique.keys()].join(", ")}.`);
   }
   return [...unique.values()][0]!;
@@ -326,16 +343,25 @@ function resolveSettings(
   explicit: RuntimeSwitchMaterialsInput["explicit"],
   runtime: SwitchRuntime,
   spec: { model?: string; effort?: string; advisor?: string },
+  own: { model?: string; effort?: string; advisor?: string; codexConfigProfile?: string },
 ): RuntimeSwitchSettings {
-  const pick = (given: string | undefined, fromSpec: string | undefined): RuntimeSwitchSetting => given
-    ? { value: given, source: "explicit" } : fromSpec ? { value: fromSpec, source: "agent_spec" } : { value: null, source: "native_default" };
+  const pick = (given: string | undefined, kept: string | undefined, fromSpec: string | undefined): RuntimeSwitchSetting => given
+    ? { value: given, source: "explicit" } : kept ? { value: kept, source: "kept" }
+    : fromSpec ? { value: fromSpec, source: "agent_spec" } : { value: null, source: "native_default" };
   return {
-    model: pick(explicit.model, spec.model),
-    effort: pick(explicit.effort, spec.effort),
+    model: pick(explicit.model, own.model, spec.model),
+    effort: pick(explicit.effort, own.effort, spec.effort),
     // Advisor is Claude's; a Codex successor launches without one.
-    advisor: runtime === "claude-code" ? pick(undefined, spec.advisor) : { value: null, source: "native_default" },
-    codexConfigProfile: runtime === "codex" ? pick(explicit.codexConfigProfile, undefined) : { value: null, source: "native_default" },
+    advisor: runtime === "claude-code" ? pick(undefined, own.advisor, spec.advisor) : { value: null, source: "native_default" },
+    codexConfigProfile: runtime === "codex" ? pick(explicit.codexConfigProfile, own.codexConfigProfile, undefined) : { value: null, source: "native_default" },
   };
+}
+
+/** The seat's own settings, which an account move within one runtime keeps: its saved model, the effort it launches with
+ *  (its `rig seat set-effort` choice, else its authored effort), its advisor and its Codex profile. */
+function ownSettings(db: Database.Database, node: Node): { model?: string; effort?: string; advisor?: string; codexConfigProfile?: string } {
+  return { model: node.model ?? undefined, effort: readSeatEffort(db, node.id)?.effective ?? node.effort ?? undefined,
+    advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined };
 }
 
 function droppedSourceSettings(db: Database.Database, node: Node): RuntimeSwitchMaterials["dropped"] {

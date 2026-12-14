@@ -77,7 +77,8 @@ or reconfigure a connector merely to make the check pass.
 Author for the person reading on a phone: a short subject in `--summary`, then
 one complete brief in `--body-file`. State why it matters, your recommendation
 and material tradeoff, the bounded action if approved, and the choice requested.
-For an update, state the user-visible outcome and “No action needed.” Aim for
+For an update, state the user-visible outcome and “No action needed.” Title
+finished work by what it produced, in the person's words, never by its ids. Aim for
 roughly 100–150 words; this is guidance, not a semantic validator. Keep technical
 continuation, exact candidate/revision and evidence on the owning agent row and
 in the durable artifact behind `--evidence-ref`. A local path is not a phone link

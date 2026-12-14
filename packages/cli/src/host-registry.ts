@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./openrig-compat.js";
 import { VIRTUAL_DOMAIN_TOKENS } from "./session-name.js";
 import type { FailedStep } from "./cross-host-types.js";
-import { DaemonClient, RemoteOutcomeUnconfirmedError, headersFileFor, operatorAuthHeaders } from "./client.js";
+import { DaemonClient, DaemonHttpRefusalError, RemoteOutcomeUnconfirmedError, headersFileFor, operatorAuthHeaders } from "./client.js";
 
 export type { FailedStep };
 
@@ -74,6 +74,7 @@ export function classifyHttpFailedStep(status: number, body?: { error?: string }
 }
 
 export function classifyHttpError(err: unknown): FailedStep {
+  if (err instanceof DaemonHttpRefusalError) return classifyHttpFailedStep(err.status);
   // 202 unconfirmed from a remote (client.ts): it may have arrived, so the outcome is unknown, never "unreachable".
   if (err instanceof RemoteOutcomeUnconfirmedError) return "remote-outcome-unknown";
   return "remote-daemon-unreachable";
@@ -493,6 +494,13 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
   return { ok: true, registry: { hosts: validated, pullReceivers, ...(reverseHosts.length > 0 ? { reverseHosts } : {}) } };
 }
 
+/** A directory-only machine's `/api/hosts` id: `directory:<machine id>`. A colon is never in a registry id, so it can't be
+ *  taken for an alias; resolving it says what it is, never that the machine is gone. Mirrored in the daemon/CLI twin. */
+export const DIRECTORY_HOST_PREFIX = "directory:";
+export function directoryHostRefusal(id: string): string {
+  return `'${id}' is listed in the network's directory, but this machine has no route to it yet. Pair or link it here to act on it.`;
+}
+
 /**
  * Resolve a host id against a loaded registry. Unknown id returns an error
  * naming the requested id and listing up to 10 known ids for discoverability.
@@ -506,6 +514,7 @@ export function resolveHost(
   id: string,
   learnedBindings?: Record<string, { hostId: string }>,
 ): HostResolution {
+  if (id.startsWith(DIRECTORY_HOST_PREFIX)) return { ok: false, error: directoryHostRefusal(id) };
   // alias -> id -> transport. The human alias is the intentional handle, so an `id` match is tried
   // across the WHOLE registry before any join key — that tiebreak is defined rather than accidental,
   // even though a collision with a random self-id is near-impossible. A registry-declared `hostId`

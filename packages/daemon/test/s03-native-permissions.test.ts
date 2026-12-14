@@ -88,6 +88,16 @@ describe("S03 future native permission selections (offline; no native effect cla
     expect(f.store.read(f.node.id)).toBeNull(); expect(lineage(f.db)).toBe(before);
     expect(f.db.prepare("SELECT COUNT(*) n FROM events WHERE type='node.permissions_changed'").get()).toEqual({ n: runtime === "codex" ? 3 : 2 });
   });
+  it("an explicit Auto request promotes an automatic default and remains explicit under later policy", async () => {
+    const f = fixture("claude-code"); f.store.recordNewTeamDefault(f.node.id);
+    expect(await f.service.setPermissions(input("auto"))).toMatchObject({ ok: true, changed: true });
+    expect(f.store.read(f.node.id)).toMatchObject({ mode: "auto", actor: input("auto").actor, reason: input("auto").reason });
+    f.db.prepare("UPDATE nodes SET permission_policy = 'builtin:locked' WHERE id = ?").run(f.node.id);
+    expect(f.store.resolve(f.node.id, "claude-code")).toMatchObject({ effectiveMode: "auto", source: "explicit" });
+    expect(f.store.launchOverride(f.node.id, "claude-code").automaticPermissionFallback).toBeUndefined();
+    expect(await f.service.setPermissions(input("auto"))).toMatchObject({ ok: true, changed: false });
+  });
+
   it("rolls back the selection if the audit append fails", async () => {
     const f = fixture(); vi.spyOn(f.eventBus, "persistWithinTransaction").mockImplementation(() => { throw new Error("audit unavailable"); });
     expect(await f.service.setPermissions(input("full_bypass"))).toMatchObject({ ok: false, message: "audit unavailable" });

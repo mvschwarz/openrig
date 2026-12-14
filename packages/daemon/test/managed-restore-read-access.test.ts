@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -450,4 +450,141 @@ it.each([
   await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true, undefined,
     undefined, claudePermissions, undefined, "/native/claude", undefined, undefined, continuation);
   granted(argvOf(f.commands.at(-1)!));
+});
+
+// A seat whose working directory is elsewhere reads its own project's mission files without a native prompt: Claude Code
+// in auto mode asks once before its first read outside the working directories that no rule allows, and an unanswered ask
+// holds the seat. The grant is read only and covers only the missions of the project the seat works on, chosen as
+// `rig whoami` chooses it (the catalog's only project, the one claiming the seat's rig, the one holding its cwd, the only
+// unclaimed one), never the rest of the workspace or another project's missions.
+describe("the mission files of the project a seat works on", () => {
+  async function missionReads(setup: (ws: string) => void, seat = { session: "owner@rig", cwd: "" }) {
+    const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+    const f = fixture();
+    const workspaceRoot = path.join(f.root, "workspace");
+    mkdirSync(workspaceRoot, { recursive: true });
+    setup(workspaceRoot);
+    const allow = (JSON.parse(withManagedRestoreReads([], { openrigHome: f.home, session: seat.session, cwd: seat.cwd || f.cwd,
+      nativeSessionId: CHILD, workspaceRoot, catalogPath: path.join(workspaceRoot, "workspace.yaml") })[1]!).permissions.allow as string[]);
+    // The project mission grants are the only whole-tree (`/**`) Read rules; the restore's chain-file rules name files.
+    const trees = allow.filter(rule => rule.startsWith("Read(//") && rule.endsWith("/**)")).map(rule => rule.slice("Read(/".length, -"/**)".length));
+    // Every spelling of the file (as named, and through symlinks such as macOS's /var) lies under a granted tree.
+    const granted = (file: string) => spellings(path.dirname(file)).every(dir => trees.some(tree => `${dir}/${path.basename(file)}`.startsWith(`${tree}/`)));
+    return { workspaceRoot, granted, trees };
+  }
+  const write = (file: string, text = "x\n") => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text); };
+  const catalog = (ws: string, entries: string) => write(path.join(ws, "workspace.yaml"), `schema: openrig.workspace/v0alpha1\nprojects:\n${entries}`);
+
+  it("grants everything under the missions of the project that claims the seat's rig, and no other project's or the rest of the workspace", async () => {
+    const { workspaceRoot: ws, granted } = await missionReads(ws => {
+      catalog(ws, "  - id: default\n    root: .\n  - id: demo-ops\n    root: demo-ops\n    rigs: [rig]\n  - id: other\n    root: other\n    rigs: [other]\n");
+      for (const file of ["demo-ops/missions/digest-since/SPEC.md", "demo-ops/missions/digest-since/evidence.md",
+        "demo-ops/missions/digest-since/slices/s1/SPEC.md", "demo-ops/notes.md", "other/missions/m9/SPEC.md", "missions/m1/evidence.md", "secrets.md"]) write(path.join(ws, file));
+    });
+    for (const file of ["demo-ops/missions/digest-since/SPEC.md", "demo-ops/missions/digest-since/evidence.md", "demo-ops/missions/digest-since/slices/s1/SPEC.md"])
+      expect(granted(path.join(ws, file)), file).toBe(true);
+    for (const file of ["demo-ops/notes.md", "other/missions/m9/SPEC.md", "missions/m1/evidence.md", "secrets.md", "workspace.yaml"])
+      expect(granted(path.join(ws, file)), file).toBe(false);
+  });
+
+  // The reported case: the workspace root is the catalog's `default` project, the team's project is a folder under it,
+  // catalogued with the team's rig, whose project.yaml names it by metadata and has no work source of its own, and the
+  // seat works in another folder entirely. Another project folder beside it, uncatalogued, gains nothing.
+  it("grants a catalogued project folder under the workspace root through its rig claim, with no work source at its root", async () => {
+    const { workspaceRoot: ws, granted } = await missionReads(ws => {
+      catalog(ws, "  - id: default\n    root: .\n  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+      write(path.join(ws, "team-ops", "project.yaml"),
+        "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: team-ops\n  title: Team\nscope:\n  idPrefix: TOP\n");
+      write(path.join(ws, "team-ops", "missions", "digest-since", "SPEC.md"));
+      write(path.join(ws, "labs", "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: labs\n");
+      write(path.join(ws, "labs", "missions", "m1", "SPEC.md")); write(path.join(ws, "missions", "m1", "evidence.md"));
+    });
+    expect(granted(path.join(ws, "team-ops", "missions", "digest-since", "SPEC.md"))).toBe(true);
+    for (const file of ["labs/missions/m1/SPEC.md", "missions/m1/evidence.md", "team-ops/project.yaml"])
+      expect(granted(path.join(ws, file)), file).toBe(false);
+  });
+
+  // Claude allows a read only when the path as asked for and the file it resolves to both match, so a project reached
+  // through a directory link (or a workspace under macOS's /var or /tmp aliases) is granted by both names.
+  it("grants a project reached through a directory link by the name its catalog uses and by its real path", async () => {
+    const { workspaceRoot: ws, granted } = await missionReads(ws => {
+      write(path.join(ws, ".real", "team-ops", "missions", "m1", "evidence.md"));
+      symlinkSync(path.join(ws, ".real", "team-ops"), path.join(ws, "team-ops"), "dir");
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(granted(path.join(ws, "team-ops", "missions", "m1", "evidence.md"))).toBe(true);
+  });
+
+  // A missions root not created yet is checked through its nearest existing parent: one whose parent links outside the
+  // project grants nothing (the launch goes on), and an ordinary one inside the project is granted as it will be.
+  it("grants nothing for a missions root that resolves outside the project before it exists, or through a dangling link, and grants an uncreated one inside it", async () => {
+    const escaping = await missionReads(ws => {
+      const elsewhere = path.join(path.dirname(ws), "elsewhere");
+      mkdirSync(elsewhere, { recursive: true }); mkdirSync(path.join(ws, "team-ops"), { recursive: true });
+      symlinkSync(elsewhere, path.join(ws, "team-ops", "linked"), "dir");
+      write(path.join(ws, "team-ops", "project.yaml"), "id: team-ops\nmissions:\n  root: linked/missions\n");
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(escaping.trees).toEqual([]);
+    // A link whose target doesn't exist isn't an absent folder to walk past: nothing is granted, and the launch goes on.
+    const dangling = await missionReads(ws => {
+      mkdirSync(path.join(ws, "team-ops"), { recursive: true });
+      symlinkSync(path.join(path.dirname(ws), "not-there"), path.join(ws, "team-ops", "linked"), "dir");
+      write(path.join(ws, "team-ops", "project.yaml"), "id: team-ops\nmissions:\n  root: linked/missions\n");
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(dangling.trees).toEqual([]);
+    const uncreated = await missionReads(ws => {
+      mkdirSync(path.join(ws, "team-ops"), { recursive: true });
+      catalog(ws, "  - id: team-ops\n    root: team-ops\n    rigs: [rig]\n");
+    });
+    expect(uncreated.granted(path.join(uncreated.workspaceRoot, "team-ops", "missions", "m1", "SPEC.md"))).toBe(true);
+  });
+
+  it("follows the project's own missions.root", async () => {
+    const { workspaceRoot: ws, granted } = await missionReads(ws => {
+      catalog(ws, "  - id: demo-ops\n    root: demo-ops\n    rigs: [rig]\n  - id: other\n    root: other\n");
+      write(path.join(ws, "demo-ops", "project.yaml"), "id: demo-ops\nmissions:\n  root: work/missions\n");
+      write(path.join(ws, "demo-ops", "work", "missions", "m1", "SPEC.md")); write(path.join(ws, "demo-ops", "missions", "m1", "SPEC.md"));
+    });
+    expect(granted(path.join(ws, "demo-ops", "work", "missions", "m1", "SPEC.md"))).toBe(true);
+    expect(granted(path.join(ws, "demo-ops", "missions", "m1", "SPEC.md"))).toBe(false);
+  });
+
+  it("takes the project holding the seat's working directory when no project claims its rig", async () => {
+    let cwd = "";
+    const { workspaceRoot: ws, granted } = await missionReads(ws => {
+      catalog(ws, "  - id: app\n    root: app\n  - id: other\n    root: other\n");
+      cwd = path.join(ws, "app", "src"); mkdirSync(cwd, { recursive: true });
+      write(path.join(ws, "app", "missions", "m1", "SPEC.md")); write(path.join(ws, "other", "missions", "m1", "SPEC.md"));
+    }, { session: "owner@rig", get cwd() { return cwd; } } as { session: string; cwd: string });
+    expect(granted(path.join(ws, "app", "missions", "m1", "SPEC.md"))).toBe(true);
+    expect(granted(path.join(ws, "other", "missions", "m1", "SPEC.md"))).toBe(false);
+  });
+
+  it("treats the catalog's only project, and an uncatalogued workspace, as the seat's project", async () => {
+    for (const setup of [(ws: string) => catalog(ws, "  - id: default\n    root: .\n"), (_ws: string) => {}]) {
+      const { workspaceRoot: ws, granted } = await missionReads(ws => { setup(ws); write(path.join(ws, "missions", "m1", "evidence.md")); write(path.join(ws, "secrets.md")); });
+      expect(granted(path.join(ws, "missions", "m1", "evidence.md"))).toBe(true);
+      expect(granted(path.join(ws, "secrets.md"))).toBe(false);
+    }
+  });
+
+  it("grants no project's missions when no single project is the seat's, or the chosen one can't be read", async () => {
+    const twoUnclaimed = await missionReads(ws => {
+      catalog(ws, "  - id: a\n    root: a\n  - id: b\n    root: b\n");
+      write(path.join(ws, "a", "missions", "m1", "SPEC.md")); write(path.join(ws, "b", "missions", "m1", "SPEC.md"));
+    });
+    expect(twoUnclaimed.trees).toEqual([]);
+    const escaping = await missionReads(ws => {
+      catalog(ws, "  - id: a\n    root: a\n    rigs: [rig]\n");
+      write(path.join(ws, "a", "project.yaml"), "id: a\nmissions:\n  root: ../outside\n");
+    });
+    expect(escaping.trees).toEqual([]);
+    const otherIdentity = await missionReads(ws => {
+      catalog(ws, "  - id: a\n    root: a\n    rigs: [rig]\n");
+      write(path.join(ws, "a", "project.yaml"), "id: not-a\n"); write(path.join(ws, "a", "missions", "m1", "SPEC.md"));
+    });
+    expect(otherIdentity.trees).toEqual([]);
+  });
 });

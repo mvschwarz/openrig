@@ -2,7 +2,7 @@
 // a saved change (set or reset) moves the pollers within about a second, an environment override keeps them where they
 // are, and a change never leaves two timers running or two sweeps overlapping.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -212,6 +212,59 @@ describe("followPollIntervals with the real settings store and config.json", () 
     } finally { f.stop(); }
   });
 
+  it.each(["in-place", "replacement"] as const)("detects a same-size %s config edit within one mtime tick", (kind) => {
+    const path = join(dir, "config.json");
+    const savedAt = new Date("2026-01-01T00:00:00Z");
+    const content = (ms: number) => JSON.stringify({ daemon: { seatPollIntervalMs: ms } });
+    writeFileSync(path, content(2000));
+    utimesSync(path, savedAt, savedAt);
+    const before = statSync(path);
+    const store = new SettingsStore(path);
+    const resolve = vi.spyOn(store, "resolveOne");
+    const activity = fakePoller(1000);
+    const f = followPollIntervals({ seat: [activity], identity: [], store, log: vi.fn(), warn: vi.fn() });
+    try {
+      f.check();
+      expect(activity.runningIntervalMs()).toBe(2000);
+      const edited = kind === "replacement" ? join(dir, "replacement.json") : path;
+      writeFileSync(edited, content(1500));
+      utimesSync(edited, savedAt, savedAt);
+      if (kind === "replacement") renameSync(edited, path);
+      expect(statSync(path).size).toBe(before.size);
+      expect(statSync(path).mtimeMs).toBe(before.mtimeMs);
+      f.check();
+      expect(activity.runningIntervalMs()).toBe(1500);
+      const reads = resolve.mock.calls.length;
+      f.check(); f.check();
+      expect(resolve).toHaveBeenCalledTimes(reads);
+    } finally { f.stop(); }
+  });
+
+  it("keeps stat-based detection above the content budget without rereading settings every tick", () => {
+    const path = join(dir, "config.json");
+    const savedAt = new Date("2026-01-01T00:00:00Z");
+    const content = (ms: number) => JSON.stringify({ padding: "x".repeat(64 * 1024), daemon: { seatPollIntervalMs: ms } });
+    writeFileSync(path, content(2000));
+    utimesSync(path, savedAt, savedAt);
+    const store = new SettingsStore(path);
+    const resolve = vi.spyOn(store, "resolveOne");
+    const activity = fakePoller(1000);
+    const f = followPollIntervals({ seat: [activity], identity: [], store, log: vi.fn(), warn: vi.fn() });
+    try {
+      f.check();
+      expect(activity.runningIntervalMs()).toBe(2000);
+      const reads = resolve.mock.calls.length;
+      writeFileSync(path, content(1500));
+      utimesSync(path, savedAt, savedAt);
+      f.check(); f.check();
+      expect(activity.runningIntervalMs()).toBe(2000); // Large-file limit: unchanged stat is still unchanged.
+      expect(resolve).toHaveBeenCalledTimes(reads);
+      utimesSync(path, savedAt, new Date(savedAt.getTime() + 1000));
+      f.check();
+      expect(activity.runningIntervalMs()).toBe(1500);
+    } finally { f.stop(); }
+  });
+
   it("a malformed config.json keeps the running cadence, warns once per failure without quoting the file, and recovers when fixed", () => {
     const path = join(dir, "config.json");
     const store = new SettingsStore(path);
@@ -256,6 +309,8 @@ describe("followPollIntervals with the real settings store and config.json", () 
       const f = followPollIntervals({ seat: [activity], identity: [identity], store, log, warn });
       try {
         store.set(SEAT as never, "2000");
+        const savedAt = new Date("2026-01-01T00:00:00Z");
+        utimesSync(store.configPath, savedAt, savedAt);
         f.check();
         expect(activity.runningIntervalMs()).toBe(2000);
 
@@ -270,7 +325,10 @@ describe("followPollIntervals with the real settings store and config.json", () 
         chmodSync(dir, 0o700);
         f.check();
         expect(log).toHaveBeenCalledWith("[poll settings] config.json can be read again; the poll settings follow it from now on");
+        const beforeEdit = statSync(store.configPath);
         store.set(SEAT as never, "1500");
+        // Force the equal-size, equal-mtime case rather than hoping this write crosses a filesystem tick.
+        utimesSync(store.configPath, beforeEdit.atime, beforeEdit.mtime);
         f.check();
         expect(activity.runningIntervalMs()).toBe(1500);
         expect(warn).toHaveBeenCalledTimes(1);

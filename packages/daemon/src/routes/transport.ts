@@ -16,6 +16,7 @@ import { physicalSessionName } from "../domain/session-registry.js";
 import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { broadcastToRemoteHost, captureRemoteSeat, sendToRemoteSeat, UNKNOWN_SENDER_RELAYED_NOTICE, type TalkDeps } from "../domain/hosts/remote-talk.js";
+import { broadcastTargetOf } from "../domain/hosts/typing-off.js";
 import { loadHostRegistry, type HostRegistryLoadResult } from "../domain/hosts/hosts-registry-reader.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "../domain/hosts/learned-host-bindings.js";
 import { correctReplyRouteHint } from "../domain/hosts/reply-route-hint.js";
@@ -531,14 +532,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       envelopeSender = derivedActor ?? UNKNOWN_SENDER_MARKER;
     }
 
-    const target: Exclude<TargetSpec, { session: string }> =
-      body.sessions && body.sessions.length > 0
-        ? { sessions: body.sessions }
-        : body.pod
-          ? { pod: body.pod, rig: body.rig }
-          : body.rig
-            ? { rig: body.rig }
-            : { global: true };
+    // Read as the relay's typing_off check reads a forwarded broadcast (one reading for both).
+    const target: Exclude<TargetSpec, { session: string }> = broadcastTargetOf(body);
 
     // A broadcast naming another registered machine is that machine's to resolve and send, with this relay's typing_off
     // list held. It never falls through to a rig of the same name on this machine.

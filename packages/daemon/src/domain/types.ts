@@ -382,7 +382,9 @@ export type RigEvent =
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] } }
   | { type: "node.startup_failed"; rigId: string; nodeId: string; error: string; sessionId?: string; freshContextPending?: boolean; guidanceLaunchInstructions?: boolean; forkContextPending?: { parentToken: string; isRestore: boolean }; submissionDiagnostics?: StartupSubmissionDiagnostic[]; stage?: StartupFailureStage; hasPendingWork?: boolean; notContinuable?: string; requestedResumeToken?: string | null; requestedResumeType?: string | null; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
       /** A readiness failure's last readiness code; `returned_to_shell` means the harness left the pane as a proven idle shell. */
-      readinessCode?: string }
+      readinessCode?: string;
+      /** The exact fresh launch that can continue automatically once sign-in succeeds. */
+      signinContinuation?: import("./startup-orchestrator.js").SigninContinuation }
   // OPR.0.4.3.06 — startup proof (challenge-verified orientation). Append-only.
   // `node.startup_challenged` freezes this launch's challenge ground truth
   // (challengeId + contractHash; the expected answer is recomputed, never
@@ -738,7 +740,13 @@ export interface RestoreNodeResult {
   /** #3253: the seat was launched without its requested process limit (the request stays stored; a fresh launch
    *  applies it). */
   processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+  /** The model this launch was given for itself (`keepModel`) and selected for the seat, and the model it would otherwise
+   *  have used: the seat's saved model, else the snapshot's (null: the runtime's default). Selected, not proof of dispatch:
+   *  the seat's status says whether its agent started. The seat's saved model is unchanged. */
+  keptModel?: KeptModel;
 }
+
+export interface KeptModel { model: string; insteadOf: string | null }
 
 export type RestoreOutcome =
   | { ok: true; result: RestoreResult }
@@ -1963,6 +1971,7 @@ export type ContextUnknownReason =
   | "stale"
   | "session_mismatch"
   | "stale_generation"
+  | "ownership_unknown"
   | "no_data";
 
 /** Display-only configured budget. This is not an observed native compaction trigger. */

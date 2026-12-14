@@ -129,6 +129,27 @@ describe("deriveWorkCandidates — labelled evidence beside the strict derivatio
     ]);
   });
 
+  // #4658 follow-up (maintainer 7597739853, item 3): a lineage id kept qualified by its sender
+  // (`pushed:<host>:<id>`, `pulled:<entry>:<id>`) is also a valid local queue id. A row created with that id is not
+  // the ancestor, so its mission is never offered. A row's own handoff link names a local row, whatever its id.
+  it("never reads a qualified lineage id as the local row with that id; a handoff link still names its local row", () => {
+    const w = world();
+    const decoy = (qitemId: string) => ({ qitemId, state: "done", tags: ["mission:release-a"], body: "unrelated" });
+    const lookups: WorkCandidateLookups = { getRow: (id) => (id.startsWith("pushed:") || id.startsWith("pulled:") ? decoy(id) : null), continuationOf: () => null };
+    const out = deriveWorkCandidates([
+      { qitemId: "q-1", state: "in-progress", tags: [], body: "unrelated", chainOfRecord: ["pushed:host-laptop:qitem-parent"] },
+      { qitemId: "q-2", state: "in-progress", tags: [], body: "unrelated", chainOfRecord: ["pulled:dell:qitem-parent"] },
+    ], w.missions, lookups);
+    expect(out.candidates).toEqual([]);
+    expect(out.unknown.map((row) => row.reason)).toEqual([
+      "handoff ancestor pushed:host-laptop:qitem-parent is a qualified lineage id, not a local row here; no mission assumed",
+      "handoff ancestor pulled:dell:qitem-parent is a qualified lineage id, not a local row here; no mission assumed",
+    ]);
+    const handedOff = deriveWorkCandidates([{ qitemId: "q-3", state: "in-progress", tags: [], body: "unrelated",
+      handedOffFrom: "pushed:host-laptop:qitem-parent", chainOfRecord: ["pushed:host-laptop:qitem-parent"] }], w.missions, lookups);
+    expect(handedOff.candidates).toEqual([expect.objectContaining({ kind: "ancestry", mission: "release-a" })]);
+  });
+
   it("exposes two missions in flight without choosing one (W4)", () => {
     const w = world();
     const out = deriveWorkCandidates([

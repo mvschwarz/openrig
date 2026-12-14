@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import { codexGuidanceWarning, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
@@ -36,7 +37,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { claudeCommandSessionToken, observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
-import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, versionOfRunningFile } from "./claude-launch-record.js";
+import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runningClaudeFile, versionOfRunningFile } from "./claude-launch-record.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
@@ -45,7 +46,7 @@ import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSk
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
-import { keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
+import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
 import { seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
@@ -77,7 +78,12 @@ export function startupProofHeldBackWarning(reason: string | undefined): string 
 type PendingForkContext = { parentToken: string; isRestore: boolean };
 /** An earlier session's recap a fresh start selected and held, never typed, because its turn was refused first. */
 export type HeldPredecessorRecap = { nativeId: string; runtime: "claude-code" | "codex"; why: "fallback" | "requested" };
-export type PendingStartupContext = { eventSeq: number } & (
+export type SigninContinuation = {
+  generationUuid: string; bindingId: string; tmuxSession: string; tmuxPane: string;
+  /** The original failure's boundary, retained when a retry writes a newer failure. */
+  cancellationAfterSeq?: number;
+};
+export type PendingStartupContext = { eventSeq: number; signinContinuation?: SigninContinuation } & (
   | { mode: "fresh"; guidanceLaunchInstructions?: true; predecessorRecap?: HeldPredecessorRecap }
   | ({ mode: "fork" } & PendingForkContext)
 );
@@ -93,7 +99,9 @@ export function readPendingStartupContext(db: Database.Database, nodeId: string,
     const held = event.heldRecap as Partial<HeldPredecessorRecap> | undefined;
     const recap = typeof held?.nativeId === "string" && held.nativeId.trim() && (held.runtime === "claude-code" || held.runtime === "codex")
       && (held.why === "fallback" || held.why === "requested") ? { nativeId: held.nativeId, runtime: held.runtime, why: held.why } : undefined;
-    return { eventSeq: row.seq, mode: "fresh", ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
+    const signinContinuation = event.signinContinuation
+      ? { ...event.signinContinuation, cancellationAfterSeq: event.signinContinuation.cancellationAfterSeq ?? row.seq } : undefined;
+    return { eventSeq: row.seq, mode: "fresh", ...(signinContinuation ? { signinContinuation } : {}), ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
       ...(recap ? { predecessorRecap: recap } : {}) };
   }
   const fork = event.forkContextPending;
@@ -261,6 +269,10 @@ export interface StartupInput {
   preserveStartupContext?: boolean;
   /** Continue the same fresh occupant after a prerequisite, without another harness launch. */
   continueFreshStartup?: boolean;
+  /** Only the automatic sign-in continuation carries its input condition to the adapter's paste boundary. */
+  automaticContinuation?: { original: SigninContinuation; beforePaste: (pane: string) => Promise<void>;
+    /** Attention can be cleared without the continuation lease; don't make its refusal automatically eligible again. */
+    cancelled: () => boolean };
   /** Deliberate fresh replacement retains the seat’s durable destination obligations. */
   includeDurableObligations?: boolean;
   /** Readiness timeout in ms (defaults to runtime.readiness_timeout_seconds). */
@@ -282,6 +294,8 @@ type StartupDeliveryInput = StartupInput & {
   lastSubmissionUnconfirmedReason?: string;
   /** Claude only: the runtime refused an earlier startup turn (an expired login, say), so later inputs are held. */
   refusedTurn?: ReadinessResult;
+  /** The automatic continuation stopped at beforePaste; that input was never typed. */
+  continuationDeferred?: string;
   /** A later input was pasted before the refusal appeared; its submission is uncertain, so never replay it. */
   refusedWithStagedInput?: boolean;
   /** How many startup inputs were held after that refusal, and so are still owed. */
@@ -431,18 +445,18 @@ export class StartupOrchestrator {
    *  fork) come through here; a handover's successor and a legacy node's restore don't yet. Unobserved, nothing is
    *  recorded, and the version stays unknown. */
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
-    launched: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
-    pinned: ClaudeLaunchedProcess | undefined, freshToken?: string): Promise<void> {
+    launched: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
+    pinned: ClaudeLaunchedProcess | undefined, freshToken?: string, lookupFile?: string): Promise<void> {
     try {
       if (!target) return;
       const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
-        ...(launched ? { selectedExecutable: launched.path, scriptLaunch: launched.isScript } : {}) };
+        ...(launched ? { selectedExecutable: launched.path, scriptLaunch: launched.isScript, ...(launched.script ? { selectedScript: launched.script } : {}) } : {}) };
       const observed = pinned ? await observeClaudePaneRuntime(observation) : await verifyClaudePaneRuntime(observation);
       if (!observed?.process.startedAt) return;
       if (pinned && (observed.process.pid !== pinned.pid || observed.process.startedAt !== pinned.startedAt)) return;
       // A fresh launch's process, when its argv names the --session-id this launch gave it: kept as a resume launch keeps
       // its process, so a later /clear in it re-anchors the rotation instead of reading as another conversation.
-      if (freshToken && claudeCommandSessionToken(observed.process.command) === freshToken) {
+      if (freshToken && claudeCommandSessionToken(observed.process) === freshToken) {
         this.sessionRegistry.recordFreshLaunchConversation(sessionId, freshToken, { pid: observed.process.pid, startedAt: observed.process.startedAt });
       }
       const process = { pid: observed.process.pid, startedAt: observed.process.startedAt,
@@ -451,13 +465,28 @@ export class StartupOrchestrator {
       let how: string;
       let reconstructed = false;
       let executable: string | null;
-      if (launched) {
+      let paneShell: "path" | "alias" | "function" | undefined;
+      // What a classic launch's pane shell found when it looked `claude` up (written before Claude started).
+      const lookedUp = !launched && lookupFile ? readClassicLookup(lookupFile) : null;
+      if (lookedUp?.kind === "path") {
+        launcher = lookedUp.path;
+        how = "the pane shell's `claude`, as it resolved it at this launch";
+        executable = launcherTarget(lookedUp.path);
+        paneShell = "path";
+      } else if (lookedUp) {
+        launcher = null;
+        how = `the pane shell's \`claude\` is an ${lookedUp.kind}; only that shell can run it again`;
+        // The file it runs: an npm install's Claude runs as node's script, and node's version isn't Claude's.
+        executable = runningClaudeFile(process.executablePath, processArgv(observed.process.command));
+        paneShell = lookedUp.kind;
+      } else if (launched) {
         // A launch that names only its executable (a kept pane's resolved file) names no launcher: never take the file for one.
+        // A Node-run Claude's file is its script: Node is only the process that runs it, and Node's version isn't Claude's.
+        executable = launched.script ?? launched.path;
         launcher = launched.launcher && !isVersionFile(launched.launcher) ? launched.launcher : null;
         how = launcher ? launched.launcherHow ?? "the launch's `claude`, found on its PATH"
-          : `the launch named only the file it runs (${launched.path}), not the installation's launcher`;
+          : `the launch named only the file it runs (${executable}), not the installation's launcher`;
         reconstructed = !!launcher && launched.launcherReconstructed === true;
-        executable = launched.path;
       } else {
         const launch = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null);
         // No executable named: the classic launch typed a bare `claude` into the pane's shell.
@@ -472,7 +501,7 @@ export class StartupOrchestrator {
       const { version, note } = read ? await versionOfRunningFile(read, process, (file) => this.claudeLaunchIo.readVersion(file))
         : { version: null, note: "the launch's file couldn't be established" };
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
-        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString() });
+        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), ...(paneShell ? { paneShell } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString() });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 
@@ -577,6 +606,8 @@ export class StartupOrchestrator {
       for (const file of missing) warnings.push(`${input.sessionName ?? input.nodeId}: seat_launch_addition_missing: ${file} is not in this seat's storage; launched without it`);
       for (const reason of refused) warnings.push(`${input.sessionName ?? input.nodeId}: seat_launch_addition_refused: ${reason}; launched without it`);
     }
+    const launchGeneration = this.sessionRegistry.currentOccupantTenure(input.nodeId)?.generationUuid;
+    if (input.adapter.environment || input.adapter.runtime === "claude-code") input = { ...input, binding: { ...input.binding, launchGeneration: input.binding.launchGeneration ?? launchGeneration } };
     const deliveryInput: StartupDeliveryInput = { ...input, warnings, submissionWarnings: [], startupAttemptId: randomUUID(), sendOrder: 0, submissionDiagnostics: [] };
     const startupAssisted = input.adapter instanceof CommunityHarnessRuntimeAdapter && input.adapter.startupAssisted();
     const errors: string[] = [];
@@ -591,14 +622,13 @@ export class StartupOrchestrator {
     let activityGrantId: string | undefined;
     let resumedProcess: { pid: number; startedAt: string } | undefined;
     let launchedExecutable: Extract<HarnessLaunchResult, { ok: true }>["launchedExecutable"];
+    let classicLookupFile: string | undefined;
     // A fresh Claude launch's own --session-id, kept from the launch itself (never a later hook's token), so its record can
     // be taken again once readiness shows the process.
     let freshClaudeToken: string | undefined;
     const forkContext: PendingForkContext | undefined = input.adapter.runtime === "codex"
       && input.forkSource?.kind === "native_id" && input.forkSource.value?.trim()
       ? { parentToken: input.forkSource.value.trim(), isRestore: input.isRestore } : undefined;
-    const launchGeneration = this.sessionRegistry.currentOccupantTenure(input.nodeId)?.generationUuid;
-    if (input.adapter.environment) input = { ...input, binding: { ...input.binding, launchGeneration: input.binding.launchGeneration ?? launchGeneration } };
 
     // 1. Mark pending
     this.sessionRegistry.updateStartupStatus(input.sessionId, "pending");
@@ -938,6 +968,7 @@ export class StartupOrchestrator {
             appliedLaunch = launchResult.appliedLaunch;
             resumedProcess = launchResult.resumedProcess;
             launchedExecutable = launchResult.launchedExecutable;
+            classicLookupFile = launchResult.classicLookupFile;
             if (input.adapter.runtime === "claude-code" && launchResumeToken?.trim()) {
               await this.recordClaudeResumeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, launchResumeToken.trim(), launchResult.launchedProcess);
             } else if (input.adapter.runtime === "claude-code") {
@@ -946,7 +977,8 @@ export class StartupOrchestrator {
             if (input.adapter.runtime === "claude-code") {
               freshClaudeToken = launchResumeToken?.trim() ? undefined : launchResult.resumeToken?.trim() || undefined;
               await this.recordClaudeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, input.binding.cwd ?? undefined,
-                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined, freshClaudeToken);
+                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined, freshClaudeToken,
+                launchResult.classicLookupFile);
             }
             const notice = nonInterruptiveNotice(input.adapter.runtime, input.binding);
             if (notice) warnings.push(`${input.sessionName ?? input.nodeId}: ${notice}`);
@@ -1078,8 +1110,9 @@ export class StartupOrchestrator {
     const isFreshLaunch = continuityOutcome === "fresh" && (!input.skipHarnessLaunch || input.continueFreshStartup === true);
     // Once a startup turn was refused, the result says what's owed, whatever error comes later. Continuing replays the
     // whole fresh startup, so don't offer it for a restore, a possibly delivered one-shot, or an uncertain staged input.
-    const owed = (also: string[] = [], refused = deliveryInput.refusedTurn) => refused
-      ? this.owedStartup(deliveryInput, refused, continuityOutcome, isFreshLaunch && !input.isRestore && !deliveryInput.oneShotSent && !deliveryInput.refusedWithStagedInput, also) : null;
+    const owed = (also: string[] = [], refused = deliveryInput.refusedTurn) => deliveryInput.continuationDeferred
+      ? this.fail(deliveryInput, "attention_required", also, undefined, false, undefined, false, "post_delivery_readiness", true)
+      : refused ? this.owedStartup(deliveryInput, refused, continuityOutcome, isFreshLaunch && !input.isRestore && !deliveryInput.oneShotSent && !deliveryInput.refusedWithStagedInput, also) : null;
     const shouldChallenge = isFreshLaunch
       && input.adapter.runtime !== "terminal" && startupProof.mode === "authenticated";
     if (isFreshLaunch && !shouldChallenge) {
@@ -1140,7 +1173,7 @@ export class StartupOrchestrator {
         let pending = false;
         try { pending = this.sessionRegistry.launchFence(input.nodeId)?.state === "pending"; } catch { /* unreadable: publish nothing */ }
         if (pending) await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, target);
-        await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken);
+        await this.recordClaudeLaunch(input.sessionId, target, input.binding.cwd ?? undefined, launchedExecutable, undefined, freshClaudeToken, classicLookupFile);
       }
     }
 
@@ -1505,7 +1538,7 @@ export class StartupOrchestrator {
   }
 
   private fail(
-    input: StartupInput & { submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
+    input: StartupInput & { sendOrder?: number; continuationDeferred?: string; submissionDiagnostics?: StartupSubmissionDiagnostic[]; inputDeliveryFailure?: string; heldRecap?: HeldPredecessorRecap; notContinuable?: string },
     status: "attention_required" | "failed",
     errors: string[],
     evidence?: string,
@@ -1517,6 +1550,31 @@ export class StartupOrchestrator {
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence,
     readinessCode?: string,
   ): Extract<StartupResult, { ok: false }> {
+    let automaticCancelled = false;
+    let cancellationReadError: string | undefined;
+    try { automaticCancelled = input.automaticContinuation?.cancelled() ?? false; }
+    catch (error) {
+      // Observation failure must never skip the recoverable status/event write below.
+      cancellationReadError = `Could not read startup cancellation; no cancellation confirmed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    // Preparation can fail before the first send is attempted. The original context and recap are still owed.
+    // sendOrder advances before sending, so an attempted or uncertain paste cannot enter this path.
+    const unsentAutomatic = !!input.automaticContinuation && (input.sendOrder ?? 0) === 0
+      && !input.firstInputPassed && !input.inputDeliveryFailure;
+    if (unsentAutomatic) {
+      status = "attention_required";
+      pendingContext = true;
+      hasPendingWork = true;
+    }
+    if (input.continuationDeferred) {
+      status = "attention_required";
+      // A refused paste cannot make earlier accepted instructions replayable. Before the first paste, the whole
+      // continuation is still owed and keeps the original sign-in failure's identity for the next poll.
+      pendingContext = (input.sendOrder ?? 0) <= 1;
+      hasPendingWork = true;
+      errors = [`Automatic startup input was not pasted: ${input.continuationDeferred}.${automaticCancelled ? "" : " The startup context is still owed."}`];
+      if (!pendingContext && !automaticCancelled) errors.push(`Some startup input was already sent; inspect the terminal and supply the remaining context by hand, then run:\nrig seat clear-attention ${shellQuote(input.binding.tmuxSession ?? "<seat>")} --reason "startup context supplied by hand"`);
+    }
     if (input.inputDeliveryFailure) {
       // An OMP paste or submission may already be in the native composer. Keep the occupant visible for
       // inspection, and never make the whole startup replayable after an uncertain delivery.
@@ -1531,15 +1589,34 @@ export class StartupOrchestrator {
       // The reasons above stay visible; this only says what the status means for the fork.
       errors.push("The fork's startup context is waiting to be sent: this attention status doesn't mean the forked conversation is healthy");
     }
-    if (status === "attention_required" && pendingContext && input.binding.tmuxSession) {
-      errors.push(`After resolving it in ${input.binding.tmuxSession}, run: rig seat continue ${shellQuote(input.binding.tmuxSession)}`);
+    if (status === "attention_required" && input.binding.tmuxSession) {
+      const seat = shellQuote(input.binding.tmuxSession);
+      if (automaticCancelled) errors.push(`Automatic startup retry is stopped. If you already supplied the context by hand, no further context needs to be sent. Clear this attention with:\nrig seat clear-attention ${seat} --reason "startup context supplied by hand"\nOtherwise, ${pendingContext
+        ? `after resolving the terminal's prerequisite, run:\nrig seat continue ${seat}`
+        : "inspect the terminal and supply only the remaining context by hand."}`);
+      else if (pendingContext) errors.push(`After resolving it in ${input.binding.tmuxSession}, run: rig seat continue ${seat}`);
     }
+    if (cancellationReadError) errors.push(cancellationReadError);
     // Why continuing isn't offered, when it's known, for readers that show the choice (node inventory's startupContinuableReason).
     const notContinuable = status === "attention_required" && !pendingContext
       ? input.inputDeliveryFailure ? "a startup input may already be in the input box, so the startup isn't sent again"
         : input.firstInputPassed ? "the first startup input was passed at launch and its submission is unconfirmed"
         : input.notContinuable
       : undefined;
+    // Freeze the original launch's binding, rather than borrowing a later occupant's identity when sign-in finishes.
+    const signinContinuation = automaticCancelled ? undefined
+      : (input.continuationDeferred || unsentAutomatic) && pendingContext === true ? input.automaticContinuation?.original
+      : pendingContext === true && readinessCode === "login_required" && (input.sendOrder ?? 0) <= 1
+      && input.adapter.runtime === "claude-code" && !input.isRestore && !input.resumeToken && !input.forkSource
+      && !("oneShotSent" in input && input.oneShotSent) && !("refusedWithStagedInput" in input && input.refusedWithStagedInput)
+      && input.binding.launchGeneration && input.binding.tmuxSession && input.binding.tmuxPane
+      ? input.automaticContinuation?.original ?? { generationUuid: input.binding.launchGeneration, bindingId: input.binding.id,
+          tmuxSession: input.binding.tmuxSession, tmuxPane: input.binding.tmuxPane } : undefined;
+    if (signinContinuation) errors.push(`After sign-in, OpenRig will retry this startup automatically when the same seat is idle and its input box is empty. If you supply the context by hand, stop automatic retry with: rig seat clear-attention ${shellQuote(signinContinuation.tmuxSession)} --reason "startup context supplied by hand".`);
+    // Preparation failure or a first-paste deferral returns before sendPredecessorRecap can retain its source.
+    // Keep the unsent recap; later-paste failures still cannot replay instructions or a consumed recap.
+    const heldRecap = input.heldRecap ?? ((input.continuationDeferred || unsentAutomatic) && pendingContext === true && input.predecessorRecap
+      ? { ...input.predecessorRecap, why: input.predecessorRecap.why ?? "requested" } : undefined);
     this.sessionRegistry.updateStartupStatus(input.sessionId, status);
     this.eventBus.emit({
       type: "node.startup_failed",
@@ -1549,7 +1626,7 @@ export class StartupOrchestrator {
       sessionId: input.sessionId,
       // A fresh launch that carried its guidance as developer instructions says so, so its continuation keeps that choice (#875).
       ...(pendingContext === true ? { freshContextPending: true, ...(input.binding.guidanceLaunchInstructions ? { guidanceLaunchInstructions: true } : {}),
-          ...(input.heldRecap ? { heldRecap: input.heldRecap } : {}) }
+          ...(heldRecap ? { heldRecap } : {}) }
         : pendingContext ? { forkContextPending: pendingContext } : {}),
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),
@@ -1559,6 +1636,7 @@ export class StartupOrchestrator {
       requestedResumeType: input.resumeType ?? null,
       ...(probe ? { probe } : {}),
       ...(readinessCode ? { readinessCode } : {}),
+      ...(signinContinuation ? { signinContinuation } : {}),
     });
     return { ok: false, startupStatus: status, errors, evidence, ...(recovery ? { recovery } : {}),
       ...(probe ? { probe } : {}),
@@ -1809,7 +1887,7 @@ export class StartupOrchestrator {
         : continuity !== "fresh"
           ? `${held}The seat's conversation is kept, but it hasn't read ${input.heldInputs ? (input.heldInputs === 1 ? "that input" : "those inputs") : "all of its startup context"}; continuing isn't offered for a ${continuity} start.`
           : `${held}The seat hasn't read all of its startup context, and continuing isn't offered: ${why}. To deliver it, launch the seat fresh: rig seat launch ${shellQuote(input.binding.tmuxSession ?? "<seat>")} --fresh --stop --reason "<why>".`,
-    ], undefined, continuable, undefined, false, "post_delivery_readiness", true);
+    ], undefined, continuable, undefined, false, "post_delivery_readiness", true, undefined, refused.code);
   }
 
   /** Whether the runtime refused the last startup turn: an attention readiness code now (Claude's "Login expired ·
@@ -1872,6 +1950,10 @@ export class StartupOrchestrator {
     // Contained startup is passed at launch through the verified guest input file. A viewer can exit
     // between any observation and input; never use its host terminal as a fallback destination.
     if (input.adapter.environment) return { error: "Environment startup input was not passed through the guest launch; no host input was sent" };
+    if (input.continuationDeferred) {
+      input.heldInputs = (input.heldInputs ?? 0) + 1;
+      return null;
+    }
     if (input.inputDeliveryFailure) {
       input.heldInputs = (input.heldInputs ?? 0) + 1;
       return { error: `Later startup input was held: ${input.inputDeliveryFailure}` };
@@ -1903,7 +1985,18 @@ export class StartupOrchestrator {
       }
     }
     try {
-      const textResult = await this.tmuxAdapter.sendText(tmuxSession, text);
+      const beforePaste = input.automaticContinuation ? async (pane: string) => {
+          try {
+            await input.automaticContinuation!.beforePaste(pane);
+          } catch (error) {
+            input.continuationDeferred = error instanceof Error ? error.message : String(error);
+            input.heldInputs = (input.heldInputs ?? 0) + 1;
+            throw error; // The adapter has not pasted; its buffer cleanup still runs.
+          }
+      } : undefined;
+      const textResult = beforePaste
+        ? await this.tmuxAdapter.sendText(tmuxSession, text, undefined, { beforePaste })
+        : await this.tmuxAdapter.sendText(tmuxSession, text);
       if (!textResult.ok) {
         const error = (textResult as { message?: string }).message ?? "unknown";
         if (received) input.inputDeliveryFailure = `${error} Input may be staged; inspect it before retrying.`;
@@ -2065,9 +2158,11 @@ function isSessionIdentityAction(action: StartupAction): boolean {
   return action.type === "send_text" && action.value.startsWith("OpenRig session identity:");
 }
 
-/** #4547: the guidance file a Claude startup context records: the destination the startup selected, or null (follow the rig
- *  setting) when the rig setting names that same file at the write. */
-function claudeContextGuidanceFile(cwd: string, selected: string | undefined, rigSetting: string | null): string | null {
-  const file = seatGuidanceFile("claude-code", cwd, selected)!;
-  return file === seatGuidanceFile("claude-code", cwd, rigSetting) ? null : file;
+/** A classic launch's recorded `claude` lookup (seat-launch-environment's `claudeLookupFile`): a file's path, or the kind of
+ *  shell-only command it found. Unreadable, empty or `none`: null, and the launch's record falls back to its own lookup. */
+export function readClassicLookup(file: string): { kind: "path"; path: string } | { kind: "alias" | "function" } | null {
+  let text: string;
+  try { text = fs.readFileSync(file, "utf8").trim(); } catch { return null; }
+  if (text === "alias" || text === "function") return { kind: text };
+  return text.startsWith("/") ? { kind: "path", path: text } : null;
 }

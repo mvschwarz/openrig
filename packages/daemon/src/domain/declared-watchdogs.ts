@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { RigRepository } from "./rig-repository.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import type { RigSpecWatchdog } from "./types.js";
@@ -16,13 +16,15 @@ import type { WatchdogJob, WatchdogJobsRepository } from "./watchdog-jobs-reposi
 // - `rig down` stops the rig's active declared jobs with RIG_DOWN_STOP_REASON; only those resume.
 // - Archive and delete retire the rig's active and rig-down jobs (terminal, history kept); a later generation of the
 //   same rig name, or the unarchived rig, puts the same job back when its target starts. A person's stop is left as is.
+// - `rig remove` of a member retires the rig's active and rig-down jobs that target it, as archive does; if the member
+//   is added back, its next start puts the same job back.
 // - An apply retires the jobs of declarations the new spec no longer has; a rolled-back apply puts them back as they were.
 
 /** Who registers a declared job. `rig watchdog update` refuses the daemon's jobs, so they are edited through the spec. */
 export const DECLARED_WATCHDOG_REGISTRAR = "daemon@kernel";
 /** The stop reason `rig down` records; only a job stopped for this reason resumes when its target starts again. */
 export const RIG_DOWN_STOP_REASON = "rig down";
-export const DECLARED_RETIRED_REASONS = ["rig archived", "rig deleted"] as const;
+export const DECLARED_RETIRED_REASONS = ["rig archived", "rig deleted", "member removed"] as const;
 export type DeclaredRetiredReason = (typeof DECLARED_RETIRED_REASONS)[number];
 
 export interface DeclaredWatchdogDeps {
@@ -49,6 +51,16 @@ export function declaredWatchdogSpecYaml(decl: RigSpecWatchdog, rigName: string,
     message: decl.message,
     context: { declared_by: "rigspec", rig: rigName, declaration_id: decl.id, target_member: decl.target },
   });
+}
+
+/** The `pod.member` a declared job's spec names, or null when its spec doesn't. */
+function declaredTargetMember(specYaml: string): string | null {
+  try {
+    const member = (parseYaml(specYaml) as { context?: { target_member?: unknown } } | null)?.context?.target_member;
+    return typeof member === "string" ? member : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The canonical session a `pod.member` target has in a rig. */
@@ -179,11 +191,19 @@ export class DeclaredWatchdogs {
     return stopped;
   }
 
-  /** Archive and delete: retire the rig's active and rig-down jobs. A job a person stopped stays stopped. */
-  retireForRig(rigId: string, reason: DeclaredRetiredReason): void {
+  /** Archive, delete and `rig remove`: retire the rig's active and rig-down jobs (only those declared for `targetMember`
+   *  when given). A job a person stopped stays stopped. */
+  retireForRig(rigId: string, reason: DeclaredRetiredReason, targetMember?: string): void {
     for (const row of this.deps.jobsRepo.listDeclaredOwnedBy(rigId)) {
+      if (targetMember !== undefined && declaredTargetMember(row.specYaml) !== targetMember) continue;
       if (row.state === "active" || row.terminalReason === RIG_DOWN_STOP_REASON) this.deps.jobsRepo.markTerminal(row.jobId, reason);
     }
+  }
+
+  /** `rig remove`: retire the rig's jobs declared for the removed member. Matched on the member, not the session name:
+   *  `a-b.c` and `a.b-c` share a session name. */
+  retireForMember(rigId: string, logicalId: string): void {
+    this.retireForRig(rigId, "member removed", logicalId);
   }
 
   /** The launch warning for each declaration whose target did not start: its job stays unregistered until it does. */

@@ -137,17 +137,25 @@ On Linux, if Codex cannot run commands and reports `bwrap: loopback: Failed RTM_
 ask the machine owner to follow [OpenAI's sandbox prerequisites](https://developers.openai.com/codex/concepts/sandboxing#prerequisites),
 including its `bwrap` AppArmor profile guidance; changes to AppArmor are the owner's choice.
 
-**Choose permissions before starting the team.** Ordinary OpenRig launches use
-Codex's `-s workspace-write`, with approval policy from your native configuration,
-or Claude Code's `acceptEdits`, which still leaves commands subject to native
-rules and prompts. A team seat with no permission policy (or with `standard` or
-`open`, whose rules aren't applied at launch), per-seat choice or (for Codex)
-named profile also gets a per-launch
-[team default](rig-spec.md#team-launch-defaults): Claude runs ordinary `rig`
-commands, project reads and common tests without prompting, while lifecycle
-commands such as `rig up` and `rig down` still ask; Codex also gets the OpenRig
-workspace root and its pod's state directory as writable directories. The
-kernel's own seats get a wider operational default. Codex's
+**New Claude teams start in native Auto.** With no explicit policy, native rules
+or saved seat choice, OpenRig records Auto for each new Claude seat, including
+starter and factory, and passes `--permission-mode auto`. Auto lets Claude decide
+which actions can proceed; it is not bypass and can still prompt. You do not
+have to choose a mode before starting. To choose Manual, ask the operator or use
+`rig seat set-permissions <seat> --mode manual --reason "Prefer Manual" --operator <your-name>`
+for its next managed launch. `--operator` records who made the choice when you
+run the command outside a managed seat. See [team launch defaults](rig-spec.md#team-launch-defaults)
+to select Manual before a team's first launch. Existing teams and explicit
+Manual/custom choices keep their settings. Auto uses the [managed launch
+environment](rig-spec.md#launch-environment), so declare any extra shell variables
+in the rig's `env:`. If Auto support or its launch context is unavailable, OpenRig
+reports why and launches with the earlier defaults; it keeps the saved choice.
+
+Codex keeps `-s workspace-write` with its native approval configuration. A
+Codex seat without a policy, per-seat choice or named profile also gets the
+OpenRig workspace root and its pod's state directory as writable directories.
+Older Claude teams retain their allowance-based default; declared policies
+keep their existing meaning. Kernel defaults are unchanged. Codex's
 sandbox normally blocks network access, including the local OpenRig daemon, so
 before that plain launch OpenRig asks Codex for its own configuration and adds
 network access inside the sandbox only when Codex answers that no configuration
@@ -215,15 +223,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.32/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.32/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.31/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.32/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.31` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.32` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -249,11 +257,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.32/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.31/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.32/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -573,7 +581,8 @@ follow-up the agent needs to perform.
 On native Windows, `--window` without `--provider herdr` asks Windows Terminal (`wt.exe`) for one
 new window: a tab per page and a pane per local seat, each running the same psmux attach as
 `rig attach` (read-only seats with `-r`). It reports a window request, as on Linux; verify what
-appeared. Seats on other hosts are listed as degraded rather than attached.
+appeared. Seats on other hosts are listed as degraded rather than attached. `rig terminal open --all`
+without `--provider herdr` requests one such window per non-empty local rig.
 
 OpenRig's Herdr launch and its printed manual command keep your personal Herdr
 config when present. If it is absent, OpenRig creates private sidebar defaults;
@@ -983,12 +992,14 @@ What it costs:
   runtime; the YAML you imported keeps the old one, so a later converge against
   it reports a deferred `change_runtime`. Export the rig, or edit the member's
   `runtime:`, to keep them in step.
-- **Source settings are cleared, not mapped.** The model, effort, Codex profile
-  and an explicit native permission choice don't carry over, and neither does a
-  model or effort the agent spec declares for the source runtime. Member and rig
-  permission policy are kept. An account move within one runtime (`--account-home`,
-  or back to the configured account) keeps the seat's own permission choice, so a
-  seat set to Manual stays in Manual.
+- **On a change of runtime, source settings are cleared, not mapped.** The model,
+  effort, Codex profile and an explicit native permission choice don't carry over,
+  and neither does a model or effort the agent spec declares for the source
+  runtime. Member and rig permission policy are kept.
+- **An account move within one runtime keeps the seat's own settings.** With
+  `--account-home`, or back to the configured account, the seat keeps its model,
+  effort, advisor, Codex profile and permission choice unless you give one, so a
+  seat set to Manual stays in Manual and one set to another model stays on it.
 - **Two processes until cutover.** The successor runs on the target's account
   while the switch is open.
 - **OpenRig adds allow rules for the switch's own steps.** A Claude successor reads
@@ -1002,9 +1013,16 @@ What it costs:
   it follows the seat's permission mode: it can ask, or under `dontAsk` be denied. The read-only ones (`rig whoami`, `rig queue whoami`,
   `rig queue list`, `rig queue show`) stay allowed in that Claude conversation
   until a fresh launch, including a relaunch that continues it unless the seat
-  records Claude rules of its own. Everything else follows the mode. If it stops
-  at any other prompt nobody answers, the switch ends without moving the seat and
-  says which prompt it was waiting at.
+  records Claude rules of its own. Everything else follows the mode. Another
+  permission prompt from a Claude successor goes where the seat's own prompts go
+  (its person's Needs you, or its return route), and the switch waits up to an
+  hour from its start for the person, then gives the successor its usual time to
+  confirm, holding the seat's messages and queue wakes meanwhile.
+  `rig seat set-runtime` returns at once and names the question, and
+  `rig seat status` shows the switch and how it ended. If the question is still
+  open at the hour, the switch ends without moving the seat and withdraws it. If
+  no one can be asked, the switch ends at its usual deadline without moving the
+  seat. Either way it says which prompt it was waiting at.
 - **Messages are held during the switch.** A `rig send` to the seat while it
   switches isn't typed; it says the seat is switching and until when. Send it
   again afterwards to reach whoever holds the seat.
@@ -1477,17 +1495,18 @@ instance and entry packet. If you retry the original command, reuse that key.
 
 ## Have your agent configure permissions
 
-For a team with no permission policy, your agent recommends keeping the
+For a new team with no explicit permission choice, your agent keeps the
 [team default](rig-spec.md#team-launch-defaults), unless you already made an
-explicit choice for these harnesses and this scope. It offers additional
+explicit choice for these harnesses and this scope. New Claude teams use native Auto
+without a choose-first question; ask for Manual if you prefer it. It offers additional
 remembered allowances only if you want them:
 
 > Remember these selected OpenRig commands in your native settings for this
 > project? This is separate from the team launch default; stricter rules and
-> Claude lifecycle asks remain. **Yes / No — keep the team default**
+> any existing lifecycle asks remain. **Yes / No — keep the team default**
 
-A remembered allowance can cover the whole `rig` family, but on Claude team
-seats lifecycle commands such as `rig up` and `rig down` still ask. It is not
+A remembered allowance can cover the whole `rig` family, but on older Claude teams
+retaining the allowance-based default, lifecycle commands such as `rig up` and `rig down` still ask. It is not
 global YOLO or permission to invent work. The scope is your personal settings
 for this project unless you explicitly choose user-wide sessions, which can
 affect your other projects.
@@ -1617,7 +1636,10 @@ it without changing that inherited policy. `floor` selects the existing normal
 launch path (including a Codex named profile when configured); it does not
 rewrite a native profile or force its approval settings. An explicit `floor`
 also replaces any team or kernel launch default with the plain floor flags;
-`inherit` brings the default back.
+`inherit` clears the saved choice and returns to the current member/rig policy,
+or the earlier allowance-based team default when no policy is set. It does not
+re-create the native Auto choice recorded when a new Claude team was created;
+use `--mode auto` to choose Auto explicitly.
 
 Codex and Claude accept `floor` and `full_bypass`. Additional Claude native modes,
 including `auto`, require support advertised by the managed executable's help.
@@ -1625,6 +1647,20 @@ OpenRig resolves the first executable on its managed launch PATH at the seat's
 absolute working directory, then uses that exact path for discovery and launch.
 It does not use interactive shell aliases or a shell's modified PATH. Relative
 PATH entries and a relative `CLAUDE_CONFIG_DIR` resolve from the seat directory.
+
+That lookup decides a Claude seat's first launch: with a mode selected, OpenRig's
+managed launch PATH; otherwise the `claude` the pane's shell finds, a wrapper or
+shim first on that shell's PATH included. Each launch records the `claude` it
+started through, as found (`~/.local/bin/claude`, for example, never the versioned
+file it points to), and every later launch that names no executable reuses it: a
+move back, a mode change, `rig seat launch --fresh`, `rig up --existing` and a
+restart in place. So a seat keeps its Claude installation and wrapper, and picks up
+that installation's updates. To change which Claude a seat runs, change what that
+launcher runs; when the recorded launcher is gone, the next launch looks `claude`
+up again and records what it finds. A `claude` that is a shell alias or function
+runs only in that shell: a later launch without a mode looks it up there again,
+while a launch with a mode, or a restart in place, runs the file instead and says
+so.
 
 In `plan` mode Claude Code answers with Sonnet when the seat's model is the alias
 `haiku` (a full Haiku model id, set with `rig seat set-model`, keeps Haiku), and the
@@ -1661,10 +1697,14 @@ and `off` for ordinary automatic sends (`--enabled false`).
 
 ### Claude Code: a different launch flag
 
-In the shipped `starter`, `dev-build` runs Claude Code. For a **Claude Code** seat,
-OpenRig normally passes `--permission-mode acceptEdits`: edits can proceed, while
-other actions follow native rules and prompts. For a seat with no permission
-policy (or with `standard` or `open`) and no per-seat choice it also passes the per-launch team default (`--settings` allowing ordinary
+In a newly created `starter`, `dev-build` runs Claude Code in native Auto
+(`--permission-mode auto`) unless you select a policy, native rules or another
+seat mode. Auto can still prompt; user, project and managed settings apply.
+
+Existing Claude seats with no permission policy (or with `standard` or `open`)
+and no per-seat choice keep `--permission-mode acceptEdits`: edits can proceed,
+while other actions follow native rules and prompts. They also keep the
+per-launch team default (`--settings` allowing ordinary
 `rig` commands, project reads and common tests, with a session hook asking for
 lifecycle commands while allowing literal help forms such as `rig down --help`);
 personal and project rules still apply. Nothing is written to your settings files. To explicitly select the bypass launch flag for that rig:

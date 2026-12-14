@@ -393,6 +393,8 @@ export class RigRepository {
   onRigArchived?: (rig: { id: string; name: string }) => void;
   onRigUnarchived?: (rig: { id: string; name: string }) => void;
   onRigDeleted?: (rig: { id: string; name: string }) => void;
+  /** #4398: runs in the node delete's transaction, so a hook that throws keeps the node. */
+  onNodeDeleted?: (node: { rigId: string; rigName: string; logicalId: string }) => void;
   constructor(db: Database.Database) {
     this.db = db;
   }
@@ -1367,7 +1369,14 @@ export class RigRepository {
   }
 
   deleteNode(nodeId: string): void {
-    this.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
+    this.db.transaction(() => {
+      const node = this.onNodeDeleted
+        ? this.db.prepare("SELECT n.rig_id AS rigId, r.name AS rigName, n.logical_id AS logicalId FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
+          .get(nodeId) as { rigId: string; rigName: string; logicalId: string } | undefined
+        : undefined;
+      const result = this.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
+      if (node && result.changes > 0) this.onNodeDeleted?.(node);
+    })();
   }
 
   setServicesRecord(rigId: string, record: RigServicesRecordInput): RigServicesRecord {

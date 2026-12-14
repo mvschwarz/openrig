@@ -12,6 +12,7 @@ import { fetchWithTimeout } from "../fetch-with-timeout.js";
 import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
 import { daemonExposure, daemonListenerBearerWarning, daemonListenerLines, interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
@@ -439,7 +440,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
                 + `utilization ${(el.utilization * 100).toFixed(0)}%, last-tick age ${el.lastTickAgeMs.toFixed(0)}ms`,
               );
             }
-            console.log("  Recovery: restart the daemon only (`rig daemon stop && rig daemon start`) — this preserves the tmux seats.");
+            console.log(`  Recovery: restart the daemon only (${DAEMON_RESTART_HINT}) — this preserves the tmux seats.`);
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }

@@ -161,6 +161,18 @@ describe("Claude current conversation at shutdown", () => {
     expect(f.tmux.listPanes).toHaveBeenLastCalledWith(f.name, true);
   });
 
+  it.each([true, false])("captures the current conversation across a missing argument sample (missing first=%s)", async missingFirst => {
+    const f = fixture();
+    let reads = 0;
+    f.listClaudeProcesses.mockImplementation(async () => {
+      const readable = (++reads > 1) === missingFirst;
+      return f.rows.map(row => row.pid === 901 ? { ...row,
+        argv: readable ? ["claude", "--session-id", oldId, "--name", f.name] : null } : row);
+    });
+    expect(await f.refresher.captureClaudeSessionId(f.name, { nodeId: f.node.id })).toBe(newId);
+    expect(reads).toBe(2);
+  });
+
   it("resolves a relative Claude config directory against the seat's directory, not the daemon's", async () => {
     // The PID file is under the seat's directory; the daemon names its config dir relatively and runs elsewhere.
     const f = fixture("scrape", path.join(root, ".claude"), { daemonConfigDir: ".claude" });

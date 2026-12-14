@@ -4,6 +4,7 @@ import { rmdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, toNamespacedPath } from "node:path";
 import { createWindowsPrivateDirectory, createWindowsPrivateDirectoryAsync } from "./private-text-file.js";
+import { ADD_TYPE_TEMP } from "./windows-add-type-temp.js";
 
 // Open the selected file itself, not the target of a final reparse point. The
 // same handle supplies type, link count, owner and bytes; no path-based ACL race.
@@ -394,6 +395,18 @@ public static class OpenRigOwnedText {
 }
 `;
 
+const HELPER_NAME = "owned-text.exe";
+// CodeDom's default scratch directory creation can fail on Windows Server even
+// with a short TEMP. Use the private directory we already created for both paths.
+const COMPILE_HELPER = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'" + ADD_TYPE_TEMP + `
+$parameters = New-Object System.CodeDom.Compiler.CompilerParameters
+$null = $parameters.ReferencedAssemblies.Add('System.dll')
+$null = $parameters.ReferencedAssemblies.Add('System.Core.dll')
+$parameters.TempFiles = [System.CodeDom.Compiler.TempFileCollection]::new($env:TEMP, $false)
+$parameters.OutputAssembly = [IO.Path]::Combine($env:TEMP, '${HELPER_NAME}')
+$parameters.GenerateExecutable = $true
+Add-Type -TypeDefinition ([Console]::In.ReadToEnd()) -CompilerParameters $parameters
+`;
 let executable: string | undefined;
 let compiling: Promise<string> | undefined;
 function retireFailedCompilation(file: string, directory: string, error: unknown): void {
@@ -414,12 +427,11 @@ async function nativeHelperAsync(): Promise<string> {
   if (executable) return executable;
   if (!compiling) compiling = (async () => {
     const directory = await createWindowsPrivateDirectoryAsync(tmpdir());
-    const file = join(directory, "owned-text.exe");
-    const script = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; Add-Type -TypeDefinition ([Console]::In.ReadToEnd()) -OutputAssembly $env:OPENRIG_OWNED_TEXT_HELPER -OutputType ConsoleApplication";
+    const file = join(directory, HELPER_NAME);
     await new Promise<void>((resolveRun, reject) => {
       const compiler = execFile(windowsPowerShell(),
-        ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-        { env: { ...process.env, TEMP: directory, TMP: directory, OPENRIG_OWNED_TEXT_HELPER: file }, windowsHide: true, timeout: 10_000 },
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(COMPILE_HELPER, "utf16le").toString("base64")],
+        { env: { ...process.env, TEMP: directory, TMP: directory }, windowsHide: true, timeout: 10_000 },
         error => error ? reject(error) : resolveRun());
       compiler.stdin!.end(FILE_SOURCE);
     }).catch(error => { retireFailedCompilation(file, directory, error); throw error; });
@@ -454,12 +466,11 @@ export async function assessWindowsFilePermissions(fd: number): Promise<{ owned:
 function nativeHelper(): string {
   if (executable) return executable;
   const directory = createWindowsPrivateDirectory(tmpdir());
-  const file = join(directory, "owned-text.exe");
-  const script = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; Add-Type -TypeDefinition ([Console]::In.ReadToEnd()) -OutputAssembly $env:OPENRIG_OWNED_TEXT_HELPER -OutputType ConsoleApplication";
+  const file = join(directory, HELPER_NAME);
   try {
     execFileSync(windowsPowerShell(),
-      ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-      { env: { ...process.env, TEMP: directory, TMP: directory, OPENRIG_OWNED_TEXT_HELPER: file }, input: FILE_SOURCE, windowsHide: true, timeout: 10_000, stdio: "pipe" });
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(COMPILE_HELPER, "utf16le").toString("base64")],
+      { env: { ...process.env, TEMP: directory, TMP: directory }, input: FILE_SOURCE, windowsHide: true, timeout: 10_000, stdio: "pipe" });
   } catch (error) { retireFailedCompilation(file, directory, error); throw error; }
   executable = file;
   process.once("exit", () => {

@@ -85,6 +85,18 @@ describe("ACP JSON-RPC over stdio", () => {
     await expect(peer.request("session/new", { cwd: "/tmp", mcpServers: [] })).rejects.toBeInstanceOf(JsonRpcTransportClosed);
   });
 
+  it("rejects requests when the agent's stdout ends before the process exits", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "pipe" });
+    children.push(child);
+    const peer = new StdioJsonRpcPeer(child);
+    const pending = peer.request("initialize", {});
+    // Simulate EOF on the pipe while the agent process remains alive.
+    child.stdout.push(null);
+    await expect(pending).rejects.toBeInstanceOf(JsonRpcTransportClosed);
+    expect(child.exitCode).toBeNull();
+    await expect(peer.request("session/new", {})).rejects.toBeInstanceOf(JsonRpcTransportClosed);
+  });
+
   it("closing stdin detaches and reports the agent's exit", async () => {
     const { peer } = agent();
     await session(peer);

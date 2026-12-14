@@ -250,12 +250,18 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
       return c.json({ ok: true, session, runtime: "pi", state: service.getState(resolved.sessionName, resolved.node.node_id) });
     }
     if (!enforcer) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
+    // #4839: the context monitor polls a seat by its physical session name, and the delay is kept under that name.
+    const physical = resolved?.sessionName ?? session;
     if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.cwd, runtime: seat.runtime });
+    if (seat && physical !== session) enforcer.recoverSeat({ sessionName: physical, cwd: seat.cwd, runtime: seat.runtime });
     const preparation = enforcer.getPreparationState(session);
     const stranded = enforcer.getStrandedCompaction(session);
     const owedRestore = enforcer.getOwedRestore(session);
     const preparationNotice = enforcer.getPreparationNotice(session);
+    // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
+    const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
     return c.json({ ok: true, session, state: enforcer.getManualCompactionState(session), preparation,
+      ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),
       ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),

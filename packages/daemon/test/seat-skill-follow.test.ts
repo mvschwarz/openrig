@@ -38,6 +38,48 @@ describe("a restore brings a following skill's copy up to its source, and keeps 
     return { paths, sourceOf, put, launched, copy };
   }
 
+  it.each(["claude-code", "codex"].flatMap(runtime => ["file", "directory"].map(metadata => ({ runtime, metadata }))))(
+    "$runtime: restore leaves repository metadata out when .git is a $metadata", ({ runtime, metadata }) => {
+      const { paths, sourceOf, put, launched, copy } = seat(runtime);
+      launched("infra-review", { "SKILL.md": "v1", ".gitignore": "generated/", ".github/guide.md": "guide" });
+      const source = sourceOf("infra-review");
+      put(join(source, metadata === "file" ? ".git" : ".git/HEAD"), "repository metadata");
+      put(join(source, "nested/.git/HEAD"), "nested repository metadata");
+      const selected = { selected: new Set(["infra-review"]), following: [{ id: "infra-review", source }] };
+
+      expect(followSeatSkills(paths, selected)).toEqual({ refreshed: [], added: [], removed: [], warnings: [] });
+      cleanSeatSkills(paths);
+      expect(followSeatSkills(paths, selected).warnings).toEqual([]);
+      expect(rehydrateSeatSkills(paths).missing).toEqual([]);
+      expect(existsSync(join(paths.skillsRoot, "infra-review/.git"))).toBe(false);
+      expect(existsSync(join(paths.skillsRoot, "infra-review/nested/.git"))).toBe(false);
+      expect(copy("infra-review", ".gitignore")).toBe("generated/");
+      expect(copy("infra-review", ".github/guide.md")).toBe("guide");
+
+      put(join(source, "SKILL.md"), "v2");
+      expect(followSeatSkills(paths, selected).refreshed).toEqual(["infra-review"]);
+      expect(copy("infra-review", "SKILL.md")).toBe("v2");
+      expect(existsSync(join(paths.skillsRoot, "infra-review/.git"))).toBe(false);
+      expect(existsSync(join(paths.skillsRoot, "infra-review/nested/.git"))).toBe(false);
+    },
+  );
+
+  it.each(["file", "directory"])("keeps a person's target .git %s in the ownership inventory", metadata => {
+    const { paths, sourceOf, put, launched, copy } = seat();
+    launched("infra-review", { "SKILL.md": "v1" });
+    const personal = metadata === "file" ? ".git" : ".git/HEAD";
+    put(join(paths.skillsRoot, "infra-review", personal), "personal metadata");
+    put(join(sourceOf("infra-review"), "SKILL.md"), "v2");
+
+    const result = followSeatSkills(paths, { selected: new Set(["infra-review"]),
+      following: [{ id: "infra-review", source: sourceOf("infra-review") }] });
+
+    expect(result.refreshed).toEqual([]);
+    expect(result.warnings.join("\n")).toContain("is not a file OpenRig wrote");
+    expect(copy("infra-review", "SKILL.md")).toBe("v1");
+    expect(copy("infra-review", personal)).toBe("personal metadata");
+  });
+
   it("refreshes an unchanged copy from its changed source, and records the new bytes", () => {
     const { paths, sourceOf, put, launched, copy } = seat();
     launched("infra-review", { "SKILL.md": "v1", "scripts/check.sh": "check v1" });
@@ -359,6 +401,7 @@ describe("a launch records which of a seat's skills follow their source", () => 
 
   const realFs = {
     readFile: (p: string) => readFileSync(p, "utf8"), writeFile: (p: string, c: string) => writeFileSync(p, c),
+    readBytes: (p: string) => readFileSync(p),
     exists: (p: string) => existsSync(p), mkdirp: (p: string) => { mkdirSync(p, { recursive: true }); },
     copyFile: (a: string, b: string) => writeFileSync(b, readFileSync(a)),
     statMode: (p: string) => statSync(p).mode, chmod: chmodSync,

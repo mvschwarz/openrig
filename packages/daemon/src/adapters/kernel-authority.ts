@@ -1,3 +1,4 @@
+import { literalPath } from "../domain/managed-restore-read-access.js";
 import { validateClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, validateClaudeAutoMode } from "../domain/claude-auto-mode.js";
 import type { NodeBinding } from "../domain/runtime-adapter.js";
@@ -6,7 +7,8 @@ import { isValidThresholdPercent } from "../domain/claude-compaction-enforcer.js
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { shellQuote } from "./shell-quote.js";
 import { fileURLToPath } from "node:url";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
 import { HOOK_BRIDGE_TIMEOUT_SECONDS } from "../domain/hook-bridge.js";
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 
@@ -121,6 +123,34 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     return args;
   }
   return choice.kernelAuthority ? [] : nonInterruptiveArgs(runtime, choice);
+}
+
+/** The team default's one write outside the project: the team's roster, `<workspace.root>/rosters/<rig>.json`, which a starter
+ *  or factory lead writes on its first move. JSON files directly in that folder only, as an Edit rule (Claude's rule for every
+ *  file-writing tool), at the root as configured and where it resolves. Only a seat on the team default gets it; none
+ *  without an absolute workspace root. */
+export function teamRosterEditRules(choice: Pick<LaunchChoice, "teamPermissionDefault" | "kernelAuthority" | "permissionMode" | "launchPosture">,
+  workspaceRoot: string | null | undefined): string[] {
+  if (choice.kernelAuthority || !choice.teamPermissionDefault || choice.permissionMode
+    || (choice.launchPosture && choice.launchPosture !== "floor")) return [];
+  // `//` anchors a Claude path rule at the filesystem root. The directory is literal; only the JSON suffix is a glob.
+  return rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`);
+}
+
+function rosterDirectories(root: string | null | undefined): string[] {
+  if (!root || !path.isAbsolute(root)) return [];
+  let real = root;
+  try { real = realpathSync(root); } catch { /* not there yet: the configured spelling only */ }
+  return [...new Set([root, real])];
+}
+
+/** Exact automatic rules a captured launch may carry for this workspace. Reconcile them before applying the current
+ *  selection, including the earlier unescaped, trimmed spelling; unrelated authored rules are left alone. */
+export function replacedTeamRosterEditRules(workspaceRoot: string | null | undefined): string[] {
+  return [...new Set([
+    ...rosterDirectories(workspaceRoot).map(dir => `Edit(/${literalPath(path.join(dir, "rosters"))}/*.json)`),
+    ...rosterDirectories(workspaceRoot?.trim()).map(dir => `Edit(/${path.join(dir, "rosters")}/*.json)`),
+  ])];
 }
 
 /** Adds allow rules to the launch's one --settings value, beside any already there. Native deny and ask rules still win. */

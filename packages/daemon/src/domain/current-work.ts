@@ -792,6 +792,10 @@ export interface WorkCandidateLookups {
 
 const MISSIONS_ON_HOST_LIMIT = 30;
 
+/** A lineage id kept qualified by its sender because it maps to no row of that sender here (#4658 follow-up):
+ *  `pushed:<host>:<id>` for a push, `pulled:<entry>:<id>` for a pull. */
+const QUALIFIED_LINEAGE_ID = /^(?:pushed|pulled):[^:]+:./;
+
 const BLOCK_SCALAR = new Set(["|", ">", "|-", ">-", "|+", ">+"]);
 
 /**
@@ -971,6 +975,14 @@ export function deriveWorkCandidates(
     }
     let found = false;
     for (const ancestorId of ancestry) {
+      // A lineage id kept qualified by its sender (routes/queue.ts) is also a valid local queue id; it is never the
+      // local row created with the same id. A row's own handoff link names a local row.
+      if (ancestorId !== row.handedOffFrom && QUALIFIED_LINEAGE_ID.test(ancestorId)) {
+        unknown.push({ qitemId, summary,
+          reason: `handoff ancestor ${ancestorId} is a qualified lineage id, not a local row here; no mission assumed` });
+        found = true;
+        break;
+      }
       const ancestor = lookups.getRow(ancestorId);
       if (!ancestor) {
         unknown.push({ qitemId, summary,

@@ -114,6 +114,17 @@ describe("waiting for new work addressed to a seat", () => {
     expect(result.items.map((item) => [item.qitemId, item.summary])).toEqual([[mine.qitemId, "my work"]]);
   });
 
+  it("with the cursor it gave, OpenRig's own record of a wake attempt doesn't make unchanged work new again", async () => {
+    const row = await create(SEAT, "already seen");
+    const { cursor } = await wait(null, 0);
+    // A wake that reached the seat at its usage limit writes a daemon note on the row (#4756): bookkeeping, not a change.
+    repo.recordNudgeAttempt(row.qitemId, "sent", { asOf: "2026-12-11T00:00:00.000Z", resetsAt: "2026-12-11T05:00:00.000Z" });
+    expect((db.prepare("SELECT MAX(transition_id) AS id FROM queue_transitions WHERE qitem_id = ?").get(row.qitemId) as { id: number }).id)
+      .toBeGreaterThan(cursor);
+    expect(readInboxWork(repo, SEAT, cursor).items).toEqual([]);
+    expect(readInboxWork(repo, SEAT, null).items.map((item) => item.qitemId)).toEqual([row.qitemId]);
+  });
+
   describe("GET /api/queue/wait", () => {
     const app = () => {
       const hono = new Hono();

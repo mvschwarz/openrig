@@ -27,6 +27,9 @@ describe("SWEEP-c — boot-only config keys warn while the daemon runs", () => {
     vi.unstubAllEnvs();
     const out = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
     expect(out).toMatch(/next daemon restart|restart the daemon/i);
+    expect(out).toContain(process.platform === "win32"
+      ? 'in PowerShell: `rig daemon stop; if ($?) { rig daemon start }`'
+      : '`rig daemon stop && rig daemon start`');
   });
 
   it("tmux selection reports both restart and pending live-session migration", async () => {

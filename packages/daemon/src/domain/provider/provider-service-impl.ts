@@ -13,9 +13,9 @@ import {
   AGENT_ACTIVITY_FRESHNESS_MS,
   type AgentActivityStore,
 } from "../agent-activity-store.js";
-import { getNodeInventory } from "../node-inventory.js";
-import { RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "../seat-runtime-home.js";
-import { readClaudeSeatTokenRef } from "../claude-seat-token.js";
+import { getNodeInventoryForRigs } from "../node-inventory.js";
+import { RUNTIME_HOME_VAR, seatRuntimeHome, seatRuntimeHomeReader, type HomeRuntime } from "../seat-runtime-home.js";
+import { claudeSeatTokenRefReader, readClaudeSeatTokenRef } from "../claude-seat-token.js";
 import { readCodexAuthMetadata, type CodexAuthMetadata } from "./codex-auth-reader.js";
 import { collectFourBlockReadModel, type ProviderSeat } from "./provider-collect.js";
 import { configuredSeatAccounts } from "./provider-seat-accounts.js";
@@ -265,24 +265,30 @@ export class ProviderServiceImpl implements ProviderService {
   /** Every seat on this daemon with its node, as the read model lists them. */
   private seatEntries(): Array<{ nodeId: string; rigId: string; seat: ProviderSeat }> {
     const seats: Array<{ nodeId: string; rigId: string; seat: ProviderSeat }> = [];
-    for (const rig of this.deps.listRigs()) {
-      for (const entry of getNodeInventory(this.deps.db, rig.id)) {
-        if (!entry.canonicalSessionName) continue;
-        const runtime = entry.runtime ?? "unknown";
-        const runtimeHome = Object.hasOwn(RUNTIME_HOME_VAR, runtime)
-          ? seatRuntimeHome(this.deps.db, entry.nodeId, runtime as HomeRuntime)
-          : {};
-        // The launch's own reader says whether the seat has a token reference; #3148's resolver names its label.
-        const tokenRef = runtime === "claude-code" ? readClaudeSeatTokenRef(this.deps.db, entry.nodeId) : null;
-        seats.push({ nodeId: entry.nodeId, rigId: rig.id, seat: {
-          seatSession: entry.canonicalSessionName,
-          rigName: entry.rigName ?? "",
-          runtime,
-          lifecycleState: entry.lifecycleState,
-          ...(runtimeHome.home || runtimeHome.ignored ? { runtimeHome } : {}),
-          ...(tokenRef && entry.configuredAccount ? { claudeToken: { label: entry.configuredAccount, ...(tokenRef.kind ? { kind: tokenRef.kind } : {}) } } : {}),
-        } });
-      }
+    const rigs = this.deps.listRigs();
+    // One batched read for every rig: the wake ladder reads this model each tick, and the per-rig read repeats its
+    // fleet-wide lookups once per rig. Each rig's entries are the same, in the same order.
+    const inventories = getNodeInventoryForRigs(this.deps.db, new Set(rigs.map((rig) => rig.id)));
+    const listed = rigs.flatMap((rig) => (inventories.get(rig.id) ?? []).flatMap((entry) =>
+      entry.canonicalSessionName ? [{ rig, entry, seatSession: entry.canonicalSessionName }] : []));
+    // The seats' homes and token references, read for all of them together rather than in statements per seat.
+    const homeOf = seatRuntimeHomeReader(this.deps.db, listed.map(({ entry }) => entry.nodeId));
+    const tokenRefOf = claudeSeatTokenRefReader(this.deps.db, listed.filter(({ entry }) => entry.runtime === "claude-code").map(({ entry }) => entry.nodeId));
+    for (const { rig, entry, seatSession } of listed) {
+      const runtime = entry.runtime ?? "unknown";
+      const runtimeHome = Object.hasOwn(RUNTIME_HOME_VAR, runtime)
+        ? homeOf(entry.nodeId, runtime as HomeRuntime)
+        : {};
+      // The launch's own reader says whether the seat has a token reference; #3148's resolver names its label.
+      const tokenRef = runtime === "claude-code" ? tokenRefOf(entry.nodeId) : null;
+      seats.push({ nodeId: entry.nodeId, rigId: rig.id, seat: {
+        seatSession,
+        rigName: entry.rigName ?? "",
+        runtime,
+        lifecycleState: entry.lifecycleState,
+        ...(runtimeHome.home || runtimeHome.ignored ? { runtimeHome } : {}),
+        ...(tokenRef && entry.configuredAccount ? { claudeToken: { label: entry.configuredAccount, ...(tokenRef.kind ? { kind: tokenRef.kind } : {}) } } : {}),
+      } });
     }
     return seats;
   }

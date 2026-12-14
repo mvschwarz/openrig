@@ -22,7 +22,7 @@ export interface ProcessTableRow {
   /** lstart, in local time: the identity half of pid + start time. */
   startedAt: string;
   command: string;
-  /** Linux Codex's exact argv from this same /proc cmdline sample; null when unreadable or malformed. */
+  /** Exact argv for Codex and foreground processes from this same /proc sample; null when unreadable or malformed. */
   argv?: string[] | null;
   /** The run state's letter from the same /proc stat line (`Z` is a zombie, proc_pid_stat(5) field 3). Absent where it
    *  wasn't read: `ps` on other platforms isn't asked for it. */
@@ -319,7 +319,7 @@ function procRow(pid: string, stat: ProcFile, cmdlineFile: ProcFile | null, star
     state: fields[0],
     startedAt: startedAt(Number(fields[19])),
     command,
-    ...(name === "codex" ? { argv: typeof cmdlineFile === "string"
+    ...(name === "codex" || (Number(fields[2]) > 0 && fields[2] === fields[5]) ? { argv: typeof cmdlineFile === "string"
       ? parseLinuxProcessArguments(Buffer.from(cmdlineFile, "latin1")) : null } : {}),
   };
 }

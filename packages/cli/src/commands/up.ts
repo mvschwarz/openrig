@@ -579,8 +579,11 @@ wait expires, check rig ps before deciding what to do next.
       // never a bare connection failure (the false-failure that caused the
       // outage's wrong next move). No operation id is surfaced client-side
       // on timeout today, so the honest message is the MVP floor.
-      const printHonestTimeout = (err: DaemonConnectionError): void => {
-        console.error(`The CLI timed out waiting for the daemon, but the operation may STILL BE IN PROGRESS.`);
+      const printUnconfirmedApply = (err: DaemonConnectionError): void => {
+        const description = err instanceof DaemonTimeoutError
+          ? "The CLI timed out waiting for the daemon"
+          : "The CLI did not receive a response from the daemon";
+        console.error(`${description}, but the operation may STILL BE IN PROGRESS.`);
         console.error(`This does not mean the operation failed; the daemon may still be processing it.`);
         console.error(`Verify the actual state with: rig ps`);
         console.error(`(underlying: ${err.message})`);
@@ -605,7 +608,7 @@ wait expires, check rig ps before deciding what to do next.
         }, { timeoutMs }); // #1654: a plan runs an apply's preflight, Codex profile probes included
       } catch (err) {
         if (err instanceof DaemonConnectionError && !opts.plan) {
-          printHonestTimeout(err);
+          printUnconfirmedApply(err);
           return;
         }
         if (opts.plan && (err instanceof DaemonTimeoutError || (err instanceof DaemonConnectionError && err.writeOutcome === "unknown"))) {

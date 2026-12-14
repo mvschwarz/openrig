@@ -277,7 +277,7 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         `If you need the requester's decision, ask with rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. On a supporting hub this keeps this same work blocked on the question receipt. An unsupported hub writes no question or wait; keep the work open and report that limit. Never put the question only in a private note or substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
       ].join("\n"),
-      tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`],
+      tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`, `network-requester:${item.sourceSession}`],
     });
   } catch (error) {
     const code = error instanceof QueueRepositoryError ? error.code : null;

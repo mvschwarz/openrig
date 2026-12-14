@@ -668,7 +668,8 @@ describe("current draft-aware delivery through the real transport", () => {
     });
     f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a === text) unreadable = true; };
     const first = await f.send("unreadable-paste", text, { verify: false });
-    expect(first).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown" });
+    expect(first).toMatchObject({ ok: false, sent: true, reason: "draft_input_unknown",
+      inputReadFailure: { status: "unknown", reason: "unrecognized_composer", cursor: { present: true, valid: true, atEnd: null } } });
     expect(first.error).toContain("Enter was not sent");
     unreadable = false;
     expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ ok: true, sent: true });

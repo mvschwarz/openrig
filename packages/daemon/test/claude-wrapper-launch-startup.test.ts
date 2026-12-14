@@ -60,6 +60,47 @@ describe("a Claude launched through a #! wrapper script", () => {
       ok: true, resumeToken: token, launchedProcess: { pid: 102, startedAt } });
   });
 
+  it.each([script, { executable: binary, executableIsScript: false }])(
+    "recovers a missing argument read after pinning the managed launch: %j", async launch => {
+      const { adapter, binding, set } = seat(launch);
+      await adapter.launchHarness(binding, { name });
+      expect((await adapter.checkReady(binding)).ready).toBe(true);
+      const argv = [binary, "--permission-mode", "auto", "--resume", token, "--name", name];
+      set(rowsWith({ argv }));
+      expect((await adapter.checkReady(binding)).ready).toBe(true);
+    });
+
+  it("retains known arguments when an unreadable sample still proves the launch", async () => {
+    const { adapter, binding, set } = seat(script);
+    await adapter.launchHarness(binding, { name });
+    const argv = [binary, "--permission-mode", "auto", "--resume", token, "--name", name];
+    set(rowsWith({ argv }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+    set(rowsWith({ argv: null }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+    // Both executable spellings identify Claude, but the later readable arguments differ.
+    set(rowsWith({ argv: ["claude", ...argv.slice(1)] }));
+    expect((await adapter.checkReady(binding)).ready).toBe(false);
+    set(rowsWith({ argv }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+  });
+
+  it("keeps learned argument boundaries across a missing read", async () => {
+    const { adapter, binding, set } = seat(script);
+    await adapter.launchHarness(binding, { name });
+    const first = [binary, "--permission-mode", "auto", "--resume", token, "--name", name, "Read notes."];
+    const changed = [binary, "--permission-mode", "auto", "--resume", token, "--name", `${name} Read notes.`];
+    expect(first.join(" ")).toBe(changed.join(" "));
+    set(rowsWith({ command: first.join(" "), argv: first }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+    set(rowsWith({ command: first.join(" "), argv: null }));
+    expect((await adapter.checkReady(binding)).ready).toBe(false);
+    set(rowsWith({ command: changed.join(" "), argv: changed }));
+    expect((await adapter.checkReady(binding)).ready).toBe(false);
+    set(rowsWith({ command: first.join(" "), argv: first }));
+    expect((await adapter.checkReady(binding)).ready).toBe(true);
+  });
+
   it("then holds every later readiness check to the executable path it pinned", async () => {
     const { adapter, binding, set } = seat(script);
     await adapter.launchHarness(binding, { name, resumeToken: token });

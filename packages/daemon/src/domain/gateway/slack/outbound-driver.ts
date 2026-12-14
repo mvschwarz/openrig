@@ -32,7 +32,7 @@ export interface OutboundPostPayload {
   humanDetail?: string | null;
   /** #96: an update posted into this earlier qitem's thread (subsystem-resolved). */
   replyTo?: string | null;
-  humanQuestions?: import("../../human-questions.js").HumanQuestion[] | null;
+  humanQuestions?: import("@openrig/work-rules/human-questions").HumanQuestion[] | null;
   /** Posted into a registered shared channel (0.7.3): its questions render as text, never buttons. */
   sharedChannel?: boolean;
   /** #4401: a sender-closed row's owed post, as a closed notice (see QitemLike.closedNotice). */

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "../src/client.js";
-import { openTerminalWindow, type WindowDeps } from "../src/terminal-window.js";
+import { openAllTerminalWindows, openTerminalWindow, type WindowDeps } from "../src/terminal-window.js";
 import { exactSessionTarget, tmuxAttachArgv } from "../src/tmux-attachment.js";
 import { bindNativeSessionName } from "@openrig/daemon/windows-launch";
 import { composeView } from "../../daemon/src/domain/terminal/view-composer.js";
@@ -90,6 +90,80 @@ describe("Windows Terminal view", () => {
     const result = await openTerminalWindow(client, "saved:x", undefined, deps);
     expect(result).toMatchObject({ ok: false, windowAttempted: false });
     expect(result.error).toContain(reason);
+    expect(launch).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+  });
+});
+
+describe("Windows Terminal --all", () => {
+  const local = (rig: string, seats: string[]) => composeView(`rig:${rig}`, seats.map(seat => ({ seat, label: seat, tmuxSession: seat, host: null, readOnly: false, alive: true })),
+    { resolveHost: () => null, panesPerPage: 16, localTmux: psmux, localTmuxServer: server });
+
+  function setupAll(previews: Record<string, unknown>, env: NodeJS.ProcessEnv = { SystemRoot: "C:\\Windows" }) {
+    const { deps, launch } = setup(local("unused", ["x"]), env);
+    const get = vi.fn(async (url: string) => {
+      if (url === "/api/terminal/status") return { status: 200, data: { tmux: { mode: "inherit" } } };
+      if (url === "/api/terminal/views") return { status: 200, data: { rigIdentities: [{ id: "r-b", name: "beta" }, { id: "r-a", name: "alpha" }, { id: "r-e", name: "empty" }] } };
+      const view = decodeURIComponent(/view=([^&]+)/.exec(url)![1]!);
+      return { status: 200, data: previews[view] };
+    });
+    const client = { baseUrl: "http://127.0.0.1:7433", isLocalInstance: async () => true, get } as unknown as DaemonClient;
+    return { deps, client, launch, get };
+  }
+
+  it("requests one Windows Terminal window per non-empty rig in rig-name order", async () => {
+    const empty = local("r-e", []);
+    empty.absent.push({ seat: "stopped", host: null, reason: "stopped" });
+    const { deps, client, launch, get } = setupAll({
+      "rig:r-a": { planId: "a", status: {}, composed: local("r-a", ["a1", "a2"]), skipped: [{ seat: "far", reason: "remote host" }] },
+      "rig:r-b": { planId: "b", status: {}, composed: local("r-b", ["b1"]) },
+      "rig:r-e": { planId: "e", status: {}, composed: empty },
+    });
+
+    const result = await openAllTerminalWindows(client, undefined, deps);
+
+    expect(result).toMatchObject({ ok: true, provider: "tmux", window: { app: "Windows Terminal" }, rigs: [
+      { rig: "alpha", view: "rig:r-a", outcome: "opened", opened: ["a1", "a2"], skipped: [{ seat: "far" }] },
+      { rig: "beta", view: "rig:r-b", outcome: "opened", opened: ["b1"] },
+      { rig: "empty", view: "rig:r-e", outcome: "absent", opened: [], absent: [{ seat: "stopped" }] },
+    ] });
+    expect(get.mock.calls.map(([url]) => url).filter(url => url.startsWith("/api/terminal/preview"))).toEqual([
+      "/api/terminal/preview?view=rig%3Ar-a&provider=herdr&bulk=1&viewportColumns=120",
+      "/api/terminal/preview?view=rig%3Ar-b&provider=herdr&bulk=1&viewportColumns=120",
+      "/api/terminal/preview?view=rig%3Ar-e&provider=herdr&bulk=1&viewportColumns=120",
+    ]);
+    expect(launch).toHaveBeenCalledTimes(2);
+    const first = commands(launch.mock.calls[0]![1]);
+    expect(launch.mock.calls[0]![0]).toBe(wt);
+    expect(first[0]!.slice(0, 3)).toEqual(["--window", "new", "new-tab"]);
+    expect(first[0]!.slice(-6)).toEqual(tmuxAttachArgv({ session: "a1", command: [psmux], serverArgs: server }, "win32"));
+    expect(first[1]!.slice(-6)).toEqual(tmuxAttachArgv({ session: "a2", command: [psmux], serverArgs: server }, "win32"));
+    expect(commands(launch.mock.calls[1]![1])[0]!.slice(-6)).toEqual(tmuxAttachArgv({ session: "b1", command: [psmux], serverArgs: server }, "win32"));
+  });
+
+  it("uses Windows Terminal for --provider tmux --window and keeps a failed launch per rig", async () => {
+    const { deps, client, launch } = setupAll({
+      "rig:r-a": { planId: "a", status: {}, composed: local("r-a", ["a1"]) },
+      "rig:r-b": { planId: "b", status: {}, composed: local("r-b", ["b1"]) },
+      "rig:r-e": { planId: "e", status: {}, composed: local("r-e", []) },
+    });
+    launch.mockRejectedValueOnce(new Error("spawn failed"));
+
+    const result = await openAllTerminalWindows(client, "tmux", deps);
+
+    expect(result).toMatchObject({ ok: true, provider: "tmux", windowAttempted: true, rigs: [
+      { rig: "alpha", outcome: "failed", error: expect.stringContaining("spawn failed") },
+      { rig: "beta", outcome: "opened", opened: ["b1"] },
+      { rig: "empty", outcome: "absent" },
+    ] });
+    expect(launch).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens nothing and reads no rigs without a local desktop", async () => {
+    const { deps, client, launch, get } = setupAll({}, { SystemRoot: "C:\\Windows", CI: "true" });
+    const result = await openAllTerminalWindows(client, undefined, deps);
+    expect(result).toMatchObject({ ok: false, provider: "tmux", rigs: [], windowAttempted: false, code: "terminal_window_failed" });
+    expect(result.error).toContain("This is a CI run.");
     expect(launch).not.toHaveBeenCalled();
     expect(get).not.toHaveBeenCalled();
   });
