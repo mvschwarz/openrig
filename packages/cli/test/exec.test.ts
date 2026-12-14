@@ -172,6 +172,19 @@ describe("rig exec", () => {
     expect(status.out).toContain("Usage as the agent reported it: tokens unknown");
   }, 40_000);
 
+  it("waits for the existing run selected by queue row and prints one final JSON record", async () => {
+    const h = setup("scenario:slow");
+    const detached = await rig(h, ["run", "qitem-task", "--", process.execPath, FAKE_AGENT]);
+    expect(detached.code, detached.out).toBe(0);
+    const runId = startedId(detached.out);
+    expect(runId).toBeDefined();
+
+    const waited = await rig(h, ["status", "qitem-task", "--wait", "--json"]);
+    expect(waited.code).toBe(0);
+    expect(JSON.parse(waited.out)).toMatchObject({ runId, state: "finished", outcome: "completed" });
+    expect(runIds(h)).toEqual([runId]);
+  }, 40_000);
+
   it("leaving --wait, even by a Ctrl-C to its whole process group, stops only the wait", async () => {
     const h = setup("scenario:slow");
     const waiter = start(h, ["run", "qitem-task", "--harness", "codex", "--wait"], { group: true });
