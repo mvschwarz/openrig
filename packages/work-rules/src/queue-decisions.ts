@@ -149,6 +149,11 @@ export type BlockerDecision =
  * legacy gate name, with advice that no local item will resume the wait.
  */
 export function decideBlocker(on: string, parkedId: string, lookup: (id: string) => WorkItem | null, isPerson: (id: string) => boolean): BlockerDecision {
+  // A blank blocker is kept, with its own advice rather than a gate name's; the host can add what will wake the item.
+  if (on.trim().length === 0) {
+    return { kind: "admit", advisory: { code: "blank_blocker",
+      message: `${parkedId} is parked on a blank blocker, which names nothing that can clear it. To name what it waits on, park it again with --on <blocker>.` } };
+  }
   if (isPerson(on)) return { kind: "admit" };
   const typedPrefix = typedGateBlockerPrefix(on);
   const blocker = typedPrefix ? null : lookup(on);
@@ -182,7 +187,8 @@ export function blockerReleasesWaiters(closedId: string, isPerson: (id: string) 
 export type BlockerOutcome =
   /** The work moved on to a live successor held by someone else: wait on that instead. */
   | { kind: "rebind"; to: string }
-  /** The block is over: the waiting item goes back to work (Core: pending; the hub: its state before the block). */
+  /** The block is over: the waiting item goes back to work (Core: pending; the hub: its state before the block when that
+   *  is pending or in-progress, else in-progress). */
   | { kind: "release" };
 
 /**
@@ -209,7 +215,7 @@ export type AnswerDecision =
   /** Nothing changes: the same choice again, or any choice once every question has its answer. */
   | { kind: "unchanged"; answers: Record<string, string>; complete: boolean }
   /** `not-pending`: the item is no longer waiting for its answers (Core also takes an answer on a park; that stays Core's). */
-  | { kind: "refused"; reason: "no-questions" | "unknown-question" | "unknown-option" | "not-pending" };
+  | { kind: "refused"; reason: "no-questions" | "unknown-option" | "not-pending" };
 
 /**
  * One choice for one of an item's questions. One answer per question: until every question is answered a choice can
@@ -218,9 +224,8 @@ export type AnswerDecision =
 export function decideAnswer(questions: readonly HumanQuestion[] | undefined, recorded: Record<string, string>,
   questionId: string, optionId: string): AnswerDecision {
   if (!questions?.length) return { kind: "refused", reason: "no-questions" };
-  const question = questions.find((q) => q.id === questionId);
-  if (!question) return { kind: "refused", reason: "unknown-question" };
-  if (!question.options.some((o) => o.id === optionId)) return { kind: "refused", reason: "unknown-option" };
+  // A choice for a question the item doesn't have is an unknown option too: Core answers such a click as stale.
+  if (!questions.find((q) => q.id === questionId)?.options.some((o) => o.id === optionId)) return { kind: "refused", reason: "unknown-option" };
   if (unansweredQuestions(questions, recorded).length === 0) return { kind: "unchanged", answers: recorded, complete: true };
   if (recorded[questionId] === optionId) return { kind: "unchanged", answers: recorded, complete: false };
   const answers = { ...recorded, [questionId]: optionId };

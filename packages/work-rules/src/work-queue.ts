@@ -48,7 +48,8 @@ export interface WorkHost {
   sameRequest(existing: WorkItem, attempt: { source: string; destination: string }): boolean;
   claim: ClaimPolicy;
   isPerson(id: string): boolean;
-  /** The state a released item goes back to. Core: pending. The hub: the state it had before the block. */
+  /** The state a released item goes back to. Core: pending. The hub: the state it had before the block when that is
+   *  pending or in-progress, else in-progress. */
   releaseTo(item: WorkItem): QueueState;
 }
 
@@ -153,14 +154,15 @@ export class WorkQueue {
   finish(id: string, actor: string, closure: { reason: string; target?: string; note?: string }): Changed {
     return this.host.tx.run(() => {
       const item = this.must(id);
-      const valid = validateClosure({ state: "done", closureReason: closure.reason, closureTarget: closure.target ?? null });
-      if (!valid.ok) refuse(valid);
-      // Core's update rules for a closed item: done again with closure fields is a note append that can't take them, and
+      // Core's update rules for a closed item: done again with closure fields is a note append that can't take them,
+      // whatever those fields are, except that closing as blocked_on keeps its correction (park the item instead). And
       // canceled or handed-off to done is a reopen, which needs the host's acknowledgement and an open target.
-      if (item.state === "done") {
+      const valid = validateClosure({ state: "done", closureReason: closure.reason, closureTarget: closure.target ?? null });
+      if (item.state === "done" && closure.reason !== "blocked_on") {
         refuse({ code: "note_append_fields_not_admitted",
           message: "a state-preserving note append accepts only --note (and an optional same --state); state-write fields were supplied, so nothing was written" });
       }
+      if (!valid.ok) refuse(valid);
       const reopen = reopenRefusal(id, item.state, "done", { reopen: false, note: closure.note !== undefined });
       if (reopen) refuse(reopen);
       const closed = this.move(item, actor, "done", closure.note ?? `closed: ${closure.reason}`,
@@ -251,9 +253,10 @@ export class WorkQueue {
       const resumed = this.store.appendTransition({ itemId: waiting.id, at: this.host.now(), actor, from: "blocked", to,
         note: `auto-unparked: blocker ${closed.id} reached terminal state '${closed.state}'` });
       this.stage({ id: `unparked:${waiting.id}:${resumed}`, itemId: waiting.id, to: waiting.destination, reason: "unparked" }, out);
-      // A waiter released to a state that isn't live (the hub returns one to its state before the block, which can be
-      // failed or denied) has closed, so its own waiters are released too: Core releases an item's waiters whenever it
-      // reaches such a state. Each release clears the waiter's blocker, so this ends.
+      // A waiter released to a state that isn't live has closed, so its own waiters are released too, as Core releases an
+      // item's waiters whenever it reaches such a state. Neither Core nor the hub releases into one today (Core releases to
+      // pending; the hub to the open state before the block, else in-progress), but a host's releaseTo may. Each release
+      // clears the waiter's blocker, so this ends.
       if (!isBlockerLive(to)) this.releaseWaiters(this.must(waiting.id), actor, out);
     }
   }
