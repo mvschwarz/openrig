@@ -195,7 +195,7 @@ export { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, HANDOFF_KEPT_STAT
   isBlockerLive, type QueueState } from "@openrig/work-rules/queue-states";
 import { blockerReleasesWaiters, closureFieldsRefusal, CORE_CLAIM_POLICY, decideBlocker, decideBlockerClosed, decideClaim,
   decideCreate, reopenRefusal } from "@openrig/work-rules/queue-decisions";
-import { workItemOf } from "./work-rules-item.js";
+import { WORK_ITEM_COLUMNS, workItemOf, workItemOfRow, type WorkItemRow } from "./work-rules-item.js";
 
 function appendClosingResolution(previous: string | null, outcome: string | undefined): string | null {
   if (typeof outcome !== "string" || !outcome.trim()) return previous;
@@ -6622,18 +6622,22 @@ export class QueueRepository {
       .all(dependency) as Array<{ qitem_id: string; destination_session: string }>;
     // The shared rule: typed gates and people own their own resolution even when a custom row ID collides.
     if (blockedRows.length === 0 || (dependency === input.qitemId && !blockerReleasesWaiters(dependency, (id) => this.isPersonAddress(id)))) return dependentEvents;
+    // The shared rule reads only these rows' own columns, so the closed item, each waiting row and the successors are read
+    // as WORK_ITEM_COLUMNS, never as full items with their delivery, owner-notification and waiting views. They're read on
+    // every pass, not once before the loop: a pass changes rows (a waiting row can be another one's successor).
+    const workItemRead = this.db.prepare(`SELECT ${WORK_ITEM_COLUMNS} FROM queue_items WHERE qitem_id = ?`);
+    const successorsRead = this.db.prepare(`SELECT ${WORK_ITEM_COLUMNS} FROM queue_items WHERE handed_off_from = ? AND destination_session = ?`);
+    const workItemById = (id: string) => { const row = workItemRead.get(id) as WorkItemRow | undefined; return row ? workItemOfRow(row) : null; };
     for (const r of blockedRows) {
-      const closed = this.getById(input.qitemId);
-      const waiting = this.getById(r.qitem_id);
-      const successors = input.terminalState === "handed-off" ? (this.db.prepare(
-        "SELECT qitem_id FROM queue_items WHERE handed_off_from = ? AND destination_session = ?",
-      ).all(input.qitemId, closed?.handedOffTo ?? "") as Array<{ qitem_id: string }>)
-        .flatMap(({ qitem_id }) => { const row = this.getById(qitem_id); return row ? [workItemOf(row)] : []; }) : [];
+      const closed = workItemById(input.qitemId);
+      const waiting = workItemById(r.qitem_id);
+      const successors = input.terminalState === "handed-off" && closed
+        ? (successorsRead.all(input.qitemId, closed.handedOffTo ?? "") as WorkItemRow[]).map(workItemOfRow) : [];
       // The shared rule: a wait follows the work to a live successor that someone else holds; otherwise it ends.
       const outcome = closed && waiting
-        ? decideBlockerClosed({ closed: { ...workItemOf(closed), state: input.terminalState as QueueState }, waiting: workItemOf(waiting), successors })
+        ? decideBlockerClosed({ closed: { ...closed, state: input.terminalState as QueueState }, waiting, successors })
         : { kind: "release" as const };
-      const successor = outcome.kind === "rebind" ? this.getById(outcome.to) : null;
+      const successor = outcome.kind === "rebind" ? { qitemId: outcome.to } : null;
       if (successor) {
         // Onward custody is a changed blocker. Returning to the waiting owner
         // below is the result arrival that actually resumes its continuation.
