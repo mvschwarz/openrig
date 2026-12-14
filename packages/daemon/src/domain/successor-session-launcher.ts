@@ -64,10 +64,9 @@ export interface SuccessorNode {
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
   permissionMode?: string;
-  /** PR #4800 follow-up: the member's own permission-policy reference (nodes.permission_policy), threaded the same way
-   *  node-launcher.ts does it. SEAT_FOLDER_ENV_NAMES now includes OPENRIG_PERMISSION_POLICY, so whatever this env omits,
-   *  recordSeatFolderEnvInSession unsets on the session — without this, every handover would clear the member's policy
-   *  override instead of carrying it over. Populated by the caller from node provenance; absent = no override. */
+  /** The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES includes
+   *  OPENRIG_PERMISSION_POLICY, so omitting it here clears the override on handover instead of carrying it over.
+   *  Populated by the caller from node provenance; absent = no override. */
   permissionPolicy?: string | null;
   /** 0.5.2-07 model fidelity: the seat's SPEC-pinned model (nodes.model). The successor is a continuity
    *  edge of the same seat, so its launch must READ THE SPEC — a launch path that drops it makes the
@@ -274,8 +273,7 @@ export class SuccessorSessionLauncher {
       // #3328: the folder the respawned pane starts in (its -c below), for every seat; it replaces the session's copy.
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration ?? undefined,
-      // PR #4800 follow-up: carry the member's permission-policy reference, mirroring node-launcher.ts - SEAT_FOLDER_ENV_NAMES
-      // now covers this name, so leaving it out here would have the session's copy UNSET instead of carried over.
+      // SEAT_FOLDER_ENV_NAMES covers this name, so omitting it here would unset the session's copy instead of carrying it over.
       OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
     });
     const cwd = input.node.cwd ?? undefined;
@@ -511,8 +509,8 @@ export class SuccessorSessionLauncher {
       ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration,
-      // PR #4800 follow-up: same as createSuccessor - without this, the staging session's own copy never gets it either,
-      // so a runtime switch would copy that absence onto the canonical session and clear the member's policy override.
+      // Same reasoning as createSuccessor: omitting it here would let a runtime switch copy the
+      // absence onto the canonical session and clear the member's policy override.
       OPENRIG_PERMISSION_POLICY: input.node.permissionPolicy ?? undefined,
       ...input.stagingEnv,
     });

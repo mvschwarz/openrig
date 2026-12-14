@@ -288,9 +288,8 @@ interface NodeRow {
   // resolver (OPR.0.7.0.7: a saved seat choice first), not this column alone.
   effort: string | null;
   advisor: string | null;
-  // PR #4800 follow-up: the member's own permission-policy reference (nodes.permission_policy), threaded onto the
-  // successor binding the same way model/codex_config_profile already are - SEAT_FOLDER_ENV_NAMES now covers
-  // OPENRIG_PERMISSION_POLICY, so a handover that omits it would clear the member's override instead of carrying it.
+  // The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES
+  // includes OPENRIG_PERMISSION_POLICY, so omitting it here would clear the override instead of carrying it over.
   permission_policy: string | null;
 }
 

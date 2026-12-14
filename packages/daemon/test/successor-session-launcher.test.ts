@@ -223,11 +223,9 @@ describe("SuccessorSessionLauncher", () => {
     expect(respawnPane.mock.calls[0]![2].seatEnvironment).toEqual({ set: {}, remove: [] });
   });
 
-  it("PR #4800 follow-up: a handover carries the member's permission policy forward, not just the launch's folder vars", async () => {
-    // #3870 added OPENRIG_PERMISSION_POLICY to SEAT_FOLDER_ENV_NAMES so recordSeatFolderEnvInSession
-    // keeps the session's copy in step. That function sets-or-unsets every name from the launch env it's
-    // given — so if createSuccessor's own env never carries the member's policy, the session's copy gets
-    // UNSET at every handover instead of carried over, exactly backwards for a continuing seat.
+  it("a handover carries the member's permission policy forward, not just the launch's folder vars", async () => {
+    // SEAT_FOLDER_ENV_NAMES includes OPENRIG_PERMISSION_POLICY, and recordSeatFolderEnvInSession
+    // unsets any name the launch env omits - so createSuccessor must carry the policy, or a handover clears it.
     const res = await launcher().createSuccessor({
       node: { id: "node-1", runtime: "codex", cwd: "/w", permissionPolicy: "builtin:locked" },
       departingSessionName: "dev-impl@rig",
@@ -238,7 +236,7 @@ describe("SuccessorSessionLauncher", () => {
     expect(unsetSessionEnv).not.toHaveBeenCalledWith("dev-impl@rig", "OPENRIG_PERMISSION_POLICY");
   });
 
-  it("PR #4800 follow-up: a staged runtime-switch successor's env carries the member's permission policy too", async () => {
+  it("a staged runtime-switch successor's env carries the member's permission policy too", async () => {
     const res = await launcher().stageSuccessor({
       node: { id: "node-1", runtime: "codex", cwd: "/w", permissionPolicy: "builtin:locked" },
       canonicalSession: "dev-impl@rig", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
