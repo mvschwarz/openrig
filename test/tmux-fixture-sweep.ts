@@ -179,16 +179,32 @@ function socketTmuxProcesses(): { pid: number; socketPath: string }[] {
   return found;
 }
 
-function stop(pid: number): void {
-  try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+/** SIGTERM the processes and wait for them to end; SIGKILL what is left. A server told to exit stays up while a
+ *  foreground `run-shell` job runs, and its socket folder is removed right after this returns: a server still
+ *  running then could never be reached again. */
+function stop(pids: number[]): void {
+  // A zombie has ended (a client whose parent has not reaped it yet): /proc tells, where there is one.
+  const running = (pid: number) => {
+    if (!pidAlive(pid)) return false;
+    try { return !/^\S+ \(.*\) Z /s.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return true; }
+  };
+  const waitFor = (rounds: number) => {
+    for (let i = 0; i < rounds && pids.some(running); i++) spawnSync("sleep", ["0.1"], { stdio: "ignore", timeout: 1_000 });
+  };
+  for (const pid of pids) {
+    try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
+  }
+  waitFor(20);
+  for (const pid of pids.filter(running)) {
+    try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  }
+  waitFor(10);
 }
 
 /** Stop every tmux server (or client) whose `-S` socket lives under `root`. */
 export function killTmuxServersUnder(root: string): void {
   const prefix = path.resolve(root) + path.sep;
-  for (const { pid, socketPath } of socketTmuxProcesses()) {
-    if (socketPath.startsWith(prefix)) stop(pid);
-  }
+  stop(socketTmuxProcesses().filter(({ socketPath }) => socketPath.startsWith(prefix)).map(({ pid }) => pid));
 }
 
 /** Stop `-S` servers inside dead workers' TMPDIRs (`<base>/o-*` carrying an owner pid that is gone): the
@@ -196,6 +212,7 @@ export function killTmuxServersUnder(root: string): void {
  *  retained (`.openrig-retained`), is left alone. */
 export function sweepStaleTmpdirTmuxServers(base: string): void {
   const root = path.resolve(base);
+  const stale: number[] = [];
   for (const { pid, socketPath } of socketTmuxProcesses()) {
     if (!socketPath.startsWith(root + path.sep)) continue;
     const [top, entry] = path.relative(root, socketPath).split(path.sep);
@@ -204,8 +221,9 @@ export function sweepStaleTmpdirTmuxServers(base: string): void {
     try { owner = Number(fs.readFileSync(path.join(root, top, OWNER_PID_FILE), "utf8").trim()); } catch { continue; }
     if (!Number.isInteger(owner) || owner <= 0 || pidAlive(owner)) continue;
     if (entry && fs.existsSync(path.join(root, top, entry, ".openrig-retained"))) continue;
-    stop(pid);
+    stale.push(pid);
   }
+  stop(stale);
 }
 
 const installed = Symbol.for("openrig.test.tmux-sweep-installed");
