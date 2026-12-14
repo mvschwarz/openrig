@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type Database from "better-sqlite3";
 import type { QueueRepository } from "./queue-repository.js";
+import type { EventBus } from "./event-bus.js";
 
 /**
  * #4903: a live, resumable event stream for one exec run. The connector runs in the CLI (`rig exec connector`,
@@ -102,9 +103,49 @@ export class ExecRunEvents {
   private readonly maxBytes: number;
 
   constructor(private readonly db: Database.Database, private readonly repo: QueueRepository,
-    bounds: { maxEvents?: number; maxBytes?: number } = {}) {
+    bounds: { maxEvents?: number; maxBytes?: number } = {}, bus?: EventBus) {
     this.maxEvents = bounds.maxEvents ?? EXEC_RUN_DEFAULT_BOUNDS.maxEvents;
     this.maxBytes = bounds.maxBytes ?? EXEC_RUN_DEFAULT_BOUNDS.maxBytes;
+    // A run whose connector is gone (killed, crashed) reports nothing more. Its row going out of the run's claim
+    // (released, closed, handed off, claimed again) is what ends it; at start, rows that did so while the daemon was down.
+    bus?.subscribe((event) => {
+      if (event.transient || !["queue.unclaimed", "queue.claimed", "queue.updated", "queue.handed_off"].includes(event.type)) return;
+      const qitemId = (event as { qitemId?: unknown }).qitemId;
+      if (typeof qitemId === "string") this.endAbandoned(qitemId);
+    });
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_runs'").get()) {
+      for (const { qitem_id } of this.db.prepare("SELECT DISTINCT qitem_id FROM exec_runs WHERE erased_at IS NULL").all() as Array<{ qitem_id: string }>) {
+        this.endAbandoned(qitem_id);
+      }
+    }
+  }
+
+  /** Ends each run on the row that reported no outcome and whose row is no longer claimed by it: a `not-received` gap
+   *  from the next number (what the connector may have sent and didn't deliver), then `run.outcome` `unknown`, which
+   *  ends its streams. A run whose row stays claimed stays open: the connector may still be running. */
+  endAbandoned(qitemId: string): void {
+    const runs = this.db.prepare("SELECT * FROM exec_runs WHERE qitem_id = ? AND erased_at IS NULL").all(qitemId) as RunRow[];
+    if (runs.length === 0) return;
+    const row = this.repo.getById(qitemId);
+    const claimedAt = (this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as { claimed_at: string | null } | undefined)?.claimed_at ?? null;
+    for (const run of runs) {
+      if (this.outcomeSeq(run.run_id) !== null) continue;
+      if (row && row.state === "in-progress" && row.destinationSession === run.session && claimedAt === run.claimed_at) continue;
+      const how = !row ? "its row is gone" : row.state !== "in-progress" ? `its row is ${row.state}` : "its row was claimed again";
+      const added: ExecRunItem[] = [];
+      this.db.transaction(() => {
+        const now = (this.db.prepare("SELECT last_seq FROM exec_runs WHERE run_id = ?").get(run.run_id) as { last_seq: number }).last_seq;
+        const gap: ExecRunGap = { runId: run.run_id, fromSeq: now + 1, toSeq: now + 1, reason: "not-received" };
+        this.db.prepare("INSERT OR IGNORE INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')").run(run.run_id, gap.fromSeq, gap.toSeq);
+        const at = new Date().toISOString();
+        const data = { kind: "unknown", summary: `the run's connector reported no outcome, and ${how}`, endedBy: "daemon" };
+        this.db.prepare(`INSERT INTO exec_run_events (run_id, seq, qitem_id, type, data_json, truncated, permission_qitem_id, at)
+          VALUES (?, ?, ?, 'run.outcome', ?, 0, NULL, ?)`).run(run.run_id, now + 2, run.qitem_id, JSON.stringify(data), at);
+        this.db.prepare("UPDATE exec_runs SET last_seq = ?, ended_at = COALESCE(ended_at, ?) WHERE run_id = ?").run(now + 2, at, run.run_id);
+        added.push({ kind: "gap", gap }, { kind: "event", event: { runId: run.run_id, qitemId: run.qitem_id, seq: now + 2, type: "run.outcome", at, data } });
+      })();
+      for (const item of added) live.emit(`item:${run.run_id}`, item);
+    }
   }
 
   /** The rig of the run's row (its destination's), while the row exists: what a `run-read` grant is scoped to. */
@@ -129,6 +170,12 @@ export class ExecRunEvents {
     const before = this.db.prepare("SELECT * FROM exec_runs WHERE run_id = ?").get(runId) as RunRow | undefined;
     if (before?.erased_at) throw new ExecRunRefusal(409, "run_erased", `Run ${runId}'s row was erased; its events aren't kept.`);
     if (before && before.qitem_id !== batch.qitemId) throw new ExecRunRefusal(409, "run_row_mismatch", `Run ${runId} is ${before.qitem_id}'s run, not ${batch.qitemId}'s.`);
+    // The run has its outcome (its own, or the daemon's once its row left the run's claim): nothing after it is taken
+    // or recorded.
+    const outcome = before ? this.outcomeSeq(runId) : null;
+    if (outcome !== null && [...batch.events.map((e) => e.seq), ...(batch.lost ?? []).map((r) => r.toSeq)].some((seq) => seq > outcome)) {
+      throw new ExecRunRefusal(409, "run_ended", `Run ${runId} has ended (its outcome is event ${outcome}); nothing after it is accepted.`);
+    }
     // Once the run is bound, what its own seat sends and the daemon refuses is recorded as a not-received gap: whatever
     // the connector can't deliver ends as a reported gap, never silence. Another seat's refused batch records nothing.
     const refuse = (code: string, message: string): never => {

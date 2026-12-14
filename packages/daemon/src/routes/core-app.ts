@@ -78,7 +78,7 @@ export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: st
   });
   // #4903: one exec run's events, for a credential granted run-read in the rig of the run's row. Anything else (no grant,
   // another rig, a run or row erased, a run never seen) is the same 404, so run ids can't be probed. The credential is
-  // checked again before each item and every 15 s, as the app's own stream is.
+  // checked again as items go out (at most once a second) and every 15 s, as the app's own stream is.
   app.get("/v1/runs/:runId/events", c => {
     const runId = c.req.param("runId"), auth = c.req.header("Authorization");
     const readable = (granted: ReturnType<typeof credential>) => {
@@ -87,8 +87,13 @@ export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: st
       return Boolean(rig && granted.grant.jobs.includes("run-read") && granted.grant.runs?.rigs.includes(rig));
     };
     if (!readable(credential(c))) throw new CoreAppError("not_found", 404);
+    // Checked at most once a second while items flow (a full replay is thousands of them), and on the stream's 15 s timer.
+    let checkedAt = Date.now(), still = true;
     return streamRunEvents(c, opts.runEvents, runId, { allowed: () => {
-      try { return readable(opts.access!.authenticate(auth)); } catch { return false; }
+      if (Date.now() - checkedAt < 1_000) return still;
+      checkedAt = Date.now();
+      try { still = readable(opts.access!.authenticate(auth)); } catch { still = false; }
+      return still;
     } });
   });
   app.get("/v1/events", c => {

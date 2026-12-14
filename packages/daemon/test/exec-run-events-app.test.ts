@@ -154,14 +154,16 @@ describe("reading a run's events with the app credential", () => {
     expect((await f.send("/v1/runs/run-b/events", undefined, null)).status).toBe(401);
   });
 
-  it("ends an open stream once its credential is revoked", async () => {
+  it("ends an open stream once its credential is revoked, within a second", async () => {
     const f = fixture();
     await f.run("run-a", "qitem-a");
     const issued = (await f.issue({ job: "run-read", runs: { rigs: ["test"] } })).body;
     const controller = new AbortController();
-    const reading = frames(await f.send("/v1/runs/run-a/events", undefined, issued.token, "GET", controller.signal), 2, 500);
+    const reading = frames(await f.send("/v1/runs/run-a/events", undefined, issued.token, "GET", controller.signal), 2, 2000);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect((await f.send(`/v1/credentials/${issued.credentialId}`, undefined, "operator", "DELETE")).status).toBe(200);
+    // The credential is checked at most once a second as items go out: past that, nothing more reaches the app.
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
     expect((await f.post("run-a", "qitem-a", 2)).status).toBe(200);
     expect(await reading).toEqual([]);
     controller.abort();

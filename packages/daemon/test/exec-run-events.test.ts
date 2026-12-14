@@ -14,11 +14,12 @@ afterEach(() => { for (const close of closes.splice(0)) close(); });
 
 const SEAT = "builder@test", OTHER = "reviewer@test", NOW = "2026-12-14T18:00:00.000Z";
 
-function fixture(bounds: { maxEvents?: number; maxBytes?: number } = {}) {
+function fixture(bounds: { maxEvents?: number; maxBytes?: number } = {}, opts: { hearsRows?: boolean } = {}) {
   const db = cloneAllMigrationsTestDb(); closes.push(() => db.close());
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
-  const events = new ExecRunEvents(db, repo, bounds);
+  // A store that hears the queue's events ends a run whose row leaves its claim; without them it only refuses.
+  const events = new ExecRunEvents(db, repo, bounds, opts.hearsRows === false ? undefined : bus);
   const app = new Hono(); app.route("/api/exec", execRunRoutes({ events }));
   const post = (runId: string, body: unknown, session: string | null = SEAT) => app.request(`/api/exec/runs/${runId}/events`, {
     method: "POST", headers: { "Content-Type": "application/json", ...(session ? { "X-OpenRig-Session": session } : {}) }, body: JSON.stringify(body),
@@ -263,7 +264,8 @@ describe("exec run events: review of m1+m2", () => {
   });
 
   it("S1: what the daemon refuses from the run's own seat once its row is claimed again is recorded as a gap, never silence", async () => {
-    const f = fixture(); await f.claimed("qitem-a");
+    // Without the queue's events (they end the run first; see "a run whose connector is gone"), a refusal still records.
+    const f = fixture({}, { hearsRows: false }); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2)] });
     f.repo.unclaim("qitem-a", SEAT, "test");
     f.repo.claim({ qitemId: "qitem-a", destinationSession: SEAT });
@@ -316,5 +318,60 @@ describe("exec run events: review of m1+m2", () => {
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running"), update(2, "é".repeat(450)), update(3, "é".repeat(450))] });
     const bytes = f.db.prepare("SELECT SUM(LENGTH(CAST(data_json AS BLOB))) AS bytes FROM exec_run_events WHERE run_id = 'run-a'").get() as { bytes: number };
     expect(bytes.bytes).toBeLessThanOrEqual(1_000);
+  });
+});
+
+describe("exec run events: a run whose connector is gone", () => {
+  const ending = (fromSeq: number) => [["gap", `${fromSeq}-${fromSeq} not-received`], ["message", `${fromSeq + 1} run.outcome`]];
+  const shown = (frame: { event: string; data: any }) => frame.event === "gap"
+    ? ["gap", `${frame.data.fromSeq}-${frame.data.toSeq} ${frame.data.reason}`] : ["message", `${frame.data.seq} ${frame.data.type}`];
+
+  for (const [how, act] of [
+    ["released", (f: ReturnType<typeof fixture>) => { f.repo.unclaim("qitem-a", SEAT, "test"); }],
+    ["closed", async (f: ReturnType<typeof fixture>) => { await f.repo.update({ qitemId: "qitem-a", actorSession: SEAT, state: "done", closureReason: "no-follow-on", transitionNote: "test" } as never); }],
+  ] as const) {
+    it(`ends the run once its row is ${how} with no outcome: a not-received gap, then run.outcome unknown, and the stream ends`, async () => {
+      const f = fixture(); await f.claimed("qitem-a");
+      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
+      // The connector is killed: it sends nothing more. The stream stays open while the row is still claimed.
+      const live = frames(await f.get("run-a"), 10, 1500);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const started = Date.now();
+      await act(f);
+      expect((await live).map(shown)).toEqual(ending(3));
+      expect(Date.now() - started).toBeLessThan(1000);
+      const outcome = (await frames(await f.get("run-a", "?replay=all"), 10, 1500)).at(-1)!;
+      expect(outcome.data).toMatchObject({ seq: 4, type: "run.outcome", data: { kind: "unknown", endedBy: "daemon" } });
+      // The old connector's later batches are refused, and nothing more is recorded.
+      const late = await f.post("run-a", { qitemId: "qitem-a", events: [update(3), update(5)] });
+      expect(late.status).toBe(409);
+      expect(await late.json()).toMatchObject({ code: "run_ended" });
+      expect((await frames(await f.get("run-a", "?replay=all"), 10, 1500)).map(shown)).toEqual([["message", "1 run.state"], ["message", "2 session.update"], ...ending(3)]);
+    });
+  }
+
+  it("leaves a run alone while its row stays claimed by it: a runtime switch, or no change at all", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    f.db.prepare("UPDATE queue_items SET claimed_by_generation_uuid = 'successor-gen' WHERE qitem_id = 'qitem-a'").run();
+    await f.repo.update({ qitemId: "qitem-a", actorSession: SEAT, transitionNote: "a note on the row" } as never);
+    expect(f.events.outcomeSeq("run-a")).toBeNull();
+  });
+
+  it("adds nothing to a run that reported its outcome, when its row is closed after", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), { seq: 2, type: "run.outcome", at: NOW, data: { kind: "completed" } }] });
+    await f.repo.update({ qitemId: "qitem-a", actorSession: SEAT, state: "done", closureReason: "no-follow-on", transitionNote: "test" } as never);
+    expect(f.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all()).toEqual([{ seq: 1 }, { seq: 2 }]);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM exec_run_gaps WHERE run_id = 'run-a'").get()).toEqual({ n: 0 });
+  });
+
+  it("ends a run whose row was released while the daemon was down, when the daemon starts", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    // Released with nothing listening: a store built after it (a daemon start) ends the run.
+    f.db.prepare("UPDATE queue_items SET state = 'pending', claimed_at = NULL WHERE qitem_id = 'qitem-a'").run();
+    const restarted = new ExecRunEvents(f.db, f.repo, {});
+    expect(restarted.outcomeSeq("run-a")).toBe(3);
   });
 });

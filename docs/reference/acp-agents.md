@@ -207,7 +207,7 @@ transcript and the row's notes are as they were. The agent's stderr, the connect
 | `session.update` | every `session/update` for the run's session, any kind, as received | `{update}` |
 | `permission.requested` | right after the permission row is created | `{requestId, toolCall, options, permissionQitemId}` |
 | `permission.answered` | where the answer goes back to the agent | `{requestId, permissionQitemId, outcome: "selected", optionId}`, or `{requestId, outcome: "cancelled"}` with `permissionQitemId` once its row exists |
-| `run.outcome` | last: the run's terminal event | `{kind, summary, sessionId?, usage?}` |
+| `run.outcome` | last: the run's terminal event | `{kind, summary, sessionId?, usage?}`; from the daemon, `{kind: "unknown", summary, endedBy: "daemon"}` (below) |
 
 A re-ask after an answer that isn't one of the offered options is a new `permission.requested`, with its new row id.
 An event is capped at 64 KiB: a larger one has its longest strings shortened and carries `truncated: true`.
@@ -225,6 +225,12 @@ server-sent events. An app reads the same stream through its app credential ([Co
   - `erased`: the run's row was erased. A stream open on it ends with this gap, and a new one sends it and ends.
 - The stream ends after `run.outcome`. A plain `EventSource` reconnects after a close, so close it yourself on
   `run.outcome`; a reconnect from there gets nothing and ends again. A run never seen is 404.
+- **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row
+  leaves the claim the run started under: released, closed, handed off or claimed again. It appends a `not-received`
+  gap from the next number, for anything the connector may have sent that didn't arrive, then `run.outcome` with
+  `kind: "unknown"` and `endedBy: "daemon"`, and the stream ends. The old connector's later batches are refused
+  (`run_ended`). A run whose row stays claimed stays open until someone acts on the row, since its connector may still
+  be running: `rig exec status` says when a connector is gone.
 
 **What's kept:**
 
