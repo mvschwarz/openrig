@@ -187,11 +187,12 @@ describe("run.outcome, as the issue's table has it", () => {
     expect(runOutcome({ kind: "completed", summary: "the agent ended its turn (end_turn)", stopReason: "end_turn", usage: { tokens: { total: 5 } } }))
       .toEqual({ outcome: "completed", stopReason: "end_turn", usage: { tokens: { total: 5 } } });
     expect(runOutcome({ kind: "missing", summary: "session s-1 doesn't exist for this agent" }))
-      .toEqual({ outcome: "failed", error: { code: "session_missing", message: "session s-1 doesn't exist for this agent" } });
+      .toEqual({ outcome: "failed", error: { code: "session_missing", message: "the session to load doesn't exist for this agent" } });
     expect(runOutcome({ kind: "failed", summary: "session/prompt returned error -32603 Internal error", error: { code: "-32603", message: "Internal error" } }))
       .toEqual({ outcome: "failed", error: { code: "-32603", message: "Internal error" } });
-    expect(runOutcome({ kind: "failed", summary: "the agent couldn't be run: ENOENT" }))
-      .toEqual({ outcome: "failed", error: { code: "failed", message: "the agent couldn't be run: ENOENT" } });
+    // A failure that isn't the agent's own error says only a fixed message: a summary can hold local text.
+    expect(runOutcome({ kind: "failed", summary: "spawn /private/agent ENOENT" }))
+      .toEqual({ outcome: "failed", error: { code: "run_failed", message: "the run failed" } });
     for (const kind of ["stopped", "cancelled", "unknown"] as const) expect(runOutcome({ kind, summary: "x" }).outcome).toBe(kind);
   });
 
@@ -200,5 +201,25 @@ describe("run.outcome, as the issue's table has it", () => {
     const outcome = await runAcpAssignment(q.queue, run());
     expect(outcome.kind).toBe("failed");
     expect(outcome.error).toEqual({ code: "-32603", message: "Internal error" });
+  });
+});
+
+describe("nothing local reaches the stream", () => {
+  it("an agent that can't be started fails with a fixed error, and no event carries the local path", async () => {
+    const q = memoryQueue("scenario:reply PONG");
+    const e = sink();
+    const missing = join(mkdtempSync(join(tmpdir(), "acp-missing-")), "no-such-agent");
+    const outcome = await runAcpAssignment(q.queue, run({ agent: [missing], events: e.s }));
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.error).toEqual({ code: "agent_not_started", message: "the agent couldn't be started" });
+    expect(runOutcome(outcome)).toEqual({ outcome: "failed", error: { code: "agent_not_started", message: "the agent couldn't be started" } });
+    expect(JSON.stringify(e.events)).not.toContain("no-such-agent");
+  });
+
+  it("an agent without loadSession fails with a fixed error naming no session", async () => {
+    const q = memoryQueue("scenario:reply PONG");
+    const outcome = await runAcpAssignment(q.queue, run({ loadSession: "local-session-xyz", agent: [process.execPath, FAKE_AGENT] }));
+    expect(outcome.kind).toBe("failed");
+    expect(JSON.stringify(runOutcome(outcome))).not.toContain("local-session-xyz");
   });
 });

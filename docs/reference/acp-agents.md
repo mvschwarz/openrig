@@ -210,7 +210,7 @@ Every event's data carries the run's `runId` and its time `at`; the table lists 
 | `session.update` | every `session/update` for the run's session, any kind, as received | `{sessionId, update}` |
 | `permission.requested` | right after the permission row is created | `{requestId, toolCall, options: [{optionId, name, kind}], permissionQitemId}` |
 | `permission.answered` | where the answer goes back to the agent | `{requestId, optionId, permissionQitemId, outcome: "selected"}`, or `{requestId, outcome: "cancelled"}` with `permissionQitemId` once its row exists |
-| `run.outcome` | last: the run's terminal event | `{outcome, stopReason?, error?: {code, message}, usage?}`; `outcome` is `completed`, `stopped`, `cancelled`, `failed` or `unknown`. A session to load that doesn't exist is `failed` with `error.code` `session_missing`. From the daemon: `{outcome: "unknown", endedBy: "daemon"}` (below). |
+| `run.outcome` | last: the run's terminal event | `{outcome, stopReason?, error?: {code, message}, usage?}`; `outcome` is `completed`, `stopped`, `cancelled`, `failed` or `unknown`. `error` is the agent's own JSON-RPC code and message; any other failure has a fixed code and message, never local text: `agent_not_started`, `session_missing` (the session to load doesn't exist), `load_session_unsupported`, `daemon_unreachable` or `run_failed`. The run record and the row's note keep the full summary. From the daemon: `{outcome: "unknown", endedBy: "daemon"}` (below). |
 
 A re-ask after an answer that isn't one of the offered options is a new `permission.requested`, with its new row id.
 An event is capped at 64 KiB: a larger one has its longest strings shortened and carries `truncated: true`.

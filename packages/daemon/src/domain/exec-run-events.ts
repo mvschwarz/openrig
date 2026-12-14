@@ -202,7 +202,9 @@ export class ExecRunEvents {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const event of [...batch.events].sort((a, b) => a.seq - b.seq)) {
         if (inGap.get(runId, event.seq)) continue;
-        let dataJson = JSON.stringify(event.data);
+        // runId, qitemId and at are the daemon's, set when served: an event's own are dropped.
+        const { runId: _runId, qitemId: _qitemId, at: _at, ...own } = event.data;
+        let dataJson = JSON.stringify(own);
         let truncated = event.truncated === true;
         if (Buffer.byteLength(dataJson) > EXEC_RUN_EVENT_MAX_BYTES) { dataJson = "{}"; truncated = true; }
         const permission = event.type.startsWith("permission.") && typeof event.data.permissionQitemId === "string" ? event.data.permissionQitemId : null;

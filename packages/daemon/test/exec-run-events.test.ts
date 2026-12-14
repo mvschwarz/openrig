@@ -403,3 +403,12 @@ describe("exec run events: the issue's data shape", () => {
     expect(replayed[1]!.data).not.toHaveProperty("truncated");
   });
 });
+
+describe("exec run events: an event's own fields are the daemon's", () => {
+  it("never lets an event's data name another run, row or time: dropped at ingest, and set last when served", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [{ seq: 1, type: "run.state", at: NOW, data: { state: "started", runId: "run-other", qitemId: "qitem-other", at: "1999-01-01T00:00:00.000Z" } }] });
+    expect(JSON.parse((f.db.prepare("SELECT data_json FROM exec_run_events WHERE run_id = 'run-a'").get() as { data_json: string }).data_json)).toEqual({ state: "started" });
+    expect((await frames(await f.get("run-a"), 1))[0]!.data).toEqual({ runId: "run-a", qitemId: "qitem-a", state: "started", at: NOW });
+  });
+});

@@ -39,8 +39,9 @@ const itemEnd = (item: ExecRunItem) => (item.kind === "event" ? item.event.seq :
  *  time (and `run.state`'s row), `truncated: true` only when cut. */
 const eventFrame = (event: ExecRunEvent) => ({
   event: event.type, id: String(event.seq),
-  data: JSON.stringify({ runId: event.runId, ...(event.type === "run.state" ? { qitemId: event.qitemId } : {}), ...event.data, at: event.at,
-    ...(event.truncated ? { truncated: true } : {}) }),
+  // The run's own fields are set after the event's data, so data can never name another run, row or time.
+  data: JSON.stringify(Object.assign({ runId: event.runId }, event.data, { runId: event.runId,
+    ...(event.type === "run.state" ? { qitemId: event.qitemId } : {}), at: event.at, ...(event.truncated ? { truncated: true } : {}) })),
 });
 
 /**

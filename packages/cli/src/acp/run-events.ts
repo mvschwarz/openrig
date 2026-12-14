@@ -15,9 +15,11 @@ export type RunOutcomeValue = "completed" | "stopped" | "cancelled" | "failed" |
 export function runOutcome(ended: { kind: string; summary?: string; stopReason?: string; error?: { code: string; message: string }; usage?: unknown }): Record<string, unknown> {
   const known: RunOutcomeValue[] = ["completed", "stopped", "cancelled", "failed", "unknown"];
   const outcome: RunOutcomeValue = ended.kind === "missing" ? "failed" : known.includes(ended.kind as RunOutcomeValue) ? ended.kind as RunOutcomeValue : "unknown";
+  // The agent's own JSON-RPC error passes as it is; anything else is a fixed message, since a summary can hold local
+  // text (paths, session ids, the connector's own messages).
   const error = outcome !== "failed" ? undefined
-    : ended.kind === "missing" ? { code: "session_missing", message: ended.summary ?? "" }
-      : ended.error ?? { code: "failed", message: ended.summary ?? "" };
+    : ended.error ?? (ended.kind === "missing" ? { code: "session_missing", message: "the session to load doesn't exist for this agent" }
+      : { code: "run_failed", message: "the run failed" });
   return { outcome, ...(ended.stopReason ? { stopReason: ended.stopReason } : {}), ...(error ? { error } : {}), ...(ended.usage && Object.keys(ended.usage).length > 0 ? { usage: ended.usage } : {}) };
 }
 

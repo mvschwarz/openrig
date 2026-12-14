@@ -405,7 +405,8 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     await queue?.update(run.qitemId, { note: `rig exec run ${runId}: its connector finished with outcome ${ended.outcome} (${ended.summary}) after the run had been recorded ${recorded?.state}; that record stands` }).catch(() => {});
   };
   if (!queue) {
-    await end({ state: "finished", outcome: "failed", summary: "the OpenRig daemon couldn't be reached, so no turn was sent", endedAt: now() });
+    await end({ state: "finished", outcome: "failed", summary: "the OpenRig daemon couldn't be reached, so no turn was sent", endedAt: now() },
+      { error: { code: "daemon_unreachable", message: "the OpenRig daemon couldn't be reached, so no turn was sent" } });
     return 1;
   }
   let settle: string | undefined;

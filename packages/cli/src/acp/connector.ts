@@ -213,12 +213,14 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
       { protocolVersion?: number; agentCapabilities?: { loadSession?: boolean }; agentInfo?: { name?: string; version?: string } };
     const loads = init.agentCapabilities?.loadSession === true;
     if (options.loadSession) {
-      if (!loads) return await record({ kind: "failed", summary: `the agent doesn't advertise loadSession, so session ${options.loadSession} wasn't loaded and no new session was started`, text: "" });
+      if (!loads) return await record({ kind: "failed", summary: `the agent doesn't advertise loadSession, so session ${options.loadSession} wasn't loaded and no new session was started`, text: "",
+        error: { code: "load_session_unsupported", message: "the agent doesn't support loading a session" } });
       try {
         await peer.request("session/load", { sessionId: options.loadSession, cwd: options.cwd, mcpServers: [] });
       } catch (error) {
         if (!(error instanceof JsonRpcRequestError) || !options.missingSession?.(error.error, options.loadSession)) throw error;
-        return await record({ kind: "missing", text: "", summary: `session ${options.loadSession} doesn't exist for this agent (session/load returned ${describeError(error.error)}); no new session was started` });
+        return await record({ kind: "missing", text: "", summary: `session ${options.loadSession} doesn't exist for this agent (session/load returned ${describeError(error.error)}); no new session was started`,
+          error: { code: "session_missing", message: "the session to load doesn't exist for this agent" } });
       }
       sessionId = options.loadSession;
     } else {
@@ -266,7 +268,10 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
     if (error instanceof JsonRpcTransportClosed) {
       return await record({ kind: "unknown", sessionId, text, summary: "the agent's connection closed before the turn ended" });
     }
-    return await record({ kind: "failed", sessionId, text, summary: `the agent couldn't be run: ${(error as Error).message}` });
+    // The message stays in the summary (the row and the run record); the stream gets a fixed one, never local text.
+    const notStarted = String((error as NodeJS.ErrnoException).syscall ?? "").startsWith("spawn");
+    return await record({ kind: "failed", sessionId, text, summary: `the agent couldn't be run: ${(error as Error).message}`,
+      error: notStarted ? { code: "agent_not_started", message: "the agent couldn't be started" } : { code: "run_failed", message: "the run failed" } });
   } finally {
     turnOver = true;
     const exit = await peer.end(options.exitWaitMs ?? 5000);
