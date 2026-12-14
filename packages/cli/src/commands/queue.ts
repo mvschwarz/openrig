@@ -190,7 +190,8 @@ interface GatewayReceipt {
 
 function gatewayReceiptOf(row: QueueRow): GatewayReceipt {
   const outcome = stringField(row, "deliveryOutcome");
-  if (outcome === "posted") return { outcome, connectorAccepted: true };
+  // A relay bridge's `accepted` is the same final success as Slack's `posted`: the connector has it.
+  if (outcome === "posted" || outcome === "accepted") return { outcome: "posted", connectorAccepted: true };
   if (outcome === "transport-failed" || outcome === "never-posted") {
     const detail = stringField(row, "deliveryFailureDetail");
     return { outcome, connectorAccepted: false, ...(detail ? { detail } : {}) };
@@ -257,10 +258,10 @@ function terminalDeliveryResult(
   const currentGateway = gatewayHistoryOnly ? null : gateway;
   const slackText = gateway === null ? ""
     : gatewayHistoryOnly
-      ? gateway.outcome === "posted" ? " Row history: Slack receipt was posted."
+      ? gateway.outcome === "posted" ? " Row history: connector receipt was posted."
         : gateway.outcome === "still-pending" ? " Row history: no Slack receipt recorded."
           : ` Row history: Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
-      : gateway.outcome === "posted" ? " Slack receipt: posted."
+      : gateway.outcome === "posted" ? " Connector receipt: posted."
         : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms.`)
           : ` Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
   const gatewayFailed = gateway !== null && gateway.connectorAccepted === false;
@@ -349,7 +350,7 @@ export async function waitForDeliveryOutcome(
       if (target.parked && target.existingRow) {
         const prior = gatewayReceiptOf(row);
         const historyText = prior.outcome === "posted"
-          ? "Row history: Slack receipt was posted."
+          ? "Row history: connector receipt was posted."
           : prior.outcome === "still-pending"
             ? "Row history: no Slack receipt recorded."
             : `Row history: Slack delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
@@ -366,16 +367,17 @@ export async function waitForDeliveryOutcome(
         return { ...gateway, outcome: "not-alerted", connectorAccepted: null,
           ...recoveredDetail("created without --alert, and the person's Slack subscription is urgent-only, so it's not sent there; it's on Steering and the TUI for them"), nextAction: null };
       }
-      if (outcome === "posted") {
+      if (outcome === "posted" || outcome === "accepted") {
         // #96: a --reply-to update reports whether it joined the earlier item's thread.
         const replyTo = stringField(row, "replyTo");
         const fallback = stringField(row, "replyToFallback");
         return {
           ...gateway,
-          outcome,
+          outcome: "posted",
           connectorAccepted: true,
-          ...(replyTo ? { threaded: fallback === null } : {}),
-          ...recoveredDetail(replyTo && fallback ? `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` : undefined),
+          // Slack thread semantics: a relay's receipt says nothing about threading, so none is reported for it.
+          ...(replyTo && outcome === "posted" ? { threaded: fallback === null } : {}),
+          ...recoveredDetail(replyTo && fallback && outcome === "posted" ? `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` : undefined),
           nextAction: recovered ? `rig queue show ${qitemId} --json` : null,
         };
       }
