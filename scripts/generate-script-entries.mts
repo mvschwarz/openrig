@@ -3,7 +3,13 @@ import path from "node:path";
 import ts from "typescript";
 
 // These public JavaScript paths also run on a fresh checkout with Node 22.14.
-const entries = ["shard-balancing/model.mts"];
+const entries = [
+  "npm-command.mts",
+  "npm-pack-json.mts",
+  "prepare-workspace-build.mts",
+  "run-package-build.mts",
+  "shard-balancing/model.mts",
+];
 const check = process.argv.includes("--check");
 
 for (const entry of entries) {
