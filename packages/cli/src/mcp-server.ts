@@ -3153,7 +3153,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const qitemId = typeof item.id === "string" && item.id.startsWith("queue:") ? item.id.slice("queue:".length) : "";
         const verb = item.answer?.verb;
         const toPerson = typeof item.recipient === "string" && /^[^@]+@external$/.test(item.recipient);
-        return qitemId && toPerson && (verb === "answer" || verb === "approve" || verb === "resolve") ? [{ qitemId, verb, item }] : [];
+        // An ask names its asker, so another room's ask is left out here, before any read; a park is checked on its row.
+        const otherRoom = verb !== "resolve" && typeof item.asker === "string" && !room.seats.includes(item.asker);
+        return qitemId && toPerson && !otherRoom && (verb === "answer" || verb === "approve" || verb === "resolve") ? [{ qitemId, verb, item }] : [];
       });
     }
     const res = await client.get(`/api/attention?view=${encodeURIComponent(person ?? "")}`);
@@ -3211,7 +3213,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_question_list")) server.registerTool(
     "rig_question_list",
     {
-      description: "List the team's questions waiting on the person who owns this connection: what Steering shows them to answer. Each comes with its options when it has any, and the revision to name when you submit the person's answer with rig_question_answer.",
+      description: room
+        ? "List your network room's open questions to people: what a seat in your room asked a person, or parked on one. Each comes with its options when it has any, and the revision to name when you answer it with rig_question_answer. You answer as your own agent seat, never as a person. A runner's permission request isn't listed: it stays the person's."
+        : "List the team's questions waiting on the person who owns this connection: what Steering shows them to answer. Each comes with its options when it has any, and the revision to name when you submit the person's answer with rig_question_answer.",
       inputSchema: z.object({}),
       annotations: READ_ONLY,
     },
@@ -3219,8 +3223,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       try {
         const found = await answerable();
         if (!Array.isArray(found)) return found;
-        const items = (await Promise.all(found.slice(0, QUESTION_LIST_LIMIT).map((entry) => questionView(entry)))).filter((view) => view !== null);
-        return mapResult({ status: 200, data: { person: personAddress, items, ...(found.length > QUESTION_LIST_LIMIT ? { more: found.length - QUESTION_LIST_LIMIT } : {}) } }, undefined, { structured: true });
+        // A member's questions are its room's, so each is checked before the limit: other rooms' questions never fill it.
+        const viewed = room ? (await Promise.all(found.map((entry) => questionView(entry)))).filter((view) => view !== null) : null;
+        const items = viewed ? viewed.slice(0, QUESTION_LIST_LIMIT)
+          : (await Promise.all(found.slice(0, QUESTION_LIST_LIMIT).map((entry) => questionView(entry)))).filter((view) => view !== null);
+        const total = viewed ? viewed.length : found.length;
+        return mapResult({ status: 200, data: { person: personAddress, items, ...(total > QUESTION_LIST_LIMIT ? { more: total - QUESTION_LIST_LIMIT } : {}) } }, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }
@@ -3231,13 +3239,17 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_question_answer")) server.registerTool(
     "rig_question_answer",
     {
-      description: "Submit the person's answer to a question rig_question_list showed them: only what they explicitly told you, never your own choice. Name the revision you showed them, and give either the options they chose (one per question) or exactly what they typed, with no label or words of your own. It's recorded as their answer, given through this connection, and the team's work continues. Their typed words answer one part of a question with several parts (the first still unanswered); the question stays open until every part has an answer. After an uncertain result, send the same call again: it confirms or finishes what was recorded.",
+      description: room
+        ? "Answer one of your room's questions rig_question_list showed you, as your own agent seat: your own judgment, or what a person told you. It's recorded as your seat's answer (a network member's agent) on the asked person's question, with your connection's person, if any, named beside it as your association, never as the one who answered. Name the revision rig_question_list gave, and give either the options chosen (one per question) or the answer in words. Words answer one part of a question with several parts (the first still unanswered); the question stays open until every part has an answer. After an uncertain result, send the same call again: it confirms or finishes what was recorded."
+        : "Submit the person's answer to a question rig_question_list showed them: only what they explicitly told you, never your own choice. Name the revision you showed them, and give either the options they chose (one per question) or exactly what they typed, with no label or words of your own. It's recorded as their answer, given through this connection, and the team's work continues. Their typed words answer one part of a question with several parts (the first still unanswered); the question stays open until every part has an answer. After an uncertain result, send the same call again: it confirms or finishes what was recorded.",
       inputSchema: z.object({
         qitemId: z.string().describe("The question's qitemId, from rig_question_list"),
-        revision: z.string().describe("The revision rig_question_list gave for the question you showed the person"),
+        revision: z.string().describe(room ? "The revision rig_question_list gave for the question" : "The revision rig_question_list gave for the question you showed the person"),
         choices: z.array(z.object({ questionId: z.string(), optionId: z.string() })).min(1).max(4).optional()
-          .describe("The options the person chose, one per question"),
-        words: z.string().min(1).optional().describe("Exactly what the person typed, when they answered in their own words. On a question with several parts it answers the first part still unanswered only"),
+          .describe(room ? "The options chosen, one per question" : "The options the person chose, one per question"),
+        words: z.string().min(1).optional().describe(room
+          ? "The answer in words. On a question with several parts it answers the first part still unanswered only"
+          : "Exactly what the person typed, when they answered in their own words. On a question with several parts it answers the first part still unanswered only"),
       }),
       annotations: DESTRUCTIVE,
     },
@@ -3290,8 +3302,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           // A member's person is its association, never the actor; any other grant answers as its person.
           ...(room ? { association: room.person ? `${room.person}@external` : null } : { person: personAddress }) };
         // One operation per submission, one id per step: a retry of the same answer to the same revision is recognised by
-        // these ids, never by equal answers.
-        const operation = `assistant:${createHash("sha256").update(JSON.stringify([grant?.id ?? access?.principal, qitemId, revision, choices ?? null, words ?? null])).digest("hex").slice(0, 24)}`;
+        // these ids, never by equal answers. A member's names its own seat too, since two members' grants can share a
+        // principal and each answers as its own seat.
+        const operation = `assistant:${createHash("sha256").update(JSON.stringify([grant?.id ?? access?.principal, ...(room ? [seatOf()] : []), qitemId, revision, choices ?? null, words ?? null])).digest("hex").slice(0, 24)}`;
         const steps: Array<Record<string, string>> = choices ? choices.map((choice) => ({ ...choice })) : [{ decision: words! }];
         const ownStep = (id: unknown): number | null => {
           if (typeof id !== "string" || !id.startsWith(`${operation}:`)) return null;

@@ -178,4 +178,29 @@ describe("a network member's agent answers a person's question as itself", () =>
     expect(repo.answersAsk(pairing, AGENT)).toBe(false);
     expect(repo.answersAsk(pairing, "pat@external")).toBe(true);
   });
+
+  it("an answer it recorded stays in the ask's answers after its binding is disconnected or revoked, while a new answer is refused", async () => {
+    register("sam");
+    for (const ended of ["disconnected", "revoked"] as const) {
+      bind("active");
+      const sams = await ask("sam@external");
+      expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: AGENT, decision: "Ship it" })).status).toBe(200);
+      bind(ended);
+      expect(repo.answersForAsk(sams.qitemId)).toEqual([expect.objectContaining({ by: AGENT })]);
+      const next = await ask("sam@external");
+      expect((await act({ verb: "answer", qitemId: next.qitemId, actorSession: AGENT, decision: "Ship it" })).status).toBe(400);
+    }
+  });
+
+  it("the bound seat is its node's current address: an address the node had before doesn't answer", async () => {
+    register("sam");
+    const renamed = "helper-renamed@team";
+    new SessionRegistry(db).registerSession(agentNode, renamed);
+    const sams = await ask("sam@external");
+    expect(repo.answersAsk(sams, AGENT)).toBe(false);
+    expect(repo.answersAsk(sams, renamed)).toBe(true);
+    expect(await act({ verb: "answer", qitemId: sams.qitemId, actorSession: AGENT, decision: "Ship it" }))
+      .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: renamed, decision: "Ship it" })).status).toBe(200);
+  });
 });

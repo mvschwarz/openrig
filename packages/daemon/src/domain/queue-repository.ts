@@ -3827,7 +3827,9 @@ export class QueueRepository {
           ${this.hasSummaryColumn ? "OR (qitem_id LIKE 'qitem-slack-inbound-%' AND COALESCE(summary, '') NOT LIKE '[Recovered after gap] %')" : ""})
       ORDER BY ts_created, rowid`).all(askId, ask.sourceSession) as Array<{ qitem_id: string; source_session: string; ts_created: string; tagged: number }>)
       .filter((row) => !this.isSharedChannel(row.source_session)
-        && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)));
+        && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)
+          // A member's agent's recorded answer stays in the history after its binding ends: admission is for a new answer.
+          || (row.tagged === 1 && this.heldNetworkBinding(row.source_session))));
     const firstTagged = candidates.findIndex((row) => row.tagged === 1);
     const history = this.transitionLog.listForQitem(askId);
     // The ask's first close, whatever its state now: a reopen doesn't make later thread replies its answers.
@@ -4824,14 +4826,26 @@ export class QueueRepository {
   }
 
   /** The networks a seat here is bound to: each active binding's network, from its hub address (`member@<network>`), as
-   *  a member grant's room is read. */
+   *  a member grant's room is read. The seat is its node's current session, as whoami resolves it; an address the node
+   *  had before isn't it. */
   private boundNetworks(session: string): Set<string> {
     try {
-      const bound = this.db.prepare(`SELECT b.hub_seat AS hubSeat FROM network_bindings b JOIN sessions s ON s.node_id = b.node_id
-        WHERE s.session_name = ? AND b.state = 'active'`).all(session) as Array<{ hubSeat: string }>;
+      const bound = this.db.prepare(`SELECT b.hub_seat AS hubSeat FROM network_bindings b WHERE b.state = 'active'
+        AND (SELECT s.session_name FROM sessions s WHERE s.node_id = b.node_id ORDER BY s.id DESC LIMIT 1) = ?`).all(session) as Array<{ hubSeat: string }>;
       return new Set(bound.map(({ hubSeat }) => hubSeat.slice(hubSeat.lastIndexOf("@") + 1)));
     } catch {
       return new Set(); // a database from before the network has no bindings
+    }
+  }
+
+  /** Whether a seat ever held a network binding here, in any state: an answer it recorded then was a network member's
+   *  agent's, and stays its answer after the binding ends. */
+  private heldNetworkBinding(session: string): boolean {
+    try {
+      return this.db.prepare(`SELECT 1 FROM network_bindings b JOIN sessions s ON s.node_id = b.node_id
+        WHERE s.session_name = ? LIMIT 1`).get(session) !== undefined;
+    } catch {
+      return false;
     }
   }
 

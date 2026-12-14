@@ -127,7 +127,8 @@ describe("agent network increment A: OAuth-connected assistants work with each o
       const result = await client.callTool({ name, arguments: args });
       return { isError: result.isError === true, structured: result.structuredContent as Record<string, any>, text: (result.content as Array<{ text: string }>)[0]?.text ?? "" };
     };
-    return Object.assign(call, { tools: async () => (await client.listTools()).tools.map((tool) => tool.name).sort(), instructions: () => client.getInstructions() });
+    return Object.assign(call, { tools: async () => (await client.listTools()).tools.map((tool) => tool.name).sort(), instructions: () => client.getInstructions(),
+      described: async () => Object.fromEntries((await client.listTools()).tools.map((tool) => [tool.name, JSON.stringify([tool.description, tool.inputSchema])])) });
   }
 
   const rows = () => (db.prepare("SELECT COUNT(*) AS n FROM queue_items").get() as { n: number }).n;
@@ -690,5 +691,55 @@ describe("agent network increment A: OAuth-connected assistants work with each o
     expect((await m("rig_question_answer", { qitemId: permission, revision: "dr1-0000000000000000", choices: [{ questionId: "layout", optionId: "a" }] })).isError).toBe(true);
     expect(row(permission).state).toBe("pending");
     expect(answersTo(permission)).toBe(0);
+  });
+
+  it("a member's question tools tell its agent it answers as itself; a person's grant keeps the person's wording", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    answers.set(A.key, { ...active(A, { ...NETWORK, question: ["read", "answer"] }), person: { entity_id: "pat" } });
+    const served = await listen();
+    const member = await (await connect(served.url, M)).described();
+    expect(member.rig_question_answer).toContain("as your own agent seat");
+    expect(member.rig_question_answer).not.toContain("never your own choice");
+    expect(member.rig_question_answer).not.toContain("the person chose");
+    expect(member.rig_question_list).toContain("your network room");
+    const outside = await (await connect(served.url, A)).described();
+    expect(outside.rig_question_answer).toContain("never your own choice");
+    expect(outside.rig_question_list).toContain("the person who owns this connection");
+  });
+
+  it("other rooms' questions never fill a member's list: its own oldest question still shows behind 26 newer ones elsewhere", async () => {
+    twoNetworks();
+    person("pat");
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    const served = await listen();
+    const m = await connect(served.url, M);
+    const inRoom = await personAsk("scout@team-b");
+    db.prepare("UPDATE queue_items SET ts_updated = ?, ts_created = ? WHERE qitem_id = ?").run("2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z", inRoom);
+    for (let i = 0; i < 26; i++) await personAsk("other@team-b");
+    const listed = (await m("rig_question_list")).structured;
+    expect(listed.items.map((item: any) => item.qitemId)).toEqual([inRoom]);
+    expect(listed).not.toHaveProperty("more");
+  });
+
+  it("another member's identical answer under the same principal isn't reported as this member's: only its own seat's step is", async () => {
+    twoNetworks();
+    person("pat");
+    const M2 = { key: `${"8977f2dc0000aaaa4444eeee"}.cus_VVMAexample01.${"12".repeat(24)}`, grant: "8977f2dc0000aaaa4444eeee", seat: "" };
+    answers.set(M.key, memberAnswer(`sam-helper@${ALPHA}`, [ALPHA]));
+    answers.set(M2.key, { ...memberAnswer(`scout@${ALPHA}`, [ALPHA]), grant: { ...active(M2, NETWORK).grant as object } });
+    const served = await listen();
+    const helper = await connect(served.url, M);
+    const scout = await connect(served.url, M2);
+    const inRoom = await personAsk("scout@team-b");
+    const [item] = (await helper("rig_question_list")).structured.items;
+    const answer = { qitemId: inRoom, revision: item.revision, choices: [{ questionId: "layout", optionId: "b" }] };
+    expect((await helper("rig_question_answer", answer)).structured).toMatchObject({ ok: true, outcome: "answered" });
+    const second = await scout("rig_question_answer", answer);
+    expect(second.isError).toBe(true);
+    expect(second.structured?.outcome).not.toBe("already-recorded");
+    expect(answersTo(inRoom)).toBe(1);
+    expect(actions(inRoom).map((a) => a.actor)).toEqual([`helper@${RIG}`]);
   });
 });
