@@ -9,3 +9,4 @@ export * from "./queue-decisions.js";
 export * from "./work-queue.js";
 export * from "./reference-store.js";
 export * from "./version.js";
+export * from "./queue-case-table.js";

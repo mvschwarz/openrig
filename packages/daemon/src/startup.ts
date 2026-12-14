@@ -20,7 +20,7 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
-import { makeWatchdogDeliver } from "./domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
@@ -2978,13 +2978,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         // #3076: at a queue-only seat a reminder is a note on its parked row or on the job's unclaimed cold row, or one
         // cold row in the seat's queue with no nudge; never typed.
         isQueueOnlySeat: isQueueOnlyGuardSeat,
-        createQueueRow: (row) => queueRepoInstance.create({ ...row, sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" })
-          .then(({ qitemId, state }) => ({ qitemId, state })),
+        ...watchdogQueueWriters(queueRepoInstance),
         resolveParkedRows: ({ jobId, targetSession }) => queueRepoInstance.parkedRowsOwnedBy(jobId, targetSession),
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
-        noteParkedRows: ({ owner, notes }) => queueRepoInstance.noteParkedRows(owner, notes),
-        noteQueuedRow: ({ jobId, destinationSession, note }) => queueRepoInstance.noteOpenWatchdogRow(jobId, destinationSession, note),
       }),
       // (i-c) fire-time target-generation gate: resolve the target's LIVE occupant-generation (P12
       // occupant_tenures) so a generation-bound wake is refused once the target has handed over.
