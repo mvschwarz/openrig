@@ -175,12 +175,12 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     const initialTarget = resolveTarget();
     if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached" };
     if (source.resolveTarget) activeRequest = { ...activeRequest, refreshTarget: resolveTarget };
-    // At a queue-only seat the artifact policies write their queue row or note as they do without receipts; queue-only
-    // restart recovery stays with the periodic reminders (#4420). Only a written row or note is recorded, below.
+    // Queue-only artifact receipts commit in the queue writer's transaction, before control returns to this wrapper.
     let queued: typeof selected = [];
     if (source.policy !== "periodic-reminder" && deps.isQueueOnlySeat?.(activeRequest.targetSession)) { queued = selected; selected = []; }
     if (!selected.length) {
-      const delivery = await send(activeRequest, source);
+      const delivery = await send({ ...activeRequest, recordQueueDelivery: delivery =>
+        recordQueued(queued, delivery.code, { ...delivery, status: "ok" }) }, source);
       // Nothing was written and nothing is spent: the job stays due for its current recipient, or until it resolves.
       if ((delivery.recipientChanged || delivery.recipientUnresolved) && (delivery.sent === false || delivery.inputPhase === "not_reached")) {
         return { ...delivery, deferred: true };
@@ -239,7 +239,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
     // refusal before input leaves it owed and the job active, as main leaves an artifact job (#4420).
     const permanent = source.policy === "periodic-reminder" && (result.transportReason === "transport_unavailable"
       || result.code === "terminal_seat" || result.code === "retained_quota_full");
-    const afterLimit = noInput && result.transportReason === "target_needs_input" && beforeLimit ? readLimit(activeRequest.targetSession) : null;
+    const afterLimit = noInput && beforeLimit && (result.transportReason === "target_needs_input"
+      || (result.status === "retained" && result.transportReason === "draft_input_busy")) ? readLimit(activeRequest.targetSession) : null;
     const memberOutcomes: Record<string, DeliveryOutcome> = {};
     outbox.db.transaction(() => {
       for (const member of selected) {
@@ -257,12 +258,20 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         const owedParkWake = noInput && wakes.hasOwedOneShotParkWake(member.jobId);
         const exhausted = receipt.attempts > cap && !owedParkWake;
         const unavailable = permanent && !owedParkWake;
-        const state = result.status === "ok" ? "delivered" : result.status === "retained" ? "retained"
+        const limit = afterLimit?.limit;
+        const currentLimit = owedParkWake && afterLimit && limit && beforeLimit?.identity === afterLimit.identity
+          && Date.parse(limit.resetsAt) > now().getTime()
+          && !(Date.parse(afterLimit.clearedAt ?? "") > Date.parse(limit.asOf))
+          && !(Date.parse(receipt.ignoreLimitThrough ?? "") >= Date.parse(limit.asOf));
+        // A draft-aware refusal writes no input. With the current limit hook, the same owed park wake
+        // uses #3508's reset retry instead of ending as a retained occurrence without a retry.
+        const status = result.status === "retained" && currentLimit ? "failed" : result.status;
+        const state = status === "ok" ? "delivered" : status === "retained" ? "retained"
           : noInput ? "failed" : "indeterminate";
-        if (result.status === "retained") {
+        if (status === "retained") {
           nextAction = `Retained by existing input protection; inspect held messages ${(result.outboxIds ?? []).join(", ")}. Nothing was delivered.`;
         }
-        if (result.status === "failed") {
+        if (status === "failed") {
           if (noInput && unavailable) {
             terminalReason = "watchdog_delivery_unavailable";
             nextAction = `Inspect outbox ${member.id}: ${result.error ?? result.transportReason ?? "delivery failed"}. Fix the destination and register a replacement reminder.`;
@@ -270,11 +279,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
             nextAction = `Inspect outbox ${member.id}: retry budget exhausted. This occurrence ends; the next regular cycle is a new occurrence. A one-shot timer records its failed wake and ends.`;
           } else if (noInput) {
             retryAt = new Date(now().getTime() + interval * 1000).toISOString();
-            const limit = afterLimit?.limit;
-            if (owedParkWake && afterLimit && limit && beforeLimit?.identity === afterLimit.identity
-              && Date.parse(limit.resetsAt) > now().getTime()
-              && !(Date.parse(afterLimit.clearedAt ?? "") > Date.parse(limit.asOf))
-              && !(Date.parse(receipt.ignoreLimitThrough ?? "") >= Date.parse(limit.asOf))) {
+            if (currentLimit) {
               usageLimit = { identity: afterLimit.identity, ...limit, ordinaryRetryAt: retryAt };
               retryAt = limit.resetsAt;
               error = `${result.error ?? "Wake refused"}; usage limit until ${retryAt}`;
@@ -284,14 +289,14 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
             nextAction = `Inspect outbox ${member.id} and the recipient before any manual replay; input is unconfirmed. This occurrence ends; the next regular cycle is a new occurrence.`;
           }
         }
-        const ended = result.status === "failed" && (!noInput || unavailable || exhausted);
+        const ended = status === "failed" && (!noInput || unavailable || exhausted);
         outbox.finalizeDelivery(member.id, state);
         save(member.id, { ...receipt, ...(usageLimit ? { usageLimit, error } : {}), ...(ended ? { ended: true, error } : {}), ...(result.status === "retained" ? { heldIds: result.outboxIds ?? [] } : {}),
           ...(result.status === "ok" && isQueueOnlyDeliveryCode(result.code)
             ? { queueOnly: { code: result.code, ...(result.queuedQitemId ? { qitemId: result.queuedQitemId } : {}) } } : {}),
           ...(retryAt ? { retryAt } : {}), ...(nextAction ? { nextAction } : {}),
           ...(terminalReason ? { terminalReason } : {}) });
-        memberOutcomes[member.jobId] = { ...result, targetSession: result.targetSession ?? activeRequest.targetSession,
+        memberOutcomes[member.jobId] = { ...result, status, targetSession: result.targetSession ?? activeRequest.targetSession,
           ...(usageLimit ? { error } : {}), occurrenceTracked: true, ...(ended ? { occurrenceComplete: true } : {}),
           outboxIds: [...new Set([member.id, ...(result.outboxIds ?? [])])], ...(retryAt ? { retryAt } : {}),
           ...(nextAction ? { nextAction } : {}), ...(terminalReason ? { terminalReason } : {}) };
