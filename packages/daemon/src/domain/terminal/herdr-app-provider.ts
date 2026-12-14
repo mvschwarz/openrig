@@ -43,6 +43,9 @@ export const HERDR_APP_UNCONFIRMED_REASON = "herdr-app has not confirmed showing
 export const HERDR_APP_UNVERIFIED_REASON = "OpenRig could not verify this seat's viewer just now (herdr-core could not be asked, or it can't tell yet whether the viewer herdr-core restarted runs again). It is left as it is, not ended; open the view again once it can be checked.";
 /** Why a seat is degraded when herdr-app showed the view only after its cell's window ended: the cell takes no input. */
 export const HERDR_APP_GATE_EXPIRED_REASON = "herdr-app showed this view only after this cell stopped waiting for it, so the cell takes no input. Open the view again to replace it.";
+/** Why a seat is degraded when its gate file was written just as its cell's window ended: the cell may have seen it in
+ *  time or not, and removing the file couldn't undo a cell that did. */
+export const HERDR_APP_GATE_UNKNOWN_REASON = "herdr-app showed this view just as this cell stopped waiting for it, so whether the cell takes input is unknown (a cell that says it stopped waiting takes none). Open the view again to replace it.";
 
 /** How long a viewer start with an unknown `hc run` outcome is polled before OpenRig stops tracking it. */
 export const UNKNOWN_START_TTL_MS = 10 * 60 * 1000;
@@ -438,7 +441,8 @@ export class HerdrAppProvider implements TerminalProvider {
   /** What an earlier open of this view left: its records (by `source.view`, the composed view's id, never a name) in the
    *  same placement. They're reused when each page still shows the same seats in the same order, every viewer live and
    *  running the tile composed now, with the same title, and no gate past its window (that cell says to open the view
-   *  again); otherwise they're stale, and the open replaces them. Records of any other view are never touched.
+   *  again) or written just as it ended (whether that cell takes input is unknown); otherwise they're stale, and the open
+   *  replaces them. Records of any other view are never touched.
    *  `unverified`: the seats of a reused open whose viewer this open's reconcile couldn't verify (`verified`): core
    *  couldn't be asked, or a viewer herdr-core restarted can't be told apart yet. Each is left as it is, neither ended
    *  nor reported as opened. */
@@ -454,7 +458,7 @@ export class HerdrAppProvider implements TerminalProvider {
           const pane = page[j]!;
           return viewer.state === "live" && !!viewer.terminal && viewer.seat === pane.seat && viewer.label === pane.label
             && viewer.readOnly === pane.readOnly && JSON.stringify(viewer.tile) === JSON.stringify(composedTile(pane))
-            && (viewer.gate !== "pending" || Date.parse(viewer.gateUntil ?? "") > Date.now());
+            && viewer.gate !== "unknown" && (viewer.gate !== "pending" || Date.parse(viewer.gateUntil ?? "") > Date.now());
         });
     });
     if (!same) return { reuse: null, stale: records.map((r) => r.id), unverified: [] };
@@ -685,11 +689,14 @@ export class HerdrAppProvider implements TerminalProvider {
     if (state.pendingEnds.length) notes.push(...await this.endPending(state));
     // `opened` is what the app is known to show (terminal-provider.ts); an unconfirmed view keeps its journal and
     // viewers, and its seats are reported as unconfirmed, as the herdr adapter does. No retry, no rollback. A seat whose
-    // reused viewer couldn't be verified, or whose cell's window ended before the app showed it, is unconfirmed too.
+    // reused viewer couldn't be verified, whose cell's window ended before the app showed it, or whose gate was written
+    // just as that window ended, is unconfirmed too.
     const seats = records.flatMap((v) => v.viewers.map((viewer) => viewer.seat));
     const unconfirmed = (seat: string) => ({ seat, host: HERDR_APP_PROVIDER, code: "pane_unconfirmed" as const,
-      reason: unverified.includes(seat) ? HERDR_APP_UNVERIFIED_REASON : revealed.expired.includes(seat) ? HERDR_APP_GATE_EXPIRED_REASON : HERDR_APP_UNCONFIRMED_REASON });
-    const opened = revealed.confirmed ? seats.filter((seat) => !unverified.includes(seat) && !revealed.expired.includes(seat)) : [];
+      reason: unverified.includes(seat) ? HERDR_APP_UNVERIFIED_REASON : revealed.expired.includes(seat) ? HERDR_APP_GATE_EXPIRED_REASON
+        : revealed.unknown.includes(seat) ? HERDR_APP_GATE_UNKNOWN_REASON : HERDR_APP_UNCONFIRMED_REASON });
+    const opened = revealed.confirmed
+      ? seats.filter((seat) => !unverified.includes(seat) && !revealed.expired.includes(seat) && !revealed.unknown.includes(seat)) : [];
     const degraded = [...view.degraded, ...seats.filter((seat) => !opened.includes(seat)).map(unconfirmed)];
     return {
       provider: HERDR_APP_PROVIDER, ok: opened.length > 0 || view.opened.length === 0,
@@ -828,8 +835,10 @@ export class HerdrAppProvider implements TerminalProvider {
 
   /** Shows the first page of this open: the Rig layout, then the view once the app shows the write. Once the app has
    *  acknowledged the write, every page's interactive viewers take input (their gates open); not before, and not after a
-   *  gate's window ended (`expired`: the seats of those cells, which take no input and are replaced by a later open). */
-  private async reveal(pages: ViewRecord[], revision: string): Promise<{ notes: string[]; confirmed: boolean; expired: string[] }> {
+   *  gate's window ended (`expired`: the seats of those cells, which take no input and are replaced by a later open).
+   *  `unknown`: the seats whose gate was written just as its window ended, so whether those cells take input is unknown;
+   *  a later open replaces them too. */
+  private async reveal(pages: ViewRecord[], revision: string): Promise<{ notes: string[]; confirmed: boolean; expired: string[]; unknown: string[] }> {
     const view = pages[0]!;
     const notes: string[] = [];
     const app = this.deps.app;
@@ -842,24 +851,28 @@ export class HerdrAppProvider implements TerminalProvider {
       // It may still be shown later: its interactive viewers' gates open then, within their window.
       this.watchPending(pages.flatMap((page) => page.viewers).filter((v) => v.gate === "pending").map((v) => v.cellId));
       notes.push(`herdr-app has not confirmed showing this view. It is written to the Rig layout file, but the window may not be showing it; its interactive cells take no input until it does (OpenRig waits ${this.windowText()}; after that each cell says so, and the view has to be opened again). If this window is attached to a different herdr-core than the daemon's (${describeCore(this.deps.hc)}), the viewers never appear here; start the daemon with that core's HC_SESSION/HC_SOCKET.`);
-      return { notes, confirmed: false, expired: [] };
+      return { notes, confirmed: false, expired: [], unknown: [] };
     }
     const selected = await app.do("layout.select", { stack: RIG_STACK, child: view.id });
     if (selected.kind !== "ok") notes.push(`Selecting the view: ${describe(selected)}. It is in the Rig strip.`);
     // The app shows it: the interactive viewers take input from now on. A gate that can't be written yet is retried; a
-    // cell whose window ended while the app was getting there stays closed, its gate pending past its window.
+    // cell whose window ended while the app was getting there stays closed, its gate pending past its window; a cell
+    // whose gate was written just as its window ended may have opened or not, and is recorded as unknown.
     const retry: string[] = [];
     const expired: ViewerRecord[] = [];
+    const unknown: ViewerRecord[] = [];
     for (const viewer of pages.flatMap((page) => page.viewers)) {
       if (viewer.gate !== "pending" || viewer.state !== "live" || !viewer.terminal) continue;
       const gate = await this.openGateInWindow(viewer);
-      if (gate === "open") { viewer.gate = "open"; delete viewer.gateUntil; }
+      if (gate === "open" || gate === "unknown") { viewer.gate = gate; delete viewer.gateUntil; }
+      if (gate === "unknown") unknown.push(viewer);
       else if (gate === "expired") expired.push(viewer);
-      else retry.push(viewer.cellId);
+      else if (gate === "failed") retry.push(viewer.cellId);
     }
     this.watchPending(retry);
     if (expired.length) notes.push(`${expired.map((v) => v.label).join(", ")}: herdr-app showed this view only after ${expired.length === 1 ? "that cell" : "those cells"} stopped waiting for it (${this.windowText()}), so ${expired.length === 1 ? "it takes" : "they take"} no input. Open the view again to replace ${expired.length === 1 ? "it" : "them"}.`);
-    return { notes, confirmed: true, expired: expired.map((v) => v.seat) };
+    if (unknown.length) notes.push(`${unknown.map((v) => v.label).join(", ")}: herdr-app showed this view just as ${unknown.length === 1 ? "that cell" : "those cells"} stopped waiting for it (${this.windowText()}). OpenRig opened ${unknown.length === 1 ? "its gate" : "their gates"} then, so whether ${unknown.length === 1 ? "it takes" : "they take"} input is unknown: a cell that says it stopped waiting takes none. Open the view again to replace ${unknown.length === 1 ? "it" : "them"}.`);
+    return { notes, confirmed: true, expired: expired.map((v) => v.seat), unknown: unknown.map((v) => v.seat) };
   }
 
   /** Writes this viewer's gate file; false when it can't be written (the follower tries again). */
@@ -869,16 +882,19 @@ export class HerdrAppProvider implements TerminalProvider {
 
   /** Opens a pending gate only inside its window. The cell gives up at the journal's deadline rounded up to a whole
    *  second, and from then on waits as the wrapper's child, no longer reading its gate, so a gate file written then is no
-   *  proof it takes input. Written before the journal's deadline, the file is there when the cell next looks (it looks
-   *  once more as it gives up); finished at or after it, whether the cell saw it is unknown, so it's taken back and the
-   *  cell counts as expired. "failed": it couldn't be written, and the follower tries again within the window. */
-  private async openGateInWindow(viewer: ViewerRecord): Promise<"open" | "expired" | "failed"> {
+   *  proof it takes input.
+   *  - "open": written before the journal's deadline, so the file is there when the cell next looks (it looks once more
+   *    as it gives up).
+   *  - "expired": the deadline passed before anything was written, so the cell stays closed.
+   *  - "unknown": the write finished at or after the deadline. The cell may have seen the file in time and started its
+   *    writable tile, which no longer reads the gate, so removing the file couldn't undo it: the file stays (it goes with
+   *    its viewer), and whether the cell takes input is unknown.
+   *  - "failed": it couldn't be written, and the follower tries again within the window. */
+  private async openGateInWindow(viewer: ViewerRecord): Promise<"open" | "expired" | "unknown" | "failed"> {
     const until = viewer.gateUntil ? Date.parse(viewer.gateUntil) : NaN;
     if (!(until > Date.now())) return "expired";
     if (!await this.openGate(viewer)) return "failed";
-    if (until > Date.now()) return "open";
-    await rm(this.gatePath(viewer.nonce), { force: true }).catch(() => {});
-    return "expired";
+    return until > Date.now() ? "open" : "unknown";
   }
 
   /** Follows pending gates until each opens or its window (`gateUntil`) ends: the app showing the viewer late (an
@@ -916,8 +932,9 @@ export class HerdrAppProvider implements TerminalProvider {
       if (!(until > Date.now())) continue;
       if (!shown.includes(viewer.terminal)) { waiting.push(viewer.cellId); continue; }
       const gate = await this.openGateInWindow(viewer);
-      if (gate === "open") {
-        viewer.gate = "open";
+      // "unknown" is recorded as such, never dropped as expired: whether that cell takes input is unknown.
+      if (gate === "open" || gate === "unknown") {
+        viewer.gate = gate;
         delete viewer.gateUntil;
         changed = true;
       } else if (gate === "failed") waiting.push(viewer.cellId);

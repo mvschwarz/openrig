@@ -5,13 +5,28 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HERDR_APP_GATE_EXPIRED_REASON, HERDR_APP_UNVERIFIED_REASON, HerdrAppProvider, UNKNOWN_START_TTL_MS, readOnlyTile, viewerArgv } from "../src/domain/terminal/herdr-app-provider.js";
+import { HERDR_APP_GATE_EXPIRED_REASON, HERDR_APP_GATE_UNKNOWN_REASON, HERDR_APP_UNVERIFIED_REASON, HerdrAppProvider, UNKNOWN_START_TTL_MS, readOnlyTile, viewerArgv } from "../src/domain/terminal/herdr-app-provider.js";
 import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { HerdrAppClientFiles } from "../src/domain/terminal/herdr-app-state.js";
 import { describeModInstall, installRigMods } from "../src/domain/terminal/herdr-app-install.js";
 import { referencedTerminals, type LayoutNode } from "../src/domain/terminal/herdr-app-layout.js";
 import type { AppReply, HcResult, HcRunner } from "../src/domain/terminal/herdr-app-transport.js";
 import type { ComposedPane, ComposedView } from "../src/domain/terminal/terminal-provider.js";
+
+// A late gate write: `after` runs once a gate file (`<nonce>.shown`) is written and before the write returns to the
+// provider, so the file is there for a cell to see while the provider hasn't resumed yet. Other writes are untouched.
+const gateWrites = vi.hoisted(() => ({ after: null as null | ((path: string) => Promise<void>) }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...real,
+    writeFile: async (...args: Parameters<typeof real.writeFile>) => {
+      await real.writeFile(...args);
+      const path = String(args[0]);
+      if (gateWrites.after && path.endsWith(".shown")) await gateWrites.after(path);
+    },
+  };
+});
 
 const BASE: LayoutNode = { id: "root", type: "row", children: [
   { id: "sidebar", type: "block", size: { px: 260 }, content: { mod: "workspace-chrome" } },
@@ -229,7 +244,7 @@ beforeEach(() => {
   mkdirSync(join(home, "viewers"), { recursive: true });
   makeProvider();
 });
-afterEach(() => { provider?.stop(); rmSync(home, { recursive: true, force: true }); });
+afterEach(() => { gateWrites.after = null; provider?.stop(); rmSync(home, { recursive: true, force: true }); });
 
 describe("HerdrAppProvider.openView", () => {
   it("journals first, starts each viewer kept from its resume file with labels (an interactive one gated, a read-only one as composed), writes once, then reveals and opens the gate", async () => {
@@ -1232,6 +1247,68 @@ describe("HerdrAppProvider across a herdr-core restart, and opening a view again
     const again = await provider.openView(composed([pane("dev.build@demo")]));
     expect(again.space!.id).not.toBe(result.space!.id);
     expect(world.terminals.get("t10")!.state).toBe("finished");
+  });
+
+  /** Holds the gate write's return until past the journal's deadline, and says whether the file was there for the cell
+   *  inside that deadline. */
+  const lateGateWrite = () => {
+    const seen = { inWindow: false };
+    gateWrites.after = async (path) => {
+      const until = Date.parse((await files.load()).views[0]!.viewers[0]!.gateUntil!);
+      seen.inWindow = existsSync(path) && Date.now() < until;
+      await new Promise((r) => setTimeout(r, Math.max(0, until - Date.now()) + 50));
+    };
+    return seen;
+  };
+  const gateFile = (nonce: string) => join(home, "viewers", `${nonce}.shown`);
+
+  it("a gate write that returns only after the deadline, its file already there for the cell: whether the cell takes input is unknown, so the seat is neither opened nor said to take none; the file stays, and a reopen replaces the cell", async () => {
+    makeProvider({ gateWindowMs: 400 });
+    const seen = lateGateWrite();
+    const result = await provider.openView(composed([pane("dev.build@demo")]));
+    gateWrites.after = null;
+    expect(seen.inWindow).toBe(true);
+    expect(result).toMatchObject({ ok: false, opened: [], degraded: [{ seat: "dev.build@demo", code: "pane_unconfirmed", reason: HERDR_APP_GATE_UNKNOWN_REASON }] });
+    const said = result.notes?.join(" ") ?? "";
+    expect(said).toContain("dev.build · S1: herdr-app showed this view just as that cell stopped waiting for it");
+    expect(said).toContain("whether it takes input is unknown");
+    expect(said).not.toContain("so it takes no input");
+    // Not taken back: a cell that saw it already runs its writable tile, which no longer reads the gate.
+    expect(existsSync(gateFile("n2"))).toBe(true);
+    const saved = (await files.load()).views[0]!.viewers[0]!;
+    expect(saved).toMatchObject({ gate: "unknown", state: "live", terminal: "t10" });
+    expect(saved.gateUntil).toBeUndefined();
+    // A reopen replaces it through the verified close, and its gate file goes with it.
+    const again = await provider.openView(composed([pane("dev.build@demo")]));
+    expect(again).toMatchObject({ ok: true, opened: ["dev.build@demo"] });
+    expect(again.space!.id).not.toBe(result.space!.id);
+    expect(world.terminals.get("t10")!.state).toBe("finished");
+    expect(existsSync(gateFile("n2"))).toBe(false);
+  });
+
+  it("in the background too: a gate the follower writes just as its window ends is recorded unknown, not dropped as expired, and a reopen replaces the cell", async () => {
+    makeProvider({ gateWindowMs: 600, ackTimeoutMs: 50 });
+    world.applies = false;
+    const result = await provider.openView(composed([pane("dev.build@demo")]));
+    expect(result).toMatchObject({ opened: [], degraded: [{ seat: "dev.build@demo", code: "pane_unconfirmed" }] });
+    const seen = lateGateWrite();
+    // herdr-app shows the view late: an acknowledgement listing its terminal, which the follower reads.
+    world.ack = { revision: "r-late", terminals: ["t10"] };
+    const viewer = async () => (await files.load()).views[0]!.viewers[0]!;
+    for (const end = Date.now() + 3_000; (await viewer()).gate === "pending" && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
+    gateWrites.after = null;
+    expect(seen.inWindow).toBe(true);
+    const saved = await viewer();
+    expect(saved).toMatchObject({ gate: "unknown", state: "live", terminal: "t10" });
+    expect(saved.gateUntil).toBeUndefined();
+    expect(existsSync(gateFile("n2"))).toBe(true);
+    expect(await provider.resumePendingGates()).toEqual([]); // nothing left to follow
+    world.applies = true;
+    const again = await provider.openView(composed([pane("dev.build@demo")]));
+    expect(again).toMatchObject({ ok: true, opened: ["dev.build@demo"] });
+    expect(again.space!.id).not.toBe(result.space!.id);
+    expect(world.terminals.get("t10")!.state).toBe("finished");
+    expect(existsSync(gateFile("n2"))).toBe(false);
   });
 
   it.each([

@@ -78,7 +78,11 @@ What an open does, in order:
    minutes, across a daemon restart; if herdr-app hasn't shown it by then, each local interactive cell says so, takes
    no input, and names the command that opens the view again (`rig terminal open <view> --provider herdr-app`). A cell
    whose window ends while the open waits for herdr-app stays closed too: the open reports that seat as unconfirmed,
-   and opening the view again replaces it.
+   and opening the view again replaces it. When herdr-app shows the view just as a cell's window ends, OpenRig may
+   finish writing that cell's gate file only after the deadline. The cell may have seen the file in time and started
+   taking input, and removing the file wouldn't undo that, so the file stays and whether the cell takes input is
+   unknown. The open reports that seat as unconfirmed with that reason, never as opened or as closed. OpenRig records
+   it the same way when herdr-app shows the view later, and opening the view again replaces it.
 
 Opening the same view again shows the view it opened before, and starts nothing, while each of its viewers still runs
 and shows the same seats in the same order. A viewer OpenRig can't verify at that moment (herdr-core doesn't answer,

@@ -33,8 +33,9 @@ export interface ViewerRecord {
   /** As the view composed the pane: a read-only tile only shows its seat; an interactive one takes typed keys. */
   readOnly: boolean;
   /** Interactive local viewers only. pending: the app hasn't shown it yet, so it takes no input; open: its gate file is
-   *  written, and its writable tile runs. */
-  gate?: "pending" | "open";
+   *  written, and its writable tile runs; unknown: its gate file was written just as its window ended, so whether the
+   *  cell saw it, and takes input, is unknown (never reported opened; a later open replaces it). */
+  gate?: "pending" | "open" | "unknown";
   /** While pending: until when (ISO, wall clock) OpenRig keeps waiting for the app to show it, across a daemon restart. */
   gateUntil?: string;
   /** Local seats run the view's own tile for the seat (openrig-tile); remote seats run their own ssh command. */
