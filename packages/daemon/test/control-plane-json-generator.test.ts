@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -37,6 +38,19 @@ describe("control-plane JSON generator", () => {
     expect(daemonPackage.dependencies.yaml).toBeTruthy();
     expect(rootPackage.dependencies?.yaml).toBeUndefined();
     expect(rootPackage.devDependencies?.yaml).toBeUndefined();
+  });
+
+  it("keeps the JavaScript build entry points in sync with their TypeScript sources", () => {
+    const output = tempRoot();
+    const daemon = join(REPO_ROOT, "packages/daemon");
+    execFileSync(process.execPath, [
+      join(REPO_ROOT, "node_modules/typescript/bin/tsc"),
+      "-p", join(daemon, "scripts-src"), "--outDir", output,
+    ]);
+    for (const name of ["copy-workflow-specs.mjs", "gen-control-plane-json.mjs"]) {
+      const source = readFileSync(join(daemon, "scripts", name), "utf8").replaceAll("\r\n", "\n");
+      expect(source).toBe(readFileSync(join(output, name), "utf8"));
+    }
   });
 
   it("reads product JSON and preserves authority bytes while refreshing digests", async () => {
