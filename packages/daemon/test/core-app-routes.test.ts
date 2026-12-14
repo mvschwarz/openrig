@@ -162,8 +162,10 @@ describe("see and answer as self", () => {
     const beforeReplay = { seq: f.bus.maxSeq(), actions: f.log.countAll(), replies: f.db.prepare("SELECT COUNT(*) n FROM queue_items WHERE reply_to = ?").get(f.ask.qitemId) };
     expect(await (await f.send("/v1/answers/answer_part1", first, f.token)).json()).toMatchObject({ submission: receipt.submission, replayed: true });
     expect({ seq: f.bus.maxSeq(), actions: f.log.countAll(), replies: f.db.prepare("SELECT COUNT(*) n FROM queue_items WHERE reply_to = ?").get(f.ask.qitemId) }).toEqual(beforeReplay);
+    // Another of the app's people reads it too: the record is attributed to who answered, never private to them.
     const read = await f.send(`/v1/answers/answer_part1?actor=${encodeURIComponent(OTHER)}`, undefined, f.token);
-    expect(read.status).toBe(404);
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({ answerId: "answer_part1", actor: { address: PERSON }, submission: receipt.submission });
   });
 });
 
@@ -264,6 +266,32 @@ describe("submission interruption and fencing", () => {
     const scoped = (await (await f.provision([OTHER])).json()).token;
     expect((await f.send(`/v1/answers/answer_bound?actor=${encodeURIComponent(PERSON)}`, undefined, scoped)).status).toBe(403);
     expect(f.log.countAll()).toBe(1);
+  });
+  it("a teammate's app sees every person's asks with view=all and answers another person's as itself; each app and person reads every answer record", async () => {
+    const f = await jobFixture();
+    // An ask to OTHER isn't in PERSON's own view: that's routing. view=all shows it, for anyone to help with.
+    const toOther = await f.repo.create({ sourceSession: "builder@test", destinationSession: OTHER, body: "Other's decision", humanIntent: "decision", humanQuestions: [questions[0]!], nudge: false });
+    const needs = async (query: string) => (await (await f.send(`/v1/needs-me?actor=${encodeURIComponent(PERSON)}${query}`, undefined, f.token)).json()).requests.map((r: { requestId: string }) => r.requestId);
+    expect(await needs("")).toEqual([f.ask.qitemId]);
+    expect((await needs("&view=all")).sort()).toEqual([f.ask.qitemId, toOther.qitemId].sort());
+    expect((await f.send(`/v1/needs-me?actor=${encodeURIComponent(PERSON)}&view=mine`, undefined, f.token)).status).toBe(400);
+    // Another app, for PERSON only, answers OTHER's ask as PERSON: the answer is PERSON's, and OTHER stays the one asked.
+    const otherApp = (await (await f.provision([PERSON], "second-app")).json()).token;
+    const onOthers = { ...f.binding(PERSON), requestId: toOther.qitemId, expectedRevision: f.repo.decisionRevision(f.repo.getById(toOther.qitemId)!) };
+    expect((await f.send("/v1/answers/answer_teammate", onOthers, otherApp)).status).toBe(200);
+    expect(f.repo.getHumanAnswer(toOther.qitemId, PERSON)?.sourceSession).toBe(PERSON);
+    // The first app reads that record, attributed to the second app and PERSON, from either person's perspective.
+    for (const reader of [PERSON, OTHER]) {
+      const result = await (await f.send(`/v1/requests/${toOther.qitemId}/result?actor=${encodeURIComponent(reader)}`, undefined, f.token)).json();
+      expect(result.submissions).toEqual([expect.objectContaining({ answerId: "answer_teammate", appId: "second-app", actor: { address: PERSON, assurance: "app-attributed" } })]);
+      expect(result.submissions[0]).not.toHaveProperty("links");
+    }
+    // Within one app, a submission another of its people made reads by its id; the app's own namespace is still the retry identity.
+    expect((await f.send("/v1/answers/answer_mine", f.binding(OTHER), f.token)).status).toBe(200);
+    const read = await f.send(`/v1/answers/answer_mine?actor=${encodeURIComponent(PERSON)}`, undefined, f.token);
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({ answerId: "answer_mine", actor: { address: OTHER } });
+    expect((await f.send(`/v1/answers/answer_mine?actor=${encodeURIComponent(PERSON)}`, undefined, otherApp)).status).toBe(404);
   });
   it("coalesces identical concurrent retries and fences another actor at the old revision", async () => {
     const f = await jobFixture(), binding = f.binding();

@@ -449,7 +449,8 @@ recorded answer and linked work". The steps below add no route and no promise; e
 3. **Check support, then read what needs the person.** Every app call sends `Authorization: Bearer orapp_…`.
    `GET /api/apps/v1/capabilities` returns `contract: openrig.core-app` and `version: 1`. An older daemon may return an
    ordinary 404, which means the job is unavailable. `GET /api/apps/v1/needs-me?actor=<person>` lists the current
-   structured asks in that person's Feed perspective. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
+   structured asks in that person's Feed perspective, and `&view=all` adds everyone else's, which a colleague may answer
+   as themselves. `GET /api/apps/v1/requests/<requestId>?actor=<person>` gives one
    in full: its body, the actual question and option ids, the answers so far, the opaque `decisionRevision` and the
    episode. Show the options as they are: an ask with no structured questions has `answer: null` and an
    `unsupportedReason`, and no questions are inferred from its text.
