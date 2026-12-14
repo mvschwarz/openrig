@@ -85,14 +85,14 @@ function readUsageSeries(db: Database, q: UsageSeriesQuery, complete: boolean): 
   const withCost = hasClientCostColumns(db);
   const rows = db
     .prepare(
-      `SELECT usage_samples.id, lane, seat_session, usage_samples.node_id, source, sampled_at, captured_at,
+      `SELECT usage_samples.id AS id, lane, seat_session, usage_samples.node_id, source, sampled_at, captured_at,
               total_input_tokens, total_output_tokens, used_percentage,
               window, window_used_percent, resets_at${withCost ? ", native_session_id, client_cost_estimate_usd" : ""}
               ${q.includeRig ? ", rigs.id AS current_rig_id, rigs.name AS current_rig_name" : ""}
          FROM usage_samples
         ${q.includeRig ? "LEFT JOIN nodes ON nodes.id = usage_samples.node_id LEFT JOIN rigs ON rigs.id = nodes.rig_id" : ""}
         ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-        ORDER BY captured_at ASC, usage_samples.id ASC
+        ORDER BY captured_at ASC, id ASC
         ${complete ? "" : "LIMIT ?"}`,
     )
     .all(...params, ...(complete ? [] : [limit])) as Array<Record<string, unknown>>;
