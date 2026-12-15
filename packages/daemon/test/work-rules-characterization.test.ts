@@ -6,24 +6,15 @@ import { describe, it, expect } from "vitest";
 import type Database from "better-sqlite3";
 import { QUEUE_CASES, type CaseQueue, type CaseStore } from "@openrig/work-rules/queue-case-table";
 import { WorkRuleError, type DeliveryIntent } from "@openrig/work-rules/work-queue";
-import type { AnswerDecision, WorkItem } from "@openrig/work-rules/queue-decisions";
+import type { AnswerDecision } from "@openrig/work-rules/queue-decisions";
 import type { RecordHumanAnswerResult } from "@openrig/work-rules/human-questions";
-import { typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
 import { WORK_RULES_VERSION } from "@openrig/work-rules/version";
 import { EventBus } from "../src/domain/event-bus.js";
+import { blankBlockerAdvisory, blockerNoLocalItemAdvisory } from "../src/routes/queue.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { QueueRepository, QueueRepositoryError, type QueueItem } from "../src/domain/queue-repository.js";
+import { workItemOf } from "../src/domain/work-rules-item.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
-
-function workItem(row: QueueItem): WorkItem {
-  return {
-    id: row.qitemId, state: row.state, source: row.sourceSession, destination: row.destinationSession, body: row.body,
-    blockedOn: row.blockedOn, closureReason: row.closureReason, closureTarget: row.closureTarget,
-    handedOffTo: row.handedOffTo, handedOffFrom: row.handedOffFrom,
-    // Core records no claimant: only the destination can claim.
-    claimedBy: null,
-  };
-}
 
 /** Core's pending wakes under the table's names. A create's or handoff's wake is keyed on the item it wakes; a release's
  *  on the waiter's resume transition. */
@@ -60,14 +51,12 @@ function answerDecision(result: RecordHumanAnswerResult, wroteAnswer: boolean): 
   return { kind: "refused", reason } as AnswerDecision;
 }
 
-/** The repository's park advice, as `routes/queue.ts` gives it beside a park: a blank blocker names nothing that can clear
- *  it; a wait on a name that is no local item, no typed gate and no person keeps the name, and nothing here resumes it. */
+/** The park advice `routes/queue.ts` gives beside a park, from the route's own functions: a blank blocker names nothing
+ *  that can clear it; a wait on a name that is no local item, no typed gate and no person keeps the name, and nothing here
+ *  resumes it. */
 function blockerAdvisory(repo: QueueRepository, row: QueueItem) {
-  const on = row.blockedOn;
-  if (row.state !== "blocked" || typeof on !== "string") return undefined;
-  if (on.trim().length === 0) return { code: "blank_blocker", message: `${row.qitemId} is parked on a blank blocker` };
-  if (typedGateBlockerPrefix(on) || repo.isPersonAddress(on) || repo.getById(on)) return undefined;
-  return { code: "blocker_no_local_item", message: `No queue item named ${on} was found on this daemon` };
+  const advice = blankBlockerAdvisory(row) ?? blockerNoLocalItemAdvisory(repo, row);
+  return advice ? { code: advice.code, message: advice.message } : undefined;
 }
 
 function repositoryStore(db: Database.Database = createAllMigrationsTestDb()): CaseStore {
@@ -88,44 +77,44 @@ function repositoryStore(db: Database.Database = createAllMigrationsTestDb()): C
       const { result, intents } = await change(() => repo.create({ qitemId: input.id, sourceSession: input.source,
         destinationSession: input.destination, body: input.body, ...(input.questions ? { humanQuestions: input.questions } : {}),
         ...forPerson(input.destination) }));
-      return { item: workItem(result), intents, ...(result.createWarning ? { warning: result.createWarning } : {}) };
+      return { item: workItemOf(result), intents, ...(result.createWarning ? { warning: result.createWarning } : {}) };
     },
     async claim(id, claimant) {
       const { result, intents } = await change(() => repo.claim({ qitemId: id, destinationSession: claimant }));
-      return { item: workItem(result), intents };
+      return { item: workItemOf(result), intents };
     },
     async answer(id, actor, questionId, optionId) {
       const before = answersWritten(id);
       const result = await asRule(() => repo.recordHumanAnswer({ qitemId: id, actorSession: actor, questionId, optionId }));
-      return { item: workItem(repo.getById(id)!), decision: answerDecision(result, answersWritten(id) > before) };
+      return { item: workItemOf(repo.getById(id)!), decision: answerDecision(result, answersWritten(id) > before) };
     },
     async finish(id, actor, closure) {
       const { result, intents } = await change(() => repo.update({ qitemId: id, actorSession: actor, state: "done",
         closureReason: closure.reason, ...(closure.target ? { closureTarget: closure.target } : {}),
         ...(closure.note ? { transitionNote: closure.note } : {}) }));
-      return { item: workItem(result), intents };
+      return { item: workItemOf(result), intents };
     },
     async cancel(id, actor, note) {
       const { result, intents } = await change(() => repo.update({ qitemId: id, actorSession: actor, state: "canceled",
         ...(note ? { transitionNote: note } : {}) }));
-      return { item: workItem(result), intents };
+      return { item: workItemOf(result), intents };
     },
     async block(id, actor, on) {
       const { result, intents } = await change(() => repo.update({ qitemId: id, actorSession: actor, state: "blocked", blockedOn: on,
         ...forPerson(on) }));
       const advisory = blockerAdvisory(repo, result);
-      return { item: workItem(result), intents, ...(advisory ? { advisory } : {}) };
+      return { item: workItemOf(result), intents, ...(advisory ? { advisory } : {}) };
     },
     // Core names a successor itself; a caller's `successorId` has no place here.
     async handoff(id, actor, to, opts = {}) {
       const { result, intents } = await change(() => repo.handoff({ qitemId: id, fromSession: actor, toSession: to,
         ...(opts.body ? { body: opts.body } : {}) }));
-      return { item: workItem(result.closed), successor: workItem(result.created), intents };
+      return { item: workItemOf(result.closed), successor: workItemOf(result.created), intents };
     },
   };
   return {
     queue,
-    item: (id) => { const row = repo.getById(id); return row ? workItem(row) : null; },
+    item: (id) => { const row = repo.getById(id); return row ? workItemOf(row) : null; },
     notes: (id) => repo.listTransitions(id).map((t) => t.transitionNote ?? t.state),
     staged,
     retire: (id) => { db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES (?, ?, 'test')").run(id, new Date().toISOString()); },

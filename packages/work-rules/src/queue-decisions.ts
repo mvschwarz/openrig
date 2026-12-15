@@ -146,11 +146,13 @@ export type BlockerDecision =
  * Core's classification of a park's blocker. A person keeps the host's own park rules. A typed gate is never looked up
  * as an item, but a bare prefix with no gate body is malformed. Any other name is looked up as an item, whatever its
  * prefix: one found must be open, and a missing `qitem-…` id is refused. A missing name of any other shape is kept as a
- * legacy gate name, with advice that no local item will resume the wait.
+ * legacy gate name, with advice that no local item will resume the wait; a missing blank name gets advice of its own.
  */
 export function decideBlocker(on: string, parkedId: string, lookup: (id: string) => WorkItem | null, isPerson: (id: string) => boolean): BlockerDecision {
-  // A blank blocker is kept, with its own advice rather than a gate name's; the host can add what will wake the item.
-  if (on.trim().length === 0) {
+  // A blank blocker no item answers to is kept, with its own advice rather than a gate name's; the host can add what
+  // will wake the item. A host that takes a caller's own id can hold an item whose id is blank: that is a blocker like
+  // any other, so one that's closed is refused below.
+  if (on.trim().length === 0 && !lookup(on)) {
     return { kind: "admit", advisory: { code: "blank_blocker",
       message: `${parkedId} is parked on a blank blocker, which names nothing that can clear it. To name what it waits on, park it again with --on <blocker>.` } };
   }
