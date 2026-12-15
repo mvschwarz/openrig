@@ -1,7 +1,7 @@
 // #4712 — two rows parked on each other are accepted, but nothing on the loop can release the next. The wake read finds
 // the loop (never live, named as walked), so the parked query reads each row as an unhealthy hold, names the loop, and
 // the stuck sweep reports a row that waits on the loop from outside it.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -140,5 +140,106 @@ describe("#4712 blocker loops", () => {
     repo.deliveryDrains.holds = (destination) => destination === "c@rig";
     await sweep();
     expect(repo.getById(created.findingQitemId!)?.state).toBe("pending");
+  });
+
+  describe("on a moving clock", () => {
+    const start = Date.parse("2026-01-01T00:00:00.000Z");
+    const at = (minutes: number) => vi.setSystemTime(start + minutes * 60_000);
+    const sweep = () => runStuckSweep({
+      db, queueRepo: repo, status: createStuckSweepStatus(), now: new Date(), unclaimedAgeMinutes: 60, log: () => {},
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+    });
+    const loopFinding = async () => (await sweep()).findings.find((f) => f.kind === "blocker-loop");
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); at(0); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it("keeps an open finding when the waiting row moves without leaving the loop", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      at(6 * 60);
+      const created = (await loopFinding())!;
+      expect(created).toMatchObject({ qitemId: z, action: "created" });
+
+      // A note on z is newer than the pickup age, but z still waits on the same loop.
+      at(6 * 60 + 1);
+      repo.update({ qitemId: z, actorSession: "c@rig", transitionNote: "still waiting on the loop" });
+      at(6 * 60 + 2);
+      await sweep();
+      expect(repo.getById(created.findingQitemId!)?.state).toBe("pending");
+    });
+
+    it("reports the waiting row again when the loop it waits on clears and forms again", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      at(6 * 60);
+      const first = (await loopFinding())!;
+      expect(first).toMatchObject({ qitemId: z, action: "created" });
+
+      at(6 * 60 + 1);
+      repo.update({ qitemId: y, actorSession: "b@rig", state: "done", closureReason: "no-follow-on", transitionNote: "dropped" });
+      at(6 * 60 + 2);
+      await sweep();
+      expect(repo.getById(first.findingQitemId!)?.state).toBe("done");
+
+      // The loop comes back downstream of z, which itself never changed.
+      at(6 * 60 + 3);
+      const w = await claimed("d@rig");
+      park(x, "a@rig", w);
+      park(w, "d@rig", x);
+      expect(repo.getParkWakeStatus(z)?.blockerLoop).toEqual([x, w, x]);
+      at(12 * 60 + 4);
+      const second = await loopFinding();
+      expect(second).toMatchObject({ qitemId: z, action: "created" });
+      expect(second?.findingQitemId).not.toBe(first.findingQitemId);
+    });
+
+    it("does not reopen a finding its owner closed while the loop has no newer evidence", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      at(6 * 60);
+      const first = (await loopFinding())!;
+      expect(first).toMatchObject({ qitemId: z, action: "created" });
+
+      at(6 * 60 + 1);
+      repo.update({ qitemId: first.findingQitemId!, actorSession: "orch@rig", state: "done", closureReason: "no-follow-on", transitionNote: "dismissed" });
+      at(12 * 60 + 4);
+      expect(await loopFinding()).toBeUndefined();
+      expect(repo.getById(first.findingQitemId!)?.state).toBe("done");
+    });
+
+    it("reports a loop that forms again after the owner closed its finding, as a new episode", async () => {
+      const x = await claimed("a@rig");
+      const y = await claimed("b@rig");
+      const z = await claimed("c@rig");
+      park(x, "a@rig", y);
+      park(y, "b@rig", x);
+      park(z, "c@rig", x);
+      at(6 * 60);
+      const first = (await loopFinding())!;
+      at(6 * 60 + 1);
+      repo.update({ qitemId: first.findingQitemId!, actorSession: "orch@rig", state: "done", closureReason: "no-follow-on", transitionNote: "dismissed" });
+
+      // The loop lifts and returns on the same rows: new evidence after the closure.
+      at(6 * 60 + 2);
+      repo.update({ qitemId: x, actorSession: "a@rig", state: "in-progress", transitionNote: "unpark" });
+      at(6 * 60 + 3);
+      park(x, "a@rig", y);
+      at(12 * 60 + 4);
+      const second = await loopFinding();
+      expect(second).toMatchObject({ qitemId: z, action: "created" });
+      expect(second?.findingQitemId).not.toBe(first.findingQitemId);
+    });
   });
 });
