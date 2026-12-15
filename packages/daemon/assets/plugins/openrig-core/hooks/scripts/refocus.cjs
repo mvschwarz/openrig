@@ -13,6 +13,7 @@ const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { recordRefocusResult } = require("./refocus-health.cjs");
 const { openRefocusState, processExists } = require("./refocus-state.cjs");
+const { boundForClaude, saveFullText } = require("./context-output.cjs");
 
 // Keep the operator's command lookup order; env-node CLI scripts can also use this hook's Node.
 const childEnv = { ...process.env, PATH: [process.env.PATH, path.dirname(process.execPath)].filter(Boolean).join(path.delimiter) };
@@ -704,9 +705,7 @@ function runsForThisSeatsProject(env = process.env) {
     const bytes = Buffer.from(payload);
     contextOutput = { status: "full", limitTokens, originalBytes: bytes.length, outputBytes: bytes.length, omittedBytes: 0 };
     if (bytes.length > limitTokens * 4) {
-      let fullPath = `${stateFile}.${crypto.randomUUID()}.context.txt`;
-      try { fs.writeFileSync(fullPath, payload, { flag: "wx", mode: 0o600 }); }
-      catch { fullPath = null; }
+      const { fullPath } = saveFullText(stateFile, payload);
       const location = fullPath ? `Full text saved to: ${fullPath}` : "Full text could not be saved.";
       // Reserve the notice before taking the prefix; streaming decode drops an incomplete final UTF-8 character.
       const prefix = new TextDecoder().decode(bytes.subarray(0, Math.max(0, limitTokens * 4 - Buffer.byteLength(location) - 256)), { stream: true });
@@ -715,6 +714,15 @@ function runsForThisSeatsProject(env = process.env) {
       additionalContext = `${prefix}\n\n[REFOCUS SHORTENED: omitted ${omittedBytes} trailing UTF-8 bytes from the assembled trace, role and standing instructions. ${location}]`;
       contextOutput = { status: "shortened", limitTokens, originalBytes: bytes.length, outputBytes: Buffer.byteLength(additionalContext), prefixBytes, omittedBytes, fullPath };
     }
+  } else if (harness === "claude") {
+    // Claude Code swaps a longer field for a file path and a short preview it doesn't ask Claude to read. Keep the
+    // whole field within its cap: the notice and the saved file's path first, then as much of the refocus as fits.
+    const bounded = boundForClaude(payload, {
+      base: stateFile,
+      notice: ({ originalChars, location, saved }) => `[REFOCUS SHORTENED: this refocus (${originalChars} characters) is too long to pass to Claude whole through a hook, so only its beginning follows. ${location}${saved ? " Read that file before your next action: it holds the complete trace, role and standing instructions." : ""}]`,
+    });
+    additionalContext = bounded.text;
+    contextOutput = bounded.output;
   }
   const output = JSON.stringify({
     ...(prepareForOmp ? { ompRevision: state.pendingRevision, ompComplete: !failed } : {}),
