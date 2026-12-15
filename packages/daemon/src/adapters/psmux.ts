@@ -594,7 +594,9 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (!isWindowsPrivateEnvironmentName(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session);
     const parents = parentSessionEnvKeys(await this.globalEnvironment()).filter(name => process.platform === "win32" ? name.toUpperCase() === key.toUpperCase() : name === key);
-    const flag = isTmuxCredentialEnvKey(key) || parents.length ? "-r" : "-u";
+    // PR #4800 finding 2: same reasoning as the tmux adapter - a member's permission-policy override must never
+    // fall back to a value seeded on the server globally.
+    const flag = isTmuxCredentialEnvKey(key) || key === "OPENRIG_PERMISSION_POLICY" || parents.length ? "-r" : "-u";
     opts?.beforeWrite?.();
     for (const name of new Set([key, ...parents])) {
       const delimiter = name.startsWith("-") ? ["--"] : [];

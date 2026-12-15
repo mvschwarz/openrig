@@ -23,6 +23,7 @@ import { declaredCapabilities } from "./connection-contract.js";
 import { SeatHandoverPlanner, parseHandoverSource, SEAT_HANDOVER_SOURCE_CAPABILITIES, type SeatHandoverPlan, type SeatHandoverSource } from "./seat-handover-planner.js";
 import { discoverClaudeConversationRecords, discoverResumeToken } from "./agent-images/resume-token-discovery.js";
 import { resolveRebuildArtifacts } from "./session-source-rebuild-resolver.js";
+import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 import { PACKET_PREDATES_RECAP_HINT, type RebuildPrimingChain, type RebuildPredecessorIdentity } from "./rebuild-priming-chain.js";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, sep } from "node:path";
@@ -1236,6 +1237,7 @@ export class SeatHandoverService {
         launchAdditionNotes: input.launchAdditionNotes, startedWithoutRequired: input.startedWithoutRequired,
         launchWarnings: warnings,
         processLimits: launch.processLimits, cleanup: null,
+        copySeatFolderEnvFrom: stagingSession,
         beforeCommit: async () => {
           const ready = await launch.recheckReady?.();
           if (!ready?.ready) return { ok: false, message: ready?.reason ?? "Claude fork readiness could not be rechecked." };
@@ -1898,6 +1900,11 @@ export class SeatHandoverService {
     expectedPredecessor?: { pane: string; generation: string | undefined };
     /** #2861 item 2: records the failed attempt of a composer-launched successor (returns whether it was recorded). */
     recordFailure?: (failureCode: string) => boolean;
+    /** The staging session to copy the successor's seat-folder vars from (SEAT_FOLDER_ENV_NAMES), for the
+     *  staged-fork case only: its staging session's copy of these (including OPENRIG_PERMISSION_POLICY) is
+     *  the current one, but the commit below only writes runtime+occupantGeneration onto the canonical
+     *  session. Other call sites omit it and skip this copy. */
+    copySeatFolderEnvFrom?: string;
     /** #2985: this finalization adopts the running successor of a failed handover (`--recover`). */
     recovered?: { attempt: SeatHandoverAttempt; continuity?: "resumed"; conversationUnconfirmed?: string };
   }): Promise<SeatHandoverResult> {
@@ -2044,6 +2051,16 @@ export class SeatHandoverService {
         .catch((error: unknown) => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }));
       if (written && !written.ok) sessionEnvWarning = `The seat's session environment still names the previous occupant (${written.message}), so a later pane or relaunch in ${discovered.tmuxSession} may start as it.`;
     }
+    // PR #4800 finding 1: the above only carries runtime+occupantGeneration; a staged Claude fork's successor
+    // may also have a seat-folder env change (OPENRIG_PERMISSION_POLICY, say) that the canonical session's
+    // stored copy never saw. Copy it over now. Best-effort, same reasoning as sessionEnvWarning above.
+    let folderEnvWarning: string | undefined;
+    if (input.copySeatFolderEnvFrom) {
+      const stagingSession = input.copySeatFolderEnvFrom;
+      const values: Record<string, string | undefined> = {};
+      for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await this.tmuxAdapter.getSessionEnv(stagingSession, name);
+      folderEnvWarning = seatFolderEnvWarning(discovered.tmuxSession, await recordSeatFolderEnvInSession(this.tmuxAdapter, discovered.tmuxSession, values));
+    }
 
     // B2 (discovered): the successor is an operator-prepared live session we did
     // NOT launch, so no launch token was scraped. Best-effort capture its live
@@ -2096,6 +2113,7 @@ export class SeatHandoverService {
     // #2426: the successor's preparation is named on the result, as a launch names it.
     if (input.launchWarnings?.length && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), ...input.launchWarnings];
     if (sessionEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), sessionEnvWarning];
+    if (folderEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), folderEnvWarning];
     if (snapshotWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), snapshotWarning];
     if (input.processLimits && "result" in committed) committed.result.processLimits = input.processLimits;
     return committed;

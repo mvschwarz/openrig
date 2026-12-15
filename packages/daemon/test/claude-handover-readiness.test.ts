@@ -538,6 +538,86 @@ describe("Claude fresh in-place handover readiness", () => {
     }
   });
 
+  // PR #4800 CodeRabbit finding 1: a staged Claude fork's commit only copies runtime+occupantGeneration
+  // onto the canonical session (seat-handover-service.ts's finalizeWithDiscovered commit block); it never
+  // copies the successor's seat-folder env (SEAT_FOLDER_ENV_NAMES, seat-launch-environment.ts:47), which
+  // includes OPENRIG_PERMISSION_POLICY. So a policy change A -> B right before a staged fork leaves the
+  // canonical session's stored copy at A, and a later bare respawn/new pane in that session starts stale.
+  it("carries the successor's OPENRIG_PERMISSION_POLICY onto the canonical session when a staged Claude fork commits", async () => {
+    const { node, sessionId } = seedSeat({ runtime: "claude-code" });
+    if (!sessionId) throw new Error("No fixture session");
+    const name = "dev-impl@seat-rig";
+    const root = mkdtempSync(join(tmpdir(), "openrig-fork-policy-"));
+    const panes = new Map([[name, "%0"]]);
+    const running = new Set<string>();
+    const sessionEnv = new Map<string, Map<string, string>>([[name, new Map([["OPENRIG_PERMISSION_POLICY", "policy-a"]])]]);
+    const target = tmux();
+    target.listSessions = async () => [];
+    target.createSession = async (session, _cwd, env) => {
+      panes.set(session, "%1");
+      const vars = new Map<string, string>();
+      for (const [key, value] of Object.entries(env ?? {})) if (value !== undefined) vars.set(key, value);
+      sessionEnv.set(session, vars);
+      return { ok: true };
+    };
+    target.listPanes = async (session) => {
+      const id = panes.get(session);
+      return id ? [{ id, index: 0, cwd: root, width: 80, height: 24, active: true }] : [];
+    };
+    target.setSessionEnv = async (session, key, value) => {
+      (sessionEnv.get(session) ?? sessionEnv.set(session, new Map()).get(session)!).set(key, value);
+    };
+    target.getSessionEnv = async (session, key) => sessionEnv.get(session)?.get(key);
+    target.killSession = async (session) => { panes.delete(session); return { ok: true }; };
+    target.finishLaunchBinding = () => {};
+    target.getPaneCommand = async (value) => running.has((value.startsWith("%") ? value : panes.get(value)) ?? "") ? "sh" : "bash";
+    target.capturePaneContent = target.capturePaneScreen = async () => autoScreen;
+    target.getPanePid = async (value) => (value.startsWith("%") ? value : panes.get(value)) === "%0" ? 100 : 200;
+    target.sendShellCommand = async (session) => { running.add(panes.get(session)!); return { ok: true }; };
+    target.sendText = target.sendShellCommand;
+    target.swapRuntimeSwitchPanes = async ({ canonicalSession, stagingSession, canonicalPane, stagedPane }) => {
+      panes.set(canonicalSession, stagedPane);
+      panes.set(stagingSession, canonicalPane);
+      return { ok: true };
+    };
+    let successorToken = rotatedToken;
+    const listProcesses = async () => [
+      ...(running.has("%0") ? rowsWith({ command: `${binary} --session-id ${token}` }) : []),
+      ...(running.has("%1") ? rowsWith({ command: `${binary} --session-id ${successorToken}`, startedAt })
+        .map(row => ({ ...row, pid: row.pid + 100, ppid: row.ppid === 1 ? 1 : row.ppid + 100, pgid: row.pgid + 100, tpgid: row.tpgid + 100 })) : []),
+    ];
+    let nextToken = token;
+    const adapter = new ClaudeCodeAdapter({ tmux: target, listProcesses, sleep: async () => {}, sessionIdFactory: () => nextToken,
+      claudeManagedLaunch: { accountHome: () => undefined, selectedStatePath: () => undefined,
+        prepare: async () => ({ command: (args: readonly string[]) => args.join(" "),
+        assertCurrent: () => {}, configDir: root, executable: binary, executableIsScript: false }) } as never,
+      fsOps: { exists: () => false, readFile: () => "", writeFile: () => {}, mkdirp: () => {}, copyFile: () => {} } });
+    const bound = () => ({ ...sessionRegistry.getBindingForNode(node.id)!, cwd: root,
+      launchGeneration: sessionRegistry.currentOccupantTenure(node.id)!.generationUuid });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", root);
+    try {
+      // Give the predecessor a real native conversation to fork from.
+      expect(await adapter.launchHarness({ ...bound(), permissionMode: "auto" }, { name })).toMatchObject({ ok: true });
+      sessionRegistry.updateResumeToken(sessionId, "claude_id", token, "scrape");
+      expect(await adapter.checkReady(bound())).toEqual({ ready: true });
+      // The policy changed A -> B after the canonical session last recorded it, right before this fork.
+      rigRepo.setNodePermissionPolicy(node.id, "policy-b");
+      nextToken = rotatedToken;
+      const handover = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter: target,
+        runtimeAdapters: { "claude-code": adapter }, readinessTimeoutMs: 1, sleep: async () => {} });
+
+      const fork = await handover.handover({ seatRef: name, source: `fork:${name}`, reason: "fixture fork" });
+
+      expect(fork.ok, JSON.stringify(fork)).toBe(true);
+      // The staging session (now swapped onto the former canonical pane, but that's the tmux session the
+      // successor process used) recorded the new policy at creation.
+      expect(sessionEnv.get(name)?.get("OPENRIG_PERMISSION_POLICY")).toBe("policy-b");
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["classic-predecessor-history", "screen-without-predecessor-history", "new-runtime-already-ready", "running-before-claude-draws", "retained-header-before-claude-draws", "retained-frame-before-claude-draws", "stale-wrapper-screen-unavailable", "working-wrapper-screen-unavailable", "staged-packet-screen-unavailable", "complete-staged-packet", "same-sized-different-paste", "unverifiable-packet-screen-unavailable", "working-headerless-auto-proof", "working-headerless-auto-unavailable", "working-headerless-accept-edits-unavailable", "working-headerless-bypass-unavailable",
     "fork-missing-conversation", "fork-resumes", "fork-staged-resumes",
     ...["shell", "script"].flatMap(process => ["prompt", "command"].flatMap(frame =>
