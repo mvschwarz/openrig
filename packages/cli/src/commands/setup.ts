@@ -631,7 +631,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
     }
   } else if (tmuxProbe.code === "not_runnable" || tmuxProbe.code === "check_failed") {
     // Whether tmux is installed is unknown (refused or an incomplete check), so nothing is installed.
-    const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail");
+    const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail", platform);
     steps.push({ id: "tmux_install", status: "fail", message: failure.message, reason: failure.reason, fixHint: failure.fix });
   } else if (!tmuxProbe.available) {
     const failure = buildTmuxControlFailure(tmuxProbe.detail ?? "unknown tmux control failure");
@@ -647,7 +647,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
     const capture = probeTmuxCapture((cmd, opts) => deps.exec(cmd, opts), undefined, platform);
     if (capture.cleanupWarning) steps.push({ id: "tmux_probe_cleanup", status: "skipped", message: capture.cleanupWarning });
     if (capture.status === "fail") {
-      const failure = buildTmuxCaptureFailure(tmuxProbe.version, capture.detail);
+      const failure = buildTmuxCaptureFailure(tmuxProbe.version, capture.detail, deps.platform);
       steps.push({ id: "tmux_install", status: "fail", message: failure.message, reason: failure.reason, fixHint: failure.fix });
     } else {
       steps.push({ id: "tmux_install", status: "pass", message: "tmux available." });
