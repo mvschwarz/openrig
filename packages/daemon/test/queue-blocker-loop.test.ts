@@ -120,4 +120,25 @@ describe("#4712 blocker loops", () => {
     expect(finding?.body).toContain("STUCK SWEEP FINDING (blocker-loop)");
     expect(finding?.body).toContain(`blocker loop (${x} -> ${y} -> ${x})`);
   });
+
+  it("keeps an open blocker-loop finding while the waiting row's destination is held and the loop still holds", async () => {
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    const z = await claimed("c@rig");
+    park(x, "a@rig", y);
+    park(y, "b@rig", x);
+    park(z, "c@rig", x);
+    const later = new Date(Date.now() + 6 * 60 * 60_000);
+    const sweep = () => runStuckSweep({
+      db, queueRepo: repo, status: createStuckSweepStatus(), now: later, unclaimedAgeMinutes: 60, log: () => {},
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+    });
+    const created = (await sweep()).findings.find((f) => f.kind === "blocker-loop")!;
+    expect(created).toMatchObject({ qitemId: z, action: "created" });
+
+    // A delivery hold on c@rig leaves z out of this pass's candidates; the loop is still there.
+    repo.deliveryDrains.holds = (destination) => destination === "c@rig";
+    await sweep();
+    expect(repo.getById(created.findingQitemId!)?.state).toBe("pending");
+  });
 });
