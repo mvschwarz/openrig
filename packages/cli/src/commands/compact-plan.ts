@@ -67,10 +67,11 @@ export function contextProblem(usage: NodeEntry["contextUsage"]): string | null 
   if (rejected) {
     const refused = `the daemon refused the seat's newest context sample${rejected.sampledAt ? ` (taken ${rejected.sampledAt})` : ""}`;
     if (rejected.reason === "stale_generation") {
-      return `${refused} as stale_generation: OpenRig's status-line collector stamped occupant generation `
+      return `${refused} as stale_generation: it was stamped with occupant generation `
         + `${shortGeneration(rejected.sampleGeneration)}, but the seat's current occupant is ${shortGeneration(rejected.currentGeneration)}. `
-        + "The collector takes OPENRIG_OCCUPANT_GENERATION from the environment Claude gives it, so a stale value reached it, "
-        + "for example from an `env` entry in a Claude settings file; a running Claude keeps such a value until it is relaunched.";
+        + "Either an earlier occupant's Claude is still writing this seat's samples, or the current Claude's status-line collector "
+        + "was given a stale OPENRIG_OCCUPANT_GENERATION: inherited, or from an `env` entry in a Claude settings file, which a "
+        + "running Claude keeps until it is relaunched.";
     }
     if (rejected.reason === "session_mismatch") {
       return `${refused} as session_mismatch: it names another session or conversation than the seat's current one.`;

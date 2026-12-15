@@ -604,8 +604,10 @@ describe("rig compact-plan", () => {
       .find((e: Entry) => e.logicalId === logicalId);
     const refused = entry("refused.only");
     expect(refused).toMatchObject({ status: "blocked", reasons: ["context_unknown"], contextReason: "stale_generation" });
-    expect(refused.contextProblem).toContain("stamped occupant generation f636d95a, but the seat's current occupant is 4a2ec2c0");
-    expect(refused.contextProblem).toContain("a running Claude keeps such a value until it is relaunched");
+    expect(refused.contextProblem).toContain("stamped with occupant generation f636d95a, but the seat's current occupant is 4a2ec2c0");
+    // Both causes, never settings alone: an earlier occupant still writing, or a stale value given to the current collector.
+    expect(refused.contextProblem).toContain("Either an earlier occupant's Claude is still writing this seat's samples");
+    expect(refused.contextProblem).toContain("which a running Claude keeps until it is relaunched");
     expect(refused.notificationPacket.text).toContain(`Context: ${refused.contextProblem}`);
     const kept = entry("kept.reading");
     expect(kept).toMatchObject({ status: "candidate_with_caveats", usedPercentage: 85, contextReason: "stale_generation" });

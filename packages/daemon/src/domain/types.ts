@@ -1981,8 +1981,9 @@ export type ContextUnknownReason =
   | "no_data";
 
 /** The seat's newest sample, as the daemon refused it: why, when it was taken, and the writer it named, beside the seat's
- *  current occupant generation. The collector stamps the generation from its own environment, so a stale value there
- *  (one it inherited, or a Claude settings `env` entry) is refused as `stale_generation` here. */
+ *  current occupant generation. A collector stamps the generation from its own environment, so `stale_generation` means
+ *  either an earlier occupant's collector is still writing, or the current one was given a stale value (one it inherited, or
+ *  a Claude settings `env` entry). */
 export interface ContextSampleRejection {
   reason: ContextUnknownReason;
   sampledAt: string | null;
