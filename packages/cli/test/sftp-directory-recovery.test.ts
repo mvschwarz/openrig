@@ -22,7 +22,10 @@ it.skipIf(!existsSync(server)).each([
     if(phase==='restore'){
       expect(await readFile(entry,'utf8')).toBe('original file bytes');expect(backups).toHaveLength(0);expect(stages).toHaveLength(1);expect(result.hint).toContain('existence unconfirmed');
     }else if(phase==='cleanup'){
-      expect(await readFile(path.join(entry,'child'),'utf8')).toBe('new directory bytes');expect(backups).toHaveLength(0);expect(stages).toHaveLength(0);expect(result.hint).toContain('existence unconfirmed');
+      expect(await readFile(path.join(entry,'child'),'utf8')).toBe('new directory bytes');expect(backups).toHaveLength(0);expect(stages).toHaveLength(0);
+      expect(result.hint).toContain('Replacement succeeded at '+remote(entry));
+      expect(result.hint).toContain('backup cleanup is unconfirmed');
+      expect(result.hint).toContain('.openrig-replaced-');
     }else if(phase==='backup'&&action==='deny'||phase==='install'&&action==='deny'){
       expect(await readFile(entry,'utf8')).toBe('original file bytes');expect(backups).toHaveLength(0);expect(stages).toHaveLength(1);
     }else{

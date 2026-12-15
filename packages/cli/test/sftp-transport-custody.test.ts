@@ -29,7 +29,7 @@ it.skipIf(!fs.existsSync(server)).each(["upload", "download"] as const)("real SF
 it.runIf(process.platform === "win32").each([0, 7, "timeout"] as const)("SFTP native transport retains descendants through %s", async mode => {
   const root = fs.mkdtempSync(path.join(sftpTempRoot, "openrig-sftp-custody-"));
   const receiver = path.join(root, "receiver.cjs"), receipt = path.join(root, "child.pid");
-  const childCode = `require('fs').writeFileSync(${JSON.stringify(receipt)},String(process.pid));setInterval(()=>{},1000);`;
+  const childCode = `const fs=require('fs'),file=${JSON.stringify(receipt)};fs.writeFileSync(file+'.tmp',String(process.pid));fs.renameSync(file+'.tmp',file);setInterval(()=>{},1000);`;
   fs.writeFileSync(receiver, `const fs=require('fs');require('child_process').spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{detached:true,windowsHide:true,stdio:'ignore'}).unref();const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(receipt)})){clearInterval(timer);${mode === "timeout" ? "setInterval(()=>{},1000);" : `console.error('owned SFTP exit');process.exit(${mode});`}}},10);`);
   let pid = 0;
   const child = spawnSftpTransport(process.execPath, [receiver]);
@@ -49,7 +49,7 @@ it.runIf(process.platform === "win32").each([0, 7, "timeout"] as const)("SFTP na
     await client?.close();
     if (!pid && fs.existsSync(receipt)) pid = Number(fs.readFileSync(receipt, "utf8"));
     if (Number.isSafeInteger(pid) && pid > 1) try { process.kill(pid); } catch { /* already ended */ }
-    for (const file of [receiver, receipt]) if (fs.existsSync(file)) fs.unlinkSync(file);
+    for (const file of [receiver, receipt, receipt + ".tmp"]) if (fs.existsSync(file)) fs.unlinkSync(file);
     fs.rmdirSync(root);
   }
 }, 10000);

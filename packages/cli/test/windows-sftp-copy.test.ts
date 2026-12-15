@@ -196,6 +196,8 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
       const operand = await runNativeSftpCopy({ src: { kind: "local", path: path.join(source, "REPORT~1.TXT") }, dst: { kind: "remote", path: windowsRemotePath(path.join(destination, "SSH~1")) + "/key", host: fixtureHost }, dryRun: false }, () => { opened = true; return spawn(server, [], { stdio: "pipe", windowsHide: true }); });
       expect(operand.stderr).toContain("Unqualified Windows SFTP path");
       expect(opened).toBe(false);
+      const appended = await runNativeSftpCopy({ src: { kind: "local", path: path.join(source, "REPORT~1.TXT") }, dst: { kind: "remote", path: windowsRemotePath(destination), host: fixtureHost }, dryRun: false }, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
+      expect(appended.stderr).toContain("Unqualified Windows SFTP directory entry");
       const child = await runNativeSftpCopy({ src: { kind: "local", path: source + path.sep }, dst: { kind: "remote", path: windowsRemotePath(destination), host: fixtureHost }, dryRun: false }, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
       expect(child.ok).toBe(false);
       expect(child.stderr).toContain("Unqualified Windows SFTP directory entry");
@@ -548,12 +550,13 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
       expect(await readFile(path.join(remote, "nested", "日本語.txt"), "utf8")).toBe("actual native transfer\n");
       expect((await runNativeSftpCopy(plan, start)).filesTransferred).toBe(0);
       // Same-size overwrite at a different timestamp must replace the entry.
-      await writeFile(path.join(source, "nested", "日本語.txt"), "changed native transfer\n");
+      await writeFile(path.join(source, "nested", "日本語.txt"), "update native transfer\n");
+      await utimes(path.join(source, "nested", "日本語.txt"), 1700000000, 1700000000);
       const replacement = await runNativeSftpCopy(plan, start);
       expect(replacement.ok, replacement.stderr).toBe(true);
       const pull = await runNativeSftpCopy({ src: { ...plan.dst, path: plan.dst.path + "/" }, dst: { kind: "local", path: download }, dryRun: false }, start);
       expect(pull.ok, pull.stderr).toBe(true);
-      expect(await readFile(path.join(download, "nested", "日本語.txt"), "utf8")).toBe("changed native transfer\n");
+      expect(await readFile(path.join(download, "nested", "日本語.txt"), "utf8")).toBe("update native transfer\n");
       expect(await readFile(path.join(download, "extra.txt"), "utf8")).toBe("retain");
       const missing = await runNativeSftpCopy({ ...plan, src: { kind: "local", path: path.join(root, "missing") } }, start);
       expect(missing.failedStep).toBe("remote-command-failed");

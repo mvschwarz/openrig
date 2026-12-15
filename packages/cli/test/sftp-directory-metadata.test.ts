@@ -66,12 +66,12 @@ it.skipIf(!existsSync(server)).each([false, true])("qualifies actual receiver na
   }
 });
 
-it.skipIf(!existsSync(server))("reports an unavailable name probe and continues the requested copy", async () => {
+it.skipIf(!existsSync(server)).each(["outer", "inner"])("reports an unavailable %s name probe and continues the requested copy", async scope => {
   const root = await mkdtemp(path.join(sftpTempRoot, "openrig-dir-probe-"));
   const source = path.join(root, "source"), destination = path.join(root, "destination");
   const original = SftpClient.prototype.mkdir;
   const refuse = vi.spyOn(SftpClient.prototype, "mkdir").mockImplementation(async function(file) {
-    if (file.includes("/.openrig-probe-")) throw new SftpStatusError(3, "Injected probe refusal");
+    if (file.includes("/.openrig-probe-") && (scope === "outer" || file.endsWith(".txt"))) throw new SftpStatusError(3, "Injected probe refusal");
     return original.call(this, file);
   });
   try {
@@ -135,4 +135,34 @@ it.skipIf(process.platform==="win32"||!existsSync(server)).each([false,true])("r
     expect((await lstat(destination)).mode&0o7777).toBe(ignored?0o711:0o500);
     expect(result.stderr).toContain(ignored?"original permissions could not be restored":"SFTP directory metadata was not preserved");
   }finally{spy.mockRestore();await chmod(destination,0o700);await cleanup(root);}
+});
+
+it.skipIf(!existsSync(server))("reports the installed file when empty backup cleanup fails", async () => {
+  const root = await mkdtemp(path.join(sftpTempRoot, "openrig-dir-cleanup-"));
+  const source = path.join(root, "source"), destination = path.join(root, "destination");
+  const entry = path.join(destination, "file");
+  const original = SftpClient.prototype.rmdir;
+  const refuse = vi.spyOn(SftpClient.prototype, "rmdir").mockImplementation(async function(file) {
+    if (file.includes("/.openrig-replaced-")) throw new SftpStatusError(3, "Injected cleanup refusal");
+    return original.call(this, file);
+  });
+  try {
+    await mkdir(source);
+    await mkdir(entry, { recursive: true });
+    await writeFile(path.join(source, "file"), "new bytes");
+    const result = await runNativeSftpCopy({
+      src: { kind: "local", path: source + path.sep },
+      dst: { kind: "remote", path: remote(destination), host: { id: "owned", target: "owned", transport: "ssh" } },
+      dryRun: false,
+    }, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
+    expect(result.ok).toBe(false);
+    expect(await readFile(entry, "utf8")).toBe("new bytes");
+    const backup = (await readdir(destination)).find(name => name.startsWith(".openrig-replaced-"));
+    expect(backup).toBeDefined();
+    expect(result.hint).toContain("Replacement succeeded at " + remote(entry));
+    expect(result.hint).toContain(backup);
+  } finally {
+    refuse.mockRestore();
+    await cleanup(root);
+  }
 });

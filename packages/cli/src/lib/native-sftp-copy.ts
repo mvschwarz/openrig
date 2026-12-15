@@ -30,7 +30,14 @@ interface Endpoint {
 const local: Endpoint = {
   paths: path,
   async stat(file) {
-    try { const s = await lstat(file); return { size: s.size, mode: s.mode, ...(process.platform === "win32" ? readWindowsEntryTimes(file, s) : { uid:s.uid,gid:s.gid,atime: Math.floor(s.atimeMs / 1000), mtime: Math.floor(s.mtimeMs / 1000) }) }; }
+    try {
+      if (process.platform === "win32") {
+        const entry = await lstat(file, { bigint: true });
+        return { size: Number(entry.size), mode: Number(entry.mode), ...readWindowsEntryTimes(file, entry) };
+      }
+      const s = await lstat(file);
+      return { size: s.size, mode: s.mode, uid: s.uid, gid: s.gid, atime: Math.floor(s.atimeMs / 1000), mtime: Math.floor(s.mtimeMs / 1000) };
+    }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   },
   names: readdir, link: readlink,
@@ -133,6 +140,8 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
   let transportExit: number | null = null;
   let directoryReplacementAttempted = false;
   let retainedOriginal: string | undefined;
+  let publishedDestination: string | undefined;
+  let unknownPreviewSize = false;
   let originalConfirmed = false;
   let originalMoveAttempted = false;
   const changes: string[] = [];
@@ -233,6 +242,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
             throw error;
           }
           originalConfirmed = false;
+          publishedDestination = dst;
           try { await destination.remove(original); }
           catch (error) {
             // Windows OpenSSH uses RMDIR for directory links. Both operations
@@ -241,7 +251,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
             try { await destination.rmdir(original); }
             catch (cleanup) { throw new AggregateError([error, cleanup], `Original link cleanup is unconfirmed: ${original}`); }
           }
-          retainedOriginal = undefined;
+          retainedOriginal = publishedDestination = undefined;
           return;
         }
         // Windows stat's directory 0666/0444 bits are not POSIX traversal or
@@ -295,6 +305,9 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
                     created.push(entry);
                   }
                   return true;
+                } catch (error) {
+                  if (error instanceof SftpStatusError && [2, 3, 4, 8].includes(error.code)) return undefined;
+                  throw error;
                 } finally {
                   for (const entry of created.reverse()) await remote.rmdir(entry);
                 }
@@ -350,7 +363,11 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
         return;
       }
       changes.push(`${isLink ? "cL" : ">f"} ${dst}`);
-      if (!isLink) { filesTransferred++; bytesTransferred += attrs.size ?? 0; }
+      if (!isLink) {
+        filesTransferred++;
+        if (attrs.size !== undefined) bytesTransferred += attrs.size;
+        else if (plan.dryRun) unknownPreviewSize = true;
+      }
       if (plan.dryRun) return;
       staged = destination.paths.join(destination.paths.dirname(dst), `.openrig-copy-${randomUUID()}`);
       let ownerWarning: string | undefined;
@@ -406,8 +423,9 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
           throw error;
         }
         originalConfirmed = false;
+        publishedDestination = dst;
         await destination.rmdir(original);
-        retainedOriginal = undefined;
+        retainedOriginal = publishedDestination = undefined;
       } else await destination.rename(staged, dst, existing !== undefined);
       staged = undefined;
       if (ownerWarning) warnings.push(ownerWarning);
@@ -417,11 +435,11 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     // namespace prefix; remote SFTP paths keep their original protocol syntax.
     const normalize = (side: Endpoint, file: string) => side === local && process.platform === "win32"
       ? path.toNamespacedPath(path.resolve(file)) : side.paths.normalize(file);
-    const src = normalize(source, plan.src.path);
-    const destinationPath = normalize(destination, plan.dst.path);
-    // The suffix is an instruction, so LSTAT must inspect the entry itself.
-    const dst = destinationPath === "/" || /^\/?[A-Za-z]:\/$/.test(destinationPath)
-      ? destinationPath : destinationPath.replace(/\/$/, "");
+    // A contents suffix must not make LSTAT follow a directory link.
+    const entryPath = (file: string) => file === "/" || /^\/?[A-Za-z]:\/$/.test(file)
+      ? file : file.replace(/\/$/, "");
+    const src = entryPath(normalize(source, plan.src.path));
+    const dst = entryPath(normalize(destination, plan.dst.path));
     checkRemote(source === remote ? src : dst);
     const attrs = await source.stat(src), existing = await destination.stat(dst);
     if (!attrs) throw new Error(`Source not found: ${src}`);
@@ -432,7 +450,13 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     }
     const appendSource = (directoryRequested || kind(existing) === 0o040000) && !contents;
     const target = appendSource ? destination.paths.join(dst, source.paths.basename(src)) : dst;
-    if (destination === remote && appendSource) checkRemote(target);
+    if (destination === remote && appendSource) {
+      checkRemote(target);
+      const name = source.paths.basename(src);
+      if (windowsSftpAliasesName(name) && (driveQualified || await usesWindowsPaths())) {
+        throw new Error(`Unqualified Windows SFTP directory entry: ${JSON.stringify(name)}`);
+      }
+    }
     let beforeProbe: { sourceMtime?: number; destinationMtime?: number } | undefined;
     if (kind(attrs) === 0o040000) {
       // SFTP v3 doesn't expose file identities comparable to local ones.
@@ -460,7 +484,7 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
       if (!plan.dryRun) await destination.mkdir(dst);
     }
     await copy(src, target, beforeProbe);
-    return { ok: true, failedStep: "none", transport: "sftp", exitCode: 0, stdout: changes.join("\n"), stderr, filesTransferred, bytesTransferred, ...(warnings.length ? { warnings } : {}) };
+    return { ok: true, failedStep: "none", transport: "sftp", exitCode: 0, stdout: changes.join("\n"), stderr, filesTransferred, ...(unknownPreviewSize ? {} : { bytesTransferred }), ...(warnings.length ? { warnings } : {}) };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // Node filesystem errors carry their local path and syscall. SFTP status
@@ -472,6 +496,6 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
     const missingSsh = spawnError?.code === "ENOENT" || localError?.code === "ENOENT" && localError.syscall?.startsWith("spawn");
     const failedStep = missingSsh ? "ssh-missing" : localFilesystemFailure ? "local-copy-failed" : looksLikePermissionGate(stderr) ? "permission-gate" : transportExit === 255 ? "ssh-unreachable" : "remote-command-failed";
     return { ok: false, failedStep, transport: "sftp", exitCode: transportExit || 1, stdout: changes.join("\n"), stderr: [stderr, message].filter(Boolean).join("\n"), ...(warnings.length ? { warnings } : {}), ...(staged || retainedOriginal ? { hint: [staged ? `Staging path may contain incomplete data: ${staged}; ${directoryReplacementAttempted || originalMoveAttempted ? "inspect the destination after the attempted type replacement." : "existing destination was not removed."}` : "",
-      retainedOriginal ? `${originalConfirmed ? "Original entry retained at" : "Original recovery path (existence unconfirmed)"}: ${retainedOriginal}` : ""].filter(Boolean).join(" ") } : {}) };
+      publishedDestination ? `Replacement succeeded at ${publishedDestination}, but backup cleanup is unconfirmed: ${retainedOriginal}` : retainedOriginal ? `${originalConfirmed ? "Original entry retained at" : "Original recovery path (existence unconfirmed)"}: ${retainedOriginal}` : ""].filter(Boolean).join(" ") } : {}) };
   } finally { await client?.close(); }
 }

@@ -20,6 +20,12 @@ it.skipIf(!existsSync(server))("counts actual binary bytes when the remote omits
   });
   try {
     await writeFile(source, bytes);
+    const preview = await runNativeSftpCopy({ src: { kind: "remote", path: remotePath(source) + "/", host: { id: "owned", target: "owned", transport: "ssh" } },
+      dst: { kind: "local", path: destination }, dryRun: true }, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
+    expect(preview.ok, preview.stderr).toBe(true);
+    expect(spy).toHaveBeenCalledWith(remotePath(source));
+    expect(preview.filesTransferred).toBe(1);
+    expect(preview.bytesTransferred).toBeUndefined();
     const result = await runNativeSftpCopy({ src: { kind: "remote", path: remotePath(source), host: { id: "owned", target: "owned", transport: "ssh" } },
       dst: { kind: "local", path: destination }, dryRun: false }, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
     expect(result.ok, result.stderr).toBe(true); expect(result.bytesTransferred).toBe(bytes.length);
