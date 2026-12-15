@@ -965,7 +965,7 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
       expect(row.claude_token_ref ? JSON.parse(row.claude_token_ref) : null).toEqual(to.token ? token : null);
     });
 
-  it.each(["populated", "empty", "unavailable"] as const)("previews %s retiring child processes without switching", async (scenario) => {
+  it.each(["populated", "empty", "unavailable", "permission-hidden", "hidden-child", "nested", "ambiguous"] as const)("previews %s retiring child processes without switching", async (scenario) => {
     fakeTmux.getPanePid.mockResolvedValue(10);
     const startedAt = "Sat Jan  1 12:00:00 2000";
     const rows = [
@@ -979,15 +979,32 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
         { pid: 13, ppid: 10, pgid: 13, tpgid: 11, executableName: "unrelated", command: "unrelated", startedAt },
       );
     }
+    if (scenario === "nested") rows.push(
+      { pid: 12, ppid: 11, pgid: 11, tpgid: 11, executableName: "sh", command: "/bin/sh", startedAt },
+      { pid: 13, ppid: 12, pgid: 11, tpgid: 11, executableName: "codex", command: "/fixture/codex",
+        argv: ["/fixture/codex"], startedAt },
+      { pid: 14, ppid: 11, pgid: 14, tpgid: 11, executableName: "build", command: "build private-argument", startedAt },
+    );
+    if (scenario === "ambiguous") {
+      rows[1] = { ...rows[1]!, ppid: 12 };
+      rows.push({ pid: 12, ppid: 10, pgid: 11, tpgid: 11, executableName: "sh", command: "/bin/sh", startedAt });
+    }
     const listProcesses = vi.fn(async () => {
       if (scenario === "unavailable") throw new Error("process table unavailable");
       return rows;
     });
-    const result = await service({ listProcesses }).setRuntime({
+    const observations = {
+      readProcessCensus: async () => ({ rows: await listProcesses(), permissionHiddenPids: scenario === "permission-hidden" ? [99] : [] }),
+      readProcessChildren: async (pid: number) => scenario === "hidden-child" && pid === 11
+        ? [99] : rows.filter(row => row.ppid === pid).map(row => row.pid),
+    };
+    const result = await service(observations).setRuntime({
       seatRef: SEAT, runtime: "claude-code", reason: "Switch runtime", dryRun: true,
     });
     expect(result).toMatchObject({
-      ok: true, dryRun: true, retiringChildProcesses: scenario === "unavailable" ? null : scenario === "empty" ? [] : [{ pid: 12, name: "build" }],
+      ok: true, dryRun: true, retiringChildProcesses: scenario === "populated" ? [{ pid: 12, name: "build" }]
+        : scenario === "nested" ? [{ pid: 12, name: "sh" }, { pid: 14, name: "build" }, { pid: 13, name: "codex" }]
+        : scenario === "empty" ? [] : null,
     });
     expect(JSON.stringify(result)).not.toContain("private-argument");
     expect(openSwitch()).toBeUndefined();

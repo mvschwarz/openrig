@@ -771,8 +771,22 @@ export async function listNativeProcesses(options: { claudeLaunchPaths?: boolean
  *  reuses one listing needs this: an empty array is a legitimate success, so it cannot also mean "failed". */
 export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string } = {}): Promise<NativeProcessRow[]> {
   if (process.platform === "win32") return readWindowsProcessesStrict();
-  // Copies: the table is shared with concurrent readers, and executable paths are added below.
-  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes", readProcessTable)).map((row) => ({ ...row }));
+  const rows = await runAsyncSite("codex.runtime.list_processes", readProcessTable);
+  return enrichNativeProcesses(rows, options);
+}
+
+/** A fresh read for previews that need to distinguish omitted processes from an empty observation. */
+export async function listNativeProcessCensus() {
+  const census = await runAsyncSite("codex.runtime.list_processes", readProcessTableCensusNow);
+  return { ...census, rows: process.platform === "win32" ? census.rows : await enrichNativeProcesses(census.rows, {}) };
+}
+
+async function enrichNativeProcesses(
+  sampledRows: NativeProcessRow[],
+  options: { claudeLaunchPaths?: boolean; frozenExecutable?: string },
+): Promise<NativeProcessRow[]> {
+  // Copies: the table can be shared with concurrent readers, and executable paths are added below.
+  const rows = sampledRows.map(row => ({ ...row }));
   // `claudeLaunchPaths`: the caller is proving a launch through a `#!` script, which needs the OS path of the
   // foreground path-named Claude too. `frozenExecutable`: the caller is proving a launch that froze that file (the
   // installer's symlink resolved to its versioned file), which needs the path only of a path-named Claude whose
@@ -1374,6 +1388,20 @@ function launcherChain(candidates: NativeProcessObservation[], rows: NativeProce
   // ancestor's identity is never read ahead of a deeper link's.
   const depth = new Map(candidates.map((candidate) => [candidate, ancestors(candidate).size]));
   return [...candidates].sort((a, b) => depth.get(b)! - depth.get(a)!);
+}
+
+/** The outer verified runtime in the pane, for a read-only retirement preview. An intervening launcher above the
+ * verified chain could own other work, so only a runtime at the pane root or directly under its shell has a boundary. */
+export function retiringRuntimeProcess(rows: NativeProcessRow[], observation: NativeProcessObservation, runtime: NativeRuntime): NativeProcessRow | null {
+  const { panePid, process } = observation;
+  const chain = runtime === "codex" ? launcherChain(nativeProcessCandidates(rows, panePid, runtime), rows) : [observation];
+  if (chain?.[0]?.process.pid !== process.pid) return null;
+  const outer = chain.at(-1)?.process;
+  if (!outer?.startedAt) return null;
+  if (outer.pid === panePid) return outer;
+  const paneRoot = rows.find(row => row.pid === panePid);
+  return outer.ppid === panePid && paneRoot && isShellForeground(executableName(firstToken(paneRoot.command).replace(/^-/, "")))
+    ? outer : null;
 }
 
 /** The pane's own shell when it owns the foreground with nothing else in its group, else null. A wrapper's label is

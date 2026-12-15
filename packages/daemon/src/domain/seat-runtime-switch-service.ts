@@ -49,7 +49,8 @@ import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./cla
 import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
 import { savedProjectionEntry } from "./projection-planner.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
-import { listNativeProcesses, verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessLister, type NativeProcessRow } from "./native-process-lineage.js";
+import { listNativeProcessCensus, retiringRuntimeProcess, verifyClaudePaneRuntime, verifyCodexPaneProcess, type NativeProcessRow } from "./native-process-lineage.js";
+import { readProcessChildrenNow } from "./process-table.js";
 import { descendants } from "./seat-restart-in-place.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
@@ -92,7 +93,8 @@ export interface SeatRuntimeSwitchDeps {
   discoveryRepo: DiscoveryRepository;
   eventBus: EventBus;
   tmuxAdapter: TmuxAdapter;
-  listProcesses?: NativeProcessLister;
+  readProcessCensus?: typeof listNativeProcessCensus;
+  readProcessChildren?: typeof readProcessChildrenNow;
   queueRepo?: Pick<QueueRepository, "transferClaimsByGeneration" | "update">;
   runtimeAdapters?: Record<string, RuntimeAdapter>;
   sessionEnv?: Record<string, string | undefined>;
@@ -465,19 +467,31 @@ export class SeatRuntimeSwitchService {
     const { tmuxAdapter: tmux, sessionRegistry } = this.deps;
     let rows: NativeProcessRow[] = [];
     const read = { target: pane, tmux, listProcesses: async () => {
-      rows = await (this.deps.listProcesses ?? listNativeProcesses)();
+      const sample = await (this.deps.readProcessCensus ?? listNativeProcessCensus)();
+      if (sample.permissionHiddenPids.length) throw new Error("Some processes are hidden from the daemon.");
+      rows = sample.rows;
       return rows;
     } };
     const occupant = runtime === "codex"
       ? await verifyCodexPaneProcess({ ...read, requireArgv: true })
       : await verifyClaudePaneRuntime(read);
-    if (!occupant?.process.startedAt) return null;
+    const root = occupant && retiringRuntimeProcess(rows, occupant, runtime);
+    if (!root) return null;
+    const children = descendants(rows, root.pid, []).filter(child => child.state !== "Z");
+    if (children.some(child => child.identityReadable === false)) return null;
+    const readChildren = this.deps.readProcessChildren ?? (process.platform === "linux" ? readProcessChildrenNow : undefined);
+    if (readChildren) {
+      const observed = new Map(rows.map(row => [row.pid, row.ppid]));
+      for (const parent of [root, ...children]) {
+        const pids = await readChildren(parent.pid).catch(() => null);
+        if (!pids || pids.some(pid => observed.get(pid) !== parent.pid)) return null;
+      }
+    }
     const panes = await tmux.listPanes(session).catch(() => []);
     const binding = sessionRegistry.getBindingForNode(nodeId);
     if (panes.length !== 1 || panes[0]?.id !== pane || binding?.tmuxPane !== pane || binding.tmuxSession !== session
       || sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid !== generation) return null;
-    return descendants(rows, occupant.process.pid, []).filter((child) => child.state !== "Z")
-      .map((child) => ({ pid: child.pid, name: child.executableName || "unknown process" }));
+    return children.map(child => ({ pid: child.pid, name: child.executableName || "unknown process" }));
   }
 
   private launchPermission(node: Pick<Node, "id" | "rigId">, target: SwitchRuntime, override: ReturnType<NativePermissionStore["launchOverride"]>) {
