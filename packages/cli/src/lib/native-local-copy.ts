@@ -104,7 +104,17 @@ export async function runNativeLocalCopy(plan: CopyPlan, moveEntry = moveLocalEn
         while(!await stat(selected)){
           const parent=path.dirname(selected);if(parent===selected)throw new Error("Cannot establish destination case sensitivity");selected=parent;
         }
-        if(!isWindowsDirectoryCaseSensitive(selected))throw new Error(`Directory contains names that collide on Windows: ${src}`);
+        if (!isWindowsDirectoryCaseSensitive(selected)) {
+          const collision = new Error(`Directory contains names that collide on Windows: ${src}`);
+          if (!plan.dryRun && !destination) {
+            // No children have been copied. Remove only the empty directory created here.
+            try { await rmdir(dst); }
+            catch (cleanup) {
+              throw new AggregateError([collision, cleanup], `${collision.message}; could not remove newly created directory: ${dst}`);
+            }
+          }
+          throw collision;
+        }
       }
       const borrowedMode = !plan.dryRun && process.platform !== "win32" && destination && names.length
         && (destination.mode & 0o700) !== 0o700 ? destination.mode & 0o7777 : undefined;

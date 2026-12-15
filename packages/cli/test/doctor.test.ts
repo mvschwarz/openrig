@@ -75,6 +75,17 @@ describe("runDoctorChecks", () => {
     expect(runDoctorChecks(base).checks.find((c) => c.name === "tmux_capture")).toMatchObject({ status: "pass" });
   });
 
+  it("gives native Windows guidance when the capture probe fails", () => {
+    const base = makeDeps();
+    const deps = makeDeps({ platform: "win32", exec: (cmd, opts) => {
+      if (cmd.includes("capture-pane -p")) throw new Error("capture failed");
+      return base.exec(cmd, opts);
+    } });
+    const check = runDoctorChecks(deps).checks.find(c => c.name === "tmux_capture");
+    expect(check).toMatchObject({ status: "fail", fix: expect.stringContaining("psmux") });
+    expect(check?.fix).not.toContain("/usr/local/bin");
+  });
+
   it("daemon dist missing -> fail with guidance", () => {
     const deps = makeDeps({ exists: () => false });
     const { checks } = runDoctorChecks(deps);
@@ -185,6 +196,7 @@ describe("runDoctorChecks", () => {
   // A Codex sandbox refused to start the check's process; "tmux not found" sent the agent to install a tmux it had.
   it.each(["EPERM", "EACCES"])("tmux refused permission to run (%s) -> says so, not 'not found' or install", (code) => {
     const deps = makeDeps({
+      platform: "win32",
       exec: (cmd: string) => {
         if (cmd === "tmux -V") throw Object.assign(new Error(`spawnSync /bin/sh ${code}`), { code });
         return "";
@@ -195,6 +207,7 @@ describe("runDoctorChecks", () => {
     expect(tmuxCheck?.status).toBe("fail");
     expect(tmuxCheck?.message).toBe(`tmux couldn't be run from this shell (spawnSync /bin/sh ${code}).`);
     expect(tmuxCheck?.message).not.toContain("not found");
+    expect(tmuxCheck?.fix).toContain("Get-Command tmux");
     expect(tmuxCheck?.fix).not.toContain("brew install");
   });
 
