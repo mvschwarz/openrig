@@ -2598,6 +2598,28 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           return null;
         }
       };
+      /** A notice whose rows moved on to `filed` (one notice for every row), parked by its owner with a wake that's still
+       *  live or that the owner's own recurring reminder still serves, stays parked with that wake instead of closing. It
+       *  lets go of every row and of this key, so it's no longer the seat's standing notice and the sweep doesn't rewrite or
+       *  close it again, and it says where the rows went. Whether that was written: a notice with no live wake, or one no
+       *  longer parked, closes as before. */
+      const releaseParked = (noticeId: string, filed: string, recipient: string, refiled: string): boolean => deps.db.transaction(() => {
+        const notice = deps.db.prepare("SELECT state, body FROM queue_items WHERE qitem_id = ?").get(noticeId) as
+          { state: string; body: string } | undefined;
+        if (!notice || notice.state !== "blocked") return false;
+        if (deps.queueRepo.getParkWakeStatus(noticeId)?.live !== true && !deps.queueRepo.parkWakeServedByOwnReminder(noticeId)) return false;
+        const body = notice.body.split("\n").filter((l) => !l.startsWith(BACKLOG_ROWS_PREFIX)).join("\n")
+          + `\nnote: one notice for every row here went to ${recipient} (${filed}). This notice no longer stands for any of them, ` +
+          `and the sweep won't rewrite or close it: it stays parked with its wake. Close it once it's no longer needed.`
+          + `\n${BACKLOG_ROWS_PREFIX}[]`;
+        const written = deps.db.prepare(`UPDATE queue_items SET body = ?, tags = (SELECT json_group_array(value) FROM json_each(tags)
+            WHERE NOT (type = 'text' AND value = ?))
+          WHERE qitem_id = ? AND state = 'blocked' AND json_valid(tags)`).run(body, tag, noticeId).changes === 1;
+        // A same-state daemon note is bookkeeping, not the owner's response or a new park: the park and its wake stand.
+        if (written) deps.queueRepo.transitionLog.append({ qitemId: noticeId, state: "blocked", actorSession: "daemon@system",
+          transitionNote: `${refiled} (${filed}). It was parked with a live wake, so it stays parked with that wake instead of closing; it no longer stands for any row` });
+        return written;
+      })();
       const last = deps.db
         .prepare(
           // The first term lets the planner use idx_queue_items_recovery_tags, as the finding lookup above does.
@@ -2712,6 +2734,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // agent and the member see any of the rows.
         // Reuse this refile-before-close path when a standing parent's notice no longer reaches an acting owner.
         // A notice someone already handed elsewhere keeps that custody.
+        // A notice its owner parked with a wake that's still live isn't closed here: closing it would end that park and stop
+        // its wake, the owner's own way back to it. It lets go of every row and of this key instead (releaseParked).
         const selectParent = parent && parentNow(seat) === parent && last.destination_session === parent;
         const parentRecipient = selectParent ? recipientFor([]) : null;
         if (selectParent && parentRecipient === null) continue;
@@ -2720,15 +2744,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             && standsFor.some((r) => r.from !== last.destination_session))) {
           const recipient = parentRecipient ?? recipientFor(standsFor.map((r) => r.from));
           if (recipient === null) continue;
-          if (!(await fileNotice(backlogText(standsFor), recipient, standsFor.map((r) => r.from)))) continue;
+          const filed = await fileNotice(backlogText(standsFor), recipient, standsFor.map((r) => r.from));
+          if (!filed) continue;
+          const refiled = parent
+            ? `stuck-sweep re-filed: unclaimed-backlog on ${seat}: its delegation parent ${parent} is no longer an eligible recipient; one notice for every row went to ${recipient}`
+            : `stuck-sweep re-filed: unclaimed-backlog on ${seat}: a row it stands for didn't come from ${last.destination_session}, the creator it went to; one notice for every row went to ${recipient}`;
+          if (releaseParked(last.qitem_id, filed, recipient, refiled)) continue;
           await deps.queueRepo.update({
             qitemId: last.qitem_id,
             actorSession: "stuck-sweep@system",
             state: "done",
             closureReason: "no-follow-on",
-            transitionNote: parent
-              ? `stuck-sweep re-filed: unclaimed-backlog on ${seat}: its delegation parent ${parent} is no longer an eligible recipient; one notice for every row went to ${recipient}`
-              : `stuck-sweep re-filed: unclaimed-backlog on ${seat}: a row it stands for didn't come from ${last.destination_session}, the creator it went to; one notice for every row went to ${recipient}`,
+            transitionNote: refiled,
           });
           othersMayHaveRun();
           findings.push({ kind: "unclaimed-backlog", qitemId: key, findingQitemId: last.qitem_id, action: "closed" });
