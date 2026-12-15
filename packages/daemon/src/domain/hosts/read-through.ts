@@ -185,7 +185,10 @@ export function hostReadThrough() {
       );
     }
 
-    if (TERMINAL_CLASS_READS.some((shape) => shape.test(path))) {
+    // The allowlist reads a path without its empty segments (isReadThroughPath). The credential check and the dial read that
+    // same path, so a doubled or trailing slash names the same read, under the same guard.
+    const canonical = `/${path.split("/").filter((s) => s !== "").join("/")}`;
+    if (TERMINAL_CLASS_READS.some((shape) => shape.test(canonical))) {
       let admitted = false;
       const refused = await authBearerTokenMiddleware({
         expectedToken: (c.get("terminalBearerToken" as never) as string | null | undefined) ?? null, diagnosticContext: "terminal",
@@ -216,7 +219,7 @@ export function hostReadThrough() {
     // param rides through untouched (e.g. the slices filter).
     const url = new URL(c.req.url);
     url.searchParams.delete("host");
-    const forwardPath = `${path}${url.searchParams.size > 0 ? `?${url.searchParams.toString()}` : ""}`;
+    const forwardPath = `${canonical}${url.searchParams.size > 0 ? `?${url.searchParams.toString()}` : ""}`;
 
     const res = await remoteRawRequest(resolved.host, forwardPath, {
       timeoutMs: READ_THROUGH_TIMEOUT_MS,

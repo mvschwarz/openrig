@@ -659,8 +659,14 @@ Detail reads remain separate; clients need not fetch every body just to label co
   - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
     machine `submitOnly` and `expectedActivity` (400).
   - **A checked send** (`expectedIdentity`, with a `deliveryId`) goes to that machine's `/api/transport/send-expected`,
-    which checks the conversation and gives the id one effect as it does for its own seats. A machine without that route
-    answers 404, nothing is sent, and the outcome is `unsupported`. `identityContract`, `checkedIdentity` and `outboxIds`
+    which checks the conversation and gives the id one effect as it does for its own seats. That one effect needs this
+    version of OpenRig on that machine: an older one with the route also answers `identityContract: 1` but can type a
+    repeat under the id again, and neither the route nor `identityContract` tells the two apart. A machine without that
+    route answers 404, nothing is sent, and the outcome is `unsupported`. `deliverNowOrNotAtAll` goes with a checked
+    send. If a machine whose OpenRig doesn't apply it keeps the message, the answer adds `deliverNowApplied: false` and a
+    `warning` saying so; that machine's own answer (`remote.warning`) says whether and when it will type the message.
+    The option answers for this request only: an earlier send under the same id that's already held there can still be
+    typed later. `identityContract`, `checkedIdentity` and `outboxIds`
     come back at the top level. A refused repeat (`refused`, with that machine's `reason` under `remote`) carries
     `guidance`; its `sent:false` and `inputPhase` describe this request, not the earlier send under the id, so branch on
     `reason` and never make a fresh id from them. A `deliveryId` without `expectedIdentity` is forwarded but not claimed.

@@ -11,7 +11,7 @@
 // envelope".
 
 import { describe, it, expect } from "vitest";
-import { wrapPaneEnvelope, appendDeliveredSegment, DELIVERED_LATENCY_FLAG_MS } from "../src/lib/pane-envelope.js";
+import { wrapPaneEnvelope, appendDeliveredSegment, DELIVERED_LATENCY_FLAG_MS, envelopeCarries, envelopeMessage } from "../src/lib/pane-envelope.js";
 
 describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => {
   it("renders From / To / body / reply hint with both session names", () => {
@@ -336,5 +336,41 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
 
   it("(h) a malformed / unparseable delta is a no-op (never a NaN segment)", () => {
     expect(appendDeliveredSegment(ENV(), Number.NaN)).toBe(ENV());
+  });
+});
+
+describe("envelopeCarries: the message an envelope holds", () => {
+  const messages = ["for A", "", "two\nlines", "a body with\n---\na divider line", "---\nleading", "trailing\n---", "ends with a newline\n"];
+  const senders: Array<[string | undefined, Parameters<typeof wrapPaneEnvelope>[3]]> = [
+    ["sender-a@team", { stampISO: "2026-12-15T10:00:00Z" }],
+    [undefined, undefined],
+    ["person@external", { replyToQitem: "item-1" }],
+    ["sender-a@team@host-2", { stampISO: "2026-12-15T10:01:00Z", senderReachable: false }],
+    ["sender-a@team", { stampISO: "2026-12-15T10:02:00Z", networkRequester: "person@example (Pat)", scope: { kind: "multi", recipients: ["worker-a@team", "worker-b@team"] } } as Parameters<typeof wrapPaneEnvelope>[3]],
+  ];
+  it("holds the message every envelope wraps, and no other", () => {
+    for (const [sender, meta] of senders) for (const message of messages) {
+      const text = wrapPaneEnvelope(sender, "worker-a@team", message, meta);
+      expect(envelopeCarries(text, message), JSON.stringify({ sender, message })).toBe(true);
+      expect(envelopeCarries(text, `${message} changed`)).toBe(false);
+    }
+  });
+  it("holds the message when a receiving machine replaced the reply line with another", () => {
+    const text = wrapPaneEnvelope("sender-a@team@host-2", "worker-a@team", "for A", { stampISO: "2026-12-15T10:00:00Z" });
+    const corrected = `${text.slice(0, text.lastIndexOf("\n") + 1)}↩ Answer here, in this conversation: the machine this came from (host-2) shows it to sender-a@team@host-2.`;
+    expect(envelopeMessage(corrected)).toBe("for A");
+  });
+  it("isn't an envelope without its From and To lines and a reply line, whatever its dividers hold", () => {
+    expect(envelopeMessage("Review note alpha\n---\nshared excerpt\n---\nAction alpha")).toBeNull();
+    expect(envelopeMessage("From: sender-a@team\n---\nshared excerpt\n---\n↩ Reply: rig send sender-a@team \"...\"")).toBeNull();
+    expect(envelopeMessage("From: sender-a@team\nTo: worker-a@team\nNote: other\n---\nshared excerpt\n---\n↩ Reply: rig send sender-a@team \"...\"")).toBeNull();
+    expect(envelopeMessage("From: sender-a@team\nTo: worker-a@team\n---\nshared excerpt\n---\nAction alpha")).toBeNull();
+    expect(envelopeCarries("Review note alpha\n---\nshared excerpt\n---\nAction alpha", "shared excerpt")).toBe(false);
+  });
+  it("is the text itself without an envelope, and refuses words outside the message", () => {
+    expect(envelopeCarries("ls", "ls")).toBe(true);
+    const text = wrapPaneEnvelope("sender-a@team", "worker-a@team", "for A");
+    expect(envelopeCarries(`${text}\nanother line`, "for A")).toBe(false);
+    expect(envelopeCarries(text.replace("for A", "for B"), "for A")).toBe(false);
   });
 });

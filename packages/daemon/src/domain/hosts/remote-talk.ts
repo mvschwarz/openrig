@@ -62,7 +62,14 @@ export interface RemoteSendInput {
    *  answered there and never typed again. The expected conversation is checked there too, where the conversation lives. */
   deliveryId?: string;
   expectedIdentity?: ExpectedConversation;
+  /** With an expected conversation: deliver now or not at all, applied by that machine's own conditional send. */
+  deliverNowOrNotAtAll?: boolean;
 }
+
+/** Said when a deliver-now-or-not-at-all send was kept there: only an OpenRig that doesn't apply the option keeps one (one
+ *  that applies it refuses instead). That machine's own answer says whether and when it types the message. */
+export const REMOTE_DELIVER_NOW_NOT_APPLIED =
+  "That machine kept this message: its OpenRig doesn't apply deliver-now-or-not-at-all, so the option had no effect there. Its own answer (remote.warning) says whether and when the message will be typed. Update OpenRig there for the option to apply.";
 
 /** What a refused repeat under a delivery id means for the person, by that machine's reason. Nothing was typed this time
  *  either way. A retry of the same message, after that machine established that nothing was typed, isn't refused at all. */
@@ -114,6 +121,7 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
     body: {
       ...(input.deliveryId !== undefined ? { deliveryId: input.deliveryId } : {}),
       ...(checked ? { expectedIdentity: input.expectedIdentity } : {}),
+      ...(checked && input.deliverNowOrNotAtAll === true ? { deliverNowOrNotAtAll: true } : {}),
       session: input.session, text, exactText: raw ? undefined : input.text, verify: input.verify, force: input.force,
       waitForIdleMs: input.waitForIdleMs, dangerouslyInteract: input.dangerouslyInteract, typeWithoutChecking: input.typeWithoutChecking,
       reason: input.reason, actorSession: input.sender, ...(input.urgent ? { urgent: true } : {}),
@@ -157,7 +165,10 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
     const outcome = typeof remote.outcome === "string" ? remote.outcome : remote.ok ? "delivered" : "not_delivered";
     const receipt = Object.fromEntries((["identityContract", "checkedIdentity", "outboxIds"] as const)
       .filter((key) => remote[key] !== undefined).map((key) => [key, remote[key]]));
-    return { status: 200, body: { ok: remote.ok, ...base, outcome, ...receipt, remote } };
+    // Kept for later in answer to deliver-now-or-not-at-all: that machine didn't apply the option. Said, not hidden.
+    const notApplied = checked && input.deliverNowOrNotAtAll === true && remote.sent === false && outcome === "retained";
+    return { status: 200, body: { ok: remote.ok, ...base, outcome, ...receipt, remote,
+      ...(notApplied ? { deliverNowApplied: false, warning: REMOTE_DELIVER_NOW_NOT_APPLIED } : {}) } };
   }
   if (res.kind === "http") {
     // An older machine has no checked-send path: its API answers an unknown path 404 `not_found` (a missing seat names a reason).

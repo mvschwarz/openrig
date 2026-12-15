@@ -30,6 +30,7 @@ import { recoverFailure, recoveryId, readEvents } from "../../../docs/reference/
 import type { PersistedEvent, SeatActivity } from "../src/domain/types.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { wrapPaneEnvelope } from "../src/lib/pane-envelope.js";
 
 const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
 function lstart(d: Date): string {
@@ -1190,7 +1191,7 @@ describe("deliver now or not at all", () => {
     const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
     // As a relayed send arrives: the envelope is typed, and the delivery ID names the message inside it (exactText).
     const send = (minute: string, message: string, deliverNowOrNotAtAll: boolean) => f.transport.send(f.expected.sessionName,
-      `From: sender-a@team@host-a\nSent: 2026-12-15 ${minute}\n\n${message}`, { exactText: message, expectedIdentity: f.expected,
+      wrapPaneEnvelope("sender-a@team@host-a", f.expected.sessionName, message, { stampISO: `2026-12-15T${minute}:00Z` }), { exactText: message, expectedIdentity: f.expected,
         actorSession: "sender-a@team@host-a", deliveryId: "relayed-now", deliverNowOrNotAtAll } as never);
     const digest = () => (JSON.parse((f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id='relayed-now'").get() as { guard_delivery: string })
       .guard_delivery) as { inputDigest?: string }).inputDigest;
@@ -2150,6 +2151,86 @@ describe("a checked send under one delivery id", () => {
     expect(pastes(f)).toBe(1);
   });
 
+  it("a checked submit-only refused before its Enter keeps its id retryable; once the text is staged, the retry presses Enter once", async () => {
+    const f = fixture("claude-code", true, true, () => true);
+    const enters = () => f.commands.filter(command => command.includes("send-keys") && command.includes("Enter")).length;
+    const submit = () => f.transport.send(f.expected.sessionName, "", { submitOnly: true, expectedStagedText: "for A", expectedIdentity: f.expected, deliveryId: "staged-once" } as never);
+    f.setComposer("");
+    expect(await submit()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "staged_mismatch" });
+    expect(enters()).toBe(0);
+    f.setComposer("for A");
+    const retry = await submit();
+    expect(retry.ok, JSON.stringify(retry)).toBe(true);
+    expect(enters()).toBe(1);
+    expect(await submit()).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
+    expect(enters()).toBe(1);
+    // A submit-only request that can't be one is refused before any key, and says so.
+    expect(await f.transport.send(f.expected.sessionName, "text", { submitOnly: true, expectedStagedText: "for A", expectedIdentity: f.expected, deliveryId: "invalid-once" } as never))
+      .toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "invalid_submit_only" });
+  });
+
+  it.each([["a checked", "/send-expected", true], ["an ordinary", "/send", false]] as const)(
+    "an empty or null delivery id on %s send is no id: each send is its own input, as when it's left out", async (_kind, path, checked) => {
+    const f = fixture();
+    const post = (extra: Record<string, unknown>) => f.app.request(`/api/transport${path}`, { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": f.expected.sessionName },
+      body: JSON.stringify({ session: f.expected.sessionName, text: "for A", ...(checked ? { expectedIdentity: f.expected } : {}), ...extra }) });
+    for (const extra of [{ deliveryId: "" }, { deliveryId: "" }, { deliveryId: null }, { deliveryId: null }, {}]) {
+      const res = await post(extra);
+      expect(res.status, await res.clone().text()).toBe(200);
+    }
+    expect(pastes(f)).toBe(5);
+  });
+
+  it("text that isn't an OpenRig envelope is what the id names, all of it: other words around the same exactText are another input", async () => {
+    const f = fixture();
+    const post = (text: string) => f.app.request("/api/transport/send-expected", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": f.expected.sessionName },
+      body: JSON.stringify({ session: f.expected.sessionName, text, exactText: "shared excerpt", expectedIdentity: f.expected, deliveryId: "dividers" }) });
+    const saved = f.db.prepare("SELECT * FROM seat_identity_verdicts WHERE node_id=?").all(f.node.id) as Record<string, unknown>[];
+    f.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id=?").run(f.node.id);
+    expect(await (await post("Review note alpha\n---\nshared excerpt\n---\nAction alpha")).json()).toMatchObject({ ok: false, sent: false, reason: "expected_identity_unavailable" });
+    for (const row of saved) {
+      const columns = Object.keys(row);
+      f.db.prepare(`INSERT INTO seat_identity_verdicts (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`).run(...columns.map(c => row[c]));
+    }
+    const other = await post("Review note beta\n---\nshared excerpt\n---\nAction beta");
+    expect(other.status).toBe(409);
+    expect(await other.json()).toMatchObject({ ok: false, sent: false, reason: "delivery_identity_conflict" });
+    expect(pastes(f)).toBe(0);
+    // The same visible text goes, once.
+    expect((await post("Review note alpha\n---\nshared excerpt\n---\nAction alpha")).status).toBe(200);
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("text that doesn't carry its exactText is what the id names, so a retry can't type other words under the id", async () => {
+    const f = fixture();
+    const env = (message: string) => `From: sender-a@team\nTo: ${f.expected.sessionName}\nSent: 12-15 10:00Z\n---\n${message}\n---\n↩ Reply: rig send sender-a@team "..."`;
+    const post = (text: string, exactText: string) => f.app.request("/api/transport/send-expected", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": f.expected.sessionName },
+      body: JSON.stringify({ session: f.expected.sessionName, text, exactText, expectedIdentity: f.expected, deliveryId: "exact-once" }) });
+    // A first send fails before any input: its id is free for a retry of the same message.
+    const saved = f.db.prepare("SELECT * FROM seat_identity_verdicts WHERE node_id=?").all(f.node.id) as Record<string, unknown>[];
+    f.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id=?").run(f.node.id);
+    expect(await (await post(env("for A"), "for A")).json()).toMatchObject({ ok: false, sent: false, reason: "expected_identity_unavailable" });
+    for (const row of saved) {
+      const columns = Object.keys(row);
+      f.db.prepare(`INSERT INTO seat_identity_verdicts (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`).run(...columns.map(c => row[c]));
+    }
+    // The same exactText around other words is a different input under the id: refused, nothing typed.
+    const other = await post(env("for B"), "for A");
+    expect(other.status).toBe(409);
+    expect(await other.json()).toMatchObject({ ok: false, sent: false, reason: "delivery_identity_conflict" });
+    expect(pastes(f)).toBe(0);
+    // The message the id names goes, once, re-stamped or not; a repeat after it is answered, not typed.
+    const same = await post(env("for A").replace("10:00Z", "10:01Z"), "for A");
+    expect(same.status, await same.clone().text()).toBe(200);
+    expect(pastes(f)).toBe(1);
+    expect(f.db.prepare("SELECT body FROM outbox_entries WHERE outbox_id='exact-once'").get()).toEqual({ body: env("for A").replace("10:00Z", "10:01Z") });
+    expect(await (await post(env("for A"), "for A")).json()).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
+    expect(pastes(f)).toBe(1);
+  });
+
   it("a retry after a failure before any input goes, once", async () => {
     const f = fixture();
     const saved = f.db.prepare("SELECT * FROM seat_identity_verdicts WHERE node_id=?").all(f.node.id) as Record<string, unknown>[];
@@ -2263,10 +2344,10 @@ describe("a checked send relayed from another machine", () => {
       await next();
     });
     relay.route("/api/transport", transportRoutes());
-    const send = async (deliveryId: string, text = "Which audience?") => {
+    const send = async (deliveryId: string, text = "Which audience?", extra: Record<string, unknown> = {}) => {
       const res = await relay.request("/api/transport/send", { method: "POST",
         headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
-        body: JSON.stringify({ session: f.expected.sessionName, text, host: "box2", deliveryId, expectedIdentity: f.expected }) });
+        body: JSON.stringify({ session: f.expected.sessionName, text, host: "box2", deliveryId, expectedIdentity: f.expected, ...extra }) });
       return { status: res.status, data: await res.json() as Record<string, any> };
     };
     return { send, paths };
@@ -2286,6 +2367,45 @@ describe("a checked send relayed from another machine", () => {
     const sent = row(f, "studio-1");
     expect(sent).toMatchObject({ delivery_state: "delivered", sender_session: "sender-a@team@host-self" });
     expect(sent.body.startsWith("From: sender-a@team@host-self\n")).toBe(true);
+  });
+
+  describe("deliver now or not at all, sent to that machine's seat", () => {
+    const held = async () => {
+      const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+      f.setComposer("draft"); return f;
+    };
+    it("reaches that machine: a seat that would hold it refuses at once, and nothing is kept there", async () => {
+      pinMinute();
+      const f = await held(); const { send } = relayTo(f);
+      const out = await send("now-1", "Which audience?", { deliverNowOrNotAtAll: true });
+      expect(out.data).toMatchObject({ ok: false, outcome: "refused", remoteStatus: 409, remote: { sent: false, inputPhase: "not_reached", reason: "draft_input_busy" } });
+      expect(row(f, "now-1")).toBeUndefined();
+      expect(pastes(f)).toBe(0);
+    });
+    it("without the option, the same send is kept there for later, as before", async () => {
+      pinMinute();
+      const f = await held(); const { send } = relayTo(f);
+      const out = await send("later-1");
+      expect(out.data).toMatchObject({ ok: true, outcome: "retained", remote: { sent: false } });
+      expect(out.data).not.toHaveProperty("deliverNowApplied");
+      expect(row(f, "later-1").delivery_state).toBe("retained");
+    });
+    it("a machine that doesn't apply the option keeps it, and the answer says so", async () => {
+      pinMinute();
+      const f = await held();
+      // That machine's OpenRig predates the option: its route reads the send without it.
+      const older = new Hono();
+      older.all("*", async (c) => {
+        const body = await c.req.json() as Record<string, unknown>; delete body.deliverNowOrNotAtAll;
+        const headers = new Headers(c.req.raw.headers); headers.delete("content-length");
+        return f.app.request(c.req.path, { method: c.req.method, headers, body: JSON.stringify(body) });
+      });
+      const { send } = relayTo(f, { target: older });
+      const out = await send("now-2", "Which audience?", { deliverNowOrNotAtAll: true });
+      expect(out.data).toMatchObject({ ok: true, outcome: "retained", deliverNowApplied: false,
+        warning: expect.stringContaining("its OpenRig doesn't apply deliver-now-or-not-at-all") });
+      expect(row(f, "now-2").delivery_state).toBe("retained");
+    });
   });
 
   it("the same delivery id again, in the same minute, is that machine's answer and isn't typed again", async () => {

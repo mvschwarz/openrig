@@ -199,7 +199,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
         typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true,
-        deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
+        deliveryId: body.deliveryId, expectedIdentity,
+        ...(expectedIdentity && body.deliverNowOrNotAtAll === true ? { deliverNowOrNotAtAll: true } : {}) }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 

@@ -282,6 +282,28 @@ describe("hostReadThrough — a paired seat's earlier conversations", () => {
         method: "GET", authorization: "Bearer test-token" }]);
     }));
 
+  it("reads a doubled or trailing slash as the same record: the same credential check, and the canonical path dialed", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      const variants = ["/api/sessions/worker-a@team/generation-record-session/?nodeId=n1&session=s1",
+        "/api//sessions/worker-a@team/generation-record-session?nodeId=n1&session=s1"];
+      for (const variant of variants) expect((await app.request(`${variant}&host=vps-a`)).status).toBe(401);
+      expect(fetchCalls).toHaveLength(0);
+      for (const variant of variants) {
+        expect((await app.request(`${variant}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } })).status).toBe(200);
+      }
+      expect(fetchCalls.map((call) => call.url)).toEqual(variants.map(() =>
+        "http://vps-a:7433/api/sessions/worker-a@team/generation-record-session?nodeId=n1&session=s1"));
+    }));
+
+  it("a receiving OpenRig's router answers neither variant (strict paths), so the earlier unguarded dial reached no record", async () => {
+    const receiver = new Hono();
+    receiver.get("/api/sessions/:sessionName/generation-record-session", (c) => c.json({ record: true }));
+    expect((await receiver.request("/api/sessions/worker-a@team/generation-record-session")).status).toBe(200);
+    expect((await receiver.request("/api/sessions/worker-a@team/generation-record-session/")).status).toBe(404);
+    expect((await receiver.request("/api//sessions/worker-a@team/generation-record-session")).status).toBe(404);
+  });
+
   it("passes the paired machine's own refusal through as it answered", () =>
     withBearerEnv(async () => {
       const refusal = { error: "unauthorized", context: "terminal" };

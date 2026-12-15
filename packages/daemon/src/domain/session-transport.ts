@@ -54,7 +54,7 @@ import type { EventBus } from "./event-bus.js";
 import type { AgentActivity } from "./types.js";
 import { DeliveryGuardError, type AdmissionInput, type GuardTarget, type SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { withUrgentLine } from "./urgent-line.js";
-import { wrapPaneEnvelope, appendDeliveredSegment, type EnvelopeScope } from "../lib/pane-envelope.js";
+import { wrapPaneEnvelope, appendDeliveredSegment, envelopeCarries, type EnvelopeScope } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
@@ -3060,8 +3060,10 @@ export class SessionTransport {
     // segment must never edit a line of the exact text.
     if (opts?.exactText !== undefined && !opts.dangerouslyInteract) {
       const { exactText, ...rest } = opts;
-      // An agent seat gets the envelope; the message inside it is what a caller's delivery ID names.
-      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName))) return this.send(sessionName, text, { ...rest, identityText: exactText });
+      // An agent seat gets the envelope; the message inside an OpenRig envelope is what a caller's delivery ID names. Any other
+      // text is what the ID names instead, all of it as typed, so a retry under the ID can't type other words.
+      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName)))
+        return this.send(sessionName, text, { ...rest, ...(envelopeCarries(text, exactText) ? { identityText: exactText } : {}) });
       return { ...(await this.send(sessionName, exactText, { ...rest, stampISO: undefined, typedExactly: true })), envelopeOmitted: true };
     }
     const observe = () => { try { return this.compactionObserver?.(sessionName) ?? null; } catch { return null; } };
@@ -3278,7 +3280,7 @@ export class SessionTransport {
               throw new DeliveryGuardError("delivery_already_attempted", "This activity-bound input may already have been written. Inspect its receipt and the seat before taking further action.");
             activityDeliveryClaims.set(id, existed?.deliveryState === "retained" ? "retained" : "other");
           }
-          if (activity === undefined && opts?.deliveryId !== undefined && !opts?.committedOutboxIds && !outbox.runnerPrimary(id)) {
+          if (activity === undefined && !!opts?.deliveryId && !opts?.committedOutboxIds && !outbox.runnerPrimary(id)) {
             if (!outbox.claimExpectedActivityDelivery(id))
               throw new DeliveryGuardError("delivery_already_attempted", "This request typed nothing. An earlier send under this delivery ID may already have been typed, or may still be in progress: check its own result, the seat's conversation and its input line. Don't send it again under a new delivery ID because it isn't in the conversation yet; a new ID is a separate, second input, not a retry.");
             activityDeliveryClaims.set(id, existed?.deliveryState === "retained" ? "retained" : "other");
@@ -4243,11 +4245,11 @@ export class SessionTransport {
     // bare Enter can never land on anything else (a permission prompt, someone else's input).
     if (opts?.submitOnly) {
       if (text.length > 0) {
-        return { ok: false, sessionName, reason: "invalid_submit_only", error: "submitOnly sends no text — the text argument must be empty." };
+        return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "invalid_submit_only", error: "submitOnly sends no text — the text argument must be empty." };
       }
       const expected = opts.expectedStagedText ?? "";
       if (expected.trim().length === 0) {
-        return { ok: false, sessionName, reason: "invalid_submit_only", error: "submitOnly requires expectedStagedText — the Enter is only pressed onto the exact staged content." };
+        return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "invalid_submit_only", error: "submitOnly requires expectedStagedText — the Enter is only pressed onto the exact staged content." };
       }
       const recordMismatch = (pane: string | null): void => {
         if (!opts.requireFullStagedText || !opts.onStartupMismatch) return;
@@ -4274,6 +4276,9 @@ export class SessionTransport {
         return {
           ok: false,
           sessionName,
+          // Refused before any key: a retry under the same delivery id goes once the text is staged.
+          sent: false,
+          inputPhase: "not_reached",
           reason: "staged_mismatch",
           error: `submitOnly refused: the pane of '${sessionName}' does not show the expected staged text — pressing Enter here could drive something else entirely. Nothing was submitted.`,
         };
