@@ -48,6 +48,8 @@ class FakeAccount {
   readonly elsewhere = new Set(["taken"]);
   readonly puts: string[][] = [];
   readonly leadLists: Array<string[] | undefined> = [];
+  /** Each applied list's local seats, by participant name (undefined when it sent none). */
+  readonly localSessionLists: Array<Record<string, string> | undefined> = [];
   calls = 0;
   readonly inits: Array<{ redirect: string; signal: AbortSignal }> = [];
   /** Makes the next call fail the way fetch does on a redirect it won't follow. */
@@ -75,7 +77,7 @@ class FakeAccount {
     if (this.redirectNext) { this.redirectNext = false; throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }
     if (this.stallNext) { this.stallNext = false; await new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })); }
     const path = new URL(url).pathname;
-    const body = JSON.parse(init.body) as { code?: string; instance?: string; name?: string; participants?: string[]; leads?: string[] };
+    const body = JSON.parse(init.body) as { code?: string; instance?: string; name?: string; participants?: string[]; leads?: string[]; localSessions?: Record<string, string> };
     const reply = (status: number, json: unknown) => ({ status, json: async () => json });
     if (path === "/api/connector/enroll" && init.method === "POST") {
       if (this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
@@ -97,6 +99,9 @@ class FakeAccount {
       if (this.dropFails > 0) { this.dropFails--; return reply(409, { error: "drop_failed" }); }
       this.puts.push(list);
       this.leadLists.push(body.leads);
+      this.localSessionLists.push(body.localSessions);
+      // Every list Core sends names the local seat of each name on it, and of nothing else; an empty list sends no map.
+      expect(Object.keys(body.localSessions ?? {}).sort()).toEqual([...list].sort());
       for (const [name, entry] of this.names) if (!list.includes(name)) entry.state = "revoked";
       const participants = list.map((name) => {
         const entry = this.names.get(name);
@@ -641,4 +646,27 @@ it("exports a declared lead connected by its derived address rather than its phy
   // Later syncs read the existing binding, whose localSession still holds the typed derived address.
   expect((await connect("worker@lab", "worker")).status).toBe(201);
   expect(account.leadLists.at(-1)).toEqual(["alpha"]);
+});
+
+it("tells the account which local seat each listed name is, the one connecting included, through disconnect and reconnect", async () => {
+  seat("dev-impl@lab"); seat("qa@lab"); seat("other@lab");
+  await enroll();
+  const alpha = await connect("dev-impl@lab", "alpha");
+  expect(alpha.status).toBe(201);
+  // The connecting seat is named in the very list that asks for its bearer, before its binding exists.
+  expect(account.localSessionLists.at(-1)).toEqual({ alpha: "dev-impl@lab" });
+  const beta = await connect("qa@lab", "beta");
+  expect(beta.status).toBe(201);
+  expect(account.localSessionLists.at(-1)).toEqual({ alpha: "dev-impl@lab", beta: "qa@lab" });
+  await post(`/bindings/${alpha.data.id}/disconnect`, {});
+  expect(account.localSessionLists.at(-1)).toEqual({ beta: "qa@lab" });
+  // Another seat asking for the disconnected name is named as itself, so the account can tell it isn't alpha's seat.
+  const again = await connect("other@lab", "alpha");
+  expect(again.status).toBe(201);
+  expect(account.localSessionLists.at(-1)).toEqual({ beta: "qa@lab", alpha: "other@lab" });
+  await post(`/bindings/${beta.data.id}/disconnect`, {});
+  await post(`/bindings/${again.data.id}/disconnect`, {});
+  // An empty list sends no map, as before.
+  expect(account.puts.at(-1)).toEqual([]);
+  expect(account.localSessionLists.at(-1)).toBeUndefined();
 });
