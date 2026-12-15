@@ -707,6 +707,27 @@ it("shows the binding or seat as optional in each verb's usage", () => {
 });
 
 
+it("sends --human-questions-file's options with the request, and sends nothing when the file isn't JSON", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Ship the draft? Yes or no.");
+  const questions = [{ id: "ship", question: "Ship the draft?", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }];
+  const file = join(home, "questions.json"); writeFileSync(file, JSON.stringify(questions));
+  vi.stubEnv("OPENRIG_SESSION_NAME", "worker-a@team");
+  await cli().parseAsync(["node", "rig", "network", "request", "--requester-of", "work-1", "--id", "check-ask", "--body-file", ask, "--human-questions-file", file, "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).toMatchObject({ requesterOf: "work-1", requestId: "check-ask", humanQuestions: questions });
+  // Without the option, no humanQuestions field at all.
+  await cli().parseAsync(["node", "rig", "network", "request", "needs-you:check-week1", "--id", "plain", "--body-file", ask, "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).not.toHaveProperty("humanQuestions");
+  const before = posts.length;
+  writeFileSync(file, "[{not json");
+  await cli().parseAsync(["node", "rig", "network", "request", "needs-you:check-week1", "--id", "broken", "--body-file", ask, "--human-questions-file", file]);
+  expect(posts).toHaveLength(before);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain(`Can't read --human-questions-file ${file} as JSON`);
+  expect(process.exitCode).toBe(1);
+});
+
 it.each(["", "   "])("CR rejects supplied blank requesterOf %j without sending a peer request", async (value) => {
   hubRequests();
   const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");

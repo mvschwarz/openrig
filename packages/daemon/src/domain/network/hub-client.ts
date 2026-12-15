@@ -20,6 +20,10 @@ export interface HubItem {
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
+  /** A question to a person with options to click, as the hub stored them (Core's humanQuestions shape). */
+  humanQuestions?: unknown[] | null;
+  /** The person's choice on the close that answered it: each question's id to the chosen option's id. */
+  humanAnswers?: Record<string, string> | null;
 }
 
 /** The hub's own answer to rig_team, passed through: the seats and members this participant may address. */
@@ -53,8 +57,8 @@ export interface HubSession {
   /** The team this participant may address. A member grant names its rig; an external grant may omit it. */
   team(rigId?: string): Promise<HubTeam>;
   /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
-   *  item, and `createWarning` when the retry's body wasn't saved. */
-  create(input: { qitemId: string; body: string; summary?: string | null } &
+   *  item, and `createWarning` when the retry's body wasn't saved. `humanQuestions` goes only when given. */
+  create(input: { qitemId: string; body: string; summary?: string | null; humanQuestions?: unknown[] } &
     ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string }>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
@@ -133,6 +137,9 @@ const item = (value: unknown): HubItem => {
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
+    humanQuestions: Array.isArray(row.humanQuestions) ? row.humanQuestions : null,
+    humanAnswers: row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers)
+      && Object.values(row.humanAnswers).every((value) => typeof value === "string") ? row.humanAnswers as Record<string, string> : null,
   };
 };
 
@@ -198,7 +205,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     create: async (input) => {
       const created = await call("rig_queue_create", { qitemId: input.qitemId,
         ...(input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }), body: input.body,
-        ...(input.summary ? { summary: input.summary } : {}) }) as Record<string, unknown>;
+        ...(input.summary ? { summary: input.summary } : {}), ...(input.humanQuestions ? { humanQuestions: input.humanQuestions } : {}) }) as Record<string, unknown>;
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
       return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
     },

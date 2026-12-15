@@ -251,6 +251,24 @@ This mode excludes a peer argument. It is available only when the hub advertises
 receipt or wait; it never falls back to a copied requester name. A supporting hub pins the question to the original
 source connection before writing it. An unreachable original requester is reported as `requester_unreachable`.
 
+A question a person answers with one click carries `--human-questions-file <path>`: a JSON array of 1-4 questions,
+each `{id, question, options: [{id, label, recommended?}]}` with 2-4 options, checked by the same rules as
+`rig queue create --human-questions-file`. The body holds the request's words, and OpenRig adds each question and its
+options after them in the hub's copy, on every hub. The hub takes options to click only on a
+question to a person: a scheduled check's question to its person, asked with `--requester-of` on the check's work or to the
+peer `needs-you:check-<id>`. It refuses them on other requests with its own reason, and the request closes failed
+with those words.
+
+The options are sent only when the hub lists `humanQuestions` in `rig_queue_create`'s input schema on that same
+connection, read fresh for each create, before the last check that a closed, erased or disconnected request stops.
+Otherwise the options are only in the words, and the result and the local item say that the answer comes back in
+words. They say the same when the hub's item doesn't hold the options it was sent. Two attempts of one request whose
+connections disagree about options send the same words: the hub's item either attempt created is that request, so
+it's found, not refused, and its answer comes back. Other words or other options under the id are another request. The local request keeps the options after its body, so a retry or a later pass sends the same ones, and a
+retry with other options under the same id is refused as another request. The person's click comes back the way
+any answer does: their words in the request's resolution, and the chosen option ids (`humanAnswers`) in its
+closing note, which names who answered.
+
 If the hub stops advertising support before a deferred create, the question stays open and the work stays blocked;
 cancel the question to release the work. Recovering an existing question never replaces a later dependency selected by the owner.
 
