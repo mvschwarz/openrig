@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { managedRestoreReadRules } from "../src/domain/managed-restore-read-access.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPTS = resolve(HERE, "../assets/plugins/openrig-core/hooks/scripts");
@@ -417,5 +418,44 @@ describe("the compaction restore bridge stays within the hook field", () => {
     const marker = JSON.parse(readFileSync(markerFile, "utf8"));
     expect(marker).toMatchObject({ deliveryCount: 1, contextOutput: { status: "shortened", fullPath: null, saveError: "fixture context save refused" } });
     expect((await runBridge(home)).stdout).toBe("");
+  });
+
+  it("saves the complete text where the seat's managed launch already grants it Read, and only this seat's", async ({ onTestFinished }) => {
+    const home = join(tempDir(onTestFinished, "bridge-grant-"), ".openrig");
+    writeMarker(home, { postCompactInstruction: `OPERATOR START\n${MIXED.repeat(300)}\nOPERATOR END` });
+    const path = savedPath(context(await runBridge(home)));
+    expect(existsSync(path)).toBe(true);
+    expect(grantedBy(readRules(home, SEAT), path)).toBe(true);
+    expect(grantedBy(readRules(home, "other@bound-rig"), path)).toBe(false);
+  });
+});
+
+// Claude Code's rule patterns, as managedRestoreReadRules writes them: `Read(//<absolute path>)`, with `*` for any characters
+// within one path segment and specials escaped with a backslash. This matcher covers only those forms.
+function grantedBy(rules: string[], file: string): boolean {
+  return rules.some((rule) => {
+    const pattern = rule.slice("Read(/".length, -1);
+    let source = "";
+    for (let i = 0; i < pattern.length; i += 1) {
+      const c = pattern[i]!;
+      if (c === "\\") source += pattern[++i]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      else if (c === "*") source += pattern[i + 1] === "*" ? (i += 1, ".*") : "[^/]*";
+      else source += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+    return new RegExp(`^${source}$`).test(file);
+  });
+}
+const readRules = (home: string, session: string): string[] =>
+  managedRestoreReadRules({ openrigHome: home, session, cwd: tmpdir(), nativeSessionId: "s1" });
+
+describe("refocus saves its complete text where the seat's managed launch already grants it Read", () => {
+  it("names a file this seat's grant covers, and another seat's doesn't", async ({ onTestFinished }) => {
+    const f = fixture(onTestFinished);
+    const content = standing(f, `STANDING START\n${MIXED.repeat(300)}\nSTANDING END`);
+    await refocus(f, "PostCompact");
+    const path = savedPath(context(await refocus(f, "UserPromptSubmit", { OPENRIG_REFOCUS_CONTENT_FILE: content })));
+    expect(existsSync(path)).toBe(true);
+    expect(grantedBy(readRules(f.home, SEAT), path)).toBe(true);
+    expect(grantedBy(readRules(f.home, "other@bound-rig"), path)).toBe(false);
   });
 });
