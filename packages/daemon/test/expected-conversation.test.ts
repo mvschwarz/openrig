@@ -29,6 +29,7 @@ import { restoreProc, serveFakeProc } from "./helpers/fake-proc.js";
 import { recoverFailure, recoveryId, readEvents } from "../../../docs/reference/claude-stopfailure-recovery/recovery.mjs";
 import type { PersistedEvent, SeatActivity } from "../src/domain/types.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 
 const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
 function lstart(d: Date): string {
@@ -767,7 +768,10 @@ describe("deliver now or not at all", () => {
     expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
   });
 
-  it("an equivalent refused request leaves the active request's shared receipt pending", async () => {
+  // A caller's delivery ID names one input: the checked send claims it when admitted, so an overlapping request under the
+  // same ID is answered at once (delivery_already_attempted), before identity resolution or any input, and a settled ID is
+  // never typed again. The active request's receipt reads `sending` until its own result settles it.
+  it("an equivalent request is answered at once while the active request holds the ID", async () => {
     const f = fixture("claude-code", true, true);
     let release!: () => void, entered!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
@@ -785,19 +789,19 @@ describe("deliver now or not at all", () => {
       const response = await post(f);
       second = await response.json();
       expect(response.status).toBe(409);
-      expect(second).toMatchObject({ ok: false, sent: false, reason: "delivery_in_progress" });
-      expect(f.outbox!.getById("deliver-now")).toMatchObject({ deliveryState: "pending" });
+      expect(second).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
+      expect(f.outbox!.getById("deliver-now")).toMatchObject({ deliveryState: "sending" });
       expect(second.inputPhase).toBe("not_reached");
     } finally { release(); await first; }
     const firstResponse = await first;
     expect(firstResponse.status).toBe(200);
     expect(await firstResponse.json()).toMatchObject({ ok: true, checkedIdentity: f.expected });
     expect(f.outbox!.getById("deliver-now")?.deliveryState).toBe("delivered");
-    expect(second).toMatchObject({ reason: "delivery_in_progress" });
+    expect(second).toMatchObject({ reason: "delivery_already_attempted" });
     expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
   });
 
-  it.each([["off", true], ["draft-aware", true], ["off", false]] as const)("refuses an overlapping ID until startup readiness settles (guard: %s, first opted in: %s)", async (mode, firstOptedIn) => {
+  it.each([["off", true], ["draft-aware", true], ["off", false]] as const)("answers an overlapping ID while startup readiness settles, and never types a settled ID again (guard: %s, first opted in: %s)", async (mode, firstOptedIn) => {
     const f = fixture("claude-code", true);
     await f.guard!.set(f.node.id, { mode }, "test", "select input policy");
     const outbox = new OutboxHandler(f.db);
@@ -806,28 +810,28 @@ describe("deliver now or not at all", () => {
     vi.spyOn(f.transport, "reconcileStartupReadiness").mockImplementationOnce(async () => { entered(); await gate; return true; });
     const first = post(f, { deliverNowOrNotAtAll: firstOptedIn }); await ready;
     try {
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
       expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
       // Readiness runs after the seat's input lease releases, while the ID still belongs to this attempt.
       expect(await f.guard!.operation(f.expected.sessionName, async () => true, undefined, undefined, { deliverNowOrNotAtAll: true })).toBe(true);
       const response = await post(f);
-      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
       expect(response.status).toBe(409);
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
       expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
     } finally { release(); await first; }
     const response = await first;
     expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ ok: true, checkedIdentity: f.expected });
     expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
     expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
-    // A later request deliberately reuses the settled ID for a new input attempt.
+    // A later request under the settled ID is answered, not typed again: a new input needs a new ID.
     const reuse = await post(f);
-    expect(reuse.status).toBe(200); expect(await reuse.json()).toMatchObject({ ok: true });
+    expect(reuse.status).toBe(409); expect(await reuse.json()).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
     expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
-    expect(pastes(f)).toHaveLength(2); expect(enters(f)).toHaveLength(2);
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
   });
 
-  it.each(["off", "draft-aware"] as const)("refuses an ordinary overlapping ID while an opted-in attempt awaits startup readiness (guard: %s)", async mode => {
+  it.each(["off", "draft-aware"] as const)("answers an ordinary overlapping ID while an opted-in attempt awaits startup readiness (guard: %s)", async mode => {
     const f = fixture("claude-code", true);
     await f.guard!.set(f.node.id, { mode }, "test", "select input policy");
     const outbox = new OutboxHandler(f.db);
@@ -836,15 +840,15 @@ describe("deliver now or not at all", () => {
     vi.spyOn(f.transport, "reconcileStartupReadiness").mockImplementationOnce(async () => { entered(); await gate; return true; });
     const first = post(f); await ready;
     try {
-      const pending = outbox.getById("deliver-now")!;
-      expect(pending.deliveryState).toBe("pending");
+      const claimed = outbox.getById("deliver-now")!;
+      expect(claimed.deliveryState).toBe("sending");
       expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
       // The input lease is free, but this opted-in attempt still owns the ID until settlement.
       expect(await f.guard!.operation(f.expected.sessionName, async () => true, undefined, undefined, { deliverNowOrNotAtAll: true })).toBe(true);
       const response = await post(f, { deliverNowOrNotAtAll: undefined });
-      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
       expect(response.status).toBe(409);
-      expect(outbox.getById("deliver-now")).toEqual(pending);
+      expect(outbox.getById("deliver-now")).toEqual(claimed);
       expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
       expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
     } finally { release(); await first; }
@@ -852,42 +856,35 @@ describe("deliver now or not at all", () => {
     expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ ok: true, checkedIdentity: f.expected });
     expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
     const reuse = await post(f, { deliverNowOrNotAtAll: mode === "off" ? undefined : true });
-    expect(reuse.status).toBe(200); expect(await reuse.json()).toMatchObject({ ok: true });
+    expect(reuse.status).toBe(409); expect(await reuse.json()).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
     expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
-    expect(pastes(f)).toHaveLength(2); expect(enters(f)).toHaveLength(2);
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
   });
 
-  it("refuses an ordinary overlap whose identity lookup outlasts the opted-in owner", async () => {
+  it("answers an ordinary overlap at once while the opted-in owner settles, and two ordinary requests under one ID type once", async () => {
     const f = fixture("claude-code", true);
     const outbox = new OutboxHandler(f.db);
-    const gates = Array.from({ length: 2 }, () => {
-      let release!: () => void, entered!: () => void;
-      const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
-      return { release, entered, gate, ready };
-    });
-    vi.spyOn(f.transport, "reconcileStartupReadiness").mockImplementationOnce(async () => { gates[0].entered(); await gates[0].gate; return true; });
-    const first = post(f); await gates[0].ready;
-    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { gates[1].entered(); await gates[1].gate; return 10; });
-    const second = post(f, { deliverNowOrNotAtAll: undefined }); await gates[1].ready;
+    let release0!: () => void, entered0!: () => void;
+    const gate0 = new Promise<void>(resolve => { release0 = resolve; }), ready0 = new Promise<void>(resolve => { entered0 = resolve; });
+    vi.spyOn(f.transport, "reconcileStartupReadiness").mockImplementationOnce(async () => { entered0(); await gate0; return true; });
+    const first = post(f); await ready0;
     try {
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
-      gates[0].release();
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
+      // The overlap is answered before it resolves identity or reaches the seat.
+      const overlap = await post(f, { deliverNowOrNotAtAll: undefined });
+      expect(await overlap.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
+      expect(overlap.status).toBe(409);
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
+      release0();
       const response = await first;
       expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ ok: true, checkedIdentity: f.expected });
-      const delivered = outbox.getById("deliver-now")!;
-      expect(delivered.deliveryState).toBe("delivered");
-      gates[1].release();
-      const overlap = await second;
-      expect(await overlap.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
-      expect(overlap.status).toBe(409);
-      expect(outbox.getById("deliver-now")).toEqual(delivered);
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
       expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
       expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
       const reuse = await post(f, { deliverNowOrNotAtAll: undefined });
-      expect(reuse.status).toBe(200); expect(await reuse.json()).toMatchObject({ ok: true });
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
-      expect(pastes(f)).toHaveLength(2); expect(enters(f)).toHaveLength(2);
-    } finally { for (const gate of gates) gate.release(); await Promise.all([first, second]); }
+      expect(reuse.status).toBe(409); expect(await reuse.json()).toMatchObject({ ok: false, reason: "delivery_already_attempted" });
+      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    } finally { release0(); await first; }
 
     let release!: () => void, entered!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
@@ -895,107 +892,86 @@ describe("deliver now or not at all", () => {
     const ordinary = post(f, { deliveryId: "ordinary-overlap", deliverNowOrNotAtAll: false }); await ready;
     try {
       const overlap = await post(f, { deliveryId: "ordinary-overlap", deliverNowOrNotAtAll: false });
-      expect(overlap.status).toBe(200); expect(await overlap.json()).toMatchObject({ ok: true });
+      expect(overlap.status).toBe(409); expect(await overlap.json()).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
     } finally { release(); await ordinary; }
     expect((await ordinary).status).toBe(200);
     expect(outbox.getById("ordinary-overlap")?.deliveryState).toBe("delivered");
-    expect(pastes(f)).toHaveLength(4); expect(enters(f)).toHaveLength(4);
+    expect(pastes(f)).toHaveLength(2); expect(enters(f)).toHaveLength(2);
   });
 
-  it.each(["markDelivered", "markIndeterminate"] as const)("keeps a shared receipt when %s fails after input", async method => {
+  it.each([["delivered", {}], ["indeterminate", { verify: true }]] as const)("keeps the claim when the %s receipt can't be finalized after input, and answers an overlap", async (_state, options) => {
     const f = fixture("claude-code", true);
     const outbox = new OutboxHandler(f.db);
-    const gates = Array.from({ length: 2 }, () => {
-      let release!: () => void, entered!: () => void;
-      const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
-      return { release, entered, gate, ready };
-    });
-    vi.spyOn(OutboxHandler.prototype, method).mockImplementationOnce(() => { throw new Error("save failed"); });
-    vi.spyOn(f.transport, "reconcileStartupReadiness").mockImplementationOnce(async () => { gates[0].entered(); await gates[0].gate; return true; });
-    const first = post(f, method === "markIndeterminate" ? { verify: true } : {}); await gates[0].ready;
-    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { gates[1].entered(); await gates[1].gate; return 10; });
-    const second = post(f); await gates[1].ready;
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(OutboxHandler.prototype, "finalizeDelivery").mockImplementationOnce(() => { throw new Error("save failed"); });
+    vi.spyOn(f.transport, "reconcileStartupReadiness").mockImplementationOnce(async () => { entered(); await gate; return true; });
+    const first = post(f, options); await ready;
     try {
       expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
-      gates[0].release();
-      expect(await (await first).json()).toMatchObject({ ok: true, warning: expect.stringContaining("receipt could not be finalized") });
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
-      gates[1].release();
-      const overlap = await second;
+      const overlap = await post(f);
       expect(overlap.status).toBe(409);
-      expect(await overlap.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
-      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
+      expect(await overlap.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
+      release();
+      expect(await (await first).json()).toMatchObject({ ok: true, warning: expect.stringContaining("receipt could not be finalized") });
+      // The receipt stays claimed, never settled as certain or offered again.
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
       expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
-    } finally { for (const gate of gates) gate.release(); await Promise.all([first, second]); }
+      expect((await (await post(f)).json())).toMatchObject({ ok: false, reason: "delivery_already_attempted" });
+      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    } finally { release(); await first; }
   });
 
-  it("removes a fresh receipt when the last overlapping request refuses after its owner", async () => {
+  it("removes a fresh receipt when its owner refuses before input; an overlap meanwhile is answered at once", async () => {
     const f = fixture("claude-code", true);
     const outbox = new OutboxHandler(f.db);
-    const gates = Array.from({ length: 2 }, () => {
-      let release!: () => void, entered!: () => void;
-      const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
-      return { release, entered, gate, ready };
-    });
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
     // Arm the probe only after identity lookup reaches its pane read.
     vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => {
       vi.mocked(f.tmux.probeSession).mockImplementationOnce(async () => {
-        gates[0].entered(); await gates[0].gate; return { state: "transport_unavailable", cause: "test" };
+        entered(); await gate; return { state: "transport_unavailable", cause: "test" };
       });
       return 10;
     });
-    const first = post(f); await gates[0].ready;
-    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { gates[1].entered(); await gates[1].gate; return 10; });
-    const second = post(f); await gates[1].ready;
+    const first = post(f); await ready;
     try {
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
       expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
+      const overlap = await post(f);
+      expect(overlap.status).toBe(409);
+      expect(await overlap.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
       expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
-      gates[0].release();
+      release();
       const owner = await first;
       expect(await owner.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "tmux_unavailable" });
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
-      gates[1].release();
-      const overlap = await second;
-      expect(overlap.status).toBe(409);
-      expect(await overlap.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
       expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
       expect(outbox.getById("deliver-now")).toBeNull();
       expect(outbox.expectedInput("deliver-now")).toBeUndefined();
-    } finally { for (const gate of gates) gate.release(); await Promise.all([first, second]); }
+    } finally { release(); await first; }
   });
 
-  it.each([["new", "creator first"], ["new", "non-creator first"], ["pre-existing", "creator first"], ["pre-existing", "non-creator first"]] as const)("keeps only pre-existing shared receipts when both requests refuse before input (%s, %s)", async (record, order) => {
+  it.each(["new", "pre-existing"] as const)("keeps only a pre-existing receipt when its holder refuses before input; an overlap is answered at once (%s)", async record => {
     const f = fixture("claude-code", true, true);
     if (record === "pre-existing") f.outbox!.bindExpectedIdentity({ outboxId: "deliver-now", senderSession: f.expected.sessionName,
       destinationSession: f.expected.sessionName, body: "for original A" }, f.expected);
     await f.guard!.set(f.node.id, { mode: "hold" }, "test", "protect input");
-    const gates = Array.from({ length: 2 }, () => {
-      let release!: () => void, entered!: () => void;
-      const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
-      return { release, entered, gate, ready };
-    });
-    // Each request has bound its receipt before starting native identity resolution. Pause its first pane read so
-    // both attempts share that record, then let the real transport and hold policy refuse them in either order.
-    for (const gate of gates) vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => {
-      gate.entered(); await gate.gate; return 10;
-    });
-    const first = post(f); await gates[0].ready;
-    const second = post(f); await gates[1].ready;
-    const requests = [first, second], finishesFirst = order === "creator first" ? 0 : 1;
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    // The holder has claimed its receipt before native identity resolution. Pause its first pane read, send the overlap,
+    // then let the real transport and hold policy refuse the holder.
+    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { entered(); await gate; return 10; });
+    const first = post(f); await ready;
     try {
-      expect(f.outbox!.getById("deliver-now")).toMatchObject({ body: "for original A", deliveryState: "pending" });
+      expect(f.outbox!.getById("deliver-now")).toMatchObject({ body: "for original A", deliveryState: "sending" });
       expect(f.outbox!.expectedIdentity("deliver-now")).toEqual(f.expected);
-      gates[finishesFirst].release();
-      const response = await requests[finishesFirst];
+      const overlap = await post(f);
+      expect(overlap.status).toBe(409);
+      expect(await overlap.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
+      release();
+      const response = await first;
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "typing_guard_enabled" });
-      expect(f.outbox!.getById("deliver-now")?.deliveryState).toBe("pending");
-      gates[1 - finishesFirst].release();
-      const last = await requests[1 - finishesFirst];
-      expect(last.status).toBe(409);
-      expect(await last.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "typing_guard_enabled" });
       if (record === "new") {
         expect(f.outbox!.getById("deliver-now")).toBeNull();
         expect(f.outbox!.expectedInput("deliver-now")).toBeUndefined();
@@ -1005,7 +981,7 @@ describe("deliver now or not at all", () => {
         expect(f.outbox!.expectedIdentity("deliver-now")).toEqual(f.expected);
       }
       expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
-    } finally { for (const gate of gates) gate.release(); await Promise.all(requests); }
+    } finally { release(); await first; }
   });
 
   it("does not queue native input or fall back to typing", async () => {
@@ -1208,6 +1184,29 @@ describe("deliver now or not at all", () => {
     expect(await reoffer(f)).toBe("done");
     expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
     expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
+  });
+
+  it("keeps a relayed delivery ID's message digest when an opted-in retry claims its held record; a different message still conflicts", async () => {
+    const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
+    // As a relayed send arrives: the envelope is typed, and the delivery ID names the message inside it (exactText).
+    const send = (minute: string, message: string, deliverNowOrNotAtAll: boolean) => f.transport.send(f.expected.sessionName,
+      `From: sender-a@team@host-a\nSent: 2026-12-15 ${minute}\n\n${message}`, { exactText: message, expectedIdentity: f.expected,
+        actorSession: "sender-a@team@host-a", deliveryId: "relayed-now", deliverNowOrNotAtAll } as never);
+    const digest = () => (JSON.parse((f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id='relayed-now'").get() as { guard_delivery: string })
+      .guard_delivery) as { inputDigest?: string }).inputDigest;
+    f.setComposer("person's draft");
+    expect(await send("10:00", "Which audience?", false)).toMatchObject({ sent: false, outcome: "retained" });
+    const first = digest();
+    expect(first ?? "").toMatch(/^[0-9a-f]{64}$/);
+    // The draft is gone and the hold released. (This fixture can't confirm Enter after pasting a multi-line envelope in
+    // draft-aware mode.) The retry still claims the held record and settles it through the deliver-now path.
+    f.setComposer(""); await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
+    const retry = await send("10:01", "Which audience?", true);
+    expect(retry.ok, JSON.stringify(retry)).toBe(true);
+    expect(new OutboxHandler(f.db).getById("relayed-now")?.deliveryState).toBe("delivered");
+    expect(digest()).toBe(first);
+    expect(await send("10:02", "Which deadline?", true)).toMatchObject({ ok: false, sent: false, reason: "delivery_identity_conflict" });
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
   });
 
   it("refuses an opted-in retry while the idle pass holds its claim, without settling that claim", async () => {
@@ -1457,7 +1456,7 @@ describe("deliver now or not at all", () => {
     expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
   });
 
-  it.each([false, true])("refuses a held retry after the idle pass finishes before its claim (guard off: %s)", async guardOff => {
+  it.each([false, true])("a held retry claims its record when admitted, so the idle pass meanwhile doesn't type it; the retry types it once (guard off: %s)", async guardOff => {
     const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
     f.setComposer("draft");
     await post(f, { deliverNowOrNotAtAll: false });
@@ -1467,129 +1466,94 @@ describe("deliver now or not at all", () => {
     vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { entered(); await gate; return 10; });
     const retry = post(f); await ready;
     try {
+      expect(new OutboxHandler(f.db).getById("deliver-now")?.deliveryState).toBe("sending");
       expect(await reoffer(f)).toBe("done");
+      expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
       if (guardOff) await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
     } finally { release(); }
     const response = await retry;
-    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, checkedIdentity: f.expected });
     expect(new OutboxHandler(f.db).getById("deliver-now")?.deliveryState).toBe("delivered");
+    expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
+    // A later idle pass (done, or skipped with the guard off) types nothing more.
+    expect(["done", "skipped"]).toContain(await reoffer(f));
     expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
   });
 
-  it.each([false, true])("refuses a retry after pending-to-retained-to-sending-to-delivered while identity resolves (guard off: %s)", async guardOff => {
+  it("answers an opted-in retry at once while an ordinary send holds the ID; the ordinary send is held, then typed once by the idle pass", async () => {
     const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
     f.setComposer("draft");
     const outbox = new OutboxHandler(f.db);
-    const gates = Array.from({ length: 3 }, () => {
+    const gates = Array.from({ length: 2 }, () => {
       let release!: () => void, entered!: () => void;
       const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
       return { release, entered, gate, ready };
     });
-    for (const gate of gates.slice(0, 2)) vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => {
-      gate.entered(); await gate.gate; return 10;
-    });
+    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { gates[0].entered(); await gates[0].gate; return 10; });
     const adapter = f.tmux as unknown as { run(argv: string[], legacy?: string, scope?: string): Promise<string> };
     const run = adapter.run.bind(adapter);
     vi.spyOn(adapter, "run").mockImplementation(async (argv, legacy, scope) => {
-      if (argv[1] === "paste-buffer") { gates[2].entered(); await gates[2].gate; }
+      if (argv[1] === "paste-buffer") { gates[1].entered(); await gates[1].gate; }
       return run(argv, legacy, scope);
     });
     const ordinary = post(f, { deliverNowOrNotAtAll: false }); await gates[0].ready;
-    expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
-    const retry = post(f); await gates[1].ready;
     let idle: ReturnType<typeof reoffer> | undefined;
     try {
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
+      expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
+      const retry = await post(f);
+      expect(retry.status).toBe(409);
+      expect(await retry.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
       gates[0].release();
       const held = await ordinary;
       expect(held.status).toBe(200);
       expect(await held.json()).toMatchObject({ ok: true, sent: false, outcome: "retained", reason: "draft_input_busy" });
       expect(outbox.getById("deliver-now")?.deliveryState).toBe("retained");
       expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
-      f.setComposer(""); idle = reoffer(f); await gates[2].ready;
+      f.setComposer(""); idle = reoffer(f); await gates[1].ready;
       expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
-      gates[2].release(); expect(await idle).toBe("done");
+      gates[1].release(); expect(await idle).toBe("done");
       expect(outbox.getById("deliver-now")).toMatchObject({ deliveryState: "delivered", body: "for original A" });
       expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
       expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
-      const delivered = f.db.prepare("SELECT * FROM outbox_entries WHERE outbox_id='deliver-now'").get();
-      if (guardOff) await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
-      const finalize = vi.spyOn(OutboxHandler.prototype, "finalizeDelivery"), fail = vi.spyOn(OutboxHandler.prototype, "markFailed");
-      gates[1].release();
-      const response = await retry;
-      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
-      expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
-      expect(finalize).not.toHaveBeenCalled(); expect(fail).not.toHaveBeenCalled();
-      expect(f.db.prepare("SELECT * FROM outbox_entries WHERE outbox_id='deliver-now'").get()).toEqual(delivered);
-    } finally { for (const gate of gates) gate.release(); await Promise.all([ordinary, retry, idle]); }
+    } finally { for (const gate of gates) gate.release(); await Promise.all([ordinary, idle]); }
   });
 
-  it.each([false, true])("refuses a creator after pending-to-retained-to-sending-to-delivered while identity resolves (guard off: %s)", async guardOff => {
+  it("answers an ordinary send at once while an opted-in creator holds the ID; the creator's draft refusal leaves no receipt", async () => {
     const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
     f.setComposer("draft");
     const outbox = new OutboxHandler(f.db);
-    const gates = Array.from({ length: 3 }, () => {
-      let release!: () => void, entered!: () => void;
-      const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
-      return { release, entered, gate, ready };
-    });
-    for (const gate of gates.slice(0, 2)) vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => {
-      gate.entered(); await gate.gate; return 10;
-    });
-    const adapter = f.tmux as unknown as { run(argv: string[], legacy?: string, scope?: string): Promise<string> };
-    const run = adapter.run.bind(adapter);
-    vi.spyOn(adapter, "run").mockImplementation(async (argv, legacy, scope) => {
-      if (argv[1] === "paste-buffer") { gates[2].entered(); await gates[2].gate; }
-      return run(argv, legacy, scope);
-    });
-    const retry = post(f); await gates[0].ready;
-    expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
-    const ordinary = post(f, { deliverNowOrNotAtAll: false }); await gates[1].ready;
-    let idle: ReturnType<typeof reoffer> | undefined;
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
+    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { entered(); await gate; return 10; });
+    const creator = post(f); await ready;
     try {
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("pending");
-      gates[1].release();
-      const held = await ordinary;
-      expect(held.status).toBe(200);
-      expect(await held.json()).toMatchObject({ ok: true, sent: false, outcome: "retained", reason: "draft_input_busy" });
-      expect(outbox.getById("deliver-now")?.deliveryState).toBe("retained");
-      expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
-      f.setComposer(""); idle = reoffer(f); await gates[2].ready;
       expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
-      gates[2].release(); expect(await idle).toBe("done");
-      expect(outbox.getById("deliver-now")).toMatchObject({ deliveryState: "delivered", body: "for original A" });
-      expect(outbox.expectedIdentity("deliver-now")).toEqual(f.expected);
-      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
-      const delivered = f.db.prepare("SELECT * FROM outbox_entries WHERE outbox_id='deliver-now'").get();
-      if (guardOff) await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
-      const finalize = vi.spyOn(OutboxHandler.prototype, "finalizeDelivery"), fail = vi.spyOn(OutboxHandler.prototype, "markFailed");
-      gates[0].release();
-      const response = await retry;
-      expect(pastes(f)).toHaveLength(1); expect(enters(f)).toHaveLength(1);
-      expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
-      expect(finalize).not.toHaveBeenCalled(); expect(fail).not.toHaveBeenCalled();
-      expect(f.db.prepare("SELECT * FROM outbox_entries WHERE outbox_id='deliver-now'").get()).toEqual(delivered);
-    } finally { for (const gate of gates) gate.release(); await Promise.all([ordinary, retry, idle]); }
+      const ordinary = await post(f, { deliverNowOrNotAtAll: false });
+      expect(ordinary.status).toBe(409);
+      expect(await ordinary.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
+      release();
+      const refused = await creator;
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "draft_input_busy" });
+      expect(outbox.getById("deliver-now")).toBeNull();
+      expect(outbox.heldForNode(f.node.id).items).toEqual([]);
+      f.setComposer(""); expect(await reoffer(f)).toBe("done");
+      expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
+    } finally { release(); await creator; }
   });
 
 
-  it.each([false, true])("refuses a retry admitted while the idle pass is sending (guard off: %s)", async guardOff => {
+  it("answers a retry at once while the idle pass is sending its held record", async () => {
     const f = fixture("claude-code", true); await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect input");
     f.setComposer("draft"); await post(f, { deliverNowOrNotAtAll: false }); f.setComposer("");
     const outbox = new OutboxHandler(f.db);
     expect(outbox.reopenHeld("deliver-now")).toBe(true); expect(outbox.claimForDelivery("deliver-now")).toBe(true);
-    let release!: () => void, entered!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { entered = resolve; });
-    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { entered(); await gate; return 10; });
-    const retry = post(f); await ready;
-    try {
-      f.db.prepare("UPDATE outbox_entries SET delivery_state='delivered' WHERE outbox_id='deliver-now' AND delivery_state='sending'").run();
-      if (guardOff) await f.guard!.set(f.node.id, { mode: "off" }, "test", "release input");
-    } finally { release(); }
-    const response = await retry;
-    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_in_progress" });
+    const response = await post(f);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted" });
+    expect(outbox.getById("deliver-now")?.deliveryState).toBe("sending");
+    f.db.prepare("UPDATE outbox_entries SET delivery_state='delivered' WHERE outbox_id='deliver-now' AND delivery_state='sending'").run();
     expect(outbox.getById("deliver-now")?.deliveryState).toBe("delivered");
     expect(pastes(f)).toHaveLength(0); expect(enters(f)).toHaveLength(0);
   });
@@ -1755,8 +1719,11 @@ it("a conflicting ID request cannot fail the first pending draft-aware input", a
     pending = f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id='concurrent-original'").get();
   } finally { release(); }
   const firstResult = await first;
-  expect(conflict?.reason).toBe("delivery_identity_conflict"); expect(pending).toEqual({ delivery_state: "pending" });
+  // The first input is claimed while it's in flight (sending), as an activity-bound input is; the conflicting request leaves it so.
+  expect(conflict?.reason).toBe("delivery_identity_conflict"); expect(pending).toEqual({ delivery_state: "sending" });
   expect(firstResult).toMatchObject({ ok: true, checkedIdentity: f.expected });
+  // Its ID is claimed, so it does deduplicate: no warning says otherwise.
+  expect(firstResult.warning ?? "").not.toMatch(/do not deduplicate/);
   expect(f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id='concurrent-original'").get()).toEqual({ delivery_state: "delivered" });
 });
 
@@ -2137,5 +2104,294 @@ it("tracks a preloaded node Codex launcher in both thread selection and closing 
   await expect(resolveExpectedConversation(f.expected, f.registry, f.tmux, f.store)).rejects.toMatchObject({
     code: "expected_identity_mismatch",
     message: expect.stringContaining("changed during native resolution"),
+  });
+});
+
+
+/** The claim refusal's words: this request typed nothing; the earlier send may be typed or still in progress; check its result,
+ *  the conversation and the input line; and no new-ID resend just because the message isn't in the conversation yet. */
+function expectClaimRefusalWords(text: string | undefined) {
+  expect(text).toMatch(/^This request typed nothing\./);
+  expect(text).toMatch(/may already have been typed, or may still be in progress/);
+  expect(text).toMatch(/the seat's conversation and its input line/);
+  expect(text).toMatch(/a new ID is a separate, second input, not a retry/);
+  expect(text).not.toMatch(/only if the message isn't there/);
+}
+
+// A delivery id names one input: once it may have been written, the same id is answered and never typed again, as an
+// activity-bound wake's already is. A send without a caller's delivery id is unchanged.
+describe("a checked send under one delivery id", () => {
+  const pastes = (f: ReturnType<typeof fixture>) => f.commands.filter(command => command.includes("paste-buffer")).length;
+  const state = (f: ReturnType<typeof fixture>, id: string) =>
+    (f.db.prepare("SELECT delivery_state FROM outbox_entries WHERE outbox_id=?").get(id) as { delivery_state: string } | undefined)?.delivery_state;
+
+  for (const guarded of [false, true]) {
+    it(`a repeat after it was delivered is answered, not typed again${guarded ? " (delivery guard on)" : ""}`, async () => {
+      const f = fixture("claude-code", guarded);
+      const first = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "once" } as never);
+      expect(first.ok, JSON.stringify(first)).toBe(true);
+      const repeat = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "once" } as never);
+      expect(repeat).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_already_attempted", outboxIds: ["once"] });
+      expect(pastes(f)).toBe(1);
+      expect(state(f, "once")).toBe("delivered");
+    });
+  }
+
+  it("a repeat after an unknown result is answered, not typed again", async () => {
+    const f = fixture();
+    vi.spyOn(f.tmux, "sendKeys").mockRejectedValueOnce(new Error("submit reply lost"));
+    const first = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "unknown-once" } as never);
+    expect(first).toMatchObject({ ok: false, sent: true, inputPhase: "written" });
+    expect(state(f, "unknown-once")).toBe("indeterminate");
+    const repeat = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "unknown-once" } as never);
+    expect(repeat).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
+    // An unknown first input may sit unsubmitted in the input line: the words don't send the person to a new ID.
+    expectClaimRefusalWords(repeat.error);
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("a retry after a failure before any input goes, once", async () => {
+    const f = fixture();
+    const saved = f.db.prepare("SELECT * FROM seat_identity_verdicts WHERE node_id=?").all(f.node.id) as Record<string, unknown>[];
+    f.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id=?").run(f.node.id);
+    const first = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "retry-once" } as never);
+    expect(first).toMatchObject({ ok: false, sent: false, reason: "expected_identity_unavailable" });
+    expect(state(f, "retry-once")).toBe("failed");
+    for (const row of saved) {
+      const columns = Object.keys(row);
+      f.db.prepare(`INSERT INTO seat_identity_verdicts (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`).run(...columns.map(c => row[c]));
+    }
+    const retry = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "retry-once" } as never);
+    expect(retry.ok, JSON.stringify(retry)).toBe(true);
+    expect(state(f, "retry-once")).toBe("delivered");
+    const again = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "retry-once" } as never);
+    expect(again.reason).toBe("delivery_already_attempted");
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("if the receipt can't be updated after nothing was typed, the ID stays refused, and the answer says to send again under a new ID", async () => {
+    const f = fixture();
+    f.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id=?").run(f.node.id);
+    vi.spyOn(OutboxHandler.prototype, "finalizeDelivery").mockImplementationOnce(() => { throw new Error("disk full"); });
+    const first = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "stuck-once" } as never);
+    expect(first).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+    expect(first.warning).toMatch(/Nothing was typed.*new delivery ID/);
+    expect(state(f, "stuck-once")).toBe("sending");
+    const repeat = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "stuck-once" } as never);
+    expect(repeat).toMatchObject({ ok: false, reason: "delivery_already_attempted" });
+    expectClaimRefusalWords(repeat.error);
+    expect(pastes(f)).toBe(0);
+  });
+
+  it("if the receipt can't be finalized after the input was sent, the answer says so and offers no new ID", async () => {
+    const f = fixture();
+    vi.spyOn(OutboxHandler.prototype, "finalizeDelivery").mockImplementationOnce(() => { throw new Error("disk full"); });
+    const sent = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "sent-once" } as never);
+    expect(sent.ok, JSON.stringify(sent)).toBe(true);
+    expect(sent.warning).toMatch(/The input was sent, but its receipt could not be finalized/);
+    expect(sent.warning).not.toMatch(/new delivery ID/);
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("the same input sent twice at once under one ID is typed once; the second is answered", async () => {
+    const f = fixture();
+    let entered!: () => void, release!: () => void;
+    const atResolver = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(f.tmux.getPanePid).mockImplementationOnce(async () => { entered(); await gate; return 10; });
+    const first = f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "twice-at-once" } as never);
+    await atResolver;
+    let second;
+    try { second = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "twice-at-once" } as never); }
+    finally { release(); }
+    expect(second).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
+    // Refused while the first is still in progress: a conversation read now can come before its write.
+    expectClaimRefusalWords(second!.error);
+    expect((await first).ok).toBe(true);
+    expect(pastes(f)).toBe(1);
+    expect(state(f, "twice-at-once")).toBe("delivered");
+  });
+
+  it("a held input repeated under its ID stays held, once, and isn't typed", async () => {
+    const f = fixture(); const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name));
+    f.tmux.deliveryGuard = guard; await guard.set(f.node.id, true, "test", "hold input");
+    for (let i = 0; i < 2; i++) {
+      const held = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "held-twice" } as never);
+      expect(held.outcome, JSON.stringify(held)).toBe("retained");
+    }
+    expect(pastes(f)).toBe(0);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM outbox_entries WHERE outbox_id = 'held-twice' AND delivery_state = 'retained'").get()).toEqual({ n: 1 });
+  });
+
+  it("checked sends without a caller's delivery id are each typed, as before", async () => {
+    const f = fixture();
+    for (let i = 0; i < 2; i++) {
+      const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+    }
+    expect(pastes(f)).toBe(2);
+  });
+});
+
+// Two daemons: this machine's transport route relays a person's checked send to another machine's real transport route,
+// conditional send and outbox (the fixture), through the fetch boundary. One process holds both, so the machine id each one
+// reads is switched while the other machine answers.
+describe("a checked send relayed from another machine", () => {
+  afterEach(() => { vi.useRealTimers(); setSelfHostId(null); });
+  /** Date only, pinned to the next minute's fifth second: just ahead of the database's own clock (a seat's identity proof must not
+   *  predate its occupant's boot), and far from the minute's end, so one test's sends share a minute. */
+  const pinMinute = () => {
+    const t = new Date(Math.ceil((Date.now() + 1) / 60_000) * 60_000 + 5_000);
+    vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(t); return t;
+  };
+  function relayTo(f: ReturnType<typeof fixture>, opts: { dropAnswer?: () => boolean; target?: Hono } = {}) {
+    setSelfHostId("host-self");
+    const paths: string[] = [];
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      const target = new URL(String(url));
+      paths.push(target.pathname);
+      setSelfHostId("box2");
+      let res: Response;
+      try { res = await (opts.target ?? f.app).request(target.pathname + target.search, init); } finally { setSelfHostId("host-self"); }
+      if (opts.dropAnswer?.()) throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" }) });
+      return res;
+    }) as unknown as typeof fetch;
+    const relay = new Hono();
+    relay.use("*", async (c, next) => {
+      c.set("sessionTransport" as never, { resolveSessions: () => { throw new Error("a remote seat is not resolved here"); } } as never);
+      c.set("hostRegistryLoader" as never, (() => ({ ok: true, registry: { hosts: [{ id: "box2", transport: "http", url: "http://box2.test:7433" }], pullReceivers: [] } })) as never);
+      c.set("remoteFetchImpl" as never, fetchImpl as never);
+      await next();
+    });
+    relay.route("/api/transport", transportRoutes());
+    const send = async (deliveryId: string, text = "Which audience?") => {
+      const res = await relay.request("/api/transport/send", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenRig-Session": "sender-a@team" },
+        body: JSON.stringify({ session: f.expected.sessionName, text, host: "box2", deliveryId, expectedIdentity: f.expected }) });
+      return { status: res.status, data: await res.json() as Record<string, any> };
+    };
+    return { send, paths };
+  }
+  const pastes = (f: ReturnType<typeof fixture>) => f.commands.filter(command => command.includes("paste-buffer")).length;
+  const row = (f: ReturnType<typeof fixture>, id: string) =>
+    f.db.prepare("SELECT delivery_state, sender_session, body FROM outbox_entries WHERE outbox_id=?").get(id) as { delivery_state: string; sender_session: string; body: string };
+
+  it("is typed once, as the person on the sending machine, with that machine's checked receipt", async () => {
+    const T0 = pinMinute();
+    const f = fixture(); const { send, paths } = relayTo(f);
+    const out = await send("studio-1");
+    expect(out.status, JSON.stringify(out.data)).toBe(200);
+    expect(out.data).toMatchObject({ ok: true, host: "box2", identityContract: 1, checkedIdentity: f.expected, outboxIds: ["studio-1"] });
+    expect(paths).toEqual(["/api/transport/send-expected"]);
+    expect(pastes(f)).toBe(1);
+    const sent = row(f, "studio-1");
+    expect(sent).toMatchObject({ delivery_state: "delivered", sender_session: "sender-a@team@host-self" });
+    expect(sent.body.startsWith("From: sender-a@team@host-self\n")).toBe(true);
+  });
+
+  it("the same delivery id again, in the same minute, is that machine's answer and isn't typed again", async () => {
+    const T0 = pinMinute();
+    const f = fixture(); const { send } = relayTo(f);
+    expect((await send("studio-2")).status).toBe(200);
+    const repeat = await send("studio-2");
+    expect(repeat.data).toMatchObject({ ok: false, outcome: "refused", remoteStatus: 409, remote: { reason: "delivery_already_attempted" } });
+    expect(repeat.data.guidance).toMatch(/^This request typed nothing\./);
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("a retry after the answer was lost on the way back isn't typed again", async () => {
+    const T0 = pinMinute();
+    let drop = true;
+    const f = fixture(); const { send } = relayTo(f, { dropAnswer: () => drop });
+    const lost = await send("studio-3");
+    expect(lost).toMatchObject({ status: 202, data: { outcome: "unconfirmed" } });
+    expect(pastes(f)).toBe(1);
+    drop = false;
+    const retry = await send("studio-3");
+    expect(retry.data).toMatchObject({ outcome: "refused", remote: { reason: "delivery_already_attempted" } });
+    expect(pastes(f)).toBe(1);
+    expect(row(f, "studio-3").delivery_state).toBe("delivered");
+  });
+
+  it("a retry in a later minute, whose envelope is stamped later, is the same message: already delivered, not typed again", async () => {
+    const T0 = pinMinute();
+    const f = fixture(); const { send } = relayTo(f);
+    expect((await send("studio-4")).status).toBe(200);
+    vi.setSystemTime(new Date(T0.getTime() + 61_000));
+    const later = await send("studio-4");
+    expect(later.data).toMatchObject({ outcome: "refused", remote: { reason: "delivery_already_attempted" } });
+    expect(later.data.guidance).toMatch(/^This request typed nothing\./);
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("a retry after that machine typed nothing, in a later minute, goes once, with the envelope it carries now", async () => {
+    const T0 = pinMinute();
+    const f = fixture(); const { send } = relayTo(f);
+    const proof = f.db.prepare("SELECT * FROM seat_identity_verdicts WHERE node_id=?").all(f.node.id) as Record<string, unknown>[];
+    f.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id=?").run(f.node.id);
+    const first = await send("studio-6");
+    expect(first.data).toMatchObject({ outcome: "refused", remote: { reason: "expected_identity_unavailable", sent: false, inputPhase: "not_reached" } });
+    expect(row(f, "studio-6").delivery_state).toBe("failed");
+    for (const saved of proof) {
+      const columns = Object.keys(saved);
+      f.db.prepare(`INSERT INTO seat_identity_verdicts (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`).run(...columns.map(c => saved[c]));
+    }
+    vi.setSystemTime(new Date(T0.getTime() + 61_000));
+    const retry = await send("studio-6");
+    expect(retry.status, JSON.stringify(retry.data)).toBe(200);
+    expect(pastes(f)).toBe(1);
+    const sent = row(f, "studio-6");
+    expect(sent.delivery_state).toBe("delivered");
+    expect(sent.body).toContain(`Sent: ${retry.data.sentLine.slice("Sent: ".length)}`);
+    expect(retry.data.sentLine).not.toBe(first.data.sentLine);
+    // And a repeat now is answered, not typed.
+    expect((await send("studio-6")).data).toMatchObject({ remote: { reason: "delivery_already_attempted" } });
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("a relayed send held for the person's draft, retried in a later minute once the draft is gone and the hold released, goes once", async () => {
+    const T0 = pinMinute();
+    const f = fixture("claude-code", true); const { send } = relayTo(f);
+    await f.guard!.set(f.node.id, { mode: "draft-aware" }, "test", "protect the person's draft");
+    f.setComposer("Unsent person draft");
+    const first = await send("studio-8");
+    expect(first.data, JSON.stringify(first.data)).toMatchObject({ outcome: "retained" });
+    expect(pastes(f)).toBe(0);
+    const held = f.db.prepare("SELECT delivery_state, guard_delivery FROM outbox_entries WHERE outbox_id = ?").get("studio-8") as { delivery_state: string; guard_delivery: string };
+    expect(held.delivery_state).toBe("retained");
+    // The draft-aware receipt keeps the message's digest from the first bind.
+    expect(JSON.parse(held.guard_delivery).inputDigest ?? "").toMatch(/^[0-9a-f]{64}$/);
+    // The draft is gone and the hold released. (This fixture can't confirm Enter after pasting a multi-line envelope in draft-aware mode.)
+    f.setComposer("");
+    await f.guard!.set(f.node.id, false, "test", "release");
+    vi.setSystemTime(new Date(T0.getTime() + 61_000));
+    const retry = await send("studio-8");
+    expect(retry.status, JSON.stringify(retry.data)).toBe(200);
+    expect(retry.data.ok).toBe(true);
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("a different message under the same delivery id is still a conflict, in any minute", async () => {
+    const T0 = pinMinute();
+    const f = fixture(); const { send } = relayTo(f);
+    expect((await send("studio-7", "Which audience?")).status).toBe(200);
+    vi.setSystemTime(new Date(T0.getTime() + 61_000));
+    const other = await send("studio-7", "Which deadline?");
+    expect(other.data).toMatchObject({ outcome: "refused", remote: { reason: "delivery_identity_conflict" } });
+    expect(other.data.guidance).toMatch(/different message/);
+    expect(pastes(f)).toBe(1);
+  });
+
+  it("an older machine with no checked send types nothing, and the sender is told", async () => {
+    const f = fixture();
+    const older = new Hono();
+    let plainSends = 0;
+    older.post("/api/transport/send", (c) => { plainSends++; return c.json({ ok: true, sent: true }); });
+    older.all("/api/*", (c) => c.json({ error: "not_found", path: c.req.path }, 404));
+    const { send, paths } = relayTo(f, { target: older });
+    const out = await send("studio-5");
+    expect(out).toMatchObject({ status: 409, data: { ok: false, outcome: "unsupported", sent: false, reason: "remote_checked_send_unsupported" } });
+    expect(paths).toEqual(["/api/transport/send-expected"]);
+    expect(plainSends).toBe(0);
+    expect(pastes(f)).toBe(0);
   });
 });

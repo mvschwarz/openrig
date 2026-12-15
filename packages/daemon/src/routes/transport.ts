@@ -186,18 +186,20 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const switchHeld = runtimeSwitchCustodyRefusal(db, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
     if (switchHeld) return c.json(switchHeld.body, switchHeld.status);
 
-    // Talk: a seat on another registered machine. That machine's own route delivers it, so its guards and outcomes decide;
-    // the local-only modes (an expected-identity send, an Enter-only retry, a delivery id) aren't carried there.
+    // Talk: a seat on another registered machine. That machine's own route delivers it, so its guards and outcomes decide.
+    // A delivery id and an expected conversation go with it, and that machine's outbox and identity check answer them, as
+    // they answer a local checked send. The Enter-only retry and an activity condition stay this machine's own.
     const host = remoteHost(body.host);
     if (host) {
-      if (expectedIdentity || body.submitOnly || body.deliveryId !== undefined) {
+      if (body.submitOnly || activity) {
         return c.json({ ok: false, host, reason: "remote_send_unsupported_option",
-          error: "A send to another machine's seat takes a plain message: expectedIdentity, submitOnly and deliveryId apply to this machine's seats only. No text was sent." }, 400);
+          error: "A send to another machine's seat can't take submitOnly or an activity condition: they apply to this machine's seats only. No text was sent." }, 400);
       }
       const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
         senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
-        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true }, talkDeps(c));
+        typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true, readsBack: body.readsBack === true,
+        deliveryId: body.deliveryId, expectedIdentity }, talkDeps(c));
       return c.json(reply.body, reply.status);
     }
 

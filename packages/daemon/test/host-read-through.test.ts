@@ -111,6 +111,8 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/qitem-123", // ...and one of its rows
       "/api/rigs/factory-fleet/nodes/orch-lead/native-sessions", // a paired seat's earlier conversations
       "/api/sessions/orch-lead@factory-fleet/generation-record-session", // ...and one earlier session's record
+      "/api/sessions/lead-a@factory-fleet/generation-record", // its current conversation, named
+      "/api/sessions/lead-a@factory-fleet/generation-record-expected", // ...and read while it's still the seat's
     ];
     for (const p of positives) expect(isReadThroughPath(p), p).toBe(true);
   });
@@ -178,6 +180,8 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
       "/api/rigs/:rigId/nodes/:logicalId/native-sessions", // a paired seat's earlier conversations
       "/api/sessions/:sessionName/generation-record-session", // one earlier session's raw record (terminal-class)
+      "/api/sessions/:sessionName/generation-record", // its current conversation, named (terminal-class)
+      "/api/sessions/:sessionName/generation-record-expected", // ...read while it's still the seat's (terminal-class)
       "/api/files/roots", // a paired machine's shared folders, read only
       "/api/files/list",
       "/api/files/read",
@@ -285,6 +289,46 @@ describe("hostReadThrough — a paired seat's earlier conversations", () => {
         fetchResponse: () => new Response(JSON.stringify(refusal), { status: 401, headers: { "Content-Type": "application/json" } }) });
       const res = await app.request(`${record}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
       expect(res.status).toBe(401);
+      expect(await res.json()).toEqual(refusal);
+    }));
+});
+
+// A paired seat's current conversation, read as its own machine's Conversation reads it: the plain record names the bound
+// conversation, and the expected-identity record is checked by the seat's own machine. Both are terminal-class.
+describe("hostReadThrough — a paired seat's current conversation", () => {
+  const named = "/api/sessions/lead-a@factory-fleet/generation-record";
+  const expected = "/api/sessions/lead-a@factory-fleet/generation-record-expected?expectedNodeId=n1&expectedRuntime=claude-code&expectedNativeId=s1&sinceBytes=10";
+
+  it("refuses both reads without the local terminal credential, before any dial", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      for (const path of [`${named}?host=vps-a`, `${expected}&host=vps-a`]) {
+        expect((await app.request(path)).status, path).toBe(401);
+        expect((await app.request(path, { headers: { Authorization: "Bearer operator-secret" } })).status, path).toBe(401);
+      }
+      expect(fetchCalls).toHaveLength(0);
+    }));
+
+  it("forwards both with the terminal credential: the expected identity and byte offset reach the seat's machine unchanged", () =>
+    withBearerEnv(async () => {
+      const { app, fetchCalls } = makeApp({ terminalToken: "terminal-secret" });
+      const auth = { headers: { Authorization: "Bearer terminal-secret" } };
+      expect((await app.request(`${named}?host=vps-a`, auth)).status).toBe(200);
+      expect((await app.request(`${expected}&host=vps-a`, auth)).status).toBe(200);
+      expect(fetchCalls).toEqual([
+        { url: "http://vps-a:7433/api/sessions/lead-a@factory-fleet/generation-record", method: "GET", authorization: "Bearer test-token" },
+        { url: "http://vps-a:7433/api/sessions/lead-a@factory-fleet/generation-record-expected?expectedNodeId=n1&expectedRuntime=claude-code&expectedNativeId=s1&sinceBytes=10",
+          method: "GET", authorization: "Bearer test-token" },
+      ]);
+    }));
+
+  it("the seat's machine checks the identity: its refusal of another conversation comes back as it answered", () =>
+    withBearerEnv(async () => {
+      const refusal = { error: "expected_identity_mismatch", message: "The opened record does not identify the selected native conversation." };
+      const { app } = makeApp({ terminalToken: "terminal-secret",
+        fetchResponse: () => new Response(JSON.stringify(refusal), { status: 409, headers: { "Content-Type": "application/json" } }) });
+      const res = await app.request(`${expected}&host=vps-a`, { headers: { Authorization: "Bearer terminal-secret" } });
+      expect(res.status).toBe(409);
       expect(await res.json()).toEqual(refusal);
     }));
 });

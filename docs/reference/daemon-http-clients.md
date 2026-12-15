@@ -657,7 +657,13 @@ Detail reads remain separate; clients need not fetch every body just to label co
       before sending again;
     - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
   - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
-    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+    machine `submitOnly` and `expectedActivity` (400).
+  - **A checked send** (`expectedIdentity`, with a `deliveryId`) goes to that machine's `/api/transport/send-expected`,
+    which checks the conversation and gives the id one effect as it does for its own seats. A machine without that route
+    answers 404, nothing is sent, and the outcome is `unsupported`. `identityContract`, `checkedIdentity` and `outboxIds`
+    come back at the top level. A refused repeat (`refused`, with that machine's `reason` under `remote`) carries
+    `guidance`; its `sent:false` and `inputPhase` describe this request, not the earlier send under the id, so branch on
+    `reason` and never make a fresh id from them. A `deliveryId` without `expectedIdentity` is forwarded but not claimed.
   - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
     machine.
   - Without `host`, or with one naming this machine, both routes work as before.

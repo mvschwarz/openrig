@@ -2213,6 +2213,11 @@ export interface SendOpts {
    *  Never accepted from the public transport route. */
   activityDeliveryClaims?: ReadonlyMap<string, "retained" | "other">;
   deliveryStateAtAdmission?: ReadonlyMap<string, "pending" | "retained" | "sending">;
+  /** Internal: the message a caller's delivery ID names, without the envelope a relayed send wraps it in (its `exactText`).
+   *  A retry's re-stamped envelope is then the same input; changed text, sender, recipient or conversation still conflicts. */
+  identityText?: string;
+  /** Internal: this send's caller delivery ID is claimed, so a repeat under it is answered and never typed again. */
+  deliveryClaimed?: boolean;
   /** Internal: a message the seat's hook bridge couldn't deliver, typed under its own outbox id (sent as its committed
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
@@ -3055,7 +3060,8 @@ export class SessionTransport {
     // segment must never edit a line of the exact text.
     if (opts?.exactText !== undefined && !opts.dangerouslyInteract) {
       const { exactText, ...rest } = opts;
-      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName))) return this.send(sessionName, text, rest);
+      // An agent seat gets the envelope; the message inside it is what a caller's delivery ID names.
+      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName))) return this.send(sessionName, text, { ...rest, identityText: exactText });
       return { ...(await this.send(sessionName, exactText, { ...rest, stampISO: undefined, typedExactly: true })), envelopeOmitted: true };
     }
     const observe = () => { try { return this.compactionObserver?.(sessionName) ?? null; } catch { return null; } };
@@ -3182,6 +3188,10 @@ export class SessionTransport {
       const attempts = this.activeDeliveryAttempts.get(id)?.inputAttempts;
       return !!attempts?.size && (opts?.deliverNowOrNotAtAll || [...attempts.values()].some(optedIn => optedIn));
     };
+    // A caller's delivery id names one input: once it may have been written, a repeat under that id is answered and never
+    // typed again, as an activity-bound wake's is. A native request's repeat is answered by its own receipt instead. The
+    // claim is this attempt's, as an activity claim is (activityDeliveryClaims).
+    let claimed = false;
     const finishInput = (id: string, state: "delivered" | "indeterminate" | "failed", result: SendResult) => {
       // Only settle a shared receipt when every attempt was unwritten and recorded.
       if (overlappingIdsAtAdmission.has(id) && !(opts?.deliverNowOrNotAtAll && state === "failed"
@@ -3194,7 +3204,7 @@ export class SessionTransport {
       if (state === "failed" && this.hasOtherActiveDeliveryAttempt(id)) return;
       if (state === "failed" && opts?.deliverNowOrNotAtAll && activityDeliveryClaims.get(id) === "retained"
         && confirmedUnwrittenRetry(result, inputWritten)) outbox.retainUnwritten(id);
-      else if (activity !== undefined) outbox.finalizeDelivery(id, state);
+      else if (activity !== undefined || claimed) outbox.finalizeDelivery(id, state);
       else if (state === "delivered") outbox.markDelivered(id);
       else if (state === "indeterminate") outbox.markIndeterminate(id);
       else outbox.markFailed(id);
@@ -3261,11 +3271,18 @@ export class SessionTransport {
           outbox.bindExpectedIdentity(prior ? { ...prior, outboxId: id, tags: prior.tags ?? undefined, auditPointer: prior.auditPointer ?? undefined } : {
             outboxId: id, senderSession: opts?.actorSession ?? "unknown", destinationSession: sessionName, body: text,
             identityProvenance: opts?.identityProvenance, identityPrincipal: opts?.identityPrincipal,
+            ...(opts?.identityText !== undefined ? { identityText: opts.identityText } : {}),
           }, expected!, activity ?? undefined);
           if (activity !== undefined && !opts?.committedOutboxIds) {
             if (!outbox.claimExpectedActivityDelivery(id))
               throw new DeliveryGuardError("delivery_already_attempted", "This activity-bound input may already have been written. Inspect its receipt and the seat before taking further action.");
             activityDeliveryClaims.set(id, existed?.deliveryState === "retained" ? "retained" : "other");
+          }
+          if (activity === undefined && opts?.deliveryId !== undefined && !opts?.committedOutboxIds && !outbox.runnerPrimary(id)) {
+            if (!outbox.claimExpectedActivityDelivery(id))
+              throw new DeliveryGuardError("delivery_already_attempted", "This request typed nothing. An earlier send under this delivery ID may already have been typed, or may still be in progress: check its own result, the seat's conversation and its input line. Don't send it again under a new delivery ID because it isn't in the conversation yet; a new ID is a separate, second input, not a retry.");
+            activityDeliveryClaims.set(id, existed?.deliveryState === "retained" ? "retained" : "other");
+            claimed = true;
           }
           if (!existed) {
             createdIds.add(id);
@@ -3296,6 +3313,7 @@ export class SessionTransport {
         if (activityCondition !== "unchecked") activityCondition = check;
       };
       const inputOpts: SendOpts = { ...opts, expectedIdentity: expected, expectedActivity: activity, checkExpectedActivity,
+        ...(claimed ? { deliveryClaimed: true } : {}),
         ...(opts?.committedOutboxIds ? {} : { deliveryId: ids[0] }) };
       if (opts?.deliverNowOrNotAtAll) {
         inputOpts.activityDeliveryClaims = activityDeliveryClaims;
@@ -3313,7 +3331,7 @@ export class SessionTransport {
         for (const id of ids) this.activeDeliveryAttempts.get(id)!.mayHaveWritten = true;
       // A native-channel admission is asynchronous. There is no last tmux input check on that route.
       if (activity !== undefined && result.runnerReceipt) activityCondition = "unchecked";
-      if (result.outcome !== "retained" && result.outcome !== "bridged" && !(activity !== undefined && result.runnerReceipt)) {
+      if (result.outcome !== "retained" && result.outcome !== "bridged" && !((activity !== undefined || claimed) && result.runnerReceipt)) {
         try {
           for (const id of ids) {
             if (result.ok) {
@@ -3323,7 +3341,13 @@ export class SessionTransport {
           }
         } catch {
           for (const id of ids) this.activeDeliveryAttempts.get(id)!.settlementLost = true;
-          result.warning = [result.warning, "Conditional input receipt could not be finalized; inspect before retrying."].filter(Boolean).join(" ");
+          // The receipt keeps its claim, so this delivery ID types nothing more. Say what the result itself established.
+          const finalizeWarning = result.ok
+            ? "The input was sent, but its receipt could not be finalized; a repeat under this delivery ID won't type it again."
+            : result.inputPhase === "not_reached" && result.sent === false
+              ? "Nothing was typed, but the receipt could not be updated, so this delivery ID stays refused. Send the message again under a new delivery ID."
+              : "The input may have been written, and its receipt could not be finalized. Read the seat's conversation before sending anything again.";
+          result.warning = [result.warning, finalizeWarning].filter(Boolean).join(" ");
         }
       }
       return withActivity(forgetUnwritten({ ...result, identityContract: 1, outboxIds: result.outboxIds ?? ids }));
@@ -3344,7 +3368,9 @@ export class SessionTransport {
         } catch { this.activeDeliveryAttempts.get(id)!.settlementLost = true; receiptUnconfirmed = true; }
       }
       return withActivity(forgetUnwritten({ ...result,
-        ...(receiptUnconfirmed ? { warning: "Conditional input receipt could not be finalized; inspect before retrying." } : {}) }));
+        ...(receiptUnconfirmed ? { warning: written || attempted
+          ? "The input may have been written, and its receipt could not be finalized. Read the seat's conversation before sending anything again."
+          : "Nothing was typed, but the receipt could not be updated, so this delivery ID stays refused. Send the message again under a new delivery ID." } : {}) }));
     } finally {
       if (admitted) for (const id of ids) {
         const active = this.activeDeliveryAttempts.get(id)!;
