@@ -4,7 +4,7 @@ import { physicalSessionName } from "./session-registry.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
 import os from "node:os";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
 import { declaredRuntimeHomes } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
@@ -631,46 +631,60 @@ export class ContextUsageStore {
     return [...new Set([...daemon, ...seats])];
   }
 
+  /** The newest token_count with a context measurement in the rollout's last CODEX_TOKEN_TAIL_BYTES. The context
+   *  monitor reads it for every Codex seat on every poll, synchronously, and it is nearly always among the last lines:
+   *  the read starts with a short tail and widens it fourfold until it finds one or covers the whole tail, so a seat
+   *  costs a short read instead of decoding megabytes. Each window's answer is the whole tail's: every line after the
+   *  one found lies inside the window, and a narrower window's first line, which may be cut, is never used. */
   private readLatestCodexTokenCount(rolloutPath: string): CodexTokenCountEvent | null {
-    let content: string;
+    // Any failure to open, read or close the rollout is no reading (null), as it was when the tail was read in one call:
+    // the close is inside this catch, so a close that fails after a good read still gives null.
     try {
-      content = this.readTail(rolloutPath, 4_000_000);
+      const fd = openSync(rolloutPath, "r");
+      try {
+        const size = fstatSync(fd).size;
+        for (let window = Math.min(CODEX_TOKEN_FIRST_WINDOW_BYTES, CODEX_TOKEN_TAIL_BYTES); ; window = Math.min(CODEX_TOKEN_TAIL_BYTES, window * 4)) {
+          const start = Math.max(0, size - window);
+          const buffer = Buffer.alloc(size - start);
+          readSync(fd, buffer, 0, buffer.length, start);
+          const whole = start === 0 || window >= CODEX_TOKEN_TAIL_BYTES;
+          const lines = buffer.toString("utf-8").trimEnd().split("\n");
+          // The whole tail keeps its first line, as this read always did.
+          if (!whole) lines.shift();
+          const found = latestCodexTokenCount(lines);
+          if (found || whole) return found;
+        }
+      } finally {
+        closeSync(fd);
+      }
     } catch {
       return null;
     }
-
-    const lines = content.trimEnd().split("\n").reverse();
-    for (const line of lines) {
-      if (!line.includes("\"token_count\"")) continue;
-      try {
-        const parsed = JSON.parse(line) as CodexTokenCountEvent;
-        if (parsed.payload?.type === "token_count") {
-          // Native Codex also writes quota-only updates under token_count.
-          // They carry no context measurement and must not replace its timestamp.
-          if (parsed.payload.info == null && parsed.payload.rate_limits != null) continue;
-          return parsed;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    return null;
   }
+}
 
-  private readTail(filePath: string, maxBytes: number): string {
-    const stat = statSync(filePath);
-    const start = Math.max(0, stat.size - maxBytes);
-    const length = stat.size - start;
-    const fd = openSync(filePath, "r");
+/** The tail a Codex token read covers, and the first, short window it tries. */
+const CODEX_TOKEN_TAIL_BYTES = 4_000_000;
+const CODEX_TOKEN_FIRST_WINDOW_BYTES = 64 * 1024;
+
+/** The newest token_count line, of these rollout lines in file order, that carries a context measurement. */
+function latestCodexTokenCount(lines: string[]): CodexTokenCountEvent | null {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!;
+    if (!line.includes("\"token_count\"")) continue;
     try {
-      const buffer = Buffer.alloc(length);
-      readSync(fd, buffer, 0, length, start);
-      return buffer.toString("utf-8");
-    } finally {
-      closeSync(fd);
+      const parsed = JSON.parse(line) as CodexTokenCountEvent;
+      if (parsed.payload?.type === "token_count") {
+        // Native Codex also writes quota-only updates under token_count.
+        // They carry no context measurement and must not replace its timestamp.
+        if (parsed.payload.info == null && parsed.payload.rate_limits != null) continue;
+        return parsed;
+      }
+    } catch {
+      continue;
     }
   }
+  return null;
 }
 
 function clampPercentage(value: number): number {
