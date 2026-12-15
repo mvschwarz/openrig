@@ -415,6 +415,51 @@ profiles:
     expect(resume).toHaveBeenCalledTimes(expectedPolicy === "resume_if_possible" ? 1 : 0);
   });
 
+  // What the agent is for (agent_summary) follows the spec the switch resolves again: set or cleared with its name, version and hash
+  // when the switch commits, untouched when it doesn't.
+  const summarySeat = (summary: string | undefined, stored: string | null) => {
+    const project = path.join(home, "project"), agentDir = path.join(home, "agents", "impl");
+    fs.mkdirSync(project, { recursive: true }); fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "agent.yaml"), `name: impl
+version: "1.0.0"
+${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
+  default:
+    uses:
+      skills: []
+`);
+    db.prepare("UPDATE nodes SET cwd = ?, agent_ref = ?, profile = 'default', resolved_spec_name = 'impl', resolved_spec_hash = 'old-hash', agent_summary = ?, label = 'Chief of staff' WHERE id = ?")
+      .run(project, `path:${agentDir}`, stored, nodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'codex')").run(nodeId);
+  };
+  const summaryRow = () => db.prepare("SELECT agent_summary AS summary, resolved_spec_hash AS hash, label FROM nodes WHERE id = ?").get(nodeId) as { summary: string | null; hash: string | null; label: string | null };
+
+  it.each([
+    { name: "a runtime switch replaces the seat's summary", runtime: "claude-code", account: false, spec: "New purpose", stored: "Old purpose", expected: "New purpose" },
+    { name: "a same-runtime account move replaces it", runtime: "codex", account: true, spec: "New purpose", stored: "Old purpose", expected: "New purpose" },
+    { name: "a spec that no longer has a summary clears it", runtime: "claude-code", account: false, spec: undefined, stored: "Old purpose", expected: null },
+    { name: "a seat with none gets the spec's", runtime: "claude-code", account: false, spec: "New purpose", stored: null, expected: "New purpose" },
+  ] as const)("$name, beside the spec's new hash", async ({ runtime, account, spec, stored, expected }) => {
+    summarySeat(spec, stored);
+    const accountHome = account ? path.join(home, "api-account") : undefined;
+    if (accountHome) fs.mkdirSync(accountHome);
+    const svc = service(); successorConfirms(svc);
+    const switched = await svc.setRuntime({ seatRef: SEAT, runtime, reason: "Move the seat", ...(accountHome ? { accountHome } : {}) });
+    expect(switched, JSON.stringify(switched)).toMatchObject({ ok: true, changed: true });
+    const row = summaryRow();
+    expect(row.summary).toBe(expected);
+    expect(row.hash).not.toBe("old-hash");
+    // The member's readable name isn't the spec's: the switch keeps it.
+    expect(row.label).toBe("Chief of staff");
+  });
+
+  it("a switch that doesn't commit leaves the seat's summary and the spec's hash as they were", async () => {
+    summarySeat("New purpose", "Old purpose");
+    const accountHome = path.join(home, "api-account"); fs.mkdirSync(accountHome);
+    const result = await service().setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Use API budget", accountHome, confirmTimeoutMs: 1000 });
+    expect(result).toMatchObject({ ok: false, committed: false });
+    expect(summaryRow()).toEqual({ summary: "Old purpose", hash: "old-hash", label: "Chief of staff" });
+  });
+
   it.each(["pi", "codex", "claude-code"])("switches %s to Pi only after confirmation and selects durable isolated state", async from => {
     db.prepare("UPDATE nodes SET runtime = ?, model = 'mistral/devstral', effort_choice = 'max', codex_config_profile = NULL WHERE id = ?").run(from, nodeId);
     const base = path.join(home, "state", "pi");

@@ -181,8 +181,14 @@ with a Unicode `TEMP` and a synthetic key file. The Windows PowerShell 5.1 cases
 require a non-ANSI path with a usable short name. The API-key launch also runs in
 PowerShell 7 without that requirement. Local runs skip this case if `pwsh.exe`
 is absent from PATH.
+The community Pi RPC step runs a fixture runner through Windows PowerShell and checks
+how the runner resolves an explicit executable and an npm-installed command shim.
 The job needs no desktop, psmux download, running daemon or team. Add new Windows test
 files to both the job's file list and its path filter.
+
+The ACP step uses fixture agents to test cooperative cancellation through `rig acp cancel`
+and `rig exec cancel`, Windows connector discovery, and adapter lookup through a relative
+`PATH` entry when `rig exec run` changes the working directory.
 
 The UI suite is a CI matrix leg even though it is advisory locally. Check your PR's status to
 see whether a red UI leg is treated as blocking. Branch-protection settings are not in the

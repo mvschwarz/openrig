@@ -121,8 +121,13 @@ function ok(body: unknown): CrossHostResult {
   return { ok: true, failedStep: "none", stdout: `${JSON.stringify(body)}\n`, stderr: "", remoteExitCode: 0 };
 }
 
+/** This home's host id, as the start check finds it. */
+const HOME = "laptop-home";
+
 /** This host's daemon: one receipt per (sender's reported id, remote id), as acceptPulledItem keeps them. */
 class FakeLocal {
+  /** false: an older daemon, which reads no checked host id and so confirms none. */
+  confirmsHome = true;
   readonly receipts = new Map<string, { digest: string; localQitemId: string }>();
   readonly rows: Array<{ localQitemId: string; entry: string; remoteQitemId: string; senderHostId: unknown }> = [];
   readonly bodies: Array<Record<string, unknown>> = [];
@@ -130,6 +135,12 @@ class FakeLocal {
   readonly overrides = new Map<string, () => Promise<{ status: number; data: unknown }>>();
 
   async accept(body: Record<string, unknown>): Promise<{ status: number; data: unknown }> {
+    const res = await this.answer(body);
+    // As the daemon does: an accept it takes names the home the pull checked, and a daemon that reads that says so.
+    return res.status < 300 && this.confirmsHome && body.checkedHostId === HOME ? { ...res, data: { ...res.data as object, checkedHostMatched: true } } : res;
+  }
+
+  private async answer(body: Record<string, unknown>): Promise<{ status: number; data: unknown }> {
     this.bodies.push(body);
     const entry = body.entry as string;
     const item = body.item as { qitemId: string; digest: string };
@@ -211,7 +222,7 @@ function world(hosts: HostEntry[], senders: Record<string, FakeSender>, opts: { 
         return typeof selfOpt === "function" ? selfOpt() : selfOpt;
       },
       accept: (body) => local.accept(body),
-      isLocalDaemon: async () => true,
+      localDaemonHostId: async () => HOME,
       cursorStore: cursors,
     },
   };
@@ -937,13 +948,13 @@ describe("rig queue pull: listing items it can't use, and bounded waits", () => 
 
 describe("rig queue pull: only into this home's own daemon", () => {
   it.each([
-    ["answers as another instance", async () => false],
+    ["answers as another instance", async () => undefined],
     ["can't be checked", async () => { throw new Error("healthz unreachable"); }],
-  ])("a daemon that %s: an error before any listing, accept or acknowledgement", async (_label, isLocalDaemon) => {
+  ])("a daemon that %s: an error before any listing, accept or acknowledgement", async (_label, localDaemonHostId) => {
     const vmA = new FakeSender("host-a");
     vmA.stage("qitem-a1", "laptop-host");
     const w = world([sshEntry("vm-a")], { "vm-a": vmA });
-    w.deps.isLocalDaemon = isLocalDaemon;
+    w.deps.localDaemonHostId = localDaemonHostId;
     w.deps.daemonUrl = "http://127.0.0.1:7499";
 
     const r = await runQueuePull(w.deps);
@@ -954,6 +965,52 @@ describe("rig queue pull: only into this home's own daemon", () => {
     expect(w.local.bodies).toEqual([]);
     expect(w.selfIdCalls()).toBe(0);
     expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+  });
+});
+
+// #4345 item 14: each accept names the home the start check found, so another home's daemon at the address refuses it.
+describe("rig queue pull: each accept names the home the start check found", () => {
+  it("sends that home's id with every accept, on every page", async () => {
+    const vmA = new FakeSender("host-a");
+    for (let i = 1; i <= PULL_PAGE_LIMIT + 1; i += 1) vmA.stage(`qitem-a${i}`, "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(vmA.listCalls.length).toBeGreaterThan(1);
+    expect(w.local.bodies).toHaveLength(PULL_PAGE_LIMIT + 1);
+    expect(w.local.bodies.every((b) => b.checkedHostId === HOME)).toBe(true);
+    expect(report.ok).toBe(true);
+    expect(entryOf(report, "vm-a")).not.toHaveProperty("homeCheckFinding");
+    expect(formatQueuePullReport(report)).not.toContain("home check:");
+  });
+
+  it("delivers through an older daemon as before, and says the home could not be checked on each accept", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.confirmsHome = false;
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(true);
+    expect(entryOf(report, "vm-a")).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1, homeCheckFinding: expect.stringContaining("could not be checked on each accept") });
+    expect(entryOf(report, "vm-a")).not.toHaveProperty("error");
+    expect(vmA.awaiting()).toEqual([]);
+    expect(formatQueuePullReport(report)).toContain("  home check: this home's daemon accepted without confirming");
+  });
+
+  it("says so too when an older daemon answers that an item is already here", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.confirmsHome = false;
+    w.local.receipts.set("host-a\u0000qitem-a1", { digest: "sha256:qitem-a1", localQitemId: "qitem-local-earlier" });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(entryOf(report, "vm-a")).toMatchObject({ outcome: "pulled", accepted: 0, alreadyAccepted: 1, acked: 1,
+      homeCheckFinding: expect.stringContaining("could not be checked on each accept") });
   });
 });
 

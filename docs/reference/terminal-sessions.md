@@ -800,12 +800,24 @@ Success adds `identityContract:1` and `checkedIdentity`. Retained is not sent;
 If replacement is observed after paste, the result reports `inputPhase:"written"`
 and `sent:true`, with Enter refused. Inspect that input before deciding what to do.
 
+The optional boolean `deliverNowOrNotAtAll` defaults to false. Set it to true to deliver immediately or report
+not sent when a new admission would have to wait, without saving its message or expected-identity constraint
+for later delivery. Reusing an existing native ID can return its receipt or `delivery_already_attempted` for a stored
+activity condition; neither cancels or withdraws the original pending input. See the
+[daemon HTTP client exceptions](daemon-http-clients.md#conditional-terminal-input).
+Held seats, protected drafts, busy input leases, idle waits and queued native input still
+obey their input checks; this option never bypasses them. If input may already have happened before a later
+check refuses it, the result reports `inputPhase:"attempted"` or `"written"` and never retries that input.
+
 Malformed expectations return 400 (`invalid_expected_identity`). A different
 observed identity returns 409 (`expected_identity_mismatch`); a missing or
 unverified identity returns 409 (`expected_identity_unavailable`). Conflicting
 reuse of a delivery ID returns 409 (`delivery_identity_conflict`). No conditional
 operation falls back to the replacement. Use these dedicated paths when detecting
-support: older daemons return 404 instead of silently ignoring an unknown field.
+conditional endpoint support: older daemons return 404. This does not establish support for
+`deliverNowOrNotAtAll`: a daemon that already accepts the endpoint can ignore that field.
+Clients requiring now-or-not-at-all delivery must establish option support before sending, for example from a known
+build containing it. If support is unknown or absent, report that limitation and do not send the input.
 Ordinary reads and sends without an expectation or an ID bound by an earlier
 conditional send keep their existing behavior. Reusing a bound ID also carries
 its stored constraint when the caller omits the expectation.

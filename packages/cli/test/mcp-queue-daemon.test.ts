@@ -446,8 +446,10 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     const mine = await conversation("claude:conversation-1:4242");
     const other = await conversation("claude:conversation-2:4343");
     // The handoff, through the same server: with no seat, OpenRig issues this conversation an address under its key.
-    expect((await mine.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: "Add the feature" } })).isError).toBeFalsy();
-    const permissions = new RunnerPermissions({ db, queueRepo: new QueueRepository(db, new EventBus(db), { validateRig: () => true }), eventBus: new EventBus(db),
+    const workId = "qitem-conversation-work";
+    expect((await mine.callTool({ name: "rig_queue_create", arguments: { qitemId: workId, destination: "dev-build@team", body: "Add the feature" } })).isError).toBeFalsy();
+    const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const permissions = new RunnerPermissions({ db, queueRepo, eventBus: new EventBus(db),
       humanRegistry: () => ({ ok: true, entities: [] }) as never, ownerOf: () => null, currentGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null });
     const ask = async (turn: string) => {
       const submitted = await permissions.submit({ nodeId: node.id, sessionName: "dev-build@team", generation: sessions.currentOccupantTenure(node.id)!.generationUuid }, {
@@ -456,8 +458,13 @@ describe("MCP queue tools on the daemon's queue routes", () => {
         options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
       return submitted as { askId: string; askedOf: string };
     };
+    // An issued requester does not make pending work current for the ordinary seat receiving it.
+    expect(await ask("before-claim")).toMatchObject({ ok: true, state: "not_asked" });
+    const claimed = queueRepo.claim({ qitemId: workId, destinationSession: "dev-build@team" });
+    expect(claimed.state).toBe("in-progress");
     const first = await ask("invocation-1");
     expect(first.askedOf).toMatch(/^conversation-[0-9a-f]{12}@kernel$/);
+    expect(first.askedOf).toBe(claimed.returnRoute);
     const decided = await mine.callTool({ name: "rig_seat_decide_permission", arguments: { askId: first.askId, option: "allow", relay: true, personSaid: "yes" } });
     expect(decided.structuredContent).toMatchObject({ ok: true, state: "answered", optionId: "allow",
       native: { answeredAs: "relayed", by: first.askedOf, reported: "yes",

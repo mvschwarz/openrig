@@ -12,7 +12,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, type SendResult } from "../src/domain/session-transport.js";
-import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { makeWatchdogDeliver, watchdogQueueWriters } from "../src/domain/watchdog-delivery.js";
 import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
 import type { DeliveryOutcome, WatchdogDeliverySource } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
@@ -680,6 +680,77 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     later(3600);
     await f.scheduler.runTickNow();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(["row", "note", "parked note"] as const)("commits an artifact %s and receipt together before the writer returns, then moves without typing", async kind => {
+    const artifactPolicy = { name: "artifact-pool-ready", async evaluate(job: { target: { session: string } }) {
+      return { action: "send" as const, target: job.target, message: "artifact ready", conditionReceipt: "manifest:atomic" };
+    } };
+    const db = database(), queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const writers = watchdogQueueWriters(queue);
+    let snapshot: Buffer | undefined;
+    const send = vi.fn(async () => delivered);
+    const f = boot(db, send, false, [artifactPolicy], { isQueueOnlySeat: () => true, ...writers,
+      resolveParkedRows: ({ jobId, targetSession }: { jobId: string; targetSession: string }) => queue.parkedRowsOwnedBy(jobId, targetSession),
+      noteParkedRows: (input: Parameters<typeof writers.noteParkedRows>[0]) => {
+        const noted = writers.noteParkedRows(input);
+        if (noted.length) {
+          snapshot = db.serialize();
+          throw new Error("stop after committed parked note, before returning to receipt wrapper");
+        }
+        return noted;
+      },
+      createQueueRow: async (input: Parameters<typeof writers.createQueueRow>[0]) => {
+        await writers.createQueueRow(input);
+        snapshot = db.serialize();
+        throw new Error("stop after committed row, before returning to receipt wrapper");
+      },
+      noteQueuedRow: (input: Parameters<typeof writers.noteQueuedRow>[0]) => {
+        const noted = writers.noteQueuedRow(input);
+        if (noted) {
+          snapshot = db.serialize();
+          throw new Error("stop after committed note, before returning to receipt wrapper");
+        }
+        return noted;
+      },
+    });
+    const job = f.jobs.register({ policy: "artifact-pool-ready", specYaml: `target: { session: ${seat} }\nmessage: artifact\n`,
+      targetSession: seat, intervalSeconds: 3600, registeredBySession: "owner@test" });
+    queue.attachWatchdogJobsRepository(f.jobs);
+    if (kind === "parked note") {
+      const row = await queue.create({ sourceSession: "owner@test", destinationSession: seat, body: "parked work", nudge: false });
+      queue.update({ qitemId: row.qitemId, actorSession: seat, state: "blocked", blockedOn: "external:artifact",
+        transitionNote: "continue when ready", wakeWatchdogId: job.jobId });
+    }
+    if (kind === "note") await queue.create({ qitemId: "qitem-prior-artifact", sourceSession: "watchdog@system",
+      destinationSession: seat, body: "earlier occurrence", tags: ["queue-only", `watchdog-job:${job.jobId}`], nudge: false });
+    later(3600); await f.scheduler.runTickNow();
+    expect(snapshot).toBeDefined();
+    const resumed = boot(database(snapshot), send, false, [artifactPolicy]);
+    const current = resumed.jobs.getByIdOrThrow(job.jobId);
+    expect(resumed.jobs.retargetForMove({ jobId: job.jobId, expectedTargetSession: seat,
+      expectedSpecHash: createHash("sha256").update(current.specYaml).digest("hex"), destinationSession: "typed@test" })).toBe(true);
+    later(1); await resumed.scheduler.runTickNow();
+    expect(send).not.toHaveBeenCalled();
+    expect(occurrence(resumed, job.jobId)).toMatchObject({ destinationSession: seat, deliveryState: "delivered" });
+    expect(resumed.history.listForJob(job.jobId)[0]?.skipReason).toBe("delivery_receipt_reconciled");
+  });
+
+  it("rolls back a new artifact queue row when its receipt cannot be written", async () => {
+    const db = database(), queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const outbox = new OutboxHandler(db), send = vi.fn(async () => delivered);
+    const deliver = makeWatchdogDeliver({ outbox, sessionTransport: { send }, isQueueOnlySeat: () => true,
+      ...watchdogQueueWriters(queue) });
+    vi.spyOn(outbox, "record").mockImplementationOnce(() => { throw new Error("receipt write failed"); });
+    await Promise.resolve(deliver({ targetSession: seat, message: "artifact ready" },
+      { policy: "artifact-pool-ready", jobId: "artifact-job", occurrenceId: "atomic-write" })).catch(() => {});
+    expect(db.prepare("SELECT count(*) AS count FROM queue_items").get()).toEqual({ count: 0 });
+    expect(outbox.listForSender("watchdog@system")).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+    const retried = await deliver({ targetSession: seat, message: "artifact ready" },
+      { policy: "artifact-pool-ready", jobId: "artifact-job", occurrenceId: "atomic-write" });
+    expect(retried.status).toBe("ok");
+    expect(db.prepare("SELECT count(*) AS count FROM queue_items").get()).toEqual({ count: 1 });
   });
 
   it("ends an artifact send intent with no result as indeterminate and never replays it", async () => {

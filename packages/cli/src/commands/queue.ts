@@ -1829,7 +1829,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--human-questions-file <path>", "#193: JSON array of 1-4 questions for a decision, each {id, question, options: [{id, label, recommended?}]} with 2-4 options; Slack shows them as buttons")
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: pointer to the durable artifact a human judges (e.g. a PROOF.md path). Required by the daemon when the item is human-routed; optional otherwise.")
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
-    .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. Without it, work a seat gives out takes the route of the routed work it holds (with work for several conversations, the route of its in-progress work when that's one conversation's; otherwise none), so the person still gets its questions. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
+    .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. For a goal's delegated work, copy that goal's recorded returnRoute with --return-route <address>, even after blocking the goal. Without it, ordinary seats inherit only when all in-progress tasks carry the same usable route; pending/blocked work alone, an unrouted active task or an own-address active route supplies none. Conversation callers keep their existing route behavior. This does not establish that a new task belongs to active work. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
     .option("--no-nudge", "Suppress the default destination nudge (cold-queue)")
     .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person, or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
@@ -2114,25 +2114,41 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             const route = created.returnRoute;
             // A route kept as member@rig@host names a conversation on another host than the work's (a daemon drops its own
             // host id from a route), and the work's host sends prompts only to a route on that same host.
+            const windows = process.platform === "win32";
+            const atRoute = (command: string) => withLocalEnv("OPENRIG_SESSION_NAME", route, command, process.platform, shellQuote);
+            const runAtRoute = (command: string) => atRoute(windows
+              ? `${command}; if ($LASTEXITCODE -ne 0) { throw "rig exited with code $LASTEXITCODE" }`
+              : command);
+            const checkRoute = runAtRoute(`rig queue list --owned --state ${windows ? "'pending,in-progress'" : "pending,in-progress"}`);
+            const routeForOtherCommands = windows
+              ? ". Use the same PowerShell wrapper for your other queue commands for this work."
+              : `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`;
             if (route.split("@").length === 3) {
               routeLines.push(`Return route: ${route} is recorded with this work. It names a conversation on another host, and the work's ` +
                 `host sends prompts only to a route on its own host: this work's questions and its seats' prompts follow their usual path` +
-                (created.returnRouteBasis === "issued-actor" ? `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : "."));
+                (created.returnRouteBasis === "issued-actor"
+                  ? (windows ? `. To run queue commands at this address, use this PowerShell wrapper: ${checkRoute}` : routeForOtherCommands)
+                  : "."));
             } else if (created.returnRouteBasis === "inherited") {
-              routeLines.push(`Return route: ${route}, carried from the routed work you hold. This work's questions and its seats' prompts ` +
-                `(not choice dialogs) go to that conversation as tasks.`);
+              routeLines.push(`Return route: ${route}, inherited from work addressed to you. When delegating a goal, copy its recorded route ` +
+                `with --return-route <address>, including after blocking it. Questions use that route; ask for results by handoff.`);
             } else {
               // Slice 15: the wording proven in place on real runs: check the address at each wake, first, and start the wait
               // where the app wakes on a background command's end, with the openrig plugin too. #3964 left the wait out where
               // the plugin's hooks run, to spare a second wake for the same task, but in Claude Code the hooks check only for
               // two hours after each turn, so a later task waited for the person. A second wake costs a turn.
+              const pending = "rig queue list --owned --state pending --json";
+              const wait = windows
+                ? atRoute(`while ($true) { try { $poll = ${pending} 2>$null; if ($LASTEXITCODE -eq 0 -and $poll -cmatch '"qitemId"') { break } } catch { }; Start-Sleep -Seconds 20 }`)
+                : `until ${atRoute(pending)} 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`;
               routeLines.push(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks. ` +
-                `At each wake, before anything else, check that address first: OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending,in-progress` +
-                (created.returnRouteBasis === "issued-actor" ? `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : ".") +
+                `At each wake, before anything else, check that address first: ${checkRoute}` +
+                (created.returnRouteBasis !== "issued-actor" ? "." : windows ? routeForOtherCommands
+                  : `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`) +
                 ` Where your app wakes you when a background command ends, start this wait in the background now, and again after ` +
                 `you handle each task (it ends on any pending task there, so claim each one it brings first; claiming isn't answering), ` +
                 `with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
-                `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
+                wait);
               // A conversation nothing wakes between turns: the person hears that limit plainly, once, and no promise of more.
               // Not on a seat's create: the daemon says when the creator isn't the person's conversation (an older one doesn't say).
               if (created.sourceIsConversation !== false) routeLines.push(`If this is the person's conversation, your app doesn't wake you when a background command ends (Codex ` +
@@ -2142,9 +2158,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
               // this address is one, so the advice names when it applies.
+              const answer = `rig queue update ${windows ? "'<id>'" : "<id>"} --state done --closure-reason no-follow-on --resolution '<their words>'`;
               routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
-                `with the same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): ` +
-                `rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`);
+                `with the same OPENRIG_SESSION_NAME ${windows ? "in the PowerShell wrapper" : "in front"} ` +
+                `(a seat's permission ask there is decided with rig seat decide-permission instead): ` +
+                (windows ? runAtRoute(answer) : answer));
             }
           }
           // An ask to a shared channel was accepted; nothing there will answer it (0.7.3).
@@ -3409,7 +3427,7 @@ Examples:
           crossHostRun: deps.crossHostRun ?? runCrossHostCommand,
           selfHostId: deps.selfHostId ?? (() => resolveOriginSelfHostId(deps.lifecycleDeps)),
           accept: (body) => client.post("/api/queue/pull/accept", body),
-          isLocalDaemon: () => client.isLocalInstance(),
+          localDaemonHostId: () => client.localInstanceId(),
           daemonUrl: client.baseUrl,
           cursorStore: deps.pullCursorStore ?? filePullCursorStore(),
         }, { hosts: opts.host });

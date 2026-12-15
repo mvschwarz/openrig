@@ -6,16 +6,17 @@ import { promisify } from "node:util";
 import { observeCodexPaneProcess } from "../domain/native-process-lineage.js";
 import { readPlatformEnv } from "../domain/platform-env.js";
 import { createPrivateTextFileAsync } from "../domain/private-text-file.js";
-import { bindNativeSessionName, isEncodedNativeSessionName, logicalNameFromNativeBinding, nativeSessionNameMayBeLegacy, NATIVE_LOGICAL_SESSION_OPTION } from "../domain/terminal/native-session-name.js";
+import { bindNativeSessionName, isEncodedNativeSessionName, logicalNameFromNativeBinding, nativeSessionNameMayBeLegacy, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "../domain/terminal/native-session-name.js";
 import { parentSessionEnvKeys } from "../domain/parent-session-env.js";
 import { windowsCmdBridgeInvocation, windowsPosixBridgeInvocation } from "../domain/windows-cmd-bridge.js";
 import { windowsPowerShell } from "../domain/windows-executables.js";
 import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
+import { isPsmuxSessionAbsence, isSilentPsmuxAbsence } from "./tmux-diagnostics.js";
 import { tmuxFormatLiteral, tmuxSessionNameFormat } from "./tmux-format.js";
 import { exactTarget } from "./tmux-server.js";
 import {
-  classifyWriteError, defaultTmuxFileOps, escapeTmuxCommandSeparator, isNoServerError, isSessionAbsenceError,
-  isTmuxTransportAbsentError, PANE_FORMAT, parseLines, parsePaneLine, shellQuote, TmuxAdapter, tmuxReportedError,
+  classifyWriteError, defaultTmuxFileOps, escapeTmuxCommandSeparator, isNoServerError,
+  isTmuxTransportAbsentError, PANE_FORMAT, parseLines, parsePaneLine, shellQuote, TmuxAdapter,
   type ArgvExecFn, type ExecFn, type SessionProbe, type StopPhase, type TmuxFileOps, type TmuxPane, type TmuxResult,
   type TmuxShellCommandOptions,
 } from "./tmux.js";
@@ -46,13 +47,6 @@ export function defaultPsmuxFileOps(): PsmuxFileOps {
 
 const SCOPED_TARGET = /^psmux:[A-Za-z0-9_-]+:[%$@]\d+$/;
 const CONSOLE_INPUT = () => pathJoin(import.meta.dirname, "../../assets/windows-console-input.ps1");
-
-/** An empty exit 1 is psmux has-session's answer for an absent session; spawn, permission and
- *  transport failures carry diagnostics or another code. */
-function isSilentAbsence(error: unknown): boolean {
-  const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown; signal?: unknown; killed?: boolean };
-  return failure.code === 1 && failure.stdout === "" && failure.stderr === "" && !failure.signal && !failure.killed;
-}
 
 /**
  * The native Windows multiplexer (psmux). It speaks tmux's commands, but runs one server per session, so
@@ -98,7 +92,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   private async nativeSessionExists(physical: string): Promise<boolean> {
     try { await this.nativeRaw(["tmux", "has-session", "-t", `=${physical}`]); return true; }
     catch (error) {
-      if (isSilentAbsence(error) || isSessionAbsenceError(tmuxReportedError(error))) return false;
+      if (isPsmuxSessionAbsence(error)) return false;
       throw error;
     }
   }
@@ -109,18 +103,10 @@ export class PsmuxAdapter extends TmuxAdapter {
   }
 
   private async nativeBoundName(logical: string): Promise<string> {
-    const binding = bindNativeSessionName(logical);
-    if (!binding.marker) return logical;
-    const present = await this.nativeSessionExists(binding.physical);
-    const marker = present ? (await this.nativeRaw(["tmux", "show-options", "-qv", "-t", `=${binding.physical}:`, NATIVE_LOGICAL_SESSION_OPTION])).trim() : undefined;
-    const legacy = await this.nativeLegacyName(logical);
-    if (logicalNameFromNativeBinding(binding.physical, marker) === logical) {
-      if (legacy) throw new Error("Ambiguous native logical session name; legacy and mapped sessions both exist");
-      return binding.physical;
-    }
-    if (legacy) return logical;
-    if (!present) throw new Error(`can't find session: ${logical}`);
-    throw new Error("Native session name has no matching logical identity marker");
+    return resolveNativeSessionName(logical, {
+      exists: name => this.nativeSessionExists(name),
+      marker: async name => (await this.nativeRaw(["tmux", "show-options", "-qv", "-t", `=${name}:`, NATIVE_LOGICAL_SESSION_OPTION])).trim(),
+    });
   }
 
   protected override async observedSessionName(physical: string): Promise<string> {
@@ -392,7 +378,7 @@ export class PsmuxAdapter extends TmuxAdapter {
   override async probeSession(name: string): Promise<SessionProbe> {
     try { return await super.probeSession(name); }
     catch (error) {
-      if (isSilentAbsence(error)) return { state: "absent" };
+      if (isSilentPsmuxAbsence(error)) return { state: "absent" };
       throw error;
     }
   }
@@ -427,7 +413,7 @@ export class PsmuxAdapter extends TmuxAdapter {
 
   /** ConPTY removes bracketed-paste delimiters on its pipe. Console input records preserve the delimiters
    *  and raw LF for the receiving editor, so a bracketed paste to anything but PowerShell goes that way. */
-  protected override async deliverNativeText(target: string, path: string, bracketed: boolean, beforeWrite: () => void,
+  protected override async deliverNativeText(target: string, path: string, bracketed: boolean, beforeWrite: () => void, onDispatch: () => void,
     policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
     if (!this.isNativeWindows) return null;
     const windowsCommand = await this.paneRuntime(target);
@@ -438,6 +424,7 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (!pid) throw new Error("Windows pane process unavailable; no payload submitted");
     if (policy) await policy.beforePaste();
     beforeWrite();
+    onDispatch();
     try {
       await execFileAsync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", CONSOLE_INPUT(),
         "-TargetPid", String(pid), "-PayloadFile", path, "-Mode", windowsCodex ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 });
@@ -469,7 +456,10 @@ export class PsmuxAdapter extends TmuxAdapter {
     }
     let created = false;
     try {
-      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n`, { mode: 0o600, flag: "wx" });
+      // A bridge runs in a separate PowerShell process. Its default exit code
+      // reflects script evaluation, so explicitly return the launch's child status.
+      const exit = paneShell === "cmd" || posix ? "if ($?) { exit $LASTEXITCODE }; exit 1\n" : "";
+      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n${exit}`, { mode: 0o600, flag: "wx" });
       created = true;
       const prompt = await this.launchPrompt(observedPane);
       const text = await this.guardedInput(target, (pane, check) => this.sendTextUnchecked(pane, invocation,

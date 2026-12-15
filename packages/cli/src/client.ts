@@ -392,9 +392,14 @@ export class DaemonClient {
 
   /** Isolated terminal tools require this home's durable identity, even on loopback. */
   async isLocalInstance(): Promise<boolean> {
-    if (this.remoteTarget) return false;
+    return await this.localInstanceId() !== undefined;
+  }
+
+  /** This home's host id, when the daemon this client reaches answers /healthz with it; else undefined. */
+  async localInstanceId(): Promise<string | undefined> {
+    if (this.remoteTarget) return undefined;
     const origin = (await import("./local-origin.js")).readLocalOrigin();
-    return !!origin && await this.matchesInstanceIdentity(origin);
+    return origin && await this.matchesInstanceIdentity(origin) ? origin : undefined;
   }
 
   private async matchesInstanceIdentity(origin: string): Promise<boolean> {

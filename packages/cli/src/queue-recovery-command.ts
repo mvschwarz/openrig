@@ -13,8 +13,14 @@ export function queueCommandWord(value: string, platform: NodeJS.Platform = proc
 }
 
 /** A command for the operator's local shell that sets one environment variable for this invocation only. */
-export function withLocalEnv(name: string, value: string, command: string, platform: NodeJS.Platform = process.platform): string {
-  if (platform !== "win32") return `${name}=${shellWord(value)} ${command}`;
+export function withLocalEnv(
+  name: string,
+  value: string,
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  quotePosix: (value: string) => string = shellWord,
+): string {
+  if (platform !== "win32") return `${name}=${quotePosix(value)} ${command}`;
   // Restore the caller's value even when the command fails.
   return `& { $openrigPrevious = [Environment]::GetEnvironmentVariable('${name}', 'Process'); try { $env:${name} = ${powershellQuote(value)}; ${command} } finally { [Environment]::SetEnvironmentVariable('${name}', $openrigPrevious, 'Process') } }`;
 }

@@ -190,39 +190,17 @@ export const OWED_HELD_SENDER_NOTICES_SQL = owedHeldSenderNoticesSql(`outbox_ent
 const OWED_HELD_SENDER_NOTICES_UNINDEXED_SQL = owedHeldSenderNoticesSql("outbox_entries");
 const WAKE_NOT_RETAINED = "failed:wake not retained: ";
 
-export const QUEUE_STATES = [
-  "pending",
-  "in-progress",
-  "done",
-  "blocked",
-  "failed",
-  "denied",
-  "canceled",
-  "handed-off",
-] as const;
-export type QueueState = (typeof QUEUE_STATES)[number];
+import { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, isHandoffKeptState, isBlockerLive,
+  type QueueState } from "@openrig/work-rules/queue-states";
+export { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, HANDOFF_KEPT_STATES, isHandoffKeptState, ACTIVE_QUEUE_STATES,
+  isBlockerLive, type QueueState } from "@openrig/work-rules/queue-states";
+import { blockerReleasesWaiters, closureFieldsRefusal, CORE_CLAIM_POLICY, decideBlocker, decideBlockerClosed, decideClaim,
+  decideCreate, reopenRefusal } from "@openrig/work-rules/queue-decisions";
+import { WORK_ITEM_COLUMNS, workItemOf, workItemOfRow, type WorkItemRow } from "./work-rules-item.js";
 
-/** OPR.0.4.6.FS-1 (W2 P1): the queue's terminal state set, named ONCE. The
- *  archiver (queue-retention.ts) AND the inline closure guards below all consume
- *  THIS predicate, so a future terminal-state addition can never silently
- *  diverge the archiver from the queue (arch D3-REFINEMENT P1; widen-never-sibling).
- *  `['done','handed-off']` is the full terminal set — workflow step closures exit
- *  `handoff -> state=handed-off`, the highest-volume terminal class. The `satisfies`
- *  clause is the compile guard: removing a state from QUEUE_STATES fails here. */
-export const TERMINAL_QUEUE_STATES = ["done", "handed-off"] as const satisfies readonly QueueState[];
 function appendClosingResolution(previous: string | null, outcome: string | undefined): string | null {
   if (typeof outcome !== "string" || !outcome.trim()) return previous;
   return previous ? `${previous}\n${outcome}` : outcome;
-}
-
-export function isTerminalState(state: string): boolean {
-  return (TERMINAL_QUEUE_STATES as readonly string[]).includes(state);
-}
-
-/** #4345: the states a cross-host handoff keeps when the source was set to one while the forward was out. */
-export const HANDOFF_KEPT_STATES = ["canceled", "failed", "denied"] as const satisfies readonly QueueState[];
-export function isHandoffKeptState(state: string): state is (typeof HANDOFF_KEPT_STATES)[number] {
-  return (HANDOFF_KEPT_STATES as readonly string[]).includes(state);
 }
 
 /** The notice the seat holding a source gets when a cross-host handoff delivered a successor and the source kept its state: only what the
@@ -235,15 +213,6 @@ function keptHandoffNoticeBody(qitemId: string, state: string, record: Pick<Kept
  *  returned, whether a redirect of the source had come after the forward began (`late`), and the receiver's identity (see `KeptHandoffFields`).
  *  The fields are separate, so a destination shaped like a queue id is never read as a successor. */
 export interface KeptHandoffRecord { transitionId: number; toSession: string; hostId: string; successorId: string; late: boolean; receiver: string }
-
-/** 0.5.1-53 — the ACTIVE (still-progressing) states. A blocker is "live" iff active; any other
- *  state (done/handed-off/canceled/denied/failed) means the block will never lift. This is DISTINCT
- *  from the archiver's TERMINAL_QUEUE_STATES (done/handed-off) — a narrower concept — so it is named
- *  separately and derived from QUEUE_STATES (the `satisfies` guard fails if a state is removed). */
-export const ACTIVE_QUEUE_STATES = ["pending", "in-progress", "blocked"] as const satisfies readonly QueueState[];
-export function isBlockerLive(state: string): boolean {
-  return (ACTIVE_QUEUE_STATES as readonly string[]).includes(state);
-}
 
 /** #96 — a Slack reply routes to the item that owns the thread root, so a later update may
  *  share that thread only while no reply there could answer a human decision. Deliberately
@@ -4233,53 +4202,36 @@ export class QueueRepository {
       if (input.qitemId && (isQitemPrimaryKeyConflict(err) || scrubbedReadback)) {
         const existing = this.getById(input.qitemId);
         if (existing && (!scrubbedReadback || existing.contentErasedAt)) {
-          if (
-            existing.destinationSession === input.destinationSession &&
-            existing.sourceSession === input.sourceSession
-          ) {
+          // The shared rule for a create that repeats an id: the same source and destination get the stored row (with a
+          // warning when the body differs), and any other party is refused. Decided at the actual key conflict, rather
+          // than by comparing a fresh create's post-nudge readback.
+          const repeat = decideCreate({ id: input.qitemId, body: input.body, existing: workItemOf(existing), retired: false,
+            sameRequest: (stored) => stored.destination === input.destinationSession && stored.source === input.sourceSession });
+          if (repeat.kind === "refused" && repeat.refusal) {
+            throw new QueueRepositoryError(repeat.refusal.code, repeat.refusal.message, {
+              qitemId: input.qitemId,
+              existingDestination: existing.destinationSession,
+              existingSource: existing.sourceSession,
+            });
+          }
+          if (repeat.kind === "existing") {
             const late = this.lateAnswerRecord("question_id", existing.qitemId);
             if (input.lateAnswerRecipient !== undefined && (late?.principal !== input.identityPrincipal
               || late?.recipient !== input.lateAnswerRecipient)) {
               throw new QueueRepositoryError("late_answer_refused", "An existing question keeps its original follow-up choice and recipient.");
             }
-            // Keep retry compatibility, but never imply that an absorbed,
-            // different body was saved. Decide at the actual PK conflict,
-            // rather than comparing a fresh create's post-nudge readback.
             onCreateOutcome?.(false);
-            if (existing.body !== input.body) {
-              return {
-                ...existing,
-                createWarning: {
-                  code: "qitem_body_not_saved",
-                  message: `qitem ${input.qitemId} already exists with a different body. The supplied body was not saved; the existing row is returned unchanged. No new work or delivery was created.`,
+            return {
+              ...existing,
+              ...(repeat.warning ? { createWarning: { code: "qitem_body_not_saved" as const, message: repeat.warning.message } } : {}),
+              ...(input.blockedOn != null || input.wakeAfterSeconds != null ? {
+                parkWarning: {
+                  code: "qitem_park_not_confirmed" as const,
+                  message: `qitem ${input.qitemId} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
                 },
-                ...(input.blockedOn != null || input.wakeAfterSeconds != null ? {
-                  parkWarning: {
-                    code: "qitem_park_not_confirmed",
-                    message: `qitem ${input.qitemId} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
-                  },
-                } : {}),
-              };
-            }
-            return input.blockedOn != null || input.wakeAfterSeconds != null
-              ? {
-                  ...existing,
-                  parkWarning: {
-                    code: "qitem_park_not_confirmed",
-                    message: `qitem ${input.qitemId} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
-                  },
-                }
-              : existing;
+              } : {}),
+            };
           }
-          throw new QueueRepositoryError(
-            "qitem_id_reuse",
-            `qitem ${input.qitemId} already exists with a different destination/source — id reuse is a caller bug, not an idempotent retry`,
-            {
-              qitemId: input.qitemId,
-              existingDestination: existing.destinationSession,
-              existingSource: existing.sourceSession,
-            },
-          );
         }
       }
       throw err;
@@ -5632,13 +5584,17 @@ export class QueueRepository {
         `qitem ${input.qitemId} not found`
       );
     }
-    if (!this.resolveSessionAddresses(input.destinationSession).includes(qitem.destinationSession)) {
+    // The shared claim rule with the daemon's policy: only the destination claims, from pending or a park. The write
+    // below follows this read with nothing in between, so it needs no state guard of its own.
+    const admission = decideClaim(workItemOf(qitem), input.destinationSession, { ...CORE_CLAIM_POLICY,
+      isDestination: (item, claimant) => this.resolveSessionAddresses(claimant).includes(item.destination) });
+    if (admission.kind === "refused" && admission.reason === "not-destination") {
       throw new QueueRepositoryError(
         "claim_destination_mismatch",
         `qitem ${input.qitemId} destination is ${qitem.destinationSession}, not ${input.destinationSession}`
       );
     }
-    if (qitem.state !== "pending" && qitem.state !== "blocked") {
+    if (admission.kind !== "claim") {
       throw new QueueRepositoryError(
         "qitem_not_claimable",
         `qitem ${input.qitemId} is in state ${qitem.state}; only pending/blocked are claimable`
@@ -6153,26 +6109,10 @@ export class QueueRepository {
     }
 
     const isReopen = isGuardedTerminal && input.state !== qitem.state;
-    if (isReopen && !input.reopen) {
-      throw new QueueRepositoryError(
-        "terminal_reopen_requires_ack",
-        `qitem ${input.qitemId} is currently '${qitem.state}'; state='${input.state}' would reopen a terminal row. Re-run deliberately with --reopen --note <reason>.`,
-        { currentState: qitem.state, requestedState: input.state },
-      );
-    }
-    if (isReopen && !isBlockerLive(input.state)) {
-      throw new QueueRepositoryError(
-        "terminal_reopen_target_invalid",
-        `qitem ${input.qitemId} is currently '${qitem.state}'; --reopen requires an active target state (pending, in-progress, or blocked), not '${input.state}'.`,
-        { currentState: qitem.state, requestedState: input.state },
-      );
-    }
-    if (isReopen && !hasNote) {
-      throw new QueueRepositoryError(
-        "reopen_note_required",
-        `qitem ${input.qitemId} is currently '${qitem.state}'; deliberate reopen requires --note <reason> so the repair is auditable.`,
-        { currentState: qitem.state, requestedState: input.state },
-      );
+    // The shared reopen rule: an acknowledgement, an open target state, and a note saying why.
+    const reopenRefused = reopenRefusal(input.qitemId, qitem.state, input.state, { reopen: input.reopen === true, note: hasNote });
+    if (reopenRefused) {
+      throw new QueueRepositoryError(reopenRefused.code, reopenRefused.message, { currentState: qitem.state, requestedState: input.state });
     }
     if (input.reopen && !isReopen) {
       throw new QueueRepositoryError(
@@ -6243,44 +6183,13 @@ export class QueueRepository {
     // didn't store them for, so finished work could stay pending over optional metadata. A state change now
     // stores them (below), except a blank value; the route reports what wasn't stored.
 
-    // SWEEP-a (shape f2576102) — closure/blocked-field COHERENCE: an incoherent
-    // field must never silently persist (worse than a drop —
-    // the COALESCE below would write it). Admits-map, derived from LIVE schema use:
-    //   closure_reason/closure_target → state "done", OR the PARK-RECORD form
-    //     (state "blocked" with closureReason "blocked_on" — the workflow gate/park
-    //     writers' established shape, workflow-runtime.ts:587/1013);
-    //   blocked_on → state "blocked" only.
-    const isParkRecord = input.state === "blocked" && input.closureReason === "blocked_on";
-    // Third live form (found by the neighborhood suites): the transactional handoff
-    // closes its source as state "handed-off" with closureReason "handed_off_to".
-    const isHandoffClose = input.state === "handed-off" && input.closureReason === "handed_off_to";
-    // 0.5.1-53 Atom 2a — FOURTH admitted form: the supersession-cancel. A row corrected by
-    // cancel-and-replace records state=canceled + closureReason=superseded + closureTarget=<successor>,
-    // so superseded is distinguishable from abandoned (a plain cancel keeps closureReason=null).
-    const isSupersedeCancel = input.state === "canceled" && input.closureReason === "superseded";
-    if (input.state !== "done" && !isParkRecord && !isHandoffClose && !isSupersedeCancel && (input.closureReason != null || input.closureTarget != null)) {
-      throw new QueueRepositoryError(
-        "closure_fields_not_admitted",
-        `closure_reason/closure_target persist only on state=done, the blocked park-record form, the handoff close, or the superseded cancel; the '${input.state}' transition cannot store them. Close the item (--state done --closure-reason …) or drop the flags. To cancel it: --state done --closure-reason canceled.`,
-        {},
-      );
-    }
-    // A supersession must name WHAT replaced this row — fail LOUD before any write (never a silent
-    // no-op leaving a stale row, the dead-signal class), symmetric with handed_off_to's target rule.
-    if (isSupersedeCancel && !input.closureTarget) {
-      throw new QueueRepositoryError(
-        "missing_closure_target",
-        `closure_reason=superseded requires closure_target (the successor qitem that replaced this row).`,
-        {},
-      );
-    }
-    if (input.blockedOn != null && input.state !== "blocked") {
-      throw new QueueRepositoryError(
-        "blocked_on_not_admitted",
-        `blocked_on persists only on state=blocked; the '${input.state}' transition cannot store it. Park the item (rig queue block --on …) or drop --blocked-on.`,
-        {},
-      );
-    }
+    // Closure and blocked-field coherence (the shared rule): an incoherent field must never silently persist, since the
+    // COALESCE below would write it. Closure fields persist on done, the park record (blocked with blocked_on, the
+    // workflow writers' shape), the handoff close and the superseded cancel, which names its successor; blocked_on
+    // persists only on blocked.
+    const incoherent = closureFieldsRefusal({ state: input.state, closureReason: input.closureReason,
+      closureTarget: input.closureTarget, blockedOn: input.blockedOn });
+    if (incoherent) throw new QueueRepositoryError(incoherent.code, incoherent.message, {});
 
     // 0.5.1-53 Atom 1b(ii) + 1a — blocker validation at the park moment. Non-human blocker kinds:
     //   qitem-ref ("qitem-…")        → must EXIST and be LIVE (1b-ii); a ghost or dead blocker never lifts.
@@ -6292,34 +6201,21 @@ export class QueueRepository {
     //                                   that no local item will resume the wait.
     // Human-seat parks (isHumanPark) enforce their own FR-6 contract above.
     if (input.state === "blocked" && !isHumanPark && typeof effectiveBlockedOn === "string") {
-      // Typed gates take precedence over custom queue ids (queue-blocker.ts), so a typed gate is never looked up.
-      const blocker = typedGateBlockerPrefix(effectiveBlockedOn) ? undefined : this.getById(effectiveBlockedOn);
-      if (blocker || effectiveBlockedOn.startsWith("qitem-")) {
-        if (!blocker) {
-          throw new QueueRepositoryError(
-            "blocker_not_found",
-            `blocked_on names a qitem that does not exist on this daemon: ${effectiveBlockedOn}. A qitem absent from this daemon cannot be a live blocker here. If it is stored on another host, use a typed gate such as external:<host>/<id> with --wake-watchdog or --wake-after.`,
-            // F1 (error-honesty): the rejected value is named rejectedBlocker — an error payload
-            // never carries the success-shaped blockedOn field (the field-filtered-misread class).
-            { rejectedBlocker: effectiveBlockedOn },
-          );
-        }
-        if (!isBlockerLive(blocker.state)) {
-          throw new QueueRepositoryError(
-            "blocker_not_live",
-            `blocked_on names a resolved qitem: ${effectiveBlockedOn} is '${blocker.state}'. A park must name a LIVE blocker — parking on a completed/closed row is a dead-blocker park that never self-clears.`,
-            { rejectedBlocker: effectiveBlockedOn, blockerState: blocker.state },
-          );
-        }
-      } else {
-        const typedPrefix = typedGateBlockerPrefix(effectiveBlockedOn);
-        if (typedPrefix && !isTypedGateBlocker(effectiveBlockedOn)) {
-          throw new QueueRepositoryError(
-            "blocker_malformed",
-            `blocked_on '${effectiveBlockedOn}' is a bare '${typedPrefix}' prefix with no gate body. A typed gate blocker must name its gate (e.g. fold:one-home+attestation).`,
-            { rejectedBlocker: effectiveBlockedOn },
-          );
-        }
+      // The shared classification; a person was handled above. Typed gates take precedence over custom queue ids, so a
+      // typed gate is never looked up.
+      let blockerState: QueueState | undefined;
+      const admission = decideBlocker(effectiveBlockedOn, input.qitemId, (id) => {
+        const row = this.getById(id);
+        blockerState = row?.state;
+        return row ? workItemOf(row) : null;
+      }, () => false);
+      if (admission.kind === "refused") {
+        // F1 (error-honesty): the rejected value is named rejectedBlocker — an error payload
+        // never carries the success-shaped blockedOn field (the field-filtered-misread class).
+        throw new QueueRepositoryError(admission.refusal.code, admission.refusal.message, {
+          rejectedBlocker: effectiveBlockedOn,
+          ...(admission.refusal.code === "blocker_not_live" ? { blockerState } : {}),
+        });
       }
     }
 
@@ -6683,15 +6579,25 @@ export class QueueRepository {
     const blockedRows = this.db
       .prepare("SELECT qitem_id, destination_session FROM queue_items WHERE blocked_on = ? AND state = 'blocked'")
       .all(dependency) as Array<{ qitem_id: string; destination_session: string }>;
-    // Typed gates and people own their own resolution even when a custom row ID collides.
-    if (blockedRows.length === 0 || (dependency === input.qitemId && (isTypedGateBlocker(dependency) || this.isPersonAddress(dependency)))) return dependentEvents;
+    // The shared rule: typed gates and people own their own resolution even when a custom row ID collides.
+    if (blockedRows.length === 0 || (dependency === input.qitemId && !blockerReleasesWaiters(dependency, (id) => this.isPersonAddress(id)))) return dependentEvents;
+    // The shared rule reads only these rows' own columns, so the closed item, each waiting row and the successors are read
+    // as WORK_ITEM_COLUMNS, never as full items with their delivery, owner-notification and waiting views. They're read on
+    // every pass, not once before the loop: a pass changes rows (a waiting row can be another one's successor).
+    const workItemRead = this.db.prepare(`SELECT ${WORK_ITEM_COLUMNS} FROM queue_items WHERE qitem_id = ?`);
+    const successorsRead = this.db.prepare(`SELECT ${WORK_ITEM_COLUMNS} FROM queue_items WHERE handed_off_from = ? AND destination_session = ?`);
+    const workItemById = (id: string) => { const row = workItemRead.get(id) as WorkItemRow | undefined; return row ? workItemOfRow(row) : null; };
     for (const r of blockedRows) {
-      const closed = this.getById(input.qitemId);
-      const successors = input.terminalState === "handed-off" ? this.db.prepare(
-        "SELECT qitem_id FROM queue_items WHERE handed_off_from = ? AND destination_session = ?",
-      ).all(input.qitemId, closed?.handedOffTo ?? "") as Array<{ qitem_id: string }> : [];
-      const successor = successors.length === 1 ? this.getById(successors[0]!.qitem_id) : null;
-      if (successor && isBlockerLive(successor.state) && successor.destinationSession !== r.destination_session) {
+      const closed = workItemById(input.qitemId);
+      const waiting = workItemById(r.qitem_id);
+      const successors = input.terminalState === "handed-off" && closed
+        ? (successorsRead.all(input.qitemId, closed.handedOffTo ?? "") as WorkItemRow[]).map(workItemOfRow) : [];
+      // The shared rule: a wait follows the work to a live successor that someone else holds; otherwise it ends.
+      const outcome = closed && waiting
+        ? decideBlockerClosed({ closed: { ...closed, state: input.terminalState as QueueState }, waiting, successors })
+        : { kind: "release" as const };
+      const successor = outcome.kind === "rebind" ? { qitemId: outcome.to } : null;
+      if (successor) {
         // Onward custody is a changed blocker. Returning to the waiting owner
         // below is the result arrival that actually resumes its continuation.
         const oldWake = this.wakeRepo.getStatus(r.qitem_id);
@@ -6929,7 +6835,7 @@ export class QueueRepository {
 
   /** Notes a queue-only seat's park wake on each parked row it is about (#3076), in one transaction, each only while
    *  the row is still `owner`'s and its current park is still the job's; nothing is typed. Returns the rows noted. */
-  noteParkedRows(owner: string, notes: Array<{ qitemId: string; jobId: string; note: string }>): string[] {
+  noteParkedRows(owner: string, notes: Array<{ qitemId: string; jobId: string; note: string }>, recordDelivery?: () => void): string[] {
     // Each job's eligible rows are read once per call, inside the transaction: a note keeps its row blocked and parked
     // by the same job, so it can't change what a later note of the same job finds.
     const eligible = new Map<string, Set<string>>();
@@ -6938,12 +6844,16 @@ export class QueueRepository {
       if (!rows) eligible.set(jobId, rows = new Set(this.parkedRowsOwnedBy(jobId, owner)));
       return rows;
     };
-    const written = this.db.transaction(() => notes.flatMap(({ qitemId, jobId, note }) => {
-      if (!parkedBy(jobId).has(qitemId)) return [];
-      this.transitionLog.append({ qitemId, state: "blocked", actorSession: "watchdog@system", transitionNote: note });
-      return [{ qitemId, event: this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId, fromState: "blocked", toState: "blocked",
-        closureReason: null, closureTarget: null, actorSession: "watchdog@system", summary: this.getById(qitemId)?.summary ?? null }) }];
-    })).immediate();
+    const written = this.db.transaction(() => {
+      const result = notes.flatMap(({ qitemId, jobId, note }) => {
+        if (!parkedBy(jobId).has(qitemId)) return [];
+        this.transitionLog.append({ qitemId, state: "blocked", actorSession: "watchdog@system", transitionNote: note });
+        return [{ qitemId, event: this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId, fromState: "blocked", toState: "blocked",
+          closureReason: null, closureTarget: null, actorSession: "watchdog@system", summary: this.getById(qitemId)?.summary ?? null }) }];
+      });
+      if (result.length) recordDelivery?.();
+      return result;
+    }).immediate();
     for (const { event } of written) this.eventBus.notifySubscribers(event);
     return written.map(({ qitemId }) => qitemId);
   }
@@ -6951,7 +6861,7 @@ export class QueueRepository {
   /** Notes a later occurrence of a watchdog job on its earlier cold row at a queue-only seat (#3076), while that row is
    *  open (pending, in progress or blocked, claimed or not): the reminder is already in the queue, so no second row. The
    *  row is chosen and noted in one write transaction, so a close can't land between them. Returns the row's id, or null. */
-  noteOpenWatchdogRow(jobId: string, destinationSession: string, note: string): string | null {
+  noteOpenWatchdogRow(jobId: string, destinationSession: string, note: string, recordDelivery?: (qitemId: string) => void): string | null {
     const noted = this.db.transaction(() => {
       const row = this.db.prepare(
         `SELECT qitem_id FROM queue_items
@@ -6962,7 +6872,9 @@ export class QueueRepository {
           ORDER BY ts_created DESC, rowid DESC LIMIT 1`,
       ).get(destinationSession, `watchdog-job:${jobId}`) as { qitem_id: string } | undefined;
       if (!row) return null;
-      return { qitemId: row.qitem_id, ...this.updateInTransactionalContext({ qitemId: row.qitem_id, actorSession: "watchdog@system", transitionNote: note }) };
+      const written = this.updateInTransactionalContext({ qitemId: row.qitem_id, actorSession: "watchdog@system", transitionNote: note });
+      recordDelivery?.(row.qitem_id);
+      return { qitemId: row.qitem_id, ...written };
     }).immediate();
     if (!noted) return null;
     for (const event of noted.persistedEvents) this.eventBus.notifySubscribers(event);
