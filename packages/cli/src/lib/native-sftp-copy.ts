@@ -79,7 +79,10 @@ const local: Endpoint = {
   },
 };
 const kind = (attrs: SftpAttrs | undefined) => (attrs?.mode ?? 0) & 0o170000;
-const windowsSftpAliasesName = (name: string) => /[. ]$/.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name);
+// An 8.3 short name (PROGRA~1, SSH~1, REPORT~2.TXT) can name a different
+// Windows entry, including a protected directory. Other tildes are literal.
+const windowsShortName = (name: string) => /^[^.~]{1,6}~[1-9][0-9]{0,5}(?:\.[^.]{1,3})?$/.test(name) && name.split(".")[0]!.length <= 8;
+const windowsSftpAliasesName = (name: string) => /[. ]$/.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) || windowsShortName(name);
 
 async function withDirectoryProbe<T>(side: Endpoint, parent: string, inspect: (name: string) => Promise<T>): Promise<T | undefined> {
   const name = `.openrig-probe-${randomUUID()}`;
@@ -296,7 +299,8 @@ export async function runNativeSftpCopy(plan: CopyPlan, start: (argv: string[]) 
                   for (const entry of created.reverse()) await remote.rmdir(entry);
                 }
               });
-              if (!distinct) throw new Error(`Cannot rule out colliding names on the SFTP destination: ${dst}`);
+              if (distinct === false) throw new Error(`Source names collide on the SFTP destination: ${dst}`);
+              if (distinct === undefined) warnings.push(`SFTP could not check whether all source names are distinct in ${dst}.`);
             }
           }
           qualified = true;

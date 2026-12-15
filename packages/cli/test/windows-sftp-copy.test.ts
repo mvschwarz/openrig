@@ -170,6 +170,38 @@ describe.skipIf(process.platform !== "win32" || !existsSync(server))("native rec
       expect(await readdir(destination)).not.toContain("ambiguous.");
     } finally { await rm(path.toNamespacedPath(root), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
   });
+  it("copies literal tilde operands and recursive children", async () => {
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-literal-tilde-"));
+    const names = ["report~draft.txt", "notes.txt~", "~$report.docx"];
+    const start = () => spawn(server, [], { stdio: "pipe", windowsHide: true });
+    try {
+      const source = path.join(root, "source~tree"), uploaded = path.join(root, "uploaded"), downloaded = path.join(root, "draft~copy.txt");
+      await mkdir(source);
+      for (const name of names) await writeFile(path.join(source, name), name);
+      const upload = await runNativeSftpCopy({ src: { kind: "local", path: source + path.sep }, dst: { kind: "remote", path: windowsRemotePath(uploaded), host: fixtureHost }, dryRun: false }, start);
+      expect(upload.ok, upload.stderr).toBe(true);
+      expect((await readdir(uploaded)).sort()).toEqual([...names].sort());
+      const download = await runNativeSftpCopy({ src: { kind: "remote", path: windowsRemotePath(path.join(source, "report~draft.txt")), host: fixtureHost }, dst: { kind: "local", path: downloaded }, dryRun: false }, start);
+      expect(download.ok, download.stderr).toBe(true);
+      expect(await readFile(downloaded, "utf8")).toBe("report~draft.txt");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  it("refuses Windows short-name operands and children before copying aliased bytes", async () => {
+    const root = await mkdtemp(path.join(sftpTempRoot, "sftp-short-name-alias-"));
+    try {
+      const source = path.join(root, "source"), destination = path.join(root, "destination");
+      await mkdir(source); await mkdir(destination);
+      await writeFile(path.join(source, "REPORT~1.TXT"), "short-name shaped");
+      let opened = false;
+      const operand = await runNativeSftpCopy({ src: { kind: "local", path: path.join(source, "REPORT~1.TXT") }, dst: { kind: "remote", path: windowsRemotePath(path.join(destination, "SSH~1")) + "/key", host: fixtureHost }, dryRun: false }, () => { opened = true; return spawn(server, [], { stdio: "pipe", windowsHide: true }); });
+      expect(operand.stderr).toContain("Unqualified Windows SFTP path");
+      expect(opened).toBe(false);
+      const child = await runNativeSftpCopy({ src: { kind: "local", path: source + path.sep }, dst: { kind: "remote", path: windowsRemotePath(destination), host: fixtureHost }, dryRun: false }, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
+      expect(child.ok).toBe(false);
+      expect(child.stderr).toContain("Unqualified Windows SFTP directory entry");
+      expect(await readdir(destination)).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
   it.skipIf(!process.env.OPENRIG_TEST_WSL_SFTP_SERVER)("receives exact reserved and trailing names from Linux SFTP without normalization collisions", async () => {
     const root = await mkdtemp(path.join(sftpTempRoot, "sftp-exact-native-names-"));
     const source = path.join(root, "source"), destination = path.join(root, "destination");

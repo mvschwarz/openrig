@@ -5,7 +5,7 @@ import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, rmdir, u
 import { sftpTempRoot } from "./helpers/sftp-temp.js";
 import path from "node:path";
 import { runNativeSftpCopy } from "../src/lib/native-sftp-copy.js";
-import { SftpClient } from "../src/lib/sftp-protocol.js";
+import { SftpClient, SftpStatusError } from "../src/lib/sftp-protocol.js";
 
 const server=process.env.OPENRIG_TEST_SFTP_SERVER??(process.platform==="win32"?path.join(process.env.SystemRoot??"C:/Windows","System32/OpenSSH/sftp-server.exe"):"/usr/lib/openssh/sftp-server");
 const remote=(file:string)=>process.platform==="win32"?"/"+file.replaceAll("\\","/"):file;
@@ -46,7 +46,7 @@ it.skipIf(!existsSync(server)).each([false, true])("qualifies actual receiver na
     if (process.platform !== "win32") expect((await lstat(destination)).mode & 0o7777).toBe(0o500);
     if (collision) {
       expect(first.ok).toBe(false);
-      expect(first.stderr).toContain("colliding names");
+      expect(first.stderr).toContain("Source names collide on the SFTP destination");
       expect(await readdir(destination)).toEqual([]);
     } else {
       expect(first.ok, first.stderr).toBe(true);
@@ -62,6 +62,32 @@ it.skipIf(!existsSync(server)).each([false, true])("qualifies actual receiver na
       await chmod(source, 0o700);
       await chmod(destination, 0o700);
     }
+    await cleanup(root);
+  }
+});
+
+it.skipIf(!existsSync(server))("reports an unavailable name probe and continues the requested copy", async () => {
+  const root = await mkdtemp(path.join(sftpTempRoot, "openrig-dir-probe-"));
+  const source = path.join(root, "source"), destination = path.join(root, "destination");
+  const original = SftpClient.prototype.mkdir;
+  const refuse = vi.spyOn(SftpClient.prototype, "mkdir").mockImplementation(async function(file) {
+    if (file.includes("/.openrig-probe-")) throw new SftpStatusError(3, "Injected probe refusal");
+    return original.call(this, file);
+  });
+  try {
+    await mkdir(source);
+    await mkdir(destination);
+    for (const name of ["first.txt", "second.txt"]) await writeFile(path.join(source, name), name);
+    const result = await runNativeSftpCopy({
+      src: { kind: "local", path: source + path.sep },
+      dst: { kind: "remote", path: remote(destination), host: { id: "owned", target: "owned", transport: "ssh" } },
+      dryRun: false,
+    }, () => spawn(server, [], { stdio: "pipe", windowsHide: true }));
+    expect(result.ok, result.stderr).toBe(true);
+    expect(result.warnings).toContain(`SFTP could not check whether all source names are distinct in ${remote(destination)}.`);
+    for (const name of ["first.txt", "second.txt"]) expect(await readFile(path.join(destination, name), "utf8")).toBe(name);
+  } finally {
+    refuse.mockRestore();
     await cleanup(root);
   }
 });

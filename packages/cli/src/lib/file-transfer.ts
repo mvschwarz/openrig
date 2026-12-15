@@ -212,10 +212,9 @@ export function checkRemoteSftpPath(raw: string, hostId: string): PathCheck {
   if (withoutDrive.includes(":")) return { ok: false, error: "refused: colons are allowed only in an absolute /C:/ SFTP drive prefix" };
   if (raw.split("/").includes("..")) return { ok: false, error: "refused: SFTP path contains a '..' traversal segment" };
   const normalized = path.posix.normalize(raw.endsWith("/.") ? raw.slice(0, -1) : raw);
+  // Literal '~' is ordinary in binary SFTP. Windows short-name aliases are
+  // refused by the SFTP copy once the server's path style is known.
   for (const part of normalized.split("/")) {
-    if (part.includes("~")) {
-      return { ok: false, error: "refused: SFTP path segments containing '~' are not supported" };
-    }
     // Also refuse Windows case/Win32 trailing-dot aliases of protected directories.
     if ((DENIED_SEGMENTS as readonly string[]).includes(part.replace(/[ .]+$/, "").toLowerCase())) {
       return { ok: false, error: `refused: SFTP path contains denied directory segment '${part}'` };
