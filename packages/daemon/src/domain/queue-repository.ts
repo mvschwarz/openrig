@@ -1162,18 +1162,26 @@ export interface QueueListOptions {
   sortByUpdated?: boolean;
 }
 
-/** Adds the exact, conjunctive tag predicates shared by the bounded list paths. */
-function pushExactTagFilters(tag: string | string[] | undefined, conditions: string[], params: unknown[], tagTable: boolean): void {
-  if (tag === undefined) return;
+/** A tag filter's values, each once; a blank one is refused. */
+function exactTagValues(tag: string | string[] | undefined): string[] {
+  if (tag === undefined) return [];
   const values = [...new Set(Array.isArray(tag) ? tag : [tag])];
   if (values.some((value) => value.trim().length === 0)) {
     throw new TypeError("tag filters cannot be blank");
   }
-  for (const value of values) {
-    // The rows carrying the tag, from their index (migration 231), rather than every row's tags read as JSON. A database
-    // without that table (one migrated short of it) matches as before.
-    conditions.push(tagTable ? "qitem_id IN (SELECT qitem_id FROM queue_item_tags WHERE tag = ?)"
-      : "EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)");
+  return values;
+}
+
+/** Adds the exact, conjunctive tag predicates shared by the bounded list paths. With the tag table (migration 231), a
+ *  read takes the rows carrying the tag from it; a walk along a timestamp index (`walk`, a dense tag's list) instead
+ *  looks up each row it visits by its own id, so it can stop at the limit. Neither reads a row's tags as JSON. A database
+ *  without that table (one migrated short of it) matches as before. */
+function pushExactTagFilters(tag: string | string[] | undefined, conditions: string[], params: unknown[], tagTable: boolean,
+  walk = false): void {
+  for (const value of exactTagValues(tag)) {
+    conditions.push(!tagTable ? "EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)"
+      : walk ? "EXISTS (SELECT 1 FROM queue_item_tags WHERE tag = ? AND qitem_id = queue_items.qitem_id)"
+      : "qitem_id IN (SELECT qitem_id FROM queue_item_tags WHERE tag = ?)");
     params.push(value);
   }
 }
@@ -7837,11 +7845,33 @@ export class QueueRepository {
     // one recovery index for the whole listing (built on first use) instead of one json_each scan per row
     return withRecoveryIndex(this.db, () => this.listRows(opts));
   }
+  /** Whether a tagged list should walk its timestamp index instead of reading and sorting every row that carries the tag.
+   *  A walk visits about limit x rows / c rows to collect `limit` matches, where c is the rarest tag's count (a
+   *  conjunction is at most that dense); a read costs about c rows plus a sort. On the daemon's connection over a
+   *  77,000-row queue, a read row measured about 15-22 µs and a walked row about 2.5-3 µs, so about six times as much,
+   *  and the walk is chosen when 6c² > limit x rows. Rows is max(rowid), which never
+   *  undercounts (deletes leave gaps), so an error leans to the read, whose cost c bounds. Each count stops once it's
+   *  past the point that decides. */
+  private walksDenseTags(tags: readonly string[], limit: number): boolean {
+    const rows = (this.db.prepare("SELECT max(rowid) AS n FROM queue_items").get() as { n: number | null }).n ?? 0;
+    if (rows <= 0) return false;
+    const cap = Math.ceil(Math.sqrt((limit * rows) / 6)) + 1;
+    const count = this.db.prepare("SELECT count(*) AS n FROM (SELECT 1 FROM queue_item_tags WHERE tag = ? LIMIT ?)");
+    const rarest = Math.min(...tags.map((tag) => (count.get(tag, cap) as { n: number }).n));
+    return 6 * rarest * rarest > limit * rows;
+  }
+
   private listRows(opts?: QueueListOptions): Array<QueueItem | CompactQueueItem> {
     const limit = opts?.limit ?? 100;
     const conditions: string[] = [];
     const params: unknown[] = [];
-    pushExactTagFilters(opts?.tag, conditions, params, this.hasQueueItemTagsTable);
+    const tags = exactTagValues(opts?.tag);
+    const tagTable = tags.length > 0 && this.hasQueueItemTagsTable;
+    const useActiveFirst = !!(opts?.rig || opts?.asSession || opts?.activeOnly);
+    // A dense tag's list walks the timestamp index and stops at the limit; a sparse tag's reads its few rows and sorts
+    // them. An active-first order or a list with no limit can't stop early on any plan, so those read the tagged rows.
+    const walk = tagTable && limit > 0 && !useActiveFirst && this.walksDenseTags(tags, limit);
+    pushExactTagFilters(opts?.tag, conditions, params, this.hasQueueItemTagsTable, walk);
 
     if (opts?.rig) {
       const escaped = opts.rig.replace(/%/g, "\\%").replace(/_/g, "\\_");
@@ -7881,13 +7911,11 @@ export class QueueRepository {
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const columns = opts?.compact ? this.compactColumns() : "*";
-    const useActiveFirst = !!(opts?.rig || opts?.asSession || opts?.activeOnly);
-    // With a tag, the few tagged rows are read and sorted, not found by walking a timestamp index over every row (the
-    // unary + keeps the planner off that index). Rows with equal timestamps came in whatever order the plan walked them;
-    // rowid now orders them, newest first.
-    const newest = opts?.tag !== undefined && this.hasQueueItemTagsTable
-      ? `${opts?.sortByUpdated ? "+ts_updated" : "+ts_created"} DESC, rowid DESC`
-      : opts?.sortByUpdated ? "ts_updated DESC" : "ts_created DESC";
+    // With the tag table, a read sorts the tagged rows (the unary + keeps the planner off the timestamp index) and a walk
+    // follows that index. Rows with equal timestamps came in whatever order the plan walked them; rowid now orders them,
+    // newest first, on both, so a walk and a read give the same rows.
+    const key = opts?.sortByUpdated ? "ts_updated" : "ts_created";
+    const newest = tagTable ? `${walk ? key : `+${key}`} DESC, rowid DESC` : `${key} DESC`;
     const orderBy = useActiveFirst
       ? `CASE WHEN state IN ('pending', 'in-progress', 'blocked') THEN 0 ELSE 1 END, ${newest}`
       : newest;

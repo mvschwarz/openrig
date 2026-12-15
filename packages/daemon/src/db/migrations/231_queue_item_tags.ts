@@ -4,11 +4,13 @@ import type { Migration } from "../migrate.js";
  *  (`rig queue list --tag`, and a read by network hub id) matched `json_each(queue_items.tags)` on every row it
  *  visited, and with the newest-first order it visited them along a timestamp index: one random table read per queue
  *  row on the main connection whenever the tag was rare, seconds on a large queue with a cold cache. The filter now
- *  reads the rows carrying the tag from here.
+ *  finds the rows carrying the tag here: a rare tag's rows are read from this table, and a dense tag is checked here
+ *  for each row a timestamp walk visits, so that walk still stops at the limit (QueueRepository's list).
  *
- *  Only text values are kept: a filter binds a string, which never equals a number or a nested value. Tags that aren't
- *  valid JSON are left out, where the json_each filter would have failed the whole read. The backfill reads every row
- *  once, at this migration. */
+ *  Only text tags are indexed. The old json_each filter also matched a nested array or object tag whose JSON text
+ *  equalled the filter string; that match is dropped. Numbers never matched and still don't. Tags that aren't valid JSON
+ *  are left out, where the json_each filter would have failed the whole read. The backfill reads every row once, at
+ *  this migration. */
 export const queueItemTagsSchema: Migration = {
   name: "231_queue_item_tags.sql",
   sql: `

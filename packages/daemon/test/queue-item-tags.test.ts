@@ -127,22 +127,122 @@ describe("queue list tag filters through queue_item_tags", () => {
     old.close(); fresh.close();
   });
 
-  it("reads the tagged rows instead of walking a timestamp index over every row", () => {
-    seed(db);
+  /** The query plan of each list statement `run` executes, with the parameters it ran with. */
+  function listPlans(run: () => void): string[] {
     const prepare = db.prepare.bind(db);
     const plans: string[] = [];
     vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
-      if (/^SELECT .* FROM queue_items WHERE qitem_id IN \(SELECT qitem_id FROM queue_item_tags/s.test(sql)) {
-        plans.push((prepare(`EXPLAIN QUERY PLAN ${sql}`).all("a", 100) as Array<{ detail: string }>).map((row) => row.detail).join(" | "));
-      }
-      return prepare(sql);
+      const statement = prepare(sql);
+      if (!/^SELECT .* FROM queue_items WHERE .* ORDER BY .* LIMIT \?$/s.test(sql)) return statement;
+      return new Proxy(statement, { get(target, key) {
+        if (key === "all") return (...args: unknown[]) => {
+          plans.push((prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((row) => row.detail).join(" | "));
+          return target.all(...args);
+        };
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
     });
-    for (const sortByUpdated of [false, true]) ids({ tag: "a", sortByUpdated });
+    run();
+    vi.restoreAllMocks();
+    return plans;
+  }
+
+  /** 400 rows tagged "dense", three of them also "rare". */
+  function seedDenseAndRare(): void {
+    const insert = db.prepare(insertSql);
+    db.transaction(() => {
+      for (let i = 0; i < 400; i++) {
+        const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, i)).toISOString();
+        insert.run(`q-${i}`, ts, ts, "s@r", "d@r", ["pending", "done"][i % 2], JSON.stringify(i % 150 === 0 ? ["dense", "rare"] : ["dense"]));
+      }
+    })();
+  }
+  const reads = (plan: string) => /queue_item_tags/.test(plan) && !/SCAN queue_items/.test(plan)
+    && !/idx_queue_items_ts_updated|idx_queue_items_created/.test(plan);
+
+  it("reads a sparse tag's rows instead of walking a timestamp index over every row", () => {
+    seedDenseAndRare();
+    const plans = listPlans(() => { for (const sortByUpdated of [false, true]) ids({ tag: "rare", sortByUpdated, limit: 10 }); });
     expect(plans).toHaveLength(2);
+    for (const plan of plans) expect(reads(plan), plan).toBe(true);
+  });
+
+  it("walks the timestamp index for a dense tag, looking each row up by id, and stops at the limit without a sort", () => {
+    seedDenseAndRare();
+    const plans = listPlans(() => { for (const sortByUpdated of [false, true]) ids({ tag: "dense", sortByUpdated, limit: 10 }); });
+    expect(plans).toHaveLength(2);
+    expect(plans[0]).toMatch(/SCAN queue_items USING INDEX idx_queue_items_created/);
+    expect(plans[1]).toMatch(/SCAN queue_items USING INDEX idx_queue_items_ts_updated/);
     for (const plan of plans) {
-      expect(plan).toMatch(/queue_item_tags/);
-      expect(plan).not.toMatch(/SCAN queue_items/);
-      expect(plan).not.toMatch(/idx_queue_items_ts_updated|idx_queue_items_created/);
+      // One row's tag looked up by its id (through either of the table's two keys), never the tagged rows read whole.
+      expect(plan).toMatch(/SEARCH queue_item_tags (EXISTS )?USING (PRIMARY KEY \(tag=\? AND qitem_id=\?\)|COVERING INDEX idx_queue_item_tags_qitem \(qitem_id=\? AND tag=\?\))/);
+      // No sort of the walked rows. The creation index is descending, so its rowid tail runs the other way: SQLite sorts
+      // only each run of equal times by rowid ("LAST TERM"), and still stops at the limit.
+      expect(plan).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/);
     }
+    expect(plans[1]).not.toMatch(/TEMP B-TREE/);
+    expect(ids({ tag: "dense", sortByUpdated: true, limit: 10 })).toEqual(Array.from({ length: 10 }, (_, i) => `q-${399 - i}`));
+  });
+
+  it("reads the tagged rows of a dense tag when no plan can stop early: an active-first order, no limit, or a rare tag beside it", () => {
+    seedDenseAndRare();
+    const plans = listPlans(() => {
+      ids({ tag: "dense", activeOnly: true, limit: 10 });
+      ids({ tag: "dense", limit: -1 });
+      ids({ tag: ["dense", "rare"], limit: 10 });
+    });
+    expect(plans).toHaveLength(3);
+    for (const plan of plans) expect(reads(plan), plan).toBe(true);
+    expect(ids({ tag: ["dense", "rare"], limit: 10 })).toEqual(["q-300", "q-150", "q-0"]);
+  });
+
+  it("a walk and a read give the same rows when the limit falls among equal times: rowid decides, newest first", () => {
+    const insert = db.prepare(insertSql);
+    const tied = "2026-12-02T00:00:00.000Z";
+    db.transaction(() => {
+      for (let i = 0; i < 400; i++) {
+        const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, i)).toISOString();
+        insert.run(`q-${i}`, ts, ts, "s@r", "d@r", "pending", JSON.stringify(["dense"]));
+      }
+      // Twelve newer rows share one time; "few" is on them alone, so it's read while "dense" is walked.
+      for (let i = 0; i < 12; i++) insert.run(`t-${i}`, tied, tied, "s@r", "d@r", "pending", JSON.stringify(["dense", "few"]));
+    })();
+    const walked = listPlans(() => ids({ tag: "dense", sortByUpdated: true, limit: 5 }));
+    const read = listPlans(() => ids({ tag: "few", sortByUpdated: true, limit: 5 }));
+    expect(walked[0]).toMatch(/SCAN queue_items USING INDEX idx_queue_items_ts_updated/);
+    expect(reads(read[0]!), read[0]).toBe(true);
+    const newestTied = ["t-11", "t-10", "t-9", "t-8", "t-7"];
+    expect(ids({ tag: "dense", sortByUpdated: true, limit: 5 })).toEqual(newestTied);
+    expect(ids({ tag: "few", sortByUpdated: true, limit: 5 })).toEqual(newestTied);
+  });
+
+  it("the same list gives the same rows, ties included, when its tag crosses from walked to read", () => {
+    const insert = db.prepare(insertSql);
+    const tied = "2026-12-02T00:00:00.000Z";
+    db.transaction(() => {
+      for (let i = 0; i < 28; i++) {
+        const ts = new Date(Date.UTC(2026, 11, 1, 0, 0, i)).toISOString();
+        insert.run(`q-${i}`, ts, ts, "s@r", "d@r", "pending", JSON.stringify(["flip"]));
+      }
+      for (let i = 0; i < 12; i++) insert.run(`t-${i}`, tied, tied, "s@r", "d@r", "pending", JSON.stringify(["flip"]));
+    })();
+    const list = { tag: "flip", sortByUpdated: true, limit: 5 } as const;
+    // 40 tagged of 40 rows: 6 x 40² > 5 x 40, so it walks.
+    const walkedPlans = listPlans(() => ids(list));
+    const walked = ids(list);
+    // 2,000 older untagged rows later: 6 x 40² < 5 x 2,040, so the same list reads its tagged rows.
+    db.transaction(() => {
+      for (let i = 0; i < 2000; i++) {
+        const ts = new Date(Date.UTC(2026, 10, 1, 0, 0, i)).toISOString();
+        insert.run(`old-${i}`, ts, ts, "s@r", "d@r", "pending", JSON.stringify(["other"]));
+      }
+    })();
+    const readPlans = listPlans(() => ids(list));
+    expect(walkedPlans[0]).toMatch(/SCAN queue_items USING INDEX idx_queue_items_ts_updated/);
+    expect(reads(readPlans[0]!), readPlans[0]).toBe(true);
+    expect(walked).toEqual(["t-11", "t-10", "t-9", "t-8", "t-7"]);
+    expect(ids(list)).toEqual(walked);
+    expect(ids({ ...list, limit: 40 })).toEqual([...Array.from({ length: 12 }, (_, i) => `t-${11 - i}`), ...Array.from({ length: 28 }, (_, i) => `q-${27 - i}`)]);
   });
 });
