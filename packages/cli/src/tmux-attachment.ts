@@ -103,18 +103,23 @@ export async function assertLocalTmux(
   if (mode === "isolated" && !await client.isLocalInstance()) throw new Error(message);
 }
 
-/** Attach only; creating or retargeting somebody else's tmux client is not part of this operation. */
-export function attachTmux(target: TmuxAttachment): Promise<number> {
+/** The attach client's argv for one session; the caller runs it in a terminal. */
+export function tmuxAttachArgv(target: TmuxAttachment, platform: NodeJS.Platform = process.platform): string[] {
   const server = readTmuxServerArgs(target.serverArgs);
   const command = readTmuxAttachCommand(target.command);
+  // psmux holds a session whose name Windows can't use under its bound physical name (native-session-name.ts).
+  const session = platform === "win32" ? bindNativeSessionName(target.session).physical : target.session;
+  return [...command, ...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", exactSessionTarget(session)];
+}
+
+/** Attach only; creating or retargeting somebody else's tmux client is not part of this operation. */
+export function attachTmux(target: TmuxAttachment): Promise<number> {
+  const argv = tmuxAttachArgv(target);
   return new Promise((resolve, reject) => {
     const env = { ...process.env };
     for (const key of Object.keys(env)) {
       if (["TMUX", "TMUX_PANE"].includes(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key];
     }
-    // psmux holds a session whose name Windows can't use under its bound physical name (native-session-name.ts).
-    const session = process.platform === "win32" ? bindNativeSessionName(target.session).physical : target.session;
-    const argv = [...command, ...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", exactSessionTarget(session)];
     const start = process.platform === "win32" ? { file: argv[0]!, args: argv.slice(1) } : tmuxServerStartCommand(argv[0]!, argv.slice(1));
     const child = spawn(start.file, start.args,
       { stdio: "inherit", env, windowsHide: true });

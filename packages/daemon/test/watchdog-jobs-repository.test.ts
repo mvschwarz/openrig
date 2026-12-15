@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { parse as parseYaml } from "yaml";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
@@ -374,6 +376,67 @@ describe("WatchdogJobsRepository — target-generation stamp (i-c, opt-in)", () 
     const genBound = repo.register(input({ targetGenerationUuid: "gen-9" }));
     expect(repo.getById(roleBound.jobId)!.targetGeneration).toBeNull();
     expect(repo.getById(genBound.jobId)!.targetGeneration).toBe("gen-9");
+  });
+
+  it("retargets only the spec target with the expected old target and spec hash, preserving job schedule and history", () => {
+    const specYaml = "policy: periodic-reminder\ntarget:\n  session: a@rig\nmessage: keep me\ncontext:\n  watched_file: /tmp/keep\n";
+    const job = repo.register(input({ specYaml, targetSession: "a@rig", intervalSeconds: 73, targetGenerationUuid: "gen-old" }));
+    repo.recordEvaluation(job.jobId, "2026-01-01T00:01:00.000Z", false);
+    repo.recordEvaluation(job.jobId, "2026-01-01T00:02:00.000Z", true);
+    db.prepare(`INSERT INTO watchdog_history (history_id, job_id, evaluated_at, outcome, delivery_status)
+      VALUES ('history-retarget', ?, '2026-01-01T00:02:00.000Z', 'sent', 'ok')`).run(job.jobId);
+    const historyBefore = db.prepare("SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ?").get(job.jobId) as { n: number };
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "wrong@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(false);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: "stale", destinationSession: "b@rig" })).toBe(false);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+
+    const moved = repo.getByIdOrThrow(job.jobId);
+    expect(moved).toMatchObject({ jobId: job.jobId, policy: "periodic-reminder", targetSession: "b@rig", intervalSeconds: 73,
+      lastEvaluationAt: "2026-01-01T00:02:00.000Z", lastFireAt: "2026-01-01T00:02:00.000Z", targetGeneration: null,
+      registeredBySession: job.registeredBySession });
+    expect(moved.specYaml).toContain("session: b@rig");
+    expect(moved.specYaml).toContain("message: keep me");
+    expect(moved.specYaml).toContain("watched_file: /tmp/keep");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ?").get(job.jobId)).toEqual(historyBefore);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "c@rig" })).toBe(false);
+    expect(repo.getByIdOrThrow(job.jobId).targetSession).toBe("b@rig");
+  });
+
+  it("keeps a move retarget in-flight but treats an explicit recipient-only schedule edit as a reschedule", () => {
+    const specYaml = "policy: periodic-reminder\ntarget: { session: a@rig }\nmessage: keep me\n";
+    const job = repo.register(input({ specYaml, targetSession: "a@rig", intervalSeconds: 600, lastEvaluationAt: "2026-01-01T00:00:00.000Z" }));
+    const snapshot = repo.deliverySchedule(job.jobId);
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(true);
+
+    const current = repo.getByIdOrThrow(job.jobId);
+    repo.updateSchedule(job.jobId, current.specYaml.replace("b@rig", "c@rig"), current.intervalSeconds, current.lastEvaluationAt);
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(false);
+  });
+
+  it("does not mistake a non-session target edit for a recipient-only retarget", () => {
+    const original = "policy: periodic-reminder\ntarget: { session: a@rig, transport: tmux }\nmessage: keep me\n";
+    const job = repo.register(input({ specYaml: original, targetSession: "a@rig" }));
+    const snapshot = repo.deliverySchedule(job.jobId);
+    db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
+      .run("policy: periodic-reminder\ntarget: { session: b@rig, transport: native }\nmessage: keep me\n", job.jobId);
+
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(false);
+  });
+
+  it("does not rewrite an artifact pool path that aliases the recipient scalar", () => {
+    const specYaml = "policy: artifact-pool-ready\ntarget:\n  session: &recipient a@rig\ncontext:\n  pools:\n    - path: *recipient\n";
+    const job = repo.register(input({ policy: "artifact-pool-ready", targetSession: "a@rig", specYaml }));
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+
+    const moved = parseYaml(repo.getByIdOrThrow(job.jobId).specYaml) as { target: { session: string }; context: { pools: Array<{ path: string }> } };
+    expect(moved.target.session).toBe("b@rig");
+    expect(moved.context.pools[0]!.path).toBe("a@rig");
   });
 
   it("pre-066 db (no target-gen column) degrades: register succeeds, targetGeneration NULL", () => {

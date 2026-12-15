@@ -1,4 +1,6 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
+import { parseTurnResult, recordTurnResult } from "../domain/recent-turn-results.js";
+import { reconcilePendingTurnFailureNotices } from "../domain/turn-failure-notice.js";
 import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
@@ -17,7 +19,7 @@ import type { EventBus } from "../domain/event-bus.js";
 import type { StreamStore } from "../domain/stream-store.js";
 import { verifyStartupProof } from "../domain/startup-proof.js";
 import { ActivityGrantStore, grantGeneration, type ActivityGrant } from "../domain/activity-grants.js";
-import { RunnerPermissions, parseRunnerPermissionRequest, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
+import { RunnerPermissions, parseRunnerPermissionRequest, stagedSuccessorGeneration, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
 import { daemonStopping } from "../daemon-shutdown.js";
 import { RigRepository } from "../domain/rig-repository.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -427,6 +429,17 @@ activityRoutes.post("/pi-usage", async (c) => {
   recordPiCompactions(req.db, { nodeId: req.seat.nodeId, piSessionId: req.piSessionId,
     compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
       .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null, completed: fact.completed ?? null })) }, new Date().toISOString());
+  // Usage-only failures have no live turn report to carry their notice; the same reconciliation
+  // the live-report path and the queue sweep run records them here from the merged projection.
+  const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+  if (queue) {
+    try {
+      await reconcilePendingTurnFailureNotices(queue, req.seat);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      console.warn(`[turn-results] could not record failure notice for ${req.seat.nodeId}`);
+    }
+  }
   return c.json({ ok: true, ...result, rejected: facts.length - valid.length,
     // Only for a runner that looks up charges; otherwise the reply is unchanged.
     ...(req.body.wantCharged === true ? { charged: store.chargedEntryIds(req.piSessionId, valid.map((fact) => fact.entryId)) } : {}) });
@@ -960,6 +973,32 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
 
   // #2702: a turn, stop or notification from another runtime started inside the seat is that harness's, not the seat's.
   if (reportedByAnotherRuntime(body)) return c.json({ ok: true, ignored: "transcript_not_this_session" });
+  if (body.eventFamily === "turn_result") {
+    const runtime = stringOrNull(body.runtime);
+    const sessionName = stringOrNull(body.sessionName);
+    const nodeId = stringOrNull(body.nodeId);
+    const seat = store.resolveSession({ sessionName, nodeId });
+    const source = runtime === "omp-tui" ? "omp-extension" : runtime === "omp" ? "omp-rpc"
+      : runtime === "pi" || (runtime && seat && recordedRunner(
+        (store.db.prepare(`SELECT ${sessionCommunityRunnerSelect(store.db)} AS runner FROM sessions s WHERE s.id = ?`)
+          .get(seat.sessionId) as { runner: number | null } | undefined)?.runner)) ? "pi-rpc" : null;
+    const report = source ? parseTurnResult(body, source) : null;
+    if (!report || !seat || seat.runtime !== runtime || !sessionName || seat.sessionName !== sessionName
+      || (nodeId && nodeId !== seat.nodeId) || !continuesCurrentOccupant(c, store, seat.nodeId)(report.generation)) {
+      return c.json({ ok: false, code: "turn_result_unattributed" }, 409);
+    }
+    recordTurnResult(store.db, { ...report, nodeId: seat.nodeId });
+    const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+    if (queue) {
+      try {
+        await reconcilePendingTurnFailureNotices(queue, seat);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        console.warn(`[turn-results] could not record failure notice for ${seat.nodeId}`);
+      }
+    }
+    return c.json({ ok: true });
+  }
   // #3513: take reports before the permission and PostToolBatch branches return. The fixed PermissionRequest
   // diagnostic carries no conversation or Remote Control fields.
   observeRemoteControl(c, store, body);
@@ -1278,7 +1317,8 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
     } catch {
       return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
     }
-    if (!generation || generation !== current) {
+    // A runtime switch's staged successor asks the seat's person too, as the occupant does, until the switch commits or ends.
+    if (!generation || (generation !== current && stagedSuccessorGeneration(ctx.store.db, resolved.nodeId) !== generation)) {
       return c.json({ ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant; nothing was asked." }, 409);
     }
     seat = { nodeId: resolved.nodeId, sessionName: resolved.sessionName, generation };

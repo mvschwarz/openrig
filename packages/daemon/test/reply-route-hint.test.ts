@@ -303,19 +303,20 @@ describe("everything else is delivered exactly as sent", () => {
 describe("a person's reply to the home this machine dials (outside Talk)", () => {
   const HOME_URL = "https://home.example:7433";
   const DIAL_HOME = { homeUrl: HOME_URL, homeHostId: HOME };
-  const PULL_HOME = registry({ hosts: [], pullReceivers: [{ id: "c4home", hostId: HOME, queue_delivery: "pull" }] });
+  const PULL_HOME = registry({ hosts: [], pullReceivers: [{ id: "home", hostId: HOME, queue_delivery: "pull" }] });
   const pairing = (alias: string, door = "") => `rig host pair ${HOME_URL} --id ${alias}${door} (a person on ${HOME} approves; pairing gives this machine ` +
-    `full access to ${HOME}'s API, not only replies), then rig host doctor ${alias} so ${HOME} resolves.`;
-  const stagedWhy = `a queue create here is only staged for c4home. ${HOME}, the home this machine dials, can't collect it over that link; ` +
+    `full access to ${HOME}'s API, not only replies, and learns its id; if it says it couldn't, run rig host doctor ${alias}).`;
+  const pushStaged = " Rows already staged for home then go with rig queue staged --push --for home.";
+  const stagedWhy = `a queue create here is only staged for home. ${HOME}, the home this machine dials, can't collect it over that link; ` +
     `unless ${HOME} pulls from this machine over ssh, nothing collects the row. To reply by queue without that, pair with it: ` +
-    `rig host remove c4home (a pull receiver for ${HOME} keeps every create staged, even after pairing), then `;
+    `rig host remove home (a pull receiver for ${HOME} keeps every create staged, even after pairing), then `;
 
   it("a pull receiver for the home: the line says the link doesn't collect the row and, unless the home pulls over ssh, nothing does; then remove, pair, doctor and the reply", async () => {
     const sent = envelope(PERSON);
     const original = lastLine(sent);
     const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: PULL_HOME, dialHome: DIAL_HOME });
     expect(withoutLastLine(r.delivered)).toBe(withoutLastLine(sent));
-    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${stagedWhy}${pairing("c4home")} ${original.replace(/^↩ Reply/, "Then reply")}`);
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${stagedWhy}${pairing("home")}${pushStaged} ${original.replace(/^↩ Reply/, "Then reply")}`);
     expect(lastLine(r.delivered)).toContain(`rig queue create --destination ${PERSON} --human-intent update`);
     // What this machine can't see stays a condition, never a claim that nothing could collect it.
     expect(lastLine(r.delivered)).not.toContain("can't pull from it, so nothing collects");
@@ -325,13 +326,13 @@ describe("a person's reply to the home this machine dials (outside Talk)", () =>
     const sent = envelope(PERSON);
     const dialHome = { ...DIAL_HOME, headersFile: "/home/me/door pass's.headers" };
     const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: PULL_HOME, dialHome });
-    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${stagedWhy}${pairing("c4home", ` --headers-file '/home/me/door pass'\\''s.headers'`)} ` +
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${stagedWhy}${pairing("home", ` --headers-file '/home/me/door pass'\\''s.headers'`)}${pushStaged} ` +
       `${lastLine(sent).replace(/^↩ Reply/, "Then reply")}`);
     const plain = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING, dialHome: { ...DIAL_HOME, headersFile: "/home/me/door.headers" } });
     expect(lastLine(plain.delivered)).toContain(`rig host pair ${HOME_URL} --id <alias> --headers-file /home/me/door.headers (`);
   });
 
-  it("no entry for the home at all: the line names pair and doctor (nothing to remove)", async () => {
+  it("no entry for the home at all: the line names pair (nothing to remove, nothing staged)", async () => {
     const sent = envelope(PERSON);
     const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING, dialHome: DIAL_HOME });
     expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${HOME} is the home this machine dials, and nothing here routes ` +
@@ -340,20 +341,69 @@ describe("a person's reply to the home this machine dials (outside Talk)", () =>
 
   it("paired with the home but not doctored (O1's state after rig host pair): the line names only doctor", async () => {
     const sent = envelope(PERSON);
-    const reg = registry({ hosts: [{ id: "c4home", transport: "http", url: HOME_URL } as never] });
+    const reg = registry({ hosts: [{ id: "home", transport: "http", url: HOME_URL } as never] });
     const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, dialHome: DIAL_HOME });
-    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${HOME} is the home this machine dials, and its entry here (c4home) ` +
-      `doesn't know that id. Run rig host doctor c4home so ${HOME} resolves. ${lastLine(sent).replace(/^↩ Reply/, "Then reply")}`);
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${HOME} is the home this machine dials, and its entry here (home) ` +
+      `doesn't know that id. Run rig host doctor home so ${HOME} resolves. ${lastLine(sent).replace(/^↩ Reply/, "Then reply")}`);
   });
 
   it("paired, with a learned identity that disagrees: doctor's conflict, not \"doctor only\"", async () => {
     const sent = envelope(PERSON);
-    const reg = registry({ hosts: [{ id: "c4home", transport: "http", url: HOME_URL } as never] });
-    const bindings: LearnedHostBindingsFile = { version: 1, bindings: { c4home: { hostId: "host-other", firstObservedAt: "t", lastObservedAt: "t", observedUrl: HOME_URL } } };
+    const reg = registry({ hosts: [{ id: "home", transport: "http", url: HOME_URL } as never] });
+    const bindings: LearnedHostBindingsFile = { version: 1, bindings: { home: { hostId: "host-other", firstObservedAt: "t", lastObservedAt: "t", observedUrl: HOME_URL } } };
     const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, bindings, dialHome: DIAL_HOME });
-    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${HOME} is the home this machine dials, and its entry here (c4home) ` +
-      `doesn't resolve that id: it has learned another host id ('host-other'). rig host doctor c4home reports the conflict and how to resolve it. ` +
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: ${HOME} is the home this machine dials, and its entry here (home) ` +
+      `doesn't resolve that id: it has learned another host id ('host-other'). rig host doctor home reports the conflict and how to resolve it. ` +
       `${lastLine(sent).replace(/^↩ Reply/, "Then reply")}`);
+  });
+
+  it("an http entry for the home set to receive by pull: switch it to push and doctor it, not remove it and pair again", async () => {
+    const sent = envelope(PERSON);
+    const reg = registry({ hosts: [{ id: "home", transport: "http", url: HOME_URL, hostId: HOME, queue_delivery: "pull" } as never] });
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, dialHome: DIAL_HOME });
+    expect(lastLine(r.delivered)).toBe(`↩ No reply route to ${HOME} yet: a queue create here is only staged for home, which is set to receive ` +
+      `by pull. ${HOME}, the home this machine dials, can't collect it over that link; unless ${HOME} pulls from this machine over ssh, ` +
+      `nothing collects the row. To reply by queue without that, have home receive by push: rig host edit home --queue-delivery "", ` +
+      `then rig host doctor home to check that it reaches ${HOME}.${pushStaged} ${lastLine(sent).replace(/^↩ Reply/, "Then reply")}`);
+    expect(lastLine(r.delivered)).not.toContain("rig host remove");
+  });
+
+  it("the paired entry is the one at the home's base URL, or its origin as pairing writes it; another path there is another daemon", async () => {
+    const sent = envelope(PERSON);
+    const doctorOnly = (alias: string) => `its entry here (${alias}) doesn't know that id. Run rig host doctor ${alias} so ${HOME} resolves.`;
+    const proxied = registry({ hosts: [{ id: "other", transport: "http", url: `${HOME_URL}/other` } as never] });
+    const r1 = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: proxied, dialHome: DIAL_HOME });
+    expect(lastLine(r1.delivered)).toContain("To reply by queue, pair with it: rig host pair");
+    const atPath = { homeUrl: `${HOME_URL}/openrig/`, homeHostId: HOME };
+    const origin = registry({ hosts: [{ id: "home", transport: "http", url: HOME_URL } as never] });
+    const r2 = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: origin, dialHome: atPath });
+    expect(lastLine(r2.delivered)).toContain(doctorOnly("home"));
+    const samePath = registry({ hosts: [{ id: "home", transport: "http", url: `${HOME_URL}/openrig` } as never] });
+    const r3 = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: samePath, dialHome: atPath });
+    expect(lastLine(r3.delivered)).toContain(doctorOnly("home"));
+    // An unrelated entry whose URL doesn't parse doesn't hide the match.
+    const broken = registry({ hosts: [{ id: "broken", transport: "http", url: "not a url" } as never, { id: "home", transport: "http", url: HOME_URL } as never] });
+    const r4 = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: broken, dialHome: DIAL_HOME });
+    expect(lastLine(r4.delivered)).toContain(doctorOnly("home"));
+  });
+
+  it("names only the paired entry's own binding: another alias's unused binding for the home isn't this entry's state", async () => {
+    const sent = envelope(PERSON);
+    const reg = registry({ hosts: [{ id: "home", transport: "http", url: HOME_URL } as never] });
+    const stale = { hostId: HOME, firstObservedAt: "t", lastObservedAt: "t", observedUrl: "https://old-home.example:7433" };
+    const other: LearnedHostBindingsFile = { version: 1, bindings: { oldhome: stale } };
+    const r1 = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, bindings: other, dialHome: DIAL_HOME });
+    expect(lastLine(r1.delivered)).toContain("its entry here (home) doesn't know that id. Run rig host doctor home so");
+    expect(lastLine(r1.delivered)).not.toContain("oldhome");
+    const own: LearnedHostBindingsFile = { version: 1, bindings: { home: stale } };
+    const r2 = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, bindings: own, dialHome: DIAL_HOME });
+    expect(lastLine(r2.delivered)).toContain(`doesn't resolve that id: Host '${HOME}' has a learned binding for 'home'`);
+  });
+
+  it("the home's URL is one shell word in the pair command", async () => {
+    const sent = envelope(PERSON);
+    const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg: MISSING, dialHome: { homeUrl: "https://home.example:7433/a&b", homeHostId: HOME } });
+    expect(lastLine(r.delivered)).toContain("rig host pair 'https://home.example:7433/a&b' --id <alias> (");
   });
 
   it("from Talk, F5's answer-here line stays", async () => {
@@ -375,7 +425,7 @@ describe("a person's reply to the home this machine dials (outside Talk)", () =>
 
   it("a route that delivers (an http entry for the home) keeps the line as sent", async () => {
     const sent = envelope(PERSON);
-    const reg = registry({ hosts: [{ id: "c4home", transport: "http", url: HOME_URL, hostId: HOME } as never] });
+    const reg = registry({ hosts: [{ id: "home", transport: "http", url: HOME_URL, hostId: HOME } as never] });
     const r = await deliver({ sender: PERSON, text: sent, exactText: MESSAGE, reg, dialHome: DIAL_HOME });
     expect(r.delivered).toBe(sent);
   });

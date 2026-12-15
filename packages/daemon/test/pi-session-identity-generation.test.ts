@@ -394,7 +394,9 @@ describe("a protocol: pi-rpc fork's identity and attention", () => {
     core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "401 unauthorized" } }));
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
     await f.settle();
-    expect(f.posts.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    // The runner's turn-result report for its ended turn follows the Notification; the newest HOOK post is
+    // what this pins.
+    expect(f.posts.filter((p) => p.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
     expect(f.latest()).toMatchObject({ state: "needs_input", rawSubtype: "runtime_error", stale: false });
   });
 
@@ -460,7 +462,7 @@ describe("a protocol: pi-rpc fork's identity and attention", () => {
     core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "fresh failure" } }));
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
     await f.settle();
-    expect(f.posts.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    expect(f.posts.filter((p) => p.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
     expect(f.latest()).toMatchObject({ state: "needs_input", rawSubtype: "runtime_error" });
   });
 

@@ -20,7 +20,7 @@ import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot
 import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_cli_attachment.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
+import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, screenWithoutPromptSuggestion, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
 import { readSendOutcome } from "../src/domain/connection-contract.js";
 import { SeatDeliveryGuard, resolveGuardTarget, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -2999,6 +2999,19 @@ describe("SessionTransport", () => {
       expect(evidence()).toMatchObject([{ admitted: { outboxIds: [row.outboxId] }, messageId: row.outboxId }]);
     });
 
+    it("admits only the members a combined wake wrote, not one its recheck dropped before writing (#4839)", async () => {
+      seedCanonicalRig();
+      db.exec(outboxEntriesSchema.sql);
+      const outbox = new OutboxHandler(db);
+      const kept = outbox.record({ senderSession: "sender@my-rig", destinationSession: "dev-impl@my-rig", body: "hello" });
+      const dropped = outbox.record({ senderSession: "alice@external", destinationSession: "dev-impl@my-rig", body: "later" });
+      await createTransport(typing(), { eventBus: new EventBus(db) }).send("dev-impl@my-rig", "hello\nlater", {
+        committedOutboxIds: [kept.outboxId, dropped.outboxId],
+        recheckMembers: () => ({ text: "hello", outboxIds: [kept.outboxId] }),
+      });
+      expect(evidence()).toMatchObject([{ admitted: { outboxIds: [kept.outboxId] } }]);
+    });
+
     it("names the occupant the send was for, even when a new one takes the seat while it runs", async () => {
       const { node } = seedCanonicalRig();
       const ordinal = (db.prepare("SELECT MAX(generation_ordinal) AS m FROM occupant_tenures WHERE node_id = ?").get(node.id) as { m: number | null }).m ?? 0;
@@ -3723,6 +3736,19 @@ describe("a Claude prompt suggestion is not a person's draft", () => {
     expect(classifyPaneActivity(framedLayout(plainPrompt))).toMatchObject({ state: "agent_idle" });
     expect(classifyPaneActivity(warningLayout(plainPrompt))).toMatchObject({ state: "attention", reason: "prompt_draft" });
     expect(classifyPaneActivity(unframedLayout(plainPrompt))).toMatchObject({ state: "attention", reason: "prompt_draft" });
+  });
+
+  it("a captured screen drops a faint suggestion and keeps typed text", () => {
+    const cleaned = screenWithoutPromptSuggestion(framedLayout(plainPrompt), framedLayout(faintPrompt));
+    expect(cleaned).not.toContain(SUGGESTION);
+    expect(cleaned.split("\n")).toContain("❯");
+    expect(cleaned).toContain("● Done.");
+    // Typed text has no faint styling, so the plain capture comes back unchanged; so does a missing styled capture.
+    expect(screenWithoutPromptSuggestion(framedLayout(plainPrompt), framedLayout(plainPrompt))).toBe(framedLayout(plainPrompt));
+    expect(screenWithoutPromptSuggestion(framedLayout(plainPrompt), null)).toBe(framedLayout(plainPrompt));
+    // Typed text followed by a faint suffix isn't all faint, so the line stays as captured.
+    const mixed = "❯ owned\x1b[2m ghost suffix\x1b[22m";
+    expect(screenWithoutPromptSuggestion(framedLayout("❯ owned ghost suffix"), framedLayout(mixed))).toBe(framedLayout("❯ owned ghost suffix"));
   });
 
   it("promptTextIsFaint is true only when the last prompt line has text and all of it is faint", () => {

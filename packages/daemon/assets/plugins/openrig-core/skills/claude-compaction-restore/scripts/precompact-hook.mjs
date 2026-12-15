@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const skillRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -333,7 +334,8 @@ function runFinisher(jobPath) {
       const markerPath = pendingMarkerPath(job.input);
       const published = isCurrentJob(job.input, job.jobId);
       if (published) writeJsonAtomic(markerPath, marker);
-      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker };
+      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker,
+        transcriptPath: parsed.jsonlPath || null, untilByte: parsed.untilByte ?? untilByteOf(job.args) };
     } catch (error) {
       outcome = { ok: false, reason: error.message };
     }
@@ -342,6 +344,26 @@ function runFinisher(jobPath) {
   }
   writeJsonAtomic(job.resultPath, { jobId: job.jobId, ...outcome, endedAt: nowIso() });
   fs.rmSync(jobPath, { force: true });
+  recordKeepReason(job.input, job.jobId, outcome);
+}
+
+// The byte limit this build handed the writer (--until-byte), when it read a transcript at all.
+function untilByteOf(args) {
+  const at = Array.isArray(args) ? args.indexOf("--until-byte") : -1;
+  const value = at >= 0 ? Number(args[at + 1]) : NaN;
+  return Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+// A published packet gets its durable keep reason as soon as its result is on disk, so the opt-in packet limit never sees a
+// finished packet without one. The shared module is the one the bridge and the daemon load; if it can't load or write, the
+// packet simply has no keep reason and is never selected for removal. The restore itself never depends on this step.
+function recordKeepReason(input, jobId, outcome) {
+  if (!outcome.ok || !outcome.published) return;
+  try {
+    const retention = createRequire(import.meta.url)("../../../hooks/scripts/packet-retention.cjs");
+    retention.recordKeep({ home: getOpenRigHome(), session: sessionKey(input), jobId, now: nowIso(),
+      transcriptPath: outcome.transcriptPath, untilByte: outcome.untilByte });
+  } catch { /* retention is optional: a restore never waits on or fails because of it */ }
 }
 
 if (process.argv[2] === "--finish") {

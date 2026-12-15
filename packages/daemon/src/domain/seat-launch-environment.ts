@@ -13,6 +13,7 @@ import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js
 import { parseLiteralLaunchWords, powershellQuote, renderWindowsLaunch, renderWindowsArgvForwarder } from "../adapters/windows-launch.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { resolveWindowsCommand } from "./windows-command.js";
+import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
 
@@ -137,7 +138,7 @@ export function seatRigReachPaths(env: Readonly<Record<string, string | undefine
 /** The same alias path is inspected by the advisory and created by the actual launch. */
 function rigAliasDirectory(home: string, cli: string, cwd = process.cwd(), platform: string = process.platform): string {
   const identity = createHash("sha256").update(cli);
-  if (platform === "win32") identity.update("\0windows-seat-bin-v5");
+  if (platform === "win32") identity.update("\0windows-seat-bin-v6");
   return path.resolve(cwd, home, "run", "seat-bin", identity.digest("hex"));
 }
 
@@ -314,8 +315,17 @@ export class SeatLaunchEnvironment {
     launcherPrefix?: string;
     /** A runner may wrap its child while still requiring a verified launch environment itself. */
     failClosed?: true;
+    /** The command is an OpenRig Pi-protocol runner launch (Pi or a pi-rpc harness): on Windows its leading
+     *  assignments are the runner's environment, as for Pi. */
+    runnerLaunch?: true;
     /** A pinned Claude command already names its executable. */
     claudeShellLookup?: false;
+    /** Classic Claude only: a file the pane shell writes what its `claude` lookup found to, before Claude starts: the file's
+     *  path, or `alias` or `function` (never an alias's text). The launch's record reads it, so it names the start path
+     *  the shell actually used rather than a `claude` looked up again on Claude's own PATH. */
+    claudeLookupFile?: string;
+    /** A native Windows OMP terminal UI launch, rendered from its options: its POSIX command isn't a word list. */
+    nativeOmp?: OmpLaunchOpts;
     /** In-place restart only: the shell that will run this command. The pane foreground is the running agent, so it is not probed. Set => a refusal throws. */
     launchShell?: string;
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
@@ -392,11 +402,16 @@ export class SeatLaunchEnvironment {
       if (target.runtime === "pi" && selectedPiHome) env.PI_CODING_AGENT_DIR = selectedPiHome;
       if (this.launchPlatform === "win32") {
         if (!searchPath) throw new Error("Launch PATH unavailable");
+        if (target.nativeOmp) {
+          return buildWindowsOmpLaunch(target.nativeOmp, { searchPath, pathExt: readPlatformEnv(this.sessionEnv, "PATHEXT", platform),
+            resolveCwd: this.daemonCwd, seatEnv: env, wrapper: wrapperArgv, prependPath: binDir });
+        }
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
         // Classic Claude prefixes command-scoped assignments (renderer, resume
-        // marker, compaction packet root). Decode every leading assignment word
-        // into the child environment, as a POSIX shell would.
-        if (target.runtime === "claude-code") {
+        // marker, compaction packet root), and the native Pi runner command its
+        // launch PATH. Decode every leading assignment word into the child
+        // environment, as a POSIX shell would.
+        if (target.runtime === "claude-code" || target.runtime === "pi" || target.runnerLaunch) {
           const words = parseLiteralLaunchWords(command);
           while (words[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
             const assignment = words.shift()!;
@@ -406,8 +421,8 @@ export class SeatLaunchEnvironment {
           // The classic builders pin an executable with POSIX `exec`. Native
           // ProcessStartInfo already starts that executable directly; `exec`
           // is not a Windows executable and must not become FileName.
-          if (words[0] === "exec") words.shift();
-          if (!words[0]) throw new Error("Pinned Claude launch executable unavailable");
+          if (target.runtime === "claude-code" && words[0] === "exec") words.shift();
+          if (!words[0]) throw new Error("Pinned launch executable unavailable");
           command = words.map(shellQuote).join(" ");
         }
         if (clearing && homeVar && configuredHome !== undefined) env[homeVar] = configuredHome;
@@ -436,11 +451,24 @@ export class SeatLaunchEnvironment {
         const token = !accountHome && target.claudeTokenStep && shell !== "fish" ? [target.claudeTokenStep] : [];
         if (!accountHome && target.claudeTokenStep && !token.length) target.onClaudeTokenOmitted?.(shellCantRunTokenStep(shell));
         if (target.claudeShellLookup === false) return [...token, launch].join("\n");
+        // What the shell's lookup found, by the shape of `command -v`'s answer and never its text, for the launch's record.
+        // An alias is matched first: its text can hold a slash (`alias claude='/opt/bin/claude --flag'`) without being a
+        // path, and ksh93 answers with the alias's quoted text alone ('…', or $'…' when it holds a quote). A relative answer
+        // (a relative PATH entry, in bash) is made absolute against the pane's directory, where it was looked up.
+        const lookupRecord = target.claudeLookupFile ? [
+          "case \"$_openrig_claude_executable\" in 'alias '*|\\'*|\\$\\'*) _openrig_claude_lookup=alias ;; " +
+            "/*) _openrig_claude_lookup=\"$_openrig_claude_executable\" ;; */*) _openrig_claude_lookup=\"$PWD/$_openrig_claude_executable\" ;; " +
+            "'') _openrig_claude_lookup=none ;; *) _openrig_claude_lookup=function ;; esac",
+          `printf '%s\\n' "$_openrig_claude_lookup" > ${shellQuote(target.claudeLookupFile)} 2>/dev/null || :`,
+        ] : [];
         // ksh calls a function without exporting a leading assignment that isn't already
-        // exported, so it keeps the form above, where every assignment reaches Claude.
+        // exported, so it keeps the form above, where every assignment reaches Claude. ksh and mksh, which source the
+        // launch as bash does, record their lookup first.
         if (!["bash", "zsh", "sh", "dash"].includes(shell)) {
           if (wrapped) throw new Error("Non-POSIX pane");
-          return [...token, launch].join("\n");
+          const kshLookup = ["ksh", "mksh"].includes(shell) && lookupRecord.length
+            ? ["_openrig_claude_executable=$(command -v claude) || _openrig_claude_executable=", ...lookupRecord] : [];
+          return [...kshLookup, ...token, launch].join("\n");
         }
         // A file command must replace the staging subshell so tmux observes
         // Claude as the foreground process. Keep aliases/functions intact and
@@ -454,18 +482,21 @@ export class SeatLaunchEnvironment {
           '  esac',
           // A launch_wrapper needs claude's executable file. A function or alias named claude may carry the person's settings,
           // so it isn't looked past; the refusal names which it is, by the shape of `command -v`'s answer, never its text.
-          ...(wrapped ? [...token, launch, 'else', '  case "$_openrig_claude_executable" in',
+          ...(wrapped ? [...lookupRecord, ...token, launch, 'else', '  case "$_openrig_claude_executable" in',
             `    'alias '*) printf '%s\\n' '${WRAPPED_CLAUDE_LOOKUP_REFUSAL("alias")}' >&2 ;;`,
             "    */*|'') printf '%s\\n' 'OpenRig: launch_wrapper unavailable; no agent started.' >&2 ;;",
             `    *) printf '%s\\n' '${WRAPPED_CLAUDE_LOOKUP_REFUSAL("function")}' >&2 ;;`,
             '  esac', '  false', 'fi']
-            : ['fi', ...token, launch]),
+            : ['fi', ...lookupRecord, ...token, launch]),
         ].join("\n");
       }
+      // A clear's configured Codex home, which the account step's export would set, is an assignment for the env form below.
+      // A home already assigned keeps winning over it, as it does over the export.
+      if (target.runtime === "codex" && clearing && configuredHome !== undefined && env.CODEX_HOME === undefined) env.CODEX_HOME = configuredHome;
       const assignments = Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`));
-      // A long Pi command is exec'd from a staged script, and exec takes one command: `exec unset …; …` started no agent.
-      // Its account step goes to env as -u instead (the selected home is already an assignment above).
-      if (target.runtime === "pi" && accountStep) {
+      // A Codex or long Pi command is exec'd from a staged script, and exec takes one command: `exec unset …; …` started no
+      // agent. Its account step goes to env as -u instead (the selected home is already an assignment above).
+      if ((target.runtime === "pi" || target.runtime === "codex") && accountStep) {
         const unset = [...(clearing && homeVar ? [homeVar] : []), ...(accountHome || selectedPiHome ? scrub : [])];
         return `/usr/bin/env ${unset.map((name) => `-u ${name}`).join(" ")} ${assignments.join(" ")} PATH=${shellQuote(binDir)}:"$PATH" ${target.launcherPrefix ?? ""}${prefix}${command}`;
       }

@@ -71,6 +71,38 @@ describe("quoted approval text above Claude's current input box", () => {
     }
   });
 
+  // A permission dialog draws numbered answers too, so it read as a choice and the wake ladder routed it as one. Its footer
+  // names it a permission prompt. AskUserQuestion and the plan approval stay choices; nothing is typed into either kind.
+  it.each(Object.entries(nativeDialogs))("a native %s screen reads as the kind of prompt it is", (name, pane) => {
+    const reason = /^(?:bash|write|edit)/.test(name) ? "permission_prompt" : "selection_prompt";
+    for (const options of [{ runtime: "claude-code" }, {}]) {
+      expect(classifyPaneActivity(pane, options), JSON.stringify(options)).toMatchObject({ state: "attention", reason });
+    }
+  });
+  it("2.1.300's permission menus and 2.1.330's read outside the working directories read as permission prompts", () => {
+    for (const pane of [permission.bash!, permission.edit!, readOutside, tall(readOutside)]) {
+      expect(classifyPaneActivity(pane, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    }
+  });
+  // Only the current dialog's own footer row counts. Text that mentions the footer doesn't, wherever it sits.
+  // Plain reply text, so only the footer's mention is under test.
+  const reply = "● I read the dialog's text.";
+  const choice = ["● Pick one:", "❯ 1. Keep the branch", "  2. Rebase it"];
+  const choiceWithProse = [...choice, "  Tab to amend and Esc to cancel come from the dialog's footer."].join("\n");
+  it.each([
+    ["a reply that mentions both phrases, captured while it's still drawing", [reply, "● The footer text is: Tab to amend; Esc to cancel."].join("\n")],
+    ["a reply that quotes the footer row, with no dialog", [reply, "● The footer row reads:", "  Esc to cancel · Tab to amend"].join("\n")],
+    ["a numbered choice followed by prose that mentions the footer", choiceWithProse],
+    ["a draft in the input box that mentions both phrases", [reply, ...input(null, "❯ Please explain Tab to amend and Esc to cancel")].join("\n")],
+  ])("%s isn't read as a permission prompt", (_name, pane) => {
+    for (const options of [{ runtime: "claude-code" }, { runtime: "claude-code", currentClaudeDialogueOnly: true }, {}]) {
+      expect(classifyPaneActivity(pane, options), JSON.stringify(options)).not.toMatchObject({ reason: "permission_prompt" });
+    }
+  });
+  it("a numbered choice followed by prose that mentions the footer stays a choice", () => {
+    expect(classifyPaneActivity(choiceWithProse, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "selection_prompt" });
+  });
+
   it("reads the constructed prompt above an empty input box as no dialogue for Claude, and as attention without a runtime", () => {
     // Its selector row sits at column 0 right above the box, where Claude's status row goes, and the status reader takes a
     // selector-shaped row there as work (mid_work_pattern). Either way the send goes through.
@@ -97,6 +129,33 @@ describe("quoted approval text above Claude's current input box", () => {
 // and the capture keeps those blank rows. The same boundary must hold there: quoted text is history beside a running
 // turn, and a real dialogue is attention.
 const tall = (pane: string) => `${pane}\n${Array<string>(25).fill("").join("\n")}`;
+// Claude Code 2.1.330 in auto mode: its first read outside the working directories, a numbered menu with the permission footer
+// (a native screen, paths and seat renamed).
+const readOutside = [
+  "● Reading 2 files… (ctrl+o to expand)",
+  "  ⎿  ~/workspace/missions/core-m1/SPEC.md",
+  "─".repeat(80),
+  " Read outside the working directories",
+  "╌".repeat(80),
+  " Read(/home/user/workspace/demo-ops/missions/digest-since/SPEC.md",
+  " · lines 1-1)",
+  "╌".repeat(80),
+  " Auto mode and the sandbox read outside the working directories without asking.",
+  " Yes or No answers for this read; the rest is for later reads. Block: the file",
+  " tools refuse reads outside the working directories in every project. The",
+  " sandbox doesn't enforce it on this machine (off, filesystem rules relaxed,",
+  " managed read-path lock on, or working directory name has glob characters).",
+  " Auto mode asks before each shell command it can't check. To undo, remove",
+  " permissions.blockReadsOutsideWorkingDirectories from your user settings; file",
+  " tools follow next session, sandboxed commands at once.",
+  " Allow this read outside the working directories?",
+  " ❯ 1. Yes, and keep allowing any reads outside the working directories",
+  "   2. No, and block reads outside the working directories from now on",
+  "   3. No, and ask again next time",
+  "   4. Yes, but ask again next time",
+  " Esc to cancel · Tab to amend",
+  `${"─".repeat(65)} dev-impl@demo ─`,
+].join("\n");
 
 describe("in a tall pane, with Claude's input box drawn high above blank rows", () => {
   it("quoted approval text is still history while Claude's timer row shows the turn running", () => {
@@ -251,7 +310,7 @@ describe("a send to a working Claude seat with quoted approval text", () => {
       expect(delivered.result.ok, JSON.stringify(delivered.result)).toBe(true);
       expect(delivered.pasted).toBe(1);
     }
-    for (const pane of [nativeDialogs.bash339!, nativeDialogs.ask339!, nativeDialogs.planApproval339!, tall(nativeDialogs.edit330!)]) {
+    for (const pane of [nativeDialogs.bash339!, nativeDialogs.ask339!, nativeDialogs.planApproval339!, tall(nativeDialogs.edit330!), readOutside]) {
       const refused = await send(pane, "Stop", 90_000);
       expect(refused.result).toMatchObject({ ok: false, reason: "target_needs_input" });
       expect(refused.pasted).toBe(0);

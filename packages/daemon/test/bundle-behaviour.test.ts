@@ -75,6 +75,39 @@ describe("wrapper preview agrees with preserved source destinations (#4352)", ()
     expect(view.unknownBeforeLaunch.filter(item => item.reason.includes("same file name"))).toEqual([]);
   });
 
+  it("does not reserve a missing plugin id as a discovered skill id", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/worker/agent.yaml", "name: worker\nversion: '1'\nresources:\n  plugins:\n    - {id: x, source: {kind: local, path: plugins/base}}\nimports:\n  - ref: local:../stock\nprofiles:\n  default:\n    uses:\n      plugins: ['stock:x', 'mine:stock:x']\n");
+    files.set("agents/stock/agent.yaml", "name: stock\nversion: '1'\nresources:\n  plugins:\n    - {id: x, source: {kind: local, path: plugins/base}}\nprofiles: {}\n");
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../worker\nresources:\n  plugins:\n    - {id: 'stock:x', source: {kind: local, path: plugins/own}}\nprofiles:\n  default:\n    adds:\n      uses:\n        plugins: ['stock:x']\n");
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(view.writes.filter(write => write.kind === "plugins").map(write => write.path).sort())
+      .toEqual([".claude/plugins/mine:stock:x", ".claude/plugins/stock:x"]);
+    expect(view.alsoRuns.find(file => file.pathOrRef === "mine:stock:x")?.resolution).toBe("unresolved");
+  });
+
+  it("does not reserve an ambiguous skill id as a not-found discovered id", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/worker/agent.yaml", "name: worker\nversion: '1'\nimports:\n  - ref: local:../stock\n  - ref: local:../ambiguous-a\n  - ref: local:../ambiguous-b\nprofiles:\n  default:\n    uses:\n      skills: ['stock:x', 'mine:stock:x']\n");
+    files.set("agents/stock/agent.yaml", "name: stock\nversion: '1'\nresources:\n  skills:\n    - {id: x, path: skills/base}\nprofiles: {}\n");
+    for (const name of ["ambiguous-a", "ambiguous-b"]) {
+      files.set(`agents/${name}/agent.yaml`, "name: mine\nversion: '1'\nresources:\n  skills:\n    - {id: 'stock:x', path: skills/base}\nprofiles: {}\n");
+      files.set(`agents/${name}/skills/base/SKILL.md`, name);
+    }
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../worker\nresources:\n  skills:\n    - {id: 'stock:x', path: skills/own}\nprofiles:\n  default:\n    adds:\n      uses:\n        skills: ['stock:x']\n");
+    files.set("agents/stock/skills/base/SKILL.md", "Stock");
+    files.set("agents/mine/skills/own/SKILL.md", "Own");
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(view.writes.filter(write => write.kind === "skills").map(write => write.path).sort())
+      .toEqual([".claude/skills/mine:stock:x", ".claude/skills/stock:x"]);
+    expect(view.toldFiles.find(file => file.pathOrRef === "mine:stock:x")?.resolution).toBe("unresolved");
+    expect(view.unknownBeforeLaunch.some(item => item.reason.includes("Ambiguous packaged resource selection"))).toBe(true);
+  });
+
   it("deduplicates stock aliases by origin before deciding which id is occupied", () => {
     const files = fixture();
     files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));

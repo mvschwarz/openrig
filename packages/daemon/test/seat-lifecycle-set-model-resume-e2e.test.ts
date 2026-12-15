@@ -31,9 +31,10 @@ import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-s5f4-e2e-${process.pid}`;
+const SOCK = tmuxFixtureName("s5f4-e2e");
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 delete cleanEnv.TMUX;
 delete cleanEnv.TMUX_TMPDIR;

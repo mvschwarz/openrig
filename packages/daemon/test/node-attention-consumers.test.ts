@@ -30,7 +30,7 @@ describe("served seat attention across the rig, CLI and TUI", () => {
     // #2456: a handover whose successor started without a required startup file marks that successor, and only it.
     { name: "a successor started without a required startup file", signal: false, hook: "idle", cause: "required_missing", expected: true },
     { name: "a later session clears an earlier successor's missing required file", signal: false, hook: "idle", cause: "required_missing_earlier", expected: false },
-    // A Codex seat at an approval prompt that no hook reports: only the cached pane reading sees it (ring 2, ovh07).
+    // A Codex seat at an approval prompt that no hook reports: only the cached pane reading sees it (ring 2).
     { name: "a prompt only the pane reading sees", signal: null, hook: null, cause: "none", pane: true, expected: true },
     { name: "the pane reading after a stale hook", signal: null, hook: "unknown", cause: "none", pane: true, expected: true },
     { name: "after a daemon restart, with no arbitrated state yet", signal: null, hook: null, cause: "none", pane: true, restart: true, expected: true },

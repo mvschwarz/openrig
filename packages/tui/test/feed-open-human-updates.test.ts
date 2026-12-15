@@ -23,6 +23,17 @@ it("joins receipt history without duplicating an open update or replacing its cu
   expect(merged.sources.find(s => s.source === "delivered updates")?.state).toBe("available");
 });
 
+it("sorts equally urgent updates across UTC offsets and fractional-second formats", () => {
+  const rows = [
+    { ...current("offset"), at: "2026-10-01T14:00:00+02:00" },
+    { ...current("newest"), at: "2026-10-01T12:00:00.001Z" },
+    { ...current("unknown"), at: null },
+  ];
+  expect(composeHumanUpdates(read(rows), null)!.items.map(i => i.id)).toEqual([
+    "queue-update:newest", "queue-update:offset", "queue-update:unknown",
+  ]);
+});
+
 it("keeps older urgent current updates ahead of newer routine delivered history", () => {
   const merged = composeHumanUpdates(read([current()]), delivered("other"))!;
   expect(merged.items.map(i => i.id)).toEqual(["queue-update:fyi", "human-update:other"]);

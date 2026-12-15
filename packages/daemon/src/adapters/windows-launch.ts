@@ -28,7 +28,7 @@ export function parseLiteralLaunchWords(command: string): string[] {
 }
 
 export function powershellQuote(value: string): string {
-  return "'" + value.replace(/'/g, "''") + "'";
+  return "'" + value.replace(/['‘’‚‛]/g, "$&$&") + "'";
 }
 
 /** A script shim must encode its dynamic $args too: PowerShell 5's native
@@ -39,7 +39,9 @@ export function renderWindowsArgvForwarder(executable: string, prefix: readonly 
     + String.raw`  '"' + [regex]::Replace([regex]::Replace([string]$openrigWord, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'` + "\n}\n"
     + `$openrigStart = New-Object System.Diagnostics.ProcessStartInfo\n$openrigStart.UseShellExecute = $false\n`
     + `$openrigStart.FileName = ${powershellQuote(executable)}\n$openrigStart.Arguments = $openrigQuoted -join ' '\n`
-    + `$openrigStart.WorkingDirectory = (Get-Location).ProviderPath\n`
+    // rig.cmd starts PowerShell with -File (no calling line). PowerShell 5 can
+    // misread brackets in that initial directory. In a running shell honor Set-Location.
+    + `$openrigStart.WorkingDirectory = if ($MyInvocation.Line) { (Get-Location).ProviderPath } else { [Environment]::CurrentDirectory }\n`
     + `$openrigChild = [Diagnostics.Process]::Start($openrigStart)\ntry { $openrigChild.WaitForExit(); $global:LASTEXITCODE = $openrigChild.ExitCode } finally { $openrigChild.Dispose() }\n`;
 }
 
@@ -78,15 +80,20 @@ export function prepareWindowsLaunch(command: string, preparation: string): stri
   return command.replace(start, preparation + "\n" + start);
 }
 
-/** Match managed env -i admission while retaining auth only by pane variable name. */
+/** Match managed env -i admission while retaining auth only by pane variable name. `nonemptyInherited` names are left out when
+ * empty, except a name in `declared`: as on POSIX, a variable the seat declared stays even when empty. Windows names are the same
+ * in any case, so the comparison ignores case. */
 export function renderWindowsManagedLaunch(executable: string, args: readonly string[], cwd: string,
-  environment: Readonly<Record<string, string>>, inherited: readonly string[], beforeStart = "", nonemptyInherited: readonly string[] = []): string {
+  environment: Readonly<Record<string, string>>, inherited: readonly string[], beforeStart = "", nonemptyInherited: readonly string[] = [],
+  declared: readonly string[] = []): string {
   const names = [...new Set(inherited)];
-  if ([...Object.keys(environment), ...names, ...nonemptyInherited].some(name => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && name.toUpperCase() !== "PROGRAMFILES(X86)")) throw new Error("Invalid managed environment name");
+  const kept = new Set(declared.map(name => name.toUpperCase()));
+  const dropWhenEmpty = nonemptyInherited.filter(name => !kept.has(name.toUpperCase()));
+  if ([...Object.keys(environment), ...names, ...dropWhenEmpty].some(name => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && name.toUpperCase() !== "PROGRAMFILES(X86)")) throw new Error("Invalid managed environment name");
   const entries = Object.entries(environment).map(([key, value]) => `${powershellQuote(key)}=${powershellQuote(value)}`).join("; ");
   return `& {\n$global:LASTEXITCODE = 1\n$ErrorActionPreference = 'Stop'\n$openrigChildEnv = @{${entries}}\n`
     + `$openrigPaneEnv=@{}; foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) { $openrigPaneEnv[$entry.Key] = $entry.Value }\nforeach ($openrigName in @(${names.map(powershellQuote).join(", ")})) { if ($openrigPaneEnv.Contains($openrigName)) { $openrigChildEnv[$openrigName] = $openrigPaneEnv[$openrigName] } }\n`
-    + `foreach ($openrigName in @(${nonemptyInherited.map(powershellQuote).join(", ")})) { if ($openrigChildEnv.ContainsKey($openrigName) -and [string]::IsNullOrEmpty($openrigChildEnv[$openrigName])) { $openrigChildEnv.Remove($openrigName) } }\n`
+    + `foreach ($openrigName in @(${dropWhenEmpty.map(powershellQuote).join(", ")})) { if ($openrigChildEnv.ContainsKey($openrigName) -and [string]::IsNullOrEmpty($openrigChildEnv[$openrigName])) { $openrigChildEnv.Remove($openrigName) } }\n`
     + `$openrigStart = New-Object System.Diagnostics.ProcessStartInfo\n$openrigStart.UseShellExecute = $false\n$openrigStart.FileName = ${powershellQuote(executable)}\n`
     + `$openrigStart.WorkingDirectory = ${powershellQuote(cwd)}\n$openrigStart.Arguments = ${powershellQuote(windowsArguments(args))}\n$openrigStart.EnvironmentVariables.Clear()\n`
     + `foreach ($openrigName in $openrigChildEnv.Keys) { $openrigStart.EnvironmentVariables[$openrigName] = $openrigChildEnv[$openrigName] }\n`

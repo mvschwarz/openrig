@@ -38,7 +38,7 @@ to `main`. In the PR description, say which layers you ran and which you could n
 | Layer | Command | What it proves | What it cannot prove | When to run it |
 |---|---|---|---|---|
 | Typecheck | `npm run lint` | Builds the daemon, then `tsc --noEmit` passes for daemon, ui, cli and tui | Any runtime behaviour. Formatting. | Every change |
-| Build | `npm run build` | All four workspaces compile (the UI also runs `vite build`) | That the *published* package is complete (see Packaging) | Every change |
+| Build | `npm run build` | All five workspaces compile, `work-rules` first (the UI also runs `vite build`) | That the *published* package is complete (see Packaging) | Every change |
 | Repo checks | `npm run test:repo` | Builds the daemon, then runs `node --test --test-concurrency=1 scripts/*.test.mjs`, `scripts/check-first-run-references.mjs`, `scripts/check-docs-guard.mjs`, `mirror-skills --check` (skill homes, generated copies, layout and digests) and `generate-context-packs --check` | Package behaviour | Every change. It matters most when you touch `scripts/`, `docs/` or skills. |
 | Package suites | `npm run test:workspaces`. One package: `npm run test -w packages/cli`. One file, from the repo root: `npx vitest run packages/cli/test/<file>.test.ts` | Vitest unit and integration tests for daemon, cli and tui. Some of them start real scenario daemons, tmux sessions and stub runners. | The installed package. Real Claude Code or Codex. CI's sandbox conditions (see CI). | Every change (`npm test` covers it) |
 | Web UI suite | `npm run test:ui` | jsdom unit tests for `packages/ui` | Real browser rendering | When you touch `packages/ui`, or a daemon API the UI reads. The web UI is in maintenance mode, so this suite is advisory locally and is not part of `npm test`. |
@@ -68,6 +68,10 @@ The TUI has its own vitest suite (`npm run test -w packages/tui`, which builds t
 and runs in the `tui` leg of `package-tests`; `npm run test:tui-package` launches the packed
 TUI in demo mode. The `tui_socket` scenario surface exists, but the only scenarios that use it
 are not yet runnable checks.
+
+The daemon imports `@openrig/work-rules` from that package's build, so on a fresh clone run
+`npm run build -w packages/work-rules` before `npm run test -w packages/daemon` on its own.
+`npm run build`, `npm test` and `npm run lint` build it first already.
 
 ### Gotchas that cost people time
 
@@ -151,6 +155,40 @@ paths, network addresses, email addresses. It never fails because of a finding. 
 matched text locally (credentials show only their first characters), run
 `node scripts/portability-report.mjs`. By default it compares the
 merge-base with `origin/main` against `HEAD`; pass `--staged` to check staged changes instead.
+
+`.github/workflows/windows-install-smoke.yml` (job `windows-install-smoke`) covers the
+[experimental native Windows starter](../reference/windows-support-experiment.md) on
+`windows-latest`. It runs on manual dispatch and on pull requests that change the Windows
+installer, the package build scripts or `packages/cli`'s manifest and scripts. It runs the
+installer tests natively (their Windows-only cases skip on Linux), builds with
+`npm run build:package`, installs the packed CLI into a fresh prefix, and runs the installed
+`rig --version`, `scripts/check-abi.mjs` and `rig setup --dry-run`. It installs no psmux and
+starts no daemon or team, so it does not cover runtime behaviour.
+
+`.github/workflows/windows-native-cli-tests.yml` (job `windows-native-cli-tests`) runs a fixed
+set of CLI test files on `windows-latest`: the native local-copy tests for `rig file copy`
+(they skip on Linux), and the Windows Terminal and `rig ui open` tests, whose platform and
+launcher are injected. It runs on manual dispatch and on pull requests that change those
+sources or tests. It builds the daemon package for its imports and then runs the files with
+`npm run test -w packages/cli`. The same job runs five daemon test files with
+`npm run test -w packages/daemon`. They cover file replacement with a Unicode `TEMP`,
+the seat shell's working directory and
+Pi and OMP runner launch, resume and recovery with PowerShell, fixtures and loopback RPC.
+The OMP TUI tests use a fixture pane and OMP launcher entry with real PowerShell and the
+Windows process table to verify launch, resume, early exit and pane process detection.
+A separate step tests in-memory PowerShell compilation for job probes and Claude launch
+with a Unicode `TEMP` and a synthetic key file. The Windows PowerShell 5.1 cases
+require a non-ANSI path with a usable short name. The API-key launch also runs in
+PowerShell 7 without that requirement. Local runs skip this case if `pwsh.exe`
+is absent from PATH.
+The community Pi RPC step runs a fixture runner through Windows PowerShell and checks
+how the runner resolves an explicit executable and an npm-installed command shim.
+The job needs no desktop, psmux download, running daemon or team. Add new Windows test
+files to both the job's file list and its path filter.
+
+The ACP step uses fixture agents to test cooperative cancellation through `rig acp cancel`
+and `rig exec cancel`, Windows connector discovery, and adapter lookup through a relative
+`PATH` entry when `rig exec run` changes the working directory.
 
 The UI suite is a CI matrix leg even though it is advisory locally. Check your PR's status to
 see whether a red UI leg is treated as blocking. Branch-protection settings are not in the
@@ -380,10 +418,13 @@ historical markers, not executable fault injections.
 ### Ordinary CLI journeys with stub seats
 
 `packages/daemon/test/stub-cli-journeys.integration.test.ts` reuses the scenario
-helpers with one private daemon and two stub rigs. It checks three contracts
-through the real CLI: verified send appears in the addressed pane but not its
+helpers with one private daemon and two stub rigs. Among others, it checks these
+contracts through the real CLI: verified send appears in the addressed pane but not its
 sibling; current-rig and explicit rig listings contain exactly the expected seats;
-and a filtered stream item survives daemon restart and an idempotent emit retry.
+a filtered stream item survives daemon restart and an idempotent emit retry; and a
+watchdog periodic reminder is typed into the addressed pane and recorded in its
+history, and after `rig watchdog stop` it is never evaluated again while a second job
+at the same seat keeps being delivered (a never-due job is the negative control).
 
 After building, run the focused file with:
 
@@ -524,6 +565,16 @@ seat's launch script (delivered through `env.stub_scripts`) fires the real preco
 restore seams in order, and impl's own pane carries the injected directive. It runs with
 the local runner, not in CI (container mode refuses `env.stub_scripts` loud and named), and
 its seeded wrong-seat-restore negative case is not armed yet.
+`watchdog` has partial coverage as a case in `stub-cli-journeys.integration.test.ts`, not
+as a YAML scenario: the step verbs can't register a job after `up` or stop it once a
+delivery is seen, and `expect` has no absence form. A periodic reminder is typed into the
+addressed stub pane (not the other rig's) and recorded as sent; after `rig watchdog stop`
+the job has no evaluation dated after the stop, while a second job at the same seat is
+delivered three more times past the point the stopped job would have been due again; a
+job that never comes due fails the same delivery check. It runs in the daemon package
+tests. A stub seat doesn't answer, so the case can't show an answer to the reminder. Nor
+does it prove that a stop survives a daemon restart, or anything about the other watchdog
+policies.
 
 Before you start, two honest constraints:
 
@@ -577,7 +628,7 @@ Before you start, two honest constraints:
 | coordination | `queue` | (partial) handoff → successor owned by `--to` and source asserted closed (`handed-off`), block → parked blocked, resolve → unpark to in-progress (owner nudge suppressed), unclaim → pending with destination kept — each with exact items and destinations asserted via `expect queue` (`rig queue list --json --full --all`) in `queue-transitions-reach-exact-states.yaml`; baton restart coverage stays in `queue-baton-survives-restart.yaml`. |
 | coordination | `project` | Acquire a lease, classify one item twice, read one projection. The wrong holder cannot act. |
 | coordination | `view` | Register a view over known items. list/show return the exact filtered result after a mutation. |
-| coordination | `watchdog` | Register one short wake, see one response, stop it, prove no further deliveries. |
+| coordination | `watchdog` | (partial) Register, deliver, stop and stay quiet is covered by `stub-cli-journeys.integration.test.ts` (see "Status today"). A stub can't show an answer to the reminder. Next: a seat that answers it, which needs the input-consuming stub, and a stop that survives a daemon restart. |
 | coordination | `workflow` | validate/compile/instantiate a tiny flow. It transitions and resumes after a restart with no duplicate queue work. |
 | coordination | `chatroom` | send/history/topic/clear in a scratch room. A bounded watcher sees exactly the ordered messages. |
 | coordination | `heartbeat` | Known execution-proof and missing-closure fixtures report the right status. Empty output isn't completion. |

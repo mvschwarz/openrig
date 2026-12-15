@@ -17,7 +17,7 @@ import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { buildOrientedMap } from "./startup-proof.js";
-import { getLatestStartupFailedEvent } from "./startup-orchestrator.js";
+import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startup-orchestrator.js";
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type { ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
@@ -103,6 +103,8 @@ interface InventoryRow {
   resolved_spec_name: string | null;
   resolved_spec_version: string | null;
   resolved_spec_hash: string | null;
+  agent_summary: string | null;
+  label: string | null;
   occupant_lifecycle: string | null;
   continuity_outcome: string | null;
   handover_result: string | null;
@@ -128,6 +130,7 @@ interface InventoryRow {
   binding_attachment_type: string | null;
   binding_id: string | null;
   binding_tmux_pane: string | null;
+  binding_tmux_session: string | null;
 }
 
 interface EventRow {
@@ -229,7 +232,7 @@ function resolveBasePolicyPosture(
 }
 
 type PermissionSelectionsLookup =
-  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string }> }
+  | { state: "available"; byNodeId: Map<string, { runtime: string; mode: string; actor?: string; reason?: string }> }
   | { state: "unavailable"; error: unknown };
 
 type CodexResumeResolution =
@@ -288,14 +291,16 @@ function resolveCodexResumeResolution(
 
 function readPermissionSelectionsMap(db: Database.Database): PermissionSelectionsLookup {
   try {
-    const rows = db.prepare("SELECT node_id, runtime, mode FROM node_permission_selections").all() as Array<{
+    const rows = db.prepare("SELECT node_id, runtime, mode, actor, reason FROM node_permission_selections").all() as Array<{
       node_id: string;
       runtime: string;
       mode: string;
+      actor: string;
+      reason: string;
     }>;
     return {
       state: "available",
-      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode }])),
+      byNodeId: new Map(rows.map((row) => [row.node_id, { runtime: row.runtime, mode: row.mode, actor: row.actor, reason: row.reason }])),
     };
   } catch (error) {
     return { state: "unavailable", error };
@@ -794,6 +799,32 @@ function deriveHeldReason(db: Database.Database, rigId: string, nodeId: string, 
   }
 }
 
+/** SQLite's `YYYY-MM-DD HH:MM:SS` (UTC) as ISO; anything else as given. */
+function isoUtc(value: string): string {
+  const ms = Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? `${value.replace(" ", "T")}Z` : value);
+  return Number.isNaN(ms) ? value : new Date(ms).toISOString();
+}
+
+/** A session that has ended (the vocabulary seat-lifecycle-service's clean verb and the watchdog share). */
+const ENDED_SESSION_STATUSES = new Set(["superseded", "detached", "exited"]);
+
+/** Whether this session's owed startup can be continued: the continue route's first check (a binding with a tmux session, and Core
+ *  holding its startup context for `rig seat continue`), and a session that hasn't ended, which the route's live pane check would
+ *  refuse. The route then checks the seat is ready, signed in included. A stop or clean removes the binding and leaves the startup
+ *  record as it was, so that record alone isn't enough. Null when no startup is owed; false with the reason Core recorded, or a
+ *  plain one. */
+function startupContinue(db: Database.Database, row: { node_id: string; session_id: string | null; startup_status: string | null;
+  session_status: string | null; binding_tmux_session: string | null }): { startupContinuable: boolean | null; startupContinuableReason?: string } {
+  if (!row.session_id || (row.startup_status !== "attention_required" && row.startup_status !== "failed")) return { startupContinuable: null };
+  if (!row.binding_tmux_session || ENDED_SESSION_STATUSES.has(row.session_status ?? "")) {
+    return { startupContinuable: false, startupContinuableReason: "the seat's session has ended, so its startup can't be continued; launch the seat to start it again" };
+  }
+  if (readPendingStartupContext(db, row.node_id, row.session_id)) return { startupContinuable: true };
+  const event = getLatestStartupFailedEvent(db, row.node_id, row.session_id);
+  return { startupContinuable: false, startupContinuableReason: event?.notContinuable
+    ?? (event ? "this start didn't keep its startup context for continuing" : "this session has no startup failure of its own on record") };
+}
+
 function getLatestError(db: Database.Database, rigId: string, nodeId: string): string | null {
   const row = db.prepare(
     "SELECT payload FROM events WHERE rig_id = ? AND node_id = ? AND type = 'node.startup_failed' ORDER BY seq DESC LIMIT 1"
@@ -1032,6 +1063,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       n.resolved_spec_name,
       n.resolved_spec_version,
       n.resolved_spec_hash,
+      ${nodeColumnOrNull("agent_summary")} as agent_summary,
+      ${nodeColumnOrNull("label")} as label,
       n.occupant_lifecycle,
       n.continuity_outcome,
       n.handover_result,
@@ -1055,7 +1088,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.startup_completed_at,
       b.attachment_type as binding_attachment_type,
       b.id as binding_id,
-      b.tmux_pane as binding_tmux_pane
+      b.tmux_pane as binding_tmux_pane,
+      b.tmux_session as binding_tmux_session
     FROM nodes n
     JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN pods p ON p.id = n.pod_id
@@ -1291,6 +1325,10 @@ function buildInventoryItem(
     // attention never inherits an earlier session's stage.
     latestErrorStage: row.startup_status === "attention_required" && row.session_id
       ? getLatestStartupFailedEvent(db, row.node_id, row.session_id)?.stage ?? null : null,
+    sessionStartedAt: row.session_created_at ? isoUtc(row.session_created_at) : null,
+    // The effective session status, as reported above: a stored running whose tmux session the identity check found
+    // missing reads detached, and an exited pane reads exited, so neither is offered as continuable.
+    ...startupContinue(db, { ...row, session_status: sessionStatus }),
     // Extended fields
     model: row.model,
     // Configured launch effort only; an observed level is reported by the
@@ -1303,6 +1341,8 @@ function buildInventoryItem(
     resolvedSpecName: row.resolved_spec_name,
     resolvedSpecVersion: row.resolved_spec_version,
     resolvedSpecHash: row.resolved_spec_hash,
+    agentSummary: row.agent_summary ?? null,
+    label: row.label ?? null,
     cwd: row.cwd,
     restorePolicy: row.restore_policy,
     resumeType: row.resume_type,

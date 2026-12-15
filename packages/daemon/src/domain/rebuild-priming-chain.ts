@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
-import { listRecapChain, RECAP_FILENAME } from "./context-packs/seat-recap-store.js";
+import { listRecapChain, RECAP_FILENAME, resolveSeatRecapDirectory, snapshotRecapHistory, type RecapChainEntry } from "./context-packs/seat-recap-store.js";
 import { parseSessionName } from "./session-name.js";
+import { SettingsStore } from "./user-settings/settings-store.js";
 
 /**
  * OPR.0.5.5.5 (fix round B3) — THE production rebuild priming chain, extracted
@@ -17,32 +18,59 @@ import { parseSessionName } from "./session-name.js";
  *   4. superseded recap chain, newest first, marked `optional`: the briefing
  *      lists these as history to read only when needed, not as required reading.
  *
- * The builder only DECLARES addresses; the handover service existence-filters
+ * With retention enabled the builder snapshots superseded recaps for an active rebuild and declares
+ * the artifact addresses; the handover service existence-filters
  * them (a declared-but-missing address is recorded as a named GAP, never
  * silently dropped). An unparseable seat ref is a NAMED empty chain, never a
  * guess.
  */
-export function buildRebuildPrimingChain(
+export type RebuildPrimingChain =
+  | { artifacts: Array<{ address: string; label: string; optional?: true }>; historyGap?: string; packetGap?: string }
+  | { emptyReason: string };
+
+export interface RebuildPredecessorIdentity {
+  sessionId: string | null;
+  transcriptPath: string | null;
+}
+
+export async function buildRebuildPrimingChain(
   seatRef: string,
   opts: { topologyRoot: string; openrigHome: string },
-): { artifacts: Array<{ address: string; label: string; optional?: true }> } | { emptyReason: string } {
+  generation?: string | null,
+  predecessor?: RebuildPredecessorIdentity,
+): Promise<RebuildPrimingChain> {
   const parsed = parseSessionName(seatRef);
   if (parsed.kind !== "canonical") {
     return { emptyReason: `seat ref '${seatRef}' did not parse as canonical <seat>@<rig> — no durable chain resolved, never guessed` };
   }
   const seatDir = join(opts.topologyRoot, "rigs", parsed.rig, "seats", parsed.member);
   const recapPath = join(seatDir, RECAP_FILENAME);
+  let history: RecapChainEntry[] = [];
+  let historyGap: string | undefined;
+  try {
+    if (generation === undefined || new SettingsStore().resolveOne("retention.recaps_keep").value === 0) {
+      history = listRecapChain(seatDir);
+    } else if (generation === null) {
+      if (listRecapChain(seatDir).length > 0) historyGap = "Superseded recap history was omitted because the rebuild could not reserve an occupant generation for its history snapshot.";
+    } else if (existsSync(seatDir)) {
+      const checked = resolveSeatRecapDirectory({ topologyRoot: opts.topologyRoot, rig: parsed.rig, seat: parsed.member });
+      history = await snapshotRecapHistory(checked, generation);
+    }
+  } catch (error) {
+    historyGap = `Superseded recap history could not be resolved: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const packet = restorePacketLeg(seatRef, opts.openrigHome, recapPath, predecessor);
   const artifacts = [
     { address: recapPath, label: "authored seat recap (highest trust)" },
     { address: join(seatDir, "LEARNED.md"), label: "seat lineage lessons" },
-    ...restorePacketLeg(seatRef, opts.openrigHome, recapPath),
-    ...listRecapChain(seatDir).reverse().map((entry, index) => ({
+    ...packet.artifacts,
+    ...history.reverse().map((entry, index) => ({
       address: entry.path,
       label: `superseded recap (${index + 1} generation${index === 0 ? "" : "s"} back)`,
       optional: true as const,
     })),
   ];
-  return { artifacts };
+  return { artifacts, ...(historyGap ? { historyGap } : {}), ...(packet.gap ? { packetGap: packet.gap } : {}) };
 }
 
 /**
@@ -52,30 +80,40 @@ export function buildRebuildPrimingChain(
  * marker's `outputDir` IS the packet address recorded by the production
  * writer — nothing here invents a format or guesses a path.
  *
- * - valid marker (parses, non-empty `outputDir`) → the packet dir is declared
+ * - valid marker naming the departing conversation → the packet dir is declared
  *   (a gone dir becomes a NAMED gap at the service's existence filter);
+ * - foreign or unidentified marker → omit the packet and report a gap;
  * - marker present but unparseable/invalid → the marker file ITSELF is
  *   declared with an honest invalid label — named, never fabricated;
  * - no marker → no packet leg (the rest of the chain stands alone).
  */
-function restorePacketLeg(seatRef: string, openrigHome: string, recapPath: string): Array<{ address: string; label: string }> {
+function restorePacketLeg(seatRef: string, openrigHome: string, recapPath: string,
+  predecessor?: RebuildPredecessorIdentity): { artifacts: Array<{ address: string; label: string }>; gap?: string } {
   // Same sanitization the precompact hook applies when writing the marker key.
   const key = seatRef.replace(/[^a-zA-Z0-9_.@-]/g, "_");
   const markerPath = join(openrigHome, "compaction", "restore-pending", `${key}.json`);
-  if (!existsSync(markerPath)) return [];
-  let marker: { outputDir?: unknown; createdAt?: unknown };
+  if (!existsSync(markerPath)) return { artifacts: [] };
+  let marker: { outputDir?: unknown; createdAt?: unknown; sessionId?: unknown; transcriptPath?: unknown } | null;
   try {
     marker = JSON.parse(readFileSync(markerPath, "utf8"));
   } catch {
-    return [{ address: markerPath, label: "restore-pending marker present but INVALID (unparseable) — packet address unavailable; inspect the marker itself" }];
+    return { artifacts: [{ address: markerPath, label: "restore-pending marker present but INVALID (unparseable) — packet address unavailable; inspect the marker itself" }] };
   }
-  const outputDir = typeof marker.outputDir === "string" ? marker.outputDir.trim() : "";
-  if (!outputDir) {
-    return [{ address: markerPath, label: "restore-pending marker present but INVALID (no packet address) — inspect the marker itself" }];
+  const outputDir = typeof marker?.outputDir === "string" ? marker.outputDir.trim() : "";
+  if (!marker || !outputDir) {
+    return { artifacts: [{ address: markerPath, label: "restore-pending marker present but INVALID (no packet address) — inspect the marker itself" }] };
   }
+  // Same premise as compaction-restore-bridge: a recorded transcript takes precedence over the
+  // session id. Rebuild has no deliver-once legacy assumption: an unidentified packet is a gap.
+  const transcript = typeof marker.transcriptPath === "string" ? marker.transcriptPath.trim() : "";
+  const session = typeof marker.sessionId === "string" ? marker.sessionId.trim() : "";
+  const expected = transcript ? predecessor?.transcriptPath : predecessor?.sessionId;
+  const recorded = transcript || session;
+  if (!recorded || !expected) return { artifacts: [], gap: `Restore packet ${outputDir} omitted: predecessor identity could not be established from ${markerPath}.` };
+  if (recorded !== expected) return { artifacts: [], gap: `Restore packet ${outputDir} omitted: its marker does not name the departing predecessor (${markerPath}).` };
   const createdAt = typeof marker.createdAt === "string" ? ` (marker created ${marker.createdAt})` : "";
   const hint = markerPredatesRecapFile(marker.createdAt, recapPath) ? ` — ${PACKET_PREDATES_RECAP_HINT}` : "";
-  return [{ address: outputDir, label: `latest restore packet from the compaction seam${createdAt}${hint}` }];
+  return { artifacts: [{ address: outputDir, label: `latest restore packet from the compaction seam${createdAt}${hint}` }] };
 }
 
 /**

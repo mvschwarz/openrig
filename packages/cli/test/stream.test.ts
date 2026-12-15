@@ -357,7 +357,7 @@ describe("rig stream CLI", () => {
     expect(call?.path).toContain("until=2026-08-03T10%3A00%3A00.000Z");
   });
 
-  it("watch consumes chunk-safe UTF-8, CRLF, multi-event, and EOF SSE frames as JSON lines", async () => {
+  it("watch consumes chunk-safe UTF-8, CRLF, CR, LF and EOF SSE frames as JSON lines", async () => {
     const { deps } = makeDeps();
     const encoder = new TextEncoder();
     const items = [
@@ -365,7 +365,7 @@ describe("rig stream CLI", () => {
       { streamItemId: "stream-2", tsEmitted: "2026-08-03T09:01:00.000Z", sourceSession: "bob@rig", body: "second" },
       { streamItemId: "stream-3", tsEmitted: "2026-08-03T09:02:00.000Z", sourceSession: "carol@rig", body: "eof" },
     ];
-    const payload = `id: stream-1\r\ndata: ${JSON.stringify(items[0])}\r\n\r\ndata: ${JSON.stringify(items[1])}\n\ndata: not-json\n\ndata: ${JSON.stringify(items[2])}`;
+    const payload = `id: stream-1\r\ndata: ${JSON.stringify(items[0])}\r\n\r\ndata: ${JSON.stringify(items[1])}\r\rdata: not-json\n\ndata: ${JSON.stringify(items[2])}`;
     const bytes = encoder.encode(payload);
     const unicodeStart = bytes.findIndex((byte) => byte === 0xc3);
     const firstDelimiter = payload.indexOf("\r\n\r\n");

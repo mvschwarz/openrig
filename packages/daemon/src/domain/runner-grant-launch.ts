@@ -4,6 +4,28 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import type { NodeBinding } from "./runtime-adapter.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { SessionRegistry } from "./session-registry.js";
+import { powershellQuote, prepareWindowsLaunch } from "../adapters/windows-launch.js";
+import { daemonTmuxAttachCommand, daemonTmuxServerArgs } from "../adapters/tmux-server.js";
+import { bindNativeSessionName } from "./terminal/native-session-name.js";
+
+/** The native counterpart of wrap's shell step, run by the pane's PowerShell inside the structured launch: read and
+ *  remove the private key through psmux, then put the token into the runner's environment only. The step names the
+ *  key, never the token; a failed read or removal starts the runner with its existing reporting, as on POSIX. */
+function nativeGrantStep(session: string, key: string, runId: string, generation: string): string {
+  const target = `=${bindNativeSessionName(session).physical}:`;
+  const psmux = (args: string[]) => "& " + [...daemonTmuxAttachCommand(), ...daemonTmuxServerArgs(), ...args].map(powershellQuote).join(" ");
+  // Windows PowerShell stops on a native command's stderr under 'Stop'; these reads report through their exit codes.
+  return `$ErrorActionPreference = 'Continue'\n$openrigStart.EnvironmentVariables.Remove('OPENRIG_RUN_ID')\n`
+    + `$openrigGrant = @(${psmux(["show-environment", "-t", target, key])} 2>$null)\n$openrigGrantRead = $LASTEXITCODE\n`
+    + `${psmux(["set-environment", "-t", target, "-r", key])} 2>$null\n$openrigGrantRemoved = $LASTEXITCODE\n`
+    + `$ErrorActionPreference = 'Stop'\n`
+    + `if ($openrigGrantRead -eq 0 -and $openrigGrantRemoved -eq 0 -and $openrigGrant.Count -eq 1 -and ([string]$openrigGrant[0]).StartsWith(${powershellQuote(`${key}=oag_`)})) {\n`
+    + `$openrigStart.EnvironmentVariables['OPENRIG_ACTIVITY_HOOK_TOKEN'] = ([string]$openrigGrant[0]).Substring(${key.length + 1})\n`
+    + `$openrigStart.EnvironmentVariables['OPENRIG_RUN_ID'] = ${powershellQuote(runId)}\n`
+    + `$openrigStart.EnvironmentVariables['OPENRIG_OCCUPANT_GENERATION'] = ${powershellQuote(generation)}\n`
+    + `} else { [Console]::Error.WriteLine('Run-bound reporting unavailable; using existing install-token reporting.') }\n`
+    + `Remove-Variable openrigGrant`;
+}
 
 export interface RunnerGrantLaunch {
   readonly grantId: string;
@@ -17,7 +39,7 @@ export type RunnerGrantIssuer = (binding: NodeBinding, runtime: string, runId: s
 /** Shared by actual Pi/community launch owners. The token crosses only tmux's private environment channel;
  * the typed command carries an unpredictable environment KEY, never its value. The runner's shell consumes and
  * removes that key before exec. Neither a failed await nor a later readiness result may revoke a successor. */
-export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter, "getPanePid" | "setSessionEnv" | "unsetSessionEnv">): RunnerGrantIssuer {
+export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter, "getPanePid" | "setSessionEnv" | "unsetSessionEnv" | "isNativeWindows">): RunnerGrantIssuer {
   return async (binding, runtime, runId, runner) => {
     const session = binding.tmuxSession, pane = binding.tmuxPane;
     if (!session || !pane) throw new Error("Runner authority needs a concrete launch pane.");
@@ -48,6 +70,7 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
       grantId: grant.grantId,
       generation: grant.generation,
       wrap(command) {
+        if (tmux.isNativeWindows) return prepareWindowsLaunch(command, nativeGrantStep(session, key, runId, grant.generation));
         // The exact session, with a final ":" so tmux doesn't split a name at a "." (adapters/tmux-server.ts exactTarget).
         const target = shellQuote(`=${session}:`);
         // No eval: token text is treated only as data. Disable tracing before reading the private value.

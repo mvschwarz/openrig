@@ -11,3 +11,4 @@ export {
   type HealthObservationSource,
   type HealthSourceCoverage,
 } from "./domain/health-detectors.js";
+export type { RecentTurnResults } from "./domain/recent-turn-results.js";

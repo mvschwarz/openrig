@@ -68,6 +68,22 @@ describe("rig seat set-resume-token", () => {
     expect(process.exitCode).toBe(2);
     expect(postCalls.length).toBe(0);
     expect(errors.join(" ")).toMatch(/--token-stdin/);
+    if (process.platform === "win32") {
+      expect(errors[1]).toMatch(/^Pipe it in PowerShell: .*\$RESUME_TOKEN \| rig seat set-resume-token '<session>'/);
+    }
+  });
+
+  it.runIf(process.platform === "win32")("documents a UTF-8 stdin pipeline in both Windows help texts", () => {
+    const seat = seatCommand();
+    for (const name of ["set-resume-token", "clear-attention"]) {
+      let help = "";
+      seat.commands.find((command) => command.name() === name)!
+        .configureOutput({ writeOut: (text) => { help += text; } })
+        .outputHelp();
+      expect(help).toContain("In PowerShell");
+      expect(help).toContain("$OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
+      expect(help).toContain("$RESUME_TOKEN | rig seat set-resume-token dev-impl@my-rig --token-stdin");
+    }
   });
 
   it("errors when stdin is empty", async () => {

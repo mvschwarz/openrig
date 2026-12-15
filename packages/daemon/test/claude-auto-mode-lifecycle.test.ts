@@ -20,6 +20,7 @@ import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import { seatRoutes } from "../src/routes/seat.js";
 import { createTestApp } from "./helpers/test-app.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const opened: Database.Database[] = [];
 afterEach(() => { for (const db of opened.splice(0)) db.close(); });
@@ -30,8 +31,8 @@ const block = {
 };
 
 function fixture(migrations = ALL_MIGRATIONS) {
-  const db = new Database(":memory:"); opened.push(db);
-  migrate(db, migrations);
+  const db = migrations === ALL_MIGRATIONS ? cloneAllMigrationsTestDb() : new Database(":memory:"); opened.push(db);
+  if (migrations !== ALL_MIGRATIONS) migrate(db, migrations);
   const rigRepo = new RigRepository(db), rig = rigRepo.createRig("team");
   const a = rigRepo.addNode(rig.id, "dev.a", { runtime: "claude-code", cwd: "/same/project" });
   const b = rigRepo.addNode(rig.id, "dev.b", { runtime: "claude-code", cwd: "/same/project" });

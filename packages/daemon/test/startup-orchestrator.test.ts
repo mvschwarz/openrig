@@ -149,6 +149,9 @@ describe("StartupOrchestrator", () => {
     });
   }
 
+  // A seat's launch recipe holds its own pod and member; a recipe without one reads as unavailable.
+  const seatPods = [{ id: "dev", label: "Dev", members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }], edges: [] }];
+
   function seedSession(): { rigId: string; nodeId: string; sessionId: string } {
     const rig = rigRepo.createRig("test-rig");
     const node = rigRepo.addNode(rig.id, "impl", { runtime: "claude-code" });
@@ -268,8 +271,9 @@ describe("StartupOrchestrator", () => {
   it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
     const seed = seedSession();
     const old = makeAction({ type: "send_text", value: "snapshot text" });
-    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "newer text" }] };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: seatPods }, startupTextOverrides: [{ before: old, value: "newer text" }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    expect(rigRepo.getNodeLaunchRecipe(seed.nodeId)).toEqual(recipe); // the fixture is a recipe the seat reads
     const result = await createOrchestrator().startNode(makeInput(seed, { snapshotStartupActions: true, startupActions: [old] }));
     expect(result.ok).toBe(true);
     const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
@@ -280,8 +284,9 @@ describe("StartupOrchestrator", () => {
   it("allows an empty replay plan even when a live override exists", async () => {
     const seed = seedSession();
     const old = makeAction({ type: "send_text", value: "original" });
-    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "new" }] };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: seatPods }, startupTextOverrides: [{ before: old, value: "new" }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    expect(rigRepo.getNodeLaunchRecipe(seed.nodeId)).toEqual(recipe); // the fixture is a recipe the seat reads
     const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [] }));
     expect(result.ok).toBe(true);
     expect(result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("stale")]));
@@ -291,8 +296,9 @@ describe("StartupOrchestrator", () => {
     const seed = seedSession();
     const old = makeAction({ type: "send_text", value: "original" });
     const other = { ...old, value: "replacement" };
-    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: other.value }] };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: seatPods }, startupTextOverrides: [{ before: old, value: other.value }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    expect(rigRepo.getNodeLaunchRecipe(seed.nodeId)).toEqual(recipe); // the fixture is a recipe the seat reads
     const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [old, other] }));
     expect(result.ok).toBe(true);
     expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("stale") ]));
@@ -748,7 +754,7 @@ describe("StartupOrchestrator", () => {
     nodeFs.chmodSync(cwd, 0o555);
     try {
       const fsOps = {
-        readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
+        readBytes: (f: string) => nodeFs.readFileSync(f), readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
         exists: (f: string) => nodeFs.existsSync(f), mkdirp: (d: string) => { nodeFs.mkdirSync(d, { recursive: true }); },
         copyFile: (a: string, b: string) => nodeFs.copyFileSync(a, b), listFiles: (d: string) => nodeFs.readdirSync(d), homedir: cwd,
       };
@@ -792,7 +798,7 @@ describe("StartupOrchestrator", () => {
       const guidance = nodePath.join(cwd, runtime === "codex" ? "AGENTS.md" : "CLAUDE.md");
       if (existing !== null) nodeFs.writeFileSync(guidance, existing);
       const fsOps = {
-        readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
+        readBytes: (f: string) => nodeFs.readFileSync(f), readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
         exists: (f: string) => nodeFs.existsSync(f), mkdirp: (d: string) => { nodeFs.mkdirSync(d, { recursive: true }); },
         copyFile: (a: string, b: string) => nodeFs.copyFileSync(a, b), listFiles: (d: string) => nodeFs.readdirSync(d), homedir: root,
       };
@@ -879,7 +885,7 @@ describe("StartupOrchestrator", () => {
       nodeFs.writeFileSync(elsewhere, personal);
       nodeFs.symlinkSync(elsewhere, nodePath.join(cwd, runtime === "codex" ? "AGENTS.md" : "CLAUDE.md"));
       const fsOps = {
-        readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
+        readBytes: (f: string) => nodeFs.readFileSync(f), readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
         exists: (f: string) => nodeFs.existsSync(f), mkdirp: (d: string) => { nodeFs.mkdirSync(d, { recursive: true }); },
         copyFile: (a: string, b: string) => nodeFs.copyFileSync(a, b), listFiles: (d: string) => nodeFs.readdirSync(d), homedir: root,
       };
@@ -914,7 +920,7 @@ describe("StartupOrchestrator", () => {
         + `${SEAT_SKILLS_BOOTSTRAP_LINE} PERSON LINE EDIT\n\n<!-- END OpenRig MANAGED BLOCK: openrig-seat-skills.md -->`;
       nodeFs.writeFileSync(guidance, edited);
       const fsOps = {
-        readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
+        readBytes: (f: string) => nodeFs.readFileSync(f), readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
         exists: (f: string) => nodeFs.existsSync(f), mkdirp: (d: string) => { nodeFs.mkdirSync(d, { recursive: true }); },
         copyFile: (a: string, b: string) => nodeFs.copyFileSync(a, b), listFiles: (d: string) => nodeFs.readdirSync(d), homedir: cwd,
       };
@@ -946,7 +952,7 @@ describe("StartupOrchestrator", () => {
     let cwd: string;
     let source: string;
     const fsOps = {
-      readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
+      readBytes: (f: string) => nodeFs.readFileSync(f), readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
       exists: (f: string) => nodeFs.existsSync(f), mkdirp: (d: string) => { nodeFs.mkdirSync(d, { recursive: true }); },
       copyFile: (a: string, b: string) => nodeFs.copyFileSync(a, b), listFiles: (d: string) => nodeFs.readdirSync(d), homedir: "",
     };
@@ -1170,7 +1176,7 @@ describe("StartupOrchestrator", () => {
       }
       const files = (d: string): string[] => (nodeFs.readdirSync(d, { recursive: true }) as string[]).filter((f) => nodeFs.statSync(nodePath.join(d, f)).isFile());
       const fsOps = {
-        readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
+        readBytes: (f: string) => nodeFs.readFileSync(f), readFile: (f: string) => nodeFs.readFileSync(f, "utf8"), writeFile: (f: string, c: string) => nodeFs.writeFileSync(f, c),
         exists: (f: string) => nodeFs.existsSync(f), mkdirp: (d: string) => { nodeFs.mkdirSync(d, { recursive: true }); },
         copyFile: (a: string, b: string) => nodeFs.copyFileSync(a, b), listFiles: files, homedir: cwd,
       };
@@ -1802,6 +1808,7 @@ describe("StartupOrchestrator", () => {
             expect(guidance).not.toContain("--fresh");
           }
           expect(errorsOf(result).join(" ")).not.toContain("Continuing delivers the whole startup again");
+          expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)).not.toHaveProperty("signinContinuation");
           expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
           expect(isRecoverableStartupFailure(db, seed.nodeId, seed.sessionId)).toBe(false);
         }
@@ -1818,6 +1825,7 @@ describe("StartupOrchestrator", () => {
       expect(errorsOf(failed)).toEqual([LOGIN.reason, `2 later startup inputs weren't sent. ${CONTINUE}`,
         "After resolving it in r01-impl, run: rig seat continue 'r01-impl'"]);
       expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toMatchObject({ mode: "fresh" });
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)).not.toHaveProperty("notContinuable");
       expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
 
       loggedIn = true;
@@ -1843,6 +1851,9 @@ describe("StartupOrchestrator", () => {
         + "and continuing isn't offered: a one-shot startup action already ran and must not run twice. "
         + "To deliver it, launch the seat fresh: rig seat launch 'r01-impl' --fresh --stop --reason \"<why>\"."]);
       expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
+      // Why not, for a reader that shows the choice (node inventory's startupContinuableReason).
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)?.notContinuable).toBe("a one-shot startup action already ran and must not run twice");
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)).not.toHaveProperty("signinContinuation");
       expect(isRecoverableStartupFailure(db, seed.nodeId, seed.sessionId)).toBe(false); // a later reconcile can't mark it ready
       expect(readyEvents(seed.nodeId)).toEqual({ n: 0 });
     });
@@ -1877,6 +1888,7 @@ describe("StartupOrchestrator", () => {
         "1 later startup input wasn't sent. The seat's conversation is kept, but it hasn't read that input; continuing isn't offered for a resumed start."]);
       expect(errorsOf(result).join("\n")).not.toContain("--fresh");
       expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toBeNull();
+      expect(getLatestStartupFailedEvent(db, seed.nodeId, seed.sessionId)?.notContinuable).toBe("continuing isn't offered for a resumed start");
       expect(isRecoverableStartupFailure(db, seed.nodeId, seed.sessionId)).toBe(false);
     });
 
@@ -4110,10 +4122,12 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
   afterEach(() => { db.close(); nodeFs.rmSync(root, { recursive: true, force: true }); });
 
   async function launch(opts: { rows: Array<Record<string, unknown>>; argv?: string[]; env?: Record<string, string>;
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    launchedExecutable?: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
     version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string };
     /** Runs while `--version` reads its file: an update landing then. */
-    duringRead?: (file: string) => void }) {
+    duringRead?: (file: string) => void;
+    /** The pane's foreground label (`claude` unless given), and whether the start is expected to succeed. */
+    paneCommand?: string; expectOk?: boolean }) {
     db = createFullTestDb();
     const sessions = new SessionRegistry(db);
     const rigs = new RigRepository(db);
@@ -4121,7 +4135,8 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     const session = sessions.registerSession(node.id, "r01-impl");
     sessions.updateStatus(session.id, "running");
     const versionsRead: string[] = [];
-    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db),
+      tmuxAdapter: mockTmux(opts.paneCommand ? { getPaneCommand: vi.fn(async () => opts.paneCommand!) } : {}),
       readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
       sleep: async () => {}, listProcesses: async () => opts.rows as never,
       claudeLaunchIo: { readLaunch: async () => (opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null),
@@ -4132,8 +4147,8 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
       ...(opts.launchedProcess ? { launchedProcess: opts.launchedProcess } : {}) })) });
     const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
       adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false, ...(opts.resumeToken ? { resumeToken: opts.resumeToken } : {}) });
-    expect(result.ok).toBe(true);
-    return { record: sessions.claudeLaunch(session.id), versionsRead };
+    if (opts.expectOk !== false) expect(result.ok, JSON.stringify(result)).toBe(true);
+    return { record: sessions.claudeLaunch(session.id), versionsRead, result };
   }
   /** The pane's Claude; a native one's OS name is its version file's. It started after the test's files were written,
    *  unless `startedAt` says otherwise. */
@@ -4178,6 +4193,27 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
       launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } });
     expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  });
+
+  // A Windows npm Claude runs as Node with the package's cli.js, and its pane reads `node`. The launch is observed as Node
+  // running that script: its identity check passes, so the start completes, and its record names cli.js as Claude's
+  // file. Node's version is never read as Claude's: cli.js can't run on its own there, so its version stays unknown.
+  it("managed, a Windows npm Claude (Node running cli.js): starts, observed by its script; the record names cli.js, never Node's version", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const node = nodePath.join(root, "nodejs", "node.exe"), cli = nodePath.join(root, "npm", "claude-code", "cli.js");
+    const launcher = nodePath.join(root, "npm", "claude.cmd");
+    for (const file of [node, cli, launcher]) { nodeFs.mkdirSync(nodePath.dirname(file), { recursive: true }); nodeFs.writeFileSync(file, ""); }
+    const row = (script: string) => [{ pid: 4242, ppid: 1, platform: "win32", executableName: "node.exe", executablePath: node,
+      command: `"${node}" "${script}" --session-id 00000000-0000-4000-8000-000000000001 --name seat`, startedAt: STARTED }];
+    const launchedExecutable = { path: node, isScript: false, script: cli, launcher };
+    const { record, versionsRead } = await launch({ rows: row(cli), version: null, launchedExecutable, paneCommand: "node" });
+    expect(record).toMatchObject({ pid: 4242, launcher, executable: cli, version: null });
+    expect(versionsRead).toEqual([cli]);
+    // Node running another script isn't this launch's Claude: nothing is recorded, and the start's identity is unverified.
+    db.close();
+    const other = await launch({ rows: row(nodePath.join(root, "helper.js")), version: null, launchedExecutable, paneCommand: "node", expectOk: false });
+    expect(other.record).toBeNull();
+    expect(other.result).toMatchObject({ ok: false, startupStatus: "attention_required" });
   });
 
   // dev-review's slice 03 must-fix: only the file Claude runs is known, so no launcher is recorded (a restart then reports

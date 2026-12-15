@@ -15,6 +15,7 @@ import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
+import { networkContinuationBlocker } from "./network-continuation-blocker.js";
 
 export interface NetworkRequestDeps {
   db: Database.Database;
@@ -32,6 +33,8 @@ export type NetworkRequestState = "sent" | "unknown" | "refused";
 export interface NetworkRequestResult {
   localQitemId: string;
   hubQitemId: string;
+  /** The ordinary seat-owned continuation, when this request created one. */
+  continuationQitemId?: string;
   peer: string;
   state: NetworkRequestState;
   message: string;
@@ -69,6 +72,40 @@ export function networkHubRequestId(binding: Pick<NetworkBinding, "nodeId" | "hu
 /** What a request's local item waits on: the hub item, outside this daemon. */
 export function networkRequestBlocker(hubQitemId: string): string {
   return `external:network-request/${hubQitemId}`;
+}
+
+
+/** One ordinary continuation per request identity, independent of bindings and caller aliases. */
+function continuationId(hubQitemId: string): string {
+  return `qitem-netwait-${sha256(hubQitemId).slice(0, 20)}`;
+}
+
+function continuation(deps: NetworkRequestDeps, receipt: Pick<RequestRow, "hub_qitem_id" | "local_qitem_id">): QueueItem | null {
+  const item = deps.queueRepo.getById(continuationId(receipt.hub_qitem_id));
+  return item?.sourceSession === OPENRIG_SENDER && item.tags?.includes(`network-request:${receipt.local_qitem_id}`) ? item : null;
+}
+
+/** Normally closure auto-unparks the waiter. Repair only this recorded, still-blocked continuation if a dead/missing
+ * blocker was observed (including an old lost propagation or a custom id the queue reads as a typed gate).
+ * Its transition and ordinary wake intent commit together; a consumed, canceled or deliberately moved wait stays put. */
+function releaseDeadContinuation(deps: NetworkRequestDeps, receipt: Pick<RequestRow, "hub_qitem_id" | "local_qitem_id">, stoppedReason?: string): void {
+  const released = deps.db.transaction(() => {
+    const wait = continuation(deps, receipt);
+    if (!wait || wait.state !== "blocked" || wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id, id => deps.queueRepo.isPersonAddress(id))) return null;
+    const local = deps.queueRepo.getById(receipt.local_qitem_id);
+    if (local && !LOCAL_CLOSED.has(local.state) && !stoppedReason) return null;
+    const changed = deps.queueRepo.updateWithinTransaction({ qitemId: wait.qitemId, actorSession: OPENRIG_SENDER, state: "pending",
+      transitionNote: stoppedReason ? `Network request recovery stopped: ${stoppedReason} Its outcome is unknown; resume with that limit.`
+        : local ? `The local network request is ${local.state}. Read its actual disposition; a local close does not prove a remote answer.`
+        : "The local network request is missing. Its outcome is unknown; resume the original purpose with that limit." });
+    deps.queueRepo.stageHandoffWake(wait.qitemId, OPENRIG_SENDER, wait.destinationSession, null, undefined, "openrig");
+    return { wait, events: changed.persistedEvents };
+  })();
+  if (!released) return;
+  try { deps.queueRepo.notifyCommitted(released.events); }
+  catch (error) { console.warn(`[network] Notification failed for continuation ${released.wait.qitemId}; continuing delivery`, error); }
+  void deps.queueRepo.deliverWakeForSuccessor(released.wait.qitemId, released.wait.destinationSession, undefined, OPENRIG_SENDER)
+    .catch(error => console.warn(`Network continuation ${released.wait.qitemId}: ${error instanceof Error ? error.message : String(error)}`));
 }
 
 /** A requester question's record of the work's wait when it was asked, as tags on OpenRig's own question item written
@@ -327,25 +364,29 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   const reused = () => new NetworkBindingError("request_id_reused",
     `${requestId} already names another request or item here. Use a new id for a new request; the same id retries only the same request.`, 409);
 
-  const existing = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
-  if (existing) {
-    if (existing.node_id !== binding.nodeId || existing.hub_url !== binding.hubUrl || existing.hub_seat !== binding.hubSeat
-      || existing.peer !== peer || existing.body_sha256 !== bodySha || (existing.requester_local_qitem_id ?? null) !== requesterLocal) throw reused();
-    if (existing.outcome === "refused") return result(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
-    if (existing.hub_created_at) {
-      // Already closed here: a row parked on it now would never wake, so the wait hint would mislead.
-      const closed = LOCAL_CLOSED.has(deps.queueRepo.getById(requestId)?.state ?? "");
-      return result(existing, "sent", `${requestId} was already sent to ${peer} as hub item ${hubId}. ${closed
-        ? `It has closed, so nothing more will wake you for it: read its outcome with rig queue show ${requestId}.`
-        : `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.${WAIT_HINT}`}`);
-    }
-    if (existing.settled_at) {
-      return result(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());
-    }
-  } else {
-    let requesterHub: string | null = null;
-    let firstWaitVersion: string | undefined;
-    let firstWaitPrior: string | undefined;
+  const localFailure = (error: unknown): unknown => {
+    const code = (error as { code?: unknown } | null)?.code;
+    return typeof code === "string" && code.startsWith("SQLITE_") ? new NetworkBindingError("local_request_failed",
+      `The local request ${requestId} could not be saved (${code}). This call saved no request changes and did not attempt to create work on the hub. `
+      + `Safe to retry with the same id (--id ${requestId}), caller, connection, peer or requester work, and unchanged body after the local database can read and write. Do not use a new id.`, 503) : error;
+  };
+  let notificationWarning = "";
+  const reply = (receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult => {
+    releaseDeadContinuation(deps, receipt);
+    const wait = continuation(deps, receipt);
+    const hint = !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
+      : wait.state === "blocked" && wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id, id => deps.queueRepo.isPersonAddress(id))
+        ? ` Continuation ${wait.qitemId} now waits on ${wait.blockedOn ?? "another dependency"}; this request finishing will not release that wait.`
+      : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession}. OpenRig attempts to wake that seat when the local request finishes; a full held-message quota can prevent the wake even though the result is saved. If no wake arrives, check rig queue show ${wait.qitemId} directly; operators can inspect rig queue undelivered. Read rig queue show ${receipt.local_qitem_id} for the recorded outcome before resuming.`
+      : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
+      : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
+    return { ...result(receipt, state, message + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
+  };
+  let existing: RequestRow | undefined;
+  // This lookup precedes all writes; later reads after commit must not claim nothing was saved.
+  try { existing = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined; }
+  catch (error) { throw localFailure(error); }
+  if (!existing) {
     if (requesterLocal) {
       // Discovery precedes even the local receipt: old hubs may silently ignore unknown arguments.
       try {
@@ -353,70 +394,138 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
           throw new NetworkBindingError("requester_question_unsupported", "This network's hub does not support asking the requester. No question or wait was written; no name-based fallback was sent.", 409);
         }
       } catch (error) { throw hubRefusal(error); }
-      const work = deps.queueRepo.getById(requesterLocal);
-      const taken = deps.db.prepare("SELECT binding_id, hub_qitem_id FROM network_receipts WHERE local_qitem_id = ? AND settled_at IS NULL")
-        .get(requesterLocal) as { binding_id: string; hub_qitem_id: string } | undefined;
-      const origin = taken ? deps.bindings.get(taken.binding_id) : null;
-      if (!work || LOCAL_CLOSED.has(work.state) || work.destinationSession !== session || !taken || !origin
-        || origin.nodeId !== binding.nodeId || origin.hubUrl !== binding.hubUrl || origin.hubSeat !== binding.hubSeat) {
-        throw new NetworkBindingError("requester_unreachable", "Name active network work this seat owns through this binding. No question or wait was written.", 409);
-      }
-      if (/^(fold:|auth:|external:)/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "A question receipt needs an ordinary item id, not a gate reference.");
-      requesterHub = taken.hub_qitem_id;
-      firstWaitVersion = requesterWaitVersion(work);
-      firstWaitPrior = requesterPriorTag(work);
     }
-    // Recorded first: the seat's request, held by OpenRig until the answer closes it. Nothing wakes anyone for it.
-    try {
-      const local = await deps.queueRepo.create({
-        qitemId: requestId,
-        sourceSession: input.caller?.sourceSession ?? session,
-        identityProvenance: input.caller?.identityProvenance,
-        identityPrincipal: input.caller?.identityPrincipal,
-        writerRuntime: input.caller?.writerRuntime,
-        returnRoute: input.caller?.returnRoute,
-        returnRouteBasis: input.caller?.returnRouteBasis,
-        destinationSession: OPENRIG_SENDER,
-        summary: summary ? `${summaryLead(peer)}: ${summary}` : summaryLead(peer),
-        body: `${requestHead({ peer, hub_url: binding.hubUrl, hub_seat: binding.hubSeat, hub_qitem_id: hubId })}${body}${requestFoot(requestId)}`,
-        tags: [`network-binding:${binding.id}`, `network-peer:${peer}`, `network-hub-item:${hubId}`, "network-direction:outbound",
-          ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...(input.caller?.tags ?? [])],
-        nudge: false,
-      });
-      if (local.createWarning) throw reused();
-      // Idempotent create returns the original row: recovery must use its first observed work state.
+    // Creation, the blocker, the recovery receipt and any requester wait are one local commit. A failed write cannot
+    // leave a new queue item with no receipt for the connector to read. No hub create or subscriber runs in this transaction.
+    const prepareLocal = deps.db.transaction(() => {
+      // A caller may have completed preparation while requester discovery awaited the hub. Keep its original receipt.
+      const raced = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined;
+      const events: Parameters<QueueRepository["notifyCommitted"]>[0][number][] = [];
+      if (raced) return { existing: raced, events };
+      let requesterHub: string | null = null;
+      let firstWaitVersion: string | undefined;
+      let firstWaitPrior: string | undefined;
+      if (requesterLocal) {
+        const work = deps.queueRepo.getById(requesterLocal);
+        const taken = deps.db.prepare("SELECT binding_id, hub_qitem_id FROM network_receipts WHERE local_qitem_id = ? AND settled_at IS NULL")
+          .get(requesterLocal) as { binding_id: string; hub_qitem_id: string } | undefined;
+        const origin = taken ? deps.bindings.get(taken.binding_id) : null;
+        if (!work || LOCAL_CLOSED.has(work.state) || work.destinationSession !== session || !taken || !origin
+          || origin.nodeId !== binding.nodeId || origin.hubUrl !== binding.hubUrl || origin.hubSeat !== binding.hubSeat) {
+          throw new NetworkBindingError("requester_unreachable", "Name active network work this seat owns through this binding. No question or wait was written.", 409);
+        }
+        if (/^(fold:|auth:|external:)/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "A question receipt needs an ordinary item id, not a gate reference.");
+        requesterHub = taken.hub_qitem_id;
+        firstWaitVersion = requesterWaitVersion(work);
+        firstWaitPrior = requesterPriorTag(work);
+      }
+      const source = input.caller?.sourceSession ?? session;
+      const request = { peer, hub_url: binding.hubUrl, hub_seat: binding.hubSeat, hub_qitem_id: hubId };
+      const localBody = `${requestHead(request)}${body}${requestFoot(requestId)}`;
+      const priorLocalBody = `${requestHead(request, priorShownHubUrl)}${body}${requestFoot(requestId)}`;
+      let local = deps.queueRepo.getById(requestId);
+      // Keep create()'s source/destination/body absorption rules when repairing an item written before this atomic path.
+      if (local && (local.sourceSession !== source || local.destinationSession !== OPENRIG_SENDER
+        || (local.body !== localBody && local.body !== priorLocalBody) || LOCAL_CLOSED.has(local.state))) throw reused();
+      if (!local) {
+        // createWithinTransaction doesn't perform create()'s late-answer delivery reservation check.
+        if (deps.queueRepo.isBoundLateAnswerDelivery(requestId)) throw new QueueRepositoryError("late_answer_refused",
+          "Use this delivery id from the selected lead as an update to the recorded person.");
+        const created = deps.queueRepo.createWithinTransaction({
+          qitemId: requestId, sourceSession: source,
+          identityProvenance: input.caller?.identityProvenance,
+          identityPrincipal: input.caller?.identityPrincipal,
+          writerRuntime: input.caller?.writerRuntime,
+          returnRoute: input.caller?.returnRoute,
+          returnRouteBasis: input.caller?.returnRouteBasis,
+          destinationSession: OPENRIG_SENDER,
+          summary: summary ? `${summaryLead(peer)}: ${summary}` : summaryLead(peer),
+          body: localBody,
+          tags: [`network-binding:${binding.id}`, `network-peer:${peer}`, `network-hub-item:${hubId}`, "network-direction:outbound",
+            ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...(input.caller?.tags ?? [])],
+          nudge: false,
+        });
+        events.push(created.persistedEvent);
+        local = deps.queueRepo.getById(requestId)!;
+
+        const waitId = continuationId(hubId);
+        const waitBody = [
+          `Resume the purpose of your request to ${peer}.`,
+          `Local request: ${requestId}. Continuation: ${waitId}.`,
+          `Network hub: ${shownHubUrl(binding.hubUrl)}, as ${binding.hubSeat}; hub item: ${hubId}.`,
+          `Read rig queue show ${requestId}, including its disposition, resolution and closing note, before deciding the next action.`,
+          "Local cancellation does not cancel the hub task. A local close may precede dispatch, and a wake is not proof that a peer answered. Report an unknown or missing result as unknown.",
+          `Original request: ${requestId}${requesterLocal ? ` (about imported work ${requesterLocal})` : ""}. Read its body for the question and context.`,
+        ].join("\n\n");
+        const previous = deps.queueRepo.getById(waitId);
+        if (previous && (previous.sourceSession !== OPENRIG_SENDER || previous.destinationSession !== session
+          || previous.body !== waitBody || !previous.tags?.includes(`network-request:${requestId}`)
+          || !previous.tags.includes(`network-request-body:${bodySha}`))) throw reused();
+        if (!previous) {
+          const waiting = deps.queueRepo.createWithinTransaction({
+            qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: session,
+            summary: `Resume network request ${requestId}`, body: waitBody,
+            tags: [`network-request:${requestId}`, `network-request-hub:${hubId}`, `network-request-body:${bodySha}`], nudge: false,
+          });
+          events.push(waiting.persistedEvent);
+          events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: waitId, actorSession: OPENRIG_SENDER,
+            state: "blocked", blockedOn: networkContinuationBlocker(requestId, hubId, id => deps.queueRepo.isPersonAddress(id)), transitionNote: "Waiting for the local network request to finish." }).persistedEvents);
+        }
+      }
+      // Recovery keeps the first observed work state, not a dependency the owner selected later.
       firstWaitVersion = (local.tags ?? []).find(tag => tag.startsWith("network-requester-state:"));
       const blocker = networkRequestBlocker(hubId);
       if (local.state !== "blocked" || local.blockedOn !== blocker) {
-        if (LOCAL_CLOSED.has(local.state)) throw reused();
-        deps.queueRepo.update({ qitemId: requestId, actorSession: session, state: "blocked", blockedOn: blocker,
-          transitionNote: `Waiting on ${peer}'s answer through the network hub (hub item ${hubId}).` });
+        events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: requestId, actorSession: session, state: "blocked", blockedOn: blocker,
+          transitionNote: `Waiting on ${peer}'s answer through the network hub (hub item ${hubId}).` }).persistedEvents);
       }
-    } catch (error) {
-      if (error instanceof QueueRepositoryError && (error.code === "qitem_id_reuse" || error.code === "qitem_erased")) throw reused();
-      throw error;
-    }
-    if (requesterLocal) {
-      // Establish the receipt and its initial wait together. Recovery (including an overlapping create that lost
-      // this insert) must not replay the mutation over a dependency the owner selected later.
-      const committed = deps.db.transaction(() => {
-        const inserted = deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-          .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, peer, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub);
-        if (inserted.changes === 0) return [];
+      deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, peer, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub);
+      if (requesterLocal) {
         const work = deps.queueRepo.getById(requesterLocal);
         if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
           && firstWaitVersion === requesterWaitVersion(work)) {
-          return deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, state: "blocked", blockedOn: requestId,
-            transitionNote: REQUESTER_WAIT_NOTE }).persistedEvents;
+          events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, state: "blocked", blockedOn: requestId,
+            transitionNote: REQUESTER_WAIT_NOTE }).persistedEvents);
         }
-        return [];
-      })();
-      deps.queueRepo.notifyCommitted(committed);
-    } else {
-      deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, peer, hub_qitem_id, body_sha256, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-        .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, peer, hubId, bodySha, now().toISOString());
+      }
+      return { existing: undefined, events };
+    });
+    let committed: ReturnType<typeof prepareLocal>;
+    for (let attempt = 1; ; attempt++) {
+      try { committed = prepareLocal(); break; }
+      catch (error) {
+        if (error instanceof QueueRepositoryError && (error.code === "qitem_id_reuse" || error.code === "qitem_erased")) throw reused();
+        const code = (error as { code?: unknown } | null)?.code;
+        // Retrying an UPDATE within its stale WAL snapshot cannot succeed. The transaction must have rolled back;
+        // a savepoint inside an outer transaction doesn't provide that fresh snapshot, so don't retry it here.
+        if (code === "SQLITE_BUSY_SNAPSHOT" && !deps.db.inTransaction && attempt < 3) continue;
+        throw localFailure(error);
+      }
+    }
+    existing = committed.existing;
+    try { deps.queueRepo.notifyCommitted(committed.events); }
+    catch (error) {
+      // These events are committed. EventBus's legacy fan-out does not guarantee replay if its watermark advances past
+      // an undelivered event; the log retains it, but this request's hub delivery must not depend on notification success.
+      console.warn(`[network] Notification failed for recorded request ${requestId}; continuing to the hub`, error);
+      notificationWarning = " Notification of this recorded request failed; some local subscribers may not have received its events.";
+    }
+  }
+  if (existing) {
+    if (existing.node_id !== binding.nodeId || existing.hub_url !== binding.hubUrl || existing.hub_seat !== binding.hubSeat
+      || existing.peer !== peer || existing.body_sha256 !== bodySha || (existing.requester_local_qitem_id ?? null) !== requesterLocal) throw reused();
+    if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
+    if (existing.hub_created_at) {
+      // Report the actual local disposition and the separately recorded continuation.
+      const closed = LOCAL_CLOSED.has(deps.queueRepo.getById(requestId)?.state ?? "");
+      return reply(existing, "sent", `${requestId} was already sent to ${peer} as hub item ${hubId}. ${closed
+        ? `It has closed; read its actual disposition with rig queue show ${requestId}.`
+        : `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`}`);
+    }
+    if (existing.settled_at) {
+      return reply(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());
     }
   }
   const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow;
@@ -427,14 +536,14 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (!payload) {
     const closedHere = !!local && LOCAL_CLOSED.has(local.state);
     settle(deps, receipt, closedHere ? "local_closed" : "unknown", now, closedHere ? null : "The request's text is gone here, so it can't be sent.");
-    return result(receipt, "unknown", `${requestId} was ${closedHere ? "closed" : "erased"} here before the hub confirmed hub item ${hubId}, so it isn't sent.`);
+    return reply(receipt, "unknown", `${requestId} was ${closedHere ? "closed" : "erased"} here before the hub confirmed hub item ${hubId}, so it isn't sent.`);
   }
   /** A refused credential when the hub may hold the request anyway: it stays open and unknown, said once, for a new
    *  binding for the same seat, hub and participant to read. */
   const keptOpen = (error: HubError): NetworkRequestResult => {
     const note = `The hub refused this binding's credential, so whether it holds hub item ${hubId} is unknown. This item stays open; a new binding for the same seat, hub and participant reads it.`;
     if (receipt.last_error !== note && writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: requestId, actorSession: OPENRIG_SENDER, transitionNote: note }))) noteError(deps, receipt, note);
-    return result(receipt, "unknown", `${note} (${error.message})`);
+    return reply(receipt, "unknown", `${note} (${error.message})`);
   };
   // A request recorded before whose create wasn't confirmed: its hub item is shown first, as the connector's pass does.
   let outcome: Reached;
@@ -449,36 +558,33 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   }
   if (outcome.kind === "stopped") {
     stopBeforeCreate(deps, receipt, outcome.stop, now);
-    if (outcome.stop === "requester") return result(receipt, "refused", "The original work is no longer active for this seat; no requester question was sent.");
-    return result(receipt, "unknown", outcome.stop === "binding"
+    if (outcome.stop === "requester") return reply(receipt, "refused", "The original work is no longer active for this seat; no requester question was sent.");
+    return reply(receipt, "unknown", outcome.stop === "binding"
       ? `${binding.id} wasn't active when ${requestId} was to be created on the hub, so nothing was sent. A new binding for the same seat, hub and participant picks it up.`
       : `${requestId} was ${outcome.stop === "closed" ? "closed" : "erased"} here before the hub confirmed hub item ${hubId}, so it isn't sent.`);
   }
   if (outcome.kind === "refused") {
     const why = refuse(deps, receipt, outcome.error, now);
-    return { ...result(receipt, "refused", `The hub refused it: ${why}. ${requestId} is closed failed with that reason.`),
+    return { ...reply(receipt, "refused", `The hub refused it: ${why}. ${requestId} is closed failed with that reason.`),
       ...(outcome.error.detail ? { hubDetail: outcome.error.detail } : {}) };
   }
   if (outcome.kind === "unknown") {
     // A credential refused while reading back a taken id: the hub may already hold this request, even on a first try.
     if (outcome.error.kind === "revoked") return keptOpen(outcome.error);
     deps.db.prepare("UPDATE network_requests SET last_error = ? WHERE local_qitem_id = ?").run(outcome.error.message.slice(0, 500), requestId);
-    return result(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.${WAIT_HINT}`);
+    return reply(receipt, "unknown", `${requestId} is recorded, and whether the hub has it yet is unknown (${outcome.error.message}). The connector checks hub item ${hubId} on its next pass and creates it there under the same id if it's missing. Retry only with the same --id.`);
   }
   deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), requestId);
-  return result(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
-    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.${WAIT_HINT}`);
+  return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
+    + `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
 }
-
-/** The local item belongs to OpenRig, so its close wakes no seat (it owes nothing on it): say how to be woken, where the
- *  sender reads the outcome. Guidance only; nothing is created for the seat. */
-const WAIT_HINT = " Nothing wakes you when it closes: to be woken, park a row of your own on it (rig network request --help shows how).";
 
 function result(receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult {
   return { localQitemId: receipt.local_qitem_id, hubQitemId: receipt.hub_qitem_id, peer: receipt.peer, state, message };
 }
 
 function settle(deps: NetworkRequestDeps, receipt: RequestRow, outcome: string, now: () => Date, lastError: string | null = null): void {
+  releaseDeadContinuation(deps, receipt, outcome === "unknown" ? lastError ?? "The request cannot be reconciled here." : undefined);
   deps.db.prepare("UPDATE network_requests SET settled_at = ?, outcome = ?, last_error = ? WHERE local_qitem_id = ?")
     .run(now().toISOString(), outcome, lastError, receipt.local_qitem_id);
 }
@@ -715,9 +821,12 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       : end.closureReason && CLOSURE_REASONS.has(end.closureReason) ? end.closureReason : "no-follow-on";
     const named = state === "done" && end.closureReason && end.closureReason !== closureReason ? `; closed there as ${end.closureReason}` : "";
     const answeredBy = end.destinationSession || receipt.peer, endItem = end;
+    const disposition = state === "failed" ? "Failed" : closureReason === "canceled" ? "Canceled"
+      : closureReason === "denied" ? "Refused" : "Answered";
     if (writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: local.qitemId, actorSession: OPENRIG_SENDER, expectState: local.state,
-      state, ...(state === "done" ? { closureReason } : {}), resolution: endItem.resolution || "Closed without a stated result.",
-      transitionNote: `Answered by ${answeredBy} via network hub ${shownHubUrl(receipt.hub_url)} (hub item ${endItem.qitemId})${named}.` }))) {
+      state, ...(state === "done" ? { closureReason } : {}),
+      summary: `${disposition}: ${local.summary || local.qitemId}`, resolution: endItem.resolution || "Closed without a stated result.",
+      transitionNote: `${disposition} ${disposition === "Failed" ? "at" : "by"} ${answeredBy} via network hub ${shownHubUrl(receipt.hub_url)} (hub item ${endItem.qitemId})${named}.` }))) {
       settle(deps, receipt, end.state, now);
     }
   }

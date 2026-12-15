@@ -4,12 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createSlowOpRequestMiddleware, SlowOpRecorder } from "../src/domain/slow-op-recorder.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("queue wait request measurements", () => {
   let db: ReturnType<typeof createDb>;
@@ -23,8 +22,7 @@ describe("queue wait request measurements", () => {
   beforeEach(() => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "queue-wait-slow-op-"));
     logPath = path.join(home, "slow.jsonl");
-    db = createDb(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true });
     recorder = new SlowOpRecorder({ logPath });

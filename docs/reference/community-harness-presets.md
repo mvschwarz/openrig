@@ -349,7 +349,7 @@ Copy the launcher and the preset for your mode, and maintain them as your own.
 processes, a gateway say, may keep running after it. OpenRig doesn't stop them, and whether they survive isn't exercised
 by OpenRig's tests, so check the harness's own processes after `rig down`. Each preset's limits say what to expect.
 
-**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex seats). It says
+**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex and Claude Code seats). It says
 so before anything changes. To move a running single-pane seat to or from an installed harness, use
 `rig seat set-runtime <seat> --runtime <target> --reason <text>`, where the target is the harness's name, or `codex`,
 `claude-code` or `pi` to move off it. It starts a new conversation with a handover. A later resume of a harness

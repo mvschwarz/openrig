@@ -1,3 +1,4 @@
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 // `rig policy apply <name> --seat <seat>`: a seat's permission_policy can change after the rig was
 // instantiated. Restore, resume and launches that read the seat's stored state use its STORED
 // attachment, so editing the spec alone never reached an existing seat.
@@ -309,5 +310,37 @@ describe("rig policy apply --seat, then a launch from a spec that declares a pol
     expect(await res.json()).toMatchObject({ ok: false, code: "first_start_retry_refused", message: "Member source disagrees with the retained seat identity or policy." });
     expect(db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
     expect(f.adapter.launchHarness).not.toHaveBeenCalled();
+  });
+});
+
+describe("a new-team Auto default yields to later choices", () => {
+  it.each(["builtin:locked", "none"])("a later seat policy %s outranks automatic Auto", async ref => {
+    const setup = createTestApp(db, { podInstantiatorFsOps: fsOps });
+    const rig = setup.rigRepo.createRig("auto-team");
+    const node = setup.rigRepo.addNode(rig.id, "worker", { runtime: "claude-code", cwd: "/w" });
+    setup.sessionRegistry.registerSession(node.id, "worker@auto-team");
+    const store = new NativePermissionStore(db); store.recordNewTeamDefault(node.id);
+    expect(store.launchOverride(node.id, "claude-code")).toMatchObject({ permissionMode: "auto" });
+    const applied = await applyToSeat(setup, "worker@auto-team", { ref });
+    expect(applied.status, JSON.stringify(applied.body)).toBe(200);
+    expect(applied.body.effect).not.toContain("This seat has an explicit native permission selection");
+    expect(store.resolve(node.id, "claude-code")).toMatchObject({ effectiveMode: "acceptEdits", source: "member_spec" });
+    expect(store.launchOverride(node.id, "claude-code").permissionMode).toBeUndefined();
+    expect(store.launchOverride(node.id, "claude-code").automaticPermissionFallback).toBeUndefined();
+    store.write(node.id, { runtime: "claude-code", mode: "manual" }, "person", "Prefer Manual");
+    expect(store.resolve(node.id, "claude-code")).toMatchObject({ effectiveMode: "manual", source: "explicit" });
+    expect(store.launchOverride(node.id, "claude-code")).toMatchObject({ permissionMode: "manual" });
+  });
+  it("a later rig policy also outranks automatic Auto, while a person’s Auto remains explicit", () => {
+    const setup = createTestApp(db); const rig = setup.rigRepo.createRig("auto-team");
+    const node = setup.rigRepo.addNode(rig.id, "worker", { runtime: "claude-code", cwd: "/w" });
+    const store = new NativePermissionStore(db); store.recordNewTeamDefault(node.id);
+    setup.rigRepo.setRigPermissionPolicy(rig.id, "builtin:locked");
+    expect(store.resolve(node.id, "claude-code")).toMatchObject({ effectiveMode: "acceptEdits", source: "rig_spec" });
+    expect(store.launchOverride(node.id, "claude-code").permissionMode).toBeUndefined();
+    store.write(node.id, { runtime: "claude-code", mode: "auto" }, "person", "Choose Auto");
+    expect(store.resolve(node.id, "claude-code")).toMatchObject({ effectiveMode: "auto", source: "explicit" });
+    expect(store.launchOverride(node.id, "claude-code")).toMatchObject({ permissionMode: "auto" });
+    expect(store.launchOverride(node.id, "claude-code").automaticPermissionFallback).toBeUndefined();
   });
 });

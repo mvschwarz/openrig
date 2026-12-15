@@ -306,3 +306,14 @@ describe("rig launch over a live session", () => {
     expect(out.join("\n")).not.toMatch(/is already running/);
   });
 });
+
+describe("rig launch --keep-model reaches the single-node route with its snapshot", () => {
+  for (const hostArgs of [[], ["--host", "h1"]]) {
+    it(`posts the kept model and snapshot${hostArgs.length ? " on --host" : " locally"}`, async () => {
+      const d = daemon("rigs", hostArgs.length ? "ps" : "summary");
+      await launch(d, ["alpha", "worker", "--snapshot-id", "snap-1", "--keep-model", "gpt-6.1-sol", ...hostArgs]);
+      expect(d.posts).toEqual([{ path: `/api/rigs/${ALPHA}/nodes/worker/launch`, body: { snapshotId: "snap-1", keepModel: "gpt-6.1-sol" } }]);
+      expect(process.exitCode ?? 0).toBe(0);
+    });
+  }
+});

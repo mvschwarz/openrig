@@ -51,6 +51,8 @@ export interface NodeBinding extends Binding {
   launchPosture?: "floor" | "full_bypass" | "auto";
   /** Explicit Claude native mode; checked against the bound managed executable. */
   permissionMode?: string;
+  /** Only a recorded automatic new-team choice may use its prior defaults when capability discovery is unavailable. */
+  automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback;
   /** Persisted rig opt-in to per-launch warning acceptance, only at full_bypass. */
   nonInterruptive?: boolean;
   /** Launch-only operational default, derived from the persisted kernel rig and explicit selections. */
@@ -62,6 +64,9 @@ export interface NodeBinding extends Binding {
   /** Slice 16: a successor staged beside the seat's current occupant on another runtime. That occupant stays the
    *  bound one until the runtime switch commits. */
   runtimeSwitchFrom?: { runtime: string; session: string; pane: string; generation: string };
+  /** A Claude successor's own switch steps (its identity read, the switch's confirmation, its queue reads when it takes
+   *  over), as allow rules in its launch's settings, so a seat in Manual doesn't stop at them. Only the Claude adapter reads it. */
+  runtimeSwitchAllow?: readonly string[];
   /** The canonical Claude occupant that stays bound while a native fork starts beside it. */
   claudeForkFrom?: { session: string; pane: string; generation: string };
   /** A transient fork binding has its own launch evidence until the canonical binding commits. */
@@ -184,7 +189,12 @@ export type HarnessLaunchResult = {
      *  handover recovery, #2985). */
     /** `launcher`: the installation's launcher the launch went through (#3766), when it differs from `path`, the file it
      *  selected (a managed launch runs the file its PATH's `claude` resolved to). */
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    /** `script`: a Node-run Claude's script (Windows npm's cli.js), when `path` is the Node that runs it. Node is the
+     *  process a proof finds; the script is Claude's file. */
+    launchedExecutable?: { path: string; isScript: boolean; script?: string; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    /** A classic launch with no pinned executable: the file its pane shell wrote what its `claude` lookup found to
+     *  (`claudeLookupFile`), for the launch's record. */
+    classicLookupFile?: string;
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
     resumedProcess?: { pid: number; startedAt: string } }

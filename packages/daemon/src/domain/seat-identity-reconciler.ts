@@ -4,7 +4,7 @@ import { readProcessTableCensus } from "./process-table.js";
 import { recordedProcessStillRunning } from "./reconciler.js";
 import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
-import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
@@ -39,8 +39,9 @@ export const MAX_IDENTITY_POLL_INTERVAL_MS = 30_000;
 export const IDENTITY_POLL_INTERVAL_KEY = "daemon.identity_poll_interval_ms";
 type ReadIdentityPollSetting = () => { value: unknown; source?: string };
 /** The cadence of the seat identity reconciler, from the typed setting `daemon.identity_poll_interval_ms`
- *  (config.json, or OPENRIG_IDENTITY_POLL_INTERVAL_MS; `rig config` shows it with its source). STARTUP-ONLY: read once
- *  when the daemon starts; changing it takes a daemon restart. Each sweep reads tmux for every running seat's pane and,
+ *  (config.json, or OPENRIG_IDENTITY_POLL_INTERVAL_MS; `rig config` shows it with its source). Read when the daemon
+ *  starts, then again whenever config.json changes (followPollIntervals), so a saved change applies within about a
+ *  second; `rig ps --resources` shows the cadence in use. Each sweep reads tmux for every running seat's pane and,
  *  for some seats, the process table; on a large fleet a slower cadence trades identity freshness for that load: a
  *  longer interval can delay the sweep noticing a stopped seat or a changed pane process, updating its identity verdict,
  *  and performing the grant revocation that goes with it. Unset keeps the 5 s default. The settings store validates
@@ -67,8 +68,9 @@ export function resolveIdentityPollIntervalMs(
   }
   return ms;
 }
-/** Starts the identity reconciler on the cadence of `daemon.identity_poll_interval_ms` (read once, here) and returns
- *  it; with no reconciler, returns the cadence without starting anything. */
+/** Starts the identity reconciler on the cadence of `daemon.identity_poll_interval_ms` and returns it
+ *  (followPollIntervals moves it when the setting changes); with no reconciler, returns the cadence without starting
+ *  anything. */
 export function startIdentityReconciler(
   reconciler: { start(intervalMs?: number): void } | undefined,
   read?: ReadIdentityPollSetting,
@@ -209,6 +211,7 @@ export class SeatIdentityReconciler {
   private readonly backgroundMatches = new Map<string, { generation: string; sessionId: string; processes: BackgroundProcess[] }>();
   private backgroundWorkSnapshot: Array<{ nodeId: string; rigId: string; sessionName: string; state: "unknown"; reason: string; observedAt: string; processes: BackgroundProcess[] }> = [];
   private timer: ReturnType<typeof setInterval> | null = null;
+  private pollIntervalMs = DEFAULT_IDENTITY_POLL_INTERVAL_MS;
   private reconciling = false;
   private generation = 0;
 
@@ -483,7 +486,7 @@ export class SeatIdentityReconciler {
     nativeSeats.forEach((seat, index) => {
       const earlier = first[index]?.proof;
       const later = second[index]?.proof;
-      nativeProofs.set(seat.node_id, earlier && later && earlier.fingerprint === later.fingerprint ? later : null);
+      nativeProofs.set(seat.node_id, earlier && later && mergeNativeProcessEvidence(nativeProcessEvidence(earlier), nativeProcessEvidence(later)) ? later : null);
       // A changed process or pane is contrary evidence; a changed label or unread sample is only unproved.
       const rejectedChange = earlier && !later && second[index]?.rows && second[index]?.panePid !== null
         && nativeProcessIdentityChanged(earlier, second[index]!.rows!, second[index]!.panePid!, seat.runtime === "codex" ? "codex" : "claude-code");
@@ -832,12 +835,29 @@ export class SeatIdentityReconciler {
   /** Start the scheduler. Idempotent — calling twice is a no-op. */
   start(intervalMs: number = DEFAULT_IDENTITY_POLL_INTERVAL_MS): void {
     if (this.timer) return;
+    this.pollIntervalMs = intervalMs;
     this.timer = setInterval(() => {
       void this.reconcileAll();
     }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
     }
+  }
+
+  /** The cadence the running scheduler sweeps at, or null when it isn't running. */
+  runningIntervalMs(): number | null {
+    return this.timer ? this.pollIntervalMs : null;
+  }
+
+  /** Move the running scheduler to a new cadence (daemon.identity_poll_interval_ms changed while the daemon runs). The next
+   *  sweep comes one new interval after the change. Unlike stop(), this doesn't fence the sweep in flight: its
+   *  observations stay valid and it finishes, and reconcileAll skips ticks until it does, so an old and a new sweep never
+   *  overlap. Nothing happens when the scheduler isn't running or the cadence is unchanged. */
+  setPollIntervalMs(intervalMs: number): void {
+    if (!this.timer || intervalMs === this.pollIntervalMs) return;
+    clearInterval(this.timer);
+    this.timer = null;
+    this.start(intervalMs);
   }
 
   /** Stop the scheduler. Safe to call before start or multiple times. */

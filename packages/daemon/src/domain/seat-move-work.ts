@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { canonicalJson, seatMoveMemberChange, type QueueRepository, type SeatMoveMember, type SeatMoveNotice, type SeatMoveOutcome } from "./queue-repository.js";
+import { canonicalJson, seatMoveJobChange, seatMoveMemberChange, type QueueRepository, type SeatMoveJobMember, type SeatMoveJobOutcome,
+  type SeatMoveMember, type SeatMoveNotice, type SeatMoveOutcome } from "./queue-repository.js";
 import { hasOtherSeatHistory, isStoppedSeatPredecessor, SessionAddressConflict } from "./session-registry.js";
 
-// #4420: `rig seat move-work <source> --to <destination>` moves a seat's open queue rows to a differently named seat on
-// this daemon. Both seats are named and resolved to their nodes; the source isn't stopped and its address isn't
-// redirected. A dry run reads only and returns the plan: each row with its facts and what the move would do, and the
-// rows it leaves out, with why. An apply commits twice: first the accepted request and its member list, then the
-// members (QueueRepository.moveSeatWorkMembers). A retry with the same move id works on that recorded list only.
+// #4420: `rig seat move-work <source> --to <destination>` moves a seat's open queue rows, and the watchdog jobs that
+// remind it and can follow it, to a differently named seat on this daemon. Both seats are named and resolved to their
+// nodes; the source isn't stopped and its address isn't redirected. A dry run reads only and returns the plan: each row
+// and job with its facts and what the move would do, and the rows it leaves out, with why. An apply commits twice: first
+// the accepted request and its row and job lists, then the members (QueueRepository.moveSeatWorkMembers). A retry with the
+// same move id works on those recorded lists only.
 
 export interface SeatMoveSeat {
   nodeId: string;
@@ -26,18 +28,19 @@ export interface SeatMoveRequest {
   dryRun?: boolean;
   /** Apply: the move id the caller minted, printed before sending, so a retry after a lost answer can name it. */
   moveId?: string;
-  /** Apply: a dry run's plan: both seats' node ids and its members. Only these members are moved; work added since isn't. */
+  /** Apply: a dry run's plan: both seats' node ids, its members and its watchdog jobs. Only these are moved; work added
+   *  since isn't. */
   plan?: SeatMovePlan;
-  /** With a plan: any member that changed since the preview rejects the whole apply. */
+  /** With a plan: any row or job that changed since the preview rejects the whole apply. */
   strict?: boolean;
 }
 
 export type SeatMoveResult =
   | { ok: false; code: string; message: string; drift?: SeatMoveDrift[] }
-  | { ok: true; dryRun: true; source: SeatMoveSeatView; destination: SeatMoveSeatView; members: SeatMoveMember[];
+  | { ok: true; dryRun: true; source: SeatMoveSeatView; destination: SeatMoveSeatView; members: SeatMoveMember[]; jobs: SeatMoveJobMember[];
       omitted: Array<{ qitemId: string; state: string; reason: string }>; nothingToMove?: SeatMoveNothingToMove }
   | { ok: true; dryRun: false; moveId: string; retry: boolean; source: SeatMoveSeatView; destination: SeatMoveSeatView;
-      outcomes: SeatMoveOutcome[]; drift: SeatMoveDrift[]; notIncluded: string[];
+      outcomes: SeatMoveOutcome[]; jobOutcomes: SeatMoveJobOutcome[]; drift: SeatMoveDrift[]; notIncluded: string[]; notIncludedJobs: string[];
       omitted: Array<{ qitemId: string; state: string; reason: string }>; nothingToMove?: SeatMoveNothingToMove;
       /** The pending row made for the destination when the move carried in-progress rows. */
       notice?: SeatMoveNotice };
@@ -51,9 +54,9 @@ export interface SeatMoveNothingToMove { message: string }
 export interface SeatMoveSeatView { nodeId: string; session: string; addresses: string[]; sharedAddresses?: Array<{ address: string; with: string[] }> }
 
 /** A dry run's plan, as an apply takes it back: bound to both seats by node id. */
-export interface SeatMovePlan { sourceNodeId: string; destinationNodeId: string; members: SeatMoveMember[] }
+export interface SeatMovePlan { sourceNodeId: string; destinationNodeId: string; members: SeatMoveMember[]; jobs?: SeatMoveJobMember[] }
 
-export interface SeatMoveDrift { qitemId: string; change: string }
+export interface SeatMoveDrift { qitemId?: string; jobId?: string; change: string }
 
 const MOVE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -69,9 +72,12 @@ export class SeatMoveWorkService {
 
   run(request: SeatMoveRequest): SeatMoveResult {
     if (!request.dryRun && request.moveId && MOVE_ID.test(request.moveId)) {
+      const planJobs: unknown = request.plan?.jobs;
       if (request.plan && (!request.plan.members.every(isWellTyped)
-        || new Set(request.plan.members.map((m) => m.qitemId)).size !== request.plan.members.length)) {
-        return { ok: false, code: "invalid_plan", message: "every plan member must be one row as a dry run returned it, each once; make a new dry run" };
+        || new Set(request.plan.members.map((m) => m.qitemId)).size !== request.plan.members.length
+        || (planJobs !== undefined && (!Array.isArray(planJobs) || !planJobs.every(isWellTypedJob)
+          || new Set(planJobs.map((job: SeatMoveJobMember) => job.jobId)).size !== planJobs.length)))) {
+        return { ok: false, code: "invalid_plan", message: "every plan row and watchdog job must be one as a dry run returned it, each once; make a new dry run" };
       }
       const recovered = this.recordedResult(request);
       if (recovered) return recovered;
@@ -84,12 +90,13 @@ export class SeatMoveWorkService {
       ? { message: `nothing to move: ${request.source} and ${request.destination} are the same seat` } : null;
     if (request.strict && !request.plan) return { ok: false, code: "strict_needs_plan", message: "--strict needs --plan <file> from a dry run" };
     if (request.dryRun && sameSeat) {
-      return { ok: true, dryRun: true, source: source.view, destination: destination.view, members: [], omitted: [], nothingToMove: sameSeat };
+      return { ok: true, dryRun: true, source: source.view, destination: destination.view, members: [], jobs: [], omitted: [], nothingToMove: sameSeat };
     }
     if (request.dryRun) {
       const plan = this.deps.queueRepo.planSeatMove(source.view.session, source.view.addresses, sharedOf(source.view));
       return { ok: true, dryRun: true, source: source.view, destination: destination.view,
-        members: plan.members.map((m) => ({ ...m, check: memberCheck(m as unknown as Record<string, unknown>) })), omitted: plan.omitted };
+        members: plan.members.map((m) => ({ ...m, check: memberCheck(m as unknown as Record<string, unknown>) })),
+        jobs: plan.jobs.map((job) => ({ ...job, check: jobCheck(job as unknown as Record<string, unknown>) })), omitted: plan.omitted };
     }
     if (!request.moveId || !MOVE_ID.test(request.moveId)) {
       return { ok: false, code: "move_id_required", message: "an apply needs a move id (letters, digits, '.', '_', ':' or '-', up to 128); the CLI mints one and prints it before sending" };
@@ -97,12 +104,13 @@ export class SeatMoveWorkService {
     if (request.plan && (request.plan.sourceNodeId !== source.view.nodeId || request.plan.destinationNodeId !== destination.view.nodeId)) {
       return { ok: false, code: "plan_seats_mismatch", message: "the plan was made for another source or destination seat; make a new dry run" };
     }
+    const planJobs = request.plan?.jobs ?? [];
     const prior = this.deps.db.prepare("SELECT request_json, manifest_json FROM seat_move_attempts WHERE move_id = ?")
       .get(request.moveId) as { request_json: string; manifest_json: string } | undefined;
     // A first apply's plan must be as its dry run gave it. A retry's plan is only compared with the one the move recorded,
     // so a plan made before members had checks still reads its move.
-    if (!prior && request.plan && !request.plan.members.every(matchesCheck)) {
-      return { ok: false, code: "invalid_plan", message: "every plan member must be unchanged from its dry run, with its check; make a new dry run" };
+    if (!prior && request.plan && (!request.plan.members.every(matchesCheck) || !planJobs.every(jobMatchesCheck))) {
+      return { ok: false, code: "invalid_plan", message: "every plan row and watchdog job must be unchanged from its dry run, with its check; make a new dry run" };
     }
     // A dry run from before plans carried a re-armed timer's spec digest can't show the reminder is still the one
     // previewed, so a first apply refuses it (#4479 round 3, case 3). A retry of a move already accepted with such a plan
@@ -116,61 +124,80 @@ export class SeatMoveWorkService {
     // A no-op records nothing, so a used move id names another request and is refused above.
     if (sameSeat) {
       return { ok: true, dryRun: false, moveId: request.moveId, retry: false, source: source.view, destination: destination.view,
-        outcomes: [], drift: [], notIncluded: [], omitted: [], nothingToMove: sameSeat };
+        outcomes: [], jobOutcomes: [], drift: [], notIncluded: [], notIncludedJobs: [], omitted: [], nothingToMove: sameSeat };
     }
     if (prior) {
       const accepted = JSON.parse(prior.manifest_json) as AcceptedManifest;
-      // Members a move recorded before may carry other fields; the retry reads the move's facts only.
+      // Members a move recorded before may carry other fields; the retry reads the move's facts only. A move accepted
+      // before jobs could move has no jobs.
       const moved = this.deps.queueRepo.moveSeatWorkMembers({ moveId: request.moveId, sourceSession: source.view.session, sourceAddresses: source.view.addresses,
-        destinationSession: destination.view.session, reason: request.reason, members: accepted.members.map(asRecorded) as SeatMoveMember[], strict: Boolean(request.strict),
-        shared: sharedOf(source.view) });
+        destinationSession: destination.view.session, reason: request.reason, members: accepted.members.map(asRecorded) as SeatMoveMember[],
+        jobs: (accepted.jobs ?? []).map(recordableJob), strict: Boolean(request.strict), shared: sharedOf(source.view) });
       if ("refused" in moved) {
-        return { ok: false, code: "plan_changed", message: `${moved.refused.length} accepted row(s) changed before they moved; nothing was moved`, drift: moved.refused };
+        return { ok: false, code: "plan_changed", message: `${moved.refused.length} accepted row(s) or job(s) changed before they moved; nothing was moved`, drift: moved.refused };
       }
       return { ok: true, dryRun: false, moveId: request.moveId, retry: true, source: source.view, destination: destination.view,
-        ...moved, drift: accepted.drift, notIncluded: accepted.notIncluded, omitted: accepted.omitted };
+        ...moved, drift: accepted.drift, notIncluded: accepted.notIncluded, notIncludedJobs: accepted.notIncludedJobs ?? [], omitted: accepted.omitted };
     }
 
     const current = this.deps.queueRepo.planSeatMove(source.view.session, source.view.addresses, sharedOf(source.view));
     let members = current.members;
+    let jobs = current.jobs;
     let drift: SeatMoveDrift[] = [];
     let notIncluded: string[] = [];
+    let notIncludedJobs: string[] = [];
     if (request.plan) {
       const now = new Map(current.members.map((m) => [m.qitemId, m]));
+      const nowJobs = new Map(current.jobs.map((job) => [job.jobId, job]));
       const planned = new Set(request.plan.members.map((m) => m.qitemId));
+      const plannedJobIds = new Set(planJobs.map((job) => job.jobId));
       drift = request.plan.members.flatMap((m) => {
         const change = seatMoveMemberChange(m, now.get(m.qitemId));
         return change ? [{ qitemId: m.qitemId, change }] : [];
       });
+      drift.push(...planJobs.flatMap((job) => {
+        const change = seatMoveJobChange(job, nowJobs.get(job.jobId));
+        return change ? [{ jobId: job.jobId, change }] : [];
+      }));
       notIncluded = current.members.filter((m) => !planned.has(m.qitemId)).map((m) => m.qitemId);
-      if (request.strict && (drift.length > 0 || notIncluded.length > 0)) {
-        const added = notIncluded.map((qitemId) => ({ qitemId, change: "arrived since the preview" }));
-        return { ok: false, code: "plan_changed", message: `${drift.length + added.length} row(s) changed or arrived since the preview; nothing was moved`, drift: [...drift, ...added] };
+      notIncludedJobs = current.jobs.filter((job) => !plannedJobIds.has(job.jobId)).map((job) => job.jobId);
+      if (request.strict && (drift.length > 0 || notIncluded.length > 0 || notIncludedJobs.length > 0)) {
+        const added: SeatMoveDrift[] = [
+          ...notIncluded.map((qitemId) => ({ qitemId, change: "arrived since the preview" })),
+          ...notIncludedJobs.map((jobId) => ({ jobId, change: request.plan!.jobs === undefined ? "not in the plan (the preview had no job list)" : "arrived since the preview" })),
+        ];
+        return { ok: false, code: "plan_changed", message: `${drift.length + added.length} row(s) or job(s) changed or arrived since the preview; nothing was moved`, drift: [...drift, ...added] };
       }
-      const changed = new Map(drift.map((d) => [d.qitemId, d.change]));
+      const changed = new Map(drift.flatMap((d) => d.qitemId !== undefined ? [[d.qitemId, d.change] as const] : []));
       // A changed member is recorded with the row's facts now; one that is no longer the source's only with its id and
       // state and the source, never with facts the plan gave that the move can't confirm.
       members = request.plan.members.map((m) => changed.has(m.qitemId)
         ? { ...(now.get(m.qitemId) ?? { qitemId: m.qitemId, state: m.state, destinationSession: source.view.session, claimedAt: null,
           claimGeneration: null, blockedOnDigest: null, wake: null }), action: { kind: "skip" as const, reason: `changed since the preview: ${changed.get(m.qitemId)}` } }
         : now.get(m.qitemId)!);
+      // A changed job likewise: with its facts now, or, when it is no longer a candidate, as its dry run gave them (the
+      // check confirmed those).
+      const changedJobs = new Map(drift.flatMap((d) => d.jobId !== undefined ? [[d.jobId, d.change] as const] : []));
+      jobs = planJobs.map((job) => changedJobs.has(job.jobId)
+        ? { ...(nowJobs.get(job.jobId) ?? job), action: { kind: "skip" as const, reason: `changed since the preview: ${changedJobs.get(job.jobId)}` } }
+        : nowJobs.get(job.jobId) ?? job);
     }
-    // First commit: the accepted request and member list. A retry with this move id loads it and never selects again.
+    // First commit: the accepted request and its row and job lists. A retry with this move id loads them and never selects again.
     this.deps.db.prepare(
       `INSERT INTO seat_move_attempts (move_id, source_node_id, destination_node_id, request_json, manifest_json, actor_session, accepted_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     ).run(request.moveId, source.view.nodeId, destination.view.nodeId, requestRecordOf(source.view.nodeId, destination.view.nodeId, request),
-      JSON.stringify({ members: members.map(recordable), drift, notIncluded, omitted: current.omitted, source: source.view, destination: destination.view,
-        sourceRef: request.source, destinationRef: request.destination }),
+      JSON.stringify({ members: members.map(recordable), jobs: jobs.map(recordableJob), drift, notIncluded, notIncludedJobs, omitted: current.omitted,
+        source: source.view, destination: destination.view, sourceRef: request.source, destinationRef: request.destination }),
       request.actor, new Date().toISOString());
     const moved = this.deps.queueRepo.moveSeatWorkMembers({ moveId: request.moveId, sourceSession: source.view.session, sourceAddresses: source.view.addresses,
-      destinationSession: destination.view.session, reason: request.reason, members: members.map(recordable), strict: Boolean(request.strict),
-      shared: sharedOf(source.view) });
+      destinationSession: destination.view.session, reason: request.reason, members: members.map(recordable), jobs: jobs.map(recordableJob),
+      strict: Boolean(request.strict), shared: sharedOf(source.view) });
     if ("refused" in moved) {
-      return { ok: false, code: "plan_changed", message: `${moved.refused.length} accepted row(s) changed before they moved; nothing was moved`, drift: moved.refused };
+      return { ok: false, code: "plan_changed", message: `${moved.refused.length} accepted row(s) or job(s) changed before they moved; nothing was moved`, drift: moved.refused };
     }
     return { ok: true, dryRun: false, moveId: request.moveId, retry: false, source: source.view, destination: destination.view,
-      ...moved, drift, notIncluded, omitted: current.omitted };
+      ...moved, drift, notIncluded, notIncludedJobs, omitted: current.omitted };
   }
 
   private seat(ref: string, side: "source" | "destination"): { ok: true; view: SeatMoveSeatView } | { ok: false; code: string; message: string } {
@@ -205,7 +232,7 @@ export class SeatMoveWorkService {
     return { ok: true, view: { nodeId, session, addresses, ...(shared.length > 0 ? { sharedAddresses: shared } : {}) } };
   }
 
-  /** A retry of a move whose every accepted row has its outcome recorded, answered from the records by the node ids the
+  /** A retry of a move whose every accepted row and job has its outcome recorded, answered from the records by the node ids the
    *  move recorded: a seat that no longer resolves (its rig gone, or its name now ambiguous) doesn't block reading it,
    *  when the retry names it as the move did. A side that resolves must still be the recorded seat, and the rest of the
    *  request must match; otherwise, or while any row is unfinished, the move goes on below, where both seats must
@@ -231,10 +258,11 @@ export class SeatMoveWorkService {
     // A plan's own node ids aren't in it.
     if (request.plan && (request.plan.sourceNodeId !== sourceNodeId || request.plan.destinationNodeId !== destinationNodeId)) return undefined;
     if (!sameRequest(prior.request_json, sourceNodeId, destinationNodeId, request)) return undefined;
-    const recorded = this.deps.queueRepo.recordedSeatMove(request.moveId!, accepted.members.map((m) => m.qitemId));
+    const recorded = this.deps.queueRepo.recordedSeatMove(request.moveId!, accepted.members.map((m) => m.qitemId),
+      (accepted.jobs ?? []).map((job) => job.jobId));
     if (!recorded) return undefined;
     return { ok: true, dryRun: false, moveId: request.moveId!, retry: true, source: accepted.source, destination: accepted.destination,
-      ...recorded, drift: accepted.drift, notIncluded: accepted.notIncluded, omitted: accepted.omitted };
+      ...recorded, drift: accepted.drift, notIncluded: accepted.notIncluded, notIncludedJobs: accepted.notIncludedJobs ?? [], omitted: accepted.omitted };
   }
 
   /** The registry's admission check for the seat under `session` (both its session name and its derived address): the
@@ -267,12 +295,14 @@ function otherSeatsDeriving(db: Database.Database, address: string, nodeId: stri
 
 const sharedOf = (view: SeatMoveSeatView) => view.sharedAddresses ? { nodeId: view.nodeId, addresses: view.sharedAddresses } : undefined;
 
-/** The accepted member list and what the move reported with it. The seats' views are absent from a move accepted before
- *  they were kept. */
+/** The accepted row and job lists and what the move reported with them. The seats' views are absent from a move accepted
+ *  before they were kept, and the jobs from one accepted before jobs could move. */
 interface AcceptedManifest {
   members: SeatMoveMember[];
+  jobs?: SeatMoveJobMember[];
   drift: SeatMoveDrift[];
   notIncluded: string[];
+  notIncludedJobs?: string[];
   omitted: Array<{ qitemId: string; state: string; reason: string }>;
   source?: SeatMoveSeatView;
   destination?: SeatMoveSeatView;
@@ -287,7 +317,16 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
  *  leaves no copy of the reason, or of any text a plan carried, in the move's records. */
 function requestRecordOf(sourceNodeId: string, destinationNodeId: string, request: SeatMoveRequest): string {
   return canonicalJson({ sourceNodeId, destinationNodeId, reasonDigest: digest(request.reason), strict: Boolean(request.strict),
-    planDigest: request.plan ? digest(canonicalJson(request.plan.members.map(recordable))) : null });
+    planDigest: request.plan ? digest(canonicalJson(planRecord(request.plan))) : null });
+}
+
+/** A plan as a request records it: its rows, and its watchdog jobs when it has any. A plan with no jobs (from a dry run
+ *  before jobs could move, or one that found none) is its rows alone, as a move accepted before jobs could move recorded
+ *  it, so the same retry of that move is still the same request. */
+function planRecord(plan: SeatMovePlan): unknown {
+  const members = plan.members.map(recordable);
+  const jobs = (plan.jobs ?? []).map(recordableJob);
+  return jobs.length > 0 ? { members, jobs } : members;
 }
 
 /** Whether a recorded request is this one. A request recorded before reasons and plans were kept as digests kept its
@@ -298,7 +337,7 @@ function sameRequest(stored: string, sourceNodeId: string, destinationNodeId: st
   if ("reasonDigest" in prior) return stored === requestRecordOf(sourceNodeId, destinationNodeId, request);
   const priorPlan = Array.isArray(prior.plan) ? prior.plan.map(asRecorded) : prior.plan;
   return canonicalJson({ ...prior, plan: priorPlan }) === canonicalJson({ sourceNodeId, destinationNodeId, strict: Boolean(request.strict),
-    plan: request.plan ? request.plan.members.map(recordable) : null });
+    plan: request.plan ? planRecord(request.plan) : null });
 }
 
 /** A member as a move records it: its facts without the blocker text (its digest stays), so queue erasure of the row
@@ -331,7 +370,7 @@ function memberCheck(member: Record<string, unknown>): string {
   return digest(canonicalJson({ qitemId, state, destinationSession, claimedAt, claimGeneration, blockedOnDigest, wake, action }));
 }
 
-const MOVE_WAKES = ["pending_wake", "reconcile_note", "none", "blocker_follows", "repeating_wait_follows", "rearm_one_shot", "one_shot_used", "one_shot_uncertain"];
+const MOVE_WAKES = ["pending_wake", "reconcile_note", "none", "blocker_follows", "repeating_wait_follows", "watchdog_follows", "rearm_one_shot", "one_shot_used", "one_shot_uncertain"];
 const isText = (value: unknown) => typeof value === "string" && value.length > 0;
 const isStringOrNull = (value: unknown) => typeof value === "string" || value === null;
 
@@ -355,4 +394,32 @@ function isWellTyped(value: unknown): value is SeatMoveMember {
  *  recorded, so an edited or malformed plan is refused whole instead of a member being read as changed. */
 function matchesCheck(member: SeatMoveMember): boolean {
   return typeof member.check === "string" && member.check === memberCheck(member as unknown as Record<string, unknown>);
+}
+
+/** A watchdog job as a move records it: the facts a dry run gives, without its check or any other field a plan carries. */
+function recordableJob(job: SeatMoveJobMember): SeatMoveJobMember {
+  const { jobId, policy, targetSession, recipientSession, specHash, attachments, action } = job;
+  return { jobId, policy, targetSession, recipientSession, specHash, attachments: [...attachments],
+    action: action.kind === "skip" ? { kind: "skip", reason: action.reason } : { kind: "move" } };
+}
+
+/** The check a dry run gives each watchdog job, as memberCheck does for a row: a digest of every fact the move reads from it. */
+function jobCheck(job: Record<string, unknown>): string {
+  const { jobId, policy, targetSession, recipientSession, specHash, attachments, action } = job;
+  return digest(canonicalJson({ jobId, policy, targetSession, recipientSession, specHash, attachments, action }));
+}
+
+/** A plan's watchdog job with every field a dry run gives, each of its type (isWellTyped for a row). */
+function isWellTypedJob(value: unknown): value is SeatMoveJobMember {
+  if (!isRecord(value)) return false;
+  const { jobId, policy, targetSession, recipientSession, specHash, attachments, action, check } = value;
+  return isText(jobId) && typeof policy === "string" && typeof targetSession === "string" && typeof recipientSession === "string"
+    && typeof specHash === "string" && Array.isArray(attachments) && attachments.every((id) => typeof id === "string")
+    && (check === undefined || typeof check === "string")
+    && isRecord(action) && (action.kind === "move" || (action.kind === "skip" && typeof action.reason === "string"));
+}
+
+/** A plan's watchdog job as its dry run gave it: its facts still give its check (matchesCheck for a row). */
+function jobMatchesCheck(job: SeatMoveJobMember): boolean {
+  return typeof job.check === "string" && job.check === jobCheck(job as unknown as Record<string, unknown>);
 }

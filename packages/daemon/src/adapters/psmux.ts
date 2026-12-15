@@ -427,7 +427,7 @@ export class PsmuxAdapter extends TmuxAdapter {
 
   /** ConPTY removes bracketed-paste delimiters on its pipe. Console input records preserve the delimiters
    *  and raw LF for the receiving editor, so a bracketed paste to anything but PowerShell goes that way. */
-  protected override async deliverNativeText(target: string, path: string, bracketed: boolean, beforeWrite: () => void,
+  protected override async deliverNativeText(target: string, path: string, bracketed: boolean, beforeWrite: () => void, onDispatch: () => void,
     policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
     if (!this.isNativeWindows) return null;
     const windowsCommand = await this.paneRuntime(target);
@@ -438,6 +438,7 @@ export class PsmuxAdapter extends TmuxAdapter {
     if (!pid) throw new Error("Windows pane process unavailable; no payload submitted");
     if (policy) await policy.beforePaste();
     beforeWrite();
+    onDispatch();
     try {
       await execFileAsync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", CONSOLE_INPUT(),
         "-TargetPid", String(pid), "-PayloadFile", path, "-Mode", windowsCodex ? "codex" : "bracketed"], { windowsHide: true, timeout: 15000 });
@@ -469,16 +470,20 @@ export class PsmuxAdapter extends TmuxAdapter {
     }
     let created = false;
     try {
-      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n`, { mode: 0o600, flag: "wx" });
+      // A bridge runs in a separate PowerShell process. Its default exit code
+      // reflects script evaluation, so explicitly return the launch's child status.
+      const exit = paneShell === "cmd" || posix ? "if ($?) { exit $LASTEXITCODE }; exit 1\n" : "";
+      await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n${exit}`, { mode: 0o600, flag: "wx" });
       created = true;
+      const prompt = await this.launchPrompt(observedPane);
       const text = await this.guardedInput(target, (pane, check) => this.sendTextUnchecked(pane, invocation,
         () => { check(); beforeInput?.(); }, paneShell !== "cmd"));
       if (!text.ok) return text;
       // The actual consumer deletes the script. Successful paste alone is not consumption.
-      const enter = beforeInput
-        ? await this.guardedInput(target, pane => { beforeInput(); return this.sendKeysUnchecked(pane, ["Enter"]); })
-        : await this.sendKeys(target, ["Enter"]);
-      if (!enter.ok) return enter;
+      const enter = await (beforeInput
+        ? this.guardedInput(target, pane => { beforeInput(); return this.sendKeysUnchecked(pane, ["Enter"]); })
+        : this.sendKeys(target, ["Enter"])).catch(classifyWriteError);
+      if (!enter.ok) return this.withdrawInvocation(target, observedPane, prompt, invocation, enter, beforeInput);
       created = false;
       this.stagedLaunches.set(target, { path: script, typed: invocation, read: false });
       return enter;

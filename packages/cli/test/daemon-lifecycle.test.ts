@@ -3083,6 +3083,14 @@ if(instant)return done();server.close();server.closeAllConnections();setTimeout(
     throw new Error("the stand-in never listened");
   }
 
+  async function waitForChildExit(child: import("node:child_process").ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 5_000);
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
+  }
+
   it("stops a live process with no daemon.json once its listener and this home's daemon.log both name it, and leaves one that writes elsewhere running", async () => {
     const savedUrl = process.env["OPENRIG_URL"];
     const receipt = path.join(path.dirname(STATE_FILE), "daemon-shutdown.json");
@@ -3101,6 +3109,9 @@ if(instant)return done();server.close();server.closeAllConnections();setTimeout(
       // This home's: stopped the normal way.
       process.env["OPENRIG_URL"] = `http://127.0.0.1:${ours.port}`;
       expect(await stopDaemon(realDeps())).toBe("stopped");
+      // stopDaemon sees the PID gone as soon as the kernel does; Node records exitCode only when it reaps the child
+      // on a later event-loop turn, which a loaded machine can delay.
+      await waitForChildExit(ours.child);
       expect(ours.child.exitCode ?? ours.child.signalCode).not.toBeNull();
       expect(console.warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^daemon\\.json was missing, so this stop identified the daemon: PID ${ours.child.pid} answered`)));
     } finally {
@@ -3300,6 +3311,7 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     const status = await getDaemonStatus(running(record(), { pid: 4181 }));
     expect(status.state).toBe("running");
     expect(statusBearerChecks(status)).toEqual(RECORDED);
+    expect(status.pid).toBe(4181);
   });
 
   it.each([
@@ -3314,6 +3326,7 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     const status = await getDaemonStatus(deps);
     expect(status.state).toBe("running");
     expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    expect(status.pid).toBeUndefined();
     if (url === "http://daemon.example:7433") expect(deps.readFile).not.toHaveBeenCalled();
   });
 
@@ -3322,6 +3335,7 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     const deps = mockDeps({ fetch: vi.fn(async () => ({ ok: true, json: async () => ({ pid: 4181 }) })) });
     const status = await getDaemonStatus(deps);
     expect(status.state).toBe("running");
+    expect(status.pid).toBeUndefined();
     expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
   });
 

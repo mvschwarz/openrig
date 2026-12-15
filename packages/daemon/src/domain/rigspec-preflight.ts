@@ -268,7 +268,11 @@ export function permissionPolicyDiscoveryWarnings(
       if (!attachment) {
         warnings.push(`${logicalId}: permission_policy absent; launch_posture=floor`);
         // The absent line stays as ruled (5f37e40f); a separate line says what the seat launches with.
-        const teamDefault = absentPolicyTeamDefault(logicalId, member.runtime, kernel);
+        const newClaudeTeam = !kernel && preflightCtx.rigNameOverride === undefined
+          && member.runtime === "claude-code" && member.claudePermissions === undefined;
+        const teamDefault = newClaudeTeam
+          ? logicalId + ": new Claude team default selects native Auto (--permission-mode auto), unless the seat already has its own permission choice"
+          : absentPolicyTeamDefault(logicalId, member.runtime, kernel);
         if (teamDefault) warnings.push(teamDefault);
         continue;
       }

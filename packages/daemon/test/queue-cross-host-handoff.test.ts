@@ -40,7 +40,6 @@ import { queueRoutes, CROSS_HOST_TAG, crossHostProvenanceTags } from "../src/rou
 import { ORIGIN_UNKNOWN_HEADER } from "../src/routes/require-sender-identity.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { eraseQueue, keepsClosureTarget, keptDestination, keptHandoffRecordOf, keptHandoffNote, isKeptSuccessorId, keptSuccessorFields, sameKeptDestination } from "../src/domain/queue-erasure.js";
@@ -859,9 +858,8 @@ describe("cross-host source close records the sender's provenance", () => {
   let learnedBindings: { version: 1; bindings: Record<string, { hostId: string; observedUrl?: string }> } = { version: 1, bindings: {} };
   afterEach(() => { learnedBindings = { version: 1, bindings: {} }; });
   function fullSchemaHarness(fetchImpl?: typeof fetch, registry: HostRegistry = REGISTRY) {
-    const db = createDb();
+    const db = createAllMigrationsTestDb();
     dbs.push(db);
-    migrate(db, ALL_MIGRATIONS);
     const bus = new EventBus(db);
     const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     // This host's own reads of its registry, so a test can count one host's reads apart from the other's.
@@ -3374,9 +3372,8 @@ describe("#2631 a claim made while a cross-host handoff is forwarded", () => {
     return repo;
   }
   function harness(fetchImpl?: typeof fetch, transport?: never) {
-    const db = createDb();
+    const db = createAllMigrationsTestDb();
     dbs.push(db);
-    migrate(db, ALL_MIGRATIONS);
     const bus = new EventBus(db);
     const repo = repository(db, bus, transport);
     const app = new Hono();

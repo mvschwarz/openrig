@@ -64,6 +64,11 @@ function entries(args: readonly string[]): SettingsEntry[] {
     : arg === "--settings" && args[at + 1] !== undefined ? [{ at, inline: false, value: args[at + 1]! }] : []);
 }
 
+/** Claude applies the last --settings argument, in either spelling. Shared by composition and continuation notes. */
+export function lastClaudeSettingsEntry(args: readonly string[]): SettingsEntry | undefined {
+  return entries(args).at(-1);
+}
+
 /** A private stage records its original settings path or inline JSON. Older private stages have no known source. */
 function stageSettings(seat: ClaudeSettingsSeat, value: string, source?: string | null): string {
   const dir = directory(seat);
@@ -104,7 +109,7 @@ export function readSettingsFile(file: string, { followSymlinks = false }: { fol
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
   compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void,
   onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void): string[] {
-  const selected = entries(args).at(-1);
+  const selected = lastClaudeSettingsEntry(args);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
   let source: string | undefined;

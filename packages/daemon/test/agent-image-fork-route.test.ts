@@ -166,6 +166,17 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     expect((addMember.mock.calls[1] as unknown[])[2]).not.toHaveProperty("claude_auto_mode");
   });
 
+  it("#3871: forks the source's Remote Control choice, and sends none when the source has none", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;
+    const addMember = vi.fn(async () => ({ ok: true, result: { podId: "p1", podNamespace: "dev", node: { logicalId: "dev.child", nodeId: "child", status: "launched" } } }) as AddMemberOutcome);
+    expect((await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child" })).status).toBe(201);
+    expect((addMember.mock.calls[0] as unknown[])[2]).not.toHaveProperty("claude_remote_control");
+    rigRepo.setNodeClaudeRemoteControl(source.id, false);
+    expect((await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "child2" })).status).toBe(201);
+    expect((addMember.mock.calls[1] as unknown[])[2]).toMatchObject({ claude_remote_control: false });
+  });
+
   it("forks a Codex source's current envelope as an independent copy, and names an unreadable one", async () => {
     seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
     const source = rigRepo.getRig(rigRepo.findRigsByName("src-rig")[0]!.id)!.nodes[0]!;

@@ -237,6 +237,7 @@ function sampleFreshness(contextUsage: NodeEntry["contextUsage"]): "fresh" | "st
   if (!contextUsage) return "unknown";
   if (contextUsage.sampledAt) {
     const ageSeconds = (Date.now() - new Date(contextUsage.sampledAt).getTime()) / 1000;
+    if (!Number.isFinite(ageSeconds) || ageSeconds < 0) return "unknown";
     return ageSeconds <= FRESHNESS_THRESHOLD_S ? "fresh" : "stale";
   }
   if (contextUsage.fresh) return "fresh";

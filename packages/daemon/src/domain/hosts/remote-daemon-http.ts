@@ -47,6 +47,9 @@ export interface RemoteJsonOptions extends RemoteJsonDeps {
   /** The bearer resolution to send, made by the caller with `resolveBearer` right before this call, so the caller
    *  knows exactly which token went out. Absent: resolved here, as before. */
   resolvedBearer?: ReturnType<typeof resolveBearer>;
+  /** The caller's own cancellation: when it fires, the request stops as it does at the deadline, so that machine sees its
+   *  caller go away. Absent: only the deadline stops it. */
+  signal?: AbortSignal;
 }
 
 export type RemoteJsonFailureKind = "bearer" | "timeout" | "network" | "http";
@@ -155,6 +158,10 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
   const url = `${host.url.replace(/\/$/, "")}${path}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  const cancel = () => controller.abort();
+  if (opts.signal?.aborted) controller.abort();
+  else opts.signal?.addEventListener("abort", cancel, { once: true });
+  const settle = () => { clearTimeout(timer); opts.signal?.removeEventListener("abort", cancel); };
 
   let res: Response;
   try {
@@ -171,7 +178,7 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
       signal: controller.signal,
     });
   } catch (err) {
-    clearTimeout(timer);
+    settle();
     if (controller.signal.aborted) return { ok: false, kind: "timeout", phase: "request", detail: "" };
     const causeCode = connectionCode(err);
     return { ok: false, kind: "network", detail: (err as Error).message, ...(causeCode ? { causeCode } : {}) };
@@ -179,7 +186,7 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
 
   // A redirect the caller won't follow is classified on its status alone; its body is never read.
   if (redirect === "manual" && res.status >= 300 && res.status < 400) {
-    clearTimeout(timer);
+    settle();
     await res.body?.cancel().catch(() => {});
     return { ok: false, kind: "http", status: res.status, detail: opts.redirect === "manual" ? "" : redirectNotFollowed(res.status) };
   }
@@ -210,7 +217,7 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
     }
     // Completed non-JSON body: payload stays undefined; status is the honest detail
   } finally {
-    clearTimeout(timer);
+    settle();
   }
 
   if (bodyTimedOut) return { ok: false, kind: "timeout", phase: "body", status: res.status, detail: "" };

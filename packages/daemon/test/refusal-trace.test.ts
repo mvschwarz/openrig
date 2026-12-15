@@ -5,8 +5,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -14,12 +12,13 @@ import { PRUNABLE_EVENT_TYPES } from "../src/domain/queue-retention.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { transportRoutes } from "../src/routes/transport.js";
 import { eventsRoute } from "../src/routes/events.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const databases: ReturnType<typeof createDb>[] = [];
 afterEach(() => { vi.useRealTimers(); databases.splice(0).forEach((db) => db.close()); });
 
 function fixture(deps: { resolve?: unknown; fetchImpl?: typeof fetch; brokenBus?: boolean; advisory?: unknown } = {}) {
-  const db = createDb(":memory:"); databases.push(db); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb(); databases.push(db);
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true });
   const outbox = new OutboxHandler(db);

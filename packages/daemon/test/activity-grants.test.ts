@@ -1,8 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { shellQuote } from "../src/adapters/shell-quote.js";
+import { renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
+import { setDaemonTmuxAttachCommand, setDaemonTmuxServer } from "../src/adapters/tmux-server.js";
+import { windowsPowerShell } from "../assets/plugins/openrig/hooks/scripts/windows-runtime.cjs";
 // The seat activity grant's store and the only activity values a guest receives.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -353,6 +356,37 @@ describe("actual run grants", () => {
     expect(result.stderr).toContain("using existing install-token reporting");
     await launch.finish(false);
   });
+
+  it.runIf(process.platform === "win32").each(["none", "read", "partial read", "remove"] as const)(
+    "native psmux: the structured launch consumes the private credential, or starts unbound when %s fails", async failure => {
+      const f = run(), dir = mkdtempSync(join(tmpdir(), "grant-native-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      // Stands in for psmux's tmux.exe: the daemon's attach command is its structured argv prefix.
+      const psmux = join(dir, "psmux fixture.cjs"), calls = join(dir, "calls.jsonl");
+      writeFileSync(psmux, `const a=process.argv.slice(2),e=process.env;require('fs').appendFileSync(${JSON.stringify(calls)},JSON.stringify(a)+'\\n');`
+        + `if(a[0]==='show-environment'){if(e.TEST_FAIL==='read')process.exit(1);process.stdout.write(e.TEST_KEY+'='+e.TEST_PRIVATE+'\\n');if(e.TEST_FAIL==='partial read')process.exit(1)}`
+        + `else if(a[0]==='set-environment'){if(e.TEST_FAIL==='remove')process.exit(1)}else process.exit(1)`);
+      setDaemonTmuxAttachCommand([process.execPath, psmux]);
+      cleanups.push(() => setDaemonTmuxServer([]));
+      let token = "", key = "";
+      const begin = runnerGrantIssuer(f.db, { getPanePid: async () => 101, isNativeWindows: true,
+        setSessionEnv: async (_session, name, value) => { key = name; token = value; }, unsetSessionEnv: async () => {} });
+      const launch = await begin({ nodeId: f.node.id, tmuxSession: "dev-guest@guest-rig", tmuxPane: "%1" } as never, "omp", "native-run", 0);
+      const program = "process.stdout.write([process.env.OPENRIG_ACTIVITY_HOOK_TOKEN,process.env.OPENRIG_RUN_ID??'unset',process.env.OPENRIG_OCCUPANT_GENERATION].join('|'))";
+      const wrapped = launch.wrap(renderWindowsLaunchArgv([process.execPath, "-e", program]));
+      expect(wrapped).not.toContain(token);
+      const result = spawnSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(wrapped, "utf16le").toString("base64")], {
+        encoding: "utf8", windowsHide: true, timeout: 30_000, env: { ...process.env, OPENRIG_ACTIVITY_HOOK_TOKEN: "legacy-install", OPENRIG_RUN_ID: "stale-run",
+          OPENRIG_OCCUPANT_GENERATION: "legacy-generation", TEST_FAIL: failure, TEST_KEY: key, TEST_PRIVATE: token } });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe(failure === "none" ? `${token}|native-run|${launch.generation}` : "legacy-install|unset|legacy-generation");
+      expect(result.stderr).not.toContain(token);
+      if (failure !== "none") expect(result.stderr).toContain("using existing install-token reporting");
+      const consumed = readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
+      expect(consumed[0]).toEqual(["show-environment", "-t", "=dev-guest@guest-rig:", key]);
+      if (failure !== "read") expect(consumed[1]).toEqual(["set-environment", "-t", "=dev-guest@guest-rig:", "-r", key]);
+      await launch.finish(failure === "none");
+    });
 
   it.each([false, true])("preserves an adopted grant when declaration is unavailable, without hiding positive replacement=%s", replaced => {
     const f = run(), grant = f.issue("adopted"); f.grants.activate(grant.grantId);

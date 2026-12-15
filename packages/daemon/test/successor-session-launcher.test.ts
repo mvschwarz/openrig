@@ -69,6 +69,25 @@ describe("SuccessorSessionLauncher", () => {
     });
   }
 
+  it.each(["ordinary", "staged"].flatMap(path => ["ready", "not-ready", "throws"].map(readiness => ({ path, readiness }))))(
+    "keeps the adapter fallback warning ($path, $readiness)", async ({ path, readiness }) => {
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor", resumeType: "claude_id", warnings: [warning] });
+    if (readiness === "not-ready") checkReady.mockResolvedValue({ ready: false, code: "login_required", reason: "Login required" });
+    if (readiness === "throws") checkReady.mockRejectedValue(new Error("readiness unavailable"));
+    const earlier = "Earlier launch preparation notice";
+    respawnPane.mockResolvedValue({ ok: true, warnings: [earlier] });
+    createSession.mockResolvedValue({ ok: true, warnings: ["Staging session notice"] });
+    const node = { id: "n", runtime: "claude-code", cwd: "/w" };
+    const result = path === "ordinary"
+      ? await launcher().createSuccessor({ node, departingSessionName: "a@r" })
+      : await launcher().stageSuccessor({ node, canonicalSession: "a@r", stagingSession: "openrig-switch-1",
+        occupantGeneration: "gen-1", onPaneCreated: () => {}, staged: { prepare: async () => [earlier] } });
+    expect(result.ok).toBe(readiness === "ready");
+    const notes = path === "ordinary" ? (result as { warnings?: string[] }).warnings : (result as { notes?: string[] }).notes;
+    expect(notes).toEqual(path === "ordinary" ? [earlier, warning] : [earlier, warning, "Staging session notice"]);
+  });
+
   it("uses the seat identity for guarded cutover when a detached binding shares the pane", async () => {
     db.exec(`INSERT INTO rigs (id,name) VALUES ('rig-1','rig');
       INSERT INTO nodes (id,rig_id,logical_id,runtime) VALUES ('live','rig-1','dev.live','codex'), ('old','rig-1','dev.old','codex');
@@ -971,6 +990,41 @@ describe("SuccessorSessionLauncher", () => {
         nodeId: "node-1",
         launchWrapper: ["rtk", "--staged"],
       });
+    });
+  });
+
+  // A move back to the default login (a staged clear) starts the successor in a new session built from the seat's configured
+  // environment. A credential only the predecessor's session holds is never read into it; the daemon's configured default is.
+  describe("a staged clear's new session", () => {
+    const stage = (l: SuccessorSessionLauncher) => l.stageSuccessor({
+      node: { id: "node-1", runtime: "claude-code", cwd: "/w" },
+      canonicalSession: "dev-impl@rig",
+      stagingSession: "openrig-switch-1",
+      occupantGeneration: "gen-1",
+      onPaneCreated: () => {},
+      staged: { prepare: async () => [], binding: { accountHome: null, accountToken: null } },
+    });
+    const withDefault = (sessionEnv: Record<string, string>) => new SuccessorSessionLauncher({ createSession, listPanes, killSession,
+      respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand, getSessionEnv,
+      setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter, discoveryRepo, {
+      sessionEnv, newId: () => "01ABCDEFG", runtimeAdapters: { "claude-code": fakeAdapter("claude-code") },
+      readinessTimeoutMs: 50, sleep: async () => {}, exitPollMs: 1, exitTimeoutMs: 5 });
+
+    it("never carries a credential only the predecessor's session holds", async () => {
+      getSessionEnv.mockImplementation(async (_session: string, key: string) =>
+        key === "CLAUDE_CODE_OAUTH_TOKEN" ? "synthetic-predecessor-only" : undefined);
+      expect((await stage(launcher())).ok).toBe(true);
+      const env = createSession.mock.calls[0]![2] as Record<string, string>;
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      expect(Object.values(env)).not.toContain("synthetic-predecessor-only");
+    });
+
+    it("carries the configured default's credential when the daemon forwards one", async () => {
+      getSessionEnv.mockImplementation(async (_session: string, key: string) =>
+        key === "CLAUDE_CODE_OAUTH_TOKEN" ? "synthetic-predecessor-only" : undefined);
+      expect((await stage(withDefault({ OPENRIG_HOME: "/home", HOME: "/daemon-home", CLAUDE_CODE_OAUTH_TOKEN: "synthetic-configured-default" }))).ok).toBe(true);
+      const env = createSession.mock.calls[0]![2] as Record<string, string>;
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("synthetic-configured-default");
     });
   });
 });

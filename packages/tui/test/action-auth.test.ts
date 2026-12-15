@@ -4,9 +4,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { ACTION_UNAUTHORIZED, DaemonClient } from "../src/daemon-client.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
@@ -76,8 +73,9 @@ describe("against the daemon's real routes, a pairing answer without the operato
   afterEach(() => { for (const close of closes.splice(0)) close(); });
 
   async function daemon() {
-    const home = mkdtempSync(join(tmpdir(), "tui-action-auth-"));
-    const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS);
+    // In memory: the full migration set run on a file commits (and fsyncs) per statement, which outlasts the 5 s test
+    // timeout on disk-backed temp storage. Nothing here reopens the database.
+    const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
     const bus = new EventBus(db);
     const registry = { ok: true as const, entities: [{ entityId: "pair-person", class: "human" as const, displayName: "Pairing person",
       address: PERSON, connectorBindings: [], prefs: { deliveryClass: "A" as const } }] };
@@ -90,7 +88,7 @@ describe("against the daemon's real routes, a pairing answer without the operato
       c.set("missionControlWriteContract" as never, contract as never); await next(); });
     app.route("/api/mission-control", missionControlRoutes({ bearerToken: ACTION }));
     app.route("/api/hosts", hostsRoutes({ bearerToken: ACTION, humanRegistry: () => registry }));
-    closes.push(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+    closes.push(() => { db.close(); });
     const fetchImpl = ((url: string | URL | Request, init?: RequestInit) => app.fetch(new Request(String(url), init))) as typeof fetch;
     const issued = await (await fetchImpl("http://daemon/api/hosts/pair-request", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ requester: "requester@far-host" }) })).json() as { pairId: string; approvalQitemId: string };

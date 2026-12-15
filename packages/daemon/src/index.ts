@@ -25,9 +25,9 @@ import {
   runStuckSweep,
 } from "./domain/queue-stuck-sweep.js";
 import { seatEvidenceReader } from "./domain/seat-evidence.js";
+import { seatSignedOut } from "./domain/agent-activity-store.js";
 import {
   createWakeLadderStatus,
-  makePermissionPromptReader,
   makePromptKindReader,
   makePromptStateReader,
   resolveWakeRetryIntervalSeconds,
@@ -44,6 +44,7 @@ import type { ProviderService } from "./domain/provider/provider-service.js";
 import { SettingsStore } from "./domain/user-settings/settings-store.js";
 import { startSeatPollers } from "./domain/seat-activity-service.js";
 import { startIdentityReconciler } from "./domain/seat-identity-reconciler.js";
+import { followPollIntervals } from "./domain/live-poll-intervals.js";
 import {
   ensureOpenRigInstance,
   formatInstanceInitializationConflicts,
@@ -186,6 +187,8 @@ export function startStuckSweepScheduler(deps: {
   stuckSweepStatus?: import("./domain/queue-stuck-sweep.js").StuckSweepStatus;
   /** #331: a finding names the seat's latest context sample from here. */
   contextUsageStore?: import("./domain/context-usage-store.js").ContextUsageStore;
+  /** A seat signed out of its provider gets no finding of its own (seatSignedOut). */
+  agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "latestUnsupersededProviderFailure">;
 }): { stop(): void } | null {
   const queueRepo = deps.queueRepo;
   if (!queueRepo) return null;
@@ -215,7 +218,7 @@ export function startStuckSweepScheduler(deps: {
     status.pass({ runningSince, skippedTicks: 0 });
     // runStuckSweep never throws (failure is recorded loudly on the status surface);
     // the catch is the never-crash-the-daemon belt for the promise chain itself.
-    void runStuckSweep({ db, queueRepo, status, seatEvidence }).catch((err: unknown) => {
+    void runStuckSweep({ db, queueRepo, status, seatEvidence, seatSignedOut: (session) => seatSignedOut(deps.agentActivityStore, session) }).catch((err: unknown) => {
       console.error(`[stuck-sweep] scheduler error: ${err instanceof Error ? err.message : String(err)}`);
     }).finally(() => { runningSince = null; status.pass({ runningSince: null, skippedTicks: skipped }); });
   };
@@ -280,13 +283,7 @@ export function startWakeLadderScheduler(deps: {
           getSeatState: nodeId => deps.seatActivityService?.getSeatState(nodeId),
           getStructuralActivity: session => deps.seatStructuralActivityService?.getStructuralActivity(session) }),
       } : {}),
-      readPermissionPrompts: makePermissionPromptReader({ db,
-        getLatestHook: (sessionName, runtime) => deps.agentActivityStore?.getLatestForNode({ sessionName,
-          order: runtime === "claude-code" ? "source" : "arrival" }),
-        getPromptStart: (sessionName, generation) => deps.agentActivityStore?.findPermissionPromptStart?.({ sessionName, generation }),
-        getCodexPermissionState: (nodeId, raisedAt) => deps.seatActivityService?.codexPermissionState?.(nodeId, raisedAt),
-        getSeatState: (nodeId) => deps.seatActivityService?.getSeatState(nodeId),
-      }),
+      readPermissionPrompts: destination => queueRepo.readPermissionPrompts(destination),
       readPromptState: makePromptStateReader({
         db,
         getSeatState: (nodeId) => deps.seatActivityService?.getSeatState(nodeId),
@@ -465,6 +462,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
   let stuckSweepTimer: { stop(): void } | null = null;
+  let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
   let heartbeat: LifecycleHeartbeat | null = null;
@@ -528,7 +526,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // fresh data on each request.
         // 5b82324b — the structural pane-activity cache runs on the same cadence.
         // daemon.seat_poll_interval_ms (OPENRIG_SEAT_POLL_INTERVAL_MS) slows both pollers down (default 1 s,
-        // unchanged); startup-only: read once here.
+        // unchanged); read here, then followed live below.
         startSeatPollers(
           { activity: deps.seatActivityService, structural: deps.seatStructuralActivityService },
           deps.rigRepo.db,
@@ -537,8 +535,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // Persists the per-seat pane PID/command verdict so node-inventory
         // gates the running/active projection on verified process identity.
         // daemon.identity_poll_interval_ms (OPENRIG_IDENTITY_POLL_INTERVAL_MS) slows it down (default 5 s,
-        // unchanged); startup-only: read once here.
+        // unchanged); read here, then followed live below.
         startIdentityReconciler(deps.seatIdentityReconciler);
+        // #4671: a saved change to either poll setting reaches the running pollers within about a second.
+        pollIntervals = followPollIntervals({
+          seat: [deps.seatActivityService, deps.seatStructuralActivityService].filter((p): p is NonNullable<typeof p> => p !== undefined),
+          identity: deps.seatIdentityReconciler ? [deps.seatIdentityReconciler] : [],
+        });
         startPeriodicSnapshotScheduler(deps);
         // OPR.0.4.6.FS-1 W2 — boot sweep + daily retention tick (bounded,
         // yields between batches; a sweep failure is logged, never fatal).
@@ -590,6 +593,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
+        pollIntervals?.stop();
         await heartbeat?.stop();
       }],
       ["runtime-probes", () => stopRuntimeProbes()],

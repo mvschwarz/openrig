@@ -14,10 +14,12 @@ const seat = { sessionName: "dev-omp@rig", statePath: "/seat/runner-state.json",
 const sessionFile = "/seat/sessions/s1.jsonl";
 
 /** An OMP session as the extension sees it: its session manager, model registry and context accounting. */
-function ompContext(opts: { file?: string; id?: string; authenticated?: boolean; percent?: number } = {}) {
+function ompContext(opts: { file?: string; id?: string; authenticated?: boolean; percent?: number;
+  branch?: Array<{ type: string; id?: string; message?: Record<string, unknown> }> } = {}) {
   const model = { provider: "anthropic", id: "claude-example" };
   return {
-    sessionManager: { getSessionFile: () => opts.file ?? sessionFile, getSessionId: () => opts.id ?? "s1" },
+    sessionManager: { getSessionFile: () => opts.file ?? sessionFile, getSessionId: () => opts.id ?? "s1",
+      getBranch: () => opts.branch ?? [] },
     model,
     models: { list: () => (opts.authenticated === false ? [] : [model]) },
     getContextUsage: () => ({ tokens: 50_000, contextWindow: 200_000, percent: opts.percent ?? 25 }),
@@ -120,6 +122,156 @@ describe("OMP seat extension: what the daemon reads from a seat", () => {
     expect(turn.map((post) => post.sequence)).toEqual([1, 2, 3, 4, 5]);
     expect(turn.slice(1).every((post) => post.turnId === "1")).toBe(true);
     expect(turn.at(-1)).toMatchObject({ livenessSeconds: IDLE_LIVENESS_SECONDS });
+  });
+
+  it("posts one turn result per turn end, in order, with a stable reporter id", async () => {
+    const { reporter, posts } = harness();
+    reporter.sessionStart(ompContext());
+    reporter.agentStart(ompContext());
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }], willContinue: true }, ompContext());
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ompContext());
+    await reporter.settled();
+    const results = posts.filter((post) => post.eventFamily === "turn_result");
+    expect(results.map((result) => result.turnMarker)).toEqual(["retry", "error"]);
+    expect(results.map((result) => result.sequence)).toEqual([1, 2]);
+    expect(new Set(results.map((result) => result.reporterId)).size).toBe(1);
+    expect(results[0]).toMatchObject({ sessionName: seat.sessionName, nodeId: seat.nodeId,
+      generation: seat.generation, runtime: "omp-tui" });
+  });
+
+  it("retries a turn result whose post failed transiently, then stops once delivered", async () => {
+    const posts = [];
+    const timers = [];
+    let failNext = true;
+    const reporter = createSeatReporter({
+      seat, pid: 4242,
+      now: () => new Date(Date.UTC(2026, 10, 11, 0, 0, 0)).toISOString(),
+      post: async (body) => {
+        posts.push(body);
+        if (body.eventFamily !== "turn_result") return { ok: true };
+        if (failNext) { failNext = false; throw new Error("connection refused"); }
+        return { ok: true };
+      },
+      writeFile: () => {}, fileExists: () => true,
+      schedule: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; },
+      cancel: (timer) => { timer.live = false; },
+    });
+    const tick = (ms) => { for (const timer of timers.filter((t) => t.live && t.ms === ms)) timer.fn(); };
+    const results = () => posts.filter((post) => post.eventFamily === "turn_result");
+    const ctx = ompContext();
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    await reporter.settled();
+    expect(results()).toHaveLength(1); // failed transiently: retained, not dropped
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(2); // the same report, resent
+    expect(results()[1]).toEqual(results()[0]);
+    tick(30_000);
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(2); // delivered: no further retries
+  });
+
+  it("drops a turn result the daemon refused with a coded 4xx, without retrying", async () => {
+    const posts = [];
+    const timers = [];
+    const reporter = createSeatReporter({
+      seat, pid: 4242,
+      now: () => new Date(Date.UTC(2026, 10, 11, 0, 0, 0)).toISOString(),
+      // Null is the poster's contract for a coded 4xx refusal: the daemon answered; retrying cannot change it.
+      post: async (body) => { posts.push(body); return body.eventFamily === "turn_result" ? null : { ok: true }; },
+      writeFile: () => {}, fileExists: () => true,
+      schedule: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; },
+      cancel: (timer) => { timer.live = false; },
+    });
+    const tick = (ms) => { for (const timer of timers.filter((t) => t.live && t.ms === ms)) timer.fn(); };
+    const results = () => posts.filter((post) => post.eventFamily === "turn_result");
+    const ctx = ompContext();
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    await reporter.settled();
+    expect(results()).toHaveLength(1);
+    tick(30_000);
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(1); // never retained, never resent
+  });
+
+  it("bounds the retained backlog: at the cap the oldest report is dropped, and exit drops the rest", async () => {
+    const posts = [];
+    const timers = [];
+    let throwAll = true;
+    const reporter = createSeatReporter({
+      seat, pid: 4242,
+      now: () => new Date(Date.UTC(2026, 10, 11, 0, 0, 0)).toISOString(),
+      post: async (body) => {
+        posts.push(body);
+        if (body.eventFamily === "turn_result" && throwAll) throw new Error("connection refused");
+        return { ok: true };
+      },
+      writeFile: () => {}, fileExists: () => true,
+      schedule: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; },
+      cancel: (timer) => { timer.live = false; },
+    });
+    const tick = (ms) => { for (const timer of timers.filter((t) => t.live && t.ms === ms)) timer.fn(); };
+    const results = () => posts.filter((post) => post.eventFamily === "turn_result");
+    const ctx = ompContext();
+    reporter.sessionStart(ctx);
+    for (let i = 0; i < 20; i++) {
+      reporter.agentStart(ctx);
+      reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    }
+    await reporter.settled();
+    expect(results()).toHaveLength(20); // all failed; the backlog keeps only the most recent 16
+    throwAll = false;
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(36); // 20 first attempts + the 16 retained retries
+    // One report fails again and is retained; the process exits, and the backlog is dropped.
+    throwAll = true;
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ctx);
+    await reporter.settled();
+    expect(results()).toHaveLength(37);
+    await reporter.shutdown();
+    throwAll = false;
+    tick(30_000);
+    tick(30_000);
+    await reporter.settled();
+    expect(results()).toHaveLength(37); // nothing leaves a dead seat
+  });
+
+  it("carries the ending assistant message's persisted entry id on the turn result", async () => {
+    const { reporter, posts } = harness();
+    // OMP's live clock (now()) and the persisted entry's timestamp differ; the entry id is what joins the report
+    // to Pi's usage entry for the same message.
+    const ended = { role: "assistant", stopReason: "error", timestamp: 1_760_000_000_000 };
+    const ctx = ompContext({ branch: [
+      { type: "message", id: "tool-entry", message: { role: "toolResult", toolCallId: "t" } },
+      { type: "message", id: "omp-entry-4", message: ended },
+    ] });
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [ended] }, ctx);
+    await reporter.settled();
+    const [result] = posts.filter((post) => post.eventFamily === "turn_result");
+    expect(result).toMatchObject({ turnMarker: "error", turnEntryId: "omp-entry-4" });
+  });
+
+  it("attaches no entry id when the run persisted no ending assistant message", async () => {
+    const { reporter, posts } = harness();
+    const stale = { type: "message", id: "old-entry", message: { role: "assistant", timestamp: 1 } };
+    const ctx = ompContext({ branch: [stale] });
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    // The run's ending message is not in the branch (a process error): the older assistant entry must not be used.
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error", timestamp: 2 }] }, ctx);
+    await reporter.settled();
+    const [result] = posts.filter((post) => post.eventFamily === "turn_result");
+    expect(result).not.toHaveProperty("turnEntryId");
   });
 
   it("an approval prompt holds needs-input until the person answers it in the pane", async () => {

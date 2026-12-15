@@ -62,7 +62,12 @@ describe("rig start kernel wait evidence", () => {
     expect(result.errors).not.toContain("Kernel failed to start");
     expect(result.exitCode).toBe(1); expect(result.received).not.toContain("/api/rigs/summary");
   });
-  it.each(["auth_blocked", "spec_missing", "bootstrap_failed", "degraded"])("retains an actually reported terminal failure: %s", async (state) => {
+  it("reports a degraded kernel as not ready and stops before restore", async () => {
+    const result = await run("degraded");
+    expect(result.errors).toContain("Kernel did not report ready before the deadline: state=degraded");
+    expect(result.received).not.toContain("/api/rigs/summary");
+  });
+  it.each(["auth_blocked", "spec_missing", "bootstrap_failed"])("retains an actually reported terminal failure: %s", async (state) => {
     const result = await run(state);
     expect(result.errors).toContain(`Kernel failed to start: state=${state}, detail=fixture detail`);
     expect(result.exitCode).toBe(1); expect(result.received).not.toContain("/api/rigs/summary");

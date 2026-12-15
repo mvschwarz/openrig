@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
+import { referenceLines } from "../src/reading.js";
 import { fieldLine, sectionRule, wrapDetailLines } from "../src/detail.js";
 import { createViewState, emptySnapshot } from "../src/state.js";
 import { columns } from "../src/visual-layout.js";
 
 describe("installed Specs reading regressions", () => {
+  it("lists each prose destination once, keeping different anchors", () => {
+    const lines = referenceLines("Read [plan](./docs/plan.md#a), then docs/plan.md#b; see docs/plan.md#a and docs/plan.md#b again.",
+      { root: "project", path: "spec.yaml" }, { prosePaths: true });
+    expect(lines.map(line => line.action)).toEqual(["a", "b"].map(anchor => ({
+      type: "file-open", target: { root: "project", path: "docs/plan.md", anchor },
+    })));
+  });
+
   it.each(["界".repeat(15), "👩‍💻".repeat(12), "e\u0301".repeat(15)])("wraps whole graphemes within terminal columns: %s", (text) => {
     const action = { type: "jump", section: "specs" } as const;
     const rows = wrapDetailLines([{ text, action }], 9);

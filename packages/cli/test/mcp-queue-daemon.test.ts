@@ -92,6 +92,20 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     };
   }
 
+  it.each([undefined, 1])("r1 a hub alias reads transitions under the resolved local id (waitSeconds=%s)", async waitSeconds => {
+    const desk = await connectAs(DESK);
+    const created = await desk("rig_queue_create", { qitemId: "qitem-alias-local", destination: IMPL, body: "The local task." });
+    expect(created.isError).toBe(false);
+    db.prepare("UPDATE queue_items SET tags=? WHERE qitem_id=?")
+      .run(JSON.stringify(["network-hub-item:hub-alias"]), "qitem-alias-local");
+    const shown = await desk("rig_queue_show", { qitemId: "hub-alias", ...(waitSeconds ? { waitSeconds } : {}) });
+    expect(shown.isError).toBe(false);
+    expect(shown.data.item).toMatchObject({ qitemId: "qitem-alias-local", hubQitemId: "hub-alias" });
+    if (waitSeconds) expect(shown.data.waited).toBeDefined();
+    expect(shown.data.transitions.length).toBeGreaterThan(0);
+    expect(shown.data.transitions.every((t: { qitemId: string }) => t.qitemId === "qitem-alias-local")).toBe(true);
+  });
+
   it.each(["pending", "canceled"])("identifies an existing %s request without creating or waking it again", async (state) => {
     const desk = await connectAs(DESK);
     const impl = await connectAs(IMPL);
@@ -432,8 +446,10 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     const mine = await conversation("claude:conversation-1:4242");
     const other = await conversation("claude:conversation-2:4343");
     // The handoff, through the same server: with no seat, OpenRig issues this conversation an address under its key.
-    expect((await mine.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: "Add the feature" } })).isError).toBeFalsy();
-    const permissions = new RunnerPermissions({ db, queueRepo: new QueueRepository(db, new EventBus(db), { validateRig: () => true }), eventBus: new EventBus(db),
+    const workId = "qitem-conversation-work";
+    expect((await mine.callTool({ name: "rig_queue_create", arguments: { qitemId: workId, destination: "dev-build@team", body: "Add the feature" } })).isError).toBeFalsy();
+    const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const permissions = new RunnerPermissions({ db, queueRepo, eventBus: new EventBus(db),
       humanRegistry: () => ({ ok: true, entities: [] }) as never, ownerOf: () => null, currentGeneration: (id) => sessions.currentOccupantTenure(id)?.generationUuid ?? null });
     const ask = async (turn: string) => {
       const submitted = await permissions.submit({ nodeId: node.id, sessionName: "dev-build@team", generation: sessions.currentOccupantTenure(node.id)!.generationUuid }, {
@@ -442,8 +458,13 @@ describe("MCP queue tools on the daemon's queue routes", () => {
         options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
       return submitted as { askId: string; askedOf: string };
     };
+    // An issued requester does not make pending work current for the ordinary seat receiving it.
+    expect(await ask("before-claim")).toMatchObject({ ok: true, state: "not_asked" });
+    const claimed = queueRepo.claim({ qitemId: workId, destinationSession: "dev-build@team" });
+    expect(claimed.state).toBe("in-progress");
     const first = await ask("invocation-1");
     expect(first.askedOf).toMatch(/^conversation-[0-9a-f]{12}@kernel$/);
+    expect(first.askedOf).toBe(claimed.returnRoute);
     const decided = await mine.callTool({ name: "rig_seat_decide_permission", arguments: { askId: first.askId, option: "allow", relay: true, personSaid: "yes" } });
     expect(decided.structuredContent).toMatchObject({ ok: true, state: "answered", optionId: "allow",
       native: { answeredAs: "relayed", by: first.askedOf, reported: "yes",

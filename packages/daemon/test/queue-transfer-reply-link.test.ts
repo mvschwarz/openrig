@@ -1,7 +1,5 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -15,6 +13,7 @@ import { QueueTransferActivation } from "../src/domain/queue-transfer-activation
 import { AUTHORIZATION_KIND, parseAuthorization } from "../src/domain/queue-transfer-records.js";
 import { ViewProjector } from "../src/domain/view-projector.js";
 import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A reply whose link to a parent that arrived later left a note in its history (the daemon's own, in the state the reply already had).
 // A scrub keeps only that note's fixed text. The same must hold for what a transfer carries, or the destination lists the note as a
@@ -23,9 +22,8 @@ const LINKED = `${REPLY_LINKED_NOTE_PREFIX} qitem-parent, which arrived after it
 let source: Database.Database;
 let destination: Database.Database;
 beforeEach(() => {
-  source = new Database(":memory:");
-  destination = new Database(":memory:");
-  for (const db of [source, destination]) migrate(db, ALL_MIGRATIONS);
+  source = cloneAllMigrationsTestDb();
+  destination = cloneAllMigrationsTestDb();
   source.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
   destination.exec("INSERT INTO self_host_identity VALUES (1, 'target', 'minted', 'reconciled')");
   source.exec(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body)
