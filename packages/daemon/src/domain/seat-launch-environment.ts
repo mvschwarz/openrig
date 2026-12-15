@@ -46,22 +46,32 @@ export function launchDirEnv(cwd: string | null | undefined): Record<string, str
  *  policy. */
 export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV, "OPENRIG_PERMISSION_POLICY"] as const;
 
+const SEAT_FOLDER_ENV_RETRY_DELAY_MS = 150;
+
 /** #3870: make the tmux session's stored copy of each seat-folder variable this launch's value: set where the launch
  *  gives one, unset where it doesn't. A replacement process gets its own value with `-e`, which tmux doesn't store in the
  *  session, so without this a later bare respawn (a Codex restart in place) or a new pane in the session would start
  *  from an earlier launch's folder. Called after the old process has ended, right before the respawn. Every name is
- *  tried; the names that couldn't be updated are returned for the caller's warning, and never fail the launch. */
+ *  tried, with one retry after a short delay to absorb a transient failure before giving up on it; the names that
+ *  still couldn't be updated are returned for the caller's warning, and never fail the launch. */
 export async function recordSeatFolderEnvInSession(tmux: Pick<TmuxAdapter, "setSessionEnv" | "unsetSessionEnv">,
-  session: string, launchEnv: Readonly<Record<string, string | undefined>>): Promise<string[]> {
+  session: string, launchEnv: Readonly<Record<string, string | undefined>>,
+  opts: { sleep?: (ms: number) => Promise<void> } = {}): Promise<string[]> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const failed: string[] = [];
   for (const name of SEAT_FOLDER_ENV_NAMES) {
     const value = launchEnv[name];
-    try {
-      if (value) await tmux.setSessionEnv(session, name, value);
-      else await tmux.unsetSessionEnv(session, name);
-    } catch {
-      failed.push(name);
+    let ok = false;
+    for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+      try {
+        if (value) await tmux.setSessionEnv(session, name, value);
+        else await tmux.unsetSessionEnv(session, name);
+        ok = true;
+      } catch {
+        if (attempt === 0) await sleep(SEAT_FOLDER_ENV_RETRY_DELAY_MS);
+      }
     }
+    if (!ok) failed.push(name);
   }
   return failed;
 }

@@ -349,11 +349,39 @@ describe("recordSeatFolderEnvInSession", () => {
     expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/b", OTHER: "x" })).toEqual([]);
     expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/b`, `unset s ${SEAT_PROJECT_DIR_ENV}`, `unset s ${SEAT_NODE_ENV}`, "unset s OPENRIG_PERMISSION_POLICY"]);
     calls.length = 0;
-    expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/fail", [SEAT_PROJECT_DIR_ENV]: "/b", [SEAT_NODE_ENV]: "/node" })).toEqual([SEAT_LAUNCH_DIR_ENV]);
-    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/fail`, `set s ${SEAT_PROJECT_DIR_ENV}=/b`, `set s ${SEAT_NODE_ENV}=/node`, "unset s OPENRIG_PERMISSION_POLICY"]);
+    expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/fail", [SEAT_PROJECT_DIR_ENV]: "/b", [SEAT_NODE_ENV]: "/node" }, { sleep: async () => {} }))
+      .toEqual([SEAT_LAUNCH_DIR_ENV]);
+    // The failing name is retried once before giving up; the others are tried once each, in order.
+    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/fail`, `set s ${SEAT_LAUNCH_DIR_ENV}=/fail`,
+      `set s ${SEAT_PROJECT_DIR_ENV}=/b`, `set s ${SEAT_NODE_ENV}=/node`, "unset s OPENRIG_PERMISSION_POLICY"]);
     expect(seatFolderEnvWarning("s", [])).toBeUndefined();
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV])).toContain(SEAT_LAUNCH_DIR_ENV);
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV, "/secret/value"])).not.toContain("=");
+  });
+
+  // A failed session update used to be reported as a warning with nothing retrying it, so a
+  // transient failure (the tmux server momentarily busy, say) permanently left the session on a
+  // stale value until the next launch. A bounded retry absorbs that without needing a durable record.
+  it("retries a transient session-update failure once before giving up, and reports no failure for it", async () => {
+    let attempts = 0;
+    const tmux = {
+      async setSessionEnv() { attempts++; if (attempts === 1) throw new Error("transient"); },
+      async unsetSessionEnv() {},
+    };
+    const result = await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_PROJECT_DIR_ENV]: "/b" }, { sleep: async () => {} });
+    expect(result).toEqual([]);
+    expect(attempts).toBe(2);
+  });
+
+  it("still reports failure, after retrying, when the update keeps failing", async () => {
+    let attempts = 0;
+    const tmux = {
+      async setSessionEnv() { attempts++; throw new Error("persistent"); },
+      async unsetSessionEnv() {},
+    };
+    const result = await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/b" }, { sleep: async () => {} });
+    expect(result).toEqual([SEAT_LAUNCH_DIR_ENV]);
+    expect(attempts).toBe(2);
   });
 
   it("seatFolderEnvWarningIn finds the warning inside a longer message, and nothing in one without it", () => {
