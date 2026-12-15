@@ -2534,6 +2534,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         othersMayHaveRun();
       }
     };
+    /** A notice its owner parked with a wake that's still live, or that the owner's own recurring reminder still serves:
+     *  the owner's way back to it, which closing the notice would end. Read as it is now. */
+    const parkedWithLiveWake = (noticeId: string): boolean => {
+      const notice = deps.db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(noticeId) as { state: string } | undefined;
+      return notice?.state === "blocked" && (deps.queueRepo.getParkWakeStatus(noticeId)?.live === true
+        || deps.queueRepo.parkWakeServedByOwnReminder(noticeId));
+    };
     for (const key of backlogSeats) {
       if (dueToYield()) await yieldLoop();
       const rows = unclaimedBacklog.get(key) ?? [];
@@ -2598,16 +2605,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           return null;
         }
       };
-      /** A notice whose rows moved on to `filed` (one notice for every row), parked by its owner with a wake that's still
-       *  live or that the owner's own recurring reminder still serves, stays parked with that wake instead of closing. It
-       *  lets go of every row and of this key, so it's no longer the seat's standing notice and the sweep doesn't rewrite or
-       *  close it again, and it says where the rows went. Whether that was written: a notice with no live wake, or one no
-       *  longer parked, closes as before. */
+      /** A notice whose rows moved on to `filed` (one notice for every row), parked with a live wake (parkedWithLiveWake),
+       *  stays parked with that wake instead of closing. It lets go of every row and of this key, so it's no longer the
+       *  seat's standing notice and the sweep doesn't rewrite or close it again, and it says where the rows went. Whether
+       *  that was written: a notice with no live wake, or one no longer parked, closes as before. */
       const releaseParked = (noticeId: string, filed: string, recipient: string, refiled: string): boolean => deps.db.transaction(() => {
-        const notice = deps.db.prepare("SELECT state, body FROM queue_items WHERE qitem_id = ?").get(noticeId) as
-          { state: string; body: string } | undefined;
-        if (!notice || notice.state !== "blocked") return false;
-        if (deps.queueRepo.getParkWakeStatus(noticeId)?.live !== true && !deps.queueRepo.parkWakeServedByOwnReminder(noticeId)) return false;
+        const notice = deps.db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(noticeId) as { body: string } | undefined;
+        if (!notice || !parkedWithLiveWake(noticeId)) return false;
         const body = notice.body.split("\n").filter((l) => !l.startsWith(BACKLOG_ROWS_PREFIX)).join("\n")
           + `\nnote: one notice for every row here went to ${recipient} (${filed}). This notice no longer stands for any of them, ` +
           `and the sweep won't rewrite or close it: it stays parked with its wake. Close it once it's no longer needed.`
@@ -2705,6 +2709,15 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         }
         const standsFor = [...rows.map(backlogRow), ...still];
         if (standsFor.length === 0) {
+          // Routing isn't resolution. A notice parked with a live wake (parkedWithLiveWake) doesn't close while a row it
+          // stood for is only routed elsewhere (a typing hold, a finding of its own, another notice): that would end the
+          // park and stop its wake. It's left exactly as it is, still listing its rows, so a row that comes back rejoins it
+          // with no new notice, and a row resolved meanwhile stays in the list a closed notice holds back. It closes below
+          // once every row it lists is resolved, or once its wake is no longer live.
+          if (routedAway.size > 0 && parkedWithLiveWake(last.qitem_id)) {
+            findings.push({ kind: "unclaimed-backlog", qitemId: key, findingQitemId: last.qitem_id, action: "refreshed" });
+            continue;
+          }
           if (routedAway.size > 0 || !readable) {
             // Only the rows something resolved stay in the list the closed notice holds back. A notice whose list was
             // unreadable never knew its rows, so it holds none back.
