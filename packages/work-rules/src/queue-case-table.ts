@@ -257,6 +257,7 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     const next = moved.successor.id;
     check.equal(next === "q-a2", s.takesSuccessorIds, "the successor's id is the caller's where the host takes it");
     check.equal([moved.item.state, moved.item.handedOffTo, moved.item.closureReason], ["handed-off", "t@r", "handed_off_to"], "the source");
+    check.equal([moved.item, moved.successor], [s.item("q-a"), s.item(next)], "the source and successor as stored, once both are written");
     check.equal([moved.successor.state, moved.successor.destination, moved.successor.handedOffFrom, moved.successor.body],
       ["pending", "t@r", "q-a", "do it"], "the successor");
     check.equal([s.item("q-w")?.state, s.item("q-w")?.blockedOn], ["blocked", next], "w's wait follows the work");
