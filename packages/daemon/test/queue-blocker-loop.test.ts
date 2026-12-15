@@ -1,0 +1,123 @@
+// #4712 — two rows parked on each other are accepted, but nothing on the loop can release the next. The wake read finds
+// the loop (never live, named as walked), so the parked query reads each row as an unhealthy hold, names the loop, and
+// the stuck sweep reports a row that waits on the loop from outside it.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { diagnoseSeatParked } from "../src/domain/parked-query.js";
+import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+
+let db: Database.Database;
+let repo: QueueRepository;
+
+beforeEach(() => {
+  db = cloneAllMigrationsTestDb();
+  repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+  repo.attachTransport({ send: async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" }) });
+});
+afterEach(async () => {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  db.close();
+});
+
+async function claimed(seat: string): Promise<string> {
+  const row = await repo.create({ sourceSession: "orch@rig", destinationSession: seat, body: `work for ${seat}`, nudge: false });
+  repo.update({ qitemId: row.qitemId, actorSession: seat, state: "in-progress", transitionNote: "on it" });
+  return row.qitemId;
+}
+
+function park(qitemId: string, seat: string, on: string): void {
+  repo.update({ qitemId, actorSession: seat, state: "blocked", blockedOn: on, transitionNote: `waits on ${on}` });
+}
+
+function seatDiagnosis(seat: string) {
+  return diagnoseSeatParked({
+    getSeatState: () => ({ activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, decidedBy: "test" }) as never,
+    listOpenObligations: (destination, limit) => ({ rows: repo.list({ limit: 500 })
+      .filter((r) => r.destinationSession === destination && ["pending", "in-progress", "blocked"].includes(r.state))
+      .map((r) => ({ qitemId: r.qitemId, state: r.state as "blocked", blockedOn: r.blockedOn })), limit }),
+    getParkWake: (id) => repo.getParkWakeStatus(id),
+  }, { seatNodeId: seat, sessionName: seat });
+}
+
+describe("#4712 blocker loops", () => {
+  it("accepts the park that closes a loop, and reads both rows as a loop that is never live", async () => {
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    park(x, "a@rig", y);
+    expect(repo.getParkWakeStatus(x)).toMatchObject({ kind: "blocker", ref: y, live: true });
+    expect(repo.getParkWakeStatus(x)?.blockerLoop).toBeUndefined();
+
+    expect(() => park(y, "b@rig", x)).not.toThrow();
+    expect(repo.getById(y)?.state).toBe("blocked");
+    expect(repo.getParkWakeStatus(x)).toMatchObject({ ref: y, live: false, blockerLoop: [y, x, y] });
+    expect(repo.getParkWakeStatus(y)).toMatchObject({ ref: x, live: false, blockerLoop: [x, y, x] });
+  });
+
+  it("reads a row parked on itself as a loop of one row", async () => {
+    const x = await claimed("a@rig");
+    park(x, "a@rig", x);
+    expect(repo.getParkWakeStatus(x)).toMatchObject({ kind: "blocker", ref: x, live: false, blockerLoop: [x, x] });
+  });
+
+  it("the parked query reads each row in the loop as an unhealthy hold and names the loop", async () => {
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    park(x, "a@rig", y);
+    park(y, "b@rig", x);
+    const d = seatDiagnosis("a@rig");
+    expect(d.parked).toBe(true);
+    expect(d.obligations.held).toEqual([expect.objectContaining({ qitemId: x, healthy: false })]);
+    expect(d.reason).toContain(`${x} is in a blocker loop (${y} -> ${x} -> ${y})`);
+  });
+
+  it("a row waiting on the loop is unhealthy too, and the loop lifts when one row in it closes", async () => {
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    const z = await claimed("c@rig");
+    park(x, "a@rig", y);
+    park(y, "b@rig", x);
+    park(z, "c@rig", x);
+    expect(repo.getParkWakeStatus(z)).toMatchObject({ ref: x, live: false, blockerLoop: [x, y, x] });
+    expect(seatDiagnosis("c@rig").reason).toContain(`${z} waits on ${x}, which leads into a blocker loop (${x} -> ${y} -> ${x})`);
+
+    repo.update({ qitemId: y, actorSession: "b@rig", state: "done", closureReason: "no-follow-on", transitionNote: "dropped" });
+    expect(repo.getParkWakeStatus(z)?.blockerLoop).toBeUndefined();
+    expect(repo.getParkWakeStatus(x)?.blockerLoop).toBeUndefined();
+  });
+
+  it("a chain that ends on a row that isn't blocked is not a loop", async () => {
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    const z = await claimed("c@rig");
+    park(x, "a@rig", y);
+    park(y, "b@rig", z);
+    expect(repo.getParkWakeStatus(x)).toMatchObject({ ref: y, live: true });
+    expect(repo.getParkWakeStatus(x)?.blockerLoop).toBeUndefined();
+  });
+
+  it("the stuck sweep reports the row waiting on the loop, not the rows in it, once it is past the pickup age", async () => {
+    const x = await claimed("a@rig");
+    const y = await claimed("b@rig");
+    const z = await claimed("c@rig");
+    park(x, "a@rig", y);
+    park(y, "b@rig", x);
+    park(z, "c@rig", x);
+    const sweep = (now: Date) => runStuckSweep({
+      db, queueRepo: repo, status: createStuckSweepStatus(), now, unclaimedAgeMinutes: 60, log: () => {},
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+    });
+    const loopFindings = (r: Awaited<ReturnType<typeof sweep>>) => r.findings.filter((f) => f.kind === "blocker-loop");
+
+    expect(loopFindings(await sweep(new Date()))).toEqual([]);
+
+    const later = await sweep(new Date(Date.now() + 6 * 60 * 60_000));
+    expect(loopFindings(later)).toEqual([{ kind: "blocker-loop", qitemId: z, findingQitemId: expect.any(String), action: "created" }]);
+    const finding = repo.getById(loopFindings(later)[0]!.findingQitemId!);
+    expect(finding?.tags).toContain(STUCK_SWEEP_FINDING_TAG);
+    expect(finding?.body).toContain("STUCK SWEEP FINDING (blocker-loop)");
+    expect(finding?.body).toContain(`blocker loop (${x} -> ${y} -> ${x})`);
+  });
+});

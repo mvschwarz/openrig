@@ -132,7 +132,10 @@ export type StuckFindingKind =
   /** #3269: one notice per (source seat, pull receiver) while rows staged for that receiver wait past the unclaimed age. */
   | "pull-wait"
   /** #3269: rows staged for a receiver this host's registry no longer names as receiving by pull: nothing will collect them. */
-  | "pull-receiver-missing";
+  | "pull-receiver-missing"
+  /** #4712: a held row that waits on a blocker loop without being in it: nothing will ever resume it. The rows in the
+   *  loop are their owners' unhealthy held rows (parked-owner); this finding is for the row outside it. */
+  | "blocker-loop";
 
 /** Idempotency key: one open finding row per (stuck row, finding kind). */
 export function findingDedupTag(kind: StuckFindingKind, qitemId: string): string {
@@ -157,6 +160,7 @@ export function findingTitle(kind: StuckFindingKind, rowId: string, ageMinutes: 
     case "unroutable-notice": return `Unreachable destination ${rowId}: unclaimed work waiting`;
     case "pull-wait": return `Waiting for pull ${rowId}: staged work not yet pulled (${minutes})`;
     case "pull-receiver-missing": return `No pull receiver ${rowId}: staged work nothing will collect (${minutes})`;
+    case "blocker-loop": return `Checked on ${rowId}: it waits on a blocker loop and won't resume (${minutes})`;
   }
 }
 
@@ -1410,6 +1414,22 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         why: `Automated parked-owner reminder refused before input (${failure.code}); repeated input stopped. Inspect the retained quota/guard or route terminal work to an agent. Original blocker remains ${row.blockedOn}` };
     };
 
+    // #4712: a blocked row that waits on a loop of rows blocked on each other, without being in it. No row in the loop
+    // releases another, so this row never resumes. Same age floor as an unconsumed wait, so a loop that one of its owners
+    // breaks at once is not reported.
+    const loopCandidate = (qitemId: string): Candidate | null => {
+      const row = indexed(() => deps.queueRepo.getById(qitemId, { waiting: false }));
+      if (!row || isSweepExempt(row) || row.state !== "blocked") return null;
+      const loop = deps.queueRepo.getParkWakeStatus(qitemId)?.blockerLoop;
+      if (!loop || loop.includes(row.qitemId)) return null;
+      const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.tsUpdated);
+      if (now.getTime() - Date.parse(evidenceAt) <= resolvePickupThresholdMinutes() * 60_000) return null;
+      return { kind: "blocker-loop", row, route: resolveOrch(row.destinationSession, row) ?? row.sourceSession,
+        ageMinutes: wholeMinutesSince(evidenceAt, now), evidenceAt,
+        why: `blocked on ${row.blockedOn}, which leads into a blocker loop (${loop.join(" -> ")}): no row in the loop releases ` +
+          `the next, so ${row.qitemId} never resumes. Close or re-park one row in the loop, or re-park ${row.qitemId} on other work.` };
+    };
+
     // Half 2 — sender-believed-delivered-never-woken. Nobody holds it (the wake failed),
     // so it routes to the destination's orchestrator when one is derivable. Rows with a
     // live S01 ladder are S01's territory; an exhausted ladder is the handback and lands
@@ -1682,6 +1702,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           return c?.row.qitemId === id ? c : null;
         }
         case "parked-owner-no-input": return parkedCandidate(id);
+        case "blocker-loop": return loopCandidate(id);
         case "undelivered-wake":
         case "undelivered-human-notice": {
           const row = undeliveredNow(id);
@@ -1751,6 +1772,13 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       .all() as Array<{ qitem_id: string }>) {
       if (dueToYield()) await yieldLoop();
       const c = parkedCandidate(qitem_id);
+      if (c && !deliveryHeld(c.row)) candidates.push(c);
+    }
+
+    for (const { qitem_id } of deps.db.prepare("SELECT qitem_id FROM queue_items WHERE state='blocked' AND blocked_on IS NOT NULL")
+      .all() as Array<{ qitem_id: string }>) {
+      if (dueToYield()) await yieldLoop();
+      const c = loopCandidate(qitem_id);
       if (c && !deliveryHeld(c.row)) candidates.push(c);
     }
 

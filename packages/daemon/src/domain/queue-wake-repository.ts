@@ -53,6 +53,9 @@ export interface ParkWakeStatus {
   /** Absolute due time derived from canonical watchdog metadata. Present only
    *  for a timer or a dependent of the sanctioned usage-limit timer blocker. */
   expiresAt?: string;
+  /** #4712: the blocker's `blocked_on` chain comes back to a row it already passed, so no row on it will release the
+   *  next. The loop as walked from the blocker, first row repeated at the end (`Y -> X -> Y`). Such a wake is never live. */
+  blockerLoop?: string[];
 }
 
 interface WakeRow {
@@ -157,9 +160,15 @@ export class QueueWakeRepository {
       // Older parks on custom queue IDs have no wake receipt, although the
       // blocker transition still unparks them. Only an existing live row is
       // evidence of that continuation; typed gates and missing rows are not.
-      if (current?.state !== "blocked" || !current.blocked_on || current.blocked_on === qitemId
-        || isTypedGateBlocker(current.blocked_on) || this.isPersonAddress(current.blocked_on)
-        || !this.isLive("blocker", current.blocked_on)) return null;
+      if (current?.state !== "blocked" || !current.blocked_on
+        || isTypedGateBlocker(current.blocked_on) || this.isPersonAddress(current.blocked_on)) return null;
+      // #4712: a row parked on itself, or on a row whose chain loops, is shown with its loop: never live.
+      const blockerLoop = this.blockerLoop(current.blocked_on);
+      if (blockerLoop) {
+        return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: false, deliveryStatus: null, unconsumed: false,
+          blockerLoop };
+      }
+      if (current.blocked_on === qitemId || !this.isLive("blocker", current.blocked_on)) return null;
       return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: true, deliveryStatus: null, unconsumed: false };
     }
     const fired = this.db.prepare(
@@ -180,6 +189,7 @@ export class QueueWakeRepository {
     // A retained attempt (held back by the typing guard) was not delivered, so it doesn't consume a one-shot wake:
     // the backstop is still live and nothing awaits the owner. The attempt stays in the history.
     const heldBack = fired?.delivery_status === "retained" && !repeating;
+    const blockerLoop = kind === "blocker" ? this.blockerLoop(armed.wake_ref) : null;
     return {
       kind,
       ref: armed.wake_ref,
@@ -191,7 +201,28 @@ export class QueueWakeRepository {
       ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),
       ...(repeating ? { recoveryOwner: "queue-stuck-sweep" as const } : {}),
       ...(expiresAt ? { expiresAt } : {}),
+      ...(blockerLoop ? { blockerLoop } : {}),
     };
+  }
+
+  /** #4712: follow `blocked_on` from `ref` through rows that are themselves `blocked` on another queue row. When the walk
+   *  comes back to a row it already passed, that loop never lifts: returns it as walked, first row repeated at the end.
+   *  A chain that reaches a row that isn't blocked, a typed gate, a person or a missing row returns null. */
+  blockerLoop(ref: string): string[] | null {
+    const chain: string[] = [];
+    let current: string | null = ref;
+    while (current !== null) {
+      const seen = chain.indexOf(current);
+      if (seen >= 0) return [...chain.slice(seen), current];
+      chain.push(current);
+      const row = this.db.prepare("SELECT state, blocked_on FROM queue_items WHERE qitem_id = ?").get(current) as
+        | { state: string; blocked_on: string | null }
+        | undefined;
+      if (row?.state !== "blocked" || !row.blocked_on || isTypedGateBlocker(row.blocked_on)
+        || this.isPersonAddress(row.blocked_on)) return null;
+      current = row.blocked_on;
+    }
+    return null;
   }
 
   /** A blocked row whose current wake is an attached, active `periodic-reminder` aimed at the row's own owner, which
@@ -450,7 +481,7 @@ export class QueueWakeRepository {
       const row = this.db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(ref) as
         | { state: string }
         | undefined;
-      return row !== undefined && ["pending", "in-progress", "blocked"].includes(row.state);
+      return row !== undefined && ["pending", "in-progress", "blocked"].includes(row.state) && !this.blockerLoop(ref);
     }
     const row = this.db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(ref) as
       | { state: string }
