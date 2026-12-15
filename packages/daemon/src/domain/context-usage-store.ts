@@ -7,7 +7,7 @@ import os from "node:os";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
 import { declaredRuntimeHomes } from "./seat-runtime-home.js";
-import type { ContextUsage, ContextUnknownReason } from "./types.js";
+import type { ContextSampleRejection, ContextUsage, ContextUnknownReason } from "./types.js";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
@@ -148,6 +148,10 @@ export class ContextUsageStore {
    *  seat's thread on every poll; opening a database costs far more than the lookup, and a readonly open of a WAL
    *  database no other process holds rebuilds its index. A connection is reused only while its path names the same file. */
   private readonly codexStateReaders = new Map<string, CodexStateReader>();
+  /** Each seat's newest refused sample, from the poll that refused it until one is accepted. It's re-derived on every
+   *  poll from the sample the seat's collector last wrote, so it is kept in memory beside the stored reading, which
+   *  a refused sample never replaces. */
+  private readonly rejectedSamples = new Map<string, ContextSampleRejection>();
   /** When idle kept connections were last looked for (at most once per CODEX_STATE_PATHS_TTL_MS). */
   private codexStateSweptAt = 0;
   /** The unqualified Codex search list's homes (the costly part: every node's and rig's env), reused within one poll's run of
@@ -160,6 +164,16 @@ export class ContextUsageStore {
     this.codexHomeDir = opts.codexHomeDir ?? safeHomeDir();
     this.codexHome = opts.codexHome;
     this.resolveOccupantGeneration = opts.resolveOccupantGeneration;
+  }
+
+  private currentGeneration(nodeId: string): string | null {
+    try { return this.resolveOccupantGeneration?.(nodeId) ?? null; } catch { return null; }
+  }
+
+  /** The reading, with the seat's newest refused sample beside it while the newest poll refused one. */
+  private withRejection(nodeId: string, usage: ContextUsage): ContextUsage {
+    const rejectedSample = this.rejectedSamples.get(nodeId);
+    return rejectedSample ? { ...usage, rejectedSample } : usage;
   }
 
   private ownershipReason(nodeId: string, identity: { sessionId?: string | null; sessionName?: string | null; occupantGeneration?: string | null }): ContextUnknownReason | null {
@@ -405,9 +419,13 @@ export class ContextUsageStore {
   persist(nodeId: string, usage: ContextUsage): ContextUsage {
     // Historical compaction readings keep their own generation pairing, even for a retired writer.
     settleClaudeCompactionAfter(this.db, nodeId, usage);
+    let rejected = false;
     if (usage.availability === "known" || usage.sessionId || usage.occupantGeneration) {
       const reason = this.ownershipReason(nodeId, usage);
       if (reason) {
+        rejected = true;
+        this.rejectedSamples.set(nodeId, { reason, sampledAt: usage.sampledAt, sampleSessionName: usage.sessionName,
+          sampleGeneration: usage.occupantGeneration ?? null, currentGeneration: this.currentGeneration(nodeId) });
         // A leftover writer must not erase the last owned sample, high or low. Consumers of this poll
         // receive that same accepted observation instead of continuing with the rejected raw reading.
         const current = this.db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1")
@@ -418,6 +436,7 @@ export class ContextUsageStore {
         usage = { ...this.unknownUsage(reason), source: usage.source };
       }
     }
+    if (!rejected) this.rejectedSamples.delete(nodeId);
     this.db.prepare(`
       INSERT INTO context_usage (
         node_id, session_id, session_name, availability, reason, source,
@@ -512,6 +531,11 @@ export class ContextUsageStore {
 
   /** Get context usage for a single node. Session-aware: mismatched session returns unknown. */
   getForNode(nodeId: string, currentSessionName: string | null): ContextUsage {
+    const usage = this.readStoredForNode(nodeId, currentSessionName);
+    return currentSessionName ? this.withRejection(nodeId, usage) : usage;
+  }
+
+  private readStoredForNode(nodeId: string, currentSessionName: string | null): ContextUsage {
     if (!currentSessionName) return this.unknownUsage("not_managed");
     currentSessionName = physicalSessionName(this.db, currentSessionName);
     const reported = this.runnerUsage(nodeId, currentSessionName);
@@ -577,6 +601,9 @@ export class ContextUsageStore {
       result.set(entry.nodeId, this.rowToUsage(row));
     }
 
+    for (const [nodeId, usage] of result) {
+      if (sessionMap.get(nodeId)) result.set(nodeId, this.withRejection(nodeId, usage));
+    }
     return result;
   }
 

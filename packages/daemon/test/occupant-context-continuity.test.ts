@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -134,6 +135,104 @@ describe("context samples belong to the continuing occupant", () => {
     const usage = sample(40); delete usage.occupantGeneration;
     store.persist(nodeId, usage);
     expect(values()).toEqual([40, 40, 40]);
+  });
+});
+
+describe("a refused sample is reported beside the reading it can't replace", () => {
+  let db: Database.Database;
+  let store: ContextUsageStore;
+  let registry: SessionRegistry;
+  let nodeId: string;
+  let earlierLaunch: string;
+  let currentLaunch: string;
+  const seat = "worker@test";
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    const rigs = new RigRepository(db);
+    nodeId = rigs.addNode(rigs.createRig("test").id, "worker", { runtime: "claude-code" }).id;
+    registry = new SessionRegistry(db);
+    registry.registerSession(nodeId, seat);
+    earlierLaunch = registry.currentOccupantTenure(nodeId)!.generationUuid;
+    registry.registerSession(nodeId, seat);
+    currentLaunch = registry.currentOccupantTenure(nodeId)!.generationUuid;
+    db.prepare("UPDATE sessions SET status = 'running', resume_type = 'claude_id', resume_token = 'conversation' WHERE node_id = ?").run(nodeId);
+    store = new ContextUsageStore(db, { stateDir: "/unused",
+      resolveOccupantGeneration: id => registry.currentOccupantTenure(id)?.generationUuid ?? null });
+  });
+  afterEach(() => db.close());
+  function sample(percent: number, generation: string, sampledAt = new Date().toISOString()) {
+    return store.normalizeSample({ session_name: seat, session_id: "conversation", occupant_generation: generation, sampled_at: sampledAt,
+      context_window: { context_window_size: 200000, used_percentage: percent, remaining_percentage: 100 - percent } });
+  }
+  const read = () => [store.getForNode(nodeId, seat), store.getForNodes([{ nodeId, currentSessionName: seat }]).get(nodeId)!];
+
+  it("keeps the accepted reading, names the refused writer, and clears it once an owned sample arrives", () => {
+    store.persist(nodeId, sample(30, currentLaunch));
+    const refused = sample(95, earlierLaunch);
+    expect(store.persist(nodeId, refused)).not.toBe(refused);
+    for (const usage of read()) {
+      expect(usage).toMatchObject({ availability: "known", usedPercentage: 30, occupantGeneration: currentLaunch,
+        rejectedSample: { reason: "stale_generation", sampledAt: refused.sampledAt, sampleSessionName: seat,
+          sampleGeneration: earlierLaunch, currentGeneration: currentLaunch } });
+    }
+    store.persist(nodeId, sample(35, currentLaunch));
+    for (const usage of read()) {
+      expect(usage.usedPercentage).toBe(35);
+      expect(usage).not.toHaveProperty("rejectedSample");
+    }
+  });
+
+  it("names the refused writer when there is no accepted reading to keep", () => {
+    store.persist(nodeId, sample(95, earlierLaunch));
+    for (const usage of read()) {
+      expect(usage).toMatchObject({ availability: "unknown", reason: "stale_generation", usedPercentage: null,
+        rejectedSample: { reason: "stale_generation", sampleGeneration: earlierLaunch, currentGeneration: currentLaunch } });
+    }
+  });
+
+  it("accepts a fresh sample from a resumed process after reconcile binds it, and still refuses an earlier launch's writer", () => {
+    store.persist(nodeId, sample(40, currentLaunch, new Date(Date.now() - 120_000).toISOString()));
+    // The process keeps running; reconcile supersedes its row and binds it again as a no-launch adoption.
+    db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(nodeId);
+    registry.registerClaimedSession(nodeId, seat);
+    db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'conversation' WHERE node_id = ? AND status = 'running'").run(nodeId);
+    const adopted = registry.currentOccupantTenure(nodeId)!;
+    expect(adopted.kind).toBe("adopt");
+    expect(adopted.generationUuid).not.toBe(currentLaunch);
+    // Its collector still carries the generation its launch set, taken after the adoption.
+    const fresh = sample(41, currentLaunch);
+    expect(store.persist(nodeId, fresh)).toBe(fresh);
+    for (const usage of read()) {
+      expect(usage).toMatchObject({ availability: "known", usedPercentage: 41, sampledAt: fresh.sampledAt, fresh: true });
+      expect(usage).not.toHaveProperty("rejectedSample");
+    }
+    // An adoption doesn't revive an earlier launch: a generation inherited from a stale shell or tmux environment stays refused.
+    store.persist(nodeId, sample(90, earlierLaunch));
+    expect(read()[0]).toMatchObject({ usedPercentage: 41,
+      rejectedSample: { reason: "stale_generation", sampleGeneration: earlierLaunch, currentGeneration: adopted.generationUuid } });
+  });
+
+  it("refuses the generation a stale environment gives the real collector, and says which", () => {
+    store.persist(nodeId, sample(30, currentLaunch));
+    const dir = mkdtempSync(join(tmpdir(), "refused-collector-"));
+    try {
+      const sidecar = join(dir, `${seat}.json`);
+      const statusLine = JSON.stringify({ session_id: "conversation", session_name: seat,
+        context_window: { context_window_size: 200000, used_percentage: 88, remaining_percentage: 12 } });
+      // Claude runs its status line with the environment its settings `env` produced over what Claude inherited.
+      const run = spawnSync(process.execPath, [join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), sidecar], {
+        input: statusLine, encoding: "utf-8",
+        env: { ...process.env, OPENRIG_SESSION_NAME: seat, OPENRIG_OCCUPANT_GENERATION: earlierLaunch },
+      });
+      expect(run.status).toBe(0);
+      const written = store.normalizeSample(JSON.parse(readFileSync(sidecar, "utf-8")));
+      expect(written.occupantGeneration).toBe(earlierLaunch);
+      store.persist(nodeId, written);
+      expect(read()[0]).toMatchObject({ usedPercentage: 30,
+        rejectedSample: { reason: "stale_generation", sampleGeneration: earlierLaunch, currentGeneration: currentLaunch } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
