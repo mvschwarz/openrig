@@ -578,7 +578,7 @@ it('a real zero-input refusal through the transport (the pane is stuck in a tmux
   const result = await compactResult(f);
   // Refused inside SessionTransport before the text stage: no adapter write was issued.
   expect(result).toMatchObject({ok: false, sent: false, reason: 'pane_in_mode'});
-  expect(result.inputPhase).toBeUndefined();
+  expect(result.inputPhase).toBe('not_reached');
   expect(compactWrites(f)).toBe(0);
   expect(entersAfterCompact(f)).toBe(0);
   expect(f.events.filter((ev) => ev.kind === 'keys')).toHaveLength(1); // only the preparation prompt's Enter
