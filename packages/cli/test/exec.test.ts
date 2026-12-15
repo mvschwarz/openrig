@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -26,7 +27,9 @@ function install(root: string, pkg: string, version: string, bin?: string, extra
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version, ...(bin ? { bin: { [bin]: "dist/index.mjs" } } : {}), ...extra }));
   if (!bin) return;
   const program = join(dir, "dist", "index.mjs");
-  writeFileSync(program, `#!/usr/bin/env -S node --experimental-strip-types\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
+  // Windows runs node index.mjs directly, so the shebang cannot supply loader flags.
+  const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm")).href;
+  writeFileSync(program, `#!/usr/bin/env node\nimport ${JSON.stringify(loader)};\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
   chmodSync(program, 0o755);
   mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
   if (process.platform === "win32") {
