@@ -205,3 +205,21 @@ it("labels relay bridge acceptance as accepted by the bridge rather than Deliver
     "Latest 20 confirmed delivered updates; retained receipt window.",
   );
 });
+
+it("opens a delivered update's evidence served by a daemon on Windows", () => {
+  for (const [rootPath, evidenceRef] of [
+    ["C:\\Users\\me\\books\\alpha", "C:\\Users\\me\\books\\alpha\\proofs\\proof.md"],
+    ["\\\\fileserver\\books\\alpha", "\\\\fileserver\\books\\alpha\\proofs\\proof.md"],
+  ]) {
+    const updates = delivered("windows-fyi");
+    updates.items[0]!.evidenceRef = evidenceRef!;
+    const attentionRead = composeHumanUpdates(read([]), updates, "human-update:windows-fyi")!;
+    expect(attentionRead.detail?.files).toEqual([{ label: "Update evidence", path: evidenceRef }]);
+    const snap = { ...emptySnapshot(), attentionRead, fileRoots: [{ name: "alpha", path: rootPath! }] };
+    const view = createViewState({ instanceId: "owned-fixture", getSnapshot: () => snap });
+    view.dispatch({ type: "attention-open", id: "human-update:windows-fyi" });
+    const evidence = attentionLines(view.get(), snap, 140).find(l => l.action?.type === "attention-source")!;
+    view.dispatch(evidence.action!);
+    expect(view.get().file).toEqual({ root: "alpha", path: "proofs/proof.md" });
+  }
+});
