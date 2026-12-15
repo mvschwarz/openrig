@@ -398,6 +398,7 @@ it("a repeat under a delivery id is that machine's answer, with what it means fo
     answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason, identityContract: 1, outboxIds: ["studio-6"] });
     const out = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-6", expectedIdentity: EXPECTED }, "sender-a@team");
     expect(out.data, reason).toMatchObject({ ok: false, outcome: "refused", remoteStatus: 409, remote: { reason } });
+    expect(out.status, reason).toBe(409);
     expect(out.data.guidance, reason).toMatch(says);
   }
   // A reason that names no repeat, even one that's a property name, carries no such guidance.
@@ -405,11 +406,33 @@ it("a repeat under a delivery id is that machine's answer, with what it means fo
     answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason });
     const other = await send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-6", expectedIdentity: EXPECTED }, "sender-a@team");
     expect(other.data, reason).not.toHaveProperty("guidance");
+    expect(other.status, reason).toBe(409);
   }
   // Without a delivery id, the same refusal carries no such guidance.
   answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason: "delivery_identity_conflict" });
   const plain = await send({ session: "worker-a@team", text: "hello", host: "box2" }, "sender-a@team");
   expect(plain.data).not.toHaveProperty("guidance");
+  // A send without an expected conversation keeps the 502 every other refusal has.
+  expect(plain.status).toBe(502);
+  expect(local.send).not.toHaveBeenCalled();
+});
+
+it("a checked send that machine refused before any input answers its 409; every other answer keeps its status", async () => {
+  const checkedSend = () => send({ session: "worker-a@team", text: "hello", host: "box2", deliveryId: "studio-7", expectedIdentity: EXPECTED }, "sender-a@team");
+  answer = async () => json(409, { ok: false, sent: false, inputPhase: "not_reached", reason: "draft_input_busy" });
+  expect(await checkedSend()).toMatchObject({ status: 409, data: { ok: false, outcome: "refused", remoteStatus: 409, remote: { reason: "draft_input_busy" } } });
+  // A 409 that may have typed stays unconfirmed; one that doesn't say it reached no input stays the 502 refusal it was.
+  answer = async () => json(409, { ok: false, inputPhase: "attempted", reason: "delivery_indeterminate" });
+  expect(await checkedSend()).toMatchObject({ status: 202, data: { outcome: "unconfirmed", remoteStatus: 409 } });
+  answer = async () => json(409, { ok: false, reason: "delivery_indeterminate" });
+  expect(await checkedSend()).toMatchObject({ status: 502, data: { outcome: "refused", remoteStatus: 409 } });
+  // Another refusal status, a refused credential, and a machine without the checked route keep theirs.
+  answer = async () => json(400, { ok: false, sent: false, inputPhase: "not_reached", reason: "invalid_wait_for_idle" });
+  expect(await checkedSend()).toMatchObject({ status: 502, data: { outcome: "refused", remoteStatus: 400 } });
+  answer = async () => json(401, { error: "unauthorized" });
+  expect(await checkedSend()).toMatchObject({ status: 502, data: { outcome: "auth-failed", remoteStatus: 401 } });
+  answer = async () => json(404, { ok: false, error: "not_found" });
+  expect(await checkedSend()).toMatchObject({ status: 409, data: { outcome: "unsupported", reason: "remote_checked_send_unsupported" } });
   expect(local.send).not.toHaveBeenCalled();
 });
 

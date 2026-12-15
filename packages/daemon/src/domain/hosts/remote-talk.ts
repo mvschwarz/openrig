@@ -184,7 +184,10 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
     }
     const reason = typeof remote?.reason === "string" ? remote.reason : "";
     const guidance = input.deliveryId !== undefined && Object.hasOwn(REPEATED_DELIVERY_GUIDANCE, reason) ? REPEATED_DELIVERY_GUIDANCE[reason] : undefined;
-    return { status: 502, body: { ok: false, ...base, outcome: "refused", remoteStatus: res.status,
+    // A checked send that machine refused with its own 409, before any input, is that refusal: it's answered 409 here too, so
+    // a caller can tell it from a failure between the machines. Every other refusal keeps 502.
+    const status = checked && res.status === 409 && noInput ? 409 : 502;
+    return { status, body: { ok: false, ...base, outcome: "refused", remoteStatus: res.status,
       remote: res.payload ?? null, error: res.detail || `HTTP ${res.status}`, ...(guidance ? { guidance } : {}) } };
   }
   if (res.kind === "bearer") return { status: 502, body: { ok: false, ...base, outcome: "auth-failed", error: res.detail } };

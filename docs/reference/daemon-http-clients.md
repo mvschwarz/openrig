@@ -667,7 +667,10 @@ Detail reads remain separate; clients need not fetch every body just to label co
     `warning` saying so; that machine's own answer (`remote.warning`) says whether and when it will type the message.
     The option answers for this request only: an earlier send under the same id that's already held there can still be
     typed later. `identityContract`, `checkedIdentity` and `outboxIds`
-    come back at the top level. A refused repeat (`refused`, with that machine's `reason` under `remote`) carries
+    come back at the top level. When that machine refuses a checked send before any input (its 409, with `sent:false` and
+    `inputPhase:"not_reached"` under `remote`), the answer here is 409 too, `outcome: "refused"` with `remoteStatus: 409`.
+    Its other refusals answer 502, an answer that may have reached the seat is 202 `unconfirmed`, and a machine without the
+    route is 409 `unsupported`: branch on `outcome`. A refused repeat (`refused`, with that machine's `reason` under `remote`) carries
     `guidance`; its `sent:false` and `inputPhase` describe this request, not the earlier send under the id, so branch on
     `reason` and never make a fresh id from them. A `deliveryId` without `expectedIdentity` is forwarded but not claimed.
   - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that

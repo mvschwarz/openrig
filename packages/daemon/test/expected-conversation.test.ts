@@ -2379,6 +2379,7 @@ describe("a checked send relayed from another machine", () => {
       const f = await held(); const { send } = relayTo(f);
       const out = await send("now-1", "Which audience?", { deliverNowOrNotAtAll: true });
       expect(out.data).toMatchObject({ ok: false, outcome: "refused", remoteStatus: 409, remote: { sent: false, inputPhase: "not_reached", reason: "draft_input_busy" } });
+      expect(out.status).toBe(409);
       expect(row(f, "now-1")).toBeUndefined();
       expect(pastes(f)).toBe(0);
     });
@@ -2414,6 +2415,7 @@ describe("a checked send relayed from another machine", () => {
     expect((await send("studio-2")).status).toBe(200);
     const repeat = await send("studio-2");
     expect(repeat.data).toMatchObject({ ok: false, outcome: "refused", remoteStatus: 409, remote: { reason: "delivery_already_attempted" } });
+    expect(repeat.status).toBe(409);
     expect(repeat.data.guidance).toMatch(/^This request typed nothing\./);
     expect(pastes(f)).toBe(1);
   });
@@ -2450,6 +2452,7 @@ describe("a checked send relayed from another machine", () => {
     f.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id=?").run(f.node.id);
     const first = await send("studio-6");
     expect(first.data).toMatchObject({ outcome: "refused", remote: { reason: "expected_identity_unavailable", sent: false, inputPhase: "not_reached" } });
+    expect(first.status).toBe(409);
     expect(row(f, "studio-6").delivery_state).toBe("failed");
     for (const saved of proof) {
       const columns = Object.keys(saved);
@@ -2497,6 +2500,7 @@ describe("a checked send relayed from another machine", () => {
     vi.setSystemTime(new Date(T0.getTime() + 61_000));
     const other = await send("studio-7", "Which deadline?");
     expect(other.data).toMatchObject({ outcome: "refused", remote: { reason: "delivery_identity_conflict" } });
+    expect(other.status).toBe(409);
     expect(other.data.guidance).toMatch(/different message/);
     expect(pastes(f)).toBe(1);
   });
