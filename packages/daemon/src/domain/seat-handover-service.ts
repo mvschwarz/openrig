@@ -2055,9 +2055,14 @@ export class SeatHandoverService {
     let folderEnvWarning: string | undefined;
     if (input.copySeatFolderEnvFrom) {
       const stagingSession = input.copySeatFolderEnvFrom;
-      const values: Record<string, string | undefined> = {};
-      for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await this.tmuxAdapter.getSessionEnv(stagingSession, name);
-      folderEnvWarning = seatFolderEnvWarning(discovered.tmuxSession, await recordSeatFolderEnvInSession(this.tmuxAdapter, discovered.tmuxSession, values));
+      try {
+        const values: Record<string, string | undefined> = {};
+        for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await this.tmuxAdapter.getSessionEnv(stagingSession, name);
+        folderEnvWarning = seatFolderEnvWarning(discovered.tmuxSession, await recordSeatFolderEnvInSession(this.tmuxAdapter, discovered.tmuxSession, values));
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        folderEnvWarning = `The successor's seat-folder environment could not be copied onto ${discovered.tmuxSession} (${message}), so a later pane or relaunch there may start without it.`;
+      }
     }
 
     // B2 (discovered): the successor is an operator-prepared live session we did
