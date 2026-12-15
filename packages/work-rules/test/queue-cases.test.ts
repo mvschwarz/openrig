@@ -26,7 +26,8 @@ function setup(host: Host, store = new ReferenceStore(), releaseTo?: WorkHost["r
     sameRequest: (existing, attempt) => existing.source === attempt.source && existing.destination === attempt.destination,
     claim: host === "core"
       ? { ...CORE_CLAIM_POLICY, isDestination: (item, claimant) => item.destination === claimant }
-      : { claimable: ["pending"], reclaimIsHeld: true, isDestination: (item, claimant) => item.destination === claimant },
+      // The hub: one room, so anyone the network admitted may claim (#748 in the hub).
+      : { claimable: ["pending"], reclaimIsHeld: true, isDestination: () => true },
     isPerson: (id) => id.startsWith("person:"),
     releaseTo: releaseTo ?? ((item) => (host === "core" ? "pending" : hubReleaseTo(item))),
   };

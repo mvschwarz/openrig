@@ -31,6 +31,12 @@ export interface CaseStore {
   person: string;
   /** Whether a handoff's successor takes the id the caller gives (the hub) or one the host names (Core). */
   takesSuccessorIds: boolean;
+  /** Whether the store keeps the wakes it stages until they're delivered (Core's outbox; when omitted, it does). The hub hands a new
+   *  request's wake to its subscribers' delivery and keeps nothing else, so the cases read `staged()` only where it's kept. */
+  keepsStagedWakes?: boolean;
+  /** Whether an item carries its own questions for a person, answered by option (Core; when omitted, it does). The hub asks through a
+   *  separate question item instead, so the answer cases run only where items carry questions. */
+  itemQuestions?: boolean;
 }
 
 /** `equal` is the host's deep-equality assertion. */
@@ -40,6 +46,8 @@ export interface QueueCase { name: string; run(store: CaseStore, check: CaseChec
 
 /** Where the hosts differ on purpose, and why. */
 export const HOST_DIFFERENCES = {
+  /** Core: only the destination claims. The hub: anyone the network admitted may (one room); the record says who did. */
+  claimByAnother: { core: "claim_destination_mismatch", hub: "in-progress" },
   /** Core: a claim also ends a park. The hub: only a pending item is claimable. */
   claimParked: { core: "in-progress", hub: "qitem_not_claimable" },
   /** The hub answers a repeated claim by the holder with the item; Core refuses it. */
@@ -74,6 +82,8 @@ const ids = (intents: readonly DeliveryIntent[]) => intents.map((i) => i.id.repl
 const create = async (s: CaseStore, id: string, destination = "d@r", body = "do it") =>
   await s.queue.create({ id, source: "s@r", destination, body });
 
+const keepsWakes = (s: CaseStore) => s.keepsStagedWakes !== false;
+
 export const QUEUE_CASES: readonly QueueCase[] = [
   { name: "a retry by the same parties gets the stored item, and stages nothing new", async run(s, check) {
     const first = await create(s, "q-a");
@@ -81,7 +91,7 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(again.item, first.item, "the stored item");
     check.equal([again.warning, again.intents], [undefined, []], "no warning, no new delivery");
     check.equal(s.notes("q-a"), ["created"], "one transition");
-    check.equal(s.staged().map((i) => i.id), ["created:q-a"], "one staged delivery");
+    if (keepsWakes(s)) check.equal(s.staged().map((i) => i.id), ["created:q-a"], "one staged delivery");
   } },
   { name: "a retry with a different body keeps the stored body and says so", async run(s, check) {
     await create(s, "q-a");
@@ -100,10 +110,12 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(await refusalOf(() => create(s, "q-old")) !== "no refusal", true, "refused");
     check.equal(s.item("q-old"), null, "no item");
   } },
-  { name: "only the destination claims", async run(s, check) {
+  { name: "a claim by the destination, and by another seat", async run(s, check, rules) {
     await create(s, "q-a");
-    check.equal(await refusalOf(() => s.queue.claim("q-a", "someone-else@r")), "claim_destination_mismatch", "another seat");
-    check.equal((await s.queue.claim("q-a", "d@r")).item.state, "in-progress", "the destination");
+    const outcome = await refusalOf(() => s.queue.claim("q-a", "someone-else@r"));
+    check.equal(outcome === "no refusal" ? s.item("q-a")?.state : outcome, HOST_DIFFERENCES.claimByAnother[rules], "another seat");
+    await create(s, "q-b");
+    check.equal((await s.queue.claim("q-b", "d@r")).item.state, "in-progress", "the destination");
   } },
   { name: "a claim of a parked item", async run(s, check, rules) {
     await create(s, "q-a");
@@ -119,6 +131,7 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(s.notes("q-a").filter((n) => n === "claimed").length, 1, "one claim transition");
   } },
   { name: "one answer per question; a complete set doesn't change", async run(s, check) {
+    if (s.itemQuestions === false) return;
     await s.queue.create({ id: "q-ask", source: "s@r", destination: s.person, body: "two questions", questions: QUESTIONS });
     check.equal((await s.queue.answer("q-ask", s.person, "ship", "no")).decision, { kind: "record", answers: { ship: "no" }, complete: false }, "first choice");
     check.equal((await s.queue.answer("q-ask", s.person, "ship", "yes")).decision, { kind: "record", answers: { ship: "yes" }, complete: false }, "a changed choice");
@@ -128,6 +141,7 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     check.equal(s.notes("q-ask").filter((n) => n.startsWith("human-answer-recorded")).length, 3, "three recorded answers");
   } },
   { name: "an unknown question or option is refused", async run(s, check) {
+    if (s.itemQuestions === false) return;
     await s.queue.create({ id: "q-ask", source: "s@r", destination: s.person, body: "two questions", questions: QUESTIONS });
     check.equal((await s.queue.answer("q-ask", s.person, "where", "now")).decision, { kind: "refused", reason: "unknown-option" }, "a question the item doesn't have");
     check.equal((await s.queue.answer("q-ask", s.person, "ship", "maybe")).decision, { kind: "refused", reason: "unknown-option" }, "option");
@@ -263,7 +277,7 @@ export const QUEUE_CASES: readonly QueueCase[] = [
     const after = s.restart();
     const two = (await after.queue.finish("q-b", "b@r", { reason: "no-follow-on" })).intents[0]!.id;
     check.equal(one === two, false, "distinct ids");
-    check.equal(after.staged().filter((i) => i.reason === "unparked").map((i) => i.id), [one, two], "both staged");
+    if (keepsWakes(after)) check.equal(after.staged().filter((i) => i.reason === "unparked").map((i) => i.id), [one, two], "both staged");
   } },
   { name: "a failed or denied item can park", async run(s, check) {
     for (const state of ["failed", "denied"] as const) {
@@ -275,8 +289,8 @@ export const QUEUE_CASES: readonly QueueCase[] = [
   { name: "staged deliveries survive a restart, and a retry by id after an uncertain delivery stages none", async run(s, check) {
     await create(s, "q-a");
     const after = s.restart();
-    check.equal(after.staged(), [{ id: "created:q-a", itemId: "q-a", to: "d@r", reason: "created" }], "kept across the restart");
+    if (keepsWakes(after)) check.equal(after.staged(), [{ id: "created:q-a", itemId: "q-a", to: "d@r", reason: "created" }], "kept across the restart");
     check.equal((await create(after, "q-a")).intents, [], "the retry");
-    check.equal(after.staged().length, 1, "still one delivery");
+    if (keepsWakes(after)) check.equal(after.staged().length, 1, "still one delivery");
   } },
 ];
