@@ -28,6 +28,9 @@
 //      string is built ONLY from registry fields (user shape-checked).
 //   Deletion-class flags are UNREACHABLE (property-tested, incl. the
 //   `-s`/--protect-args ABSENCE uniformity pin).
+// Native Windows uses binary SFTP instead of rsync. Its separate path check
+// permits Unicode, spaces and /C:/ drive roots without a remote shell. The
+// rsync builder independently enforces the original shell-inert grammar.
 //
 // DENY WALL (FR-4, arch-endorsed SHORT CLOSED NAMED list — extension = a
 // ruling, never a growing blocklist): local side denies resolved paths under
@@ -46,6 +49,7 @@ import { loadHostRegistry, resolveHost, type SshHostEntry } from "./../host-regi
 import { looksLikePermissionGate } from "./../cross-host-executor.js";
 import { getDefaultOpenRigPath, getOpenRigHome } from "./../openrig-compat.js";
 import { runNativeLocalCopy } from "./native-local-copy.js";
+import { runNativeSftpCopy } from "./native-sftp-copy.js";
 
 // ── grammar ────────────────────────────────────────────────────────────────
 
@@ -73,8 +77,8 @@ export function parseFilePathArg(raw: string, isRegisteredHost: (id: string) => 
       error: `path operand '${raw}' begins with '-' and could be mistaken for an option. If this is a real local file, address it with the ./ prefix (./${raw}).`,
     };
   }
-  // Windows drive-relative, drive-absolute, UNC and backslash operands are local
-  // before a one-letter host qualifier can claim "C:".
+  // Windows drive paths take precedence over host qualifiers on Windows.
+  // Include drive-relative paths (C:notes), UNC and backslash local escapes.
   if (process.platform === "win32" && (/^[A-Za-z]:/.test(raw) || raw.startsWith("\\") || raw.startsWith(".\\") || raw.startsWith("..\\"))) {
     return { ok: true, arg: { kind: "local", path: raw } };
   }
@@ -198,6 +202,27 @@ export function checkRemotePath(raw: string, hostId: string): PathCheck {
   return { ok: true, normalizedPath: normalized };
 }
 
+/** Binary SFTP paths are never interpolated into a remote shell command. */
+export function checkRemoteSftpPath(raw: string, hostId: string): PathCheck {
+  if (!raw.startsWith("/") || /[\x00-\x1f\x7f\\]/.test(raw)) {
+    return { ok: false, error: `refused: SFTP path for '${hostId}' must be absolute, slash-separated and contain no control characters` };
+  }
+  // OpenSSH on Windows uses /C:/...; no alternate data streams or drive-relative operands.
+  const withoutDrive = raw.replace(/^\/[A-Za-z]:\//, "/");
+  if (withoutDrive.includes(":")) return { ok: false, error: "refused: colons are allowed only in an absolute /C:/ SFTP drive prefix" };
+  if (raw.split("/").includes("..")) return { ok: false, error: "refused: SFTP path contains a '..' traversal segment" };
+  const normalized = path.posix.normalize(raw.endsWith("/.") ? raw.slice(0, -1) : raw);
+  // Literal '~' is ordinary in binary SFTP. Windows short-name aliases are
+  // refused by the SFTP copy once the server's path style is known.
+  for (const part of normalized.split("/")) {
+    // Also refuse Windows case/Win32 trailing-dot aliases of protected directories.
+    if ((DENIED_SEGMENTS as readonly string[]).includes(part.replace(/[ .]+$/, "").toLowerCase())) {
+      return { ok: false, error: `refused: SFTP path contains denied directory segment '${part}'` };
+    }
+  }
+  return { ok: true, normalizedPath: normalized };
+}
+
 // ── planning ────────────────────────────────────────────────────────────────
 
 export interface CopySide {
@@ -236,7 +261,7 @@ function resolveRemoteSide(hostId: string, rawPath: string, deps: PlanDeps): { o
   if (resolved.host.user !== undefined && !SSH_USER_SHAPE.test(resolved.host.user)) {
     return { ok: false, error: `registry entry '${hostId}' has a user field outside [A-Za-z0-9._-] — refusing to place it on an ssh command line`, code: "invalid_registry_user" };
   }
-  const pathCheck = checkRemotePath(rawPath, hostId);
+  const pathCheck = process.platform === "win32" ? checkRemoteSftpPath(rawPath, hostId) : checkRemotePath(rawPath, hostId);
   if (!pathCheck.ok) return { ok: false, error: pathCheck.error, code: "denied_path" };
   return { ok: true, side: { kind: "remote", path: pathCheck.normalizedPath, host: resolved.host } };
 }
@@ -293,6 +318,13 @@ function sideOperand(side: CopySide): string {
  *  across GNU rsync and openrsync — the G18-P3 absence pin); `--` ALWAYS
  *  precedes the two path operands; option positions are fixed. */
 export function buildRsyncArgv(plan: CopyPlan): string[] {
+  // SFTP's wider binary path grammar must never leak into rsync's remote shell.
+  for (const side of [plan.src, plan.dst]) {
+    if (side.kind === "remote") {
+      const checked = checkRemotePath(side.path, side.host?.id ?? "remote");
+      if (!checked.ok) throw new Error(checked.error);
+    }
+  }
   const argv = ["--archive", "--itemize-changes", "--stats"];
   if (plan.dryRun) argv.push("--dry-run");
   const remote = plan.src.kind === "remote" ? plan.src : plan.dst.kind === "remote" ? plan.dst : null;
@@ -307,9 +339,10 @@ export function buildRsyncArgv(plan: CopyPlan): string[] {
 
 // ── execution + classification ──────────────────────────────────────────────
 
-export type FileCopyFailedStep = "none" | "rsync-missing" | "permission-gate" | "ssh-unreachable" | "remote-command-failed" | "local-copy-failed";
+export type FileCopyFailedStep = "none" | "rsync-missing" | "ssh-missing" | "permission-gate" | "ssh-unreachable" | "remote-command-failed" | "local-copy-failed";
 
 export interface FileCopyResult {
+  transport?: "rsync" | "native-local" | "sftp";
   ok: boolean;
   failedStep: FileCopyFailedStep;
   exitCode: number | null;
@@ -319,7 +352,7 @@ export interface FileCopyResult {
   bytesTransferred?: number;
   filesTransferred?: number;
   hint?: string;
-  transport?: "rsync" | "native-local";
+  warnings?: string[];
 }
 
 type SpawnFn = typeof nodeSpawn;
@@ -363,7 +396,9 @@ export function classifyRsyncResult(exitCode: number | null, stdout: string, std
 }
 
 export async function runFileCopy(plan: CopyPlan, deps: { spawn?: SpawnFn } = {}): Promise<FileCopyResult> {
-  // Native Windows has no rsync; a local-to-local copy needs no remote shell.
+  if (process.platform === "win32" && !deps.spawn && (plan.src.kind === "remote" || plan.dst.kind === "remote")) {
+    return runNativeSftpCopy(plan);
+  }
   if (process.platform === "win32" && !deps.spawn && plan.src.kind === "local" && plan.dst.kind === "local") {
     return runNativeLocalCopy(plan);
   }
