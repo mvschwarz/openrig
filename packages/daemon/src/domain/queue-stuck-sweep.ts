@@ -2605,16 +2605,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           return null;
         }
       };
-      /** A notice whose rows moved on to `filed` (one notice for every row), parked with a live wake (parkedWithLiveWake),
-       *  stays parked with that wake instead of closing. It lets go of every row and of this key, so it's no longer the
-       *  seat's standing notice and the sweep doesn't rewrite or close it again, and it says where the rows went. Whether
-       *  that was written: a notice with no live wake, or one no longer parked, closes as before. */
+      /** A notice parked with a live wake (parkedWithLiveWake) whose currently tracked rows got a replacement notice
+       *  (`filed`) stays parked with that wake instead of closing. Rows temporarily held or tracked elsewhere may be absent
+       *  from the replacement. It stops tracking every row and lets go of this key, so it's no longer the seat's standing
+       *  notice and the sweep doesn't rewrite or close it again, and it says where the replacement went. Whether that was
+       *  written: a notice with no live wake, or one no longer parked, closes as before. */
       const releaseParked = (noticeId: string, filed: string, recipient: string, refiled: string): boolean => deps.db.transaction(() => {
         const notice = deps.db.prepare("SELECT body FROM queue_items WHERE qitem_id = ?").get(noticeId) as { body: string } | undefined;
         if (!notice || !parkedWithLiveWake(noticeId)) return false;
         const body = notice.body.split("\n").filter((l) => !l.startsWith(BACKLOG_ROWS_PREFIX)).join("\n")
-          + `\nnote: one notice for every row here went to ${recipient} (${filed}). This notice no longer stands for any of them, ` +
-          `and the sweep won't rewrite or close it: it stays parked with its wake. Close it once it's no longer needed.`
+          + `\nnote: a replacement notice for the rows this one currently tracked went to ${recipient} (${filed}). Rows ` +
+          `temporarily held or tracked elsewhere may not be in it. This notice no longer tracks any row, and the sweep won't ` +
+          `rewrite or close it: it stays parked with its wake. Close it once it's no longer needed.`
           + `\n${BACKLOG_ROWS_PREFIX}[]`;
         const written = deps.db.prepare(`UPDATE queue_items SET body = ?, tags = (SELECT json_group_array(value) FROM json_each(tags)
             WHERE NOT (type = 'text' AND value = ?))
@@ -2761,8 +2763,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           const filed = await fileNotice(backlogText(standsFor), recipient, standsFor.map((r) => r.from));
           if (!filed) continue;
           const refiled = parent
-            ? `stuck-sweep re-filed: unclaimed-backlog on ${seat}: its delegation parent ${parent} is no longer an eligible recipient; one notice for every row went to ${recipient}`
-            : `stuck-sweep re-filed: unclaimed-backlog on ${seat}: a row it stands for didn't come from ${last.destination_session}, the creator it went to; one notice for every row went to ${recipient}`;
+            ? `stuck-sweep re-filed: unclaimed-backlog on ${seat}: its delegation parent ${parent} is no longer an eligible recipient; a replacement notice for the rows it currently tracks went to ${recipient}`
+            : `stuck-sweep re-filed: unclaimed-backlog on ${seat}: a row it stands for didn't come from ${last.destination_session}, the creator it went to; a replacement notice for the rows it currently tracks went to ${recipient}`;
           if (releaseParked(last.qitem_id, filed, recipient, refiled)) continue;
           await deps.queueRepo.update({
             qitemId: last.qitem_id,
