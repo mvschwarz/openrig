@@ -1163,14 +1163,17 @@ export interface QueueListOptions {
 }
 
 /** Adds the exact, conjunctive tag predicates shared by the bounded list paths. */
-function pushExactTagFilters(tag: string | string[] | undefined, conditions: string[], params: unknown[]): void {
+function pushExactTagFilters(tag: string | string[] | undefined, conditions: string[], params: unknown[], tagTable: boolean): void {
   if (tag === undefined) return;
   const values = [...new Set(Array.isArray(tag) ? tag : [tag])];
   if (values.some((value) => value.trim().length === 0)) {
     throw new TypeError("tag filters cannot be blank");
   }
   for (const value of values) {
-    conditions.push("EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)");
+    // The rows carrying the tag, from their index (migration 231), rather than every row's tags read as JSON. A database
+    // without that table (one migrated short of it) matches as before.
+    conditions.push(tagTable ? "qitem_id IN (SELECT qitem_id FROM queue_item_tags WHERE tag = ?)"
+      : "EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?)");
     params.push(value);
   }
 }
@@ -1744,6 +1747,8 @@ export class QueueRepository {
    *  the pre-PL-007 statement and target_repo input is silently dropped.
    *  Production daemons always have the column (migration is in startup.ts). */
   private readonly hasTargetRepoColumn: boolean;
+  /** queue_item_tags (migration 231), which tag filters read. */
+  private readonly hasQueueItemTagsTable: boolean;
   private readonly hasSummaryColumn: boolean;
   private readonly hasHumanIntentColumn: boolean;
   private readonly hasReplyToColumn: boolean;
@@ -1868,6 +1873,7 @@ export class QueueRepository {
     this.permissionDecider = opts?.permissionDecider;
     this.hostedWakeFetch = opts?.hostedWakeFetch;
     this.hasTargetRepoColumn = detectQueueColumn(db, "target_repo");
+    this.hasQueueItemTagsTable = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_item_tags'").get();
     this.hasSummaryColumn = detectQueueColumn(db, "summary");
     this.hasHumanIntentColumn = detectQueueColumn(db, "human_intent");
     this.hasReplyToColumn = detectQueueColumn(db, "reply_to");
@@ -7835,7 +7841,7 @@ export class QueueRepository {
     const limit = opts?.limit ?? 100;
     const conditions: string[] = [];
     const params: unknown[] = [];
-    pushExactTagFilters(opts?.tag, conditions, params);
+    pushExactTagFilters(opts?.tag, conditions, params, this.hasQueueItemTagsTable);
 
     if (opts?.rig) {
       const escaped = opts.rig.replace(/%/g, "\\%").replace(/_/g, "\\_");
@@ -7876,7 +7882,12 @@ export class QueueRepository {
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const columns = opts?.compact ? this.compactColumns() : "*";
     const useActiveFirst = !!(opts?.rig || opts?.asSession || opts?.activeOnly);
-    const newest = opts?.sortByUpdated ? "ts_updated DESC" : "ts_created DESC";
+    // With a tag, the few tagged rows are read and sorted, not found by walking a timestamp index over every row (the
+    // unary + keeps the planner off that index). Rows with equal timestamps came in whatever order the plan walked them;
+    // rowid now orders them, newest first.
+    const newest = opts?.tag !== undefined && this.hasQueueItemTagsTable
+      ? `${opts?.sortByUpdated ? "+ts_updated" : "+ts_created"} DESC, rowid DESC`
+      : opts?.sortByUpdated ? "ts_updated DESC" : "ts_created DESC";
     const orderBy = useActiveFirst
       ? `CASE WHEN state IN ('pending', 'in-progress', 'blocked') THEN 0 ELSE 1 END, ${newest}`
       : newest;
@@ -8036,7 +8047,7 @@ export class QueueRepository {
     ];
     if (this.hasHumanIntentColumn) conditions.push("COALESCE(human_intent, 'decision') <> 'update'");
     const params: unknown[] = [...states];
-    pushExactTagFilters(opts?.tag, conditions, params);
+    pushExactTagFilters(opts?.tag, conditions, params, this.hasQueueItemTagsTable);
     if (opts?.destinationSession) {
       const addresses = this.resolveSessionAddresses(opts.destinationSession);
       conditions.push(`destination_session IN (${addresses.map(() => "?").join(",")})`);
