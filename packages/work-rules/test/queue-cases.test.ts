@@ -3,9 +3,10 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
-  closureFieldsRefusal, CORE_CLAIM_POLICY, QUEUE_CASES, ReferenceStore, refusalOf, reopenRefusal, WORK_RULES_VERSION,
-  WorkQueue, type CaseStore, type WorkHost, type WorkItem,
+  closureFieldsRefusal, CORE_CLAIM_POLICY, ReferenceStore, reopenRefusal, WORK_RULES_VERSION, WorkQueue, type WorkHost,
+  type WorkItem,
 } from "../src/index.js";
+import { QUEUE_CASES, refusalOf, type CaseStore } from "../src/queue-case-table.js";
 
 type Host = "core" | "hub";
 
@@ -25,7 +26,8 @@ function setup(host: Host, store = new ReferenceStore(), releaseTo?: WorkHost["r
     sameRequest: (existing, attempt) => existing.source === attempt.source && existing.destination === attempt.destination,
     claim: host === "core"
       ? { ...CORE_CLAIM_POLICY, isDestination: (item, claimant) => item.destination === claimant }
-      : { claimable: ["pending"], reclaimIsHeld: true, isDestination: (item, claimant) => item.destination === claimant },
+      // The hub: one room, so anyone the network admitted may claim (#748 in the hub).
+      : { claimable: ["pending"], reclaimIsHeld: true, isDestination: () => true },
     isPerson: (id) => id.startsWith("person:"),
     releaseTo: releaseTo ?? ((item) => (host === "core" ? "pending" : hubReleaseTo(item))),
   };
