@@ -3049,6 +3049,20 @@ export class ClaudeCompactionEnforcer {
     return this.getPreparationState(session);
   }
 
+  /** This latch only describes threshold deduplication, not whether all other gates permit a run. */
+  getAutomaticThresholdLatch(session: string): boolean {
+    return this.triggeredAboveThreshold.has(session);
+  }
+
+  /** Re-arm threshold deduplication without bypassing cooldowns or an owed restore. */
+  rearmAutomaticThreshold(session: string): boolean {
+    if (this.pendingPostCompactRestore.has(session)) return false;
+    const attempt = this.pendingPreCompactPrep.get(session);
+    if (attempt && attempt.status !== "stopped") return false;
+    this.triggeredAboveThreshold.delete(session);
+    return true;
+  }
+
   getPreparationState(session: string): PreparationState | null {
     this.reconcilePreparations();
     const attempt = this.pendingPreCompactPrep.get(session);
