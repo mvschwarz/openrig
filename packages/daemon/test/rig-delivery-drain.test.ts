@@ -15,8 +15,9 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
-function createDrainTestDb() { const db = createDb(); migrate(db, ALL_MIGRATIONS); return db; }
+function createDrainTestDb() { const db = createAllMigrationsTestDb(); return db; }
 const jsonPost = (body: unknown) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 

@@ -3,7 +3,6 @@ import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { eventsSchema } from "../src/db/migrations/003_events.js";
 import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
@@ -21,12 +20,13 @@ import {
   classifyNudgeFailure,
   hasLinkedSuccessor,
 } from "../src/domain/queue-repository.js";
-import { DONE_CLOSURE_REASONS } from "../src/domain/hot-potato-enforcer.js";
+import { DONE_CLOSURE_REASONS } from "@openrig/work-rules/hot-potato-enforcer";
 import { missionControlActionsSchema } from "../src/db/migrations/037_mission_control_actions.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import type { PersistedEvent } from "../src/domain/types.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("QueueRepository", () => {
   let db: Database.Database;
@@ -291,6 +291,68 @@ describe("QueueRepository", () => {
       expect(err).toBeInstanceOf(QueueRepositoryError);
       expect((err as QueueRepositoryError).code).toBe("blocker_not_live");
     }
+  });
+
+  // #4868 — a blocker that is neither a typed gate nor a person is looked up by its full id, whatever its prefix. A row
+  // created with a custom id (`rig queue create --id fc-…`) is a real queue row, so a park on it gets the same liveness
+  // check as a park on `qitem-…`; a name with no local row is still accepted, as before.
+  it("#4868: parking on a TERMINAL local row with a custom id is refused, as for a qitem- id", async () => {
+    const blocker = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "blocker", qitemId: "fc-4868-done-blocker" });
+    repo.claim({ qitemId: blocker.qitemId, destinationSession: "bob@rig" });
+    repo.update({ qitemId: blocker.qitemId, actorSession: "bob@rig", state: "done", closureReason: "no-follow-on" });
+    const item = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    let caught: unknown;
+    try {
+      repo.update({ qitemId: item.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: "fc-4868-done-blocker" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(QueueRepositoryError);
+    expect((caught as QueueRepositoryError).code).toBe("blocker_not_live");
+    expect((caught as QueueRepositoryError).meta).toMatchObject({ rejectedBlocker: "fc-4868-done-blocker", blockerState: "done" });
+    expect(repo.getById(item.qitemId)!.state, "the refused park writes nothing").toBe("pending");
+  });
+
+  it("#4868: parking on a LIVE local row with a custom id is accepted, and a custom id with no local row still is", async () => {
+    await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "blocker", qitemId: "fc-4868-live-blocker" });
+    const onLive = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onLive.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: "fc-4868-live-blocker" });
+    expect(repo.getById(onLive.qitemId)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-live-blocker" });
+
+    const onAbsent = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onAbsent.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: "fc-4868-not-here" });
+    expect(repo.getById(onAbsent.qitemId)).toMatchObject({ state: "blocked", blockedOn: "fc-4868-not-here" });
+  });
+
+  // A caller's own id can be blank (spaces only): that row is a queue item like any other, so a park on it gets the same
+  // liveness check, and only a blank name no row answers to is the blank blocker with its own advice.
+  it("a row whose custom id is only spaces is a blocker like any other: a park on it closed is refused, live is kept and released by its close", async () => {
+    const blankId = "   ";
+    await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "blocker", qitemId: blankId });
+    expect(repo.getById(blankId)).toMatchObject({ qitemId: blankId, state: "pending" });
+    // Live: the park is kept, and the blocker's close releases it, as for any local item.
+    const onLive = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onLive.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: blankId });
+    expect(repo.getById(onLive.qitemId)).toMatchObject({ state: "blocked", blockedOn: blankId });
+    repo.claim({ qitemId: blankId, destinationSession: "bob@rig" });
+    repo.update({ qitemId: blankId, actorSession: "bob@rig", state: "done", closureReason: "no-follow-on" });
+    expect(repo.getById(onLive.qitemId)!.state, "released by its blocker's close").toBe("pending");
+    // Closed: a new park on it is refused, as on a closed qitem- or custom id; it would never be released.
+    const onClosed = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    let caught: unknown;
+    try {
+      repo.update({ qitemId: onClosed.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: blankId });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(QueueRepositoryError);
+    expect((caught as QueueRepositoryError).code).toBe("blocker_not_live");
+    expect((caught as QueueRepositoryError).meta).toMatchObject({ rejectedBlocker: blankId, blockerState: "done" });
+    expect(repo.getById(onClosed.qitemId)!.state, "the refused park writes nothing").toBe("pending");
+    // A blank name with no row is still the blank blocker: the park is kept (its advice is the route's).
+    const onUnmatched = await repo.create({ sourceSession: "alice@rig", destinationSession: "bob@rig", body: "work" });
+    repo.update({ qitemId: onUnmatched.qitemId, actorSession: "bob@rig", state: "blocked", blockedOn: "  " });
+    expect(repo.getById(onUnmatched.qitemId)).toMatchObject({ state: "blocked", blockedOn: "  " });
   });
 
   // 0.5.1-53 Atom 1b(iii) — propagate-completion. blocked_on PROMISES "A waits until B completes";
@@ -784,9 +846,8 @@ describe("QueueRepository", () => {
 
     it("A row rerouted back to a seat with a wake gets that reroute's wake only, not the create's or an earlier reroute's wake again.", async () => {
       // The recovery pass reads the whole outbox schema, so this case runs on a fully migrated database.
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -815,9 +876,8 @@ describe("QueueRepository", () => {
 
     it("A row that leaves a seat while its creation wake is still staged and comes back with a wake gets the new wake only, not the creation wake.", async () => {
       // The recovery pass reads the whole outbox schema, so this case runs on a fully migrated database.
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -846,9 +906,8 @@ describe("QueueRepository", () => {
     });
 
     it("An older wake that finishes after a reroute with a wake does not overwrite the row's newer wake result.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const storedResult = (qitemId: string) =>
@@ -882,9 +941,8 @@ describe("QueueRepository", () => {
     });
 
     it("A held wake for a seat the row has since left does not overwrite the later reroute's not-retained result.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const outbox = new OutboxHandler(full);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(outbox);
@@ -927,9 +985,8 @@ describe("QueueRepository", () => {
     });
 
     it.each([false, true])("An unpark's wake from before the row moved away and back with wakes settles as superseded instead of being delivered beside the latest reroute's wake, also after later moves without a wake (%s); a later unpark's wake is.", async (laterMoves) => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -981,9 +1038,8 @@ describe("QueueRepository", () => {
     });
 
     it.each([false, true])("An unpark's wake still sending while the row moves away and back with wakes does not overwrite the newer wake's result, also after later moves without a wake (%s), and its own entry is settled.", async (laterMoves) => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const storedResult = (qitemId: string) =>
@@ -1030,9 +1086,8 @@ describe("QueueRepository", () => {
     });
 
     it("An older wake that finishes after a first reroute whose wake a full quota refused does not overwrite the not-retained result.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const outbox = new OutboxHandler(full);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(outbox);
@@ -1071,9 +1126,8 @@ describe("QueueRepository", () => {
     });
 
     it("A send for the seat a move without options took the row from does not overwrite the row's result, and its own entry is settled.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const stateOf = (outboxId: string) =>
@@ -1102,9 +1156,8 @@ describe("QueueRepository", () => {
     });
 
     it("A row moved away with a wake and back by a caller that passes no options gets its creation wake again, and not the wake for the seat it left.", async () => {
-      const full = createDb();
+      const full = createAllMigrationsTestDb();
       try {
-        migrate(full, ALL_MIGRATIONS);
         const fullRepo = new QueueRepository(full, new EventBus(full));
         fullRepo.attachOutbox(new OutboxHandler(full));
         const wakesOf = (qitemId: string) =>
@@ -1931,7 +1984,7 @@ describe("QueueRepository — resuming a parked row re-stamps the claimant gener
   it("a runtime switch after the resume moves the row's claim to the successor generation", async () => {
     const qitemId = await parkedAndInherited();
     await writeContract.act({ verb: "resolve", qitemId, actorSession: "carol@rig", decision: "x done" });
-    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch")).toBe(1);
+    expect(repo.transferClaimsByGeneration("gen-2", "gen-3", "runtime switch", "bob@rig")).toBe(1);
     expect(stamp(qitemId)).toBe("gen-3");
   });
 

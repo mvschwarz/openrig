@@ -5,19 +5,17 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import type { HttpHostEntry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { getSelfHostId, setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 async function fixture(hosts: HttpHostEntry[] = [], subscriptions: string[] = []) {
   const dir = mkdtempSync(join(tmpdir(), "attention-http-"));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const queue = new QueueRepository(db, new EventBus(db));
   const settings = new SettingsStore(join(dir, "config.json"));
   for (const id of subscriptions) settings.set("feed.subscriptions." + id + ".enabled", "true");
@@ -106,7 +104,8 @@ it("production aggregate exception is GET-only and leaves other queue reads unch
   try {
     const post = await fetch(home.origin + "/api/queue/attention-aggregate?host=other", { method: "POST" });
     expect(post.status).toBe(405); expect(await post.json()).toMatchObject({ error: "cross_host_write_refused" });
-    const list = await fetch(home.origin + "/api/queue/list?host=other");
+    // The queue list and one row now read through to a paired host; the other one-segment queue reads stay refused.
+    const list = await fetch(home.origin + "/api/queue/overdue?host=other");
     expect(list.status).toBe(403); expect(await list.json()).toMatchObject({ error: "read_through_path_not_allowed" });
   } finally { await home.close(); }
 }, 15_000);

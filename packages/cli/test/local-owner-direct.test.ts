@@ -4,7 +4,7 @@ import { uiCommand } from "../src/commands/ui.js";
 import { openMissionControl } from "../src/front-door.js";
 import { Command } from "commander";
 import { DaemonClient, ForeignLocalDaemonError } from "../src/client.js";
-import { readLiveLogicalIds } from "../src/commands/doctor.js";
+import { readLiveSpecNodes } from "../src/commands/doctor.js";
 import { chatroomCommand } from "../src/commands/chatroom.js";
 import { waitForKernelReady, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
@@ -25,7 +25,7 @@ describe("raw CLI daemon readers use the shared owner check", () => {
   it("doctor cannot fetch topology on positive foreign ownership", async () => {
     const requests = vi.spyOn(globalThis, "fetch");
     const instance = new DaemonClient(base, { ownerProbe: async () => foreign });
-    await expect(readLiveLogicalIds(base, "fixture", instance)).rejects.toThrow(/different OS user/);
+    await expect(readLiveSpecNodes(base, "fixture", instance)).rejects.toThrow(/different OS user/);
     expect(requests).not.toHaveBeenCalled();
   });
   it("doctor unknown evidence keeps the real two-read topology result", async () => {
@@ -33,7 +33,7 @@ describe("raw CLI daemon readers use the shared owner check", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify([{ id: "rig-id", name: "fixture" }])))
       .mockResolvedValueOnce(new Response(JSON.stringify([{ logicalId: "dev.worker" }])));
     const probe = vi.fn(async () => ({ state: "unknown" as const, reason: "old_health" }));
-    expect(await readLiveLogicalIds(base, "fixture", new DaemonClient(base, { ownerProbe: probe }))).toEqual(["dev.worker"]);
+    expect(await readLiveSpecNodes(base, "fixture", new DaemonClient(base, { ownerProbe: probe }))).toEqual([{ logicalId: "dev.worker" }]);
     expect(requests).toHaveBeenCalledTimes(2); expect(probe).toHaveBeenCalledTimes(2);
   });
   it("SSE rechecks after resolving the rig, so a changed listener receives no stream GET", async () => {

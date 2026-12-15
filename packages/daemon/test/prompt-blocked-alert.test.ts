@@ -3,8 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX, RESERVE_PREFIX } from "../src/domain/policies/parked-owner-consumer.js";
@@ -28,6 +26,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { NO_HUMAN_CONFIGURED, resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const seat = "worker@fixture";
 const registry = { ok: true as const, entities: [{
@@ -55,7 +54,7 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
   const wires: ReturnType<typeof buildSlackGatewayWire>[] = [];
   beforeEach(() => {
     state = "blocked"; episodeRows = []; acceptedAtSink.length = 0;
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     home = mkdtempSync(join(tmpdir(), "prompt-alert-"));
   });
@@ -615,7 +614,17 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
       expect(posts).toHaveLength(1);
     });
 
-    it("adds hook guidance once to an earlier dispatched and exhausted alert without another delivery", async () => {
+    it.each([
+      { handling: "untouched", claim: false, title: null },
+      { handling: "claimed", claim: true, title: null },
+      { handling: "retitled while pending", claim: false, title: "Person will review after lunch" },
+      { handling: "retitled with generated prefix", claim: false, title: "Wake escalation: person will review after lunch" },
+      { handling: "retitled while claimed", claim: true, title: "Wake escalation: person will review after lunch" },
+      // The ladder's person-facing title, as its permission guidance writes it, is still its own to replace.
+      { handling: "untouched with the person-facing title", claim: false, title: "Waiting on the person: a permission prompt",
+        titledBy: "wake-ladder@system" },
+      { handling: "retitled with the person-facing prefix", claim: false, title: "Waiting on the person: person will review after lunch" },
+    ])("adds hook guidance once without another delivery when the alert is $handling", async ({ handling, claim, title, titledBy }) => {
       await refusal();
       const posts: unknown[] = []; const port = engine(posts);
       await tick(port, { now: observedAt }); // prior tick has no hook observation
@@ -625,13 +634,17 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
       await vi.waitFor(() => expect(notes(alert.qitemId).some(n => n.startsWith("slack-owner-notification-posted "))).toBe(true));
       await tick(port, { now: observedAt });
       expect(notes(alert.qitemId).some(n => n.startsWith("ladder-exhausted:"))).toBe(true);
-      repo.claim({ qitemId: alert.qitemId, destinationSession: alert.destinationSession });
+      if (claim) repo.claim({ qitemId: alert.qitemId, destinationSession: alert.destinationSession });
+      if (title) await repo.update({ qitemId: alert.qitemId, actorSession: titledBy ?? alert.destinationSession, summary: title });
       const before = repo.getById(alert.qitemId)!;
+      expect(before.state).toBe(claim ? "in-progress" : "pending");
       const receipts = notes(alert.qitemId).filter(n => n.startsWith("slack-owner-notification-") || n.includes("dispatched-to-engine"));
       await hookTick(port);
       const updated = repo.getById(alert.qitemId)!;
-      expect(updated.summary).toContain("Hooks need review");
-      expect(updated.summary).toContain(tmuxAttachCommand(seat));
+      if (handling.startsWith("untouched")) {
+        expect(updated.summary).toContain("Hooks need review");
+        expect(updated.summary).toContain(tmuxAttachCommand(seat));
+      } else expect(updated.summary).toBe(before.summary);
       expect(notes(alert.qitemId).filter(n => n.startsWith("hook-review observed:"))).toHaveLength(1);
       expect(notes(alert.qitemId).join("\n")).toContain("through Codex's hook review");
       expect(updated.body).toBe(before.body); // retain the original delivered content and receipt
@@ -643,6 +656,35 @@ describe("prompt-blocked outstanding work reaches the configured route", () => {
       expect(notes(alert.qitemId).filter(n => n.startsWith("hook-review observed:"))).toHaveLength(1);
       expect(notes(alert.qitemId).filter(n => n.startsWith("slack-owner-notification-") || n.includes("dispatched-to-engine")))
         .toEqual(receipts);
+    });
+
+    it.each(["unreadable", "empty"])("keeps the title with %s history while joining hook guidance once", async historyState => {
+      await refusal();
+      const posts: unknown[] = []; const port = engine(posts);
+      await tick(port, { now: observedAt });
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+      const alert = alerts()[0]!;
+      await vi.waitFor(() => expect(notes(alert.qitemId).some(n => n.startsWith("slack-owner-notification-posted "))).toBe(true));
+      await tick(port, { now: observedAt });
+      const before = repo.getById(alert.qitemId)!;
+      const read = repo.transitionLog.listForQitem.bind(repo.transitionLog);
+      const history = vi.spyOn(repo.transitionLog, "listForQitem").mockImplementation(id => {
+        if (id !== alert.qitemId) return read(id);
+        if (historyState === "unreadable") throw new Error("title history unavailable");
+        return [];
+      });
+      const log = vi.fn();
+      try { await hookTick(port, { log }); } finally { history.mockRestore(); }
+      const updated = repo.getById(alert.qitemId)!;
+      expect(updated).toMatchObject({ summary: before.summary, body: before.body, state: before.state });
+      expect(updated.tags?.some(t => t.includes("|hook-review:session-1:%1:123|"))).toBe(true);
+      expect(notes(alert.qitemId).filter(n => n.startsWith("hook-review observed:"))).toHaveLength(1);
+      expect(notes(alert.qitemId).join("\n")).toContain("through Codex's hook review");
+      if (historyState === "unreadable") expect(log).toHaveBeenCalledWith(expect.stringContaining("title history unavailable"));
+      await hookTick(port); // A healthy read later must not repeat an already joined episode.
+      expect(posts).toHaveLength(1);
+      expect(alerts()).toHaveLength(1);
+      expect(notes(alert.qitemId).filter(n => n.startsWith("hook-review observed:"))).toHaveLength(1);
     });
 
     it("retains unresolved routing without claiming delivery when no person is registered", async () => {

@@ -20,6 +20,7 @@ import {
   PULL_PAGE_LIMIT,
   QUEUE_PULL_PROTOCOL,
   runQueuePull,
+  type PullCursor,
   type PullCursorStore,
   type PullEntryReport,
   type QueuePullDeps,
@@ -120,8 +121,13 @@ function ok(body: unknown): CrossHostResult {
   return { ok: true, failedStep: "none", stdout: `${JSON.stringify(body)}\n`, stderr: "", remoteExitCode: 0 };
 }
 
+/** This home's host id, as the start check finds it. */
+const HOME = "laptop-home";
+
 /** This host's daemon: one receipt per (sender's reported id, remote id), as acceptPulledItem keeps them. */
 class FakeLocal {
+  /** false: an older daemon, which reads no checked host id and so confirms none. */
+  confirmsHome = true;
   readonly receipts = new Map<string, { digest: string; localQitemId: string }>();
   readonly rows: Array<{ localQitemId: string; entry: string; remoteQitemId: string; senderHostId: unknown }> = [];
   readonly bodies: Array<Record<string, unknown>> = [];
@@ -129,6 +135,12 @@ class FakeLocal {
   readonly overrides = new Map<string, () => Promise<{ status: number; data: unknown }>>();
 
   async accept(body: Record<string, unknown>): Promise<{ status: number; data: unknown }> {
+    const res = await this.answer(body);
+    // As the daemon does: an accept it takes names the home the pull checked, and a daemon that reads that says so.
+    return res.status < 300 && this.confirmsHome && body.checkedHostId === HOME ? { ...res, data: { ...res.data as object, checkedHostMatched: true } } : res;
+  }
+
+  private async answer(body: Record<string, unknown>): Promise<{ status: number; data: unknown }> {
     this.bodies.push(body);
     const entry = body.entry as string;
     const item = body.item as { qitemId: string; digest: string };
@@ -158,18 +170,16 @@ class FakeLocal {
 
 /** Where each entry's last pull stopped, in memory. */
 class MemoryCursorStore implements PullCursorStore {
-  readonly saved = new Map<string, { receiver: string; after: string }>();
-  readonly writes: Array<{ entry: string; receiver: string; after: string | undefined }> = [];
+  readonly saved = new Map<string, { receiver: string; cursor: PullCursor }>();
 
-  get(entry: string, receiver: string): string | undefined {
+  get(entry: string, receiver: string): PullCursor | undefined {
     const s = this.saved.get(entry);
-    return s && s.receiver === receiver ? s.after : undefined;
+    return s && s.receiver === receiver ? s.cursor : undefined;
   }
 
-  set(entry: string, receiver: string, after: string | undefined): void {
-    this.writes.push({ entry, receiver, after });
-    if (after === undefined) this.saved.delete(entry);
-    else this.saved.set(entry, { receiver, after });
+  set(entry: string, receiver: string, cursor: PullCursor | undefined): void {
+    if (cursor === undefined) this.saved.delete(entry);
+    else this.saved.set(entry, { receiver, cursor });
   }
 }
 
@@ -212,7 +222,7 @@ function world(hosts: HostEntry[], senders: Record<string, FakeSender>, opts: { 
         return typeof selfOpt === "function" ? selfOpt() : selfOpt;
       },
       accept: (body) => local.accept(body),
-      isLocalDaemon: async () => true,
+      localDaemonHostId: async () => HOME,
       cursorStore: cursors,
     },
   };
@@ -618,6 +628,23 @@ describe("rig queue pull: items this host does not accept are never acknowledged
     expect(vmA.awaiting()).toEqual([]);
   });
 
+  // #4345: information only, so it changes neither the acknowledgement nor the pull's result.
+  it("an item delivered beside a possible match is acknowledged and named in the report; the pull is still ok", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-a1", async () => ({ status: 200, data: { outcome: "accepted", localQitemId: "qitem-local-9", possibleMatchOf: ["qitem-a1"] } }));
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(true);
+    const e = entryOf(report, "vm-a");
+    expect(e.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: "qitem-local-9", possibleMatchOf: ["qitem-a1"], acked: true }]);
+    expect(e.error).toBeUndefined();
+    expect(formatQueuePullReport(report)).toContain("    possible match: qitem-a1 already here with the same remote id, from the host this entry declares; if the sender's host id changed it may be the same work (information only)");
+    expect(vmA.awaiting()).toEqual([]);
+  });
+
   it("when nothing is accepted, no staged-ack is sent at all", async () => {
     const vmA = new FakeSender("host-a");
     vmA.stage("qitem-a1", "laptop-host");
@@ -921,13 +948,13 @@ describe("rig queue pull: listing items it can't use, and bounded waits", () => 
 
 describe("rig queue pull: only into this home's own daemon", () => {
   it.each([
-    ["answers as another instance", async () => false],
+    ["answers as another instance", async () => undefined],
     ["can't be checked", async () => { throw new Error("healthz unreachable"); }],
-  ])("a daemon that %s: an error before any listing, accept or acknowledgement", async (_label, isLocalDaemon) => {
+  ])("a daemon that %s: an error before any listing, accept or acknowledgement", async (_label, localDaemonHostId) => {
     const vmA = new FakeSender("host-a");
     vmA.stage("qitem-a1", "laptop-host");
     const w = world([sshEntry("vm-a")], { "vm-a": vmA });
-    w.deps.isLocalDaemon = isLocalDaemon;
+    w.deps.localDaemonHostId = localDaemonHostId;
     w.deps.daemonUrl = "http://127.0.0.1:7499";
 
     const r = await runQueuePull(w.deps);
@@ -938,6 +965,52 @@ describe("rig queue pull: only into this home's own daemon", () => {
     expect(w.local.bodies).toEqual([]);
     expect(w.selfIdCalls()).toBe(0);
     expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+  });
+});
+
+// #4345 item 14: each accept names the home the start check found, so another home's daemon at the address refuses it.
+describe("rig queue pull: each accept names the home the start check found", () => {
+  it("sends that home's id with every accept, on every page", async () => {
+    const vmA = new FakeSender("host-a");
+    for (let i = 1; i <= PULL_PAGE_LIMIT + 1; i += 1) vmA.stage(`qitem-a${i}`, "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(vmA.listCalls.length).toBeGreaterThan(1);
+    expect(w.local.bodies).toHaveLength(PULL_PAGE_LIMIT + 1);
+    expect(w.local.bodies.every((b) => b.checkedHostId === HOME)).toBe(true);
+    expect(report.ok).toBe(true);
+    expect(entryOf(report, "vm-a")).not.toHaveProperty("homeCheckFinding");
+    expect(formatQueuePullReport(report)).not.toContain("home check:");
+  });
+
+  it("delivers through an older daemon as before, and says the home could not be checked on each accept", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.confirmsHome = false;
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(true);
+    expect(entryOf(report, "vm-a")).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1, homeCheckFinding: expect.stringContaining("could not be checked on each accept") });
+    expect(entryOf(report, "vm-a")).not.toHaveProperty("error");
+    expect(vmA.awaiting()).toEqual([]);
+    expect(formatQueuePullReport(report)).toContain("  home check: this home's daemon accepted without confirming");
+  });
+
+  it("says so too when an older daemon answers that an item is already here", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.confirmsHome = false;
+    w.local.receipts.set("host-a\u0000qitem-a1", { digest: "sha256:qitem-a1", localQitemId: "qitem-local-earlier" });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(entryOf(report, "vm-a")).toMatchObject({ outcome: "pulled", accepted: 0, alreadyAccepted: 1, acked: 1,
+      homeCheckFinding: expect.stringContaining("could not be checked on each accept") });
   });
 });
 
@@ -1025,7 +1098,7 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
     expect(e).toMatchObject({ outcome: "failed", listed: PULL_PAGE_LIMIT, accepted: PULL_PAGE_LIMIT, acked: PULL_PAGE_LIMIT });
     expect(e.items.map((i) => [i.remoteQitemId, i.outcome, i.acked])).toEqual(all.slice(0, PULL_PAGE_LIMIT).map((id) => [id, "accepted", true]));
     expect(e.error).toBe(`the listing after ${all[PULL_PAGE_LIMIT - 1]} failed (ssh helper crashed); the items listed before it were handled`);
-    expect(w.cursors.get("vm-a", "laptop-host")).toBe(all[PULL_PAGE_LIMIT - 1]);
+    expect(w.cursors.get("vm-a", "laptop-host")).toEqual({ after: all[PULL_PAGE_LIMIT - 1], senderHostId: "host-a" });
   });
 
   it("an acknowledgement that throws leaves that page accepted but unacknowledged, and the outcome unknown", async () => {
@@ -1047,7 +1120,7 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
     expect(e).toMatchObject({ outcome: "failed", listed: PULL_PAGE_LIMIT + 1, accepted: PULL_PAGE_LIMIT + 1, acked: PULL_PAGE_LIMIT });
     expect(e.items[PULL_PAGE_LIMIT]).toEqual({ remoteQitemId: all[PULL_PAGE_LIMIT], outcome: "accepted", localQitemId: `qitem-local-${PULL_PAGE_LIMIT + 1}`, acked: false });
     expect(e.error).toBe("accepted here, but the acknowledgement outcome is unknown (ssh helper crashed); the next pull acknowledges again what the sender still lists, without a second row");
-    expect(w.cursors.get("vm-a", "laptop-host")).toBe(all[PULL_PAGE_LIMIT - 1]);
+    expect(w.cursors.get("vm-a", "laptop-host")).toEqual({ after: all[PULL_PAGE_LIMIT - 1], senderHostId: "host-a" });
 
     // The next pull starts at that page and acknowledges it with no second row.
     const second = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
@@ -1079,10 +1152,13 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
     expect(w.local.bodies.map((b) => (b.item as { qitemId: string }).qitemId)).toEqual(firstPage);
     expect(vmA.ackedIds()).toEqual(firstPage);
     expect(vmA.awaiting()).toEqual([all[PULL_PAGE_LIMIT]]);
-    expect(w.cursors.get("vm-a", "laptop-host")).toBe(all[PULL_PAGE_LIMIT - 1]);
+    expect(w.cursors.get("vm-a", "laptop-host")).toEqual({ after: all[PULL_PAGE_LIMIT - 1], senderHostId: "host-a" });
   });
 
-  it(`stops after ${PULL_MAX_PAGES} pages and says more are staged`, async () => {
+  it.each([
+    { senderHostId: "host-a", resume: "continues from there", acked: PULL_MAX_PAGES },
+    { senderHostId: null, resume: "starts from the first page. If those rows stay staged, later pulls cannot reach the rest until the sender reports its id", acked: 0 },
+  ])(`stops after ${PULL_MAX_PAGES} pages and says the next pull $resume`, async ({ senderHostId, resume, acked }) => {
     const w = world([sshEntry("vm-a")], {});
     let pages = 0;
     w.deps.crossHostRun = async (_host, argv, opts) => {
@@ -1092,15 +1168,16 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
       }
       pages += 1;
       const qitemId = `qitem-page-${pages}`;
-      return ok({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: "host-a", items: [{ qitemId, digest: `sha256:${qitemId}`, payload: {} }], nextAfter: qitemId });
+      return ok({ protocol: QUEUE_PULL_PROTOCOL, senderHostId, items: [{ qitemId, digest: `sha256:${qitemId}`, payload: {} }], nextAfter: qitemId });
     };
 
     const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
 
     expect(pages).toBe(PULL_MAX_PAGES);
-    expect(e).toMatchObject({ outcome: "pulled", listed: PULL_MAX_PAGES, accepted: PULL_MAX_PAGES, acked: PULL_MAX_PAGES });
-    expect(e.error).toBe(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull continues from there`);
-    expect(w.cursors.get("vm-a", "laptop-host")).toBe(`qitem-page-${PULL_MAX_PAGES}`);
+    expect(e).toMatchObject({ outcome: "pulled", listed: PULL_MAX_PAGES, accepted: PULL_MAX_PAGES, acked });
+    expect(e.error).toContain(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull ${resume}`);
+    expect(w.cursors.get("vm-a", "laptop-host")).toEqual(senderHostId === null
+      ? undefined : { after: `qitem-page-${PULL_MAX_PAGES}`, senderHostId });
   });
 });
 
@@ -1135,7 +1212,7 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     expect(first.e).toMatchObject({ outcome: "pulled", listed: cap, accepted: 0, acked: 0 });
     expect(first.e.error).toContain("the next pull continues from there");
     expect(w.local.rows).toEqual([]);
-    expect(w.cursors.get("vm-a", "laptop-host")).toBe(refused[cap - 1]);
+    expect(w.cursors.get("vm-a", "laptop-host")).toEqual({ after: refused[cap - 1], senderHostId: "host-a" });
 
     const second = await pull(w, vmA);
     expect(second.lists).toEqual([{ for: "laptop-host", limit, after: refused[cap - 1] }]);
@@ -1163,7 +1240,7 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     expect(second.e).toMatchObject({ outcome: "failed", accepted: 1, acked: 0 });
     expect(second.e.error).toMatch(/^accepted here, but the acknowledgement outcome is unknown \(ssh-unreachable: /);
     // The cursor that started that page is kept, not the one after it.
-    expect(w.cursors.get("vm-a", "laptop-host")).toBe(refused[cap - 1]);
+    expect(w.cursors.get("vm-a", "laptop-host")).toEqual({ after: refused[cap - 1], senderHostId: "host-a" });
 
     const third = await pull(w, vmA);
     expect(third.lists).toEqual([{ for: "laptop-host", limit, after: refused[cap - 1] }]);
@@ -1186,7 +1263,7 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     const first = await pull(w, vmA);
     expect(first.lists.map((l) => l.after)).toEqual([undefined, all[PULL_PAGE_LIMIT - 1]]);
     expect(first.e).toMatchObject({ outcome: "failed", accepted: 2 * PULL_PAGE_LIMIT, acked: PULL_PAGE_LIMIT });
-    expect(w.cursors.get("vm-a", "laptop-host")).toBe(all[PULL_PAGE_LIMIT - 1]);
+    expect(w.cursors.get("vm-a", "laptop-host")).toEqual({ after: all[PULL_PAGE_LIMIT - 1], senderHostId: "host-a" });
 
     const second = await pull(w, vmA);
     expect(second.lists.map((l) => l.after)).toEqual([all[PULL_PAGE_LIMIT - 1], all[2 * PULL_PAGE_LIMIT - 1]]);
@@ -1202,7 +1279,7 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     vmA.stage("qitem-a1", "laptop-host");
     vmA.stage("qitem-a2", "laptop-host");
     const w = world([sshEntry("vm-a")], { "vm-a": vmA });
-    w.cursors.set("vm-a", "laptop-host", "qitem-gone");
+    w.cursors.set("vm-a", "laptop-host", { after: "qitem-gone", senderHostId: "host-a" });
 
     const { e, lists } = await pull(w, vmA);
 
@@ -1212,11 +1289,67 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     expect(w.cursors.saved.has("vm-a")).toBe(false);
   });
 
+  it("keeps a sender-bound cursor when the first listing fails before the sender answers", async () => {
+    const receiver = "laptop-host";
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-before", receiver);
+    vmA.stage("qitem-after", receiver);
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    const cursor = { after: "qitem-before", senderHostId: "host-a" };
+    w.cursors.set("vm-a", receiver, cursor);
+    vmA.listFailure = sshDown;
+
+    const first = await pull(w, vmA);
+
+    expect(first.e).toMatchObject({ outcome: "unreachable", listed: 0, acked: 0 });
+    expect(w.local.bodies).toEqual([]);
+    expect(w.cursors.get("vm-a", receiver)).toEqual(cursor);
+
+    vmA.listFailure = null;
+    const next = await pull(w, vmA);
+
+    expect(next.lists.map((listing) => listing.after)).toEqual([cursor.after]);
+    expect(vmA.ackedIds()).toEqual(["qitem-after"]);
+    expect(w.cursors.get("vm-a", receiver)).toBeUndefined();
+  });
+
+  it.each([
+    { name: "another sender", senderHostId: "host-b", acked: 3 },
+    { name: "an unknown sender", senderHostId: null, acked: 0 },
+  ])("restarts at the first page for $name even when it recognizes the previous sender's cursor", async ({ senderHostId, acked }) => {
+    const receiver = "laptop-host";
+    const old = new FakeSender("host-a");
+    const oldIds = Array.from({ length: PULL_PAGE_LIMIT + 1 }, (_, index) => `qitem-old-${index}`);
+    const boundary = oldIds[PULL_PAGE_LIMIT - 1]!;
+    for (const id of oldIds) old.stage(id, receiver);
+    const listOld = old.run.bind(old);
+    old.run = async (argv, opts) => argv.includes("--after") ? sshDown : listOld(argv, opts);
+    const w = world([sshEntry("vm-a")], { "vm-a": old });
+    const first = await pull(w, old);
+    expect(first.e).toMatchObject({ outcome: "failed", acked: PULL_PAGE_LIMIT });
+    expect(w.cursors.get("vm-a", receiver)).toEqual({ after: boundary, senderHostId: "host-a" });
+
+    const next = new FakeSender(senderHostId);
+    const nextIds = ["qitem-before", boundary, "qitem-after"];
+    for (const id of nextIds) next.stage(id, receiver);
+    w.senders["vm-a"] = next;
+
+    const second = await pull(w, next);
+
+    expect(second.lists.map((l) => l.after)).toEqual([boundary, undefined]);
+    expect(second.e).toMatchObject({ outcome: "pulled", senderHostId, listed: 3, accepted: 3, alreadyAccepted: 0, acked });
+    expect(second.e.items.map((item) => item.remoteQitemId)).toEqual(nextIds);
+    expect(w.local.rows.slice(PULL_PAGE_LIMIT).map((row) => [row.senderHostId, row.remoteQitemId]))
+      .toEqual(nextIds.map((id) => [senderHostId, id]));
+    expect(next.ackedIds()).toEqual(acked > 0 ? nextIds : []);
+    expect(w.cursors.get("vm-a", receiver)).toBeUndefined();
+  });
+
   it("a cursor saved under another receiver name is not used", async () => {
     const vmA = new FakeSender("host-a");
     vmA.stage("qitem-a1", "laptop-host");
     const w = world([sshEntry("vm-a")], { "vm-a": vmA });
-    w.cursors.set("vm-a", "old-name", "qitem-a1");
+    w.cursors.set("vm-a", "old-name", { after: "qitem-a1", senderHostId: "host-a" });
 
     const { e, lists } = await pull(w, vmA);
 
@@ -1240,7 +1373,7 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     expect(vmA.awaiting()).toEqual([]);
 
     // Only a write that fails: the saved cursor is used, and the pull is still done.
-    w.cursors.set("vm-a", "laptop-host", "qitem-a1");
+    w.cursors.set("vm-a", "laptop-host", { after: "qitem-a1", senderHostId: "host-a" });
     vmA.stage("qitem-a3", "laptop-host");
     w.deps.cursorStore = { get: (entry, receiver) => w.cursors.get(entry, receiver), set: () => { throw new Error("EROFS"); } };
     const again = await pull(w, vmA);
@@ -1256,20 +1389,39 @@ describe("filePullCursorStore", () => {
     return { dir, path: join(dir, "home", "queue-pull-cursors.json") };
   }
 
-  it("keeps one cursor per entry and receiver, forgets it on undefined, and leaves no temp file", () => {
+  it("keeps the sender with each saved cursor, forgets it on undefined, and leaves no temp file", () => {
     const { dir, path } = tempPath();
     try {
       const store = filePullCursorStore(path);
       expect(store.get("vm-a", "laptop")).toBeUndefined();
-      store.set("vm-a", "laptop", "qitem-1");
-      store.set("vm-b", "laptop", "qitem-9");
-      expect(filePullCursorStore(path).get("vm-a", "laptop")).toBe("qitem-1");
+      store.set("vm-a", "laptop", { after: "qitem-1", senderHostId: "host-a" });
+      store.set("vm-b", "laptop", { after: "qitem-9", senderHostId: "host-a" });
+      expect(filePullCursorStore(path).get("vm-a", "laptop")).toEqual({ after: "qitem-1", senderHostId: "host-a" });
       expect(store.get("vm-a", "other-name")).toBeUndefined();
       store.set("vm-a", "laptop", undefined);
       expect(store.get("vm-a", "laptop")).toBeUndefined();
-      expect(store.get("vm-b", "laptop")).toBe("qitem-9");
+      expect(store.get("vm-b", "laptop")).toEqual({ after: "qitem-9", senderHostId: "host-a" });
       expect(readdirSync(join(dir, "home"))).toEqual(["queue-pull-cursors.json"]);
-      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({ version: 1, cursors: { "vm-b": { receiver: "laptop", after: "qitem-9" } } });
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({ version: 1, cursors: { "vm-b": { receiver: "laptop", after: "qitem-9", senderHostId: "host-a" } } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores a legacy cursor whose sender is unknown without discarding another entry", () => {
+    const { dir, path } = tempPath();
+    try {
+      const store = filePullCursorStore(path);
+      store.set("vm-a", "laptop", { after: "qitem-1", senderHostId: "host-a" });
+      writeFileSync(path, JSON.stringify({ version: 1, cursors: {
+        "vm-a": { receiver: "laptop", after: "qitem-1" },
+        "vm-b": { receiver: "laptop", after: "qitem-9", senderHostId: "host-b" },
+      } }));
+      expect(store.get("vm-a", "laptop")).toBeUndefined();
+      expect(store.get("vm-b", "laptop")).toEqual({ after: "qitem-9", senderHostId: "host-b" });
+      store.set("vm-a", "laptop", { after: "qitem-2", senderHostId: "host-a" });
+      expect(store.get("vm-a", "laptop")).toEqual({ after: "qitem-2", senderHostId: "host-a" });
+      expect(store.get("vm-b", "laptop")).toEqual({ after: "qitem-9", senderHostId: "host-b" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1279,11 +1431,11 @@ describe("filePullCursorStore", () => {
     const { dir, path } = tempPath();
     try {
       const store = filePullCursorStore(path);
-      store.set("vm-b", "laptop", "qitem-1"); // creates the folder
+      store.set("vm-b", "laptop", { after: "qitem-1", senderHostId: "host-a" }); // creates the folder
       writeFileSync(path, JSON.stringify({ version: 1, cursors: [] }));
       expect(() => store.get("vm-a", "laptop")).toThrow(/not a pull cursor file/);
-      store.set("vm-a", "laptop", "qitem-9");
-      expect(store.get("vm-a", "laptop")).toBe("qitem-9");
+      store.set("vm-a", "laptop", { after: "qitem-9", senderHostId: "host-a" });
+      expect(store.get("vm-a", "laptop")).toEqual({ after: "qitem-9", senderHostId: "host-a" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1293,7 +1445,7 @@ describe("filePullCursorStore", () => {
     const { dir, path } = tempPath();
     try {
       const store = filePullCursorStore(path);
-      store.set("vm-a", "laptop", "qitem-1");
+      store.set("vm-a", "laptop", { after: "qitem-1", senderHostId: "host-a" });
       writeFileSync(path, "{not json");
       expect(() => store.get("vm-a", "laptop")).toThrow();
       store.set("vm-a", "laptop", undefined);

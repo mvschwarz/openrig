@@ -178,7 +178,7 @@ describe("Topology's own reads wait for a busy daemon", () => {
     const client = new DaemonClient({ baseUrl: "http://x", fetchImpl: (async () => new Response("[]", { status: 200 })) as typeof fetch });
     const limitOf = async (read: () => Promise<unknown>) => { timeout.mockClear(); await read(); return timeout.mock.calls.map(([ms]) => ms); };
     expect(TOPOLOGY_READ_WAIT_MS).toBe(20_000);
-    for (const read of [() => client.health(), () => client.rigsSummary(), () => client.rigsSummary("ovh02"), () => client.hosts(),
+    for (const read of [() => client.health(), () => client.rigsSummary(), () => client.rigsSummary("mock-remote"), () => client.hosts(),
       () => client.rigNodes("01JRIG"), () => client.rigGraph("01JRIG"), () => client.ps()]) {
       expect(await limitOf(read)).toEqual([TOPOLOGY_READ_WAIT_MS]);
     }

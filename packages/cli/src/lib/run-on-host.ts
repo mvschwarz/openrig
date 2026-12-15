@@ -34,7 +34,7 @@ export interface RunOnHostOptions {
   /** The calling seat's origin (see `originFor`). */
   origin?: string;
   /** For a command that changes something there: the read that shows whether it ran, when the connection is lost. */
-  changes?: { check: string };
+  changes?: { check: string; note?: string };
   json?: boolean;
 }
 
@@ -72,7 +72,8 @@ export async function runOnSshHost(hostId: string, command: string, argv: readon
   }
   if (result.failedStep === "ssh-unreachable" && opts.changes) {
     const error = `the connection to host=${host.id} (${target}) failed or dropped, so whether rig ${command} ran there is unknown. `
-      + `Check before repeating it: ${opts.changes.check}`;
+      + `Check before repeating it:${opts.changes.note ? "\n" : " "}${opts.changes.check}`
+      + (opts.changes.note ? `\n${opts.changes.note}` : "");
     if (opts.json) {
       console.log(JSON.stringify({ ok: false, code: "remote-outcome-unknown", cross_host: { host: host.id, target }, failedStep: result.failedStep, error, check: opts.changes.check }));
     } else {

@@ -23,14 +23,11 @@ import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { queueTransitionsSchema } from "../src/db/migrations/025_queue_transitions.js";
 import { queueTargetRepoSchema } from "../src/db/migrations/039_queue_target_repo.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import {
-  QueueRepository,
-  QueueRepositoryError,
-  isQitemPrimaryKeyConflict,
-} from "../src/domain/queue-repository.js";
+import { QueueRepository, QueueRepositoryError, isQitemPrimaryKeyConflict } from "../src/domain/queue-repository.js";
 import { queueRoutes, crossHostProvenanceTags, CROSS_HOST_TAG } from "../src/routes/queue.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const REGISTRY: HostRegistry = {
   hosts: [
@@ -228,8 +225,7 @@ describe("MH-3 C1 — cross-host queue create (route)", () => {
   });
 
   it("a saved pending row on an older receiver gets no nudge and carries an early-start warning", async () => {
-    const receiverDb = createDb();
-    migrate(receiverDb, ALL_MIGRATIONS);
+    const receiverDb = createAllMigrationsTestDb();
     const receiverBus = new EventBus(receiverDb);
     const receiverRepo = new QueueRepository(receiverDb, receiverBus, { validateRig: () => true });
     receiverRepo.attachOutbox(new OutboxHandler(receiverDb));
@@ -460,7 +456,7 @@ describe("MH-3 C1 — cross-host queue create (route)", () => {
   // exactly the cross-host path this slice exists to make honest (replies would
   // route to the wrong host). The not-bare guard then protects it at the remote.
   it("a forwarded human create reaches the receiver with an origin-qualified queue reply hint", async () => {
-    const receiverDb = createDb(); migrate(receiverDb, ALL_MIGRATIONS);
+    const receiverDb = createAllMigrationsTestDb();
     const receiverBus = new EventBus(receiverDb);
     const receiverRepo = new QueueRepository(receiverDb, receiverBus, { validateRig: () => true });
     const sends: Array<{ session: string; text: string }> = [];

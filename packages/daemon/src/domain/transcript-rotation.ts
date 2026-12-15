@@ -207,8 +207,7 @@ const capturingSessions = new Set<string>();
 // advertise freshness over stale on-disk bytes. getIngestHealth reads THIS
 // (with an mtime fallback). Keyed by sessionName (globally unique: {pod}-{member}@{rig}).
 const lastCaptureAtBySession = new Map<string, number>();
-// When a skipped tick last found the pane unchanged since its last capture. It keeps ingest live between captures;
-// the capture time stays the last real capture.
+// When a successful capture or skipped tick last confirmed ingest health; the capture time stays tied to the pane read.
 const lastCheckedAtBySession = new Map<string, number>();
 
 // Per-start generation token. stop() and a replacing start() invalidate the
@@ -333,6 +332,8 @@ export function startTranscriptRotation(
       const startHint = hint;
       const startSize = window?.size;
       capturedHint = undefined;
+      // A delayed result or write must not make the capture appear newer than its pane read.
+      const captureWallStartedAt = Date.now();
       captureStartedAt = performance.now();
       stats.captures += 1;
       captureStillRunning = true;
@@ -397,7 +398,8 @@ export function startTranscriptRotation(
       if (prevContent !== null && prevContent === payload) {
         // The file already holds exactly these bytes (persisted + current), so
         // this IS a completed healthy tick — record liveness, skip the rewrite.
-        lastCaptureAtBySession.set(sessionName, Date.now());
+        lastCaptureAtBySession.set(sessionName, captureWallStartedAt);
+        lastCheckedAtBySession.set(sessionName, Date.now());
         capturedHint = startHint; capturedSize = startSize; capturedStartSec = Math.floor(tickStartedAt / 1000); lastFullCaptureAt = tickStartedAt;
         persistedStamp = fileStamp(outputPath);
         stats.idle = hint !== undefined && !activityChanged;
@@ -416,7 +418,8 @@ export function startTranscriptRotation(
       // A throw above jumps to the catch and never reaches here, so a failed
       // required write leaves liveness un-advanced and getIngestHealth reads the
       // (correctly stale) file mtime.
-      lastCaptureAtBySession.set(sessionName, Date.now());
+      lastCaptureAtBySession.set(sessionName, captureWallStartedAt);
+      lastCheckedAtBySession.set(sessionName, Date.now());
       capturedHint = startHint; capturedSize = startSize; capturedStartSec = Math.floor(tickStartedAt / 1000); lastFullCaptureAt = tickStartedAt;
       persistedStamp = fileStamp(outputPath);
       stats.idle = false;

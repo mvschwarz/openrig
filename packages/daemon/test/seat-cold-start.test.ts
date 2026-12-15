@@ -5,17 +5,11 @@
 // coalescing (including across a daemon restart), and the running-rig-only rule.
 import { describe, it, expect, vi } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
-import {
-  SeatColdStarter,
-  COLD_START_MIN_INTERVAL_MS,
-  classifyColdStartLaunch,
-  classifyColdStartStop,
-  type SeatColdStartDeps,
-} from "../src/domain/seat-cold-start.js";
+import { SeatColdStarter, COLD_START_MIN_INTERVAL_MS, classifyColdStartLaunch, classifyColdStartStop, type SeatColdStartDeps } from "../src/domain/seat-cold-start.js";
 import type { RigSpec } from "../src/domain/types.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function specWith(coldStart: { member?: boolean; pod?: boolean }): { rigSpec: RigSpec } {
   return {
@@ -72,8 +66,7 @@ interface Fixture {
 }
 
 function fixture(opts?: FixtureOptions): Fixture {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const status = opts?.status ?? "exited";
   db.exec(`INSERT INTO rigs(id,name) VALUES ('r1','fleet');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('n1','r1','dev.impl','pi');

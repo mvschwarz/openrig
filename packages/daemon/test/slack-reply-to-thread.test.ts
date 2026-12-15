@@ -11,8 +11,6 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { queueRoutes } from "../src/routes/queue.js";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, hasLiveHumanGate } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -25,6 +23,7 @@ import { ThreadSeatMap, parsePostedStamp } from "../src/domain/gateway/slack/thr
 import type { FetchImpl } from "../src/domain/gateway/slack/slack-api.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const human = "human-founder@external";
 const registry = { ok: true as const, entities: [{ entityId: "human-founder", class: "human" as const, displayName: "Founder", address: human, connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UFOUNDER" }], prefs: { deliveryClass: "A" as const } }] };
@@ -39,7 +38,7 @@ describe("update --reply-to an earlier item's thread (#96)", () => {
   const stops: Array<() => void> = [];
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "reply-to-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { loadHumanRegistry: () => registry });
   });

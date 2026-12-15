@@ -266,10 +266,9 @@ projected globally into `~/.claude/skills` and `~/.agents/skills`
 projects it into the same roots under the daemon version, so each upgrade refreshes it
 (`startup.ts:891–899`). A failed global projection is logged and does not stop startup.
 
-`ensureLatest()` performs local vendoring before `attemptAutoFetch()`. The latter
-requests a release asset with a bounded timeout and logs failures; even its successful
-response path does not extract/install the fetched archive at this pin. This does not
-establish whether an upstream release asset currently exists.
+Startup calls `ensureVendored()` for `openrig-core`; plugin setup makes no network request.
+(An earlier `ensureLatest()`/`attemptAutoFetch()` pair also awaited a release-asset request,
+logged its status and installed nothing from it; it was removed.)
 
 `packages/cli/src/commands/plugin.ts` implements `rig plugin
 list|show|used-by|validate`. Discovery, vendoring and a runtime's projected plugin tree

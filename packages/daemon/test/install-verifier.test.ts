@@ -3,8 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { PackageRepository } from "../src/domain/package-repository.js";
 import { InstallRepository } from "../src/domain/install-repository.js";
 import { InstallEngine, type EngineFsOps } from "../src/domain/install-engine.js";
@@ -12,7 +10,7 @@ import { InstallVerifier } from "../src/domain/install-verifier.js";
 import type { InstallPlanEntry } from "../src/domain/install-planner.js";
 import type { RefinedInstallPlan } from "../src/domain/conflict-detector.js";
 import type { PolicyResult } from "../src/domain/install-policy.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function realFs(): EngineFsOps {
@@ -50,8 +48,7 @@ describe("InstallVerifier", () => {
   let pkgRoot: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     pkgRepo = new PackageRepository(db);
     installRepo = new InstallRepository(db);
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-verify-"));

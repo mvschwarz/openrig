@@ -1,12 +1,17 @@
+import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
+import { listNamedSessionPanes } from "./session-pane-lookup.js";
+import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
 import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
-import { operationalLaunchArgs } from "./kernel-authority.js";
+import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
-import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
+import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs } from "../domain/claude-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
 import fs from "node:fs";
+import { parseDocument } from "yaml";
+import { projectedSubagentFile, unusedResourceName } from "../domain/profile-resolver.js";
 import type { SeatIdentityVerdict } from "../domain/types.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { TmuxAdapter } from "./tmux.js";
@@ -19,23 +24,27 @@ import type {
 } from "../domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
-import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner } from "../domain/native-resume-probe.js";
+import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeForkRejection, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner, outputAfterStagedLaunch } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
-import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, nativeProcessEvidence, mergeNativeProcessEvidence, type NativeProcessEvidence, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { isPerSeatRoleGuidance, perSeatRoleSkipWarning, DEFAULT_CLAUDE_MANAGED_BLOCK_FILE } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
 import { shellQuote, shellWord } from "./shell-quote.js";
+import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
+import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
 import { type ClaudeJsonFragmentType } from "../domain/types.js";
 import { insideMissingFolder, isFilesystemRoot } from "../domain/cwd-resolution.js";
 import { claudeStrictTrustRoot } from "../domain/claude-git-trust-root.js";
 import { observeClaudePermission } from "../domain/permission-drift.js";
 import { claudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
-import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
+import { automaticPermissionFallbackWarning, NativePermissionSupportUnavailable, unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
 import { fileStartsWithShebang, type ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
+import { seatStartExecutable, type ClaudeLaunchRecord } from "../domain/claude-launch-record.js";
 import type { OwnedSettingSelection } from "../domain/claude-restart-compose.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
@@ -43,6 +52,8 @@ import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeat
 
 export interface ClaudeAdapterFsOps {
   readFile(path: string): string;
+  /** Verbatim resource bytes. Text-only test/launch filesystems cannot project resource payloads. */
+  readBytes?(path: string): Buffer;
   writeFile(path: string, content: string): void;
   /** Compare the observed target before replacing its bytes on the managed refresh path. */
   replaceFragment?(path: string, content: string, previous: string | null, cwd: string): void;
@@ -137,6 +148,15 @@ function claudeWrappedLookupReason(line: string): string {
 
 export type SharedLegacyCollectorCheck = (cwd: string, path: string, nodeId?: string, projectLaunch?: { paneSession?: string }) => boolean;
 
+type ClaudeLaunch = { binding: NodeBinding; token: string; inPlace?: boolean; committedFork?: boolean; shellInvocation?: string;
+  executable?: string; selectedScript?: string; scriptLaunch?: boolean; evidence?: NativeProcessEvidence; process?: ClaudeLaunchedProcess };
+
+function launchMatchesBinding(launch: ClaudeLaunch, binding: NodeBinding): boolean {
+  return launch.binding.id === binding.id && launch.binding.tmuxPane === binding.tmuxPane
+    && launch.binding.tmuxSession === binding.tmuxSession
+    && launch.binding.launchGeneration === binding.launchGeneration;
+}
+
 /**
  * Claude Code runtime adapter. Projects resources to .claude/ targets
  * and delivers startup files via guidance merge, skill install, or tmux send-text.
@@ -149,8 +169,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private sessionIdFactory: () => string;
   private sleep: (ms: number) => Promise<void>;
   private stateDir: string | null;
+  private seatStartPath: ((nodeId: string) => ClaudeLaunchRecord | null) | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
   private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
+  private remoteControlLaunch: ((nodeId: string) => boolean | null) | null;
   private launchTelemetry?: ClaudeLaunchTelemetry;
   private collectorAssetPath: string | null;
   private isSharedLegacyCollector: SharedLegacyCollectorCheck;
@@ -158,8 +180,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private autoDriveProviderPrompts: boolean;
   private listProcesses?: NativeProcessLister;
   private readinessTimeoutMs?: number;
-  private autoLaunches = new Map<string, { binding: NodeBinding; token: string; inPlace?: boolean; shellInvocation?: string;
-    executable?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess }>();
+  private autoLaunches = new Map<string, ClaudeLaunch>();
+  private stagedForkLaunches = new Map<string, ClaudeLaunch>();
   readonly claudeManagedLaunch?: ClaudeManagedLaunch;
   private activityRelayPath: string | null;
   private claudeHooksManifestPath: string | null;
@@ -177,11 +199,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     sessionIdFactory?: () => string;
     sleep?: (ms: number) => Promise<void>;
     stateDir?: string;
+    /** The seat's most recent Claude launch record, so a launch that names no executable starts through the same path. */
+    seatStartPath?: (nodeId: string) => ClaudeLaunchRecord | null;
     /** The compaction settings the restore reads from, so the launch grants those files too. */
     restoreReadPolicy?: () => RestoreReadPolicy | null;
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
      *  launch; absent, no launch adds it. */
     hookBridgeLaunch?: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>;
+    /** #3871: the seat's Remote Control choice, read at each launch; null when the spec doesn't set it. */
+    remoteControlLaunch?: (nodeId: string) => boolean | null;
     launchTelemetry?: ClaudeLaunchTelemetry;
     collectorAssetPath?: string;
     /** Whether another Claude seat's cwd still reaches this legacy file; startup supplies the seat inventory. */
@@ -212,12 +238,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.sessionIdFactory = deps.sessionIdFactory ?? randomUUID;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.stateDir = deps.stateDir ?? null;
+    this.seatStartPath = deps.seatStartPath ?? null;
     this.restoreReadPolicy = deps.restoreReadPolicy ?? null;
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
+    this.remoteControlLaunch = deps.remoteControlLaunch ?? null;
     this.launchTelemetry = deps.launchTelemetry;
     this.collectorAssetPath = deps.collectorAssetPath ?? null;
     this.isSharedLegacyCollector = deps.isSharedLegacyCollector ?? (() => false);
-    this.nodeExecutable = deps.nodeExecutable ?? process.execPath;
+    this.nodeExecutable = deps.nodeExecutable ?? durableNodeExecutable();
     this.autoDriveProviderPrompts = deps.autoDriveProviderPrompts ?? false;
     this.listProcesses = deps.listProcesses;
     this.readinessTimeoutMs = deps.readinessTimeoutMs;
@@ -233,8 +261,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const results: InstalledResource[] = [];
     const skillsDir = binding.seatSkillsRoot ?? nodePath.join(binding.cwd, ".claude", "skills");
     if (this.fs.exists(skillsDir) && this.fs.listFiles) {
-      for (const file of this.fs.listFiles(skillsDir)) {
-        results.push({ effectiveId: file, category: "skill", installedPath: nodePath.join(skillsDir, file) });
+      for (const file of new Set(this.fs.listFiles(skillsDir).map(file => file.split(/[\\/]/)[0]!))) {
+        results.push({ effectiveId: resourceIdFromDirectoryName(file), category: "skill", installedPath: nodePath.join(skillsDir, file) });
       }
     }
     return results;
@@ -245,6 +273,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const warnings: string[] = [];
     const skipped: string[] = [];
     const failed: Array<{ effectiveId: string; error: string }> = [];
+    const subagentContents = this.distinctSubagentNames(plan.entries, warnings);
     for (const entry of plan.entries) {
       try {
         if (entry.classification === "no_op") {
@@ -255,7 +284,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           skipped.push(entry.effectiveId);
           continue;
         }
-        const didProject = this.projectEntry(entry, binding, warnings, plan.skipUnavailableClaudeFragmentSources);
+        const didProject = this.projectEntry(entry, binding, warnings, plan.skipUnavailableClaudeFragmentSources, subagentContents.get(entry));
         if (didProject) {
           projected.push(entry.effectiveId);
         } else {
@@ -454,9 +483,28 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
   async launchHarness(
     binding: NodeBinding,
-    opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean },
+    opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; inPlace?: boolean; beforeNativeDispatch?: () => boolean; observeClaudeReopen?: boolean },
   ): Promise<HarnessLaunchResult> {
     binding = { ...binding };
+    // #4488: a launch that names no executable starts through the seat's own recorded start path, so a move back, a
+    // permission-mode change or a fresh relaunch runs the same Claude, through the same wrapper, as the seat's last launch.
+    // With no usable record a seat keeps its route's lookup: a managed launch on OpenRig's PATH, a classic one in the pane's
+    // shell. A recorded shell alias or function only that shell can run: a classic launch looks it up there again.
+    let startPathWarning: string | undefined;
+    if (!binding.claudeExecutable) {
+      let recorded: ClaudeLaunchRecord | null = null;
+      try { recorded = this.seatStartPath?.(binding.nodeId) ?? null; } catch { recorded = null; }
+      // The launcher is resolved now, at this launch, as the kept pane's and the managed launch's are: an update the
+      // installation made since (its launcher repointed) is the Claude that starts, and the record names both.
+      const selected = seatStartExecutable(recorded);
+      if (selected) {
+        binding.claudeExecutable = selected.executable;
+        if (selected.script) binding.claudeScript = selected.script;
+        binding.claudeLauncher = { path: selected.launcher, how: "the seat's recorded start path, reused", reconstructed: false };
+      } else if ((recorded?.paneShell === "alias" || recorded?.paneShell === "function") && binding.permissionMode !== undefined) {
+        startPathWarning = `This seat's \`claude\` is a shell ${recorded.paneShell} in its pane, which a launch with a permission mode can't run; it started the \`claude\` on OpenRig's PATH instead.`;
+      }
+    }
     if (binding.accountHome !== undefined && (!this.claudeManagedLaunch || !this.seatLaunchEnvironment)) {
       return { ok: false, error: "Isolated account-home launch support is unavailable; no agent started." };
     }
@@ -465,7 +513,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       try { this.claudeManagedLaunch!.assertAccountHome(binding.nodeId, accountHome, binding.accountHome ? binding.accountToken ?? null : undefined); }
       catch (error) { return { ok: false, error: (error as Error).message }; }
     }
-    this.autoLaunches.delete(binding.nodeId);
+    const launches = this.launchRecords(binding);
+    launches.delete(binding.nodeId);
     opts = { ...opts, ...(opts.forkSource ? { forkSource: { ...opts.forkSource } } : {}) };
     if (!binding.tmuxSession) {
       return { ok: false, error: "No tmux session bound — cannot launch Claude Code harness" };
@@ -478,19 +527,27 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // OPR.0.4.8.2: the acceptEdits floor by default; YOLO (opt-in) swaps in the full-bypass flag.
     // The SAME decision (claudePostureFlag) is used on the restore path (claude-resume.ts).
     // OPR.0.4.8.3 Seam B: a per-seat resolved policy posture (binding.launchPosture) overrides env.
+    const defaultWarnings: string[] = [];
     let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
     if (binding.permissionMode !== undefined) {
       try {
         if (!this.claudeManagedLaunch) await unresolvedClaudePermissionModes();
         managed = await this.claudeManagedLaunch!.prepare({ nodeId: binding.nodeId, cwd: binding.cwd,
           ...(binding.claudeExecutable ? { executable: binding.claudeExecutable } : {}),
+          ...(binding.claudeScript ? { script: binding.claudeScript } : {}),
           ...(binding.claudeLaunch?.configDir !== undefined ? { continuationConfigDir: binding.claudeLaunch.configDir } : {}),
           ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}),
           session: binding.tmuxSession, pane: binding.tmuxPane, generation: binding.launchGeneration,
           ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome, accountToken: binding.accountHome === null ? binding.accountToken : binding.accountToken ?? null } : {}),
+          ...(opts.forkSource && binding.claudeForkFrom ? { claudeForkFrom: binding.claudeForkFrom } : {}),
           ...(binding.runtimeSwitchFrom ? { runtimeSwitch: { fromRuntime: binding.runtimeSwitchFrom.runtime, session: binding.runtimeSwitchFrom.session,
             pane: binding.runtimeSwitchFrom.pane, generation: binding.runtimeSwitchFrom.generation } } : {}) }, binding.permissionMode);
-      } catch (error) { return { ok: false, error: (error as Error).message }; }
+      } catch (error) {
+        const warning = automaticPermissionFallbackWarning(error, binding.permissionMode, binding.automaticPermissionFallback);
+        if (!warning) return { ok: false, error: (error as Error).message };
+        Object.assign(binding, binding.automaticPermissionFallback, { permissionMode: undefined });
+        defaultWarnings.push(warning);
+      }
     }
     // #2341 / #2985: the frozen executable the launch runs, so a later proof of it (the handover recovery) proves it as
     // readiness does; a fork launch included. A classic launch runs the seat's configured executable when it has one
@@ -499,20 +556,32 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // wrapper never makes readiness worse than recording nothing did.
     const recordedExecutable = managed?.executable ?? binding.claudeExecutable ?? undefined;
     const recordedIsScript = managed ? managed.executableIsScript === true : !!recordedExecutable && fileStartsWithShebang(recordedExecutable);
+    // A Node-run Claude (Windows npm): the script Node runs. Every record of this launch carries it, so a later proof
+    // looks for Node running that script, and the launch's record names Claude's file rather than Node.
+    const recordedScript = managed?.selectedScript ?? binding.claudeScript ?? undefined;
     // #3766: the installation's launcher, for the launch's record: the `claude` the managed launch found on its PATH, or a
     // kept pane's launcher carried forward. A kept pane's executable alone is a resolved file, never a launcher.
     const launcher = binding.claudeLauncher
       ? { launcher: binding.claudeLauncher.path, launcherHow: binding.claudeLauncher.how, ...(binding.claudeLauncher.reconstructed ? { launcherReconstructed: true } : {}) }
       : managed?.launcher ? { launcher: managed.launcher } : {};
     const launchedExecutable = recordedExecutable
-      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript, ...launcher } } : {};
+      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript, ...(recordedScript ? { script: recordedScript } : {}), ...launcher } } : {};
     let wrapperPrefix = "";
     if (!managed && binding.claudeExecutable && binding.launchWrapper?.length) {
       if (!this.seatLaunchEnvironment) return { ok: false, error: "launch_wrapper support unavailable; no agent started." };
       try { wrapperPrefix = this.seatLaunchEnvironment.resolveLaunchWrapper(binding.launchWrapper).map(shellQuote).join(" ") + " "; }
       catch { return { ok: false, error: "launch_wrapper unavailable; no agent started." }; }
     }
-    const claudeCommand = binding.claudeExecutable ? `exec ${wrapperPrefix}${shellQuote(binding.claudeExecutable)}` : "claude";
+    // #4488: a classic launch that types `claude` has its pane shell write what that lookup found, so the launch's
+    // record names the start path the shell used (a wrapper or shim it found first included), not `claude` on Claude's PATH.
+    let classicLookupFile: string | undefined;
+    if (!managed && !binding.claudeExecutable && this.stateDir) {
+      classicLookupFile = nodePath.join(this.stateDir, "run", "claude-lookup", `${binding.nodeId}-${binding.launchGeneration ?? randomUUID()}`);
+      try { fs.mkdirSync(nodePath.dirname(classicLookupFile), { recursive: true }); fs.rmSync(classicLookupFile, { force: true }); }
+      catch { classicLookupFile = undefined; }
+    }
+    const lookupResult = classicLookupFile ? { classicLookupFile } : {};
+    const claudeCommand = binding.claudeExecutable ? `exec ${wrapperPrefix}${shellQuote(binding.claudeExecutable)}${binding.claudeScript ? ` ${shellQuote(binding.claudeScript)}` : ""}` : "claude";
     // A seat's own subscription token: the managed launch carries it; the classic launch gets its step in the staged
     // subshell. Subscription-token fallback is reported; an unusable API key refuses the launch.
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
@@ -522,7 +591,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           binding.accountHome !== undefined ? { accountHome: binding.accountHome, ref: binding.accountHome === null ? binding.accountToken : binding.accountToken ?? null, required: !!binding.accountHome } : {}) ?? null;
       } catch (error) { return { ok: false, error: (error as Error).message }; }
     }
-    const tokenWarnings: string[] = [...(managed?.warnings ?? seatToken?.warnings ?? [])];
+    // The start-path warning is the managed launch's: when an automatic default falls back to a classic launch, the pane's
+    // shell runs its own alias or function after all.
+    const tokenWarnings: string[] = [...defaultWarnings, ...(managed?.warnings ?? seatToken?.warnings ?? []), ...(startPathWarning && managed ? [startPathWarning] : [])];
     if (seatToken) tokenWarnings.push(...(await this.claudeManagedLaunch?.tokenPrecedenceWarnings?.(binding.nodeId, seatToken.ref) ?? []));
     const session = binding.tmuxSession;
     const assertSelected = opts.beforeNativeDispatch ? () => {
@@ -537,12 +608,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false as const, code: "selection_changed", message: "Selected history changed before Claude input" };
         return assertSelected ? this.tmux.sendText(session, cmd, assertSelected) : this.tmux.sendText(session, cmd);
       }
+      const omitted: { reason?: string } = {};
       const staged = await this.seatLaunchEnvironment.command(session, cmd, { nodeId: binding.nodeId, generation: binding.launchGeneration,
         runtime: this.runtime, ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome } : {}),
-        ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), ...(binding.claudeExecutable && binding.launchWrapper?.length ? { claudeShellLookup: false as const } : {}), ...(seatToken ? { claudeTokenStep: seatToken.step } : {}) });
+        ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), ...(binding.claudeExecutable && binding.launchWrapper?.length ? { claudeShellLookup: false as const } : {}),
+        ...(classicLookupFile ? { claudeLookupFile: classicLookupFile } : {}),
+        ...(seatToken ? { claudeTokenStep: seatToken.step, onClaudeTokenOmitted: (reason: string) => { omitted.reason = reason; } } : {}) });
       if (seatToken && !staged.includes(seatToken.step)) {
         if (seatToken.ref.kind === "api-key") return { ok: false as const, code: "api_key_unavailable", message: "This pane cannot apply the selected API key; no Claude process started." };
-        tokenWarnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, "the seat's pane shell can't run the token step") ?? claudeSeatTokenFallbackNotice(seatToken.ref, "the seat's pane shell can't run the token step"));
+        const why = omitted.reason ?? "the seat's pane shell can't run the token step";
+        tokenWarnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, why) ?? claudeSeatTokenFallbackNotice(seatToken.ref, why));
       }
       if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false as const, code: "selection_changed", message: "Selected history changed before Claude input" };
       // The token step is POSIX shell: a fish pane runs the launch with /bin/sh rather than sourcing it.
@@ -555,25 +630,37 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const posture = claudePostureFlag(process.env, binding.launchPosture, binding.permissionMode);
     const autoMode = claudeAutoModeForLaunch(binding.claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
+    let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
     const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode) =>
-      ({ ...observeClaudePermission(posture), claudeAutoMode });
-    const appliedLaunch = appliedWith(autoMode.block ?? null);
-    const hookBridge = (await this.hookBridgeLaunch?.(binding.nodeId, binding.claudeExecutable ?? undefined)) === true;
+      ({ ...observeClaudePermission(posture), claudeAutoMode, ...(statusLineDecision ? { statusLineDecision } : {}) });
+    // The bridge's version gate reads the Claude this launch runs: the managed launch's selection, and a Node-run script
+    // rather than its Node.
+    const runs = managed ? managed.selectedScript ?? managed.executable : binding.claudeScript ?? binding.claudeExecutable;
+    const hookBridge = (await this.hookBridgeLaunch?.(binding.nodeId, runs ?? undefined)) === true;
+    const restorePolicy = this.restoreReadPolicy?.() ?? {};
+    const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
     const settingsSeat = { openrigHome: this.stateDir, session: opts.name };
     const transportSettings = async (args: string[]) => transportClaudeSettings(await this.launchTelemetry?.({
-      args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name, paneSession: binding.tmuxSession!,
+      args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name,
+      paneSession: binding.tmuxSession!, onStatusLineDecision: decision => { statusLineDecision = decision; },
       configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
       executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
     }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
     const restoreContext = (nativeSessionId: string) => ({
-      openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...(this.restoreReadPolicy?.() ?? {}),
+      openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...restorePolicy, userHome,
     });
-    const permissionArgs = (nativeSessionId: string) => withManagedRestoreReads(operationalLaunchArgs(this.runtime, { ...binding, hookBridge }),
-      restoreContext(nativeSessionId));
+    const remoteControl = this.remoteControlLaunch?.(binding.nodeId) ?? null;
+    // A runtime switch's successor also gets its own switch steps (binding.runtimeSwitchAllow), whatever its permission mode.
+    // On the team default, the team's roster file too (teamRosterEditRules), the one write its first move makes outside the project.
+    const rosterRules = teamRosterEditRules(binding, restorePolicy.workspaceRoot);
+    const permissionArgs = (nativeSessionId: string) => withAllowRules(withManagedRestoreReads(operationalLaunchArgs(this.runtime, { ...binding, hookBridge, remoteControl }),
+      restoreContext(nativeSessionId)), [...(binding.runtimeSwitchAllow ?? []), ...rosterRules]);
     const permissionArg = (args: string[]) => posture + args.map(arg => ` ${shellQuote(arg)}`).join("");
     // OPR.0.5.3.1: classic-renderer env prefix (default on) → native scrollback for every
     // managed launch path (fresh/resume/fork). "" when overridden off → byte-identical command.
     const rendererPrefix = claudeClassicRendererEnvPrefix(process.env);
+    // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands; a managed command decides it itself.
+    const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, binding.tmuxSession) ?? {};
 
     // 51-07: a per-agent model declared in the spec (member.model ?? profile ?? defaults, resolved
     // onto binding.model at instantiate) is emitted as `--model <x>` on the launch command. Absent →
@@ -618,10 +705,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // The non-managed command text is parsed by the pane shell, so the
         // parent id needs the same quoting as --model/--effort above (and as
         // the codex fork path) — a hostile id must not leave --resume.
-        : `${commandEnvPrefix(packetEnv)}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(parentId)} --fork-session --session-id ${forkSessionId} --name ${shellWord(opts.name)}`;
+        : `${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(parentId)} --fork-session --session-id ${forkSessionId} --name ${shellWord(opts.name)}`;
       let shellInvocation = cmd;
       const onInvocation = (invocation: string) => { shellInvocation = invocation; };
-      const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, managed.assertCurrent, { onInvocation })
+      const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput, { onInvocation })
         : await sendClassic(cmd, onInvocation);
       if (!textResult.ok) {
         return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
@@ -634,25 +721,29 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // pane's foreground process. Without the record, a Claude that runs as a child of a shell (a launch the pane's shell
       // sources in a subshell, or a claude alias or function) reads as a shell that isn't idle, and readiness waited until
       // it timed out while the fork ran.
-      this.autoLaunches.set(binding.nodeId, {
+      launches.set(binding.nodeId, {
         binding, token: forkSessionId, inPlace: opts.inPlace === true, shellInvocation,
-        executable: recordedExecutable, scriptLaunch: recordedIsScript,
+        executable: recordedExecutable, scriptLaunch: recordedIsScript, selectedScript: recordedScript,
       });
       // As with a fresh launch, nothing is read back from Claude's session files: a same-name
       // file can belong to an earlier occupant or another seat sharing the config directory.
-      return { ok: true, resumeToken: forkSessionId, resumeType: "claude_id", appliedLaunch, ...launchedExecutable, ...launchNotes() };
+      return { ok: true, resumeToken: forkSessionId, resumeType: "claude_id", appliedLaunch: appliedWith(autoMode.block ?? null), ...launchedExecutable, ...lookupResult, ...launchNotes() };
     }
 
     const generatedSessionId = opts.resumeToken ? null : this.sessionIdFactory();
     let launchArgs = permissionArgs(opts.resumeToken ?? generatedSessionId!);
     // A seat that records Claude rules sends its composed rule lists and permission hook, not the running process's.
     const continuation = opts.resumeToken ? binding.claudeLaunch : undefined;
+    const replacedRosterRules = replacedTeamRosterEditRules(restorePolicy.workspaceRoot);
     const seatPolicy = binding.claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
       ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
-      continuation?.args ? managedRestoreReadRules(restoreContext(opts.resumeToken!)) : []);
+      continuation?.args ? [...managedRestoreReadRules(restoreContext(opts.resumeToken!)), ...rosterRules] : [],
+      replacedRosterRules);
     const sentNative = !!managed || !!(opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
+    tokenWarnings.push(...continuationChoiceNotes(binding.claudeLaunch, posture, model,
+      sentNative && continuation?.args ? { rules: replacedRosterRules, sentArgs: nativeArgs, seat: settingsSeat } : undefined));
     // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
     const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
       { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! });
@@ -660,14 +751,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = permissionArg(launchArgs);
     const cmd = managed ? managed.command(nativeArgs, { ...(opts.resumeToken ? claudeResumeLaunchEnv(opts.resumeToken) : {}), ...packetEnv }) : opts.resumeToken
-      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(opts.resumeToken)} --name ${shellWord(opts.name)}`
-      : `${commandEnvPrefix(packetEnv)}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --session-id ${generatedSessionId} --name ${shellWord(opts.name)}`;
+      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(opts.resumeToken)} --name ${shellWord(opts.name)}`
+      : `${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --session-id ${generatedSessionId} --name ${shellWord(opts.name)}`;
 
     const configPrefix = binding.claudeLaunch?.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(binding.claudeLaunch.configDir)} ` : "";
     const classicCommand = configPrefix + (opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable
-      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(binding.claudeExecutable)} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
+      ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}exec ${wrapperPrefix}${shellQuote(binding.claudeExecutable)}${binding.claudeScript ? ` ${shellQuote(binding.claudeScript)}` : ""} ${nativeArgs.map(shellQuote).join(" ")}` : cmd);
     if (!managed && binding.claudeLaunch?.configDir !== undefined && !configPrefix) tokenWarnings.push("This classic launch cannot privately apply the captured config selector; ordinary pane selection is used.");
-    tokenWarnings.push(...continuationChoiceNotes(binding.claudeLaunch, posture, model));
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = sentNative ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
@@ -686,27 +776,30 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return { ok: false, error: `Failed to send Enter: ${enterResult.message}` };
     }
 
-    const launch = { binding, token: opts.resumeToken ?? generatedSessionId!,
+    const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
       inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
-      scriptLaunch: recordedIsScript } as
-      { binding: NodeBinding; token: string; inPlace?: boolean; executable?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess };
-    this.autoLaunches.set(binding.nodeId, launch);
+      scriptLaunch: recordedIsScript, selectedScript: recordedScript };
+    launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
       // A launch sent through sendShellCommand (managed, or classic with the seat's launch environment) went as a staged
       // script, run by the line it typed; that line marks this launch in the pane. One typed inline has none.
       const launchLine = managed || this.seatLaunchEnvironment ? this.tmux.stagedLaunchTypedLine?.(binding.tmuxSession) : undefined;
-      const verification = await this.verifyResumeLaunch(binding, launchLine);
+      const verification = await this.verifyResumeLaunch(binding, launchLine, opts.observeClaudeReopen
+        ? { fork: { nativeId: opts.resumeToken, typedLine: managed || this.seatLaunchEnvironment ? launchLine : classicCommand } } : undefined);
       // The process readiness pinned first, if it observed one: the caller records it, not a later read.
       const launchedProcess = launch.process ? { launchedProcess: { ...launch.process } } : {};
       // A launch kept for attention still runs: its notes (such as rules not applied) go with that result too.
-      if (!verification.ok) return { ...verification, ...launchedProcess, ...(verification.recovery === "attention_required" ? launchNotes() : {}) };
+      if (!verification.ok) return { ...verification, ...launchedProcess,
+        ...(verification.recovery === "attention_required" ? { ...launchNotes(), appliedLaunch: launchApplied } : {}) };
       if (verification.warnings) tokenWarnings.push(...verification.warnings);
-      return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedProcess, ...launchedExecutable, ...launchNotes() };
+      return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied,
+        ...(verification.claudeReopenReady ? { claudeReopenReady: true } : {}),
+        ...launchedProcess, ...launchedExecutable, ...lookupResult, ...launchNotes() };
     }
 
     // Fresh launches already have an explicit --session-id. A same-name file
     // can belong to another seat sharing the Claude config directory.
-    return { ok: true, resumeToken: generatedSessionId!, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedExecutable, ...launchNotes() };
+    return { ok: true, resumeToken: generatedSessionId!, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedExecutable, ...lookupResult, ...launchNotes() };
   }
 
   /** #3766: whether a launch of this seat by `executable` adds the hook bridge now (the seat's opt-in and that Claude's
@@ -725,31 +818,63 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  launch of this seat. No saved choice is laid over the arguments. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }> {
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
+    const session = binding.tmuxSession;
     const warnings: string[] = [];
-    const settingsSeat = { openrigHome: this.stateDir, session: binding.tmuxSession };
+    let statusLineDecision: import("../domain/types.js").StatusLineDecision | null | undefined = this.launchTelemetry && binding.cwd ? null : undefined;
+    const decisionResult = () => statusLineDecision === undefined ? {} : { statusLineDecision };
+    const settingsSeat = { openrigHome: this.stateDir, session: session };
+    let fellBack = false;
+    let appliedLaunch: import("../domain/permission-drift.js").AppliedLaunchObservation | undefined;
+    const launchResult = () => ({ ...decisionResult(), ...(appliedLaunch ? { appliedLaunch } : {}) });
+    let managed: Awaited<ReturnType<ClaudeManagedLaunch["prepare"]>> | undefined;
+    if (binding.permissionMode !== undefined) {
+      try {
+        if (!this.claudeManagedLaunch) throw new NativePermissionSupportUnavailable("The managed Claude launch is unavailable in this daemon; nothing was built.", "managed launch wiring is unavailable");
+        managed = await this.claudeManagedLaunch!.prepare({ nodeId: binding.nodeId, cwd: binding.cwd, executable: opts.executable,
+          ...(opts.configDir !== undefined ? { continuationConfigDir: opts.configDir } : {}),
+          ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}),
+          session: session, pane: binding.tmuxPane, generation: binding.launchGeneration }, binding.permissionMode);
+      } catch (error) {
+        const warning = automaticPermissionFallbackWarning(error, binding.permissionMode, binding.automaticPermissionFallback);
+        if (!warning) return { ok: false, error: (error as Error).message };
+        binding = { ...binding, ...binding.automaticPermissionFallback, permissionMode: undefined };
+        warnings.push(warning);
+        fellBack = true;
+        const restorePolicy = this.restoreReadPolicy?.() ?? {};
+        const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
+        const restoreContext = { openrigHome: this.stateDir, session, cwd: binding.cwd, nativeSessionId: opts.resumeToken, ...restorePolicy, userHome };
+        const policy = composedSeatPermissionPolicy(withManagedRestoreReads(operationalLaunchArgs(this.runtime, binding), restoreContext));
+        const args = resumedClaudeArguments({ args: [...opts.args], warnings: [] }, [], opts.resumeToken, undefined,
+          claudePostureFlag(process.env, binding.launchPosture), undefined, settingsSeat, policy,
+          [...managedRestoreReadRules(restoreContext), ...teamRosterEditRules(binding, restorePolicy.workspaceRoot)]);
+        opts = { ...opts, args: args.slice(0, -2) };
+      }
+    }
     let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
     const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
+    // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic command below; a managed command decides it itself.
+    const surveyEnv = managed ? {} : await this.claudeManagedLaunch?.feedbackSurveyDefault?.(binding.nodeId, session) ?? {};
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
     // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
     // shared settings aren't cleaned here: the running Claude may still read them, and the stop can still be refused.
     if (this.launchTelemetry && binding.cwd) {
-      composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: binding.tmuxSession,
-        paneSession: binding.tmuxSession, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
-        warnings, keepProjectSettings: true });
+      composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: session,
+        paneSession: session, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
+        warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
     }
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
-    if (binding.permissionMode !== undefined) {
-      if (!this.claudeManagedLaunch) return { ok: false, error: "The managed Claude launch is unavailable in this daemon; nothing was built." };
+    if (fellBack) {
+      const autoMode = sentClaudeAutoMode(nativeArgs, settingsSeat);
+      appliedLaunch = { ...observeClaudePermission(claudePostureFlag(process.env, binding.launchPosture)),
+        claudeAutoMode: autoMode === undefined ? { unknown: "settings_file" } : autoMode };
+    }
+    if (managed) {
+      warnings.push(...managed.warnings);
       try {
-        const managed = await this.claudeManagedLaunch.prepare({ nodeId: binding.nodeId, cwd: binding.cwd, executable: opts.executable,
-          ...(opts.configDir !== undefined ? { continuationConfigDir: opts.configDir } : {}),
-          ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}),
-          session: binding.tmuxSession, pane: binding.tmuxPane, generation: binding.launchGeneration }, binding.permissionMode);
-        warnings.push(...managed.warnings);
         const command = managed.command(nativeArgs, { ...claudeResumeLaunchEnv(opts.resumeToken), ...packetEnv });
-        return { ok: true, command, core: command, posix: false, warnings };
+        return { ok: true, command, core: command, posix: false, warnings, ...launchResult() };
       } catch (error) { return { ok: false, error: (error as Error).message }; }
     }
     let wrapperPrefix = "";
@@ -760,21 +885,28 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
     const configPrefix = opts.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(opts.configDir)} ` : "";
     if (opts.configDir != null && !configPrefix) warnings.push("This launch cannot privately apply the running Claude's config selector; ordinary pane selection is used.");
-    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
-    if (!this.seatLaunchEnvironment) return { ok: true, command: core, core, posix: false, warnings };
+    // Guard the complete envelope: assignments must reach exec, not cd, and a missing cwd must stop its setup steps too.
+    // The guard exits only the staged subshell, including when the pane itself is fish.
+    const guardedCwd = fellBack && !!binding.cwd && process.platform !== "win32";
+    const inWorkingDirectory = (command: string) => guardedCwd ? `cd ${shellQuote(binding.cwd)} || exit\n${command}` : command;
+    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix({ ...surveyEnv, ...packetEnv })}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
+    if (!this.seatLaunchEnvironment) return { ok: true, command: inWorkingDirectory(core), core: inWorkingDirectory(core), posix: guardedCwd, warnings, ...launchResult() };
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     try { seatToken = this.claudeManagedLaunch?.seatTokenLaunch?.(binding.nodeId) ?? null; }
     catch (error) { return { ok: false, error: (error as Error).message }; }
     if (seatToken) warnings.push(...seatToken.warnings);
     try {
-      const command = await this.seatLaunchEnvironment.command(binding.tmuxSession, core, { nodeId: binding.nodeId, generation: binding.launchGeneration,
+      const omitted: { reason?: string } = {};
+      const command = await this.seatLaunchEnvironment.command(session, core, { nodeId: binding.nodeId, generation: binding.launchGeneration,
         runtime: this.runtime, ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), claudeShellLookup: false,
-        ...(seatToken ? { claudeTokenStep: seatToken.step } : {}), ...(opts.launchShell !== undefined ? { launchShell: opts.launchShell } : {}) });
+        ...(seatToken ? { claudeTokenStep: seatToken.step, onClaudeTokenOmitted: (reason: string) => { omitted.reason = reason; } } : {}),
+        ...(opts.launchShell !== undefined ? { launchShell: opts.launchShell } : {}) });
       if (seatToken && !command.includes(seatToken.step)) {
         if (seatToken.ref.kind === "api-key") return { ok: false, error: "This pane cannot apply the seat's selected API key; nothing was built." };
-        warnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, "the seat's pane shell can't run the token step") ?? claudeSeatTokenFallbackNotice(seatToken.ref, "the seat's pane shell can't run the token step"));
+        const why = omitted.reason ?? "the seat's pane shell can't run the token step";
+        warnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, why) ?? claudeSeatTokenFallbackNotice(seatToken.ref, why));
       }
-      return { ok: true, command, core, posix: !!seatToken && command.includes(seatToken.step), warnings };
+      return { ok: true, command: inWorkingDirectory(command), core: inWorkingDirectory(core), posix: guardedCwd || (!!seatToken && command.includes(seatToken.step)), warnings, ...launchResult() };
     } catch (error) { return { ok: false, error: `The seat's launch environment couldn't be built: ${(error as Error).message}` }; }
   }
 
@@ -807,8 +939,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return { ready: false, reason: "tmux session not responsive" };
     }
 
-    const paneCommand = await this.tmux.getPaneCommand(binding.tmuxSession);
-    const paneContent = (await this.tmux.capturePaneContent(binding.tmuxSession, 40)) ?? "";
+    const launch = this.launchRecords(binding).get(binding.nodeId);
+    const committedFork = launch?.committedFork && launchMatchesBinding(launch, binding) ? launch : undefined;
+    // A fork can share the canonical session with other panes. Read the bound pane even when it is not selected.
+    const forkPane = committedFork ? binding.tmuxPane : undefined;
+    const paneTarget = forkPane || binding.tmuxSession;
+    const paneCommand = forkPane ? await this.tmux.getPaneCommand(forkPane) : await readNamedSessionCommand(this.tmux, binding.tmuxSession);
+    const paneContent = (await this.tmux.capturePaneContent(paneTarget, 40)) ?? "";
     const listProcesses = options?.observationPass
       ? options.observationPass.lister(this.listProcesses ?? listNativeProcessesOrThrow, this.listProcesses ?? listNativeProcesses)
       : this.listProcesses;
@@ -816,9 +953,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A "No conversation found" above the line that ran the pane's current launch is an earlier launch's (the rule both
     // resume verifiers use), so readiness judges what this launch drew below that line. The tmux adapter keeps that line
     // for whichever adapter staged the launch; with none (an inline launch, or a daemon restart since), the report stands.
-    const typedLine = historyProbe.code === "no_conversation_found" ? this.tmux.stagedLaunchTypedLine?.(binding.tmuxSession) : undefined;
+    const typedLine = historyProbe.code === "no_conversation_found"
+      ? (committedFork ? committedFork.shellInvocation : this.tmux.stagedLaunchTypedLine?.(binding.tmuxSession))
+      : undefined;
     if (typedLine) {
-      const report = noConversationFoundOwner(paneContent, { typedLine, unread: this.tmux.stagedLaunchUnread?.(binding.tmuxSession) === true });
+      const report = noConversationFoundOwner(paneContent, { typedLine,
+        unread: !committedFork && this.tmux.stagedLaunchUnread?.(binding.tmuxSession) === true });
       if (report.owner === "earlier" && report.since !== undefined) {
         historyProbe = await this.assessManagedProbe(binding, paneCommand, report.since, options, listProcesses);
       }
@@ -828,7 +968,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A script-launched Claude reads as `sh` until the script hands over the foreground, so the label alone
     // is not a return to a shell. Say so only for a proven idle shell (the rule Codex's checkReady uses).
     if (probe.code === "returned_to_shell"
-      && !await verifyPaneIdleShell({ target: binding.tmuxSession, tmux: this.tmux, listProcesses })) {
+      && !await verifyPaneIdleShell({ target: paneTarget, tmux: this.tmux, listProcesses })) {
       return {
         ready: false,
         reason: "The pane shows a shell that is not a proven idle shell; a launch script may still be starting Claude.",
@@ -838,17 +978,17 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A proven idle shell showing not-found for the launched Claude says why. It stays a wait: the line may be an earlier
     // launch's, still on screen while this launch's command is dispatched but not yet run.
     const notFound = probe.code === "returned_to_shell"
-      ? claudeNotFoundLine(paneContent, this.autoLaunches.get(binding.nodeId)?.executable ?? binding.claudeExecutable) : null;
+      ? claudeNotFoundLine(paneContent, this.launchRecords(binding).get(binding.nodeId)?.executable ?? binding.claudeExecutable) : null;
     if (notFound) return { ready: false, reason: claudeNotFoundReason(notFound), code: "returned_to_shell" };
     // So does the wrapped launch's refusal of a claude function or alias (#3746).
     const lookup = probe.code === "returned_to_shell" && mayShowWrappedLookupRefusal(paneContent)
-      ? claudeWrappedLookupLine((await this.tmux.capturePaneContent(binding.tmuxSession, 40, { joinWrappedLines: true })) ?? paneContent)
+      ? claudeWrappedLookupLine((await this.tmux.capturePaneContent(paneTarget, 40, { joinWrappedLines: true })) ?? paneContent)
       : null;
     if (lookup) return { ready: false, reason: claudeWrappedLookupReason(lookup), code: "returned_to_shell" };
     // Claude's sideload refusal says why too, read from a joined capture so a wrapped refusal line stays whole. It stays
     // a wait for the same reason.
     const refusal = probe.code === "returned_to_shell" && mayShowSideloadRefusal(paneContent)
-      ? claudeSideloadRefusalLine((await this.tmux.capturePaneContent(binding.tmuxSession, 40, { joinWrappedLines: true })) ?? paneContent)
+      ? claudeSideloadRefusalLine((await this.tmux.capturePaneContent(paneTarget, 40, { joinWrappedLines: true })) ?? paneContent)
       : null;
     if (refusal) return { ready: false, reason: claudeSideloadRefusalReason(refusal), code: "returned_to_shell" };
 
@@ -861,24 +1001,28 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.provisionContextCollector(binding);
   }
 
-  /** Called after launch settings were composed successfully. A live sibling may still read the project collector and relay hooks. */
-  removeLegacyLaunchSettings(cwd: string, nodeId: string, warnings: string[], paneSession?: string): void {
-    const settingsPath = nodePath.join(cwd, ".claude", "settings.local.json");
-    if (!this.fs.exists(settingsPath)) return;
+  /** Identify the layer that will lose its owned entries; apply only after the replacement launch settings are ready. */
+  prepareLegacyLaunchSettingsCleanup(cwd: string, nodeId: string, warnings: string[], paneSession?: string): ClaudeLocalSettingsCleanup | undefined {
+    const file = nodePath.join(cwd, ".claude", "settings.local.json");
+    if (!this.fs.exists(file)) return;
+    const warn = () => warnings.push("OpenRig left the prior Claude project settings in place because their ownership or contents could not be verified.");
+    const shared = () => this.isSharedLegacyCollector(cwd, file, nodeId, { paneSession });
     try {
-      if (!fs.lstatSync(nodePath.dirname(settingsPath)).isDirectory()) return;
-      const previous = readSettingsFile(settingsPath);
+      if (!fs.lstatSync(nodePath.dirname(file)).isDirectory()) return;
+      const previous = readSettingsFile(file);
       const parsed: unknown = JSON.parse(previous);
-      if (!isPlainObject(parsed)) return;
-      if (this.isSharedLegacyCollector(cwd, settingsPath, nodeId, { paneSession })) return;
+      if (!isPlainObject(parsed) || shared()) return;
       const oldCommand = isPlainObject(parsed.statusLine) ? parsed.statusLine.command : undefined;
-      if (removeOwnedClaudeSettings(parsed)) {
-        replaceClaudeFragment(settingsPath, JSON.stringify(parsed, null, 2), previous, cwd);
-        removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));
-      }
-    } catch {
-      warnings.push("OpenRig left the prior Claude project settings in place because their ownership or contents could not be verified.");
-    }
+      if (!removeOwnedClaudeSettings(parsed)) return;
+      if (fs.lstatSync(file).nlink !== 1) throw new Error("Project settings are not a private file");
+      return { file, apply: () => {
+        try {
+          if (shared()) return;
+          replaceClaudeFragment(file, JSON.stringify(parsed, null, 2), previous, cwd);
+          removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));
+        } catch { warn(); }
+      } };
+    } catch { warn(); }
   }
 
   /** Best-effort public seam for user-scope Claude bootstrap used by managed sessions. */
@@ -888,17 +1032,31 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
   // -- Private helpers --
 
+  private launchRecords(binding: NodeBinding): Map<string, ClaudeLaunch> {
+    return binding.stagedClaudeFork ? this.stagedForkLaunches : this.autoLaunches;
+  }
+
+  finishStagedClaudeFork(staged: NodeBinding, committed?: NodeBinding): void {
+    const launch = this.stagedForkLaunches.get(staged.nodeId);
+    if (!launch || launch.binding.tmuxSession !== staged.tmuxSession || launch.binding.tmuxPane !== staged.tmuxPane
+      || launch.binding.launchGeneration !== staged.launchGeneration) return;
+    this.stagedForkLaunches.delete(staged.nodeId);
+    if (committed && committed.nodeId === staged.nodeId && committed.tmuxPane === staged.tmuxPane
+      && committed.launchGeneration === staged.launchGeneration) {
+      this.autoLaunches.set(committed.nodeId, { ...launch, binding: committed, committedFork: true });
+    }
+  }
+
   /** An in-place launch keeps the retiree's scrollback. Its readiness requires a current
    * prompt and stable process proof for that exact launch. Missing observations stay inconclusive. */
   private async assessInPlaceProbe(
     binding: NodeBinding,
     historyProbe: ReturnType<typeof assessNativeResumeProbe>,
   ) {
-    const launch = this.autoLaunches.get(binding.nodeId);
+    const launches = this.launchRecords(binding);
+    const launch = launches.get(binding.nodeId);
     if (historyProbe.status !== "resumed" || !launch?.inPlace || !binding.tmuxPane || !binding.tmuxSession
-      || launch.binding.id !== binding.id || launch.binding.tmuxPane !== binding.tmuxPane
-      || launch.binding.tmuxSession !== binding.tmuxSession
-      || launch.binding.launchGeneration !== binding.launchGeneration) return historyProbe;
+      || !launchMatchesBinding(launch, binding)) return historyProbe;
 
     const { shellInvocation } = launch;
     let screen: string | null = null;
@@ -910,7 +1068,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // while requiring positive launch evidence before admitting the current prompt below.
     let occupant: "own" | "another" | "unknown" | "absent" = "unknown";
     try { occupant = await this.paneOccupant(binding, false, { positiveConflictOnly: true }); } catch { /* unavailable */ }
-    if (this.autoLaunches.get(binding.nodeId) !== launch) return {
+    if (launches.get(binding.nodeId) !== launch) return {
       status: "inconclusive" as const, code: "awaiting_runtime", detail: "The in-place launch changed during readiness observation.",
     };
     if (occupant === "another") return {
@@ -930,7 +1088,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
     // Require the current frame and the same exact, stable process proof as managed headerless readiness.
     const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
-    if (this.autoLaunches.get(binding.nodeId) !== launch) return {
+    if (launches.get(binding.nodeId) !== launch) return {
       status: "inconclusive" as const, code: "awaiting_runtime", detail: "The in-place launch changed during readiness observation.",
     };
     return current;
@@ -958,44 +1116,49 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         detail: "Waiting to confirm the new Claude process in this pane.",
       };
     }
-    const launch = this.autoLaunches.get(binding.nodeId);
+    const launches = this.launchRecords(binding);
+    const launch = launches.get(binding.nodeId);
     // No launch record (this daemon did not launch the seat): the caller's real binding and the seat's recorded
     // conversation are the proof's inputs. A record for another launch keeps today's result below.
     if (!launch) {
       if (options?.requireCurrentLaunch) return probe;
       return await this.proveWithoutLaunch(binding, options, listProcesses) ? { ...verifiedProbe, provedWithoutLaunch: true } : probe;
     }
-    if (!binding.tmuxPane || !binding.tmuxSession
-      || launch.binding.id !== binding.id || launch.binding.tmuxPane !== binding.tmuxPane
-      || launch.binding.tmuxSession !== binding.tmuxSession
-      || launch.binding.launchGeneration !== binding.launchGeneration) return probe;
+    const { tmuxPane, tmuxSession } = binding;
+    if (!tmuxPane || !tmuxSession || !launchMatchesBinding(launch, binding)) return probe;
     try {
-      const panes = await this.tmux.listPanes(binding.tmuxSession);
-      if (panes.length !== 1 || panes[0]?.id !== binding.tmuxPane) return probe;
-      const observation = { target: binding.tmuxPane, tmux: this.tmux,
+      const multiplePanesAllowed = launch.committedFork === true;
+      const hasExpectedPane = async () => {
+        const panes = await listNamedSessionPanes(this.tmux, tmuxSession, multiplePanesAllowed);
+        return (multiplePanesAllowed || panes.length === 1) && panes.some(pane => pane.id === tmuxPane);
+      };
+      if (!await hasExpectedPane()) return probe;
+      const observation = { target: tmuxPane, tmux: this.tmux,
         listProcesses: this.listProcesses, expectedToken: launch.token, selectedExecutable: launch.executable,
-        scriptLaunch: launch.scriptLaunch };
+        scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript };
       const first = await observeClaudePaneProcess(observation);
       if (!first) return probe;
       // Pin the first exact process for this launch; retries cannot adopt a replacement. It is also
       // the launch's record of the process it started (#1077). A process found through a script launch
       // is trusted on its first sight only once every other check has passed (below), so that an
       // unconfirmed sample is not what the launch is held to.
-      const pin = () => {
-        launch.fingerprint = first.fingerprint;
+      const pin = (evidence: NativeProcessEvidence) => {
+        launch.evidence = evidence;
         if (first.process.startedAt) launch.process = { pid: first.process.pid, startedAt: first.process.startedAt };
       };
-      if (!launch.fingerprint && !first.afterScript) pin();
-      if (launch.fingerprint !== undefined && first.fingerprint !== launch.fingerprint) return probe;
+      const firstEvidence = nativeProcessEvidence(first);
+      if (!launch.evidence && !first.afterScript) pin(firstEvidence);
+      const pinned = launch.evidence ? mergeNativeProcessEvidence(launch.evidence, firstEvidence) : firstEvidence;
+      if (!pinned) return probe;
       const native = await observeClaudePaneProcess(observation);
-      if (native?.fingerprint !== first.fingerprint) return probe;
-      const currentPanes = await this.tmux.listPanes(binding.tmuxSession);
-      if (this.autoLaunches.get(binding.nodeId) !== launch || currentPanes.length !== 1
-        || currentPanes[0]?.id !== binding.tmuxPane
-        || await this.tmux.getPanePid(binding.tmuxSession) !== native.panePid) return probe;
-      if (!launch.fingerprint) pin();
-      // Another check of this launch can pin while this one awaits; only the pinned process is verified.
-      if (launch.fingerprint !== first.fingerprint) return probe;
+      const confirmed = native && mergeNativeProcessEvidence(pinned, nativeProcessEvidence(native));
+      if (!native || !confirmed || !await hasExpectedPane()
+        || await (multiplePanesAllowed ? this.tmux.getPanePid(tmuxPane) : readNamedSessionPid(this.tmux, tmuxSession)) !== native.panePid
+        || launches.get(binding.nodeId) !== launch) return probe;
+      // Another check can pin while this one awaits. Recheck it and keep newly readable boundaries.
+      const retained = launch.evidence ? mergeNativeProcessEvidence(launch.evidence, confirmed) : confirmed;
+      if (!retained) return probe;
+      pin(retained);
       return verifiedProbe;
     } catch { return probe; }
   }
@@ -1007,14 +1170,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const token = options?.resumeToken?.trim();
     if (!token || !binding.tmuxPane || !binding.tmuxSession) return false;
     try {
-      const panes = await this.tmux.listPanes(binding.tmuxSession);
+      const panes = await listNamedSessionPanes(this.tmux, binding.tmuxSession);
       if (panes.length !== 1 || panes[0]?.id !== binding.tmuxPane) return false;
       const native = await verifyClaudePaneProcess({ target: binding.tmuxPane, tmux: this.tmux,
         listProcesses, expectedToken: token, rotation: options?.resumeRotation ?? null });
       if (!native) return false;
-      const currentPanes = await this.tmux.listPanes(binding.tmuxSession);
+      const currentPanes = await listNamedSessionPanes(this.tmux, binding.tmuxSession);
       return currentPanes.length === 1 && currentPanes[0]?.id === binding.tmuxPane
-        && await this.tmux.getPanePid(binding.tmuxSession) === native.panePid;
+        && await readNamedSessionPid(this.tmux, binding.tmuxSession) === native.panePid;
     } catch { return false; }
   }
 
@@ -1022,7 +1185,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  Claude is gone. With a bound pane, the process tree must show the pane's shell holding the terminal with
    *  nothing under it; Claude, or a launch script about to start it, is a slow resume. */
   private async paneReturnedToShell(binding: NodeBinding, paneCommand: string | null): Promise<boolean> {
-    if (!paneCommand || !SHELL_COMMANDS.has(paneCommand)) return false;
+    if (!paneCommand) return false;
+    const windowsShell = /^(?:powershell|pwsh|cmd)(?:\.exe)?$/i.test(paneCommand);
+    if (!windowsShell && !SHELL_COMMANDS.has(paneCommand)) return false;
+    // A Windows shell label can be a live launch wrapper. The native console
+    // proof below, never the label, decides whether it has no receiving child.
     // A shell that hasn't read the launch yet (a new pane's shell still running its startup files) holds the terminal
     // with nothing under it exactly as one Claude returned to does. The launch's own script, still there, tells them apart.
     if (binding.tmuxSession && this.tmux.stagedLaunchUnread?.(binding.tmuxSession)) return false;
@@ -1039,20 +1206,20 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  process list that can't be read, whatever the screen shows. One process listing serves the Claude observations. */
   private async paneOccupant(binding: NodeBinding, looksReady: boolean,
     options: { positiveConflictOnly?: boolean } = {}): Promise<"own" | "another" | "unknown" | "absent"> {
-    const launch = this.autoLaunches.get(binding.nodeId);
+    const launch = this.launchRecords(binding).get(binding.nodeId);
     if (!binding.tmuxPane || !launch) return looksReady ? "another" : "unknown";
     let rows: Awaited<ReturnType<NativeProcessLister>>;
     try { rows = await (this.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: launch.scriptLaunch === true, frozenExecutable: launch.executable })))(); } catch { return "unknown"; }
     if (looksReady) return "another";
     const observation = { target: binding.tmuxPane, tmux: this.tmux, listProcesses: () => rows, selectedExecutable: launch.executable,
-      scriptLaunch: launch.scriptLaunch };
+      scriptLaunch: launch.scriptLaunch, selectedScript: launch.selectedScript };
     if (await observeClaudePaneProcess({ ...observation, expectedToken: launch.token })) return "own";
     const native = await observeClaudePaneRuntime(observation);
     if (native) {
       if (!options.positiveConflictOnly) return "another";
       // Fresh readiness keeps unidentified Claude processes unknown; strict resume callers above
       // retain their existing rule. Reuse the exact argv parser, not a best-effort token search.
-      const named = claudeCommandSessionToken(native.process.command);
+      const named = claudeCommandSessionToken(native.process);
       return named !== null && named !== launch.token ? "another" : "unknown";
     }
     if (await observeCodexPaneProcess(observation)) {
@@ -1066,7 +1233,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ? "absent" : "unknown";
   }
 
-  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string, opts?: { autoDrive?: boolean }): Promise<HarnessLaunchResult> {
+  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string, opts?: { autoDrive?: boolean; fork?: { nativeId: string; typedLine?: string } }): Promise<HarnessLaunchResult> {
     const tmuxSession = binding.tmuxSession!;
     // A quick window, then a longer one only while the boot is still in progress, as the Codex adapter does it.
     // The longer one is the readiness setting less the quick window, as a number of polls counted from here; it is per
@@ -1088,6 +1255,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const notFoundOwner = (content: string) => noConversationFoundOwner(content,
       { typedLine: launchLine, unread: this.tmux.stagedLaunchUnread?.(tmuxSession) === true });
 
+    const unread = () => this.tmux.stagedLaunchUnread?.(tmuxSession) === true;
+    const fork = opts?.fork;
+    const rejection = (content: string) => fork && claudeForkRejection(content, fork.typedLine, unread(), fork.nativeId)
+      ? { claudeReopenRejected: true as const } : {};
+    const observedReady = async (content: string): Promise<HarnessLaunchResult> => {
+      if (!fork?.typedLine?.trim() || unread()) return { ok: true };
+      const screen = outputAfterStagedLaunch(content, fork.typedLine);
+      if (screen === null) return { ok: true };
+      const current = await this.assessManagedProbe(binding, null, screen, { requireCurrentLaunch: true });
+      return current.status === "resumed" && !current.foregroundOnly
+        ? { ok: true, claudeReopenReady: true } : { ok: true };
+    };
+
     for (let attempt = 0; attempt < attempts; attempt++) {
       const paneCommand = await this.tmux.getPaneCommand(tmuxSession);
       const paneContent = (await this.tmux.capturePaneContent(tmuxSession, 40)) ?? "";
@@ -1097,10 +1277,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (report?.owner === "this") {
         return {
           ok: false,
-          probe: await resumeProbeEvidence(probe, paneContent, this.tmux, tmuxSession),
+          probe: await resumeProbeEvidence(probe, paneContent, this.tmux, tmuxSession, "session"),
           error: "Claude resume failed: no conversation found for the requested session",
           recovery: "retry_fresh",
           missingConversation: true,
+          ...rejection(paneContent),
         };
       }
       const drawn = report?.owner === "earlier" ? report.since : undefined;
@@ -1112,7 +1293,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // "No conversation found" through the window (and a longer wait, below), and accept it at the final read if that's
       // still all there is.
       if (probe.status === "resumed" && !probe.foregroundOnly) {
-        return { ok: true };
+        return observedReady(paneContent);
       }
 
       // OPR.0.3.4.5: Claude resume-selection prompt -> attention_required,
@@ -1121,7 +1302,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (probe.status === "attention_required") {
         return {
           ok: false,
-          probe: await resumeProbeEvidence(probe, paneContent, this.tmux, tmuxSession),
+          probe: await resumeProbeEvidence(probe, paneContent, this.tmux, tmuxSession, "session"),
           error: probe.detail,
           recovery: "attention_required",
           evidence: paneContent.split("\n").slice(-12).join("\n"),
@@ -1155,7 +1336,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         const keyResult = await this.tmux.sendKeys(tmuxSession, [key]);
         if (!keyResult.ok) {
           return { ok: false, error: `Claude trust prompt auto-drive failed: ${keyResult.message}`,
-            probe: await resumeProbeEvidence(probe, paneContent, this.tmux, tmuxSession) };
+            probe: await resumeProbeEvidence(probe, paneContent, this.tmux, tmuxSession, "session") };
         }
         await this.sleep(200);
         continue;
@@ -1217,9 +1398,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (finalDrawn !== undefined) finalProbe = await this.assessManagedProbe(binding, finalCommand, finalDrawn);
 
     if (finalProbe.status === "resumed") {
-      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] } : { ok: true };
+      return finalProbe.foregroundOnly ? { ok: true, warnings: [CLAUDE_PROCESS_ONLY_RESUME] }
+        : observedReady(finalContent);
     }
-    const probeEvidence = await resumeProbeEvidence(finalProbe, finalContent, this.tmux, tmuxSession);
+    const probeEvidence = await resumeProbeEvidence(finalProbe, finalContent, this.tmux, tmuxSession, "session");
 
     // A gate Claude draws once its process is up (workspace trust, project MCP approval) waits on a person, as the resume
     // adapter reads it. A different occupant keeps main's result, as below, and so does a shell that's provably back and
@@ -1251,11 +1433,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         error: "Claude resume failed: no conversation found for the requested session",
         recovery: "retry_fresh",
         missingConversation: true,
+        ...rejection(finalContent),
       };
     }
 
     if (await returnedToShell()) {
-      const notFound = claudeNotFoundLine(finalContent, this.autoLaunches.get(binding.nodeId)?.executable ?? binding.claudeExecutable);
+      const notFound = claudeNotFoundLine(finalContent, this.launchRecords(binding).get(binding.nodeId)?.executable ?? binding.claudeExecutable);
       const lookup = notFound || !mayShowWrappedLookupRefusal(finalContent) ? null
         : claudeWrappedLookupLine((await this.tmux.capturePaneContent(tmuxSession, 40, { joinWrappedLines: true })) ?? finalContent);
       const refusal = notFound || lookup || !mayShowSideloadRefusal(finalContent) ? null
@@ -1292,7 +1475,50 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   /** A folder reads as present unless the filesystem can say it isn't (insideMissingFolder). */
   private readonly folderPresent = (path: string): boolean => this.fs.folderPresent?.(path) ?? true;
 
-  private projectEntry(entry: ProjectionEntry, binding: NodeBinding, warnings: string[], skipUnavailableFragmentSource = false): boolean {
+  /** Claude identifies subagents by frontmatter name, independently of the destination file. Keep every unique authored
+   *  name and the first claimant of a duplicate; reserve later authored names before allocating a duplicate's replacement. */
+  private distinctSubagentNames(entries: ProjectionEntry[], warnings: string[]): Map<ProjectionEntry, string> {
+    const sources = [];
+    const aliasesBySourceAndFile = new Map<string, ProjectionEntry[]>();
+    for (const entry of entries) {
+      if (entry.category !== "subagent") continue;
+      const file = entry.fileName ?? nodePath.basename(entry.absolutePath);
+      const key = JSON.stringify([entry.absolutePath, file]);
+      const same = aliasesBySourceAndFile.get(key);
+      if (same) { same.push(entry); continue; }
+      const aliases = [entry];
+      aliasesBySourceAndFile.set(key, aliases);
+      try {
+        const content = this.fs.readFile(entry.absolutePath);
+        const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+        if (!frontmatter) continue;
+        const document = parseDocument(frontmatter[1]!, { logLevel: "silent" });
+        const name: unknown = document.get("name");
+        // Preserve invalid or nameless files as authored; this is name allocation, not a new validation gate.
+        if (document.errors.length || typeof name !== "string" || !name) continue;
+        sources.push({ entry, aliases, content, frontmatter, document, name });
+      } catch (error) {
+        warnings.push(`${entry.effectiveId}: subagent name could not be inspected: ${(error as Error).message}`);
+        // projectEntry still reads this source and reports an unreadable file in ProjectionResult.failed.
+      }
+    }
+    const reserved = new Set(sources.map(source => source.name));
+    const claimed = new Set<string>();
+    const changed = new Map<ProjectionEntry, string>();
+    for (const source of sources) {
+      if (!claimed.has(source.name)) { claimed.add(source.name); continue; }
+      const file = source.entry.fileName;
+      const preferred = file ? nodePath.basename(file, nodePath.extname(file)) : projectedSubagentFile(source.entry.effectiveId, "");
+      const name = unusedResourceName(preferred, candidate => reserved.has(candidate) || claimed.has(candidate));
+      claimed.add(name);
+      source.document.set("name", name);
+      const content = `---\n${source.document.toString()}---\n${source.content.slice(source.frontmatter[0].length)}`;
+      for (const alias of source.aliases) changed.set(alias, content);
+    }
+    return changed;
+  }
+
+  private projectEntry(entry: ProjectionEntry, binding: NodeBinding, warnings: string[], skipUnavailableFragmentSource = false, subagentContent?: string): boolean {
     const { cwd, claudeManagedBlockFile: managedBlockFile = DEFAULT_CLAUDE_MANAGED_BLOCK_FILE, seatSkillsRoot, seatSkillsRefused } = binding;
     // A seat folder this machine doesn't have isn't recreated to project into it (insideMissingFolder). A skill in the
     // seat's own skill storage lies outside it and still goes. Activity hooks are reconciled (and reported) by project().
@@ -1330,6 +1556,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ? seatSkillsRefused ?? seatSkillWriteRefusal(seatSkillsRoot, nodePath.join(targetDir, "SKILL.md")) : undefined;
     if (refusal) { warnings.push(`${entry.effectiveId}: ${refusal}`); return false; }
 
+    const readBytes = this.fs.readBytes?.bind(this.fs);
+    if (!readBytes) throw new Error("Resource projection needs a byte-preserving filesystem reader");
     this.fs.mkdirp(targetDir);
     let isDir = false;
     if (this.fs.listFiles) {
@@ -1347,12 +1575,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // OPR.0.7.0.13: a skill written to the seat's own storage is recorded (hash and source), identical copies too,
     // so `rig down` removes only what OpenRig wrote and a restore can put it back.
     const record = seatSkillsRoot && entry.category === "skill"
-      ? (dest: string, src: string, content: string) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
+      ? (dest: string, src: string, content: Buffer) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
       : () => {};
     if (isDir && this.fs.listFiles) {
       // Directory-shaped: recursive copy
       let skippedPluginSkills = 0;
       for (const file of this.fs.listFiles(entry.absolutePath)) {
+        if (isGitMetadataPath(file)) continue;
         // OPR.0.7.0.13: a seat with its own storage gets a selected plugin's bundled skills there, through its loadout, so
         // the project's copy of the plugin leaves its skills out; its manifest, hooks and settings are copied as before.
         if (seatSkillsRoot && entry.category === "plugin" && file.split(/[\\/]/)[0] === "skills") { skippedPluginSkills++; continue; }
@@ -1362,16 +1591,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // helper folder or file found to be a link is not written through (the identical-content, mode-only branch included).
         const refusedDest = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, dest) : undefined;
         if (refusedDest) { warnings.push(`${entry.effectiveId}: ${refusedDest}`); notProjected.push(dest); continue; }
-        const content = this.fs.readFile(src);
+        const content = readBytes(src);
         // Reconcile mode even when the content write is skipped: a byte-identical dest
         // projected earlier may still carry the wrong (default) mode.
-        if (this.fs.exists(dest) && hashContent(content) === hashContent(this.fs.readFile(dest))) {
+        if (this.fs.exists(dest) && hashContent(content) === hashContent(readBytes(dest))) {
           this.preserveMode(src, dest);
           record(dest, src, content);
           continue;
         }
         this.fs.mkdirp(nodePath.dirname(dest));
-        this.fs.writeFile(dest, content);
+        this.fs.copyFile(src, dest);
         this.preserveMode(src, dest);
         record(dest, src, content);
       }
@@ -1379,16 +1608,17 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       if (pluginLoss) warnings.push(pluginLoss);
     } else {
       // File-shaped: single file copy (subagents, hooks as YAML files)
-      const destFile = nodePath.join(targetDir, nodePath.basename(entry.absolutePath));
+      const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
       const refusedFile = seatSkillsRoot && entry.category === "skill" ? seatSkillWriteRefusal(seatSkillsRoot, destFile) : undefined;
       if (refusedFile) { warnings.push(`${entry.effectiveId}: ${refusedFile}`); return false; }
-      const content = this.fs.readFile(entry.absolutePath);
-      if (this.fs.exists(destFile) && hashContent(content) === hashContent(this.fs.readFile(destFile))) {
+      const content = subagentContent === undefined ? readBytes(entry.absolutePath) : Buffer.from(subagentContent);
+      if (this.fs.exists(destFile) && hashContent(content) === hashContent(readBytes(destFile))) {
         this.preserveMode(entry.absolutePath, destFile);
         record(destFile, entry.absolutePath, content);
         return true;
       }
-      this.fs.writeFile(destFile, content);
+      if (subagentContent === undefined) this.fs.copyFile(entry.absolutePath, destFile);
+      else this.fs.writeFile(destFile, subagentContent);
       this.preserveMode(entry.absolutePath, destFile);
       record(destFile, entry.absolutePath, content);
     }
@@ -1424,11 +1654,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
   private resolveTargetDir(entry: ProjectionEntry, cwd: string, seatSkillsRoot?: string): string | null {
     switch (entry.category) {
-      case "skill": return nodePath.join(seatSkillsRoot ?? nodePath.join(cwd, ".claude", "skills"), entry.effectiveId);
+      case "skill": return resourceDirectoryPath(seatSkillsRoot ?? nodePath.join(cwd, ".claude", "skills"), entry.effectiveId);
       case "guidance": return null; // handled via merge
       case "subagent": return nodePath.join(cwd, ".claude", "agents");
-      case "plugin": return nodePath.join(cwd, ".claude", "plugins", entry.effectiveId);
-      case "runtime_resource": return nodePath.join(cwd, ".claude", "extensions", entry.effectiveId);
+      case "plugin": return resourceDirectoryPath(nodePath.join(cwd, ".claude", "plugins"), entry.effectiveId);
+      case "runtime_resource": return resourceDirectoryPath(nodePath.join(cwd, ".claude", "extensions"), entry.effectiveId);
       default: return null;
     }
   }
@@ -1801,6 +2031,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       for (const { event, timeout } of derivedEvents) {
         const groups = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
         const hook: Record<string, unknown> = { type: "command", command: ownedCmd };
+        if (process.platform === "win32") hook["shell"] = "powershell";
         if (typeof timeout === "number") hook["timeout"] = timeout;
         groups.push({ hooks: [hook] });
         hooks[event] = groups;
@@ -1835,7 +2066,7 @@ interface ActivityHookOutcome {
   folderMissing?: boolean;
 }
 
-function hashContent(content: string): string {
+function hashContent(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
 

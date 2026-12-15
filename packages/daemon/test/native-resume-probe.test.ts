@@ -194,8 +194,65 @@ describe("native resume probe", () => {
         ? { status, code: "login_required", loginRefusal: { message: "Not logged in · Please run /login", row: "result" } } : { status });
     });
   });
+  // #4895: a 22-column pane cuts the footer to its model field. The reporter's capture, as given.
+  describe("a footer cut to its model field at narrow width", () => {
+    const narrowCapture = [
+      "──────────────────────",
+      "› Ask Codex to do any",
+      "──────────────────────",
+      "  GPT-6.2-Sol medium …",
+      "  ← for agents",
+    ].join("\n");
+    it.each(["sh", "codex"])("recognizes the reported screen under a verified Codex process, pane command %s", (paneCommand) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand, paneContent: narrowCapture, codexProcessVerified: true }))
+        .toMatchObject({ status: "resumed", code: "active_runtime" });
+    });
+    it.each([["sh", "returned_to_shell"], ["codex", "awaiting_runtime"]])(
+      "needs the verified process: pane command %s stays %s", (paneCommand, code) => {
+        expect(assessNativeResumeProbe({ runtime: "codex", paneCommand, paneContent: narrowCapture }).code).toBe(code);
+      });
+    it.each([
+      "  GPT-6.2-Sol medium…",
+      "  GPT-6.2-Sol medium ·…",
+      "  gpt-6.2 high …",
+      "  local-model-7b medium …",
+      "  Daybreak Blue high …",
+    ])("recognizes other cuts that leave one whole model field: %s", (footer) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent: `› Continue\n${footer}`,
+        codexProcessVerified: true }).status).toBe("resumed");
+    });
+    it.each([
+      "› Continue\n  GPT-6.2 is not …",
+      "› Continue\n  Notes on GPT-6.2-Sol …",
+      "› Continue\n  Context 81% left …",
+      "› Continue\n  GP…",
+      "› Continue\n  GPT-6.2-Sol medium",
+      "  GPT-6.2-Sol medium …\n› Continue",
+      "$ echo '  GPT-6.2-Sol medium …'",
+    ])("does not read prose, a model-less cut, an uncut field or a row above the composer as a footer: %s", (paneContent) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).status).not.toBe("resumed");
+    });
+    it.each([
+      [firstLoginPrompt, "login_required"],
+      [currentUpdatePrompt, "update_gate"],
+      [currentTrustPrompt, "trust_gate"],
+      ["Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "trust_gate"],
+      ["Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook_trust_gate"],
+      ["› 1. gpt-8-example\n  2. gpt-8-other", "model_selection_gate"],
+    ])("keeps a later gate authoritative over a cut footer", (panel, code) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent: `${narrowCapture}\n${panel}`,
+        codexProcessVerified: true }).code).toBe(code);
+    });
+    it("does not dismiss a legacy trust panel drawn above a cut footer", () => {
+      const paneContent = ["Do you trust the contents of this directory?", "› 1. Yes, continue", "  2. No",
+        "› Continue", "  GPT-6.2-Sol medium …"].join("\n");
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent, codexProcessVerified: true }))
+        .toMatchObject({ status: "inconclusive", code: "trust_gate" });
+    });
+  });
   describe("issue116 headerless custom status lines", () => {
-    const reportedFooter = "  5h 71% left · weekly 24% left · GPT-6-Astra high · Context 81% left";
+    const reportedFooter ="  5h 71% left · weekly 24% left · GPT-6-Astra high · Context 81% left";
     it.each(["›", "»"])("recognizes the reported footer below a %s conversation prompt", (prompt) => {
       expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh",
         paneContent: `Restored conversation\n${prompt} Continue\n${reportedFooter}`,
@@ -249,6 +306,38 @@ describe("native resume probe", () => {
         codexProcessVerified: true,
       }).status).toBe("resumed");
     });
+    it.each([
+      "• Working (3s • esc to interrupt)\n› Continue\n  Daybreak Blue high · /project · main",
+      "› Continue\n  Daybreak Blue medium · /project/subdir…",
+    ])("recognizes a Daybreak conversation only with foreground process proof", (paneContent) => {
+      const input = { runtime: "codex", paneCommand: "sh", paneContent };
+      expect(assessNativeResumeProbe(input).code).toBe("returned_to_shell");
+      expect(assessNativeResumeProbe({ ...input, codexProcessVerified: true })).toMatchObject({
+        status: "resumed", code: "active_runtime",
+      });
+    });
+
+    it.each([
+      "  Daybreak Blue high · /project\n› codex resume",
+      "› Continue\n  Daybreak Blue high priority · /project",
+      "$ echo 'Daybreak Blue high · /project'",
+    ])("rejects misplaced or quoted Daybreak status text", (paneContent) => {
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).code).toBe("returned_to_shell");
+    });
+
+    it.each([
+      [firstLoginPrompt, "login_required"],
+      [currentUpdatePrompt, "update_gate"],
+      ["Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No", "trust_gate"],
+      ["Hooks need review\n› 1. Trust all and continue\n  2. Cancel", "hook_trust_gate"],
+      ["› 1. gpt-8-example\n  2. gpt-8-other", "model_selection_gate"],
+    ])("keeps the current gate authoritative after a Daybreak conversation", (panel, code) => {
+      const paneContent = `› Earlier prompt\n  Daybreak Blue high · /project\n${panel}`;
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "sh", paneContent,
+        codexProcessVerified: true }).code).toBe(code);
+    });
+
     it("recognizes the issue 1764 warning footer after process verification", () => {
       const paneContent = [
         "› ",
@@ -301,6 +390,18 @@ describe("native resume probe", () => {
         "› 1. Yes, continue",
         "  2. No, quit",
         "› Continue",
+        "  Ready · Context 13% used · anthropic/claude-3.5-sonnet         ⚠ 2 warnings · f2 to view",
+      ].join("\n");
+      expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "zsh", paneContent,
+        codexProcessVerified: true,
+      })).toMatchObject({ status: "resumed", code: "active_runtime" });
+    });
+    it("keeps a draft that repeats the trust option text from hiding a live session", () => {
+      const paneContent = [
+        "Do you trust the contents of this directory?",
+        "› 1. Yes, continue",
+        "  2. No, quit",
+        "› Explain Yes, continue",
         "  Ready · Context 13% used · anthropic/claude-3.5-sonnet         ⚠ 2 warnings · f2 to view",
       ].join("\n");
       expect(assessNativeResumeProbe({ runtime: "codex", paneCommand: "zsh", paneContent,

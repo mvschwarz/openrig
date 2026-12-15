@@ -236,6 +236,35 @@ describe("readInputBox: Codex 0.160.0 frames", () => {
   });
 });
 
+describe("readInputBox: Codex 0.171.0 frames at 80 columns, the status line wrapped onto a second row (#14)", () => {
+  const frame = (name: string) => read(`codex-0.171.0/${name}.txt`);
+  const own = read("texts/envelope-0171.txt");
+
+  // Its own text is matched (the verify reader's row-break rule can't prove a short envelope's breaks are newlines, so it
+  // reads ambiguous, not exact); before the wrapped status line was recognized, every frame here read unrecognized.
+  it.each(["staged-envelope.raw", "staged-envelope.J"])("%s holds its own text and reads other for every other text", (name) => {
+    expect(["exact", "ambiguous"]).toContain(readInputBox(frame(name), "codex", own));
+    for (const text of TEXT_NAMES) expect(readInputBox(frame(name), "codex", texts[text]), text).toBe("other");
+  });
+
+  it.each(["idle.raw", "idle.J", "cleared-without-enter.raw", "cleared-without-enter.J"])("%s: empty box", (name) => {
+    expect(readInputBox(frame(name), "codex", own)).toBe("empty");
+  });
+
+  describe("the wrapped status line is bounded", () => {
+    const lines = frame("staged-envelope.raw").split("\n");
+    const wrappedAt = lines.findIndex((line) => line.startsWith("  project task)"));
+    it("the frame has the wrapped row the tests edit", () => expect(wrappedAt).toBeGreaterThan(0));
+    it.each([
+      ["three wrapped rows (over the bound of two)", () => [...lines.slice(0, wrappedAt + 1), "  more title", "  and more", ...lines.slice(wrappedAt + 1)].join("\n")],
+      ["wrapped rows with no hint row under them", () => lines.filter((line) => !line.includes("f2 to view")).join("\n")],
+      ["a wrapped row that is a prompt", () => editLine(frame("staged-envelope.raw"), (line) => line.startsWith("  project task)"), "  › project task)")],
+    ])("%s reads unrecognized", (_name, edit) => {
+      expect(readInputBox(edit(), "codex", own)).toBe("unrecognized");
+    });
+  });
+});
+
 describe("readInputBox: upstream Claude 2.1.289 crops", () => {
   it.each([
     ["empty-paste-hint-effort", "empty"], ["empty-paste-hint", "empty"],

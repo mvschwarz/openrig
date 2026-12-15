@@ -8,7 +8,7 @@
 // here means one twin drifted.
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,7 +18,7 @@ import {
   resolvePlacementHost,
   resolvePullReceiver as daemonResolvePullReceiver,
 } from "../src/domain/hosts/hosts-registry-reader.js";
-import { validateHostRegistry as cliValidate, resolvePullReceiver as cliResolvePullReceiver, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry } from "../../cli/src/host-registry.js";
+import { loadHostRegistry as cliLoadHostRegistry, validateHostRegistry as cliValidate, resolvePullReceiver as cliResolvePullReceiver, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry, resolveHost as cliResolveHost } from "../../cli/src/host-registry.js";
 import { addHostEntry as daemonAddHostEntry, updateHostEntry as daemonUpdateHostEntry, removeHostEntry as daemonRemoveHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 
 const SRC = "/fixture/hosts.yaml";
@@ -33,6 +33,16 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
     ok: true,
   },
   { label: "valid: http with bearer_file", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h:7433", bearer_file: "/tmp/tok" }] }, ok: true },
+  { label: "valid: http with headers_file (extra request headers for that host)", parsed: { hosts: [{ id: "h", transport: "http", url: "https://h.example", bearer_file: "/tmp/tok", headers_file: "/tmp/h.headers" }] }, ok: true },
+  { label: "invalid: http with an empty headers_file", parsed: { hosts: [{ id: "x", transport: "http", url: "http://x", headers_file: " " }] }, ok: false },
+  // What a home sends a machine over its channel carries that machine's door pass, from the reverse entry's headers file.
+  { label: "valid: reverse with headers_file (a sign-in door's pass for what the home sends it)", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: "/tmp/m.headers" }] }, ok: true },
+  { label: "invalid: reverse with an empty headers_file", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", headers_file: " " }] }, ok: false },
+  // the seats on that machine whose input this relay doesn't send.
+  { label: "valid: http with typing_off", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", typing_off: ["lead-desk@team", "infra-admin@team"] }] }, ok: true },
+  { label: "valid: reverse with typing_off", parsed: { hosts: [{ id: "m", transport: "reverse", bearer_env: "T", typing_off: ["lead-desk@team"] }] }, ok: true },
+  { label: "invalid: typing_off that isn't a list", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", typing_off: "lead-desk@team" }] }, ok: false },
+  { label: "invalid: typing_off with an empty seat name", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", typing_off: ["lead-desk@team", " "] }] }, ok: false },
   { label: "valid: empty hosts array", parsed: { hosts: [] }, ok: true },
   { label: "invalid: not an object", parsed: "nope", ok: false },
   { label: "invalid: hosts not an array", parsed: { hosts: {} }, ok: false },
@@ -61,7 +71,7 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   { label: "valid: ssh entry carrying the hostId join key", parsed: { hosts: [{ id: "vm-a", transport: "ssh", target: "a", hostId: "host-84c37990" }] }, ok: true },
   { label: "valid: http entry carrying the hostId join key", parsed: { hosts: [{ id: "vps-b", transport: "http", url: "http://vps-b:7433", hostId: "host-deadbeef" }] }, ok: true },
   { label: "valid: entry with NO hostId (every entry that exists today)", parsed: { hosts: [{ id: "legacy", transport: "http", url: "http://legacy:7433" }] }, ok: true },
-  { label: "valid: hostname-shaped hostId", parsed: { hosts: [{ id: "vm-a", transport: "ssh", target: "a", hostId: "mm2-openrig1.local" }] }, ok: true },
+  { label: "valid: hostname-shaped hostId", parsed: { hosts: [{ id: "vm-a", transport: "ssh", target: "a", hostId: "mock-vm-self.local" }] }, ok: true },
   { label: "invalid: empty hostId", parsed: { hosts: [{ id: "vm-a", transport: "ssh", target: "a", hostId: "  " }] }, ok: false },
   { label: "invalid: non-string hostId", parsed: { hosts: [{ id: "vm-a", transport: "ssh", target: "a", hostId: 42 }] }, ok: false },
   { label: "invalid: path-bearing hostId 'a/b'", parsed: { hosts: [{ id: "vm-a", transport: "ssh", target: "a", hostId: "a/b" }] }, ok: false },
@@ -176,8 +186,71 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
     expect(daemonUpdateHostEntry("h1", { url: "http://h2:7433" }, pathB).ok).toBe(true);
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
 
+    // A headers file is set and cleared the same way by both writers.
+    expect(cliUpdateHostEntry("h1", { headers_file: "/secrets/h1.headers" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("h1", { headers_file: "/secrets/h1.headers" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).toContain("headers_file: /secrets/h1.headers");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("h1", { headers_file: "" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("h1", { headers_file: "" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).not.toContain("headers_file");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    // A reverse entry's headers file is set and cleared the same way by both writers; its address fields stay refused.
+    writeFileSync(pathA, readFileSync(pathA, "utf8") + "  - id: mini\n    transport: reverse\n    bearer_env: MINI_T\n");
+    writeFileSync(pathB, readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("mini", { headers_file: "/secrets/mini.headers" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("mini", { headers_file: "/secrets/mini.headers" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathA, "utf8")).toContain("headers_file: /secrets/mini.headers");
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("mini", { url: "http://mini" }, pathA).ok).toBe(false);
+    expect(daemonUpdateHostEntry("mini", { url: "http://mini" }, pathB).ok).toBe(false);
+    expect(cliUpdateHostEntry("mini", { headers_file: "" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("mini", { headers_file: "" }, pathB).ok).toBe(true);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
     expect(cliRemoveHostEntry("vm-a", pathA).ok).toBe(true);
     expect(daemonRemoveHostEntry("vm-a", pathB).ok).toBe(true);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+  });
+
+  it("typing_off is set, kept through an unrelated edit, and cleared the same way by both writers, on http and reverse entries", () => {
+    const pathA = join(dirA, "hosts.yaml");
+    const pathB = join(dirB, "hosts.yaml");
+    seedBoth(pathA, pathB);
+    const seats = (path: string, id: string) => {
+      const loaded = cliLoadHostRegistry(path);
+      if (!loaded.ok) throw new Error(loaded.error);
+      return [...loaded.registry.hosts, ...(loaded.registry.reverseHosts ?? [])].find((h) => h.id === id)?.typing_off;
+    };
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("h1", { typing_off: ["lead-desk@team", " infra-admin@team "] }, path).ok).toBe(true);
+      expect(update("h1", { notes: "an unrelated edit" }, path).ok).toBe(true);
+      expect(update("h1", { url: "http://h3:7433" }, path).ok).toBe(true);
+    }
+    expect(seats(pathA, "h1")).toEqual(["lead-desk@team", "infra-admin@team"]);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    writeFileSync(pathA, readFileSync(pathA, "utf8") + "  - id: laptop\n    transport: reverse\n    bearer_env: LAPTOP_T\n    typing_off: [lead-desk@team]\n");
+    writeFileSync(pathB, readFileSync(pathA, "utf8"));
+    expect(cliUpdateHostEntry("laptop", { notes: "dials in" }, pathA).ok).toBe(true);
+    expect(daemonUpdateHostEntry("laptop", { notes: "dials in" }, pathB).ok).toBe(true);
+    expect(seats(pathA, "laptop")).toEqual(["lead-desk@team"]);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    const refusedA = cliUpdateHostEntry("h1", { typing_off: "lead-desk@team" }, pathA);
+    const refusedB = daemonUpdateHostEntry("h1", { typing_off: "lead-desk@team" }, pathB);
+    expect(refusedA.ok).toBe(false);
+    expect(refusedB.ok).toBe(false);
+    const text = (r: object, dir: string) => ((r as { error?: string }).error ?? "").split(dir).join("<dir>");
+    expect(text(refusedB, dirB)).toBe(text(refusedA, dirA));
+    expect(text(refusedA, dirA)).toContain("typing_off: must be a list");
+
+    for (const [update, path] of [[cliUpdateHostEntry, pathA], [daemonUpdateHostEntry, pathB]] as const) {
+      expect(update("h1", { typing_off: "" }, path).ok).toBe(true);
+      expect(update("laptop", { typing_off: "" }, path).ok).toBe(true);
+    }
+    expect(readFileSync(pathA, "utf8")).not.toContain("typing_off");
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
   });
 
@@ -192,6 +265,8 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["ssh queue_pull", (p) => cliUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p), (p) => daemonUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p)],
       ["http queue_delivery", (p) => cliUpdateHostEntry("h1", { queue_delivery: "pull" }, p), (p) => daemonUpdateHostEntry("h1", { queue_delivery: "pull" }, p)],
       ["receiver notes", (p) => cliUpdateHostEntry("laptop", { notes: "home" }, p), (p) => daemonUpdateHostEntry("laptop", { notes: "home" }, p)],
+      ["receiver hostId", (p) => cliUpdateHostEntry("laptop", { hostId: "host-laptop" }, p), (p) => daemonUpdateHostEntry("laptop", { hostId: "host-laptop" }, p)],
+      ["clear receiver hostId", (p) => cliUpdateHostEntry("laptop", { hostId: "" }, p), (p) => daemonUpdateHostEntry("laptop", { hostId: "" }, p)],
       ["unrelated remove", (p) => cliRemoveHostEntry("vm-c", p), (p) => daemonRemoveHostEntry("vm-c", p)],
     ];
     for (const [label, cli, daemon] of steps) {
@@ -221,7 +296,7 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["unknown field", () => cliUpdateHostEntry("vm-a", { targets: "x" }, pathA), () => daemonUpdateHostEntry("vm-a", { targets: "x" }, pathB)],
       ["no changes", () => cliUpdateHostEntry("vm-a", {}, pathA), () => daemonUpdateHostEntry("vm-a", {}, pathB)],
       ["remove unknown", () => cliRemoveHostEntry("nope", pathA), () => daemonRemoveHostEntry("nope", pathB)],
-      // #3269: a pull receiver edits its notes only, and queue_pull stays on ssh entries.
+      // #3269: queue_pull stays on ssh entries.
       ["add pull receiver", () => cliAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathA), () => daemonAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathB)],
       ["queue_pull on http", () => cliUpdateHostEntry("h1", { queue_pull: true }, pathA), () => daemonUpdateHostEntry("h1", { queue_pull: true }, pathB)],
       ["queue_pull_as alone", () => cliUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathA), () => daemonUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathB)],
@@ -241,6 +316,7 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
     expect(cliAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathA).ok).toBe(true);
     expect(daemonAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathB).ok).toBe(true);
     const RECEIVER_PAIRS: Array<[string, () => { ok: boolean; error?: string }, () => { ok: boolean; error?: string }]> = [
+      ["reserved receiver hostId", () => cliUpdateHostEntry("laptop", { hostId: "local" }, pathA), () => daemonUpdateHostEntry("laptop", { hostId: "local" }, pathB)],
       ["clear queue_delivery", () => cliUpdateHostEntry("laptop", { queue_delivery: "" }, pathA), () => daemonUpdateHostEntry("laptop", { queue_delivery: "" }, pathB)],
       ["fixed transport", () => cliUpdateHostEntry("laptop", { transport: "ssh" }, pathA), () => daemonUpdateHostEntry("laptop", { transport: "ssh" }, pathB)],
     ];
@@ -283,6 +359,17 @@ describe("hosts-registry reader — daemon behaviors", () => {
     }
   });
 
+  it("both twins refuse a directory-only id (directory:<machine id>) the same way, saying it has no route here, never that it's gone", () => {
+    // An alias equal to the machine id still resolves to its own entry; only the prefixed id is refused.
+    const reg = { hosts: [{ id: "host-b", transport: "ssh" as const, target: "b.local" }] };
+    const daemon = resolveHost(reg, "directory:host-b");
+    const cli = cliResolveHost(reg, "directory:host-b");
+    expect(daemon).toEqual(cli);
+    expect(daemon).toEqual({ ok: false, error: "'directory:host-b' is listed in the network's directory, but this machine has no route to it yet. Pair or link it here to act on it." });
+    expect(resolveHost(reg, "host-b")).toMatchObject({ ok: true, host: { id: "host-b" } });
+    expect(cliResolveHost(reg, "host-b")).toMatchObject({ ok: true, host: { id: "host-b" } });
+  });
+
   it("placement resolution rejects ssh-transport hosts with the remote-up fix message (mirrors runRemoteHttpOp's shipped rejection, surfaced at validation time)", () => {
     const reg = {
       hosts: [
@@ -294,5 +381,46 @@ describe("hosts-registry reader — daemon behaviors", () => {
     expect(sshRes.ok).toBe(false);
     if (!sshRes.ok) expect(sshRes.error).toContain("cannot carry remote rig-up");
     expect(resolvePlacementHost(reg, "http-host").ok).toBe(true);
+  });
+});
+
+// The reply hint for a message from another machine (reply-route-hint.ts) treats a registry it couldn't load as
+// known-empty only when the file is absent. Both twins mark exactly that case, and nothing else.
+describe("hosts-registry loaders — the missing-file marker means ENOENT only (both twins)", () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "hosts-missing-")); });
+  afterEach(() => { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); });
+
+  const both = (p: string) => [loadHostRegistry(p), cliLoadHostRegistry(p)];
+
+  it("an absent file is marked missing, with the same error as before", () => {
+    for (const res of both(join(dir, "hosts.yaml"))) {
+      expect(res).toMatchObject({ ok: false, missing: true });
+      if (!res.ok) expect(res.error).toContain(`host registry not found at ${join(dir, "hosts.yaml")}`);
+    }
+  });
+
+  it("an unreadable directory, a dangling link, a parse error or an invalid entry is not marked missing", () => {
+    const locked = join(dir, "locked");
+    mkdirSync(locked);
+    writeFileSync(join(locked, "hosts.yaml"), "hosts: []\n");
+    chmodSync(locked, 0o000);
+    const dangling = join(dir, "dangling.yaml");
+    symlinkSync(join(dir, "nowhere.yaml"), dangling);
+    const unparseable = join(dir, "bad.yaml");
+    writeFileSync(unparseable, "hosts: [\n");
+    const invalid = join(dir, "invalid.yaml");
+    writeFileSync(invalid, "hosts: {}\n");
+    try {
+      const paths = [dangling, unparseable, invalid];
+      // Permission bits don't stop root, so the locked directory is only a case for an ordinary user.
+      if (process.getuid?.() !== 0) paths.push(join(locked, "hosts.yaml"));
+      for (const p of paths) {
+        for (const res of both(p)) {
+          expect(res.ok).toBe(false);
+          expect(res).not.toHaveProperty("missing");
+        }
+      }
+    } finally { chmodSync(locked, 0o700); }
   });
 });

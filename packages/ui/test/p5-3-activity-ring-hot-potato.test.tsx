@@ -169,6 +169,40 @@ describe("P5.3 ActivityRing and HotPotatoEdge", () => {
     expect(screen.getByTestId("hybrid-token-total").textContent).toBe("219k");
   });
 
+  it("hybrid agent card colours context from Claude's compaction figure", () => {
+    renderHybridNode(
+      <HybridAgentNode
+        data={{
+          logicalId: "driver", role: "driver", runtime: "claude-code", model: null, status: "running",
+          contextAvailability: "known", contextUsedPercentage: 18, contextFresh: true,
+          contextCompactionUsedPercentage: 85,
+          canonicalSessionName: "velocity-driver@openrig-velocity",
+        }}
+      />,
+    );
+
+    const badge = screen.getByTestId("hybrid-context-badge");
+    expect(badge.textContent).toBe("18%");
+    expect(badge.className).toContain("text-red-600");
+  });
+
+  it("hybrid agent card tooltip names Claude's compaction figure beside the full window", () => {
+    renderHybridNode(
+      <HybridAgentNode
+        data={{
+          logicalId: "driver", role: "driver", runtime: "claude-code", model: null, status: "running",
+          contextAvailability: "known", contextUsedPercentage: 18, contextFresh: false,
+          contextCompactionUsedPercentage: 85,
+          canonicalSessionName: "velocity-driver@openrig-velocity",
+        }}
+      />,
+    );
+
+    const badge = screen.getByTestId("hybrid-context-badge");
+    expect(badge.textContent).toBe("18%");
+    expect(badge.getAttribute("title")).toBe("Context usage (stale sample): 18% / 85% compaction (Claude)");
+  });
+
   it("hybrid terminal hover action opens a canvas-local progressive terminal popover (coexisting under the cap)", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);

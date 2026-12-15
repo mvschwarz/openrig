@@ -3,9 +3,6 @@ import { Hono } from "hono";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -13,6 +10,7 @@ import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
 import { sessionAdminRoutes } from "../src/routes/sessions.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Set the daemon home before importing the route, including its old module-scoped resolver.
 // Only process/pane observations are scripted; both native SQLite lookups and the HTTP route are real.
@@ -60,7 +58,7 @@ function fixture(selection: Selection = "member") {
   const root = mkdtempSync(join(homes.root, "seat-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = { account: join(root, "account"), member: join(root, "member"), rig: join(root, "rig"), daemon: homes.daemon };
   for (const [key, home] of Object.entries(paths)) nativeRecords(home, key === selection ? A : B);
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const repo = new RigRepository(db), rig = repo.createRig("generation-home"), node = repo.addNode(rig.id, "worker", { runtime: "codex" });
   if (selection !== "daemon") db.prepare("UPDATE rigs SET env_json=? WHERE id=?").run(JSON.stringify({ CODEX_HOME: paths.rig }), rig.id);
   if (selection === "member" || selection === "account") db.prepare("UPDATE nodes SET env_json=? WHERE id=?").run(JSON.stringify({ CODEX_HOME: paths.member }), node.id);

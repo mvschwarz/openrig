@@ -78,6 +78,15 @@ describe("Drawer viewers (P4-1) render with canonical props", () => {
     expect(getByTestId("queue-item-viewer-empty")).toBeTruthy();
   });
 
+  it("QueueItemViewer shows a stored expiry date as informational and points to the timer", () => {
+    const expiresAt = "2026-05-06T18:30:00Z";
+    const { getByText } = render(<QueueItemViewer qitemId="qitem-expiry" expiresAt={expiresAt} />);
+
+    expect(getByText("Expiry date (informational)")).toBeTruthy();
+    expect(getByText(expiresAt)).toBeTruthy();
+    expect(getByText("rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>")).toBeTruthy();
+  });
+
   it("FileViewer renders markdown content when kind=markdown + content present", () => {
     const { getByTestId } = render(
       <FileViewer path="docs/guide.md" kind="markdown" content="# Hello" />,

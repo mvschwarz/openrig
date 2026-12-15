@@ -175,9 +175,11 @@ it.each(modes)("selector and ordinary transport: %s", async (mode) => {
     reads = 0; paneReads = 0;
     const queue = new QueueRepository(db, eventBus, { transport, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     // Exercise the actual wake consumer without an API, scheduler, or native process.
+    // The wake is for a queue row that exists and is waiting at this seat: a wake for a row that is gone is refused before it writes (#4419).
+    const row = await queue.create({ sourceSession: "fixture-sender@native-test", destinationSession: name, body: "fixture", nudge: false });
     const wake = await (queue as unknown as {
       performWakeSend(id: string, destination: string, sender: string): Promise<{ classified: string }>;
-    }).performWakeSend("fixture-q197", name, "fixture-sender@native-test");
+    }).performWakeSend(row.qitemId, name, "fixture-sender@native-test");
     expect(wake.classified).toBe(expectedSend ? "indeterminate" : "failed");
   } finally { db.close(); }
 });

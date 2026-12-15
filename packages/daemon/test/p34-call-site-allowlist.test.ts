@@ -72,8 +72,8 @@ const SANCTIONED: Record<string, { sites: number; why: string }> = {
     why: "quiet-hours hold: writes only a transition NOTE (the quiet-hold note, or the post-time 'release returned' note), never a state, in the same transaction as arming the window's quiet-release watchdog job (noteWithReleaseJob)",
   },
   "domain/queue-wake-ladder.ts": {
-    sites: 1,
-    why: "hook-review guidance on an existing prompt alert: summary + transition only, no state supplied, in the same transaction as its hook episode tag; delivery receipt and custody stay unchanged",
+    sites: 2,
+    why: "guidance on an existing prompt alert, summary + transition only, no state supplied, delivery receipt and custody unchanged: hook-review guidance in the same transaction as its hook episode tag; permission-prompt guidance once (ensureEscalationRow), in the same transaction as recording missing permission-hook evidence",
   },
   "domain/workflow-runtime.ts": {
     sites: 6,
@@ -84,8 +84,8 @@ const SANCTIONED: Record<string, { sites: number; why: string }> = {
     why: "seat removal closes only the removed generation's roster-ready notice with no-follow-on in the same transaction as deleting the node; persisted queue events are published after commit",
   },
   "domain/network/network-requests.ts": {
-    sites: 1,
-    why: "requester-question initial non-terminal wait committed atomically with its network receipt; queue notifications are deferred until the outer transaction commits",
+    sites: 5,
+    why: "new seat-owned continuation parked on the request in the same transaction; dead-request continuation made pending with its ordinary wake intent atomically; outbound request blocked on its hub item; requester-question initial non-terminal wait, both committed atomically with the network receipt; a refused question's work put back to its earlier non-terminal state (in progress, pending, or its earlier wait), checked against the recorded version in the same transaction; queue notifications are deferred until each transaction commits",
   },
   "domain/stream-intake.ts": {
     sites: 1,
@@ -226,9 +226,9 @@ describe("P34 RED 3 — the enumeration guard (rev 2: call-site granularity)", (
   it("the LIVE corpus matches the sanctioned set exactly, by CALL SITE", () => {
     const result = checkCallSites(realCorpus(), SANCTIONED);
     expect(result.violations).toEqual([]);
-    // Counts SITES, not files. 18 sites across 9 files.
+    // Counts SITES, not files. 23 sites across 9 files.
     expect(result.examined).toBe(TOTAL_SITES);
-    expect(result.examined).toBe(18);
+    expect(result.examined).toBe(23);
     expect(result.vacuous).toBe(false);
   });
 
@@ -332,6 +332,6 @@ describe("P34 RED 5 — KNOWN-NEGATIVE: a guard that examines nothing must FAIL"
   it("the LIVE run is NOT vacuous and examined the expected number of SITES", () => {
     const live = checkCallSites(realCorpus(), SANCTIONED);
     expect(live.vacuous).toBe(false);
-    expect(live.examined).toBe(18);
+    expect(live.examined).toBe(23);
   });
 });

@@ -18,6 +18,7 @@ import { allowanceLines } from "../../tui/src/usage/usage-model.js";
 import type { UsageReadOutcome } from "../src/domain/provider/usage-windows.js";
 import type { ClaudeTokenAnswer } from "../src/domain/provider/claude-token-usage.js";
 import type { ClaudeTokenIdentity } from "../src/domain/provider/provider-types.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const NOW = "2026-10-24T04:16:45.000Z";
 // Sanitized provider event: no credential, account identity, UUID or model text.
@@ -32,7 +33,7 @@ const A = { label: "First subscription", tokenFile: "/private/first.token" };
 const B = { label: "Second subscription", tokenFile: "/private/second.token" };
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const f of cleanup.splice(0).reverse()) f(); vi.unstubAllEnvs(); });
-function db() { const d = new Database(":memory:"); migrate(d, ALL_MIGRATIONS); cleanup.push(() => d.close()); return d; }
+function db() { const d = cloneAllMigrationsTestDb(); cleanup.push(() => d.close()); return d; }
 function fake(script: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "token-probe-test-")); cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, "claude"), `#!${process.execPath}\n${script}`, { mode: 0o700 });

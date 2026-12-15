@@ -217,3 +217,4 @@ describe("operatorAuthHeaders: the credential for operator-gated writes", () => 
     expect(terminalAuthHeaders()).toEqual({ Authorization: "Bearer synthetic-terminal-token" });
   });
 });
+

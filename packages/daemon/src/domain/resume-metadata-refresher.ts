@@ -18,13 +18,14 @@ import {
 } from "./native-resume-probe.js";
 import { runAsyncSite } from "./sync-site-wrap.js";
 import { isClaudeSidecarFromEarlierProcess, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
-import { observeClaudePaneRuntime, listNativeProcessesOrThrow, listNativeProcesses, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, observeClaudePaneRuntime, listNativeProcessesOrThrow, listNativeProcesses, type NativeProcessLister } from "./native-process-lineage.js";
 import { validateResumeToken } from "./resume-token-validation.js";
 import { readProcessTable, readProcessTableCensusNow } from "./process-table.js";
 import type { HomeRuntime } from "./seat-runtime-home.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { ObservationPass } from "./process-observation-pass.js";
 import { observeSolePane } from "./pane-binding-observation.js";
+import { communityHarnessOf } from "./built-in-runtimes.js";
 
 export interface ResumeRefreshSession {
   /** The seat, when known, so its own runtime home is read. */
@@ -35,6 +36,8 @@ export interface ResumeRefreshSession {
   resumeType: string | null;
   resumeToken: string | null;
   cwd?: string | null;
+  /** The community harness this session was launched for, when one was. */
+  communityHarness?: string | null;
 }
 
 interface ResumeMetadataRefresherDeps {
@@ -166,6 +169,13 @@ export class ResumeMetadataRefresher {
     const captureOpts = { attempts: fillNullOnly ? 1 : undefined, listProcesses: opts?.listProcesses };
     for (const session of sessions) {
       if (this.stopped.signal.aborted) return;
+      const harness = communityHarnessOf(session.communityHarness, session.runtime);
+      if (harness) {
+        // #4551: a launcher that names its conversation only later wrote its record after the launch wait. Only this
+        // session's own launch attempt is read, through the same checks, and only into an empty token.
+        if (!session.resumeToken) this.sessionRegistry.fillLateLaunchRecord(session.sessionId, harness);
+        continue;
+      }
       if (session.runtime === "codex") {
         const sessionCaptureOpts = { ...captureOpts, sessionId: session.sessionId, nodeId: session.nodeId };
         if (session.resumeToken) {
@@ -297,7 +307,7 @@ export class ResumeMetadataRefresher {
       const token = readClaudePidSessionId({ configDir, pid: first.process.pid, startedAt: first.process.startedAt });
       if (!token) return undefined;
       const final = await observeClaudePaneRuntime(input);
-      if (final?.fingerprint !== first.fingerprint) return undefined;
+      if (!final || !mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(final))) return undefined;
       // A pane moved to another session mid-capture shows that session's process, so membership is read again last.
       return (await this.tmuxAdapter.listPanes(sessionName, true)).some(pane => pane.id === target) ? token : undefined;
     } catch { return undefined; }

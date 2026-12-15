@@ -1,14 +1,21 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queueCommand, type QueueDeps } from "../src/commands/queue.js";
 
 // `rig queue create --return-route`: a session with no address of its own can hand over a goal with `auto`, and the CLI prints
 // the address OpenRig issued and how to read the team's questions there. Without the flag, create is unchanged.
 describe("queue create --return-route", () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   const saved = { session: process.env.OPENRIG_SESSION_NAME, rigged: process.env.RIGGED_SESSION_NAME, pane: process.env.TMUX_PANE };
   let posted: Array<Record<string, unknown>>;
   let stderr: string[];
   let exit: typeof process.exitCode;
   beforeEach(() => {
+    // Keep asserting the exact POSIX receipt on all test hosts.
+    Object.defineProperty(process, "platform", { value: "linux" });
     delete process.env.OPENRIG_SESSION_NAME; delete process.env.RIGGED_SESSION_NAME; delete process.env.TMUX_PANE;
     posted = []; stderr = []; exit = process.exitCode;
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { stderr.push(args.join(" ")); });
@@ -16,19 +23,21 @@ describe("queue create --return-route", () => {
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
   });
   afterEach(() => {
+    Object.defineProperty(process, "platform", platform);
     vi.restoreAllMocks();
     process.exitCode = exit;
     for (const [key, value] of [["OPENRIG_SESSION_NAME", saved.session], ["RIGGED_SESSION_NAME", saved.rigged], ["TMUX_PANE", saved.pane]] as const) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   });
-  const deps = (route: string | null): QueueDeps => ({
+  const deps = (route: string | null, advisories?: unknown[]): QueueDeps => ({
     lifecycleDeps: { readFile: () => null, exists: () => false, fetch: async () => ({ ok: true }) } as QueueDeps["lifecycleDeps"],
     clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {
         posted.push(body);
         return { status: 201, data: { qitemId: body.qitemId, sourceSession: route ?? body.sourceSession, destinationSession: body.destinationSession,
-          state: "pending", body: body.body, ...(route ? { returnRoute: route, returnRouteBasis: "issued-actor" } : {}) } };
+          state: "pending", body: body.body, ...(route ? { returnRoute: route, returnRouteBasis: "issued-actor" } : {}),
+          ...(advisories ? { advisories } : {}) } };
       },
     }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
   });
@@ -39,6 +48,10 @@ describe("queue create --return-route", () => {
     + "same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): rig queue update <id> "
     + "--state done --closure-reason no-follow-on --resolution '<their words>'";
   const routeLines = () => stderr.filter(l => l.startsWith("Return route: ") || l.startsWith("If this address is the person's conversation"));
+  // A conversation nothing wakes between turns hears that limit once, plainly, with no promise of delivery in the background.
+  const noWakeLine = "If this is the person's conversation, your app doesn't wake you when a background command ends (Codex doesn't) and no "
+    + "openrig plugin is working here, tell them once, now: you can collect the team's questions while you're working in a turn, but nothing "
+    + "wakes this conversation between turns, so a question that comes later waits until they next write. Don't promise delivery in the background.";
 
   it("auto needs no address of its own: it sends the request without a source and prints the issued address", async () => {
     await create(deps("conversation-3f2a9c1b7e44@kernel"), ["--return-route", "auto"]);
@@ -64,6 +77,84 @@ describe("queue create --return-route", () => {
       + "too (its hooks check only for two hours after each Claude Code turn): until "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
     expect(routeLines().at(-1)).toBe(answerLine);
+  });
+
+  it.runIf(platform.value === "win32")("runs the receipt's commands in Windows PowerShell and restores the session", async () => {
+    Object.defineProperty(process, "platform", platform);
+    const route = "conversation-3f2a9c1b7e44@kernel";
+    await create(deps(route), ["--return-route", "auto"]);
+    const [routeLine, closeLine] = routeLines();
+    const check = routeLine!.split("check that address first: ")[1]!.split(". Use the same PowerShell wrapper")[0]!;
+    const wait = routeLine!.split("after each Claude Code turn): ")[1]!;
+    const close = closeLine!.split("instead): ")[1]!.replace("<id>", "qitem-answer").replace("<their words>", "Yes, proceed");
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      "if ($PSVersionTable.PSVersion.ToString() -notlike '5.1.*') { throw 'Expected Windows PowerShell 5.1' }",
+      "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
+      "$script:polls = 0",
+      "function rig {",
+      "  [Console]::WriteLine((ConvertTo-Json -InputObject (@($env:OPENRIG_SESSION_NAME) + $args) -Compress))",
+      "  if ($args -contains '--json') {",
+      "    cmd.exe /d /c exit 0",
+      "    switch (++$script:polls) {",
+      "      1 { rig-native.cmd stderr }",
+      "      2 { rig-native.cmd }",
+      "      3 { '[]' }",
+      "      4 { '[{\"qitemId\":\"qitem-ready\"}]' }",
+      "      default { throw 'Unexpected poll' }",
+      "    }",
+      "    return",
+      "  }",
+      "  if ($env:OPENRIG_TEST_FAIL -eq '1') { rig-native.cmd; return }",
+      "  cmd.exe /d /c exit 0",
+      "}",
+      "function Start-Sleep { param([int]$Seconds) if ($Seconds -ne 20) { throw 'Unexpected polling interval' }; '[sleep]' | Write-Host }",
+      check,
+      "$env:OPENRIG_SESSION_NAME",
+      "Remove-Item Env:OPENRIG_SESSION_NAME",
+      wait,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Wait leaked its route' }",
+      close,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Close leaked its route' }",
+      "$env:OPENRIG_TEST_FAIL = '1'",
+      "$env:OPENRIG_SESSION_NAME = 'original@kernel'",
+      `try { ${close}; throw 'Close succeeded despite native failure' } catch { if ($_.Exception.Message -ne 'rig exited with code 7') { throw } }`,
+      "if ($env:OPENRIG_SESSION_NAME -ne 'original@kernel') { throw 'Failed close leaked its route' }",
+      "if ($ErrorActionPreference -ne 'Stop') { throw 'Caller preference changed' }",
+      "Remove-Item Env:OPENRIG_SESSION_NAME",
+      "function rig { throw 'Rig failed' }",
+      `try { ${check} } catch { if ($_.Exception.Message -ne 'Rig failed') { throw } }`,
+      "if (Test-Path Env:OPENRIG_SESSION_NAME) { throw 'Failed check leaked its route' }",
+    ].join("\n");
+    const fixture = mkdtempSync(join(tmpdir(), "openrig-return-route-"));
+    let lines: string[];
+    try {
+      writeFileSync(join(fixture, "rig-native.cmd"), "@echo off\r\nif \"%~1\"==\"stderr\" echo daemon unavailable 1>&2\r\nexit /b 7\r\n");
+      const result = spawnSync("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+      ], {
+        encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: fixture + delimiter + process.env.PATH },
+      });
+      if (result.error) throw result.error;
+      expect(result.status, result.stderr).toBe(0);
+      lines = result.stdout.trim().split(/\r?\n/);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+    const poll = JSON.stringify([route, "queue", "list", "--owned", "--state", "pending", "--json"]);
+    expect(lines).toEqual([
+      JSON.stringify([route, "queue", "list", "--owned", "--state", "pending,in-progress"]),
+      "original@kernel",
+      poll,
+      "[sleep]",
+      poll,
+      "[sleep]",
+      poll,
+      "[sleep]",
+      poll,
+      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
+      JSON.stringify([route, "queue", "update", "qitem-answer", "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "Yes, proceed"]),
+    ]);
   });
 
   // Slice 15: the record the openrig plugin's hooks read. Only an issued address on this host's daemon is recorded with the
@@ -235,7 +326,63 @@ describe("queue create --return-route", () => {
     expect(stderr.some(l => l.startsWith("Return route:"))).toBe(false);
   });
 
-  it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {
+  it("prints the route's lines after the receipt, so a tail of the merged output keeps them", async () => {
+    const order: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { order.push(`out ${a.join(" ")}`); });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { order.push(`err ${a.join(" ")}`); });
+    await create(deps("conversation-3f2a9c1b7e44@team"), ["--return-route", "auto"]);
+    const lastOut = order.map((line) => line.startsWith("out ")).lastIndexOf(true);
+    expect(lastOut).toBeGreaterThanOrEqual(0);
+    expect(order.findIndex((line) => line.startsWith("err Return route: conversation-3f2a9c1b7e44@team."))).toBeGreaterThan(lastOut);
+    expect(order.at(-1)).toBe(`err ${answerLine}`);
+  });
+
+  it("what OpenRig changed in a Codex config prints after the receipt, ahead of the route's lines, and leaves the receipt", async () => {
+    const told = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them: OpenRig changed "
+      + "/home/sam/.codex/config.toml, which every Codex session using that Codex home reads: added [mcp_servers.exa].";
+    const order: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { order.push(`out ${a.join(" ")}`); });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { order.push(`err ${a.join(" ")}`); });
+    await create(deps("conversation-3f2a9c1b7e44@team", [{ code: "codex_config_changed", message: told }]), ["--return-route", "auto"]);
+    const lastOut = order.map((line) => line.startsWith("out ")).lastIndexOf(true);
+    expect(lastOut).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf(`err ${told}`)).toBeGreaterThan(lastOut);
+    expect(order.findIndex((line) => line.startsWith("err Return route: "))).toBeGreaterThan(order.indexOf(`err ${told}`));
+    expect(order.at(-1)).toBe(`err ${answerLine}`);
+    expect(order.filter((line) => line.startsWith("out ")).join("\n")).not.toContain("OpenRig changed");
+  });
+
+  it("asks for the no-wake statement once, between the route line and the answer line", async () => {
+    await create(deps("conversation-3f2a9c1b7e44@team"), ["--return-route", "auto"]);
+    const at = stderr.indexOf(noWakeLine);
+    expect(at).toBeGreaterThan(stderr.findIndex((line) => line.startsWith("Return route: ")));
+    expect(stderr.indexOf(answerLine)).toBeGreaterThan(at);
+    expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
+  });
+
+  // The daemon says whether the creator is the person's conversation. A seat that names a route reads the route's lines without
+  // the no-wake advice; the person's conversation keeps it, and so does a reply that doesn't say (an older daemon).
+  const namedRoute = (sourceIsConversation: boolean): QueueDeps => ({ ...deps(null), clientFactory: () => ({
+    post: async (_url: string, body: Record<string, unknown>) => {
+      posted.push(body);
+      return { status: 201, data: { qitemId: "qitem-x", sourceSession: body.sourceSession, destinationSession: body.destinationSession,
+        state: "pending", body: body.body, returnRoute: "conversation-5d1e8a2c9b30@team", returnRouteBasis: "named", sourceIsConversation } };
+    },
+  }) as unknown as ReturnType<QueueDeps["clientFactory"]> });
+
+  it("a seat that names a route gets its lines without the no-wake statement", async () => {
+    await create(namedRoute(false), ["--source", "dev-build@starter", "--return-route", "conversation-5d1e8a2c9b30@team"]);
+    expect(stderr.some((line) => line.startsWith("Return route: conversation-5d1e8a2c9b30@team. "))).toBe(true);
+    expect(stderr).toContain(answerLine);
+    expect(stderr).not.toContain(noWakeLine);
+  });
+
+  it("the person's conversation naming its own address keeps the no-wake statement, once", async () => {
+    await create(namedRoute(true), ["--source", "conversation-5d1e8a2c9b30@team", "--return-route", "conversation-5d1e8a2c9b30@team"]);
+    expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
+  });
+
+  it("an inherited route prints delegation advice and no answer instructions", async () => {
     const d: QueueDeps = { ...deps(null), clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {
         posted.push(body);
@@ -244,8 +391,8 @@ describe("queue create --return-route", () => {
       },
     }) as unknown as ReturnType<QueueDeps["clientFactory"]> };
     await create(d, ["--source", "dev-build@starter"]);
-    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, carried from the routed work you hold. This work's questions "
-      + "and its seats' prompts (not choice dialogs) go to that conversation as tasks."]);
+    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, inherited from work addressed to you. When delegating a goal, copy its recorded route "
+      + "with --return-route <address>, including after blocking it. Questions use that route; ask for results by handoff."]);
   });
 
   it("relay-answer's help sends an ordinary question at the person's own conversation to its close, and a permission ask to its decision", () => {

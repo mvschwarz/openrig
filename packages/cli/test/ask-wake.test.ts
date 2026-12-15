@@ -63,6 +63,17 @@ console.log(JSON.stringify({runPresent:process.env.OPENRIG_RUN_ID!==undefined,to
     expect(call[1]).toContain("tok");
   });
 
+  it("identifies a runtime that could not be started", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wake-empty-path-"));
+    try {
+      vi.stubEnv("PATH", dir);
+      const out = await runWake({ runner: defaultWakeRunner }, { runtime: "codex", token: "fixture-token", question: "fixture question" });
+      expect(out.failed).toBe(true);
+      expect(out.message).toContain("codex: ENOENT");
+      expect(out.message).not.toContain("fixture");
+    } finally { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("reports a timeout honestly — never a silent hang", async () => {
     const runner: WakeRunner = vi.fn(async () => ({ stdout: "", stderr: "", code: null, timedOut: true }));
     const out = await runWake({ runner }, { question: "q?", token: "tok", runtime: "claude", timeoutMs: 1000 });

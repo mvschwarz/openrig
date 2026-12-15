@@ -6,15 +6,13 @@ import { mkdtempSync, rmSync, writeFileSync, renameSync, unlinkSync, utimesSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { WorkflowSpecCache } from "../src/domain/workflow-spec-cache.js";
 import { scanWorkflowSpecFolder, scanWorkflowSpecs } from "../src/domain/spec-library-workflow-scanner.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const spec = (version: string) => `workflow:
   id: wf-keep
@@ -55,8 +53,7 @@ describe("workflow spec file removal keeps versions pinned by unfinished work (#
   const base = Math.floor(Date.now() / 1000) - 1000;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     db.prepare(`INSERT INTO rigs (id, name) VALUES ('r-1', 'rig')`).run();
     const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });

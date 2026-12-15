@@ -308,11 +308,14 @@ rig workflow instantiate ./spec.workflow.md \
   `--slice` take the same ids as the slice routes. `rig workflow run` takes the
   same flags. The CLI refuses what it can check itself (an id of the wrong shape,
   a reserved tag, a tag that contradicts a flag) as a usage error, before
-  anything is sent. Only the daemon knows the catalog, so a mistyped `--project`
-  is **not refused**: the daemon creates the instance unscoped, its packets carry
+  anything is sent. The daemon checks the project catalog. With an unkeyed
+  start, an unknown `--project` creates an unscoped instance. Its packets carry
   no scope tags, and the CLI prints a warning on stderr (also with `--json`)
-  that names the instance and says the scope was not applied. The CLI does not
-  retry; instantiating again creates a second instance.
+  that names the instance and says the scope was not applied. Another unkeyed
+  start creates a separate instance. With a new `--operation-key`, the daemon
+  rejects invalid scope or an unknown project before creating an instance. An
+  exact replay of a committed request can still recover the original receipt
+  after its project has been removed from the catalog.
 - Packets carry `project:<id>`, `mission:<id>` and `slice:<id>` for the parts
   you set, then your `--tags`, after the tags the workflow system writes. Tags
   compose as in `rig queue create`: duplicates collapse, so `--slice S --tags

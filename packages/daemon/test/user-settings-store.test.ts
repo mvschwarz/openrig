@@ -61,6 +61,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
     "RIGGED_PORT", "RIGGED_HOST", "RIGGED_DB",
@@ -163,6 +164,9 @@ describe("SettingsStore (User Settings v0)", () => {
       "daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
       // #3637 — how long a start waits for its child's readiness.
       "daemon.start_readiness_wait_seconds",
+      "daemon.queue_wait_max_seconds",
+      // The browser boundary's two allowlists, saved.
+      "daemon.allowed_hosts", "daemon.allowed_origins",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -219,6 +223,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable daemon auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
       "policies.idle_gate_qitem.active_wake_interval_seconds",
@@ -266,6 +271,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "acp.to",
       // OPR.0.4.6.FS-1 W2 — queue-retention maintenance knobs.
       "retention.enabled",
+      "retention.recaps_keep",
       "retention.transitions_days",
       "retention.watchdog_days",
       "retention.usage_samples_days", // 51-08 A2 (plan-lock rev-1): the PM-ruled 14d telemetry window
@@ -279,9 +285,10 @@ describe("SettingsStore (User Settings v0)", () => {
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",
-      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age.
+      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age + pass row cap.
       "queue.stuck_sweep_interval_seconds",
       "queue.stuck_sweep_unclaimed_age_minutes",
+      "queue.stuck_sweep_max_rows_per_pass",
       // S01 — wake-or-escalate ladder knobs.
       "queue.wake_retry_interval_seconds",
       "queue.wake_retry_cap",
@@ -518,6 +525,12 @@ describe("SettingsStore (User Settings v0)", () => {
           .toThrow(/positive integer/i);
       }
     }
+    for (const raw of ["3junk", "60.5", "-1"]) {
+      expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", raw), `queue.stuck_sweep_max_rows_per_pass must reject ${raw}`)
+        .toThrow(/non-negative integer/i);
+    }
+    expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", "0")).not.toThrow();
+    expect(store.resolveOne("queue.stuck_sweep_max_rows_per_pass")).toMatchObject({ value: 0, source: "file" });
   });
 
   it("W2c idle-gate-qitem cadence resolves env over file", () => {
@@ -781,6 +794,18 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(store.resolveOne("recovery.provider_auth_env_allowlist").value).toBe("");
     store.set("recovery.provider_auth_env_allowlist", "ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN");
     expect(store.resolveConfig().recoveryProviderAuthEnvAllowlistRaw).toBe("ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN");
+  });
+
+  it.runIf(process.platform === "win32")("a Windows config file spelling the legacy slices default with other separators reads as the default, as the CLI reads it", () => {
+    writeFileSync(configPath, JSON.stringify({ workspace: { root: "C:\\ws", slicesRoot: "C:/ws/slices" } }));
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("workspace.slices_root")).toMatchObject({ source: "default" });
+  });
+
+  it("a distinct slices override is kept as the file's value, not treated as the legacy default", () => {
+    writeFileSync(configPath, JSON.stringify({ workspace: { root: join(tmpDir, "ws"), slicesRoot: join(tmpDir, "elsewhere") } }));
+    const store = new SettingsStore(configPath);
+    expect(store.resolveOne("workspace.slices_root")).toMatchObject({ value: join(tmpDir, "elsewhere"), source: "file" });
   });
 
   it("per-subdir override beats the workspace.root cascade", () => {
@@ -1154,3 +1179,35 @@ describe("compaction preparation root", () => {
 
 });
 
+describe("compaction live-conversation delay", () => {
+  let tmpDir: string, configPath: string;
+  let restoreEnv: () => void;
+  beforeEach(() => {
+    restoreEnv = clearEnv();
+    tmpDir = mkdtempSync(join(tmpdir(), "live-conversation-settings-"));
+    configPath = join(tmpDir, "config.json");
+  });
+  afterEach(() => { restoreEnv(); rmSync(tmpDir, { recursive: true, force: true }); });
+  const key = "policies.claude_compaction.live_conversation_max_delay_minutes";
+  it("is off (0) by default, round-trips through the file and the env, and resets to off", () => {
+    const store = new SettingsStore(configPath);
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(0);
+    store.set(key, "20");
+    expect(store.resolveOne(key)).toMatchObject({ value: 20, source: "file" });
+    expect(new SettingsStore(configPath).resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(20);
+    process.env.OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES = "5";
+    try {
+      expect(store.resolveOne(key)).toMatchObject({ value: 5, source: "env" });
+    } finally { delete process.env.OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES; }
+    store.reset(key);
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(0);
+    store.set(key, "60");
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(60);
+  });
+  it.each(["-1", "61", "1.5", "abc", "20m"])("rejects %j without replacing a valid delay", (value) => {
+    const store = new SettingsStore(configPath);
+    store.set(key, "15");
+    expect(() => store.set(key, value)).toThrow();
+    expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(15);
+  });
+});

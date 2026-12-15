@@ -22,7 +22,7 @@ export function localRead(request: LocalRequest) {
         let canonical = source!;
         try { canonical = fs.realpathSync(source!); } catch { /* the selected read reports the actual error */ }
         const root = [...roots].sort((a, b) => b.canonicalPath.length - a.canonicalPath.length)
-          .find((r) => canonical === r.canonicalPath || canonical.startsWith(r.canonicalPath + path.sep));
+          .find((r) => canonical === r.canonicalPath || canonical.startsWith(path.join(r.canonicalPath, path.sep)));
         return { label, kind, source, root: root?.name ?? "", path: root ? path.relative(root.canonicalPath, canonical) : "",
           ...(!source ? { error: "Source is not configured" } : !root ? { error: "Source is outside files.allowlist; no local read permitted" } : {}) };
       }),

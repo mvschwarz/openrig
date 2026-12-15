@@ -41,6 +41,7 @@ function mockTmux() {
 function mockClaudeFs(files?: Record<string, string>): ClaudeAdapterFsOps & { _store: Record<string, string> } {
   const store: Record<string, string> = { ...files };
   return {
+    ...memoryProjectionFiles(store),
     readFile: (p: string) => {
       if (p in store) return store[p]!;
       throw Object.assign(new Error(`Not found: ${p}`), { code: "ENOENT" });
@@ -48,7 +49,6 @@ function mockClaudeFs(files?: Record<string, string>): ClaudeAdapterFsOps & { _s
     writeFile: (p: string, c: string) => { store[p] = c; },
     exists: (p: string) => p in store,
     mkdirp: () => {},
-    copyFile: () => {},
     listFiles: (dir: string) => Object.keys(store).filter((k) => k.startsWith(dir + "/")).map((k) => k.slice(dir.length + 1)),
     _store: store,
   } as ClaudeAdapterFsOps & { _store: Record<string, string> };
@@ -57,6 +57,7 @@ function mockClaudeFs(files?: Record<string, string>): ClaudeAdapterFsOps & { _s
 function mockCodexFs(files?: Record<string, string>): CodexAdapterFsOps & { _store: Record<string, string> } {
   const store: Record<string, string> = { ...files };
   return {
+    ...memoryProjectionFiles(store),
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
     exists: (p: string) => p in store,

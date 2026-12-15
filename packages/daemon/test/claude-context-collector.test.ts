@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -28,6 +29,20 @@ const VALID_STATUS_LINE = JSON.stringify({
     five_hour: { used_percentage: 42, resets_at: "2026-08-04T15:00:00.000Z" },
     seven_day: { used_percentage: 7, resets_at: "2026-08-10T00:00:00.000Z" },
   },
+});
+
+// The collector names its sidecars from OPENRIG_SESSION_NAME when it is set,
+// so a runner inside a managed seat would otherwise redirect every fixture's
+// expected dev-impl@test.json output. Keep the runner's seat out of the
+// tests; tests that need a seat set it explicitly in the spawned env.
+let savedSessionName: string | undefined;
+beforeEach(() => {
+  savedSessionName = process.env.OPENRIG_SESSION_NAME;
+  delete process.env.OPENRIG_SESSION_NAME;
+});
+afterEach(() => {
+  if (savedSessionName === undefined) delete process.env.OPENRIG_SESSION_NAME;
+  else process.env.OPENRIG_SESSION_NAME = savedSessionName;
 });
 
 describe("Claude Status Line Collector Script", () => {
@@ -174,6 +189,98 @@ describe("Claude Status Line Collector Script", () => {
     const content = JSON.parse(readFileSync(sessionSidecar, "utf-8"));
     expect(content.session_name).toBe("dev-impl@test");
     expect(content.context_window.used_percentage).toBe(67);
+  });
+
+  it("keeps two managed seats with a shared conversation title in one project from overwriting each other", () => {
+    const projectDir = join(tmpDir, "shared-project");
+    const contextDir = join(tmpDir, "context");
+    const usageDir = join(tmpDir, "provider-usage");
+    mkdirSync(projectDir, { recursive: true });
+    const seats = [
+      { seatSession: "dev-impl@test", sessionId: "conversation-impl", usedPercentage: 42 },
+      { seatSession: "dev-review@test", sessionId: "conversation-review", usedPercentage: 47 },
+    ];
+
+    for (const seat of seats) {
+      const statusLine = JSON.parse(VALID_STATUS_LINE);
+      statusLine.session_name = "shared-project";
+      statusLine.session_id = seat.sessionId;
+      statusLine.context_window.used_percentage = seat.usedPercentage;
+      statusLine.rate_limits.five_hour.used_percentage = seat.usedPercentage;
+      const result = spawnSync(process.execPath, [collectorPath, contextDir, usageDir], {
+        cwd: projectDir,
+        encoding: "utf-8",
+        input: JSON.stringify(statusLine),
+        env: { ...process.env, OPENRIG_SESSION_NAME: seat.seatSession },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toBe("");
+    }
+
+    const filenames = seats.map((seat) => `${seat.seatSession}.json`).sort();
+    expect(readdirSync(contextDir).sort()).toEqual(filenames);
+    expect(readdirSync(usageDir).sort()).toEqual(filenames);
+    for (const seat of seats) {
+      const sample = JSON.parse(readFileSync(join(contextDir, `${seat.seatSession}.json`), "utf-8"));
+      expect(sample).toMatchObject({
+        session_name: seat.seatSession,
+        session_id: seat.sessionId,
+        context_window: { used_percentage: seat.usedPercentage },
+      });
+      const usage = JSON.parse(readFileSync(join(usageDir, `${seat.seatSession}.json`), "utf-8"));
+      expect(usage).toMatchObject({
+        seatSession: seat.seatSession,
+        rateLimits: { five_hour: { usedPercent: seat.usedPercentage } },
+      });
+    }
+  });
+
+  it.each([
+    { sessionName: "standalone-title", sessionKey: "standalone-title" },
+    { sessionName: undefined, sessionKey: "sess-123" },
+  ])("keeps standalone session_name=$sessionName fallback for both sidecars", ({ sessionName, sessionKey }) => {
+    const contextDir = join(tmpDir, "context");
+    const usageDir = join(tmpDir, "provider-usage");
+    const statusLine = JSON.parse(VALID_STATUS_LINE);
+    statusLine.session_name = sessionName;
+    const env = { ...process.env };
+    delete env.OPENRIG_SESSION_NAME;
+    const result = spawnSync(process.execPath, [collectorPath, contextDir, usageDir], {
+      encoding: "utf-8",
+      input: JSON.stringify(statusLine),
+      env,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(readdirSync(contextDir)).toEqual([`${sessionKey}.json`]);
+    expect(readdirSync(usageDir)).toEqual([`${sessionKey}.json`]);
+    const sample = JSON.parse(readFileSync(join(contextDir, `${sessionKey}.json`), "utf-8"));
+    expect(sample.session_name).toBe(sessionName ?? null);
+    expect(sample.session_id).toBe("sess-123");
+    const usage = JSON.parse(readFileSync(join(usageDir, `${sessionKey}.json`), "utf-8"));
+    expect(usage.seatSession).toBe(sessionKey);
+  });
+
+  it("preserves explicit JSON output targets for a managed seat", () => {
+    const outputPath = join(tmpDir, "context", "explicit.json");
+    const usagePath = join(tmpDir, "provider-usage", "explicit-usage.json");
+    const seatSession = "managed-seat@test";
+    const result = spawnSync(process.execPath, [collectorPath, outputPath, usagePath], {
+      encoding: "utf-8",
+      input: VALID_STATUS_LINE,
+      env: { ...process.env, OPENRIG_SESSION_NAME: seatSession },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(readdirSync(dirname(outputPath))).toEqual(["explicit.json"]);
+    expect(readdirSync(dirname(usagePath))).toEqual(["explicit-usage.json"]);
+    const sample = JSON.parse(readFileSync(outputPath, "utf-8"));
+    expect(sample.session_name).toBe(seatSession);
+    expect(sample.session_id).toBe("sess-123");
+    const usage = JSON.parse(readFileSync(usagePath, "utf-8"));
+    expect(usage.seatSession).toBe(seatSession);
   });
 
   it("writes a seat-keyed subscription provider_usage cache atomically from rate_limits", () => {
@@ -340,14 +447,14 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
       written[settingsPath] = JSON.stringify({ statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov", padding: 2 } });
       await deliver();
       const statusLine = JSON.parse(written[settingsPath]!).statusLine;
-      expect(statusLine.command).toBe(`exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
+      expect(statusLine.command).toBe(`exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
       expect(statusLine.padding).toBe(2);
     });
 
     it("refreshes the three-token collector command OpenRig wrote before provider usage", async () => {
       written[settingsPath] = JSON.stringify({ statusLine: { type: "command", command: "node /project/.openrig/context-collector.cjs /old/state/context" } });
       await deliver();
-      expect(JSON.parse(written[settingsPath]!).statusLine.command).toBe(`exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
+      expect(JSON.parse(written[settingsPath]!).statusLine.command).toBe(`exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
     });
 
     it("installs the collector into a status line that has no command", async () => {
@@ -392,7 +499,7 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
       expect(written[settingsPath]).toContain(contextCollectorPath(tmpDir));
       expect(JSON.parse(written[settingsPath]!).statusLine).toEqual({
         type: "command",
-        command: `exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`,
+        command: `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`,
       });
     });
   });
@@ -687,7 +794,7 @@ describe("instance-owned collector provisioning", () => {
     expect(existsSync(join(f.cwd, ".openrig"))).toBe(false);
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
     expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toBe(
-      `exec ${shellQuote(process.execPath)} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
+      `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
     );
     expect(f.fsOps.copyFile).toHaveBeenCalledWith(f.asset, f.dest, { atomicOnly: true });
 
@@ -719,14 +826,14 @@ describe("instance-owned collector provisioning", () => {
       collectorAssetPath: f.asset, fsOps: f.fsOps, isSharedLegacyCollector: () => adopted });
     const warnings: string[] = [];
     expect(adapter.stageContextCollector()).toBe(f.dest);
-    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "new-seat", warnings)?.apply();
     expect(warnings).toEqual([]);
     expect(JSON.parse(readFileSync(f.settings, "utf8"))).toEqual({
       statusLine: adopted ? line : { padding: 2 }, hooks: { Stop: [{ hooks: adopted ? [hook, userHook] : [userHook] }] }, env: { KEEP: "yes" },
     });
     expect(existsSync(legacy)).toBe(adopted);
     const first = statSync(f.settings).ino;
-    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "new-seat", warnings)?.apply();
     expect(statSync(f.settings).ino).toBe(first);
   });
 

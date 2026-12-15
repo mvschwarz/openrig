@@ -10,13 +10,13 @@ import { ACTIVATION_KIND, AUTHORIZATION_KIND, authorizationDigest, parseAuthoriz
 import { QueueTransferSource } from "../src/domain/queue-transfer-relinquish.js";
 import { mappingDigest } from "../src/domain/queue-transfer-mapping.js";
 import { replayTransfer, transferStatus } from "../src/domain/queue-transfer-recovery.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
 let repo: QueueRepository;
 let source: QueueTransferSource;
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled');
     INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body)
     VALUES ('qitem-a', '1', '1', 'a@old', 'b@old', 'pending', 'selected'),

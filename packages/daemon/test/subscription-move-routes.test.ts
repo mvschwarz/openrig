@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MOVE_REPORT_TAG } from "../src/domain/provider/subscription-move-report.js";
 import { providerRoutes } from "../src/routes/provider.js";
 import { moveReport } from "./helpers/move-report-fixture.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Slice 18 — filing a move report makes one queue item to whoever asked, tagged subscription-move, as the sender; the
 // read gives the Fleet app and the agent the reports back, with follow-ups chained and anything unreadable named.
@@ -23,8 +21,7 @@ describe("subscription move report routes", () => {
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     queue = new QueueRepository(db, new EventBus(db));
     app = new Hono();
     app.use("*", async (c, next) => { c.set("queueRepo" as never, queue); await next(); });

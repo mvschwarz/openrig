@@ -188,6 +188,73 @@ describe("annotateInputBox: Claude Code", () => {
   it("an unreadable screen is unknown, never a guess", () => {
     expect(annotateInputBox(null, cursorAt(2, 2), "claude-code")).toMatchObject({ status: "unknown", confidence: "unknown", input: null });
   });
+
+  // #4630: a draft can hold an indented rule and an indented prompt glyph. The box is the composer's outer frame, at the
+  // indent of its closing rule, as the fleet's empty-box check reads it (#4488): rows nested in a draft never open or close it.
+  describe("a draft holding a nested rule and prompt glyph (#4630)", () => {
+    const NESTED_RULE = `  ${"─".repeat(40)}`;
+    /** The idle frame with its prompt row replaced by these rows, unstyled text in a styled capture. */
+    function withRows(rows: string[]): { screen: string; row: number } {
+      const lines = frame("claude-code-2.1.296/openrig-seat-accept-edits-idle.txt");
+      const row = lines.findLastIndex((line) => line.startsWith("❯"));
+      lines.splice(row, 1, ...rows);
+      return { screen: STYLED + lines.join("\n"), row };
+    }
+
+    it("the issue's screen: a draft ending in a nested rule and an empty nested prompt row is the person's whole draft", () => {
+      for (const last of ["  ❯", "  ❯ "]) {
+        const { screen, row } = withRows(["❯ note", NESTED_RULE, last]);
+        // The cursor after the draft, on its last row, and moved up into its first.
+        for (const cursor of [cursorAt(4, row + 2), cursorAt(6, row)]) {
+          const box = annotateInputBox(screen, cursor, "claude-code");
+          expect([last, cursor.y, box.status]).toEqual([last, cursor.y, "typed"]);
+          expect(box.input).toMatchObject({ startRow: row, endRow: row + 2, text: `note\n${"─".repeat(40)}\n❯` });
+        }
+      }
+    });
+
+    it("a nested prompt row framed by nested rules isn't an empty box, with the cursor on it or not", () => {
+      const { screen, row } = withRows(["❯ note", NESTED_RULE, "  ❯", NESTED_RULE]);
+      for (const cursor of [cursorAt(4, row + 2), cursorAt(42, row + 3), null]) {
+        const box = annotateInputBox(screen, cursor, "claude-code");
+        expect([cursor?.y ?? null, box.status]).not.toEqual([cursor?.y ?? null, "empty"]);
+        expect(box.input).toMatchObject({ startRow: row, endRow: row + 3, text: `note\n${"─".repeat(40)}\n❯\n${"─".repeat(40)}` });
+      }
+      expect(annotateInputBox(screen, cursorAt(42, row + 3), "claude-code")).toMatchObject({ status: "typed", confidence: "high" });
+    });
+
+    it("a prompt row nested directly inside the frame isn't the box's input row", () => {
+      const { screen, row } = withRows(["  ❯"]);
+      expect(annotateInputBox(screen, cursorAt(4, row), "claude-code")).toMatchObject({ status: "no-input-box", input: null });
+    });
+
+    // A rule drawn below the box, as a custom statusLine can draw one, plain or titled: the box is still the one its own
+    // closing rule frames. A draft there reads typed, so a send with draft_delivery refuse is still refused.
+    it("a rule drawn below the box leaves the box found: a draft is typed, an empty box empty", () => {
+      for (const below of ["─".repeat(80), "─── main ───"]) {
+        const draft = withRows(["❯ unfinished note"]);
+        const box = annotateInputBox(`${draft.screen}\n${below}`, cursorAt(17, draft.row), "claude-code");
+        expect([below, box.status, box.confidence]).toEqual([below, "typed", "high"]);
+        expect(box.input).toMatchObject({ startRow: draft.row, endRow: draft.row, text: "unfinished note" });
+        const empty = withRows(["❯ "]);
+        expect([below, annotateInputBox(`${empty.screen}\n${below}`, cursorAt(2, empty.row), "claude-code").status]).toEqual([below, "empty"]);
+      }
+      const nested = withRows(["❯ note", NESTED_RULE, "  ❯"]);
+      expect(annotateInputBox(`${nested.screen}\n${"─".repeat(80)}`, cursorAt(4, nested.row + 2), "claude-code"))
+        .toMatchObject({ status: "typed", input: { startRow: nested.row, endRow: nested.row + 2 } });
+    });
+
+    // PR #4646 review (CodeRabbit 4832801235): an indented rule below the box can pair with an indented rule in earlier
+    // output at the same indent. That span crosses the box's own frame, a shallower rule, so it isn't a box.
+    it("an indented rule below the box and one in earlier output don't make a box across the real frame", () => {
+      const rule = "─".repeat(8), indented = `  ${"─".repeat(6)}`;
+      const screen = STYLED + [indented, "  ❯ example", rule, "❯ ", rule, indented].join("\n");
+      expect(annotateInputBox(screen, cursorAt(2, 3), "claude-code")).toMatchObject({ status: "empty", confidence: "high", input: null });
+      const draft = STYLED + [indented, "  ❯ example", rule, "❯ unfinished note", rule, indented].join("\n");
+      expect(annotateInputBox(draft, cursorAt(17, 3), "claude-code"))
+        .toMatchObject({ status: "typed", input: { startRow: 3, endRow: 3, text: "unfinished note" } });
+    });
+  });
 });
 
 describe("annotateInputBox: Codex", () => {
@@ -354,5 +421,19 @@ describe("rig capture reports the input box for agent seats only, leaving the pa
       expect(r.inputBox).toMatchObject({ status: "unknown", confidence: "unknown", input: null });
       expect(r.inputBox.hint).toContain("wasn't read");
     }
+  });
+});
+
+describe("annotateInputBox: Codex 0.171.0 at 80 columns, the status line wrapped (#14)", () => {
+  const read = (name: string) => readFileSync(new URL(`./fixtures/input-box/codex-0.171.0/${name}`, import.meta.url), "utf8");
+  const cursor = (name: string) => {
+    const [x, y, width, height] = read(`${name}.cursor.txt`).trim().split("|").map(Number);
+    return { x: x!, y: y!, width: width!, height: height! };
+  };
+  it("OpenRig's staged message reads typed, with high confidence", () => {
+    expect(annotateInputBox(read("staged-envelope.styled.txt"), cursor("staged-envelope"), "codex")).toMatchObject({ status: "typed", confidence: "high" });
+  });
+  it.each(["idle", "cleared-without-enter"])("%s reads empty", (name) => {
+    expect(annotateInputBox(read(`${name}.styled.txt`), cursor(name), "codex")).toMatchObject({ status: "empty", confidence: "high" });
   });
 });

@@ -2,8 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Command } from "commander";
-import { formatDaemonHostForUrl } from "../client.js";
+import { formatDaemonHostForUrl, openRigUrlHeaders } from "../client.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
+import { redirectWithHeaders, redirectNotFollowed } from "@openrig/daemon/host-headers";
 
 export interface StartupProofDeps {
   env?: NodeJS.ProcessEnv;
@@ -68,9 +69,14 @@ export async function submitStartupProof(
     throw new Error("OpenRig startup proof endpoint is unavailable");
   }
 
+  // OPENRIG_URL's entrance may want its headers (a sign-in door's pass); only for that origin, never the local daemon or another address.
+  const extra = openRigUrlHeaders(endpoint.baseUrl, env);
+  const redirect = redirectWithHeaders(extra, undefined);
   const res = await fetchImpl(new URL("/api/activity/hooks", endpoint.baseUrl).toString(), {
     method: "POST",
+    ...(redirect ? { redirect } : {}),
     headers: {
+      ...extra,
       "content-type": "application/json",
       authorization: `Bearer ${endpoint.token}`,
     },
@@ -83,6 +89,9 @@ export async function submitStartupProof(
       answer: input.answer,
     }),
   });
+  if (Object.keys(extra).length && res.status >= 300 && res.status < 400) {
+    throw new Error(`startup_proof rejected: ${redirectNotFollowed(res.status)}`);
+  }
   const text = await res.text();
   let parsed: unknown;
   try {

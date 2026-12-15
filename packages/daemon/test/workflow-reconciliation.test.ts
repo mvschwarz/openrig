@@ -4,8 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import YAML from "yaml";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -16,6 +14,7 @@ import { buildExecutionView } from "../src/domain/execution-view.js";
 import { workflowRoutes } from "../src/routes/workflow.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { Hono } from "hono";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("one preserved running graph and recoverable revision decision", () => {
   let db: ReturnType<typeof createDb>, bus: EventBus, queue: QueueRepository, runtime: WorkflowRuntime;
@@ -36,7 +35,7 @@ describe("one preserved running graph and recoverable revision decision", () => 
     } } } } };
     plan = { kind: "mission", metadata: { name: "trial" }, composition: { slices: [{ ref: "slices/01-child/slice.yaml", order: 10 }] }, sdlc: { catalog: { address: "first.md" } }, lifecycle: { profile: "release", mode: "extend", workflow: { steps: [] } } };
     write(join(mission, "slices", "01-child", "slice.yaml"), { kind: "slice", metadata: { id: "child" }, composition: { mission: "../../mission.yaml" } });
-    save(); db = createDb(); migrate(db, ALL_MIGRATIONS);
+    save(); db = createAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs(id,name) VALUES('r','rig')").run();
     bus = new EventBus(db); sends = [];
     queue = new QueueRepository(db, bus, { validateRig: () => true, transport: { send: async (_to, message) => { sends.push(message); return { ok: true, verified: true }; } } });

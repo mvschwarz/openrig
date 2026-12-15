@@ -148,7 +148,15 @@ export function QueueItemViewer({
         <FieldRow label="To" value={handedOffTo} show={fullDetail} mono />
         <FieldRow label="Blocked on" value={blockedOn} show={fullDetail} mono />
         <FieldRow label="Claimed" value={claimedAt} show={fullDetail} testId="qitem-claimed" />
-        <FieldRow label="Expires" value={expiresAt} show={fullDetail} />
+        <FieldRow label="Expiry date (informational)" value={expiresAt} show={fullDetail} mono />
+        {expiresAt ? (
+          <p className="text-on-surface-variant">
+            For a reminder, use{" "}
+            <code className="break-words">
+              {"rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>"}
+            </code>
+          </p>
+        ) : null}
         <FieldRow label="Closure due" value={closureRequiredAt} show={fullDetail} />
         <FieldRow label="Last nudge" value={lastNudgeAttempt} show={fullDetail} />
         <FieldRow label="Nudge result" value={lastNudgeResult} show={fullDetail} />

@@ -67,7 +67,9 @@ function makeDeps(opts?: {
             if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
             const created = [...calls].reverse().find((call) => call.method === "POST" && call.path === "/api/queue/create")?.body as Record<string, unknown> | undefined;
             const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => created && created[k] !== undefined ? [[k, created[k]]] : []));
-            return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!) } };
+            // #4345 item 10: a current daemon says which side it read back.
+            const sideApplied = new URLSearchParams(path.split("?")[1]).get("side");
+            return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!), sideApplied } };
           }
           const transitionMatch = /^\/api\/queue\/([^/]+)\/transitions$/.exec(path);
           if (transitionMatch) {
@@ -2820,6 +2822,50 @@ describe("rig queue CLI", () => {
     expect(process.exitCode).toBe(1);
     expect(errors.join("\n")).toMatch(/--owned.*OPENRIG_SESSION_NAME.*RIGGED_SESSION_NAME/i);
     expect(calls.some((call) => call.method === "GET" && call.path.startsWith("/api/queue/list"))).toBe(false);
+  });
+
+  it.each([[], ["--json"]])("list --mine without either seat identity warns and keeps the unfiltered list %j", async (...mode) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
+    const listCall = async (...args: string[]) => {
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      logs.length = 0;
+      errors.length = 0;
+      await program.parseAsync(["node", "rig", "queue", "list", ...args, ...mode]);
+      return {
+        paths: calls.filter((call) => call.method === "GET" && call.path.startsWith("/api/queue/list")).map((call) => call.path),
+        stdout: [...logs],
+        stderr: errors.join("\n"),
+      };
+    };
+
+    const plain = await listCall();
+    const mine = await listCall("--mine");
+
+    expect(process.exitCode).toBeUndefined();
+    expect(mine.paths).toEqual(plain.paths);
+    expect(mine.stdout).toEqual(plain.stdout);
+    expect(plain.stderr).not.toMatch(/--mine/);
+    expect(mine.stderr).toMatch(/--mine could not identify a seat.*not filtered by caller identity/i);
+    expect(mine.stderr).toMatch(/OPENRIG_SESSION_NAME.*RIGGED_SESSION_NAME.*--source.*--destination/);
+
+    const filtered = await listCall("--mine", "--source", "lead@r", "--destination", "next@r");
+    expect(filtered.paths).toHaveLength(1);
+    expect(filtered.paths[0]).toContain("sourceSession=lead%40r");
+    expect(filtered.paths[0]).toContain("destinationSession=next%40r");
+    expect(filtered.paths[0]).not.toContain("as=");
+    expect(filtered.stderr).toMatch(/--mine could not identify a seat/);
+  });
+
+  it("list --mine with a known seat does not warn", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "dev1-driver@openrig-delivery");
+    const { deps } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--mine", "--json"]);
+    expect(errors.join("\n")).not.toMatch(/--mine could not identify/);
   });
 
   it("S4b RED: list help distinguishes destination-owned obligations from --mine's authored union", () => {

@@ -2,15 +2,13 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { HealthPolicyStore } from "../src/domain/health-policy.js";
 import { PassiveCeremonySource } from "../src/domain/health-passive-ceremony.js";
 import { HealthProjectionService } from "../src/domain/health-detectors.js";
 import { delegatedPostureFixture } from "./helpers/delegated-posture.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Follow-up to #2762/#2889: `daemon@kernel` and every `system:*` actor are the same class of daemon bookkeeping as
 // `*@system`, so process.ceremony-amplification leaves them out of the count, the basis and the reported ids.
@@ -59,7 +57,7 @@ async function setup(family: Family, ceremonyTransitions?: number) {
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(workspace, "project.yaml"), "kind: project\nmetadata: {id: project}\n");
   writeFileSync(join(workspace, "SPEC.md"), "# Product intent\nCaptured coordination families.");
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
   const queue = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   for (const m of family.members) {
     await queue.create({ qitemId: m.qitemId, sourceSession: m.sourceSession, destinationSession: m.destinationSession, body: "captured family member", tags: m.tags, nudge: false });

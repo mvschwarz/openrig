@@ -26,4 +26,11 @@ describe("OMP adoption resume token capture", () => {
     );
     expect(result).toEqual({ outcome: "skipped", reason: "invalid_token" });
   });
+
+  it.runIf(process.platform === "win32")("captures a session file under a punctuation-bearing Windows state root", async () => {
+    const sessionFile = "C:\\Users\\O'Neil\\Program Files (x86)\\state+,\\sessions\\turn.jsonl";
+    expect(await deriveResumeToken({ runtime: "omp", sessionName }, {
+      ompRunnerStateStore: { readSessionFile: () => ({ ok: true, sessionFile }) },
+    })).toEqual({ outcome: "captured", resumeType: "omp_session_file", token: sessionFile });
+  });
 });

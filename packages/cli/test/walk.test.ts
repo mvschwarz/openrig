@@ -346,6 +346,24 @@ describe("rig walk — per-piece consumption verification (RED-first, mechanics-
     expect(result.logs.some(l => l.includes('"consumptionVerified":true'))).toBe(succeeds);
   });
 
+  it.each([false, true])("caps the polling sleep at the deadline (consumed=%s)", async consumed => {
+    const w: ScriptedWorld = { record: { generationId: "g1", content: "" }, pane: "", sends: [], gets: [] };
+    if (consumed) w.sendBehavior = body => {
+      w.record.content = userRec(String(body.text)) + "\n";
+      return { status: 200, data: { ok: true } };
+    };
+    const deps = consumptionDeps(w);
+    let elapsed = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => elapsed);
+    deps.sleep = async ms => { elapsed += ms; };
+    try {
+      const result = await captureLogs(() => makeCmd(deps).parseAsync([...walkArgs,
+        "--consume-timeout", "5s", "--turn-timeout", "5s", "--consume-poll", "60s"]));
+      expect(result.exitCode).toBe(1);
+      expect(elapsed).toBe(5000);
+    } finally { clock.mockRestore(); }
+  });
+
   it("reports a lost guarded submit response as unconfirmed without retrying", async () => {
     const w: ScriptedWorld = { record: { generationId: "g1", content: "" }, pane: "", sends: [], gets: [] };
     w.sendBehavior = (body) => {

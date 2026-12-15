@@ -1,4 +1,4 @@
-import type { HumanAnswers, HumanQuestion } from "./domain/human-questions.js";
+import type { HumanAnswers, HumanQuestion } from "@openrig/work-rules/human-questions";
 
 /** Passive projection over queue, native proof judgments and canonical health. */
 export interface AttentionItem {

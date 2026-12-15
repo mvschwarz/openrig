@@ -14,6 +14,7 @@ import { createRestoreCheckService } from "../src/routes/restore-check.js";
 import {
   RestoreCheckService,
 } from "../src/domain/restore-check-service.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const VALID_HOST_INFRA_DECLARATION = JSON.stringify({
   schemaVersion: 1,
@@ -161,7 +162,7 @@ profiles:
       expect(hook.evidence).toContain(kind === "hookless" ? "not selected" : kind === "hooks" ? "stale selection" : "unknown");
       expect(hook.remediation).toBe("");
     }
-    expect(db.serialize()).toEqual(before);
+    expectSameBytes(db.serialize(), before);
     if (kind !== "missing") expect(fs.readFileSync(path.join(source, "agent.yaml"), "utf8")).toBe(agent);
   });
 
@@ -243,6 +244,23 @@ profiles:
     } finally {
       selection.mockRestore();
     }
+  });
+
+  it("reports snapshot availability without decoding older snapshots", async () => {
+    const rig = rigRepo.createRig("snapshot-existence");
+    const older = seedCurrentSnapshot(rig.id);
+    db.prepare("UPDATE snapshots SET data = ?, created_at = ? WHERE id = ?")
+      .run("invalid JSON", "2000-01-01 00:00:00", older.id);
+    seedCurrentSnapshot(rig.id);
+
+    const response = await app.request("/api/restore-check?rig=snapshot-existence&noQueue=true&noHooks=true");
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.checks).toContainEqual(expect.objectContaining({
+      check: "rig.snapshot-existence.snapshot",
+      status: "green",
+      evidence: "Snapshot available",
+    }));
   });
 
   it("does not add snapshot selection to a running-ready composed status poll", async () => {

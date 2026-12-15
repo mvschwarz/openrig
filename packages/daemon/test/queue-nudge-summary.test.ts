@@ -4,28 +4,22 @@
 // never rewritten by the nudge's sanitizing.
 
 import { describe, it, expect, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import type { QueueNudgeTransport } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
 import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
-import {
-  QUEUE_NUDGE_SUMMARY_MAX_CHARS,
-  renderQueueHandoffNudge,
-} from "../src/domain/queue-nudge-text.js";
-
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { QUEUE_NUDGE_SUMMARY_MAX_CHARS, renderQueueHandoffNudge } from "../src/domain/queue-nudge-text.js";
 function makeHarness(opts?: {
   isSenderSendable?: (sender: string) => boolean;
   canRecordDestination?: (sessionRef: string) => boolean;
   loadHumanRegistry?: () => LoadResult;
   readSharedChannels?: () => ReadonlyArray<{ entityId: string; address: string }> | null;
 }) {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const calls: Array<{ session: string; text: string }> = [];
   const transport: QueueNudgeTransport = {
     async send(session: string, text: string) {

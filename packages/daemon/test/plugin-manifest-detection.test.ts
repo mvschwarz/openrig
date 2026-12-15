@@ -1,3 +1,4 @@
+import { memoryProjectionFiles } from "./helpers/omp-files.js";
 // Test suite for plugin-primitive Phase 3a slice 3.1 — HG-1.3 plugin
 // manifest detection + plugin_type runtime applicability filtering.
 // Per velocity-guard Checkpoint C carried concern + IMPL-PRD §1.3 HG-1.3.
@@ -35,11 +36,11 @@ function mockTmux() {
 function mockClaudeFs(files?: Record<string, string>): ClaudeAdapterFsOps & { _store: Record<string, string> } {
   const store: Record<string, string> = { ...files };
   return {
+    ...memoryProjectionFiles(store),
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
     exists: (p: string) => p in store,
     mkdirp: () => {},
-    copyFile: () => {},
     listFiles: (dir: string) => Object.keys(store).filter((k) => k.startsWith(dir + "/")).map((k) => k.slice(dir.length + 1)),
     homedir: "/home/test",
     _store: store,
@@ -49,6 +50,7 @@ function mockClaudeFs(files?: Record<string, string>): ClaudeAdapterFsOps & { _s
 function mockCodexFs(files?: Record<string, string>): CodexAdapterFsOps & { _store: Record<string, string> } {
   const store: Record<string, string> = { ...files };
   return {
+    ...memoryProjectionFiles(store),
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { store[p] = c; },
     exists: (p: string) => p in store,

@@ -53,7 +53,7 @@ import {
   type MissionControlVerb,
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
-import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "../human-questions.js";
+import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativePermissionHook, runnerPermissionOrigin } from "../runner-permissions.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly

@@ -94,6 +94,18 @@ describe("a request allowed 300 s or more", () => {
     }
   });
 
+  // An attempt gets whatever is left of the call's deadline, so its own timer ends when the deadline does, and its message
+  // names that deadline too. It named the time left when the attempt began, never the deadline asked for (148ms on a macOS
+  // run of the test above), and which of the two timers fired first decided what the person read.
+  it("an attempt's own timeout names the call's deadline, not the time left when the attempt began", async () => {
+    for (const client of [new DaemonClient(baseUrl), new DaemonClient(baseUrl, { fetchImpl: nodeHttpFetch })]) {
+      const attempt = vi.spyOn(client as unknown as { fetchAttempt: (...args: unknown[]) => Promise<Response> }, "fetchAttempt");
+      await client.post("/stall", {}, { timeoutMs: 150 }).catch(() => undefined);
+      expect(attempt.mock.calls.map((call) => (call[3] as { timeoutMessage: string }).timeoutMessage))
+        .toEqual([expect.stringContaining("timed out after 150ms")]);
+    }
+  });
+
   it("refuses a body it can't send, rather than sending none", async () => {
     await expect(nodeHttpFetch(`${baseUrl}/empty`, { method: "POST", body: new Uint8Array([1, 2]) })).rejects.toThrow(TypeError);
   });

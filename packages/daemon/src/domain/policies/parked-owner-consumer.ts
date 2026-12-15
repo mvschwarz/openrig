@@ -83,11 +83,17 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
+    /** #4502: the seat's rows inside the dispatch window of an active seat pool whose model the seat is: the pool acts on
+     *  them, so they are left out of the reminder. Without it, or when it throws, every row counts. */
+    inPoolDispatchWindow?: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */
   occupantGeneration?: (sessionName: string) => string | null;
   /** The same enforcer's owed turn-boundary/restore/audit state, not an idle-time inference. */
   hasPendingPostCompactStage?: (sessionName: string) => boolean;
+  /** The seat's agent is signed out of its provider (provider_auth_error, nothing newer since): a reminder typed now only
+   *  fails at once. Only a positive result holds it; absent or unreadable reminds as before. */
+  seatSignedOut?: (sessionName: string) => boolean;
   /** Existing bound-terminal authority; only a positive result excludes automated reminders. */
   isTerminalSeat?: (sessionName: string) => boolean;
   /** The seat's typing guard is at queue-only (#3076): a person types there, so nothing is typed; its open rows already
@@ -468,6 +474,15 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               return undefined;
             }
 
+            // A seat signed out of its provider can't read a reminder until someone signs it in, so none is typed. Unreserved, so
+            // the next pass after sign-in reminds it; the stuck sweep tells someone who can act that it waits for sign-in.
+            let signedOut = false;
+            try { signedOut = deps.seatSignedOut?.(seat.sessionName) === true; } catch { /* not knowing reminds as before */ }
+            if (signedOut) {
+              skipped.push({ seat: seat.sessionName, why: "signed-out-awaiting-sign-in" });
+              return undefined;
+            }
+
             // Leave this wake unreserved: the existing next pass can remind the owner after restore/audit.
             if (deps.hasPendingPostCompactStage?.(seat.sessionName)) {
               skipped.push({ seat: seat.sessionName, why: "managed-compaction-pending" });
@@ -500,9 +515,17 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const stillOpen = ids.filter((id) => fresh.has(id));
             const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
-            const namedIds = stillOpen.filter((id) => !owned.has(id));
+            // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window.
+            let pooled: ReadonlySet<string> = new Set();
+            try {
+              if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen);
+            } catch { /* a window that can't be read leaves every row in the reminder */ }
+            const namedIds = stillOpen.filter((id) => !owned.has(id) && !pooled.has(id));
             if (namedIds.length === 0) {
-              skipped.push({ seat: seat.sessionName, why: ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake" });
+              const why = stillOpen.some((id) => !owned.has(id) && pooled.has(id))
+                ? "pool-dispatch-window"
+                : ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake";
+              skipped.push({ seat: seat.sessionName, why });
               return undefined;
             }
 

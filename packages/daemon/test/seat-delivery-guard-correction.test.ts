@@ -1,7 +1,4 @@
 import { describe, it, expect } from "vitest";
-import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ClaimService } from "../src/domain/claim-service.js";
@@ -11,10 +8,11 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Real services and private SQLite; terminal/file effects are injected, never executed.
 function fixture(hooks: { file?: () => Promise<void>; exec?: (command: string) => Promise<string>; realPanes?: boolean } = {}) {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('r','fixture');
     INSERT INTO nodes(id,rig_id,logical_id) VALUES ('a','r','worker');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','worker@fixture','%1');

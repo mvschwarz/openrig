@@ -60,6 +60,7 @@ describe("daemon startServer", () => {
     delete process.env.OPENRIG_AUTH_BEARER_TOKEN;
     delete process.env.OPENRIG_TERMINAL_BEARER_TOKEN;
     delete process.env.OPENRIG_GUEST_ACTIVITY_PORT;
+    delete process.env.OPENRIG_GUEST_ACTIVITY_HOST;
     vi.restoreAllMocks();
   });
 
@@ -101,6 +102,47 @@ describe("daemon startServer", () => {
         terminalBearerToken: "daemon-token",
       }),
     );
+  });
+
+  describe("the exposure line at bind", () => {
+    type OnListening = (info: { address: string; port: number; family: string }) => void;
+    /** Runs serve() call `call`'s listening callback as the bound socket `info`, and returns what it warned. */
+    const listened = (call: number, info: { address: string; port: number; family: string }) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      // The fixture's daemon has no monitors to start, so the main callback stops after its log lines.
+      try { (serveMock.mock.calls[call]![1] as OnListening)(info); } catch { /* monitor start on the mocked daemon */ }
+      return warn.mock.calls.flat().join("\n");
+    };
+
+    it("warns when the daemon binds a public address, naming it and the setting to unset", async () => {
+      process.env.OPENRIG_BIND_HOST = "203.0.113.7";
+      process.env.OPENRIG_AUTH_BEARER_TOKEN = "daemon-token";
+      const { startServer } = await import("../src/index.js");
+      await startServer(7441);
+
+      const warned = listened(0, { address: "203.0.113.7", port: 7441, family: "IPv4" });
+      expect(warned).toContain("[exposure] WARNING: The daemon is listening on 203.0.113.7:7441, a public address.");
+      expect(warned).toContain("unset OPENRIG_BIND_HOST where the daemon starts, or daemon.host in OpenRig's config file, then restart");
+    });
+
+    it("says nothing about exposure for the default loopback bind", async () => {
+      const { startServer } = await import("../src/index.js");
+      await startServer(7441);
+
+      expect(listened(0, { address: "127.0.0.1", port: 7441, family: "IPv4" })).not.toContain("[exposure]");
+    });
+
+    it("warns for the guest activity listener, which /healthz doesn't report", async () => {
+      process.env.OPENRIG_GUEST_ACTIVITY_PORT = "7442";
+      process.env.OPENRIG_GUEST_ACTIVITY_HOST = "203.0.113.8";
+      const { startServer } = await import("../src/index.js");
+      await startServer(7441);
+
+      const warned = listened(0, { address: "203.0.113.8", port: 7442, family: "IPv4" });
+      expect(warned).toContain("[exposure] WARNING: The guest activity listener is listening on 203.0.113.8:7442, a public address.");
+      expect(warned).toContain("unset OPENRIG_GUEST_ACTIVITY_HOST, then restart");
+    });
   });
 
   describe("a listener that fails to bind", () => {

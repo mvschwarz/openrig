@@ -9,6 +9,9 @@ export interface DaemonLifecycleRecord {
   stoppedAt: string | null;
 }
 
+/** The heartbeat write. The heartbeat worker (db/heartbeat-worker.ts, #3895) runs this same statement. */
+export const HEARTBEAT_SQL = `UPDATE daemon_lifecycle SET last_heartbeat_at = ? WHERE singleton = 1 AND stopped_at IS NULL`;
+
 interface Row {
   boot_epoch: string;
   started_at: string;
@@ -44,9 +47,7 @@ export class DaemonLifecycleStore {
   /** Advance last-seen — ONLY while not stopped (a stray tick after stopped_at
    *  must never move last-seen; stopped_at is terminal per epoch). */
   recordHeartbeat(nowIso: string): void {
-    this.db
-      .prepare(`UPDATE daemon_lifecycle SET last_heartbeat_at = ? WHERE singleton = 1 AND stopped_at IS NULL`)
-      .run(nowIso);
+    this.db.prepare(HEARTBEAT_SQL).run(nowIso);
   }
 
   /** Clean-shutdown mark — set stopped_at ONLY for the matching epoch and only if

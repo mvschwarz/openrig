@@ -66,8 +66,9 @@ export function computeNodeHealthSummary(deps: { db: Database.Database; rigRepo:
 }
 
 /** Reduces context_usage rows into the steering health summary.
- *  Urgency derived from usedPercentage thresholds (≥80 critical, ≥60
- *  warning, otherwise low). Freshness derived from sampledAt age vs
+ *  Urgency derived from percentage thresholds (≥80 critical, ≥60
+ *  warning, otherwise low), on Claude's compaction figure where a row
+ *  has one, else the full-window percentage. Freshness derived from sampledAt age vs
  *  FRESHNESS_THRESHOLD_S (300s). Reads context_usage directly because
  *  ContextUsageStore intentionally exposes per-node accessors only;
  *  listing all rows is a steering-surface concern, not a per-node
@@ -76,7 +77,7 @@ export function computeContextHealthSummary(deps: { db: Database.Database }): Co
   let samples: Array<{ usedPercentage: number | null; sampledAt: string | null }> = [];
   try {
     samples = deps.db.prepare(
-      `SELECT used_percentage AS usedPercentage, sampled_at AS sampledAt FROM context_usage`,
+      `SELECT COALESCE(compaction_used_percentage, used_percentage) AS usedPercentage, sampled_at AS sampledAt FROM context_usage`,
     ).all() as Array<{ usedPercentage: number | null; sampledAt: string | null }>;
   } catch {
     // Table absent (test harness without the migration): empty summary.

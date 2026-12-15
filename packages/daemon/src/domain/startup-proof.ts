@@ -75,8 +75,9 @@ function buildPromptBlock(challengeId: string, expectedAnswer: string): string {
     "prove you oriented by submitting an authenticated startup_proof with EXACTLY:",
     `  answer: ${expectedAnswer}`,
     "",
-    "Run this command from your shell/tools after reading the contract:",
+    "If you can run shell commands, run this after reading the contract:",
     buildProofSubmissionCommand(challengeId, expectedAnswer),
+    "If you only have MCP tools, call rig_startup_proof_submit with challengeId and answer from above.",
     "A bare acknowledgement (\"ack\"/\"ready\") is presence only, NEVER proof.",
     "--------------------------------------------",
   ].join("\n");

@@ -69,6 +69,21 @@ describe("verifyCodexProfileLoads", () => {
     expect(result.migrationHint).toContain("manually to diagnose");
   });
 
+  it.each(["ENOENT", "ENOTDIR"])("names the supplied cwd when the probe cannot start (%s)", async code => {
+    const exec = vi.fn(async () => { throw Object.assign(new Error("spawn /bin/sh " + code), { code }); });
+    const result = await verifyCodexProfileLoads("fleet", exec, undefined, undefined, "/missing seat");
+    expect(result).toEqual({ ok: false, profile: "fleet",
+      error: "Codex profile check could not start in working directory '/missing seat': the directory is missing or is not a directory.",
+      migrationHint: "Create or restore '/missing seat', or update the seat's working directory, then launch again." });
+  });
+
+  it("keeps the existing error when no working directory was supplied", async () => {
+    const exec = vi.fn(async () => { throw Object.assign(new Error("spawn /bin/sh ENOENT"), { code: "ENOENT" }); });
+    const result = await verifyCodexProfileLoads("fleet", exec);
+    expect(result.error).toBe("Codex profile 'fleet' failed to load: spawn /bin/sh ENOENT");
+    expect(result.migrationHint).toContain("valid TOML");
+  });
+
   it("FAIL: probe is bounded by timeout (never hangs indefinitely)", async () => {
     const exec = vi.fn(() => new Promise<string>(() => {}));
     const result = await verifyCodexProfileLoads("stuck", exec, 50);

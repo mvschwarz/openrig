@@ -9,8 +9,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -33,6 +31,7 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { WorkflowRuntime } from "../src/domain/workflow-runtime.js";
 import { selectRoleSeat } from "../src/domain/workflow-role-resolver.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const DESK = "story-desk@studio";
 const DIRECTOR = "story-director@studio";
@@ -42,7 +41,7 @@ describe("a seat joined with rig attach (an external CLI) reads true", () => {
   let rigId: string, deskNode: string, directorNode: string, typed: string[];
 
   beforeEach(async () => {
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigs = new RigRepository(db); sessions = new SessionRegistry(db); bus = new EventBus(db);
     const tmux = { hasSession: async () => false, probeSession: async () => ({ state: "absent" }), listSessions: async () => [] } as unknown as TmuxAdapter;
     const attach = new SelfAttachService({ db, rigRepo: rigs, podRepo: new PodRepository(db), sessionRegistry: sessions, eventBus: bus, tmuxAdapter: tmux });
@@ -263,7 +262,7 @@ describe("a seat joined with rig attach (an external CLI) reads true", () => {
 describe("role-only workflow routing to a seat joined with rig attach", () => {
   let db: ReturnType<typeof createDb>, bus: EventBus, repo: QueueRepository, rigId: string, scratch: string;
   beforeEach(async () => {
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db), podRepo = new PodRepository(db);
     bus = new EventBus(db);
     rigId = rigs.createRig("studio").id;

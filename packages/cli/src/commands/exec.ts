@@ -1,7 +1,8 @@
 import { Command } from "commander";
 import { spawn } from "node:child_process";
-import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../client.js";
 import { daemonStatusGuard, getDaemonStatus, getDaemonUrl } from "../daemon-lifecycle.js";
@@ -9,8 +10,12 @@ import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf } from "../session-name.js";
 import { describeUsage, runAcpAssignment, type AcpOutcomeKind, type AcpQueue, type AcpUsage } from "../acp/connector.js";
 import type { JsonRpcErrorObject } from "../acp/json-rpc-stdio.js";
-import { findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
+import { CONNECTOR_MARKER, findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
+import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
+import { resolveAcpAgentCommand } from "../acp/agent-command.js";
+import { readPlatformEnv } from "@openrig/daemon/windows-launch";
 import { daemonAcpQueue, newId, processStart, runsDir } from "./acp.js";
+import { canonicalRunId } from "./run-id.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 
@@ -18,9 +23,6 @@ import type { StatusDeps } from "./status.js";
 // their maintained adapters), run by a detached connector that outlives the calling CLI. The connector owns the run,
 // the run file is its registry, and the row stays the custody record: the outcome is the agent's report, and accepting
 // the work stays with the row's custodian. `rig acp run` is the synchronous form and is unchanged.
-
-/** Set only in the connector's own environment, so a run's connector can be found before it records its pid. */
-export const CONNECTOR_MARKER = "OPENRIG_EXEC_CONNECTOR";
 
 export interface Harness {
   name: string;
@@ -73,10 +75,16 @@ function readJson(file: string): Record<string, unknown> | undefined {
   try { return JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>; } catch { return undefined; }
 }
 
-function onPath(bin: string, path = ""): string | undefined {
+function onPath(bin: string, path = "", pathExt = ".COM;.EXE;.BAT;.CMD"): string | undefined {
   for (const dir of path.split(delimiter)) {
     if (!dir) continue;
-    try { if (statSync(join(dir, bin)).isFile()) return join(dir, bin); } catch { /* not in this folder */ }
+    for (const suffix of process.platform === "win32" ? pathExt.split(";").filter(Boolean) : [""]) {
+      const file = resolve(dir.replace(/^"(.*)"$/, "$1"), bin + suffix);
+      try {
+        accessSync(file, constants.X_OK);
+        if (statSync(file).isFile()) return file;
+      } catch { /* not in this folder */ }
+    }
   }
   return undefined;
 }
@@ -99,11 +107,18 @@ function dependencyManifest(from: string, name: string): Record<string, unknown>
 }
 
 export function resolveHarness(harness: Harness, env: NodeJS.ProcessEnv = process.env): ResolvedHarness {
-  const found = onPath(harness.bin, env.PATH);
+  const found = onPath(harness.bin, readPlatformEnv(env, "PATH"), readPlatformEnv(env, "PATHEXT"));
   if (!found) {
     return { harness, native: "unknown", problem: `${harness.bin} isn't on PATH; install it with npm install --prefix <dir> ${harness.package}@${harness.qualified} and put <dir>/node_modules/.bin on PATH` };
   }
-  const root = packageRoot(realpathSync(found), harness.package);
+  let entry = found;
+  if (process.platform === "win32") {
+    try {
+      const resolved = resolveAcpAgentCommand(found, process.cwd(), env);
+      entry = resolved.prefix[0] ?? resolved.command;
+    } catch (error) { return { harness, native: "unknown", problem: (error as Error).message }; }
+  }
+  const root = packageRoot(realpathSync(entry), harness.package);
   const version = root ? readJson(join(root, "package.json"))?.version : undefined;
   const manifest = root ? dependencyManifest(root, harness.native.package) : undefined;
   const field = harness.native.versionField ? manifest?.[harness.native.versionField] : undefined;
@@ -139,6 +154,9 @@ type ExecState = "requested" | "started" | "finished" | "interrupted";
 /** A run's registry entry. `pid` is whichever process owns the run now: the requesting CLI until the connector records itself. */
 export interface ExecRun {
   runId: string;
+  /** The run id the record itself carries, i.e. the marker a running connector registered. The record's filename is
+   *  the selected identity used for paths; a lookup by another spelling keeps this for the liveness check. Not written. */
+  connectorId?: string;
   qitemId: string;
   harness: string;
   agent: string[];
@@ -181,8 +199,10 @@ type EndSlot = { by: "connector" | "settled"; ended: Partial<ExecRun> };
 let drafts = 0;
 /** Publishes `content` at `target` whole, and only if nothing is there: a hard link fails if the target exists. */
 function publishOnce(target: string, content: unknown): boolean {
-  const draft = `${target}.${process.pid}.${++drafts}.tmp`;
-  writeFileSync(draft, `${JSON.stringify(content)}\n`);
+  // A random name created exclusively (`wx`), so a pre-planted symlink at a predictable draft name can't redirect this
+  // write outside the runs directory; `drafts` is kept only so a same-process collision still differs.
+  const draft = join(dirname(target), `.${basename(target)}.${process.pid}.${++drafts}.${randomUUID()}.tmp`);
+  writeFileSync(draft, `${JSON.stringify(content)}\n`, { flag: "wx", mode: 0o600 });
   try {
     linkSync(draft, target);
     return true;
@@ -192,23 +212,54 @@ function publishOnce(target: string, content: unknown): boolean {
   } finally { rmSync(draft, { force: true }); }
 }
 
-export function readRun(runId: string): ExecRun | undefined {
-  const base = readJson(runPath(runId)) as ExecRun | undefined;
+/** Whether two paths reach the same file (the same device and inode); false when either can't be read. */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const [x, y] = [statSync(a), statSync(b)];
+    return x.dev === y.dev && x.ino === y.ino;
+  } catch { return false; }
+}
+
+export function readRun(lookupId: string): ExecRun | undefined {
+  // The selected filename is the run's identity: it decides which record is read and every path written later, so an
+  // alias such as `./exec-ab`, `nested/x` or `../x` keeps its own record and slots. The connector id is the run id the
+  // record carries, which is the marker a running connector registered; liveness must match that, not the alias.
+  const selected = canonicalRunId(lookupId, runsDir());
+  if (selected === null) return undefined;
+  const base = readJson(runPath(selected)) as ExecRun | undefined;
   if (!base || typeof base.state !== "string") return undefined;
+  const connectorId = typeof base.runId === "string" && base.runId.length > 0 ? base.runId : undefined;
+  // A second name for the same record file (a link `alias.json` → `x.json`) settles under the record's own id, as main
+  // does, so its slots are the ones a connector running as `x` checks and its record write keeps the link a link.
+  const own = connectorId && connectorId !== selected ? canonicalRunId(connectorId, runsDir()) : null;
+  const runId = own !== null && sameFile(runPath(own), runPath(selected)) ? own : selected;
+  const withIdentity = (run: ExecRun): ExecRun => (connectorId ? { ...run, runId, connectorId } : { ...run, runId });
   const start = readJson(slotPath(runId, "start")) as StartSlot | undefined;
-  if (start?.by === "settled") return { ...base, ...start.ended };
+  if (start?.by === "settled") return withIdentity({ ...base, ...start.ended });
   let run: ExecRun = start?.by === "connector"
     ? { ...base, state: "started", pid: start.pid, processStart: start.processStart, startedAt: start.startedAt }
     : base;
   const end = readJson(slotPath(runId, "end")) as EndSlot | undefined;
   if (end) run = { ...run, ...end.ended };
-  return run;
+  return withIdentity(run);
+}
+
+/** A run as `rig exec history` and `status` print it: the connector id is lookup's own and is never written, so it isn't
+ *  printed either, and a printed run keeps its recorded shape. */
+function printedRun(run: ExecRun): ExecRun {
+  const printed = { ...run };
+  delete printed.connectorId;
+  return printed;
 }
 
 function writeRun(run: ExecRun): void {
-  const tmp = `${runPath(run.runId)}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(run)}\n`);
-  renameSync(tmp, runPath(run.runId));
+  const { connectorId, ...rest } = run;
+  // Keep the connector id on the record so the next lookup's liveness check still matches the marker it registered.
+  const persisted: ExecRun = connectorId ? { ...rest, runId: connectorId } : rest;
+  const target = runPath(run.runId);
+  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomUUID()}.tmp`);
+  writeFileSync(tmp, `${JSON.stringify(persisted)}\n`, { flag: "wx", mode: 0o600 });
+  renameSync(tmp, target);
 }
 
 function topClaim(qitemId: string): { generation: number; runId?: string } | undefined {
@@ -243,7 +294,7 @@ type Liveness = "live" | "dead" | "unknown";
 async function liveness(run: ExecRun): Promise<Liveness> {
   if (run.endedAt) return "dead";
   if (run.state !== "requested" && run.processStart !== undefined && processStart(run.pid) === run.processStart) return "live";
-  const found = await findRunProcesses(run.runId, CONNECTOR_MARKER).catch(() => undefined);
+  const found = await findRunProcesses(run.connectorId ?? run.runId, CONNECTOR_MARKER).catch(() => undefined);
   return found === undefined ? "unknown" : found.length > 0 ? "live" : "dead";
 }
 
@@ -307,7 +358,6 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     console.error(`${runId} is ${run.state}${run.state === "requested" ? ", and this process wasn't started for it" : ""}; rig exec connector runs only the run rig exec run started it for`);
     return 1;
   }
-  delete process.env[CONNECTOR_MARKER]; // the agent doesn't inherit it; this process's own environment still shows it
   // Before the run names this process, so a `rig exec cancel` that reads the record can't reach a default SIGINT.
   let cancel!: () => void;
   let detach!: () => void;
@@ -339,6 +389,9 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     return 1;
   }
   let settle: string | undefined;
+  const stopCancelWatch = process.platform === "win32"
+    ? watchCancelRequest(join(runsDir(), `${runId}.cancel.json`), started.processStart, cancel)
+    : () => {};
   try {
     const outcome = await runAcpAssignment(queue, {
       qitemId: run.qitemId, agent: run.agent, cwd: run.cwd, self: run.self, permissionsTo: run.permissionsTo,
@@ -351,6 +404,8 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
   } catch (error) {
     await end({ state: "finished", outcome: "failed", summary: (error as Error).message, settle, endedAt: now() });
     return 1;
+  } finally {
+    stopCancelWatch();
   }
 }
 
@@ -565,7 +620,7 @@ Guide: rig context get reference/acp-agents.md`)
       let spawnError: Error | undefined;
       let connectorExit: string | undefined;
       try {
-        const child = spawn(file!, args, { detached: true, stdio: ["ignore", log, log], env: { ...process.env, [CONNECTOR_MARKER]: runId } });
+        const child = spawn(file!, args, { detached: true, windowsHide: true, stdio: ["ignore", log, log], env: { ...process.env, [CONNECTOR_MARKER]: runId } });
         child.once("error", (error) => { spawnError = error; });
         child.once("exit", (code, signal) => { connectorExit = `exited (code ${code ?? "none"}, signal ${signal ?? "none"})`; });
         child.unref();
@@ -612,7 +667,7 @@ Guide: rig context get reference/acp-agents.md`)
         .map((file) => readRun(file.slice(0, -5)))
         .filter((run): run is ExecRun => run !== undefined && sessionRigOf(run.self) === rig)
         .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
-      console.log(opts.json ? JSON.stringify(runs, null, 2) : runs.map(describeRun).join("\n\n") || "No rig exec runs in this rig.");
+      console.log(opts.json ? JSON.stringify(runs.map(printedRun), null, 2) : runs.map(describeRun).join("\n\n") || "No rig exec runs in this rig.");
     });
 
   cmd
@@ -624,7 +679,7 @@ Guide: rig context get reference/acp-agents.md`)
       const run = runId ? readRun(runId) : undefined;
       if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
       const current = await reconcileRun(run, queueFor);
-      console.log(opts.json ? JSON.stringify(current, null, 2) : describeRun(current));
+      console.log(opts.json ? JSON.stringify(printedRun(current), null, 2) : describeRun(current));
     });
 
   cmd
@@ -637,7 +692,9 @@ Guide: rig context get reference/acp-agents.md`)
         process.exitCode = 1;
         return;
       }
-      process.kill(run.pid, "SIGINT");
+      if (process.platform === "win32") {
+        requestCancel(join(runsDir(), `${run.runId}.cancel.json`), run.processStart);
+      } else process.kill(run.pid, "SIGINT");
       console.log(`Cancel requested for ${runId}; its row ${run.qitemId} records what the agent acknowledges. An acknowledgement isn't settlement: rig exec status ${runId} shows the outcome and what still runs.`);
     });
 

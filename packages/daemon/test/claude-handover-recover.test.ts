@@ -12,9 +12,6 @@ import path from "node:path";
 import { Hono } from "hono";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
@@ -27,12 +24,13 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import { abandonOpenHandoverAttempt, openHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
+import { abandonOpenHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SessionAddressConflict } from "../src/domain/session-registry.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const relay = createRequire(import.meta.url)(path.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs")) as {
   buildSessionIdentityPayload(p: unknown, env: Record<string, string>): Record<string, unknown> | null;
@@ -173,8 +171,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(startedAtMs);
     for (const fn of Object.values(calls)) fn.mockReset();
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     discoveryRepo = new DiscoveryRepository(db);
@@ -300,6 +297,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         context_window: { used_percentage: 41 }, sampled_at: "2026-11-10T16:21:30Z" }));
       // The context monitor read it before the commit, while the successor ran unadopted.
       contextUsage.persist(nodeId, contextUsage.readAndNormalize(SEAT));
+      if (kept) expect(contextUsage.getForNode(nodeId, SEAT).availability).toBe("unknown");
 
       // The retiring occupant's generation, read before the recovery mints the successor's tenure.
       const retiringGeneration = sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid;
@@ -312,7 +310,9 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       expect(result).toMatchObject({ ok: true });
       expect(contextUsage.readSidecar(SEAT).ok).toBe(kept);
       expect(enforcer.invalidateOccupant).toHaveBeenCalledWith(SEAT, retiringGeneration);
-      // The sample predates the tenure the commit minted. The successor's own still reads current; the retiree's doesn't.
+      // Before registration the sample was not current. The next poll can accept the retained successor file.
+      if (kept) contextUsage.persist(nodeId, contextUsage.readAndNormalize(SEAT));
+      // Its timestamp still predates the tenure; ownership now establishes it.
       expect(contextUsage.getForNode(nodeId, SEAT)).toMatchObject(kept
         ? { availability: "known", usedPercentage: 41 } : { availability: "unknown", reason: "stale_generation" });
     } finally {
@@ -652,6 +652,39 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       expect(resumeTarget()).toBe(T2);
     });
 
+    it.each([
+      ["read recovers", false, false, true, false],
+      ["read becomes unavailable", true, true, false, false],
+      ["middle read unavailable", true, false, true, false],
+      ["readable boundaries change", true, true, true, true],
+      ["boundaries change around a missing read", true, false, true, true],
+    ] as const)("recovery keeps argument evidence when %s", async (_name, firstRead, secondRead, thirdRead, changed) => {
+      await failedHandover();
+      pidFile({ sessionId: T2 });
+      const argv = ["claude", "--session-id", successorToken, "--name", SEAT, "--model", "sonnet"];
+      const different = ["claude", "--session-id", successorToken, "--name", `${SEAT} --model sonnet`];
+      const available = [firstRead, secondRead, thirdRead];
+      let listed = 0;
+      const before = state();
+      paneProcesses = () => {
+        const index = listed++;
+        return [
+          { pid: 100, ppid: 1, pgid: 100, tpgid: 102, command: "-zsh", executableName: "zsh", startedAt },
+          { ...claudeIn(successorToken), command: argv.join(" "),
+            argv: available[index] ? (index === 2 && changed ? different : argv) : null },
+        ];
+      };
+      const result = await service().recover({ seatRef: SEAT, reason: "adopt" });
+      expect(listed).toBe(3);
+      if (changed) {
+        expect(result).toMatchObject({ ok: false, code: "successor_identity_unproven" });
+        expect(state()).toEqual(before);
+      } else {
+        expect(result).toMatchObject({ ok: true });
+        expect(resumeTarget()).toBe(T2);
+      }
+    });
+
     it("refuses, adopting nothing, when the process changes while its current conversation is read", async () => {
       await failedHandover();
       pidFile({ name: SEAT, sessionId: T2 });
@@ -711,7 +744,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         node: db.prepare("SELECT tmux_session, tmux_pane FROM bindings WHERE node_id = ?").get(parentNodeId),
         tenure: sessionRegistry.currentOccupantTenure(parentNodeId),
       });
-      /** A fork handover that fails after its successor is ready (a live owner's claim on the pane, as in #2861 item
+      /** An older daemon's in-place fork handover that failed after its successor was ready (as in #2861 item
        *  2), whose owner then goes, so the attempt is left to recover. The pane's Claude then carries a fork's argv, as the
        *  adapter launches it: `--resume <forkedFrom> --fork-session` (default: the parent's conversation at launch; null:
        *  a wrapper that left no parent in the argv; `equals`: the `--resume=<id>` form). */
@@ -726,9 +759,19 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         sessionRegistry.updateStatus(ownerSession.id, "running");
         const row = discoveryRepo.upsertDiscoveredSession({ tmuxSession: SEAT, tmuxPane: "%9", runtimeHint: "claude-code", confidence: "high" });
         discoveryRepo.markClaimed(row.id, owner.id);
-        const result = await service().handover({ seatRef: SEAT, source, reason: "context-wall" });
-        expect(result).toMatchObject({ ok: false, code: "discovered_not_active" });
-        expect(openHandoverAttempt(db, nodeId)).toMatchObject({ failedStep: "finalize", sourceOutcome: { mode: "fork", forkId: "captured" } });
+        const successorGeneration = sessionRegistry.reserveOccupantGeneration();
+        if (!successorGeneration) throw new Error("No reserved fixture generation");
+        recordFailedHandoverAttempt(db, {
+          nodeId, canonicalSession: SEAT, pane: "%9", runtime: "claude-code", successorGeneration,
+          predecessorGeneration: sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
+          predecessorSessionId: sessionId, sourceRaw: source, reason: "context-wall", operator: null,
+          resumeType: "claude_id", resumeToken: successorToken, contextDelivery: "not_sent",
+          departingProcess: "ended-graceful", launchAdditionNotes: [], startedWithoutRequired: [],
+          appliedLaunch: null, executable: null, executableIsScript: false, failedStep: "finalize",
+          failureCode: "discovered_not_active",
+          sourceOutcome: { mode: "fork", forkedFrom: source.slice("fork:".length), forkId: "captured" },
+        });
+        requested = true;
         sessionRegistry.updateStatus(ownerSession.id, "exited");
         rigRepo.archiveRig(otherRig.id);
         if (parentAtLaunch) {
@@ -1074,6 +1117,23 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
           expect(result.result.sourceOutcome).toMatchObject({ mode: "fork", forkedFrom: PARENT, forkId: "none" });
           expect((result.result.sourceOutcome as { limit: string }).limit).not.toContain("its process could not be read");
           expect((result.result.sourceOutcome as { limit: string }).limit).toContain("its telemetry names another conversation than its process");
+        });
+
+        it.each([true, false])("reads the fork parent across a missing argument sample (missing first=%s)", async missingFirst => {
+          await failedFork();
+          parentRecords(parentToken, Q);
+          parentRuns(Q);
+          const parentRows = paneProcesses;
+          paneProcesses = () => {
+            const reads = vi.mocked(tmuxRef.getPanePid).mock.calls.filter(([target]) => target === "%5").length;
+            return parentRows().map(row => row.pid === 202 ? { ...row,
+              argv: (reads > 1) === missingFirst ? ["claude", "--resume", parentToken, "--name", PARENT] : null } : row);
+          };
+          pidFile({ sessionId: Q });
+          const result = await service().recover({ seatRef: SEAT, reason: "adopt" });
+          if (!result.ok || !("result" in result)) throw new Error("expected a committed recovery");
+          expect(result.result.sourceOutcome).toMatchObject({ mode: "fork", forkId: "none" });
+          expect((result.result.sourceOutcome as { limit: string }).limit).not.toContain("its process could not be read");
         });
 
         it.each(["stale renamed file", "malformed file"])("does not read a fork parent's %s", async (kind) => {

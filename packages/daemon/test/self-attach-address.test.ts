@@ -7,8 +7,6 @@ import { join } from "node:path";
 import { transcriptRoutes } from "../src/routes/transcripts.js";
 import { discoverResumeToken } from "../src/domain/agent-images/resume-token-discovery.js";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry, physicalSessionName } from "../src/domain/session-registry.js";
@@ -28,6 +26,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { rigsRoutes } from "../src/routes/rigs.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("attached team address preserves physical custody", () => {
   let db: ReturnType<typeof createDb>, rigs: RigRepository, pods: PodRepository, sessions: SessionRegistry, bus: EventBus;
@@ -35,7 +34,7 @@ describe("attached team address preserves physical custody", () => {
   let transcriptRoot: string;
   let writes: Array<{ target: string; text: string }>;
   beforeEach(() => {
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigs = new RigRepository(db); pods = new PodRepository(db); sessions = new SessionRegistry(db); bus = new EventBus(db);
     transcriptRoot = mkdtempSync(join(tmpdir(), "attach-history-"));
     writes = [];

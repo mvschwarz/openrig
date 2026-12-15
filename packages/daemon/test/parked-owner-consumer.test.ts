@@ -7,25 +7,7 @@ import { ulid } from "ulid";
 // OPR.0.5.6.24 F-14 + R2 repair — the parked-owner consumer contract.
 // Current reminders do not depend on old attempt notes. Positive prompt refusal
 // and failure history remains available to the real wake-or-escalate ladder.
-import {
-  makeParkedOwnerConsumerPolicy,
-  makeRigAnchor,
-  RESERVE_PREFIX,
-  CLOSE_PREFIX,
-  DELIVERED_PREFIX,
-  ESCALATED_PREFIX,
-  REFUSED_PREFIX,
-  FAILED_PREFIX,
-  openPromptRefusals,
-  currentParkedOwnerNoInputFailure,
-  NUDGE_FAIL_PREFIX,
-  PARKED_OWNER_POLICY_NAME,
-  parkedOwnerSpecYaml,
-  intervalWords,
-  type ParkedOwnerConsumerDeps,
-  type ParkedSeatDiagnosisView,
-  type RowTransitionView,
-} from "../src/domain/policies/parked-owner-consumer.js";
+import { makeParkedOwnerConsumerPolicy, makeRigAnchor, RESERVE_PREFIX, CLOSE_PREFIX, DELIVERED_PREFIX, ESCALATED_PREFIX, REFUSED_PREFIX, FAILED_PREFIX, openPromptRefusals, currentParkedOwnerNoInputFailure, NUDGE_FAIL_PREFIX, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, intervalWords, type ParkedOwnerConsumerDeps, type ParkedSeatDiagnosisView, type RowTransitionView } from "../src/domain/policies/parked-owner-consumer.js";
 import type { WatchdogHistoryEntry } from "../src/domain/watchdog-history-log.js";
 import type { PolicyJob } from "../src/domain/policies/types.js";
 import { migrate } from "../src/db/migrate.js";
@@ -40,6 +22,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { pruneWatchdogHistory } from "../src/domain/queue-retention.js";
 import { queueRecoveryOwnedAmong, queueRecoveryOwnsWake, RECOVERY_INDEX_MIN_ROWS } from "../src/domain/queue-wake-ladder.js";
 import { RECOVERY_INDEX_SQL, recoveryTag } from "../src/domain/queue-recovery.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const RIG = "test-rig";
 const SEAT = `dev-planner@${RIG}`;
@@ -451,6 +434,16 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
     expect(JSON.stringify((await makeParkedOwnerConsumerPolicy(makeDeps([bare], store)).evaluate(makeJob())).notes)).toMatch(/no[-_]park[-_]driving/);
   });
 
+  it("a seat signed out of its provider gets no reminder until it signs in; not knowing reminds as before", async () => {
+    const store = new RowStore();
+    const held = await makeParkedOwnerConsumerPolicy({ ...makeDeps([parkedSeat()], store), seatSignedOut: () => true }).evaluate(makeJob());
+    expect(held.action).not.toBe("send");
+    expect(JSON.stringify(held.notes)).toMatch(/signed-out-awaiting-sign-in/);
+    const unknown = await makeParkedOwnerConsumerPolicy({ ...makeDeps([parkedSeat()], store),
+      seatSignedOut: () => { throw new Error("activity store unreadable"); } }).evaluate(makeJob());
+    expect(unknown.action).toBe("send");
+  });
+
   it("refusal vs generic: reconciliation lands the refusal on the ROW (durable cell); a generic failure lands the ladder vocabulary instead", async () => {
     const store = new RowStore();
     const sent = await makeParkedOwnerConsumerPolicy(makeDeps([parkedSeat()], store)).evaluate(makeJob());
@@ -526,8 +519,7 @@ describe("parked-owner-consumer — R2 integration hard checks (OPR.0.5.6.24)", 
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
   });
   afterEach(() => db.close());
@@ -1219,8 +1211,7 @@ describe("a wake escalation about the seat's own prompt is not that seat's work"
   const NOW = Date.parse("2026-11-16T23:30:00.000Z");
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
   });
   afterEach(() => db.close());
@@ -1325,8 +1316,7 @@ describe("queueRecoveryOwnedAmong answers the per-row recovery custody check", (
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
   });
   afterEach(() => db.close());
@@ -1812,5 +1802,50 @@ describe("parked-owner evaluate yields to the event loop between seats", () => {
     } };
     await makeParkedOwnerConsumerPolicy(deps).evaluate(makeJob());
     expect(order).toEqual(["a@r", "event loop", "b@r"]);
+  });
+});
+
+// #4502: a pending row a seat pool is about to move away from its model seat is the pool's to act on, not the model
+// seat's, while it is inside the active pool's dispatch window. The window itself (the pool's state, its tag matching,
+// the expired wait, an unavailable, draining or full pool) is read by the seat pool (seat-pool-dispatch.test.ts); here
+// the consumer leaves out of the reminder exactly the rows that reader returns.
+describe("parked-owner reminder and a seat pool's dispatch window (#4502)", () => {
+  const POOLED = ROW_IDS[0]!;
+  const withWindow = (store: RowStore, window: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>) => {
+    const deps = makeDeps([parkedSeat()], store);
+    return { ...deps, rows: { ...deps.rows, inPoolDispatchWindow: window } } as ParkedOwnerConsumerDeps;
+  };
+
+  it("a row inside the pool's dispatch window is left out of the reminder; the seat's other rows are still named", async () => {
+    const asked: Array<{ sessionName: string; qitemIds: string[] }> = [];
+    const result = await makeParkedOwnerConsumerPolicy(withWindow(new RowStore(), (sessionName, qitemIds) => {
+      asked.push({ sessionName, qitemIds: [...qitemIds] });
+      return new Set([POOLED]);
+    })).evaluate(makeJob());
+    expect(asked).toEqual([{ sessionName: SEAT, qitemIds: [...ROW_IDS].sort() }]);
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect((result.notes as { obligations?: string[] }).obligations).toEqual(ROW_IDS.filter((id) => id !== POOLED).sort());
+    expect(result.message).not.toContain(POOLED);
+  });
+
+  it("a seat whose only open rows are inside the window gets no reminder, and nothing is reserved", async () => {
+    const store = new RowStore();
+    const result = await makeParkedOwnerConsumerPolicy(withWindow(store, (_s, qitemIds) => new Set(qitemIds))).evaluate(makeJob());
+    expect(result.action).toBe("skip");
+    expect((result as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats).toEqual([{ seat: SEAT, why: "pool-dispatch-window" }]);
+    expect(store.appended).toEqual([]);
+  });
+
+  it("a window that can't be read leaves every row in the reminder", async () => {
+    let calls = 0;
+    const result = await makeParkedOwnerConsumerPolicy(withWindow(new RowStore(), () => {
+      calls += 1;
+      throw new Error("pool state unreadable");
+    })).evaluate(makeJob());
+    expect(calls).toBe(1);
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect((result.notes as { obligations?: string[] }).obligations).toEqual([...ROW_IDS].sort());
   });
 });

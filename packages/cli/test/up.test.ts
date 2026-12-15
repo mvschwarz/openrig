@@ -53,7 +53,9 @@ function runningDeps(port: number): StatusDeps {
       }),
       fetch: vi.fn(async () => ({ ok: true })),
     }),
-    clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+    // The stub server answers only the route a case is about and leaves every other request open, so the client's 5 s
+    // default wait is injected as 1 s: those requests end in a second, not five.
+    clientFactory: (baseUrl) => new DaemonClient(baseUrl, { timeoutMs: 1_000 }),
   };
 }
 
@@ -531,6 +533,14 @@ describe("Up CLI", () => {
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
   });
 
+  it("directs a remote restore's --env recovery to the selected host", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "existing-rig", "--host", "runner", "--env", "DEBUG=1"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(logs.join("\n")).toContain('On host "runner", run rig seat set-env');
+  });
+
   it("up --env sends each KEY=VALUE as envOverride, splitting at the first equals sign", async () => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
@@ -667,7 +677,9 @@ describe("Up CLI", () => {
       });
       expect(upCalls()).toBe(0);
       expect(exitCode).toBe(1);
-      expect(logs.join("\n")).toContain("A restore keeps the rig's own env: block");
+      const guidance = logs.join("\n");
+      expect(guidance).toContain("A restore keeps each seat's saved env:");
+      expect(guidance).toContain("rig seat set-env <seat> KEY=VALUE --reason <text>");
     });
   });
 
@@ -889,6 +901,31 @@ describe("Up CLI", () => {
     }
   });
 
+  it("reports a dropped apply connection as unconfirmed without retrying", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      if (new URL(String(input)).pathname === "/api/up") {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("connection reset"), { code: "ECONNRESET" }) });
+      }
+      return Response.json([]);
+    });
+    const program = new Command().addCommand(upCommand({
+      ...runningDeps(port),
+      clientFactory: (url) => new DaemonClient(url, { fetchImpl }),
+    }));
+
+    const result = await captureLogs(() =>
+      program.parseAsync(["node", "rig", "up", "restore-me", "--existing"]).then(() => {}));
+    const output = result.logs.join("\n");
+    expect(result.exitCode).toBe(1);
+    expect(output).toContain("The CLI did not receive a response from the daemon");
+    expect(output).not.toContain("timed out");
+    expect(output).toContain("the daemon may still be processing it");
+    expect(output).toContain("Verify the actual state with: rig ps");
+    expect(output).toContain("fetch failed (ECONNRESET)");
+    const upRequests = fetchImpl.mock.calls.filter(([url]) => new URL(String(url)).pathname === "/api/up");
+    expect(upRequests.map(([, init]) => init?.method)).toEqual(["POST"]);
+  });
+
   it.each([
     { timeout: "5", expires: false },
     { timeout: "1", expires: true },
@@ -926,6 +963,7 @@ describe("Up CLI", () => {
       expect(restoredSeats).toBe(2);
       if (expires) {
         expect(result.exitCode).toBe(1);
+        expect(result.logs.join("\n")).toContain("The CLI timed out waiting for the daemon");
         expect(result.logs.join("\n")).toContain("STILL BE IN PROGRESS");
         expect(result.logs.join("\n")).toContain("Verify the actual state with: rig ps");
       } else {

@@ -3,9 +3,6 @@ import { Command } from "commander";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -14,6 +11,7 @@ import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { DaemonClient } from "../../cli/src/client.js";
 import { queueCommand } from "../../cli/src/commands/queue.js";
 import { runProgram } from "../../cli/src/cli-error.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 vi.mock("../../cli/src/daemon-lifecycle.js", () => ({
   getDaemonStatus: async () => ({ state: "running", healthy: true, port: 12345 }),
@@ -33,8 +31,7 @@ function deferred<T = void>() {
 // wake is substituted throughout; no native seats or disk DB.
 function harness() {
   let endpoint: string | undefined;
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true });
   repo.attachOutbox(new OutboxHandler(db));

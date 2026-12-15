@@ -12,6 +12,7 @@ import { OperatingPostureService } from "../src/domain/rig-mode/operating-postur
 import { RECOMMENDED_MODE_DEFAULTS } from "../src/domain/rig-mode/rig-mode-defaults.js";
 import type { OperatorContextMode, OperatorContextScope } from "../src/domain/rig-mode/rig-mode-types.js";
 import { rigModeRoutes } from "../src/routes/rig-mode.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 type Mode = Exclude<OperatorContextMode, never>;
 const record = (mode: Mode, scope: OperatorContextScope) => ({
@@ -22,7 +23,8 @@ const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).reverse().forEach((f) => f()));
 
 function setup(migrations = ALL_MIGRATIONS) {
-  const db = createDb(); migrate(db, migrations); cleanup.push(() => db.close());
+  const db = migrations === ALL_MIGRATIONS ? createAllMigrationsTestDb() : createDb(); cleanup.push(() => db.close());
+  if (migrations !== ALL_MIGRATIONS) migrate(db, migrations);
   let tick = 0;
   // A strictly later clock per write, so "latest set" is unambiguous unless a test pins a tie.
   const modes = new RigModeStore(db, { now: () => new Date(Date.UTC(2026, 9, 14, 18, 0, tick++)) });
@@ -156,7 +158,7 @@ describe("reads and unset where both are kept", () => {
   });
 
   it("a same-millisecond tie is broken the same way for the read and the unset: by id", () => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanup.push(() => db.close());
+    const db = createAllMigrationsTestDb(); cleanup.push(() => db.close());
     const same = new RigModeStore(db, { now: () => new Date("2026-10-14T18:00:00.000Z") });
     same.setBinding("rig", "r1", "delegated", record("delegated", "rig"));
     same.setBinding("rig", "r1", "focus", record("focus", "rig"));

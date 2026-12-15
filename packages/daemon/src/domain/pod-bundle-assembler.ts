@@ -1,5 +1,6 @@
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
+import { isAlias, isScalar, isSeq, parseDocument } from "yaml";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema, poolAdvisories } from "./rigspec-schema.js";
 import { assertShippableSubstance, resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
@@ -164,6 +165,7 @@ export class PodBundleAssembler {
 
         // Collect import entries — always record provenance, only vendor once
         const importEntries: PodBundleAgentImportEntry[] = [];
+        const wrapped = result.resolved.wrapped;
         for (const imp of result.imports) {
           const importVendorPath = `agents/${imp.spec.name}`;
 
@@ -177,13 +179,27 @@ export class PodBundleAssembler {
             name: imp.spec.name,
             version: imp.spec.version,
             path: importVendorPath,
-            originalRef: this.findOriginalImportRef(result.resolved.spec, imp.spec.name, result.imports),
+            originalRef: wrapped
+              ? wrapped.refs.find((r) => r.spec.sourcePath === imp.sourcePath)?.ref ?? `unknown:${imp.spec.name}`
+              : this.findOriginalImportRef(result.resolved.spec, imp.spec.name, result.imports),
             hash: imp.hash,
           });
         }
 
+        // #4314: a wrapper's own file points at the stock spec (`wraps`) and at its imports, and the stock spec's file at
+        // its imports: each is rewritten to the vendored folders, so an installed bundle resolves them from the archive.
+        if (wrapped) {
+          for (const [file, dir] of [["wrapper", agentVendorPath], ["base", `agents/${wrapped.base.spec.name}`]] as const) {
+            this.rewriteAgentYamlImportRefs(
+              nodePath.join(opts.outputDir, dir, "agent.yaml"),
+              dir,
+              wrapped.refs.filter((r) => r.file === file).map((r) => ({ originalRef: r.ref, vendoredPath: `agents/${r.spec.spec.name}` })),
+            );
+          }
+        }
+
         // Rewrite vendored agent.yaml import refs to local: vendored paths
-        if (result.imports.length > 0) {
+        if (!wrapped && result.imports.length > 0) {
           this.rewriteAgentYamlImportRefs(
             nodePath.join(opts.outputDir, agentVendorPath, "agent.yaml"),
             agentVendorPath,
@@ -343,15 +359,22 @@ export class PodBundleAssembler {
   ): void {
     if (!this.fs.exists(vendoredAgentYamlPath)) return;
     const content = this.fs.readFile(vendoredAgentYamlPath);
-    let rewritten = content;
-    for (const mapping of importMappings) {
+    const document = parseDocument(content);
+    const rewrites = new Map(importMappings.map(mapping => {
       // Compute relative path from agent dir to vendored import dir
       const rel = nodePath.relative(agentVendorDir, mapping.vendoredPath).replace(/\\/g, "/");
-      const localRef = `local:${rel}`;
-      // Replace the original ref with the vendored local: ref
-      rewritten = rewritten.replace(mapping.originalRef, localRef);
-    }
-    this.fs.writeFile(vendoredAgentYamlPath, rewritten);
+      return [mapping.originalRef, `local:${rel}`];
+    }));
+    const rewriteRef = (field: Array<string | number>) => {
+      const node = document.getIn(field, true);
+      const ref = isAlias(node) ? node.resolve(document) : node;
+      const localRef = isScalar(ref) && typeof ref.value === "string" ? rewrites.get(ref.value) : undefined;
+      if (localRef !== undefined) document.setIn(field, localRef);
+    };
+    rewriteRef(["wraps", "ref"]);
+    const imports = document.get("imports");
+    if (isSeq(imports)) imports.items.forEach((_, index) => rewriteRef(["imports", index, "ref"]));
+    this.fs.writeFile(vendoredAgentYamlPath, document.toString());
   }
 
   private rewriteRigSpecRefs(originalYaml: string, refRewrites: Map<string, string>): string {

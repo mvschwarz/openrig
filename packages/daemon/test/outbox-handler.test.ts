@@ -239,6 +239,17 @@ describe("native runner receipts", () => {
     expect(outbox.getById("native-1")?.deliveryState).toBe("delivered");
     expect(outbox.updateRunner("node-1", "run-1", "native-1", 1, "accepted").stage).toBe("submitted");
   });
+  it("does not claim a rejected native receipt or its grouped member as typed activity delivery", () => {
+    for (const id of ["native-1", "member"]) outbox.record({ ...input(id), body: id });
+    outbox.admitRunner({ ...input(), body: "native-1", memberIds: ["native-1", "member"] });
+    outbox.updateRunner("node-1", "run-1", "native-1", 1, "offered");
+    outbox.updateRunner("node-1", "run-1", "native-1", 1, "rejected", { result: { kind: "input", accepted: false } });
+    for (const id of ["native-1", "member"]) {
+      expect(outbox.getById(id)?.deliveryState).toBe("failed");
+      expect(outbox.claimExpectedActivityDelivery(id)).toBe(false);
+      expect(outbox.getById(id)?.deliveryState).toBe("failed");
+    }
+  });
   it("never changes a completed input's epoch, accepted ordinal, result, node or run on a late report", () => {
     outbox.admitRunner(input());
     for (const stage of ["offered", "accepted", "submitted"] as const) outbox.updateRunner("node-1", "run-1", "native-1", 1, stage);

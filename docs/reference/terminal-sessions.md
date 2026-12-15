@@ -377,8 +377,21 @@ preflighted, then applying per-rig workspaces), or `--provider tmux --window`
 daemon inventory projection in `toLiveSeatRow` does not populate `host`), and
 stopped/unbound/external seats become `absent`.
 
+On native Windows, `--all` without `--provider herdr` (including `--provider tmux --window`)
+requests one Windows Terminal window per non-empty rig instead of a tmux viewer session. Each window
+has a tab per page and a pane per local seat, attached in place with psmux as `rig terminal open
+<view> --window` does. No viewer session or ownership record is created, so `rig terminal close --all`
+does not close these windows; close them in Windows Terminal.
+
 Repeated bulk opens through the tmux fallback create another viewer session per
 non-empty rig. That path does not confirm or reuse an earlier viewer's current plan.
+
+A bulk Herdr open waits up to 240 seconds for the daemon. With no answer by then, its result is
+unconfirmed: with `--json`, `--provider herdr` reports `bulk_open_outcome_unknown`, and an open through
+`--window`, or one naming no provider, reports `terminal_window_failed` with the same message. The
+daemon may still be opening views. Look at
+the existing Herdr views before retrying, because a retry reuses only a view confirmed live, so a rig
+still opening can get another workspace.
 
 Bulk open uses each rig's ID. Names are display text. The views response keeps
 its existing name list and adds `rigIdentities` for clients that need stable IDs.
@@ -434,6 +447,13 @@ recorded socket and workspace. Run that command only after inspecting the worksp
 If the exact endpoint or workspace cannot be qualified, the result asks for manual
 inspection instead of supplying an ambiguous command. Records remain until confirmed
 absence. This does not change the separate single-view `herdr-app` close path.
+
+After an upgrade or reboot, Herdr can restore an older OpenRig workspace without
+a corresponding entry in OpenRig's ownership ledger. `no OpenRig rig viewers
+recorded` means bulk close found no records for the selected provider and session.
+The workspace can still be open in Herdr. If it came back with bare shells, inspect
+it on the Herdr server that restored it. Once you've confirmed it's the stale
+workspace, close it in Herdr and reopen the rig with `rig terminal open rig:<rig>`.
 
 Unmodified tmux `rig:` viewers are closed (`closed`) while their underlying agent
 sessions continue running. A server-side `if-shell -F` compares session identity,
@@ -780,12 +800,24 @@ Success adds `identityContract:1` and `checkedIdentity`. Retained is not sent;
 If replacement is observed after paste, the result reports `inputPhase:"written"`
 and `sent:true`, with Enter refused. Inspect that input before deciding what to do.
 
+The optional boolean `deliverNowOrNotAtAll` defaults to false. Set it to true to deliver immediately or report
+not sent when a new admission would have to wait, without saving its message or expected-identity constraint
+for later delivery. Reusing an existing native ID can return its receipt or `delivery_already_attempted` for a stored
+activity condition; neither cancels or withdraws the original pending input. See the
+[daemon HTTP client exceptions](daemon-http-clients.md#conditional-terminal-input).
+Held seats, protected drafts, busy input leases, idle waits and queued native input still
+obey their input checks; this option never bypasses them. If input may already have happened before a later
+check refuses it, the result reports `inputPhase:"attempted"` or `"written"` and never retries that input.
+
 Malformed expectations return 400 (`invalid_expected_identity`). A different
 observed identity returns 409 (`expected_identity_mismatch`); a missing or
 unverified identity returns 409 (`expected_identity_unavailable`). Conflicting
 reuse of a delivery ID returns 409 (`delivery_identity_conflict`). No conditional
 operation falls back to the replacement. Use these dedicated paths when detecting
-support: older daemons return 404 instead of silently ignoring an unknown field.
+conditional endpoint support: older daemons return 404. This does not establish support for
+`deliverNowOrNotAtAll`: a daemon that already accepts the endpoint can ignore that field.
+Clients requiring now-or-not-at-all delivery must establish option support before sending, for example from a known
+build containing it. If support is unknown or absent, report that limitation and do not send the input.
 Ordinary reads and sends without an expectation or an ID bound by an earlier
 conditional send keep their existing behavior. Reusing a bound ID also carries
 its stored constraint when the caller omits the expectation.

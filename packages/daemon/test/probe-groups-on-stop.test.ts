@@ -4,11 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { ProbeStoppedError, boundedProbeExec, endRunningProbeGroups } from "../src/adapters/bounded-probe-exec.js";
 import { execPreflightCommand, runtimeProbeFailure } from "../src/adapters/preflight-exec.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A runtime probe runs in its own detached process group, so nothing ends it when the daemon stops first.
 const roots: string[] = [];
@@ -221,8 +219,7 @@ describe.skipIf(process.platform === "win32")("a daemon that stops during a runt
     const { boundedProbeExec: bounded } = fresh;
     cleanups.push(() => fresh.endRunningProbeGroups(200));
     const { RuntimeVerifier } = await import("../src/domain/runtime-verifier.js");
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const root = scratch();
     const bin = path.join(root, "bin");
     fs.mkdirSync(bin);
@@ -257,8 +254,7 @@ describe.skipIf(process.platform === "win32")("a daemon that stops during a runt
     const fresh = await import("../src/adapters/bounded-probe-exec.js");
     cleanups.push(() => fresh.endRunningProbeGroups(200));
     const { RuntimeVerifier } = await import("../src/domain/runtime-verifier.js");
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const root = scratch();
     const bin = path.join(root, "bin");
     fs.mkdirSync(bin);

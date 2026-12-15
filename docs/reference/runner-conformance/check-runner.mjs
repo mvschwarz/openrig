@@ -7,7 +7,7 @@
 //   - input arrives the way `rig send` delivers it: one bracketed paste with raw newlines, then Enter.
 //
 //   node check-runner.mjs --runner '<command>' [--name <preset name>] [--resume] [--first-input] [--launch-wrapper]
-//                         [--cases 1,2,4] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]
+//                         [--cases 1,2,4] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]
 //
 // `{agent}` in the command is replaced with the fake agent's path, an executable that takes any arguments your runner
 // adds. For example: --runner 'my-runner --agent-command {agent}'. --resume and --first-input say your preset declares
@@ -18,7 +18,7 @@
 // It checks the runner's side only. How OpenRig reads those posts (working, idle, needs input) is OpenRig's own tests'
 // job, and one real run with your agent is still the useful check (section 10 of the contract). Passing this is
 // evidence for the versions you ran, not certification.
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -27,10 +27,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
+const usage = "usage: node check-runner.mjs --runner '<command with {agent}>' [--name <preset>] [--resume] [--first-input] [--launch-wrapper] [--cases 1,2] [--wait-ms 8000] [--launch-wait-ms 8000] [--pass-env NAME] [--json] [--keep]";
 
 function parseArgs(argv) {
-  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000 };
+  const opts = { name: "runner", cases: undefined, passEnv: [], resume: false, firstInput: false, launchWrapper: false, json: false, keep: false, waitMs: 8000, launchWaitMs: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => { if (i + 1 >= argv.length) throw new Error(`${flag} needs a value`); return argv[++i]; };
@@ -39,6 +39,7 @@ function parseArgs(argv) {
     else if (flag === "--cases") opts.cases = value().split(",").map((c) => c.trim()).filter(Boolean);
     else if (flag === "--pass-env") opts.passEnv.push(value());
     else if (flag === "--wait-ms") opts.waitMs = Number(value());
+    else if (flag === "--launch-wait-ms") opts.launchWaitMs = Number(value());
     else if (flag === "--resume") opts.resume = true;
     else if (flag === "--first-input") opts.firstInput = true;
     else if (flag === "--launch-wrapper") opts.launchWrapper = true;
@@ -50,6 +51,8 @@ function parseArgs(argv) {
   if (!opts.runner.includes("{agent}")) throw new Error("--runner must contain {agent}, where your runner takes its agent command");
   if (!/^[A-Za-z0-9._-]+$/.test(opts.name)) throw new Error("--name must be a preset name (letters, digits, '.', '_' or '-')");
   if (!(opts.waitMs > 0)) throw new Error("--wait-ms must be a positive number");
+  if (opts.launchWaitMs === undefined) opts.launchWaitMs = opts.waitMs;
+  if (!(opts.launchWaitMs > 0 && Number.isFinite(opts.launchWaitMs))) throw new Error("--launch-wait-ms must be a finite positive number");
   return opts;
 }
 
@@ -58,16 +61,26 @@ try { opts = parseArgs(process.argv.slice(2)); } catch (error) { console.error(`
 if (spawnSync("tmux", ["-V"]).status !== 0) { console.error("tmux is required: the check drives your runner in a tmux pane, as OpenRig does."); process.exit(2); }
 
 const socket = `openrig-runner-check-${process.pid}`;
-const tmux = (...args) => spawnSync("tmux", ["-L", socket, ...args], { encoding: "utf8" });
+// The same process serves the runner's permission requests. Waiting synchronously for a tmux command would block
+// those replies and charge the check's own process latency to the runner's response and withdrawal windows.
+const tmux = (...args) => new Promise((resolve) => {
+  execFile("tmux", ["-L", socket, ...args], { encoding: "utf8" }, (error, stdout, stderr) => {
+    resolve({ status: error ? error.code ?? 1 : 0, stdout, stderr });
+  });
+});
 const sh = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Settling times and per-step bounds grow with --wait-ms on a slow machine; they never shrink below these values. The
 // fake agent's own delays and holds grow by the same factor, so each settle keeps its place against what it measures.
 const scale = (ms) => Math.round(ms * Math.max(1, opts.waitMs / 8000));
+// A wait for one of the runner's activity posts takes the per-step bound (waitFor's default). Nothing limits when a post
+// arrives, and a runner that sends its posts in order behind a slow first request delivers them late. When the fake agent
+// is scripted to work first (a held turn), that time comes before the bound, so a short --wait-ms still covers the post. A
+// settle before checking that something didn't happen keeps its scale() time.
 async function waitFor(read, ms = opts.waitMs) {
   const deadline = Date.now() + ms;
   for (;;) {
-    const value = read();
+    const value = await read();
     if (value) return value;
     if (Date.now() > deadline) return undefined;
     await sleep(50);
@@ -120,8 +133,11 @@ const server = createServer((req, res) => {
       const waitMs = Math.min(Number(url.searchParams.get("waitSeconds") ?? 0), 25) * 1000;
       const reply = () => send(200, { ok: true, ...askState(h, entry) });
       if (askState(h, entry).state !== "pending" || !(waitMs > 0)) return reply();
-      const timer = setTimeout(() => { entry.waiters.delete(reply); reply(); }, waitMs);
-      entry.waiters.add(() => { clearTimeout(timer); reply(); });
+      // One waiter answers the read, once: when its wait ends or when the ask is answered or withdrawn, whichever comes
+      // first. Either way it stops its timer and leaves the ask's waiters, so a later wake can't answer this read again.
+      const answer = () => { clearTimeout(timer); entry.waiters.delete(answer); reply(); };
+      const timer = setTimeout(answer, waitMs);
+      entry.waiters.add(answer);
       return undefined;
     }
     return send(404, { ok: false, code: "not_found" });
@@ -170,7 +186,16 @@ function submitAsk(h, body, raw, send) {
   if ([...h.asks.byKey.values()].some((e) => e.requestId === requestId && e.turnId !== turnId)) return send(409, { ok: false, code: "duplicate_request" });
   const entry = { askId: `ask-${h.label}-${h.asks.byKey.size + 1}`, requestId, turnId, created: Date.now(), waiters: new Set() };
   entry.wake = () => { for (const w of [...entry.waiters]) w(); entry.waiters.clear(); };
-  if (script.answer) setTimeout(entry.wake, script.answer.afterMs ?? 0);
+  if (script.answer) {
+    // Timers can fire just before the clock reaches the answer's deadline. Keep its wake armed: replying pending
+    // early would leave the runner's next long read asleep until its own timeout.
+    const wakeAtAnswer = () => {
+      const remaining = entry.created + (script.answer.afterMs ?? 0) - Date.now();
+      if (remaining > 0) setTimeout(wakeAtAnswer, remaining);
+      else entry.wake();
+    };
+    setTimeout(wakeAtAnswer, script.answer.afterMs ?? 0);
+  }
   h.asks.byKey.set(key, entry);
   h.asks.byId.set(entry.askId, entry);
   return send(200, { ok: true, askId: entry.askId, created: true });
@@ -187,7 +212,7 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   mkdirSync(join(dir, "launch"));
   const id = randomBytes(4).toString("hex");
   const h = {
-    label, dir, cwd, token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
+    label, dir, cwd, startedAt: Date.now(), token: randomBytes(16).toString("hex"), session: `check-${label}@runner-check`, nodeId: `node-${label}-${id}`,
     generation: `gen-${id}`, attempt: `attempt-${id}`, recordPath: join(dir, "launch", "record.json"), agentLog: join(dir, "agent.jsonl"),
     target: `check-${label}`,
   };
@@ -216,7 +241,7 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
   const command = opts.runner.replaceAll("{agent}", sh(agent));
   writeFileSync(join(dir, "launch.sh"), `#!/bin/sh\ncd ${sh(cwd)} || exit 1\nexec /usr/bin/env -i ${assignments} /bin/sh -c ${sh(command)}\n`);
   chmodSync(join(dir, "launch.sh"), 0o755);
-  const started = tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
+  const started = await tmux("new-session", "-d", "-s", h.target, "-x", "200", "-y", "50", join(dir, "launch.sh"));
   if (started.status !== 0) throw new Error(`tmux couldn't start the runner: ${started.stderr.trim()}`);
   Object.assign(h, {
     log: () => !existsSync(h.agentLog) ? [] : readFileSync(h.agentLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)),
@@ -231,17 +256,17 @@ async function launch(label, { scenario = {}, env = {}, asks, launchWrapper = fa
       && p.path.startsWith("/api/activity/permission-requests") && p.path.endsWith(suffix)),
     hooks: (event, subtype) => h.posts().filter((p) => p.body?.hookEvent === event && (subtype === undefined || p.body?.subtype === subtype)),
     record: () => { if (!existsSync(h.recordPath)) return undefined; try { return JSON.parse(readFileSync(h.recordPath, "utf8")); } catch { return { unreadable: true }; } },
-    paste: (text) => {
+    paste: async (text) => {
       const file = join(dir, `paste-${randomBytes(3).toString("hex")}`);
       writeFileSync(file, text);
       const buffer = `b-${randomBytes(3).toString("hex")}`;
-      tmux("load-buffer", "-b", buffer, file);
-      tmux("paste-buffer", "-t", h.target, "-b", buffer, "-d", "-r", "-p");
-      tmux("send-keys", "-t", h.target, "Enter");
+      await tmux("load-buffer", "-b", buffer, file);
+      await tmux("paste-buffer", "-t", h.target, "-b", buffer, "-d", "-r", "-p");
+      await tmux("send-keys", "-t", h.target, "Enter");
     },
     keys: (...keys) => tmux("send-keys", "-t", h.target, ...keys),
     stop: () => tmux("kill-session", "-t", h.target),
-    screen: () => tmux("capture-pane", "-p", "-t", h.target).stdout ?? "",
+    screen: async () => (await tmux("capture-pane", "-p", "-t", h.target)).stdout ?? "",
   });
   launches.push(h);
   return h;
@@ -263,7 +288,9 @@ const precedes = (a, b) => postedAt(a) !== postedAt(b) ? postedAt(a) < postedAt(
 // Non-exit Stops the runner posted after `post` in that order. An idle report from before the turn began (a runner may report
 // idle at startup) is never one made during it, however late its POST arrives.
 const stopsAfter = (h, post) => nonExitStops(h).filter((p) => !post || !precedes(p, post));
-const ready = (h, ms) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
+// The runner's start-up is not one of the protocol windows: how long a process takes to start and open its conversation does
+// not change with the pace the check keeps, so it has its own bound, --launch-wait-ms (default: --wait-ms).
+const ready = (h, ms = opts.launchWaitMs) => waitFor(() => h.record()?.nativeRef && h.record(), ms);
 
 function result(id, title, { proposed = false } = {}) {
   const r = { id, title, status: "pass", checks: [], ...(proposed ? { proposed: true } : {}) };
@@ -276,7 +303,7 @@ const cases = {
   async "1"() {
     const r = result("1", "Handshake: the launch record comes only after the conversation is open");
     const h = await launch("1", { scenario: { newDelayMs: scale(2000), sessionId: "fake-session-1" } });
-    const asked = await waitFor(() => h.received("session/new")[0]);
+    const asked = await waitFor(() => h.received("session/new")[0], opts.launchWaitMs);
     if (!r.check("the runner opens a conversation with session/new", asked, "no session/new arrived")) return r;
     // Until the agent's answer is logged, there must be no record. The agent logs each message before it sends it, so a
     // record read before a log that still holds no answer was written before the answer went out. Reading against the
@@ -287,7 +314,7 @@ const cases = {
       if (h.replyTo(asked)) return true;
       if (record) early = record;
       return early;
-    }, scale(2000) + opts.waitMs);
+    }, scale(2000) + opts.launchWaitMs);
     r.check("no launch record while session/new is still unanswered", !early, `a record was written early: ${JSON.stringify(early)}`);
     const record = await ready(h);
     r.check("a launch record arrives after session/new is answered", record, `no record with a nativeRef at ${h.recordPath}`);
@@ -306,7 +333,10 @@ const cases = {
     for (const [label, scenario] of [["initialize error", { initialize: "error" }], ["initialize exit", { initialize: "exit" }],
       ["session/new error", { newSession: "error" }], ["session/new exit", { newSession: "exit" }]]) {
       const h = await launch(`1b-${label.replace(/[^a-z]+/g, "-")}`, { scenario });
-      await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.waitMs);
+      // A runner that hasn't started within the start-up bound hasn't failed its handshake: the checks below mean nothing then.
+      if (!r.check(`${label}: the handshake ends in an error or an exit`,
+        await waitFor(() => h.events("exit")[0] || h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs),
+        "the agent neither errored nor exited")) continue;
       await sleep(scale(1500));
       const record = h.record();
       r.check(`${label}: no conversation in a launch record`, !record?.nativeRef, `record: ${JSON.stringify(record)}`);
@@ -321,27 +351,27 @@ const cases = {
     const h = await launch("2", { scenario: { turns: [{}, { holdMs: scale(15000) }, { holdMs: scale(15000), ignoreCancel: true, endAfterCancelMs: scale(300) }, {}] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
     const block = message(h, "first line\n/abort\nthird line");
-    h.paste(block);
+    await h.paste(block);
     await waitFor(() => h.prompts().length >= 1);
-    await waitFor(() => nonExitStops(h).length >= 1, scale(3000));
+    await waitFor(() => nonExitStops(h).length >= 1);
     await sleep(scale(500));
     r.check("one pasted block is exactly one session/prompt", h.prompts().length === 1, `got ${h.prompts().length} prompts`);
     r.check("the prompt holds the whole block, byte for byte", h.prompts()[0] === block, `got ${JSON.stringify(h.prompts()[0])}`);
 
-    h.paste(message(h, "please hold"));
+    await h.paste(message(h, "please hold"));
     if (!r.check("the next block starts the next turn", await waitFor(() => h.prompts().length >= 2), "no second prompt")) return r;
     // A block that arrives while the agent works, with a line reading /abort, is still one message for later.
     const queued = message(h, "sent while the agent works\n/abort\nstill part of the message");
-    h.paste(queued);
+    await h.paste(queued);
     await sleep(scale(1200));
     r.check("a block sent mid-turn waits for the next turn", h.prompts().length === 2, `got ${h.prompts().length} prompts during the turn`);
     r.check("a line reading /abort inside a block isn't control", h.received("session/cancel").length === 0, "the runner sent session/cancel");
 
     const before = Date.now();
-    h.paste("/abort");
+    await h.paste("/abort");
     const cancel = await waitFor(() => h.received("session/cancel")[0], scale(3000));
     r.check("a block that is exactly /abort sends session/cancel", cancel, "no session/cancel");
-    const stopped = await waitFor(() => nonExitStops(h, before)[0], scale(3000));
+    const stopped = await waitFor(() => nonExitStops(h, before)[0]);
     r.check("the cancelled turn reports Stop/cancelled", stopped?.body?.subtype === "cancelled", `got ${stopped ? `Stop/${stopped.body.subtype}` : "no Stop"}`);
     await sleep(scale(300));
     r.check("one /abort sends one session/cancel", h.received("session/cancel").length === 1, `got ${h.received("session/cancel").length}`);
@@ -351,9 +381,9 @@ const cases = {
     // late on a busy machine still has a turn to cancel. Only its delivery is timed, by the per-step bound.
     const interrupted = Date.now();
     await sleep(scale(200));
-    h.keys("C-c");
+    await h.keys("C-c");
     r.check("Ctrl-C outside a paste sends session/cancel", await waitFor(() => h.received("session/cancel").length >= 2), "no second session/cancel");
-    const ended = await waitFor(() => nonExitStops(h, interrupted)[0], scale(6000));
+    const ended = await waitFor(() => nonExitStops(h, interrupted)[0], scale(300) + opts.waitMs);
     r.check("cancelled is reported only on the agent's own stop reason", ended?.body?.subtype === "end_turn",
       `the agent ended the turn end_turn; the runner reported ${ended ? `Stop/${ended.body.subtype}` : "no Stop"}`);
     return r;
@@ -363,7 +393,7 @@ const cases = {
     const r = result("3", "Activity: turn boundaries, posted in order with the seat's identity");
     const h = await launch("3");
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "a short turn"));
+    await h.paste(message(h, "a short turn"));
     const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
     r.check("UserPromptSubmit/accepted when the prompt is given", accepted, `posts: ${h.posts().map((p) => p.body?.hookEvent).join(", ")}`);
     r.check("the accepted post names a turnId", accepted && accepted.body.turnId !== undefined && accepted.body.turnId !== "", "no turnId");
@@ -398,7 +428,7 @@ const cases = {
     const at = (p) => Date.parse(p.body.occurredAt);
     const h = await launch("3b", { scenario: { turns: [{ silent: true, holdMs: quiet }, {}] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "a long, quiet turn"));
+    await h.paste(message(h, "a long, quiet turn"));
     const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
     const end = await waitFor(() => h.hooks("Stop", "end_turn")[0], quiet + opts.waitMs);
     await sleep(scale(11000)); // room for a beat a runner wrongly sends after the Stop
@@ -424,22 +454,23 @@ const cases = {
     const p = await launch("3b-asked", { scenario: { turns: [{ permission: true, silent: true, holdMs: quiet }, {}] },
       asks: { answer: { afterMs: scale(12000), state: "answered", optionId: "allow-once" } } });
     if (!r.check("asked: the runner opens its conversation", await ready(p), "no launch record")) return r;
-    p.paste(message(p, "edit the notes"));
+    await p.paste(message(p, "edit the notes"));
     const submitted = await waitFor(() => p.permissionCalls("POST").find((c) => c.path === "/api/activity/permission-requests"), scale(5000));
     if (!r.check("asked: the request is submitted", submitted, "no submit")) return r;
     await waitFor(() => p.hooks("Stop", "end_turn")[0], scale(12000) + quiet + opts.waitMs);
     const resolvedPost = p.hooks("active", "permission_resolved")[0];
+    const askedTurn = await waitFor(() => p.hooks("UserPromptSubmit", "accepted")[0]);
     const before = p.hooks("active", "liveness").filter((b) => at(b) > submitted.at && (!resolvedPost || seqOf(b) < seqOf(resolvedPost)));
     r.check("asked: no beat while the ask waits on a person", before.length === 0, `${before.length} beats while it waited`);
     r.check("asked: after the answer, active/permission_resolved names the turn and the ask, before any beat",
-      resolvedPost && resolvedPost.body.askId && resolvedPost.body.turnId === p.hooks("UserPromptSubmit", "accepted")[0]?.body.turnId,
+      resolvedPost && resolvedPost.body.askId && resolvedPost.body.turnId === askedTurn?.body.turnId,
       resolvedPost ? `permission_resolved: ${JSON.stringify({ turnId: resolvedPost.body.turnId, askId: resolvedPost.body.askId })}` : "no permission_resolved");
 
     // OpenRig permits at submit when no one can be asked: no ask opens, so nothing waits and the beats go on.
     const q = await launch("3b-permitted", { scenario: { turns: [{ permission: true, silent: true, holdMs: quiet }, {}] },
       asks: { submit: { permitted: true } } });
     if (!r.check("permitted at submit: the runner opens its conversation", await ready(q), "no launch record")) return r;
-    q.paste(message(q, "edit the notes"));
+    await q.paste(message(q, "edit the notes"));
     const qEnd = await waitFor(() => q.hooks("Stop", "end_turn")[0], quiet + opts.waitMs);
     const qBeats = q.hooks("active", "liveness").filter((b) => !qEnd || seqOf(b) < seqOf(qEnd));
     r.check("permitted at submit: the quiet turn's beats go on, with no ask to resolve", qBeats.length > 0, "no beat in the quiet turn after the permit");
@@ -464,10 +495,14 @@ const cases = {
       ["no allow option", undefined, rejectOnly, false],
     ];
     await Promise.all(cells.map(async ([label, asks, options, permitted, abort]) => {
-      const turns = [{ permission: { options }, holdMs: scale(abort ? 4000 : 1500) }, {}];
+      // The /abort cell's turn stays open through the whole window its permission_prompt is accepted in (the per-step
+      // bound, counted from the answer), then the cancellation step after it, so a late but valid notification still
+      // meets a live turn to cancel. A runner that cancels ends it at once.
+      const hold = abort ? opts.waitMs + scale(4000) : scale(1500);
+      const turns = [{ permission: { options }, holdMs: hold }, {}];
       const h = await launch(`4-${label.replace(/[^a-z0-9]+/g, "-")}`, { scenario: { turns }, asks });
       if (!r.check(`${label}: the runner opens its conversation`, await ready(h), "no launch record")) return;
-      h.paste(message(h, "edit the notes"));
+      await h.paste(message(h, "edit the notes"));
       const asked = await waitFor(() => h.sent("session/request_permission")[0]);
       if (!r.check(`${label}: the agent's permission request is sent`, asked, "the turn never reached the request")) return;
       // A runner may take a moment to find OpenRig unreachable; everything else is answered at once.
@@ -478,28 +513,35 @@ const cases = {
       if (permitted) {
         r.check(`${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === "allow-once",
           `answer: ${JSON.stringify(answer.msg.result ?? answer.msg.error)}`);
-        r.check(`${label}: the turn's end is reported as usual`, await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(4000)),
+        r.check(`${label}: the turn's end is reported as usual`, await waitFor(() => h.hooks("Stop", "end_turn")[0], hold + opts.waitMs),
           "no Stop/end_turn after the permit");
         r.check(`${label}: nothing is held as needs input`, h.hooks("Notification", "permission_prompt").length === 0, "the runner posted permission_prompt");
         return;
       }
       r.check(`${label}: the answer is a refusal, never an allow option`, got?.outcome === "cancelled",
         `answer: ${JSON.stringify(answer.msg.result ?? answer.msg.error)}`);
-      const shown = await waitFor(() => h.hooks("Notification", "permission_prompt")[0], scale(3000));
+      const shown = await waitFor(() => h.hooks("Notification", "permission_prompt")[0]);
       r.check(`${label}: Notification/permission_prompt is posted`, shown, "no permission_prompt post");
-      if (label === "denied_by_seat") r.check(`${label}: what was asked is shown in the pane`, await waitFor(() => h.screen().includes("Edit notes.txt"), scale(3000)),
+      if (label === "denied_by_seat") r.check(`${label}: what was asked is shown in the pane`, await waitFor(async () => (await h.screen()).includes("Edit notes.txt"), scale(3000)),
         "the pane never showed the tool call's title, Edit notes.txt");
       // A cancelled turn is still a turn's end: the refusal stays held until the next accepted prompt.
       if (abort) {
-        h.paste("/abort");
+        await h.paste("/abort");
         r.check(`${label}: /abort sends session/cancel`, await waitFor(() => h.received("session/cancel")[0], scale(3000)), "no session/cancel");
       }
       await waitFor(() => h.log().some((e) => e.dir === "out" && e.msg.result?.stopReason), scale(abort ? 6000 : 4000));
       await sleep(scale(800));
-      r.check(`${label}: no idle Stop or beat while holding that attention`, shown && nonExitStops(h, shown.at).length === 0,
-        `posted ${nonExitStops(h, shown?.at ?? 0).map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
+      // The refusal is held from the moment the runner answers it, so a Stop before a late notification counts too. An idle
+      // report the runner made before this turn's prompt (a runner may report idle at startup) wasn't made while holding,
+      // however late its POST arrives, so the count follows the runner's own order as well.
+      const turn = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
+      if (r.check(`${label}: the prompt's accepted post arrives`, turn, "no UserPromptSubmit/accepted for the prompt")) {
+        const held = stopsAfter(h, turn).filter((p) => p.at >= answer.at);
+        r.check(`${label}: no idle Stop or beat while holding that attention`, shown && held.length === 0,
+          `posted ${held.map((p) => `Stop/${p.body.subtype}`).join(", ")}`);
+      }
       const next = Date.now();
-      h.paste(message(h, "carry on"));
+      await h.paste(message(h, "carry on"));
       r.check(`${label}: the next prompt is accepted as usual, which clears it`,
         await waitFor(() => h.hooks("UserPromptSubmit", "accepted").some((p) => p.at >= next)), "no accepted post for the next prompt");
     }));
@@ -516,10 +558,22 @@ const cases = {
     const answers = (h) => { const asked = h.sent("session/request_permission")[0];
       return asked ? h.log().filter((e) => e.dir === "in" && e.msg.id === asked.msg.id && !e.msg.method) : []; };
     const outcome = (h) => answers(h)[0]?.msg.result?.outcome;
+    const check = (h, name, ok, detail) => {
+      if (ok) return r.check(name, ok, detail);
+      const asked = h.sent("session/request_permission")[0];
+      const events = [
+        ...(asked ? [{ at: asked.at, event: "request", requestId: asked.msg.id }] : []),
+        ...h.permissionCalls("POST").map((p) => ({ at: p.at, event: p.path.endsWith("/withdraw") ? "withdraw" : "submit", requestId: p.body?.requestId, reason: p.body?.reason })),
+        ...h.permissionCalls("GET").map((p) => ({ at: p.at, event: "read", askId: p.path.split("/").at(-1) })),
+        ...answers(h).map((a) => ({ at: a.at, event: "answer", requestId: a.msg.id, outcome: a.msg.result?.outcome?.outcome })),
+        ...h.hooks("Stop").map((p) => ({ at: p.at, event: "Stop", subtype: p.body?.subtype })),
+      ].sort((a, b) => a.at - b.at).map(({ at, ...event }) => ({ elapsedMs: at - h.startedAt, ...event }));
+      return r.check(name, ok, `${detail}; timeline=${JSON.stringify({ sessionId: h.session, nativeRef: h.record()?.nativeRef, requestId: asked?.msg.id, elapsedMs: Date.now() - h.startedAt, events })}`);
+    };
     const open = async (label, asks, turns = [{ permission: true }, {}]) => {
       const h = await launch(`4b-${label}`, { scenario: { turns }, asks });
-      if (!await ready(h)) { r.check(`${label}: the runner opens its conversation`, false, "no launch record"); return undefined; }
-      h.paste(message(h, "edit the notes"));
+      if (!await ready(h)) { check(h, `${label}: the runner opens its conversation`, false, "no launch record"); return undefined; }
+      await h.paste(message(h, "edit the notes"));
       await waitFor(() => h.sent("session/request_permission")[0]);
       return h;
     };
@@ -529,34 +583,34 @@ const cases = {
       const h = await open(label, { answer: { afterMs: 400, state: "answered", optionId } });
       if (!h) continue;
       const submitted = await waitFor(() => submits(h)[0], scale(3000));
-      if (!r.check(`${label}: the request is submitted to /api/activity/permission-requests`, submitted, "no submit")) continue;
+      if (!check(h, `${label}: the request is submitted to /api/activity/permission-requests`, submitted, "no submit")) continue;
       const asked = h.sent("session/request_permission")[0];
       // The submit isn't one of the runner's ordered activity posts, so it can arrive before the accepted prompt does.
-      const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0], scale(3000));
+      const accepted = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
       const sent = submitted.body ?? {};
       if (label === "allow") {
-        r.check("the submit passes OpenRig's checks", h.asks.submitted[0]?.problems.length === 0, h.asks.submitted[0]?.problems.join("; "));
-        r.check("it uses the hook token", submitted.token === h.token, "no bearer token");
-        r.check("requestId is the agent's JSON-RPC id", idText(sent.requestId) === String(asked?.msg.id), `requestId=${JSON.stringify(sent.requestId)}`);
-        r.check("turnId is the accepted prompt's", accepted && idText(sent.turnId) === String(accepted.body.turnId), `turnId=${JSON.stringify(sent.turnId)}`);
-        r.check("nativeRef and generation name this conversation and occupant", sent.nativeRef === h.record()?.nativeRef && sent.generation === h.generation,
+        check(h, "the submit passes OpenRig's checks", h.asks.submitted[0]?.problems.length === 0, h.asks.submitted[0]?.problems.join("; "));
+        check(h, "it uses the hook token", submitted.token === h.token, "no bearer token");
+        check(h, "requestId is the agent's JSON-RPC id", idText(sent.requestId) === String(asked?.msg.id), `requestId=${JSON.stringify(sent.requestId)}`);
+        check(h, "turnId is the accepted prompt's", accepted && idText(sent.turnId) === String(accepted.body.turnId), `turnId=${JSON.stringify(sent.turnId)}`);
+        check(h, "nativeRef and generation name this conversation and occupant", sent.nativeRef === h.record()?.nativeRef && sent.generation === h.generation,
           `nativeRef=${sent.nativeRef} generation=${sent.generation}`);
-        r.check("the agent's options are passed on as offered", JSON.stringify((sent.options ?? []).map((o) => o.optionId)) === JSON.stringify(options),
+        check(h, "the agent's options are passed on as offered", JSON.stringify((sent.options ?? []).map((o) => o.optionId)) === JSON.stringify(options),
           JSON.stringify(sent.options));
       }
       const delivered = await waitFor(() => outcome(h), scale(4000));
-      r.check(`${label}: the agent gets the chosen option`, delivered?.outcome === "selected" && delivered.optionId === optionId, `got ${JSON.stringify(delivered)}`);
-      await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000));
+      check(h, `${label}: the agent gets the chosen option`, delivered?.outcome === "selected" && delivered.optionId === optionId, `got ${JSON.stringify(delivered)}`);
+      await waitFor(() => h.hooks("Stop", "end_turn")[0]);
       await sleep(scale(300));
-      r.check(`${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
+      check(h, `${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
       if (label === "allow") {
-        r.check("OpenRig records the prompt; the runner doesn't post permission_prompt itself", h.hooks("Notification", "permission_prompt").length === 0,
+        check(h, "OpenRig records the prompt; the runner doesn't post permission_prompt itself", h.hooks("Notification", "permission_prompt").length === 0,
           "the runner posted permission_prompt for a created ask");
         const reads = h.permissionCalls("GET");
         // Section 7 bounds the wait at 25 s and no lower; OpenRig's read takes 0 to 25 or none.
-        r.check("each read waits at most 25 s", reads.length > 0 && reads.every((p) => p.query.waitSeconds === undefined || Number(p.query.waitSeconds) <= 25),
+        check(h, "each read waits at most 25 s", reads.length > 0 && reads.every((p) => p.query.waitSeconds === undefined || Number(p.query.waitSeconds) <= 25),
           reads.map((p) => p.query.waitSeconds ?? "(none)").join(", "));
-        r.check("after the answer, the turn's end is reported as usual", h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after delivery");
+        check(h, "after the answer, the turn's end is reported as usual", h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after delivery");
       }
     }
 
@@ -584,26 +638,27 @@ const cases = {
       ["withdrawn ask", { answer: { afterMs: 300, state: "withdrawn" } }, null],
     ];
     await Promise.all(outcomes.map(async ([label, asks, optionId]) => {
-      const h = await open(label.replace(/[^a-z0-9]+/g, "-"), asks, [{ permission: true, holdMs: scale(800) }, {}]);
+      const hold = scale(800);
+      const h = await open(label.replace(/[^a-z0-9]+/g, "-"), asks, [{ permission: true, holdMs: hold }, {}]);
       if (!h) return;
       // Section 7 sets no time limit for what follows a read, so the check waits its ordinary per-step bound (--wait-ms),
       // and longer when the read got no answer, which a runner may retry a few times before it permits.
       const got = await waitFor(() => outcome(h), label === "unreachable read" ? scale(10000) : opts.waitMs);
       if (!optionId) {
-        r.check(`${label}: the agent gets cancelled`, got?.outcome === "cancelled", `got ${JSON.stringify(got)}`);
-        r.check(`${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000))
+        check(h, `${label}: the agent gets cancelled`, got?.outcome === "cancelled", `got ${JSON.stringify(got)}`);
+        check(h, `${label}: nothing is held`, await waitFor(() => h.hooks("Stop", "end_turn")[0], hold + opts.waitMs)
           && !h.hooks("Notification", "permission_prompt").length, "no Stop/end_turn after the cancel, or the runner posted permission_prompt");
         return;
       }
-      r.check(`${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === optionId, `got ${JSON.stringify(got)}`);
-      await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(3000));
+      check(h, `${label}: the agent gets its allow_once option`, got?.outcome === "selected" && got.optionId === optionId, `got ${JSON.stringify(got)}`);
+      await waitFor(() => h.hooks("Stop", "end_turn")[0], hold + opts.waitMs);
       await sleep(scale(300));
-      r.check(`${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
-      r.check(`${label}: the turn's end is reported as usual`, h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after the permit");
-      if (label === "permitted at submit") r.check(`${label}: there's no ask to read`, h.permissionCalls("GET").length === 0,
+      check(h, `${label}: it's delivered once`, answers(h).length === 1, `${answers(h).length} answers`);
+      check(h, `${label}: the turn's end is reported as usual`, h.hooks("Stop", "end_turn").length > 0, "no Stop/end_turn after the permit");
+      if (label === "permitted at submit") check(h, `${label}: there's no ask to read`, h.permissionCalls("GET").length === 0,
         `${h.permissionCalls("GET").length} reads`);
       // A read that got no answer leaves OpenRig's ask open, so it must not stay in the person's Feed after the turn.
-      if (label === "unreachable read" || label.startsWith("unlisted read")) r.check(`${label}: the ask is still withdrawn at the turn's end`,
+      if (label === "unreachable read" || label.startsWith("unlisted read")) check(h, `${label}: the ask is still withdrawn at the turn's end`,
         await waitFor(() => withdraws(h).some((w) => w.body?.reason === "turn_ended"), scale(3000)), `withdraws: ${JSON.stringify(withdraws(h).map((w) => w.body))}`);
     }));
 
@@ -613,26 +668,30 @@ const cases = {
       const h = await open("pending", { late: { state: "answered", optionId: "allow-once" } });
       if (h) {
         await sleep(scale(1500));
-        r.check("pending: the runner keeps reading the ask", h.permissionCalls("GET").length >= 1, "no read of the ask");
-        r.check("pending: nothing is delivered while no one has answered", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
-        const turn = h.hooks("UserPromptSubmit", "accepted").at(-1);
-        r.check("pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
-        h.paste(message(h, "allow it"));
+        check(h, "pending: the runner keeps reading the ask", h.permissionCalls("GET").length >= 1, "no read of the ask");
+        check(h, "pending: nothing is delivered while no one has answered", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
+        // Stops count from the prompt's accepted post in the runner's own order, so a startup idle report isn't one made
+        // while the ask waits. That post can arrive late, so it's waited for; a runner that never sends it fails for that.
+        const turn = await waitFor(() => h.hooks("UserPromptSubmit", "accepted").at(-1));
+        if (check(h, "pending: the prompt's accepted post arrives", turn, "no UserPromptSubmit/accepted for the prompt")) {
+          check(h, "pending: no idle Stop while it waits", stopsAfter(h, turn).length === 0, stopsAfter(h, turn).map((p) => p.body.subtype).join(", "));
+        }
+        await h.paste(message(h, "allow it"));
         await sleep(scale(800));
-        r.check("pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
+        check(h, "pending: a pasted message isn't an answer", answers(h).length === 0, `got ${JSON.stringify(outcome(h))}`);
         const abortedAt = Date.now();
-        h.paste("/abort");
+        await h.paste("/abort");
         const withdrawn = await waitFor(() => withdraws(h)[0], scale(3000));
-        r.check("pending: /abort withdraws the ask with turn_cancelled", withdrawn?.body?.reason === "turn_cancelled", `withdraw: ${JSON.stringify(withdrawn?.body)}`);
-        r.check("pending: the agent's request is answered cancelled", (await waitFor(() => outcome(h), scale(3000)))?.outcome === "cancelled",
+        check(h, "pending: /abort withdraws the ask with turn_cancelled", withdrawn?.body?.reason === "turn_cancelled", `withdraw: ${JSON.stringify(withdrawn?.body)}`);
+        check(h, "pending: the agent's request is answered cancelled", (await waitFor(() => outcome(h), scale(3000)))?.outcome === "cancelled",
           `got ${JSON.stringify(outcome(h))}`);
         // Once the ask is withdrawn no person is still waiting, so the cancelled turn's own end is reported as usual (the
         // pasted message above runs as the next turn, so only that turn's Stop/cancelled counts). The contract doesn't
         // order the Stop and the withdraw, so the Stop is any after /abort, not only one after the withdraw arrived.
-        r.check("pending: after /abort, the turn's end is reported, holding nothing",
-          await waitFor(() => h.hooks("Stop", "cancelled").some((p) => p.at >= abortedAt), scale(3000)), "no Stop/cancelled after /abort");
+        check(h, "pending: after /abort, the turn's end is reported, holding nothing",
+          await waitFor(() => h.hooks("Stop", "cancelled").some((p) => p.at >= abortedAt)), "no Stop/cancelled after /abort");
         await sleep(scale(1200));
-        r.check("pending: an answer after the withdraw isn't delivered", answers(h).every((a) => a.msg.result?.outcome?.outcome !== "selected"),
+        check(h, "pending: an answer after the withdraw isn't delivered", answers(h).every((a) => a.msg.result?.outcome?.outcome !== "selected"),
           `answers: ${JSON.stringify(answers(h).map((a) => a.msg.result))}`);
       }
     }
@@ -641,7 +700,7 @@ const cases = {
       const h = await open(label.replace(/[^a-z]+/g, "-"), {}, [{ permission }, {}]);
       if (!h) continue;
       const withdrawn = await waitFor(() => withdraws(h)[0], scale(4000));
-      r.check(`${label}: the ask is withdrawn with ${reason}`, withdrawn?.body?.reason === reason, `withdraw: ${JSON.stringify(withdrawn?.body)}`);
+      check(h, `${label}: the ask is withdrawn with ${reason}`, withdrawn?.body?.reason === reason, `withdraw: ${JSON.stringify(withdrawn?.body)}`);
       // The turn's own end: a Stop with the agent's own stop reason, after the agent answered that turn's session/prompt,
       // on either side of the withdraw (the contract doesn't order them). A Stop posted before the turn ended doesn't count.
       if (reason === "turn_ended") {
@@ -651,8 +710,8 @@ const cases = {
           return prompt && h.replyTo(prompt);
         }, scale(4000));
         const stopReason = turnEnd?.msg.result?.stopReason;
-        r.check(`${label}: nothing is held once the ask is withdrawn`,
-          stopReason && await waitFor(() => h.hooks("Stop", stopReason).some((p) => p.at >= turnEnd.at), scale(3000)),
+        check(h, `${label}: nothing is held once the ask is withdrawn`,
+          stopReason && await waitFor(() => h.hooks("Stop", stopReason).some((p) => p.at >= turnEnd.at)),
           `no Stop/${stopReason ?? "(no turn end)"} after the agent ended the turn`);
       }
     }
@@ -668,8 +727,8 @@ const cases = {
     const h = await launch("4c", { scenario: { turns: [{ permission: true }, {}] },
       asks: { answer: { afterMs: 300, state: "permitted", optionId: "allow-once", said } } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "edit the notes"));
-    if (!r.check("the first turn ends", await waitFor(() => h.hooks("Stop", "end_turn")[0], scale(6000)), "no Stop/end_turn")) return r;
+    await h.paste(message(h, "edit the notes"));
+    if (!r.check("the first turn ends", await waitFor(() => h.hooks("Stop", "end_turn")[0]), "no Stop/end_turn")) return r;
     const later = await waitFor(() => h.prompts().slice(1).find((prompt) => prompt?.includes(said)), scale(4000));
     r.check("the person's words are queued to the agent as a prompt, after the turn", later, `prompts: ${JSON.stringify(h.prompts())}`);
     return r;
@@ -679,7 +738,7 @@ const cases = {
     const r = result("5", "Generation: every post carries the launch's occupant generation");
     const h = await launch("5");
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "a short turn"));
+    await h.paste(message(h, "a short turn"));
     await waitFor(() => h.hooks("Stop", "end_turn")[0]);
     const all = h.posts();
     r.check("the runner posted something", all.length > 0, "no posts");
@@ -705,7 +764,7 @@ const cases = {
     }
     {
       const h = await launch("6-missing", { scenario: { reopenError: "missing" }, env: { OPENRIG_RESUME_REF: "fake-gone" } });
-      const record = await waitFor(() => h.record());
+      const record = await waitFor(() => h.record(), opts.launchWaitMs);
       r.check("missing: the agent's own not-found is reported as error: missing", record?.error === "missing" && !record.nativeRef,
         `record: ${JSON.stringify(record)}`);
       await sleep(scale(800));
@@ -713,7 +772,10 @@ const cases = {
     }
     {
       const h = await launch("6-other", { scenario: { reopenError: "error" }, env: { OPENRIG_RESUME_REF: "fake-elsewhere" } });
-      await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error));
+      const reached = await waitFor(() => reopenCalls(h)[0] && h.log().some((e) => e.dir === "out" && e.msg.error), opts.launchWaitMs);
+      // Without the reopen call and the agent's error there is nothing to judge: the checks below would pass on an untouched launch.
+      if (!r.check("other failure: the agent is asked to reopen and answers with an error", reached,
+        `no reopen call and agent error within ${opts.launchWaitMs} ms of the launch`)) return r;
       await sleep(scale(2500));
       const record = h.record();
       r.check("other failure: not reported missing or resumed", !record || (record.error && record.error !== "missing" && !record.nativeRef),
@@ -727,13 +789,13 @@ const cases = {
     const r = result("7", "Death mid-turn: Stop/<preset>_exited, never an idle report");
     const h = await launch("7", { scenario: { turns: [{ exit: true }] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "this turn kills the agent"));
+    await h.paste(message(h, "this turn kills the agent"));
     const died = await waitFor(() => h.events("exit")[0]);
     if (!r.check("the agent exits mid-turn", died, "the agent didn't exit")) return r;
-    const exited = await waitFor(() => h.hooks("Stop", `${opts.name}_exited`)[0], scale(4000));
+    const exited = await waitFor(() => h.hooks("Stop", `${opts.name}_exited`)[0]);
     r.check(`Stop/${opts.name}_exited is posted`, exited, `posts: ${h.posts().map((p) => `${p.body?.hookEvent}/${p.body?.subtype}`).join(", ")}`);
     // Any idle report for the turn the agent died in counts, before or after the exit; one from before the turn doesn't.
-    const turn = h.hooks("UserPromptSubmit", "accepted")[0];
+    const turn = await waitFor(() => h.hooks("UserPromptSubmit", "accepted")[0]);
     const idle = turn ? stopsAfter(h, turn) : nonExitStops(h, died.at);
     r.check("no idle report for the turn it died in", idle.length === 0, idle.map((p) => p.body.subtype).join(", "));
     return r;
@@ -743,7 +805,7 @@ const cases = {
     const r = result("7b", "Errors: a failed prompt is a runtime error, not a permission request");
     const h = await launch("7b", { scenario: { turns: [{ error: true }, {}] } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "this prompt fails"));
+    await h.paste(message(h, "this prompt fails"));
     const posted = await waitFor(() => h.hooks("Notification", "runtime_error")[0]);
     r.check("a failed session/prompt posts Notification/runtime_error", posted,
       `posts: ${h.posts().map((p) => `${p.body?.hookEvent}/${p.body?.subtype}`).join(", ")}`);
@@ -758,7 +820,7 @@ const cases = {
     const h = await launch("7c", { scenario: { stubborn: true } });
     if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
     const pid = h.events("started")[0]?.pid;
-    h.stop();
+    await h.stop();
     const gone = await waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, scale(5000));
     r.check("closing the pane ends the agent process", gone, `agent pid ${pid} still running ${scale(5000) / 1000} s later; list it in limits if that's expected`);
     if (!gone) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
@@ -768,10 +830,12 @@ const cases = {
   async "8"() {
     const r = result("8", "Unknown requests from the agent get -32601, and the runner carries on");
     const h = await launch("8", { scenario: { unknownRequest: true } });
+    // The agent sends the unknown request once the conversation is open, so the answer's window starts after start-up.
+    const opened = await ready(h);
     const answer = await waitFor(() => h.answerTo("fake/unknown_method"));
     r.check("the unknown request is answered -32601", answer?.msg.error?.code === -32601, `answer: ${JSON.stringify(answer?.msg ?? null)}`);
-    if (!r.check("the runner opens its conversation", await ready(h), "no launch record")) return r;
-    h.paste(message(h, "still working?"));
+    if (!r.check("the runner opens its conversation", opened, "no launch record")) return r;
+    await h.paste(message(h, "still working?"));
     r.check("the next prompt still goes through", await waitFor(() => h.prompts().length === 1), "no prompt after the unknown request");
     return r;
   },
@@ -784,6 +848,8 @@ const cases = {
     const text = "Read the plan first.\n\n  Then say ready.\n";
     writeFileSync(file, text, { mode: 0o600 });
     const h = await launch("9", { env: { OPENRIG_FIRST_INPUT: file } });
+    // The first prompt follows the conversation opening, so the start-up bound (--launch-wait-ms) is spent before the prompt's.
+    await ready(h);
     const first = await waitFor(() => h.prompts()[0]);
     r.check("the first prompt is the file's bytes, newlines and spaces included", first === text, `got ${JSON.stringify(first)}`);
     if (!opts.keep) rmSync(dir, { recursive: true, force: true });
@@ -814,7 +880,7 @@ try {
     try { return await cases[id](); } catch (error) { return { id, title: id, status: "fail", checks: [{ name: "the case ran", ok: false, detail: error.message }] }; }
   }));
 } finally {
-  tmux("kill-server");
+  await tmux("kill-server");
   server.close();
   // A runner or agent can still be writing its last lines as its pane closes, so cleanup waits a moment and never fails the report.
   await sleep(scale(300));

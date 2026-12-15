@@ -18,6 +18,7 @@ export async function verifyCodexProfileLoads(
   exec: (cmd: string) => Promise<string>,
   timeoutMs: number = PROFILE_PROBE_TIMEOUT_MS,
   codexHome: string = process.env.CODEX_HOME || "~/.codex",
+  cwd?: string,
 ): Promise<CodexProfileProbeResult> {
   const cmd = `codex -p ${shellQuote(profile)} mcp list`;
   try {
@@ -29,6 +30,15 @@ export async function verifyCodexProfileLoads(
     ]);
     return { ok: true, profile };
   } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (cwd !== undefined && (code === "ENOENT" || code === "ENOTDIR")) {
+      return {
+        ok: false,
+        profile,
+        error: `Codex profile check could not start in working directory '${cwd}': the directory is missing or is not a directory.`,
+        migrationHint: `Create or restore '${cwd}', or update the seat's working directory, then launch again.`,
+      };
+    }
     const stderrField = (err as { stderr?: string | Buffer })?.stderr;
     const stderr = stderrField
       ? (typeof stderrField === "string" ? stderrField : stderrField.toString()).trim()

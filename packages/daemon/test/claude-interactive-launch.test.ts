@@ -64,6 +64,10 @@ fs.writeFileSync(process.env.MARKER, JSON.stringify({argv:process.argv.slice(2),
     fs.writeFileSync(cli, "#!/bin/sh\nprintf 'paired-rig'\n", { mode: 0o755 });
     const cells: Array<{ shape: string; route: string; kind: string; started: boolean; exit: number; issues: string[] }> = [];
     try {
+      // One tmux server for all 36 cells. Each cell kills its own session, and with exit-empty on (the default) the server
+      // exits with its last session; the next cell's new-session could then reach that server while it was still exiting
+      // ("server exited unexpectedly" on a busy runner). This session keeps the server running until kill-server below.
+      await tm(["new-session", "-d", "-s", "server-keeper"]);
       for (const shape of ["executable", "alias", "function"]) for (const route of ["corrected", "fallback", "legacy"]) {
         for (const kind of ["fresh", "fork", "launch-resume", "restore-resume"]) {
           const name = `${shape}-${route}-${kind}`, dir = path.join(root, name), bin = path.join(dir, "bin");

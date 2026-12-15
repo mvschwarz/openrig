@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SOURCE = "sender@team";
 const DESTINATION = "worker@team";
@@ -23,7 +22,7 @@ describe("a stopped seat is waiting, not a bad address", () => {
       sessionName: DESTINATION, sessionId: "session-worker", reason, operator }))().seq;
   }
   beforeEach(() => {
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
     for (const [node, session, status, stopped] of [

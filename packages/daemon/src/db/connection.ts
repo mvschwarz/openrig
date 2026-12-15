@@ -1,11 +1,48 @@
 import Database from "better-sqlite3";
+import fs from "node:fs";
+import { dirname } from "node:path";
 import { withSqliteTiming } from "./sqlite-timing.js";
+import { withStatementCache } from "./statement-cache.js";
+
+/**
+ * SQLite page cache for the daemon's connection, in KiB (negative pragma form).
+ *
+ * better-sqlite3 builds SQLite with SQLITE_DEFAULT_CACHE_SIZE=-16000 (~16 MB).
+ * Every daemon read runs synchronously on the event loop, so a working set
+ * larger than the cache turns each statement into a run of cold page reads
+ * (pread) while the loop is frozen. Profiling a busy daemon found about 7%
+ * of busy wall time inside synchronous SQLite spans, almost all in
+ * readDbPage -> pread, on a 2.8 GB database. The cache is allocated lazily
+ * page by page, so this is a 16x ceiling, not an upfront allocation.
+ */
+export const DAEMON_SQLITE_CACHE_KIB = 256 * 1024;
+
+/**
+ * Memory-mapped read window for the daemon's connection, in bytes. SQLite clamps the request to its compile-time
+ * ceiling (SQLITE_MAX_MMAP_SIZE, 2,147,418,112 bytes in this build), so a larger file is mapped up to that point and
+ * read with pread beyond it.
+ *
+ * In WAL mode a commit from any other connection makes this connection drop its whole page cache when its next read
+ * transaction starts (pagerBeginReadTransaction -> pager_reset). The daemon's heartbeat worker commits on its own
+ * connection every few seconds, so the cache above rarely outlives a few seconds, and each statement after a reset
+ * reread its pages with pread while the loop was held. With the file mapped, a page read after a reset comes from the
+ * mapping (the OS page cache) without a system call or a copy. Pages whose newest version is in the WAL are still read
+ * from it.
+ */
+export const DAEMON_SQLITE_MMAP_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
  * Create a SQLite database connection.
  * Defaults to in-memory for tests. Pass a file path for persistence.
  */
 export function createDb(filePath?: string): Database.Database {
+  // Match the opener's trimmed filename; anonymous databases and file: names keep their existing handling.
+  try {
+    const filename = filePath?.trim();
+    if (filename && filename !== ":memory:" && !filename.startsWith("file:")) {
+      fs.mkdirSync(dirname(filename), { recursive: true });
+    }
+  } catch { /* Best-effort preparation: let the database open report any actual failure as before. */ }
   const db = new Database(filePath ?? ":memory:");
 
   db.pragma("journal_mode = WAL");
@@ -15,7 +52,10 @@ export function createDb(filePath?: string): Database.Database {
   // sandbox can let that directory pass access() yet deny writes to it,
   // which fails nested writes inside a transaction with SQLITE_CANTOPEN.
   db.pragma("temp_store = MEMORY");
+  db.pragma(`cache_size = -${DAEMON_SQLITE_CACHE_KIB}`);
+  if (filePath) db.pragma(`mmap_size = ${DAEMON_SQLITE_MMAP_BYTES}`);
 
-  // Slow statements, pragmas and transactions are named in the slow-operations log (#3895).
-  return withSqliteTiming(db);
+  // Slow statements, pragmas and transactions are named in the slow-operations log (#3895). Each SQL text is compiled
+  // and wrapped for timing once per connection.
+  return withStatementCache(withSqliteTiming(db));
 }

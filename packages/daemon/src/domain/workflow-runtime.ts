@@ -28,7 +28,7 @@ import {
 } from "./workflow-instance-store.js";
 import { resolveExceptionRoute, type ExceptionRoute } from "./workflow-exception-router.js";
 import type { WorkflowHumanDestination } from "./workflow-human-destination.js";
-import { classifyGateTrip, workflowExceptionTags } from "./workflow-exception.js";
+import { classifyGateTrip, WORKFLOW_EXCEPTION_TAG_ROWS, workflowExceptionTags } from "./workflow-exception.js";
 import { isBlockerLive, isTerminalState, newQitemId } from "./queue-repository.js";
 import { HUMAN_ALERT_TAG } from "./gateway/human-registry.js";
 import type { WorkflowExceptionClass } from "./workflow-exception.js";
@@ -65,7 +65,7 @@ import {
   roleResolutionContext,
   tryResolveRoleByCapability,
 } from "./workflow-role-context.js";
-import { isHumanSeatSession } from "./human-route-enforcer.js";
+import { isHumanSeatSession } from "@openrig/work-rules/human-route-enforcer";
 import { parseSessionName } from "./session-name.js";
 import type {
   WorkflowFailureOccurrence,
@@ -253,7 +253,7 @@ export class WorkflowRuntime {
   }
 
   exceptionObligations(instanceId: string) {
-    return (this.db.prepare(`SELECT qitem_id FROM queue_items WHERE json_valid(tags)
+    return (this.db.prepare(`SELECT qitem_id FROM queue_items WHERE ${WORKFLOW_EXCEPTION_TAG_ROWS} AND json_valid(tags)
       AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = 'workflow-exception')
       AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?) ORDER BY ts_created, qitem_id`)
       .all(`instance:${instanceId}`) as Array<{ qitem_id: string }>).map(row => {

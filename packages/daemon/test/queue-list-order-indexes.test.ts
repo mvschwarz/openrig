@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueListOptions } from "../src/domain/queue-repository.js";
 import { RECOVERY_INDEX_SQL, findQueueRecovery } from "../src/domain/queue-recovery.js";
@@ -9,14 +7,14 @@ import { QueueTransitionLog } from "../src/domain/queue-transition-log.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("bounded queue lists use their ordering indexes", () => {
   let db: Database.Database;
   let repo: QueueRepository;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     const insert = db.prepare(`INSERT INTO queue_items
       (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, tags)

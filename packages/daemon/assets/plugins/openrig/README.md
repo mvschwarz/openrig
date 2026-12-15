@@ -141,7 +141,10 @@ A Codex whose `codex queue` has no `--resume` (0.162.1, say) gets the team's tas
 it's idle, and the hooks say so once in the chat; Codex 0.171.0 starts the turn by itself.
 
 - **Added before from the `openrig` folder:** Codex answers that `openrig-app` is already added from a different source.
-  Run `codex plugin marketplace remove openrig-app`, then the commands above.
+  Run `codex plugin marketplace remove openrig-app`, then the commands above. Removing the marketplace leaves the plugin's
+  entry in your config, and the commands above add the marketplace back.
+- **Turned off before:** if your config has `[plugins."openrig@openrig-app"]` with `enabled = false`, `codex plugin add`
+  sets it back to `enabled = true`. Leave it off by not running that command.
 - **A non-default OpenRig home:** Codex does not forward every shell environment variable to MCP servers by default. If
   your team runs on a non-default OpenRig home, add `--env OPENRIG_HOME=<that home>` to the `codex mcp add` line.
 - **Approvals:** Codex may ask you to approve tools according to its approval settings. Create, claim and update change

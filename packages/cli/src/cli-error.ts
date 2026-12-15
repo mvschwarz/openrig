@@ -12,7 +12,7 @@
 // One class-fix at the entry, not per-command patches.
 import type { Command } from "commander";
 import { InvalidArgumentError } from "commander";
-import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
+import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
 
@@ -46,7 +46,7 @@ export function wantsJsonOutput(argv: readonly string[]): boolean {
     if (a === "--") break;
     if (a === "--json") return true;
     if ((a === "-o" || a === "--output" || a === "--format") && argv[i + 1] === "json") return true;
-    if (/^(?:-o|--output|--format)=json$/.test(a)) return true;
+    if (a === "-ojson" || /^(?:-o|--output|--format)=json$/.test(a)) return true;
   }
   return false;
 }
@@ -105,7 +105,15 @@ export function renderDaemonTransportError(
 ): boolean {
   let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
-  if (e instanceof DaemonResponseError) {
+  if (e instanceof DaemonHttpRefusalError) {
+    parts = {
+      code: "daemon_http_refused",
+      outcome: "not_delivered",
+      fact: e.message,
+      consequence: "The sign-in door refused the request before it reached the daemon.",
+      action: "Renew the pass in OPENRIG_HEADERS_FILE and retry the command.",
+    };
+  } else if (e instanceof DaemonResponseError) {
     parts = {
       code: "daemon_bad_response",
       outcome: "unknown",

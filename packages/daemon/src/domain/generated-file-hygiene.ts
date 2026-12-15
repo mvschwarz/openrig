@@ -40,7 +40,7 @@ export function excludeNewGeneratedFiles(cwd: string, createdFiles: string[]): s
   const files = createdFiles.filter(file => fs.existsSync(file));
   if (!files.length) return warnings; // In-memory adapters have no disk projection.
   let root: string;
-  try { root = fs.realpathSync(git(cwd, ["rev-parse", "--show-toplevel"]).trim()); }
+  try { root = fs.realpathSync(git(cwd, ["rev-parse", "--show-toplevel"]).replace(/\n$/, "")); }
   catch (error) {
     if ((error as { status?: number }).status !== 128) warn(cwd, (error as Error).message);
     return warnings; // Non-Git workspaces are supported.

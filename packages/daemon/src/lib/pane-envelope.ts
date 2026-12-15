@@ -41,6 +41,8 @@ export interface EnvelopeScope {
   seats?: number;
 }
 export interface EnvelopeMeta {
+  /** Display-only hub attribution. The From line still names the recorded local sender. */
+  networkRequester?: string;
   /** ISO-8601, stamped ONCE at the transport layer at send-time. Render READS it; never re-derives
    *  (the 51-02 wall-clock-in-projection forbids computing it at read). */
   stampISO?: string;
@@ -133,6 +135,7 @@ export function wrapPaneEnvelope(
   const senderParts = senderLabel.split("@");
   const personAddress = senderParts.length === 3 && senderParts[2] ? senderParts.slice(0, 2).join("@") : senderLabel;
   const header = [`From: ${senderLabel}`, renderToLine(recipient, meta?.scope)];
+  if (meta?.networkRequester) header.push(`Requester: ${meta.networkRequester.replace(/[\r\n]/g, " ")} (via network hub)`);
   if (meta?.stampISO) {
     // GHOST-STAGE (g): the sender's occupant generation rides the Sent: line as a short suffix
     // (first8 of the uuid — discriminates at per-node scale; the ledger keeps the full uuid for

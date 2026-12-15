@@ -1,8 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
@@ -10,6 +7,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A reply that comes through the gateway keeps its sender's identity: in one trusted workspace, a different registered
 // person's Slack reply to a question parked on someone else resumes it, recorded as them on that person's ask.
@@ -30,8 +28,7 @@ describe("a Slack reply from someone other than the person a question is parked 
   let log: MissionControlActionLog;
   let send: ReturnType<typeof vi.fn>;
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const registry: LoadResult = { ok: true, entities: [person("human-ana"), person("human-mike")] };
     const bus = new EventBus(db);
     send = vi.fn(async () => ({ ok: true, verified: true }));

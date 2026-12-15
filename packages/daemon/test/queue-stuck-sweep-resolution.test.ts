@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck-sweep resolution uses source evidence", () => {
   let db: Database.Database;
@@ -21,8 +20,7 @@ describe("stuck-sweep resolution uses source evidence", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2025-01-01T12:00:00.000Z"));
     vi.stubEnv("OPENRIG_QUEUE_PICKUP_STALL_THRESHOLD_MINUTES", "3");
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     registryAvailable = true;
     repo = new QueueRepository(db, new EventBus(db), {
       validateRig: () => true,
@@ -59,6 +57,28 @@ describe("stuck-sweep resolution uses source evidence", () => {
   function findings(row: QueueItem): QueueItem[] {
     return repo.list({ limit: 100 }).filter((item) => item.tags?.includes(`recovery-for:${row.qitemId}`));
   }
+
+  it("round-trips an informational expiry date and leaves both the decision and dependent open after it", async () => {
+    const expiresAt = "2025-01-01T13:01:00+01:00";
+    const decision = await repo.create({
+      sourceSession: "sender@r", destinationSession: person.address, body: "Choose A or B",
+      summary: "A or B?", evidenceRef: "fixture", humanIntent: "decision", expiresAt, nudge: false,
+    });
+    const dependent = await work();
+    await repo.update({
+      qitemId: dependent.qitemId, actorSession: dependent.destinationSession,
+      state: "blocked", blockedOn: decision.qitemId,
+    });
+    expect(repo.getById(decision.qitemId)).toMatchObject({ expiresAt, state: "pending" });
+    const blocked = { state: "blocked", blockedOn: decision.qitemId };
+    expect(repo.getById(dependent.qitemId)).toMatchObject(blocked);
+
+    advance(2);
+    await sweep();
+
+    expect(repo.getById(decision.qitemId)).toMatchObject({ expiresAt, state: "pending" });
+    expect(repo.getById(dependent.qitemId)).toMatchObject(blocked);
+  });
 
   async function failedWake() {
     const row = await work();

@@ -5,9 +5,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
@@ -18,6 +15,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { armModeScheduledEnd, KERNEL_OPERATOR_SESSION, makeModeScheduledEndPolicy, MODE_SCHEDULED_END_POLICY, runModeScheduledEnd } from "../src/domain/policies/mode-scheduled-end.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const homes: string[] = [];
 afterEach(() => { for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true }); });
@@ -29,8 +27,7 @@ function fixture() {
   const home = mkdtempSync(join(tmpdir(), "mode-end-")); homes.push(home);
   expect(addHumanFragment({ entityId: "alex", class: "human", displayName: "alex", address: "alex@external", prefs: { deliveryClass: "B", availability: "focus" },
     connectorBindings: [{ kind: "slack", connectorRef: "main", secretsRef: "vault://fixture", role: "primary", handle: "U-ALEX" }] }, home).ok).toBe(true);
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const queueRepo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => loadHumanRegistry(home) });
   const clock = { now: START };
   const modes = new HumanModeService({ db, availability: registryAvailability(home), now: () => clock.now,

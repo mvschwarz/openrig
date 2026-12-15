@@ -213,6 +213,10 @@ export interface ClaudeSwitchView {
   notChecked: string[];
   /** A move back to the stored login: the token the seat would still use instead, and where it comes from. */
   instead?: string;
+  /** What a read before anything is touched found that would make a relaunch of the running seat fall short of what was
+   *  asked, such as a pane session that doesn't name the seat. Observations at that read, reported only: the switch still
+   *  goes ahead, and the relaunch's launch checks again. */
+  warnings?: string[];
 }
 
 export type PrecheckResult =

@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
+import type Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -9,6 +7,7 @@ import type { SendOpts } from "../src/domain/session-transport.js";
 import { WorkflowInstanceStore } from "../src/domain/workflow-instance-store.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { runWorkflowBootSweep } from "../src/domain/workflow-boot-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -16,9 +15,8 @@ afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 describe("workflow boot recovery with durable wake intents", () => {
   it.each(["pending", "sending", "indeterminate", "delivered", "retained", "failed", "retired"] as const)(
     "leaves a %s wake intent to the one startup drain", async (state) => {
-      const db = new Database(":memory:");
+      const db = cloneAllMigrationsTestDb();
       databases.push(db);
-      migrate(db, ALL_MIGRATIONS);
       db.exec("INSERT INTO rigs(id, name) VALUES ('rig', 'test')");
       const bus = new EventBus(db);
       const outbox = new OutboxHandler(db);
@@ -54,7 +52,7 @@ describe("workflow boot recovery with durable wake intents", () => {
   );
 
   it.each(["failed", "indeterminate"].flatMap(state => ["pending", "in-progress"].map(packetState => ({ state, packetState }))))("overdue recovery keeps a prior $state attempt with the durable intent owner (packet: $packetState)", async ({ state, packetState }) => {
-    const db = new Database(":memory:"); databases.push(db); migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb(); databases.push(db);
     db.exec("INSERT INTO rigs(id,name) VALUES ('rig','test')");
     const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     const outbox = new OutboxHandler(db); repo.attachOutbox(outbox);
@@ -82,9 +80,8 @@ describe("workflow boot recovery with durable wake intents", () => {
   });
 
   it.each([false, true])("recovers legacy packets without an intent (outbox attached: %s), once even when overdue", async (attachOutbox) => {
-    const db = new Database(":memory:");
+    const db = cloneAllMigrationsTestDb();
     databases.push(db);
-    migrate(db, ALL_MIGRATIONS);
     db.exec("INSERT INTO rigs(id, name) VALUES ('rig', 'test')");
     const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     if (attachOutbox) repo.attachOutbox(new OutboxHandler(db));

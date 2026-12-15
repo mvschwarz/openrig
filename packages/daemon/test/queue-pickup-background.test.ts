@@ -1,10 +1,7 @@
 // #2661 — a claimed row whose owner is idle at the prompt with a live background shell (b), or whose managed
 // post-compaction restore is pending (c), is not stalled-after-claim within a bounded grace, and the grace is named.
 import { describe, it, expect } from "vitest";
-import {
-  derivePickup, stalledPickupFinding, BACKGROUND_SHELL_GRACE_MINUTES, COMPACTION_RESTORE_GRACE_MINUTES, type PickupFacts,
-} from "../src/domain/queue-pickup.js";
-
+import { derivePickup, stalledPickupFinding, BACKGROUND_SHELL_GRACE_MINUTES, COMPACTION_RESTORE_GRACE_MINUTES, type PickupFacts } from "../src/domain/queue-pickup.js";
 const now = new Date("2026-11-07T12:00:00.000Z");
 const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000).toISOString();
 const restore = (since: string) => ({ stage: "restore-pending" as const, since: Date.parse(since) });
@@ -95,10 +92,9 @@ describe("(c) a pending managed restore", () => {
 // The row face and the standing sweep read the same rule (rowToItem → derivePickup → stalledPickupFinding).
 import { afterEach, beforeEach } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("the row face and the stuck sweep", () => {
   let db: Database.Database;
@@ -108,8 +104,7 @@ describe("the row face and the stuck sweep", () => {
   const ago = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     shellAt = null;
     owedAt = null;

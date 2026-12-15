@@ -93,6 +93,14 @@ it.each([["observe", "revoke"], ["observeInventory", "revoke"], ["observe", "rep
   expect(await f.reader.observe(f.input)).toMatchObject(change === "revoke" ? { status: "unknown", model: null } : { status: "observed", model: "replacement/model" });
 });
 
+it("reads an inventory from a process listing the caller already made, without another census", async () => {
+  const f = fixture("claude-code");
+  const given = vi.fn(async () => f.processRows);
+  expect(await f.reader.observeInventory([f.input], given)).toMatchObject([{ status: "observed", model: "response-model" }]);
+  expect(given).toHaveBeenCalled();
+  expect(f.list).not.toHaveBeenCalled();
+});
+
 it.each([
   { bulk: false, revoke: true }, { bulk: false, revoke: false },
   { bulk: true, revoke: true }, { bulk: true, revoke: false },
@@ -239,6 +247,18 @@ it("serves the same observation through the actual inventory route with configur
   const [node] = await response.json();
   expect(node.model).toBe("configured-model");
   expect(node.modelObservation).toMatchObject({ model: "response-model", source: "claude-assistant-response", observedAt: f.stamp });
+  expect(node).toHaveProperty("hostSelfId");
+});
+
+it("skips the model observation on ?model=false, for a reader that discards it (CodeRabbit on #4394)", async () => {
+  const f = fixture(); const observe = vi.spyOn(f.reader, "observeInventory");
+  const { app } = createTestApp(f.db, { appDeps: { currentModelReader: f.reader } });
+  const response = await app.request(`/api/rigs/${f.rig.id}/nodes?model=false`);
+  expect(response.status).toBe(200);
+  const [node] = await response.json();
+  expect(observe).not.toHaveBeenCalled();
+  expect(node.modelObservation).toMatchObject({ status: "unknown", reason: "not-requested" });
+  expect(node.model).toBe("configured-model");
   expect(node).toHaveProperty("hostSelfId");
 });
 

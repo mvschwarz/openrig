@@ -6,6 +6,7 @@ import { parsePolicySpec, validatePolicySpec } from "./permission-policy/policy-
 import { resolveConcreteHint } from "./runtime-adapter.js";
 import type { AgentSpec, StartupBlock } from "./types.js";
 import { seatAdditionPluginFolder } from "./rigspec-schema.js";
+import { allocateSubagentFiles, unusedResourceName, type SubagentFileClaim } from "./profile-resolver.js";
 import { normalizePreconditionsBlock } from "./bundle-types.js";
 
 type ObjectValue = Record<string, unknown>;
@@ -188,13 +189,15 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
         const sourceRefs = [{ path: rigPath, field: `pods.${pod.id}.members.${member.id}` }];
         const agentRef = String(member.agent_ref);
         const agent = loadAgent(agentRef, rigRoot);
-        if (!agent && agentRef !== "builtin:terminal" && !text(member.runtime)) {
+        // #4314: a wrapper spec keeps its stock spec's declaration whole, so defaults, startup and the profile come from the stock spec.
+        const stock = agent?.spec.wraps ? loadAgent(agent.spec.wraps.ref, agent.dir) : agent;
+        if (!stock && agentRef !== "builtin:terminal" && !text(member.runtime)) {
           return unavailable(`Runtime for ${seat} depends on an AgentSpec that is not readable in this archive.`);
         }
         const profileName = text(member.profile) ?? "default";
-        const profile = agent?.spec.profiles[profileName];
-        const runtime = text(member.runtime) ?? profile?.preferences?.runtime ?? agent?.spec.defaults?.runtime ?? (agentRef === "builtin:terminal" ? "terminal" : "claude-code");
-        const model = text(member.model) ?? profile?.preferences?.model ?? agent?.spec.defaults?.model;
+        const profile = stock?.spec.profiles[profileName];
+        const runtime = text(member.runtime) ?? profile?.preferences?.runtime ?? stock?.spec.defaults?.runtime ?? (agentRef === "builtin:terminal" ? "terminal" : "claude-code");
+        const model = text(member.model) ?? profile?.preferences?.model ?? stock?.spec.defaults?.model;
         view.team.push({ seat, pod: String(pod.id), member: String(member.id), agentRef, profile: profileName, runtime, ...(model ? { model } : {}), cwd: text(member.cwd) ?? "." });
         view.needs.push({ seat, kind: "runtime", name: runtime, status: "not_checked", sourceRefs });
         if (runtime !== "terminal") view.needs.push({ seat, kind: "login", name: `${runtime}: the user's own runtime account or provider configuration`, status: "not_checked", sourceRefs });
@@ -284,27 +287,97 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
             pathOrRef: action.type === "send_text" ? `${refs[0]?.path}#${refs[0]?.field}.actions[${index}]` : action.value,
             resolution: "archive", trigger: `${action.phase}; ${action.appliesOn.join(", ")}`, sourceRefs: refs });
         };
-        if (agent) {
-          startup(agent.spec.startup, agent.dir, [{ path: agent.file, field: "startup" }]);
-          startup(profile?.startup, agent.dir, [{ path: agent.file, field: `profiles.${profileName}.startup` }]);
-          if (!profile) unknown(seat, `Profile ${profileName} is not in the packaged AgentSpec.`, [{ path: agent.file }], seat);
-          const imports: NonNullable<typeof agent>[] = [];
-          const visited = new Set([agent.file]);
-          const walk = (current: NonNullable<typeof agent>) => {
-            for (const imp of current.spec.imports) {
-              const child = loadAgent(imp.ref, current.dir);
-              if (!child) { unknown(imp.ref, "Imported AgentSpec is not readable in this archive.", [{ path: current.file, field: "imports" }], seat); continue; }
+        if (agent && !stock) unknown(agent.spec.wraps?.ref ?? agentRef, "The wrapped AgentSpec is not readable in this archive; its startup and selected resources are unknown.", [{ path: agent.file, field: "wraps" }], seat);
+        if (agent && stock) {
+          startup(stock.spec.startup, stock.dir, [{ path: stock.file, field: "startup" }]);
+          startup(profile?.startup, stock.dir, [{ path: stock.file, field: `profiles.${profileName}.startup` }]);
+          if (!profile) unknown(seat, `Profile ${profileName} is not in the packaged AgentSpec.`, [{ path: stock.file }], seat);
+          // Each scope selects in its own spec: the stock spec's selections in the stock spec and its imports, a wrapper's
+          // additions in the wrapper, its imports, the stock spec and the stock spec's imports.
+          type Loaded = NonNullable<typeof agent>;
+          const importsOf = (root: Loaded, into: Loaded[] = [], visited = new Set([root.file])): Loaded[] => {
+            for (const imp of root.spec.imports) {
+              const child = loadAgent(imp.ref, root.dir);
+              if (!child) { unknown(imp.ref, "Imported AgentSpec is not readable in this archive.", [{ path: root.file, field: "imports" }], seat); continue; }
               if (visited.has(child.file)) continue;
-              visited.add(child.file); imports.push(child); walk(child);
+              visited.add(child.file); into.push(child); importsOf(child, into, visited);
             }
+            return into;
           };
-          walk(agent);
-          for (const category of ["skills", "guidance", "subagents", "plugins", "runtimeResources"] as const) {
-            for (const selected of profile?.uses[category] ?? []) {
-              const local = agent.spec.resources[category].filter(r => r.id === selected).map(resource => ({ owner: agent, resource }));
-              const imported = imports.flatMap(owner => owner.spec.resources[category].filter(r => `${owner.spec.name}:${r.id}` === selected || (!selected.includes(":") && r.id === selected)).map(resource => ({ owner, resource })));
-              const candidates = local.length ? local : imported;
-              const selectedRefs = [{ path: agent.file, field: `profiles.${profileName}.uses.${category}` }];
+          const scopes: Array<{ root: Loaded; imports: Loaded[]; uses: NonNullable<typeof profile>["uses"] | undefined; field: string }> = [
+            { root: stock, imports: importsOf(stock), uses: profile?.uses, field: "uses" },
+          ];
+          if (stock !== agent) {
+            const stockImports = scopes[0]!.imports;
+            const own = importsOf(agent).filter(imp => imp.file !== stock.file && !stockImports.some(known => known.file === imp.file));
+            scopes.push({ root: agent, imports: [stock, ...stockImports, ...own], uses: agent.spec.profiles[profileName]?.adds, field: "adds.uses" });
+          }
+          const categories = ["skills", "guidance", "subagents", "plugins", "runtimeResources"] as const;
+          const candidatesFor = (scopeRoot: Loaded, imports: Loaded[], category: typeof categories[number], selected: string) => {
+            const local = scopeRoot.spec.resources[category].filter(r => r.id === selected).map(resource => ({ owner: scopeRoot, resource }));
+            const imported = imports.flatMap(owner => owner.spec.resources[category].filter(r => `${owner.spec.name}:${r.id}` === selected || (!selected.includes(":") && r.id === selected)).map(resource => ({ owner, resource })));
+            return local.length ? local : imported;
+          };
+          // A wrapper's own resource and a stock one that share an id and are both selected stay two resources: the stock one is
+          // shown under its spec's qualifier, as the resolver names it, and the wrapper's keeps the id its author wrote.
+          const effectiveNames = new Map<string, string>();
+          const projectedFiles = new Map<string, string>();   // an added subagent whose file name another selected subagent holds: the file it is written to instead
+          if (scopes.length > 1) {
+            const wrapperName = scopes[1]!.root.spec.name;
+            // Match resolver order: deduplicate origins first, then allocate within each category only.
+            for (const category of categories) {
+              const selectedHere: Array<{ once: string; name: string; qualified: string }> = [];
+              const discoveredIds = new Set<string>();
+              for (const selected of scopes[0]!.uses?.[category] ?? []) {
+                const found = candidatesFor(scopes[0]!.root, scopes[0]!.imports, category, selected);
+                if (found.length !== 1) {
+                  if (category === "skills" && !found.length) discoveredIds.add(selected);
+                  continue;
+                }
+                const { owner, resource } = found[0]!;
+                const once = `${owner.file}#${category}#${resource.id}`;
+                if (!selectedHere.some(entry => entry.once === once)) selectedHere.push({ once, name: selected, qualified: `${owner.spec.name}:${resource.id}` });
+              }
+              for (const selected of scopes[1]!.uses?.[category] ?? []) {
+                const found = candidatesFor(scopes[1]!.root, scopes[1]!.imports, category, selected);
+                if (found.length !== 1) continue;
+                const { owner, resource } = found[0]!;
+                const once = `${owner.file}#${category}#${resource.id}`;
+                if (selectedHere.some(entry => entry.once === once)) continue;
+                const taken = (name: string) => discoveredIds.has(name) || selectedHere.some(entry => entry.name === name);
+                const clash = selectedHere.find(entry => entry.name === selected);
+                const discovered = category === "skills" && (scopes[0]!.uses?.skills ?? []).includes(selected)
+                  && !candidatesFor(scopes[0]!.root, scopes[0]!.imports, category, selected).length;
+                let name = selected;
+                if (clash && clash.qualified !== clash.name && !taken(clash.qualified)) clash.name = clash.qualified;
+                else if (clash || discovered) name = unusedResourceName(`${wrapperName}:${resource.id}`, taken);
+                selectedHere.push({ once, name, qualified: `${owner.spec.name}:${resource.id}` });
+              }
+              for (const entry of selectedHere) effectiveNames.set(entry.once, entry.name);
+            }
+            // The resolver's own allocation (`allocateSubagentFiles`), given the same claims in the same order: the stock selections,
+            // then each addition in turn.
+            const claims: SubagentFileClaim[] = [];
+            for (const selected of scopes[0]!.uses?.subagents ?? []) {
+              const found = candidatesFor(scopes[0]!.root, scopes[0]!.imports, "subagents", selected);
+              if (found.length === 1) claims.push({ key: `${found[0]!.owner.file}#subagents#${found[0]!.resource.id}`, file: path.basename((found[0]!.resource as { path: string }).path) });
+            }
+            for (const selected of scopes[1]!.uses?.subagents ?? []) {
+              const found = candidatesFor(scopes[1]!.root, scopes[1]!.imports, "subagents", selected);
+              if (found.length !== 1) continue;
+              const key = `${found[0]!.owner.file}#subagents#${found[0]!.resource.id}`;
+              if (claims.some(claim => claim.key === key)) continue;
+              claims.push({ key, file: path.basename((found[0]!.resource as { path: string }).path), candidates: [effectiveNames.get(key) ?? selected, `${wrapperName}:${found[0]!.resource.id}`] });
+            }
+            for (const [once, got] of allocateSubagentFiles(claims)) {
+              projectedFiles.set(once, got.file);
+            }
+          }
+          const seen = new Set<string>();
+          for (const { root: scopeRoot, imports, uses, field } of scopes) for (const category of categories) {
+            for (const selected of uses?.[category] ?? []) {
+              const candidates = candidatesFor(scopeRoot, imports, category, selected);
+              const selectedRefs = [{ path: scopeRoot.file, field: `profiles.${profileName}.${field}.${category}` }];
               if (candidates.length !== 1) {
                 const discoveredSkill = !candidates.length && category === "skills";
                 const fact: FileFact = { seat, kind: category, pathOrRef: selected, resolution: discoveredSkill ? "host_at_launch" : "unresolved", sourceRefs: selectedRefs };
@@ -315,6 +388,11 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
                 continue;
               }
               const { owner, resource } = candidates[0]!;
+              // The same resource selected twice, by the stock spec and by its wrapper, is one resource.
+              const once = `${owner.file}#${category}#${resource.id}`;
+              if (seen.has(once)) continue;
+              seen.add(once);
+              const named = effectiveNames.get(once) ?? selected;   // what the seat's folder and the merged files call it
               if ("runtime" in resource && resource.runtime !== runtime) continue;
               if (category === "plugins" && "pluginType" in resource &&
                 ((resource.pluginType === "codex" && runtime === "claude-code") || (resource.pluginType === "claude" && runtime === "codex"))) continue;
@@ -327,9 +405,9 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
               else view.toldFiles.push(fact);
               if (category === "guidance") continue; // the managed destination is listed once per seat
               const root = runtime === "claude-code" ? ".claude" : runtime === "codex" ? ".agents" : undefined;
-              if (root && category === "skills") write(seat, category, "seat_cwd", `${root}/skills/${selected}`, fact.sourceRefs);
-              else if (root && category === "plugins") write(seat, category, "seat_cwd", `${runtime === "codex" ? ".codex" : root}/plugins/${selected}`, fact.sourceRefs);
-              else if (root && category === "subagents") write(seat, category, "seat_cwd", `${runtime === "claude-code" ? ".claude/agents" : ".agents"}/${path.basename(ref)}`, fact.sourceRefs);
+              if (root && category === "skills") write(seat, category, "seat_cwd", `${root}/skills/${named}`, fact.sourceRefs);
+              else if (root && category === "plugins") write(seat, category, "seat_cwd", `${runtime === "codex" ? ".codex" : root}/plugins/${named}`, fact.sourceRefs);
+              else if (root && category === "subagents") write(seat, category, "seat_cwd", `${runtime === "claude-code" ? ".claude/agents" : ".agents"}/${projectedFiles.get(once) ?? path.basename(ref)}`, fact.sourceRefs);
               else if (root && category === "runtimeResources" && "type" in resource) {
                 // Match the adapters' declared destinations without calling them or reading host settings.
                 if (runtime === "codex" && resource.type === "codex_config_fragment") {
@@ -338,7 +416,7 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
                   write(seat, category, "seat_cwd", ".claude/settings.local.json", fact.sourceRefs, "merge settings or managed hooks");
                 } else if (runtime === "claude-code" && resource.type === "claude_mcp_fragment") {
                   write(seat, category, "seat_cwd", ".mcp.json", fact.sourceRefs, "merge MCP configuration fragment");
-                } else write(seat, category, "seat_cwd", `${root}/extensions/${selected}`, fact.sourceRefs);
+                } else write(seat, category, "seat_cwd", `${root}/extensions/${named}`, fact.sourceRefs);
               }
               else unknown(selected, "Projection destination depends on the installed runtime adapter.", fact.sourceRefs, seat);
             }

@@ -13,6 +13,7 @@ import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ViewProjector } from "../src/domain/view-projector.js";
 import { LegacyRigSpecSchema, RigSpecSchema } from "../src/domain/rigspec-schema.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("same-daemon escalation routes (#605)", () => {
   let db: Database.Database;
@@ -20,8 +21,7 @@ describe("same-daemon escalation routes (#605)", () => {
   let queue: QueueRepository;
   let seq: number;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;

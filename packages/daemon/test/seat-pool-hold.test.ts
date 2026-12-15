@@ -4,9 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { stringify as stringifyYaml, parse as parseYaml } from "yaml";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -21,11 +19,7 @@ import { WatchdogJobsRepository, type WatchdogJob } from "../src/domain/watchdog
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy } from "../src/domain/policies/seat-pool.js";
-import {
-  reconcileSeatPoolNode,
-  reconcileSeatPoolsAtStartup,
-  type SeatPoolReconcileResult,
-} from "../src/domain/seat-pool-registration.js";
+import { reconcileSeatPoolNode, reconcileSeatPoolsAtStartup, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
 import { makeSeatPoolExecutor, seatPoolQueueEffects, type SeatPoolExecutorDeps } from "../src/domain/seat-pool-executor.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
@@ -44,6 +38,7 @@ import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import type { ConvergeResult } from "../src/domain/topology-converge.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // #3395 (Piece 1): the seat pool's whole-rig holds. While a hold stands, a cycle moves, drains, adds and brings back
 // nothing and records the cause. The job is unarmed in the daemon, so each test composes the executor and an engine
@@ -71,8 +66,7 @@ function deferred<T = void>() {
 }
 
 function fullDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   return db;
 }
 
@@ -781,7 +775,7 @@ describe("seat-pool holds: the job's own state and its model (#3395 Piece 1)", (
       expect(op).toMatchObject({ kind: "add_member", pod: "dev" });
       expect(op.member).toEqual({
         id: "impl-s2", agent_ref: "", profile: "default", runtime: "claude-code", cwd: "/tmp",
-        claude_mcp: "none", statusline_throttle: 45, restore_policy: "resume_if_possible", keep_alive: false,
+        claude_mcp: "none", statusline_throttle: 45, restore_policy: "resume_if_possible", keep_alive: false, cold_start: false,
       });
     } finally {
       w.db.close();

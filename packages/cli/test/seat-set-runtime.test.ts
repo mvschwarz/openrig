@@ -114,6 +114,19 @@ describe("rig seat set-runtime", () => {
     expect(exitCode).toBeFalsy();
   });
 
+  it("an account move's dry run says which settings the seat keeps and clears nothing", async () => {
+    const move = { ...plan, from: "claude-code", to: "claude-code", accountHome: "/accounts/claude-plan",
+      settings: { model: { value: "claude-sonnet-5-5", source: "kept" }, effort: { value: "high", source: "kept" }, advisor: { value: null, source: "native_default" } },
+      permission: { mode: "manual", source: "kept" }, dropped: [] };
+    const { logs, exitCode } = await run({ status: 200, data: move }, ["dev.impl@my-rig", "--runtime", "claude-code",
+      "--account-home", "/accounts/claude-plan", "--reason", "Use plan", "--dry-run"]);
+    expect(logs).toContain("  model: claude-sonnet-5-5 (the seat's own choice, kept)");
+    expect(logs).toContain("  effort: high (the seat's own choice, kept)");
+    expect(logs).toContain("  permissions: manual (the seat's own choice, kept)");
+    expect(logs.join("\n")).not.toContain("Cleared from");
+    expect(exitCode).toBeFalsy();
+  });
+
   it("a dry run shows the target's settings and where each comes from, what is cleared, and the costs", async () => {
     const { calls, logs, exitCode } = await run({ status: 200, data: plan }, ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Codex limit", "--dry-run"]);
     expect(calls[0]).toMatchObject({ path: "/api/seat/set-runtime/dev.impl%40my-rig", body: { runtime: "claude-code", reason: "Codex limit", dryRun: true } });
@@ -124,6 +137,38 @@ describe("rig seat set-runtime", () => {
     expect(logs).toContain("Cleared from codex: model gpt-5.5; codex config profile fast.");
     expect(logs).toContain("  - A new conversation: native history isn't converted; only the handover carries over.");
     expect(exitCode).toBeFalsy();
+  });
+
+  it.each([
+    { status: "offered", line: "The installed Claude offers permission mode 'default'." },
+    { status: "not_offered", blocker: { code: "claude_permission_mode_not_offered",
+      message: "Claude permission mode 'default' is not supported by the installed harness." } },
+    { status: "unverified", blocker: { code: "claude_permission_mode_unverified",
+      message: "Could not verify whether the successor's installed Claude offers permission mode 'default'." } },
+  ])("shows Claude permission support as $status in both dry-run formats and succeeds", async ({ status, line, blocker }) => {
+    const permissionCheck = { mode: "default", status, ...(blocker ? { blocker } : {}) };
+    const answer = { status: 200, data: { ...plan, permission: { mode: "default", source: "explicit" }, permissionCheck } };
+    const args = ["dev.impl@my-rig", "--runtime", "claude-code", "--permission-mode", "default", "--reason", "Switch runtime", "--dry-run"];
+    const human = await run(answer, args);
+    expect(human.logs[0]).toContain("Runtime switch plan");
+    expect(human.logs).toContain("  permissions: default (as given)");
+    expect(human.logs).toContain(blocker ? `Blocker (${blocker.code}). ${blocker.message}` : line);
+    expect(human.exitCode).toBeFalsy();
+    const json = await run(answer, [...args, "--json"]);
+    expect(JSON.parse(json.logs.join("\n"))).toEqual(answer.data);
+    expect(json.exitCode).toBe(0);
+  });
+
+  it("describes kept automatic Auto and its unavailable-support fallback without calling it the person's choice", async () => {
+    const fallback = "Native Auto default unavailable for the successor; its launch will keep the prior team defaults if support is still unavailable.";
+    const answer = { status: 200, data: { ...plan, from: "claude-code", to: "claude-code", accountHome: "/accounts/next", permission: { mode: "auto", source: "kept", automaticDefault: true },
+      permissionCheck: { mode: "auto", status: "unverified", fallback } } };
+    const human = await run(answer, ["dev.impl@my-rig", "--runtime", "claude-code", "--account-home", "/accounts/next", "--reason", "Move account", "--dry-run"]);
+    expect(human.logs).toContain("  permissions: OpenRig's automatic Auto default, kept; member and rig policies still take precedence");
+    expect(human.logs).toContain(fallback);
+    expect(human.logs.join("\n")).not.toContain("Blocker");
+    expect(human.logs.join("\n")).not.toContain("auto (the seat's own choice");
+    expect(human.exitCode).toBeFalsy();
   });
 
   it("a completed switch says the successor confirmed, and what happened to the seat's queue", async () => {
@@ -150,6 +195,31 @@ describe("rig seat set-runtime", () => {
     const json = await run({ status: 200, data: pending }, [...args, "--json"]);
     expect(JSON.parse(json.logs.join("\n"))).toEqual(pending);
     expect(json.exitCode).toBe(1);
+  });
+
+  it("prints the adapter fallback warning when successor readiness fails", async () => {
+    const warning = "Native Auto default unavailable; the earlier permission defaults were used.";
+    const refusal = { ok: false, code: "runtime_switch_failed", message: "Successor readiness failed.", warnings: [warning] };
+    const { errors, exitCode } = await run({ status: 409, data: refusal },
+      ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Select account"]);
+    expect(errors.filter(line => line === "Warning: " + warning)).toEqual(["Warning: " + warning]);
+    expect(exitCode).toBe(1);
+  });
+
+  it.each([false, true])("prints warnings while an account move waits on a person, without claiming completion (fallback=%s)", async fallback => {
+    const warnings = fallback ? ["Native Auto default unavailable; the earlier permission defaults were used."] : [];
+    const waiting = { ok: true, waiting: true, switchId: "01SW", seat: { ref: "dev.impl@my-rig" },
+      to: "claude-code", ask: { id: "ask1", askedOf: "person@external", answerBy: null },
+      message: "Waiting on a person: the successor asked a permission question (ask1).", warnings };
+    const args = ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Select account"];
+    const { logs, errors, exitCode } = await run({ status: 202, data: waiting }, args);
+    expect(logs).toEqual([waiting.message]);
+    expect(errors).toEqual(warnings.map(warning => "Warning: " + warning));
+    expect(exitCode).toBeFalsy();
+    const json = await run({ status: 202, data: waiting }, [...args, "--json"]);
+    expect(JSON.parse(json.logs.join("\n"))).toEqual(waiting);
+    expect(json.errors).toEqual([]);
+    expect(json.exitCode).toBeFalsy();
   });
 
   it("a switch that didn't happen says why and what's unchanged, and exits 1", async () => {

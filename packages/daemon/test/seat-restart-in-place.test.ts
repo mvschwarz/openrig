@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { defaultTmuxFileOps, isStagedSendScriptPath, noticeLine, TmuxAdapter as RealTmuxAdapter } from "../src/adapters/tmux.js";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import type Database from "better-sqlite3";
@@ -62,6 +63,8 @@ interface WorldOptions {
   runningArgs?: string;
   runningArgv?: string[];
   savedModel?: string | null;
+  /** The seat's saved Codex profile (its spec's codex_config_profile). */
+  savedProfile?: string;
   /** nodes.effort (authored) and nodes.effort_choice (rig seat set-effort). */
   savedEffort?: { authored?: string; choice?: string };
   /** Shell-backed only: the command line of a process between the pane shell and Codex (OpenRig's
@@ -92,6 +95,8 @@ interface WorldOptions {
   historyCapture?: string;
   throwAt?: "signalPid" | "sendResumeCommand" | "readProcessAfter" | "signalPaneProcess" | "respawnPane" | "verifyResumeInPane" | "restorePaneOption";
   daemonStartedAt?: Date;
+  /** Awaited as the restart signals Codex: the restart is under way (#4628). */
+  onSignal?: () => Promise<void>;
   /** Only post-relaunch process observations; preflight and stop retain the existing table. */
   replacementRows?: (read: number, rows: NativeProcessRow[]) => NativeProcessRow[];
   replacementTiming?: { pollMs: number; timeoutMs: number };
@@ -107,6 +112,8 @@ interface WorldOptions {
   /** A real Codex home: the running Codex and its session run on it, and the real resume builder brings that home's
    *  config.toml to OpenRig's managed hooks block whenever it builds a restart's command (never a preview's). */
   codexConfigHome?: string;
+  /** The Codex version the real builder reads with codexConfigHome; 0.155.1 when unset. */
+  codexVersion?: string;
   /** Executables placed on the daemon launch PATH when realResumeBuilder === "env". */
   wrapperEnvBins?: string[];
   /** Shell-backed root shell process name (default "bash"). */
@@ -150,6 +157,7 @@ function world(options: WorldOptions = {}) {
     cwd: "/work",
     ...(options.savedModel !== null ? { model: options.savedModel ?? "gpt-5.5" } : {}),
     ...(options.launchWrapper ? { launchWrapper: options.launchWrapper } : {}),
+    ...(options.savedProfile ? { codexConfigProfile: options.savedProfile } : {}),
   });
   if (options.savedEffort?.authored) rigRepo.setNodeEffort(node.id, options.savedEffort.authored);
   if (options.savedEffort?.choice) rigRepo.setNodeEffortChoice(node.id, options.savedEffort.choice);
@@ -222,6 +230,7 @@ function world(options: WorldOptions = {}) {
       : undefined,
     signalPid: async (pid: number, signal: string): Promise<TmuxResult> => {
       calls.push(`signalPid ${pid} ${signal}`);
+      await options.onSignal?.();
       maybeThrow("signalPid");
       // The launch script ends with Codex, so its sh exits too.
       if (!options.codexIgnoresSignals) { rows = rows.filter((row) => row.executableName !== "codex" && row.pid !== 150); paneCommand = rootShell; }
@@ -302,7 +311,9 @@ function world(options: WorldOptions = {}) {
         fsOps: { homedir: os.tmpdir(), readFile: (p: string) => fs.readFileSync(p, "utf8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c),
           exists: fs.existsSync, mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); } },
         codexHome: configHome, activityRelayPath: path.join(configHome, "activity-relay.cjs"),
-        resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: "0.155.1" }),
+        // Fixture-local, so the machine's own /etc/codex (a managed config naming a plugin, say) can't change the outcome.
+        codexSystemConfigDir: path.join(path.dirname(configHome), "codex-system"),
+        resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: options.codexVersion ?? "0.155.1" }),
       })
     : options.realResumeBuilder
     ? new CodexRuntimeAdapter({
@@ -400,7 +411,7 @@ function world(options: WorldOptions = {}) {
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
-  return { db, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
+  return { db, eventBus, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
     wrapperBinDir: wrapperEnv?.binDir,
     replacementYields, get replacementReads() { return replacementReads; }, get relaunched() { return relaunched; },
     setRows: (next: NativeProcessRow[]) => { rows = next; },
@@ -423,6 +434,22 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.previews).toEqual([true]);
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
     expect(w.previews).toEqual([true, false]);
+  });
+
+  // PR #4488 review: a seat the fleet planned as Claude Code may be a Codex seat by its turn. A fleet request is for a
+  // Claude seat only: it's refused before either restart path, never run as a Codex restart.
+  it("#3766 fleet: a fleet request that reaches a Codex seat is refused before any restart path; a single-seat request isn't", async () => {
+    const w = world({});
+    let asked = 0;
+    const fleet = await w.service.restartInPlace({ seatRef: SEAT, nodeId: w.node.id, reason: "fleet", fingerprint: "f",
+      fleetRun: "fleet-20261205070000-abcdef", idleCheck: async () => { asked += 1; return { idle: true, state: "idle", detail: "idle" }; } });
+    expect(fleet).toMatchObject({ ok: false, code: "not_claude" });
+    expect((fleet as { message: string }).message).toContain("nothing was restarted");
+    expect(asked).toBe(0);
+    expect(w.calls).toEqual([]);
+    expect(w.previews).toEqual([]);
+    expect(w.events()).toEqual([]);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
   });
 
   it("after a new occupant tenure (a handover), the plan and the relaunch are built for the current occupant, whatever the session env names", async () => {
@@ -754,10 +781,13 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.calls).toEqual([]);
   });
 
-  it("refuses while an earlier restart has no recorded result, and a request that waited behind another", async () => {
+  // #4628: an earlier start with no recorded result, while no restart of the seat runs in this daemon, is a result that
+  // wasn't recorded, not a restart in flight: it is reported, not refused.
+  it("an earlier restart with no recorded result, and none running, is reported as stale, not refused", async () => {
     const w = world();
     w.db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES (?, ?, 'seat.restart_in_place_started', '{}')").run("r", w.node.id);
-    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: false, code: "restart_in_progress" });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified",
+      staleRestart: { detail: expect.stringContaining("no restart of this seat is running in it") } });
   });
 
   it("refuses a direct-native pane whose remain-on-exit cannot be read (it could not be put back)", async () => {
@@ -895,6 +925,7 @@ describe("rig seat restart --keep-conversation: outcomes", () => {
     expect(w.launches[0]).toEqual({ resumeToken: TOKEN, command: `env CODEX_HOME='${HOME}' codex -m 'gpt-5.5' -s workspace-write resume '${TOKEN}'` });
     expect(w.events().map((event) => [event.type, event.outcome])).toEqual([
       ["seat.restart_in_place_started", undefined], ["seat.restart_in_place_finished", "restarted_account_unverified"]]);
+    expect(w.events().at(-1)).toMatchObject({ sessionId: w.session.id });
   });
 
   it.each([
@@ -1296,18 +1327,56 @@ describe("#1196 round 1: every exit after started records a result; stale starts
     expect(result).toMatchObject({ ok: true, outcome: "restarted_account_unverified", staleRestart: { oldPid: 77 } });
   });
 
-  it("a started restart under this daemon is still in flight: --plan and execute refuse", async () => {
+  // #4628: only a restart running in this daemon is in progress. A start under this daemon with no result and no restart
+  // running is reported as stale, as one from before the daemon started is.
+  it("a started restart under this daemon that isn't running in it is reported as stale, in --plan and execute, not refused", async () => {
     const w = world({ daemonStartedAt: new Date("2026-10-12T21:00:00Z") });
     startedAt(w, "2026-10-12 21:00:05");
-    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "restart_in_progress" });
-    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).toMatchObject({ ok: false, code: "restart_in_progress" });
-    expect(w.calls).toEqual([]);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, staleRestart: {
+      startedAt: "2026-10-12T21:00:05.000Z", oldPid: 77, pane: "%1", detail: expect.stringContaining("under this daemon") } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified", staleRestart: { oldPid: 77 } });
+  });
+
+  it("a restart running in this daemon is in progress to --plan until it records its result (#4628)", async () => {
+    const during: unknown[] = [];
+    const w = world({ onSignal: async () => { during.push(await w.service.restartInPlace({ seatRef: SEAT, plan: true })); } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(during).toEqual([expect.objectContaining({ ok: false, code: "restart_in_progress" })]);
+    const after = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(after).toMatchObject({ ok: true, lastRestart: { outcome: "restarted_account_unverified" } });
+    expect(after).not.toHaveProperty("staleRestart");
+  });
+
+  // #4628, the issue's case: the finished event's write fails, so the journal keeps an unmatched start under this daemon.
+  // The restart isn't running any more, so the seat can be planned and restarted again, its lost result reported.
+  it("after a restart whose finished event couldn't be written, the seat isn't refused as in progress (#4628)", async () => {
+    const w = world();
+    const persist = w.eventBus.persistWithinTransaction.bind(w.eventBus);
+    w.eventBus.persistWithinTransaction = ((event: { type: string }) => {
+      if (event.type === "seat.restart_in_place_finished") throw new Error("injected write failure");
+      return persist(event as never);
+    }) as typeof w.eventBus.persistWithinTransaction;
+    await expect(w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).rejects.toThrow("injected write failure");
+    w.eventBus.persistWithinTransaction = persist;
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true,
+      staleRestart: { detail: expect.stringContaining("no restart of this seat is running in it") } });
   });
 
   it("--plan shows the last recorded result", async () => {
     const w = world();
     await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, lastRestart: { outcome: "restarted_account_unverified" } });
+  });
+
+  // An unmatched start no longer refuses (#4628), so two can follow a recorded result: the result stays the last one shown.
+  it("--plan keeps the last recorded result after two starts that recorded none, beside the newest as stale", async () => {
+    const w = world({ daemonStartedAt: new Date("2026-10-12T21:00:00Z") });
+    await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+    startedAt(w, "2026-10-12 21:00:05");
+    w.db.prepare("INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES (?, ?, 'seat.restart_in_place_started', ?, ?)")
+      .run("r", w.node.id, JSON.stringify({ oldPid: 78, pane: "%1" }), "2026-10-12 21:00:06");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true,
+      lastRestart: { outcome: "restarted_account_unverified" }, staleRestart: { startedAt: "2026-10-12T21:00:06.000Z", oldPid: 78 } });
   });
 });
 
@@ -1806,7 +1875,8 @@ describe("post-relaunch identity observation window", () => {
     const rows = replacement(shape);
     const w = world({ shape, replacementRows: read => read <= 4 ? rows.slice(0, -1) : rows,
       afterReplacementYield: async () => {
-        expect(verdicts(w).at(-1)?.verdict).toBe("mismatch");
+        // Only the launcher runs before the native child appears: missing proof, so unconfirmed.
+        expect(verdicts(w).at(-1)?.verdict).toBe("unconfirmed");
         expect(w.events().map(event => event.type)).toEqual(["seat.restart_in_place_started"]);
         expect(w.sessionRegistry.getBindingForNode(w.node.id)?.tmuxPane).toBe("%1");
         if (shape === "direct_native") expect(await w.tmux.getPaneLocalOption("%1", "remain-on-exit")).toBe("on");
@@ -1818,7 +1888,7 @@ describe("post-relaunch identity observation window", () => {
     // Two null attempts each use one strict OS read and one secondary snapshot.
     // The successful attempt uses two fresh strict reads and ONE cached secondary snapshot.
     expect(w.replacementReads).toBe(7);
-    expect(verdicts(w).map(row => row.verdict)).toEqual(["mismatch", "mismatch", "verified"]);
+    expect(verdicts(w).map(row => row.verdict)).toEqual(["unconfirmed", "unconfirmed", "verified"]);
     expect(w.events().map(event => [event.type, event.outcome])).toEqual([
       ["seat.restart_in_place_started", undefined], ["seat.restart_in_place_finished", "restarted_account_unverified"]]);
     expect(w.builds).toHaveLength(1);
@@ -1847,7 +1917,7 @@ describe("post-relaunch identity observation window", () => {
     expect(w.replacementYields).toEqual(Array(30).fill(100));
     // The final failed attempt reads the process table once more to name the failing check; earlier attempts do not.
     expect(w.replacementReads).toBe(63);
-    expect(verdicts(w).map(row => row.verdict)).toEqual(Array(31).fill("mismatch"));
+    expect(verdicts(w).map(row => row.verdict)).toEqual(Array(31).fill("unconfirmed"));
     expect(w.events()).toHaveLength(2);
     expect(w.builds).toHaveLength(1);
     if (shape === "shell_backed") expect(w.launches).toHaveLength(1);
@@ -2515,4 +2585,57 @@ describe("observeAfterStop through the real tmux adapter: a pane that couldn't b
       });
     }
   }
+});
+
+// A seat started before OpenRig passed the override that leaves the person's conversation plugin out, in a home that
+// names that plugin, gains the override on its first in-place restart. That's OpenRig's own launch flag, not drift.
+describe("the conversation plugin override on an in-place restart", () => {
+  const roots: string[] = [];
+  afterEach(() => { for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true }); });
+  const OFF = "plugins.openrig@openrig-app.enabled=false";
+  const BASE = "-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false";
+  function home(config: string): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "inplace-conversation-plugin-")); roots.push(root);
+    const dir = path.join(root, "codex");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "activity-relay.cjs"), "");
+    fs.writeFileSync(path.join(dir, "config.toml"), config);
+    return dir;
+  }
+  const NAMED = '[plugins."openrig@openrig-app"]\nenabled = true\n';
+
+  it("restarts a seat started without it, gains it, and leaves the person's plugin entry as it is", async () => {
+    const dir = home(NAMED);
+    const w = world({ codexConfigHome: dir, runningArgs: `${BASE} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`-c '${OFF}'`);
+    // The restart's own managed-config step writes OpenRig's block as any launch does; the person's entry stays on.
+    const plugins = (parseToml(fs.readFileSync(path.join(dir, "config.toml"), "utf8")) as { plugins?: Record<string, unknown> }).plugins;
+    expect(plugins?.["openrig@openrig-app"]).toEqual({ enabled: true });
+  });
+
+  it("an override already passed is no change; another value of that key still refuses", async () => {
+    expect(await world({ codexConfigHome: home(NAMED), runningArgs: `${BASE} -c ${OFF} resume ${TOKEN}` }).service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: true });
+    expect(await world({ codexConfigHome: home(NAMED), runningArgs: `${BASE} -c plugins.openrig@openrig-app.enabled=true resume ${TOKEN}` })
+      .service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config plugins.openrig@openrig-app.enabled"] } });
+  });
+
+  it.each([["started before this change", ""], ["launched with the flag", ` -c ${OFF}`]])(
+    "a plugin named only in the seat's profile file: a seat %s restarts in place with the flag", async (_label, flag) => {
+      const dir = home('[plugins."openrig-core@openrig"]\nenabled = true\n');
+      fs.writeFileSync(path.join(dir, "work.config.toml"), NAMED);
+      const w = world({ codexConfigHome: dir, savedProfile: "work", runningArgs: `-m gpt-5.5 -p work -c check_for_update_on_startup=false${flag} resume ${TOKEN}` });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+      expect(w.launches[0]!.command).toContain(`-c '${OFF}'`);
+    });
+
+  it("the restart reports what the relaunch can't establish, such as an older Codex", async () => {
+    const plan = await world({ codexConfigHome: home(NAMED), codexVersion: "0.150.1", runningArgs: `${BASE} resume ${TOKEN}` })
+      .service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true, warnings: [expect.stringContaining("Codex 0.150.1 can't leave your conversation plugin openrig@openrig-app out of this seat")] });
+  });
 });

@@ -24,6 +24,7 @@ import { communityHarnessStopsRestore } from "./community-harness-presets.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { assessSnapshotCurrentOccupants, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { stoppedBeforeStartReason } from "./seat-stop-before-start.js";
 
 /** OPR.0.4.3.20 FR-6 — a present token whose last verification is older than this
  *  is surfaced as `stale` (age-based staleness — the "stale while running" signal
@@ -39,7 +40,8 @@ export interface RestorePlanPreviewNode {
   occupantSessionId?: string | null;
   hasHistory?: boolean;
   /** The slice-02 vocabulary, as a forecast: what apply mode WOULD do. `leave-attached`: a seat joined with `rig attach` as
-   *  an external CLI, which restore leaves as it is (its result is `left_attached`). */
+   *  an external CLI, which restore leaves as it is (its result is `left_attached`). `kept-down`: a drained pool agent or a
+   *  seat stopped before its first start, which restore leaves down without asking (its result's `keptDown`). */
   intendedAction: "resume-original" | "fresh-primed" | "awaiting-decision" | "leave-attached" | "kept-down";
   reason?: string;
   // OPR.0.4.3.20 FR-6 — per-seat token state + freshness (read-only forecast).
@@ -331,6 +333,8 @@ export function buildRestorePlanPreview(
   permissionOf?: (seat: RestorePermissionSeat) => RestorePermissionPreview,
   /** Whole-rig pool observation; omitted for explicit single-seat history launches. */
   poolState?: ReturnType<typeof readRestorePoolState>,
+  /** Seats stopped before their first start (seatsStoppedBeforeStart): restore leaves them down unless named in --fresh. */
+  stoppedBeforeStart?: ReadonlySet<string>,
 ): RestorePlanPreview {
   // OPR.0.5.7.1 — the relation the resolution consumes: the snapshot's own
   // when previewing a snapshot; for the live no-snapshot case, the SAME
@@ -364,11 +368,18 @@ export function buildRestorePlanPreview(
     const stoppedCurrent = selectedHistory?.nodeId !== node.id && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent);
     // Restore checks the live binding before anything else (restoreNodeWithCompensation), and so does its forecast.
     const attached = seatProcessOwner(resolveSeatKind(node.binding?.attachmentType)) === "external";
-    const keptDown = poolState?.drainedByLogicalId.has(node.logicalId) ?? false;
-    const { intendedAction, reason } = keptDown
+    // A drained pool agent is the pool's to bring back; a seat a person stopped before its first start waits
+    // for them. Restore keeps both down without asking, so both are kept-down here, not a decision (#3395).
+    // Pool wording comes first if a seat is both.
+    const poolKeptDown = poolState?.drainedByLogicalId.has(node.logicalId) ?? false;
+    const stoppedKeptDown = !poolKeptDown && !attached && !freshRequested && !!stoppedBeforeStart?.has(node.id);
+    const keptDown = poolKeptDown || stoppedKeptDown;
+    const { intendedAction, reason } = poolKeptDown
       ? { intendedAction: "kept-down" as const, reason: "drained pool agent, not started" }
       : attached
       ? { intendedAction: "leave-attached" as const, reason: leftAttachedReason(node.binding?.externalSessionName ?? node.logicalId) }
+      : stoppedKeptDown
+      ? { intendedAction: "kept-down" as const, reason: stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
       : runtimeError
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,

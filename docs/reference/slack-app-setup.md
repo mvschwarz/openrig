@@ -207,7 +207,10 @@ part of OpenRig.
 
 Every ask to a person posts to Slack by default: that's their Slack subscription's `every-ask` preset. A person who wants
 Slack for urgent asks only sets `rig gateway human set <id> slack-subscription urgent-only`: then only an ask marked
-`--alert` posts, and the rest wait on Steering and the TUI. An ask marked `--alert` stands out either way (an interrupt with a mention). By default every post goes to the one channel from `rig slack setup --channel`.
+`--alert` posts, and the rest wait on Steering and the TUI. `urgent-only` applies to asks. When a seat is stuck at a
+permission prompt, OpenRig's own escalation to the person isn't an ask: it posts as an alert without the `--alert`
+mark, even under `urgent-only`, because the seat can't continue until that prompt is answered. An ask marked `--alert` stands out either way: while the person is available it's an interrupt with a mention, but in
+focus or away it posts without a mention unless their delivery class is A, and off never mentions. By default every post goes to the one channel from `rig slack setup --channel`.
 To follow each rig separately, post a rig's items, or a single seat's, to its own channel:
 
 ```bash
@@ -240,7 +243,10 @@ channels the bot token can see, with their ids ([Writing a daemon client](daemon
   less, OpenRig waits that long and retries the post once. A longer pause, or a second refusal,
   is left to the retry of retained posts.
 - **Replies and new messages.** A reply in an item's thread reaches that item's seat, in any
-  channel. To answer it in the same thread, the seat sends `rig queue create --human-intent update
+  channel. When OpenRig itself posted the thread rather than a seat (a health finding's or a wake
+  escalation's alert, for example), the reply goes where a new message in that channel goes: the
+  channel's `inbound` seat or its rig's representative, else the connector's inbound destination.
+  To answer it in the same thread, the seat sends `rig queue create --human-intent update
   --summary "<subject>" --reply-to <the inbound reply's row>`. To ask the person to decide something
   instead, it sends a new `--human-intent decision` item without `--reply-to`, naming the item it
   follows: a decision keeps its own thread.
@@ -387,8 +393,8 @@ decisions, and posts its own replies.
   their original host and remain visible in `rig slack status`, even after the last entry is
   removed. An enabled connector retries them; disabling it pauses retry without deleting them.
   Let relays finish before removing a forward entry; `rig slack status` shows local in-flight attempts separately from retained records, but zero does not prove global quiescence.
-- **Who answered:** every post starts `From <seat> on <machine>`, using the machine's host id (set
-  it with `host.name`).
+- **Who answered:** every post starts `From <seat> on <machine>`. The machine is named by its
+  `host.name` when set, else its hostname, else the one rig it runs, and only then by its host id.
 - **The hub's own channels** are handled on the hub, as before. A channel can be relayed to one
   machine only, and never the hub's own default channel.
   Messages that match neither forwarding nor an existing thread or channel route fall back locally

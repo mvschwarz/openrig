@@ -4,8 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
@@ -23,6 +22,7 @@ import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import type { LoadResult } from "../src/domain/gateway/human-registry.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The first-user return route, model-free: the producer (queue create --return-route), the carry (handoffs), the resolver
 // (only the work's own rows), the consumer (the operator rung's engine) and the ladder's routed blocked-row prompt trigger.
@@ -44,8 +44,7 @@ describe("first-user return route", () => {
   const selfBefore = getSelfHostId();
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     people = nobody;
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => people });
     app = new Hono();
@@ -319,6 +318,48 @@ describe("first-user return route", () => {
       return await res.json() as { qitemId: string; returnRoute?: string; returnRouteBasis?: string };
     };
 
+    it.each(["pending", "blocked"] as const)("current work: a %s goal supplies no ambient route, but an explicit delegation keeps it", async (state) => {
+      const goal = await goalAt(operator, route);
+      const wait = await repo.create({ sourceSession: operator, destinationSession: reviewer, body: "wait", nudge: false });
+      await repo.update({ qitemId: goal.qitemId, actorSession: operator, state, ...(state === "blocked" ? { blockedOn: wait.qitemId } : {}) });
+      const unrelated = await give({ destinationSession: lead, body: "unrelated work" });
+      expect(unrelated).not.toHaveProperty("returnRoute");
+      expect(repo.getById(unrelated.qitemId)).toMatchObject({ state: "pending", destinationSession: lead });
+      const part = await give({ destinationSession: lead, body: "part of the parked goal", returnRoute: repo.getById(goal.qitemId)!.returnRoute });
+      expect(part).toMatchObject({ returnRoute: route, returnRouteBasis: "named" });
+      // This is advisory only, including when the goal was parked before a mistaken self route.
+      expect(ownAddressNote(await give({ destinationSession: lead, body: "review", returnRoute: "self" }))?.message).toContain(route);
+    });
+
+    it.each([null, operator, `${operator}@host-a`])("current work: an active unrouted or own-address row (%s) is not discarded", async (otherRoute) => {
+      setSelfHostId("host-a");
+      await goalAt(operator, route);
+      const other = await repo.create({ sourceSession: reviewer, destinationSession: operator, body: "other work", nudge: false,
+        ...(otherRoute ? { returnRoute: otherRoute, returnRouteBasis: "named" as const } : {}) });
+      repo.claim({ qitemId: other.qitemId, destinationSession: operator });
+      const part = await give({ destinationSession: lead, body: "ambiguous work" });
+      expect(part).not.toHaveProperty("returnRoute");
+      expect(repo.getById(part.qitemId)?.state).toBe("pending");
+      expect(await give({ destinationSession: lead, body: "explicit goal part", returnRoute: route })).toMatchObject({ returnRoute: route });
+    });
+
+    it("current work: no route still creates the task and delivers its normal wake", async () => {
+      const goal = await goalAt(operator, route);
+      await repo.update({ qitemId: goal.qitemId, actorSession: operator, state: "pending" });
+      const sent: string[] = [];
+      repo.attachOutbox(new OutboxHandler(db));
+      repo.attachTransport({ send: async (destination: string) => { sent.push(destination); return { ok: true, verified: true, sent: true, inputPhase: "written" }; } } as never);
+      const work = await give({ destinationSession: lead, body: "unrelated work", nudge: true });
+      expect(work).not.toHaveProperty("returnRoute");
+      expect(sent).toEqual([lead]);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", lastNudgeResult: "verified" });
+    });
+
+    it("current work: an unrelated create during one routed active goal still inherits; this is not a relatedness classifier", async () => {
+      await goalAt(operator, route);
+      expect(await give({ destinationSession: lead, body: "background task beside active goal" })).toMatchObject({ returnRoute: route });
+    });
+
     it("inherits the route of the one routed row the seat holds, so a prompt escalation about that work finds the person's route", async () => {
       await goalAt(operator, route);
       const work = await give({ destinationSession: lead, body: "build the change" });
@@ -357,8 +398,8 @@ describe("first-user return route", () => {
         const work = await give({ destinationSession: lead, body: "review the change", returnRoute });
         expect(work).toMatchObject({ returnRoute: operator, returnRouteBasis: basis });
         expect(ownAddressNote(work)?.message).toBe(`${operator} is your own address: this work's questions and its seat's prompts come to you, `
-          + `not to ${route}, the person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement without `
-          + `--return-route: it keeps ${route}, and its result still comes back to you when its seat hands it back.`);
+          + `not to ${route}, the person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement with `
+          + `--return-route ${route}: it keeps that route, and its result still comes back to you when its seat hands it back.`);
       }
       // A later delegation without an override keeps the person's route.
       expect(await give({ destinationSession: lead, body: "a later delegation, without a route" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
@@ -411,13 +452,13 @@ describe("first-user return route", () => {
     });
 
     // The first-user check's journey, one step on: the builder named itself once, and the review came back to it carrying its own address.
-    // That route is never one (as for the seat's native prompt), so its re-review keeps the person's route.
-    it("a row the seat routed to itself and got back is never its route; a person's conversation keeps its own", async () => {
+    // That active row counts against implicit inheritance; only a person's conversation keeps its own route.
+    it("an active own-address return prevents inheritance; a person's conversation keeps its own", async () => {
       await goalAt(operator, route);
       const returned = await repo.create({ sourceSession: lead, destinationSession: operator, body: "the review, handed back", nudge: false,
         returnRoute: operator, returnRouteBasis: "named" });
       repo.claim({ qitemId: returned.qitemId, destinationSession: operator });
-      expect(await give({ destinationSession: lead, body: "the re-review" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      expect(await give({ destinationSession: lead, body: "the re-review" })).not.toHaveProperty("returnRoute");
       // Holding only that row, the seat has no route to give.
       const alone = await repo.create({ sourceSession: lead, destinationSession: reviewer, body: "a review, handed back", nudge: false,
         returnRoute: reviewer, returnRouteBasis: "named" });
@@ -455,14 +496,14 @@ describe("first-user return route", () => {
       repo.claim({ qitemId: returned.qitemId, destinationSession: operator });
       expect(await give({ destinationSession: lead, body: "both goals active" })).not.toHaveProperty("returnRoute");
       await repo.update({ qitemId: first.qitemId, actorSession: operator, state: "blocked", blockedOn: returned.qitemId });
-      expect(await give({ destinationSession: reviewer, body: "only second goal active" }))
-        .toMatchObject({ returnRoute: second, returnRouteBasis: "inherited" });
+      expect(await give({ destinationSession: reviewer, body: "second goal plus own-address return active" }))
+        .not.toHaveProperty("returnRoute");
       expect(repo.getById(first.qitemId)?.returnRoute).toBe(route);
     });
 
     // A topology seat that named itself with `self` (basis caller, as a conversation's would be) is still a seat: the
-    // shared reading (QueueRepository.isSelfRoutedConversation) excludes any seat, so its returned row's route is dropped.
-    it("a seat that named itself with self is still a seat: its re-review keeps the person's route", async () => {
+    // shared reading (QueueRepository.isSelfRoutedConversation) excludes any seat, so its active own-route row counts.
+    it("a seat that named itself with self is still a seat: its active own-route return prevents inheritance", async () => {
       db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-kernel', 'kernel')").run();
       db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-op', 'rig-kernel', 'operator-agent', 'claude-code', '/tmp')").run();
       db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-op', 'node-op', ?, 'running', '2026-11-29 09:00:00')").run(operator);
@@ -474,7 +515,7 @@ describe("first-user return route", () => {
       const { created: back } = await repo.handoff({ qitemId: review.qitemId, fromSession: lead, toSession: operator, nudge: false });
       repo.claim({ qitemId: back.qitemId, destinationSession: operator });
       expect(repo.getById(back.qitemId)).toMatchObject({ returnRoute: operator, returnRouteBasis: "caller" });
-      expect(await give({ destinationSession: lead, body: "the re-review" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      expect(await give({ destinationSession: lead, body: "the re-review" })).not.toHaveProperty("returnRoute");
     });
 
     it("the own-address note names a self-routed conversation's route as the person's", async () => {

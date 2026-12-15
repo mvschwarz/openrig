@@ -4,11 +4,10 @@
 // through `maybeNudge` → `transport.send`, which used to ignore the fence and wake a fenced row.
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
 let repo: QueueRepository;
@@ -16,8 +15,7 @@ const sent: string[] = [];
 
 beforeEach(() => {
   sent.length = 0;
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('fixture-rig','r');
     INSERT INTO nodes(id,rig_id,logical_id,runtime,profile) VALUES
       ('late-node','fixture-rig','late','codex','none'),

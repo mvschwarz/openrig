@@ -4,12 +4,10 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
 import { unpack } from "../src/domain/bundle-archive.js";
 import { materializePodBundle } from "../src/domain/bundle-source-resolver.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A pod bundle copies agent packages and declared rig files verbatim. Every byte must survive
 // create -> archive -> install, whether or not the file is UTF-8 text.
@@ -75,8 +73,7 @@ describe("pod bundle byte preservation (create -> archive -> install)", () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-bytes-"));
     app = createTestApp(db).app;
   });

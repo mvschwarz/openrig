@@ -3,8 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
@@ -15,6 +13,7 @@ import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import type { OutboundPostPayload } from "../src/domain/gateway/slack/outbound-driver.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import { reconcileToken } from "../src/domain/gateway/slack/message.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const human = "person@external";
 const registry = { ok: true as const, entities: [{ entityId: "person", class: "human" as const,
@@ -36,7 +35,7 @@ describe("status notice content dedup", () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "slack-notice-content-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
     const secrets = join(home, "fake.env");
     writeFileSync(secrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n");

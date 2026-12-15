@@ -77,6 +77,15 @@ describe("Operator Surface Reconciliation v0 — health summary", () => {
       expect(out.byUrgency["unknown"]).toBe(1);
     });
 
+    it("takes urgency from Claude's compaction figure when a sample carries one", () => {
+      insertContextUsage("near-compaction", 18, new Date().toISOString());
+      insertContextUsage("no-full-window", null, new Date().toISOString());
+      db.prepare("UPDATE context_usage SET compaction_used_percentage = CASE WHEN used_percentage IS NULL THEN 85 ELSE 69 END").run();
+      const out = computeContextHealthSummary({ db });
+      expect(out.warning).toBe(1);
+      expect(out.critical).toBe(1);
+    });
+
     it("classifies samples older than 300s as stale", () => {
       insertContextUsage("fresh", 50, new Date().toISOString());
       insertContextUsage("stale", 50, new Date(Date.now() - 600_000).toISOString()); // 10 minutes ago

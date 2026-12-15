@@ -188,7 +188,7 @@ async function maxConcurrentClaudes<T>(during: Promise<T>): Promise<{ value: T; 
   try { return { value: await during, max }; } finally { done = true; await sampler; }
 }
 
-describe.runIf(available()).sequential("Claude in-place restart, native (private tmux socket, stub claude)", () => {
+describe.runIf(available())("Claude in-place restart, native (private tmux socket, stub claude)", { concurrent: false }, () => {
   async function setup(shape: "shell_backed" | "direct_native", opts: {
     quiet?: boolean;
     /** `claude` is a launcher shim that spawns a node-like Claude; the shim exits on TERM, its Claude ignores TERM and HUP. */
@@ -263,10 +263,10 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
       const shell = fs.existsSync("/bin/zsh") ? ["/bin/zsh", "-f"] : ["/bin/sh"];
       await tmux(`-f /dev/null new-session -d -s ${q(seat)} -x 120 -y 30 -c ${q(work)} ${env} ${[...cleanStart, ...shell].map(q).join(" ")}`);
       await sleep(300);
-      const sent = await realTmux.sendShellCommand(seat, `${preflight} && exec ${launch} || echo PREFLIGHT-REFUSED`);
+      const sent = await realTmux.sendShellCommand(seat, `${preflight} && exec ${launch} || printf '%s-%s\\n' PREFLIGHT REFUSED`);
       if (!sent.ok) throw new Error(sent.message);
     } else {
-      const script = `${preflight} || { echo PREFLIGHT-REFUSED; exec sleep 30; }; exec ${launch}`;
+      const script = `${preflight} || { printf '%s-%s\\n' PREFLIGHT REFUSED; exec sleep 30; }; exec ${launch}`;
       await tmux(`-f /dev/null new-session -d -s ${q(seat)} -x 120 -y 30 -c ${q(work)} ${env} ${[...cleanStart, "/bin/sh", "-c", script].map(q).join(" ")}`);
     }
     for (let i = 0; i < 50 && stubPids().length === 0; i++) await sleep(100);

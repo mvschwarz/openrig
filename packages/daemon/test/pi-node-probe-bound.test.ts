@@ -1,14 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { ProbeStoppedError, ProbeTimeoutError } from "../src/adapters/bounded-probe-exec.js";
 import { RuntimeVerifier } from "../src/domain/runtime-verifier.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("Pi Node version probe", () => {
   let db: Database.Database;
-  beforeEach(() => { db = createDb(); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = createAllMigrationsTestDb(); });
   afterEach(() => { db.close(); });
 
   it.each([

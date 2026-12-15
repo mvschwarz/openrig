@@ -1,12 +1,9 @@
 // OPR.0.7.1.21 I7: the claim hint is never typed into a waiting native prompt, at any interruption level. It goes
 // through the delivery path, so the prompt guard refuses it at a positive prompt and the seat's level holds it.
 // Only the terminal is faked: it records what was pasted and submitted.
-import Database from "better-sqlite3";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { ClaimService } from "../src/domain/claim-service.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
@@ -16,6 +13,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import type { SendResult, SessionTransport } from "../src/domain/session-transport.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); vi.restoreAllMocks(); });
@@ -29,8 +27,7 @@ function frame(body: string): ComposerSnapshot {
 }
 
 function fixture(opts: { prompt: boolean; runtime?: string }) {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','${opts.runtime ?? (opts.prompt ? "codex" : "claude-code")}');
     INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('ba','a','${seat}','%1');

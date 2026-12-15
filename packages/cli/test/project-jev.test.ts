@@ -65,7 +65,7 @@ describe("public finite Jev experiment", () => {
   });
   it("Commander to archive/provider retains identity and input, bounds calls, and never overwrites output",async () => {
     const f=fixture(1), input=path.join(f.dir,"in.jsonl"), output=path.join(f.dir,"out.jsonl");
-    const bytes=JSON.stringify(observation())+"\n"+JSON.stringify(observation())+"\n";fs.writeFileSync(input,bytes);
+    const bytes="\r\n"+JSON.stringify(observation())+"\r\n\r\n"+JSON.stringify(observation())+"\r\n";fs.writeFileSync(input,bytes);
     const send=vi.fn(async (url:Parameters<typeof fetch>[0],init?:RequestInit) => {
       expect(url).toBe(JEV_ENDPOINT);expect(init!.redirect).toBe("error");
       const payload=JSON.parse(init!.body as string);expect(payload.provider).toEqual({allow_fallbacks:false,max_price:{prompt:0.05,completion:0,request:0}});

@@ -13,8 +13,10 @@ import { OmpResumeAdapter } from "../src/adapters/omp-resume.js";
 import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import {
   piSeatPaths, buildPiRunnerCommand, buildPiChildArgs, buildPiChildEnv,
+  PI_ENV_BASELINE_VARS,
   providerFromModel, parsePiRunnerState, buildPendingRunnerState, PI_RUNNER_READY_MARKER,
 } from "../src/adapters/pi-runner-protocol.js";
+import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 
 const STATE_ROOT = "/openrig-home/state/pi";
 const RUNNER = "/daemon-dist/adapters/pi-runner.js";
@@ -253,6 +255,36 @@ describe("buildPiChildEnv — deny-by-default allowlist (BR-3)", () => {
     const env = buildPiChildEnv(source, { agentDir: "/a", sessionsDir: "/s", model: "ollama/qwen2.5-coder" });
     expect(env).not.toHaveProperty("ZAI_API_KEY");
     expect(env).not.toHaveProperty("KIMI_API_KEY");
+  });
+
+  it("forwards proxy and CA baseline env vars when set, and omits them when unset", () => {
+    const proxyCaEnv = Object.fromEntries(SEAT_PROXY_CA_ENV_VARS.map((name, i) => [name, `proxy-ca-${i}`]));
+    const withVars = buildPiChildEnv({ ...source, ...proxyCaEnv }, { agentDir: "/a", sessionsDir: "/s" });
+    const withoutVars = buildPiChildEnv(source, { agentDir: "/a", sessionsDir: "/s" });
+    for (const name of SEAT_PROXY_CA_ENV_VARS) {
+      expect(PI_ENV_BASELINE_VARS).toContain(name);
+      expect(withVars[name]).toBe(proxyCaEnv[name]);
+      expect(withoutVars).not.toHaveProperty(name);
+    }
+  });
+
+  it("forwards valid declared seat env keys from OPENRIG_SEAT_ENV_KEYS without overriding isolation or leaking reserved vars", () => {
+    const env = buildPiChildEnv({
+      ...source,
+      [SEAT_ENV_KEYS_VAR]: "CUSTOM_VAR,DECLARED_UNSET,PI_CODING_AGENT_DIR,PI_CODING_AGENT_SESSION_DIR,OPENRIG_ACTIVITY_HOOK_TOKEN,TMUX,TMUX_PANE,bad-key",
+      CUSTOM_VAR: "seat-value",
+      PI_CODING_AGENT_DIR: "/override/agent",
+      PI_CODING_AGENT_SESSION_DIR: "/override/sessions",
+      TMUX: "/some/socket",
+      TMUX_PANE: "%1",
+      UNDECLARED_VAR: "stay-out",
+    }, { agentDir: "/seat/agent", sessionsDir: "/seat/sessions" });
+    expect(env.CUSTOM_VAR).toBe("seat-value");
+    expect(env.PI_CODING_AGENT_DIR).toBe("/seat/agent");
+    expect(env.PI_CODING_AGENT_SESSION_DIR).toBe("/seat/sessions");
+    for (const absent of ["DECLARED_UNSET", "UNDECLARED_VAR", "OPENRIG_ACTIVITY_HOOK_TOKEN", "TMUX", "TMUX_PANE", SEAT_ENV_KEYS_VAR]) {
+      expect(env).not.toHaveProperty(absent);
+    }
   });
 });
 

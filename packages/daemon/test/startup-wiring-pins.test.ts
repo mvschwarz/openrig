@@ -249,10 +249,12 @@ describe("a queue-only seat's watchdog reminders go through its queue, as startu
 
   it("a reminder's cold row is OpenRig's, with no nudge: nothing wakes the seat", async () => {
     const create = vi.spyOn(deps.queueRepo!, "create");
+    const recordDelivery = vi.fn(() => { expect(db.inTransaction).toBe(true); });
     try {
       const row = await deliverDeps().createQueueRow!({ qitemId: "qitem-watchdog-pin", destinationSession: typist, body: "Check the deploy.",
-        summary: "Watchdog (periodic-reminder): Check the deploy.", tags: ["watchdog", "queue-only"] });
-      expect(create).toHaveBeenCalledWith(expect.objectContaining({ sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" }));
+        summary: "Watchdog (periodic-reminder): Check the deploy.", tags: ["watchdog", "queue-only"], recordDelivery });
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ sourceSession: "watchdog@system", nudge: false, wakeTrigger: "openrig" }), recordDelivery);
+      expect(recordDelivery).toHaveBeenCalledOnce();
       expect(row).toEqual({ qitemId: "qitem-watchdog-pin", state: "pending" });
       expect(deps.queueRepo!.getById(row.qitemId)).toMatchObject({ sourceSession: "watchdog@system", destinationSession: typist });
       expect(deps.queueRepo!.getById(row.qitemId)!.lastNudgeAttempt ?? null).toBeNull();
@@ -267,10 +269,11 @@ describe("a queue-only seat's watchdog reminders go through its queue, as startu
       expect(deliverDeps().resolveParkedRows!({ jobId: "pin-job", targetSession: typist })).toEqual(["qitem-parked-pin"]);
       expect(parked).toHaveBeenCalledWith("pin-job", typist);
       const notes = [{ qitemId: "qitem-parked-pin", jobId: "pin-job", note: "n" }];
-      expect(deliverDeps().noteParkedRows!({ owner: typist, notes })).toEqual(["qitem-parked-pin"]);
-      expect(noted).toHaveBeenCalledWith(typist, notes);
-      expect(deliverDeps().noteQueuedRow!({ jobId: "pin-job", destinationSession: typist, note: "again" })).toBe("qitem-watchdog-pin");
-      expect(again).toHaveBeenCalledWith("pin-job", typist, "again");
+      const recordDelivery = vi.fn();
+      expect(deliverDeps().noteParkedRows!({ owner: typist, notes, recordDelivery })).toEqual(["qitem-parked-pin"]);
+      expect(noted).toHaveBeenCalledWith(typist, notes, recordDelivery);
+      expect(deliverDeps().noteQueuedRow!({ jobId: "pin-job", destinationSession: typist, note: "again", recordDelivery })).toBe("qitem-watchdog-pin");
+      expect(again).toHaveBeenCalledWith("pin-job", typist, "again", recordDelivery);
     } finally { parked.mockRestore(); noted.mockRestore(); again.mockRestore(); }
   });
 });
@@ -425,19 +428,22 @@ describe("the seat-pool drain's composition (#3395)", () => {
       // the snapshot capture, as an auto-rehydrate snapshot of the rig
       expect(drain!.capture(rig.id)).toEqual({ snapshotId: "snap-pin" });
       expect(capture).toHaveBeenCalledWith(rig.id, "auto-rehydrate");
-      // the checked stop: the expected session is passed through with the pool's opt-in (`retryable`: a stop with no effect
-      // puts its request back), and a refusal keeps its code, message and partial effect
+      // the checked stop: the expected session is passed through with the pool's opt-ins (`retryable`: a stop with no effect
+      // puts its request back; `recordBeforeFirstStart: false`: the pool records no stop before a seat's first start, since
+      // its `drained` phase is its own hold), and a refusal keeps its code, message and partial effect
       const expected = { nodeId: node.id, sessionId: "session-1" };
       expect(await drain!.stopSeat({ seatRef: "dev-drain@pin-drain", reason: "r", expected }))
         .toEqual({ ok: false, code: "stop_uncertain", message: "m", partialEffect: true });
-      expect(stop).toHaveBeenCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected, retryable: true });
+      expect(stop).toHaveBeenCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected, retryable: true,
+        recordBeforeFirstStart: false });
       stop.mockResolvedValueOnce({ ok: true } as never);
       expect(await drain!.stopSeat({ seatRef: "dev-drain@pin-drain", reason: "r", expected })).toEqual({ ok: true });
       // the drain's own recheck reaches the checked stop
       const recheck = () => null;
       stop.mockResolvedValueOnce({ ok: true } as never);
       await drain!.stopSeat({ seatRef: "dev-drain@pin-drain", reason: "r", expected, recheck });
-      expect(stop).toHaveBeenLastCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected, recheck, retryable: true });
+      expect(stop).toHaveBeenLastCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected, recheck, retryable: true,
+        recordBeforeFirstStart: false });
     } finally {
       lifecycle.mockRestore(); refresh.mockRestore(); capture.mockRestore(); stop.mockRestore();
     }

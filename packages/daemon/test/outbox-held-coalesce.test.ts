@@ -4,9 +4,8 @@
 // ID, and the newest names it.
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { COALESCE_ACTOR, OutboxHandler, OutboxHandlerError } from "../src/domain/outbox-handler.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const binding = (nodeId: string) => ({ nodeId, session: `${nodeId}@rig`, occupant: null, pane: "%1" });
 
@@ -16,8 +15,7 @@ describe("one held message per sender at a seat (#2430)", () => {
   let n: number;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     outbox = new OutboxHandler(db);
     n = 0;
   });
@@ -161,7 +159,7 @@ describe("one held message per sender at a seat (#2430)", () => {
 
   it("leaves an unattributed sender and a watchdog's reminders to the quota as before", () => {
     for (const sender of ["unknown", "watchdog@system"]) {
-      const db2 = new Database(":memory:"); migrate(db2, ALL_MIGRATIONS); const o = new OutboxHandler(db2);
+      const db2 = cloneAllMigrationsTestDb(); const o = new OutboxHandler(db2);
       for (let i = 0; i < 100; i++) o.retain({ outboxId: `x-${i}`, senderSession: sender, destinationSession: "s@rig", body: "x" }, binding("s"));
       expect(o.retentionUsage("s").count).toBe(100);
       expect(quotaCode(() => o.retain({ outboxId: "x-100", senderSession: sender, destinationSession: "s@rig", body: "x" }, binding("s")))).toBe("retained_quota_full");

@@ -5,7 +5,7 @@ import {
   computeClosureRequiredAt,
   isClosureReason,
   validateClosure,
-} from "../src/domain/hot-potato-enforcer.js";
+} from "@openrig/work-rules/hot-potato-enforcer";
 
 describe("hot-potato-enforcer / validateClosure", () => {
   it("non-done state passes through without closure reason", () => {

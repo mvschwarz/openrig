@@ -9,9 +9,10 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { QueueDeps } from "../src/commands/queue.js";
+import { queueRecoveryCommand } from "../src/queue-recovery-command.js";
 import type { CrossHostResult } from "../src/cross-host-executor.js";
 import type { HostEntry } from "../src/host-registry.js";
-import { QUEUE_PULL_PROTOCOL, type PullCursorStore } from "../src/queue-pull.js";
+import { QUEUE_PULL_PROTOCOL, type PullCursor, type PullCursorStore } from "../src/queue-pull.js";
 import { createProgram } from "../src/index.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -33,6 +34,7 @@ function makeDeps(answers: { get?: (path: string) => Answer; post?: (path: strin
     clientFactory: (baseUrl: string) => ({
       baseUrl,
       isLocalInstance: vi.fn(async () => answers.localInstance ?? true),
+      localInstanceId: vi.fn(async () => (answers.localInstance ?? true) ? "laptop-home" : undefined),
       get: vi.fn(async (path: string) => { calls.push({ method: "GET", path }); return answers.get?.(path) ?? { status: 200, data: {} }; }),
       getText: vi.fn(async () => ({ status: 200, data: "" })),
       post: vi.fn(async (path: string, body: unknown) => { calls.push({ method: "POST", path, body }); return answers.post?.(path, body) ?? { status: 200, data: {} }; }),
@@ -61,8 +63,8 @@ const listing = (senderHostId: string, items: Array<{ qitemId: string; digest: s
 });
 /** A cursor store in memory, so no pull here reads or writes this home's queue-pull-cursors.json. */
 const memoryCursors = (): PullCursorStore => {
-  const saved = new Map<string, string>();
-  return { get: (entry) => saved.get(entry), set: (entry, _receiver, after) => { if (after === undefined) saved.delete(entry); else saved.set(entry, after); } };
+  const saved = new Map<string, PullCursor>();
+  return { get: (entry) => saved.get(entry), set: (entry, _receiver, cursor) => { if (cursor === undefined) saved.delete(entry); else saved.set(entry, cursor); } };
 };
 const acked = (ids: string[]): CrossHostResult => ({
   ok: true, failedStep: "none", remoteExitCode: 0, stderr: "",
@@ -339,6 +341,9 @@ describe("rig queue staged-ack", () => {
 });
 
 describe("rig queue create answered with a staged row", () => {
+  const destinationRead = process.platform === "win32"
+    ? queueRecoveryCommand("qitem-req-1", "<destination-daemon-url>")
+    : "OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json";
   const staged = { qitemId: "qitem-staged-1", staged: true, delivery: "pull", receiver: "laptop", state: "awaiting-pull" };
 
   it("prints the Staged for pull line, and --verify waits for no delivery", async () => {
@@ -367,9 +372,11 @@ describe("rig queue create answered with a staged row", () => {
 
     await rig(deps, ["create", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--host", "laptop", "--body", "do it", "--json"]);
 
-    const line = stderr.find((l) => l.startsWith("Staged for pull:"));
-    expect(line).toBe("Staged for pull: qitem-staged-1 waits on this host, awaiting laptop. It is not delivered until that host runs 'rig queue pull' " +
-      "and accepts it; 'rig queue staged' lists what is waiting.");
+    expect(stderr.filter((line) => line.startsWith("Queue create request ID:") || line.startsWith("Staged for pull:"))).toEqual([
+      expect.stringMatching(/^Queue create request ID: \S+ \(not proof of persistence\)\. Check the result before retrying with this ID\.$/),
+      "Staged for pull: qitem-staged-1 waits on this host, awaiting laptop. It is not delivered until that host runs 'rig queue pull' " +
+        "and accepts it; 'rig queue staged' lists what is waiting.",
+    ]);
     expect(process.exitCode).toBeUndefined();
   });
 
@@ -404,20 +411,40 @@ describe("rig queue create answered with a staged row", () => {
       "This CLI's host registry says destination host 'laptop' receives by pull. If the daemon this command reached does too, this create " +
       "is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while 'qitem-req-1' " +
       "isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to 'laptop' instead, " +
-      "replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
+      `replace <destination-daemon-url> with its registered daemon URL and run: ${destinationRead}.`],
     ["can't be read: the hint keeps the destination daemon's read-back",
       () => ({ ok: false as const, error: "host registry not found at /fixture/hosts.yaml" }),
       "For destination host 'laptop', replace <destination-daemon-url> with its registered daemon URL and run: " +
-      "OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
+      `${destinationRead}.`],
   ])("the request-ID recovery hint, when this CLI's registry %s", async (_label, hostRegistryLoader, reconcile) => {
-    const { deps } = makeDeps({ post: (path) => (path === "/api/queue/create" ? { status: 202, data: { ...staged, qitemId: "qitem-req-1" } } : { status: 404, data: {} }) },
-      { hostRegistryLoader });
+    const { deps, calls } = makeDeps({
+      post: () => ({ status: 502, data: { error: "destination_unconfirmed", outcome: "indeterminate" } }),
+    }, { hostRegistryLoader });
 
     await rig(deps, ["create", "--id", "qitem-req-1", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--host", "laptop", "--body", "do it", "--json"]);
 
-    const line = stderr.find((l) => l.startsWith("Queue create request ID: qitem-req-1"));
-    expect(line).toBe(`Queue create request ID: qitem-req-1 (not proof of persistence). ${reconcile} If retrying, repeat the same create with ` +
-      "--id 'qitem-req-1' and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.");
+    expect(JSON.parse(stdout.join("\n"))).toMatchObject({
+      qitemId: "qitem-req-1",
+      outcome: "indeterminate",
+      recovery: `${reconcile} The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: ` +
+        "check that host first, then retry with the same --id 'qitem-req-1' only if it isn't there. Keep the source, destination, body and options unchanged. " +
+        "A missing row does not rule out a pending commit; retrying without this ID creates new work.",
+    });
+    expect(calls.filter((call) => call.path === "/api/queue/create")).toHaveLength(1);
+    expect(process.exitCode).toBe(2);
+  });
+
+  it("shows recovery instructions for an unclassified server error and preserves its JSON", async () => {
+    const error = { error: "internal_error" };
+    const { deps, calls } = makeDeps({ post: () => ({ status: 500, data: error }) });
+
+    await rig(deps, ["create", "--id", "qitem-req-1", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--body", "do it", "--json"]);
+
+    expect(stdout).toEqual([JSON.stringify(error)]);
+    expect(stderr.join("\n")).toContain("At the same endpoint and OPENRIG_HOME, run: rig queue show 'qitem-req-1' --full --json.");
+    expect(stderr.join("\n")).toContain("repeat the same create with --id 'qitem-req-1' and unchanged source, destination, body and options");
+    expect(calls.filter((call) => call.path === "/api/queue/create")).toHaveLength(1);
+    expect(process.exitCode).toBe(2);
   });
 });
 
@@ -447,7 +474,7 @@ describe("rig queue staged and staged-ack refuse a daemon that isn't this home's
   it("the laptop reports such a sender as failed, not unsupported, and clears nothing", async () => {
     const { runQueuePull } = await import("../src/queue-pull.js");
     const report = await runQueuePull({
-      isLocalDaemon: async () => true,
+      localDaemonHostId: async () => "laptop-home",
       loadRegistry: () => ({ ok: true, registry: { hosts: [{ id: "team-a", transport: "ssh", target: "a", queue_pull: true, queue_pull_as: "laptop" }], pullReceivers: [] } }),
       crossHostRun: async () => ({ ok: false, failedStep: "remote-command-failed", remoteExitCode: 1, stderr: "",
         stdout: JSON.stringify({ error: "pull_sender_not_local", message: "x" }) }),
@@ -456,5 +483,23 @@ describe("rig queue staged and staged-ack refuse a daemon that isn't this home's
       cursorStore: memoryCursors(),
     });
     expect("entries" in report && report.entries[0]).toMatchObject({ entry: "team-a", outcome: "failed", acked: 0, listed: 0 });
+  });
+});
+
+describe("rig queue staged --push: the report's retry advice follows whether the receiver can match a repeat", () => {
+  it("a proven sender's unknown outcome is safe to send again; an unproven one says to check the receiver first", async () => {
+    const { deps, calls } = makeDeps({ post: (path) => (path === "/api/queue/pull/staged/push" ? { status: 207, data: { receiver: "home", results: [
+      { qitemId: "q-proven", outcome: "unknown", sameIdReconciles: true, detail: "the home didn't answer in time" },
+      { qitemId: "q-unproven", outcome: "unknown", sameIdReconciles: false, detail: "the home didn't answer in time" },
+      { qitemId: "q-delivered", outcome: "delivered", sameIdReconciles: false, remoteQitemId: "q-home" },
+    ] } } : { status: 404, data: {} }) });
+    await rig(deps, ["staged", "--push", "--for", "host-home"]);
+    expect(calls).toContainEqual({ method: "POST", path: "/api/queue/pull/staged/push", body: { for: "host-home" } });
+    expect(process.exitCode).toBe(1);
+    const line = (id: string) => stdout.find((l) => l.startsWith(`${id} `)) ?? "";
+    expect(line("q-proven")).toContain("still staged; run this again to send the same id, which home resolves to the row it made");
+    expect(line("q-unproven")).toContain("still staged; its sender wasn't proven here, so home can't match a repeat of it, so check whether home already has it before running this again");
+    expect(line("q-unproven")).not.toContain("run this again to send the same id");
+    expect(line("q-delivered")).toContain("delivered to home as q-home (its sender wasn't proven here, so home can't match a repeat of it: if a pull already took it, home now has it twice)");
   });
 });

@@ -4,21 +4,11 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
-import { eventsSchema } from "../src/db/migrations/003_events.js";
-import { contextUsageSchema } from "../src/db/migrations/018_context_usage.js";
-import { watchdogJobsSchema } from "../src/db/migrations/031_watchdog_jobs.js";
-import { watchdogHistorySchema } from "../src/db/migrations/032_watchdog_history.js";
-import { occupantTenuresSchema } from "../src/db/migrations/060_occupant_tenures.js";
-import { contextUsageWatchdogSchema } from "../src/db/migrations/074_context_usage_watchdog.js";
-import { contextUsageWatchdogGenerationSchema } from "../src/db/migrations/075_context_usage_watchdog_generation.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createContinuityCutoverBaton } from "../src/domain/continuity-policy-materializer.js";
+import { makeContextUsageThresholdPolicy } from "../src/domain/policies/context-usage-threshold.js";
+import type { Policy } from "../src/domain/policies/types.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogPolicyEngine, parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
@@ -26,6 +16,7 @@ import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { watchdogRoutes } from "../src/routes/watchdog.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("context-usage-threshold watchdog", () => {
   let db: Database.Database;
@@ -38,18 +29,7 @@ describe("context-usage-threshold watchdog", () => {
   let deliveries: Array<{ targetSession: string; message: string }>;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, [
-      coreSchema,
-      bindingsSessionsSchema,
-      eventsSchema,
-      contextUsageSchema,
-      watchdogJobsSchema,
-      watchdogHistorySchema,
-      occupantTenuresSchema,
-      contextUsageWatchdogSchema,
-      contextUsageWatchdogGenerationSchema,
-    ]);
+    db = createAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-1', 'rig')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-1', 'rig-1', 'target')").run();
     db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('session-1', 'node-1', 'target@rig')").run();
@@ -74,7 +54,7 @@ describe("context-usage-threshold watchdog", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  function engine() {
+  function engine(...additionalPolicies: Policy[]) {
     return new WatchdogPolicyEngine({
       jobsRepo: repo,
       historyLog: history,
@@ -84,6 +64,7 @@ describe("context-usage-threshold watchdog", () => {
         return { status: "ok" as const };
       },
       resolveTargetGeneration: () => generation,
+      additionalPolicies,
     });
   }
 
@@ -111,8 +92,8 @@ describe("context-usage-threshold watchdog", () => {
     });
   }
 
-  it("registers a generated birth-race as pending, then binds visibly with a durable receipt", async () => {
-    const job = repo.register({
+  function registerGenerated(watchedFilePath: string | null = null) {
+    return repo.register({
       policy: "context-usage-threshold",
       specYaml:
         "policy: context-usage-threshold\n" +
@@ -123,9 +104,13 @@ describe("context-usage-threshold watchdog", () => {
       targetSession: "target@rig",
       intervalSeconds: 60,
       registeredBySession: "daemon@kernel",
-      watchedFilePath: null,
+      watchedFilePath,
       thresholdBytes: 8,
     });
+  }
+
+  it("registers a generated birth-race as pending, then binds visibly with a durable receipt", async () => {
+    const job = registerGenerated();
 
     expect(job).toMatchObject({
       state: "active",
@@ -142,8 +127,8 @@ describe("context-usage-threshold watchdog", () => {
 
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'native-session-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z')`,
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'native-session-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z', 'gen-1')`,
     ).run(transcript);
 
     repo = new WatchdogJobsRepository(db, undefined, () => generation);
@@ -168,6 +153,48 @@ describe("context-usage-threshold watchdog", () => {
         }),
       }),
     ]));
+  });
+
+  it("keeps a generated watch active while its reported transcript is absent, then follows a new path in the same generation", async () => {
+    const missing = join(tmp, "not-yet-written.jsonl");
+    const job = registerGenerated(missing);
+    db.prepare(
+      `INSERT INTO context_usage
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'native-session-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z', 'gen-1')`,
+    ).run(missing);
+
+    const pending = await engine().evaluate(job);
+    expect(pending.outcome).toMatchObject({ action: "skip", reason: "current_generation_transcript_pending" });
+    expect(repo.getByIdOrThrow(job.jobId).state).toBe("active");
+    expect(deliveries).toEqual([]);
+
+    db.prepare("UPDATE context_usage SET transcript_path = ? WHERE node_id = 'node-1'").run(transcript);
+    writeFileSync(transcript, "1234567890");
+    const result = await engine().evaluate(repo.getByIdOrThrow(job.jobId));
+    expect(result.outcome.action).toBe("send");
+    expect(repo.getByIdOrThrow(job.jobId)).toMatchObject({ watchedFilePath: transcript, lastFiredGeneration: "gen-1" });
+    expect(deliveries).toHaveLength(1);
+  });
+
+  it("ends a generated watch when its current transcript returns EACCES", async () => {
+    const job = registerGenerated(transcript);
+    db.prepare(
+      `INSERT INTO context_usage
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'native-session-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z', 'gen-1')`,
+    ).run(transcript);
+    const policy = makeContextUsageThresholdPolicy({
+      measure: () => { throw Object.assign(new Error("permission denied"), { code: "EACCES" }); },
+    });
+
+    const result = await engine(policy).evaluate(job);
+    expect(result.outcome).toMatchObject({ action: "terminal", reason: "watched_file_unresolved" });
+    expect(repo.getByIdOrThrow(job.jobId)).toMatchObject({
+      state: "terminal",
+      terminalReason: "watched_file_unresolved",
+    });
+    expect(deliveries).toEqual([]);
   });
 
   it("keeps the wrong seat silent, fires once with reason, and survives an engine restart", async () => {
@@ -236,7 +263,6 @@ describe("context-usage-threshold watchdog", () => {
   });
 
   it("retries a refused structured cutover until one durable baton exists, then stamps the generation", async () => {
-    migrate(db, ALL_MIGRATIONS);
     writeFileSync(transcript, "1234567890");
     let destinationExists = false;
     const queue = new QueueRepository(db, bus, {
@@ -326,8 +352,8 @@ describe("context-usage-threshold watchdog", () => {
     ).run();
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z')`,
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z', 'gen-2')`,
     ).run(successorTranscript);
     generation = "gen-2";
 
@@ -402,8 +428,8 @@ describe("context-usage-threshold watchdog", () => {
 
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z')`,
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z', 'gen-2')`,
     ).run(successorTranscript);
 
     repo = new WatchdogJobsRepository(db, undefined, () => generation);
@@ -507,8 +533,8 @@ describe("context-usage-threshold watchdog", () => {
     ).run();
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z')`,
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z', 'gen-2')`,
     ).run(successorTranscript);
     generation = "gen-2";
     repo = new WatchdogJobsRepository(db, undefined, () => generation);
@@ -607,18 +633,7 @@ describe("context-usage-threshold registration", () => {
   let tmp: string;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, [
-      coreSchema,
-      bindingsSessionsSchema,
-      eventsSchema,
-      contextUsageSchema,
-      watchdogJobsSchema,
-      watchdogHistorySchema,
-      occupantTenuresSchema,
-      contextUsageWatchdogSchema,
-      contextUsageWatchdogGenerationSchema,
-    ]);
+    db = createAllMigrationsTestDb();
     tmp = join(tmpdir(), `context-watchdog-route-${Date.now()}-${Math.random()}`);
     mkdirSync(tmp, { recursive: true });
   });
@@ -668,8 +683,8 @@ describe("context-usage-threshold registration", () => {
     ).run();
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z')`,
+        (node_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z', 'gen-1')`,
     ).run(derived);
 
     const response = await app().request("/api/watchdog/register", {
@@ -696,8 +711,8 @@ describe("context-usage-threshold registration", () => {
     ).run();
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z')`,
+        (node_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'target@rig', 'known', ?, '2026-08-28T09:00:01.000Z', 'gen-1')`,
     ).run(derived);
 
     const response = await app().request("/api/watchdog/register", {
@@ -751,8 +766,8 @@ describe("context-usage-threshold registration", () => {
     ).run();
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z')`,
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z', 'gen-2')`,
     ).run(successor);
     generation = "gen-2";
     await evaluate();
@@ -796,8 +811,8 @@ describe("context-usage-threshold registration", () => {
     ).run();
     db.prepare(
       `INSERT INTO context_usage
-        (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z')`,
+        (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+       VALUES ('node-1', 'successor-native-session', 'target@rig', 'known', ?, '2026-08-28T10:00:01.000Z', 'gen-2')`,
     ).run(successor);
     generation = "gen-2";
     await evaluate();
@@ -819,8 +834,7 @@ describe("context-usage-threshold watchdog on a name two seat generations share"
   let db: Database.Database;
   let tmp: string;
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tmp = join(tmpdir(), `context-watchdog-ambiguous-${Date.now()}-${Math.random()}`);
     mkdirSync(tmp, { recursive: true });
   });
@@ -836,8 +850,8 @@ describe("context-usage-threshold watchdog on a name two seat generations share"
         db.prepare(`INSERT INTO occupant_tenures (id, node_id, generation_ordinal, generation_uuid, kind, boot_at)
           VALUES (?, ?, 1, ?, 'initial', '2026-08-28T09:00:00.000Z')`).run(`tenure-${node}`, node, generation);
         writeFileSync(transcript, "1234567890");
-        db.prepare(`INSERT INTO context_usage (node_id, session_id, session_name, availability, transcript_path, sampled_at)
-          VALUES (?, ?, 'dev-impl@seat-rig', 'known', ?, '2026-08-28T09:00:01.000Z')`).run(node, `native-${node}`, transcript);
+        db.prepare(`INSERT INTO context_usage (node_id, session_id, session_name, availability, transcript_path, sampled_at, occupant_generation)
+          VALUES (?, ?, 'dev-impl@seat-rig', 'known', ?, '2026-08-28T09:00:01.000Z', ?)`).run(node, `native-${node}`, transcript, generation);
   };
   // As startup wires it.
   const watch = () => {

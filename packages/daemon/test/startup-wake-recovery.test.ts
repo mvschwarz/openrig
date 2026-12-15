@@ -1,10 +1,10 @@
 // Production startup + real workflow exception creation, with a deferred terminal boundary.
 import { expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDaemon } from "../src/startup.js";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -15,7 +15,7 @@ import { SessionTransport } from "../src/domain/session-transport.js";
 
 it("does not reclaim a live exception wake started by the current startup sweep", async () => {
   const home = mkdtempSync(join(tmpdir(), "startup-wake-")), path = join(home, "db.sqlite");
-  const seed = new Database(path); migrate(seed, ALL_MIGRATIONS);
+  const seed = createDb(path); migrate(seed, ALL_MIGRATIONS);
   seed.exec("INSERT INTO rigs(id,name) VALUES ('rig','test')");
   const repo = new QueueRepository(seed, new EventBus(seed), { validateRig: () => true });
   const packet = await repo.create({ sourceSession: "lead@test", destinationSession: "worker@test", body: "work", nudge: false });

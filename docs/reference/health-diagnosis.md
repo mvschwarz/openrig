@@ -74,7 +74,9 @@ Applied proposals and their predecessors are retained under the configured
 OpenRig home in `health/policy-history/`. The effective version also includes
 the existing `health.context_pressure.warning_percent` and `critical_percent`
 settings, which remain configurable with `rig config`. Their defaults are 95
-and 99. CLI/TUI finding explanations show the policy version used.
+and 99. On Claude Code 2.1.336 and later they compare the share of the model's full
+window, so a seat whose auto-compact window is smaller can compact on its own
+before the warning is reached. CLI/TUI finding explanations show the policy version used.
 
 ## Passive ceremony diagnosis
 
@@ -418,9 +420,13 @@ finding cannot authorize a diagnostic occurrence except the explicit, fresh
 receive one status-observation receipt when its source becomes indeterminate;
 that does not create another obligation or wake.
 
-Live sources supply context pressure, passive ceremony candidates and attributed
-assessments, plus optional ceremony checkpoints.
-Behavioral and epistemic categories intentionally have no detector. Review
+Live sources supply context pressure, a saved-setting mismatch, passive ceremony
+candidates and attributed assessments, plus optional ceremony checkpoints. The
+saved-setting mismatch (`seat.saved-setting-mismatch`, a behavioral warning) is
+raised when a running Claude Code or Codex seat's model or effort differs from the
+one saved for it before its process started; the daemon compares about once a minute.
+A setting saved after the seat started waits for its next launch and isn't compared.
+Other behavioral categories, and the epistemic ones, intentionally have no detector. Review
 carousel, redundant wakes, stale directives and scope admission have typed
 evaluators and replay controls, but the live source does not infer their missing
 candidate-change, rescue, directive-conflict or admission-authority facts.

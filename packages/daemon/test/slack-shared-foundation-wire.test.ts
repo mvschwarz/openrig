@@ -6,8 +6,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -18,6 +16,7 @@ import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { DeadLetterStore } from "../src/domain/gateway/slack/state-store.js";
 import type { SocketEnvelope } from "../src/domain/gateway/slack/inbound.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const human = "human-ada@external";
 const registry = { ok: true as const, entities: [{ entityId: "human-ada", class: "human" as const, displayName: "Ada", address: human, connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UADA" }], prefs: { deliveryClass: "A" as const } }] };
@@ -32,7 +31,7 @@ describe("one shared Slack app across two machines", () => {
   const stops: Array<() => void> = [];
 
   const machine = (name: string): Machine => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     return { home: mkdtempSync(join(tmpdir(), `shared-${name}-`)), db, repo: new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry }), posts: [] };
   };
   // Slack's chat.postMessage, per machine: records the post and answers with a fresh ts.
@@ -80,6 +79,9 @@ describe("one shared Slack app across two machines", () => {
 
   beforeEach(async () => {
     setSelfHostId("vps04"); // one process: both wires read the same host id, so only the VPS's posts are checked for it
+    // The sender label names the machine by its configured host.name before its hostname, so configure one: the label is
+    // then the same on every machine that runs this test, not the CI runner's hostname.
+    vi.stubEnv("OPENRIG_HOST_NAME", "vps04");
     sockets = []; hub = machine("hub"); vps = machine("vps");
     wireVps(); wireHub();
     await vi.waitFor(() => expect(sockets).toHaveLength(1));
@@ -88,6 +90,7 @@ describe("one shared Slack app across two machines", () => {
   afterEach(() => {
     for (const stop of stops.splice(0)) stop();
     setSelfHostId(null);
+    vi.unstubAllEnvs();
     for (const m of [hub, vps]) { m.db.close(); rmSync(m.home, { recursive: true, force: true }); }
   });
 

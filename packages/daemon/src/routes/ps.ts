@@ -3,13 +3,39 @@ import type { PsProjectionService } from "../domain/ps-projection.js";
 import { projectionLane } from "../domain/projection-lane.js";
 
 import { availableParallelism, loadavg, platform } from "node:os";
+import type { HostResources } from "../domain/host-resources.js";
 import { getTranscriptCaptureStats } from "../domain/transcript-rotation.js";
+import type { SettingsStore } from "../domain/user-settings/settings-store.js";
+import { SEAT_POLL_INTERVAL_KEY } from "../domain/seat-activity-service.js";
+import { IDENTITY_POLL_INTERVAL_KEY } from "../domain/seat-identity-reconciler.js";
+
+type RunningPoller = { runningIntervalMs(): number | null } | undefined;
+
+/** One poll setting as saved (the daemon's own resolution: environment > config.json > default) beside the cadence the
+ *  poller is actually running at. They differ for a moment after a save, and when a saved value is out of range. When
+ *  config.json can't be read, `unreadable` says why (the store's message, which never quotes the file) and the running
+ *  cadence is still reported. */
+function pollCadence(c: { get(key: never): unknown }, key: string, poller: string) {
+  let configuredMs: unknown = null;
+  let source: string | null = null;
+  let unreadable: string | undefined;
+  try {
+    const resolved = (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne(key as never);
+    if (resolved) ({ value: configuredMs, source } = resolved);
+  } catch (err) { unreadable = err instanceof Error ? err.message : String(err); }
+  return { configuredMs, source, runningMs: (c.get(poller as never) as RunningPoller)?.runningIntervalMs() ?? null,
+    ...(unreadable !== undefined ? { unreadable } : {}) };
+}
 
 export const psRoutes = new Hono();
 
 // Separate opt-in payload: the ordinary /api/ps bare-array contract is unchanged.
-psRoutes.get("/resources", (c) => {
+psRoutes.get("/resources", async (c) => {
   const psService = c.get("psProjectionService" as never) as PsProjectionService;
+  // CPU comes from the sampler's cached measurement and storage from async statfs calls, so nothing here waits on a
+  // sample or blocks the event loop. A daemon built without the sampler (a test harness) leaves the three out.
+  const hostResources = c.get("hostResources" as never) as HostResources | undefined;
+  const host = hostResources ? await hostResources.read() : undefined;
   return projectionLane.run(() => {
     const cpuCount = availableParallelism();
     const load = platform() === "win32" ? null : loadavg();
@@ -20,6 +46,11 @@ psRoutes.get("/resources", (c) => {
       // measurements must count those running processes as well.
       runningSeats: psService.countRunningSeats(),
       capture: getTranscriptCaptureStats(),
+      polls: {
+        seatActivity: pollCadence(c, SEAT_POLL_INTERVAL_KEY, "seatActivityService"),
+        seatIdentity: pollCadence(c, IDENTITY_POLL_INTERVAL_KEY, "seatIdentityReconciler"),
+      },
+      ...(host ?? {}),
     });
   });
 });

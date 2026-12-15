@@ -54,10 +54,19 @@ function boundExchange(ex: JsonlExchange, maxChars: number): JsonlExchange {
   return { role: ex.role, content: ex.content.slice(0, maxChars) + TRUNCATION_MARKER };
 }
 
+/** A bounded recap of a provider record already located: its last exchanges, each capped, or the named reason there's none. */
+export function recapFromRecord(path: string, opts: { parseExchanges?: (path: string, n: number) => JsonlExchange[];
+  maxExchanges?: number; maxCharsPerExchange?: number } = {}): PredecessorRecapResolution {
+  const parse = opts.parseExchanges ?? parseJsonlExchanges;
+  const maxChars = opts.maxCharsPerExchange ?? DEFAULT_MAX_CHARS_PER_EXCHANGE;
+  const recap = parse(path, opts.maxExchanges ?? DEFAULT_MAX_EXCHANGES);
+  if (recap.length === 0) {
+    return { unavailableReason: `the predecessor record at ${path} yielded no user/assistant exchanges (empty, unreadable, or too large to read)` };
+  }
+  return { recap: recap.map((ex) => boundExchange(ex, maxChars)), recordPath: path };
+}
+
 export function makePredecessorRecapResolver(deps: PredecessorRecapResolverDeps): PredecessorRecapResolver {
-  const parse = deps.parseExchanges ?? parseJsonlExchanges;
-  const max = deps.maxExchanges ?? DEFAULT_MAX_EXCHANGES;
-  const maxChars = deps.maxCharsPerExchange ?? DEFAULT_MAX_CHARS_PER_EXCHANGE;
   return ({ nodeId, runtime, sessionName }): PredecessorRecapResolution => {
     let path: string | null;
     if (runtime === "codex") {
@@ -81,10 +90,38 @@ export function makePredecessorRecapResolver(deps: PredecessorRecapResolverDeps)
       }
       path = record.transcriptPath;
     }
-    const recap = parse(path, max);
-    if (recap.length === 0) {
-      return { unavailableReason: `the predecessor record at ${path} yielded no user/assistant exchanges (empty, unreadable, or too large to read)` };
-    }
-    return { recap: recap.map((ex) => boundExchange(ex, maxChars)), recordPath: path };
+    return recapFromRecord(path, deps);
   };
+}
+
+/** The recap block a packet carries: the replayed exchanges and the record they came from, or the named reason there's none. */
+export function recapSectionLines(r: { recap?: Array<{ role: string; content: string }>; recordPath?: string | null; recapUnavailableReason?: string }): string[] {
+  if (r.recap && r.recap.length > 0 && r.recordPath) {
+    return [
+      "",
+      "--- Predecessor recap (replayed from record, not the live terminal) ---",
+      ...r.recap.map((e) => `${e.role}: ${e.content}`),
+      "",
+      `Predecessor record: ${r.recordPath}`,
+      "  (honest-degraded: durable, true, and grep-able — not human-scrollable; the recap above is replayed from it)",
+    ];
+  }
+  return r.recapUnavailableReason ? ["", `--- Predecessor recap unavailable: ${r.recapUnavailableReason} ---`] : [];
+}
+
+/** The first line of a fresh session's recap input: how its arrival is recognized in that session's own record. */
+export const FRESH_RECAP_HEADER = "=== OpenRig: new session, with a recap of the earlier one ===";
+
+/** The input that gives a FRESH session an earlier session's recap. It says plainly that this is a new session: a recap
+ *  is a summary, not the earlier conversation's context. */
+export function buildFreshRecapPacket(info: { seatRef: string; why: "fallback" | "requested"; recap: JsonlExchange[]; recordPath: string }): string {
+  const lead = info.why === "fallback"
+    ? "The seat's earlier conversation couldn't be resumed, so this is a new session."
+    : "This is a new session, started fresh on request.";
+  return [
+    FRESH_RECAP_HEADER,
+    `Seat: ${info.seatRef}`,
+    `${lead} You don't have the earlier conversation's context. The recap below is its last few exchanges, replayed from its record; read the record for more.`,
+    ...recapSectionLines(info),
+  ].join("\n");
 }

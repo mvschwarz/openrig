@@ -9,14 +9,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { issuedReturnAddress } from "../src/domain/return-route.js";
 import { conversationKeyTag } from "../src/conversation-key-surface.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, unclaimedBacklogTag } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "dev-build@starter";
 /** A client on this machine, as the CLI and the stdio MCP server reach the daemon. */
@@ -29,8 +28,7 @@ describe("stuck sweep: a task at a conversation address OpenRig issued", () => {
   let typed: string[];
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     typed = [];
@@ -140,6 +138,22 @@ describe("stuck sweep: a task at a conversation address OpenRig issued", () => {
     for (const row of rows) repo.claim({ qitemId: row.qitemId, destinationSession: address });
     await sweep();
     expect(repo.getById(notice!.qitemId)!.state).toBe("done");
+  });
+
+  it("its notice says whether the conversation read its own queue within the threshold, without saying it read the rows", async () => {
+    const address = await handOver("qitem-goal-1");
+    await ask(address, 61);
+    await sweep();
+    expect(findings()[0]!.body).toContain("queue reads: no read of its own queue is recorded here\n");
+    // Not "listening", which a create's receipt uses for a read within the last 2 minutes.
+    expect(findings()[0]!.body).not.toContain("listening:");
+    // A wait or a list of its own inbox: the conversation is reading its queue. Only a claim says it took a row.
+    repo.recordInboxCheckIn(address);
+    await sweep();
+    const [notice, ...more] = findings();
+    expect(more).toEqual([]);
+    expect(repo.getById(notice!.qitemId)!.body).toContain("queue reads: it read its own queue within the last 60 min\n");
+    expect(repo.getById(notice!.qitemId)!.body).toContain("OpenRig can't tell whether the conversation has read them: only a claim shows it picked one up");
   });
 
   it("a task the conversation claimed and hasn't moved goes to the seat that sent it, without telling it to fix the address", async () => {

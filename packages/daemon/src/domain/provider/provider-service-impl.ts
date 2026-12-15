@@ -7,14 +7,15 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import os from "node:os";
+import { readPlatformEnv } from "../platform-env.js";
 import type Database from "better-sqlite3";
 import {
   AGENT_ACTIVITY_FRESHNESS_MS,
   type AgentActivityStore,
 } from "../agent-activity-store.js";
-import { getNodeInventory } from "../node-inventory.js";
-import { RUNTIME_HOME_VAR, seatRuntimeHome, type HomeRuntime } from "../seat-runtime-home.js";
-import { readClaudeSeatTokenRef } from "../claude-seat-token.js";
+import { getNodeInventoryForRigs } from "../node-inventory.js";
+import { RUNTIME_HOME_VAR, seatRuntimeHome, seatRuntimeHomeReader, type HomeRuntime } from "../seat-runtime-home.js";
+import { claudeSeatTokenRefReader, readClaudeSeatTokenRef } from "../claude-seat-token.js";
 import { readCodexAuthMetadata, type CodexAuthMetadata } from "./codex-auth-reader.js";
 import { collectFourBlockReadModel, type ProviderSeat } from "./provider-collect.js";
 import { configuredSeatAccounts } from "./provider-seat-accounts.js";
@@ -47,6 +48,7 @@ import type { AgentActivity } from "../types.js";
 import type { FourBlockReadModel, PrecheckResult, ProviderSignal, SeatAccountConfiguration, SeatAssignment } from "./provider-types.js";
 import { authList, authSave, authSwitch, resolveCodexHome } from "../codex-auth.js";
 import type { PeerReport } from "../seat-restart-in-place.js";
+import { operatorShellWord } from "../../adapters/shell-quote.js";
 
 /** The Codex logins saved in a home (`rig auth`'s file operations, which never return a token). */
 export interface CodexHomeLogins {
@@ -168,9 +170,9 @@ export class ProviderServiceImpl implements ProviderService {
   private homes() {
     const env = this.deps.env ?? process.env;
     return {
-      codexHome: env.CODEX_HOME || nodePath.join(env.HOME ?? os.homedir(), ".codex"),
-      claudeConfigDir: env.CLAUDE_CONFIG_DIR,
-      home: env.HOME ?? os.homedir(),
+      codexHome: resolveCodexHome(env).codexHome,
+      claudeConfigDir: readPlatformEnv(env, "CLAUDE_CONFIG_DIR"),
+      home: readPlatformEnv(env, "HOME") || os.homedir(),
     };
   }
 
@@ -263,24 +265,30 @@ export class ProviderServiceImpl implements ProviderService {
   /** Every seat on this daemon with its node, as the read model lists them. */
   private seatEntries(): Array<{ nodeId: string; rigId: string; seat: ProviderSeat }> {
     const seats: Array<{ nodeId: string; rigId: string; seat: ProviderSeat }> = [];
-    for (const rig of this.deps.listRigs()) {
-      for (const entry of getNodeInventory(this.deps.db, rig.id)) {
-        if (!entry.canonicalSessionName) continue;
-        const runtime = entry.runtime ?? "unknown";
-        const runtimeHome = Object.hasOwn(RUNTIME_HOME_VAR, runtime)
-          ? seatRuntimeHome(this.deps.db, entry.nodeId, runtime as HomeRuntime)
-          : {};
-        // The launch's own reader says whether the seat has a token reference; #3148's resolver names its label.
-        const tokenRef = runtime === "claude-code" ? readClaudeSeatTokenRef(this.deps.db, entry.nodeId) : null;
-        seats.push({ nodeId: entry.nodeId, rigId: rig.id, seat: {
-          seatSession: entry.canonicalSessionName,
-          rigName: entry.rigName ?? "",
-          runtime,
-          lifecycleState: entry.lifecycleState,
-          ...(runtimeHome.home || runtimeHome.ignored ? { runtimeHome } : {}),
-          ...(tokenRef && entry.configuredAccount ? { claudeToken: { label: entry.configuredAccount, ...(tokenRef.kind ? { kind: tokenRef.kind } : {}) } } : {}),
-        } });
-      }
+    const rigs = this.deps.listRigs();
+    // One batched read for every rig: the wake ladder reads this model each tick, and the per-rig read repeats its
+    // fleet-wide lookups once per rig. Each rig's entries are the same, in the same order.
+    const inventories = getNodeInventoryForRigs(this.deps.db, new Set(rigs.map((rig) => rig.id)));
+    const listed = rigs.flatMap((rig) => (inventories.get(rig.id) ?? []).flatMap((entry) =>
+      entry.canonicalSessionName ? [{ rig, entry, seatSession: entry.canonicalSessionName }] : []));
+    // The seats' homes and token references, read for all of them together rather than in statements per seat.
+    const homeOf = seatRuntimeHomeReader(this.deps.db, listed.map(({ entry }) => entry.nodeId));
+    const tokenRefOf = claudeSeatTokenRefReader(this.deps.db, listed.filter(({ entry }) => entry.runtime === "claude-code").map(({ entry }) => entry.nodeId));
+    for (const { rig, entry, seatSession } of listed) {
+      const runtime = entry.runtime ?? "unknown";
+      const runtimeHome = Object.hasOwn(RUNTIME_HOME_VAR, runtime)
+        ? homeOf(entry.nodeId, runtime as HomeRuntime)
+        : {};
+      // The launch's own reader says whether the seat has a token reference; #3148's resolver names its label.
+      const tokenRef = runtime === "claude-code" ? tokenRefOf(entry.nodeId) : null;
+      seats.push({ nodeId: entry.nodeId, rigId: rig.id, seat: {
+        seatSession,
+        rigName: entry.rigName ?? "",
+        runtime,
+        lifecycleState: entry.lifecycleState,
+        ...(runtimeHome.home || runtimeHome.ignored ? { runtimeHome } : {}),
+        ...(tokenRef && entry.configuredAccount ? { claudeToken: { label: entry.configuredAccount, ...(tokenRef.kind ? { kind: tokenRef.kind } : {}) } } : {}),
+      } });
     }
     return seats;
   }
@@ -579,7 +587,8 @@ export class ProviderServiceImpl implements ProviderService {
 
   async precheck(input: ProviderPrecheckInput, seatRestart?: SeatRestart, claudeSeat?: ClaudeSeatRelaunch): Promise<PrecheckResult> {
     const claude = claudeSeat?.seat(input.seat);
-    if (claude) return (await checkClaudeSeat(input, claude, this.deps.claudePrecedence, (rigId, nodeId) => claudeSeat!.nextLaunch(rigId, nodeId))).verdict;
+    if (claude) return (await checkClaudeSeat(input, claude, this.deps.claudePrecedence, (rigId, nodeId) => claudeSeat!.nextLaunch(rigId, nodeId),
+      claudeSeat!.tokenStepProblem ? (seat, nodeId) => claudeSeat!.tokenStepProblem!(seat, nodeId) : undefined)).verdict;
     if (seatRestart) return (await this.seatPrecheck(input, seatRestart)).verdict;
     const model = await this.getReadModel();
     const target = model.accounts.find((a) => a.accountId === input.toAccount);
@@ -623,7 +632,7 @@ export class ProviderServiceImpl implements ProviderService {
     const seat = { home: plan.codexHome, activity: plan.activity.state, peers: plan.peers };
     if (!this.codexLogins().list(plan.codexHome).includes(input.toAccount)) {
       return { ok: false, verdict: { safe: false, reasons: ["target_not_in_seat_home"], seat,
-        message: `No login named "${input.toAccount}" is saved in ${plan.codexHome}, the Codex home this seat runs on. List them with: rig auth list --codex-home ${plan.codexHome}` } };
+        message: `No login named "${input.toAccount}" is saved in ${plan.codexHome}, the Codex home this seat runs on. List them with: rig auth list --codex-home ${operatorShellWord(plan.codexHome)}` } };
     }
     return { ok: true, verdict: { safe: true, seat }, home: plan.codexHome, peers: plan.peers };
   }
@@ -665,7 +674,7 @@ export class ProviderServiceImpl implements ProviderService {
     }
     const savedBefore = saved.ok ? saved.name : null;
     const report: SeatSwitchReport = { seat: input.seat, home, account: input.toAccount, loginChanged: false, savedBefore,
-      undo: savedBefore ? `rig auth switch --codex-home ${home} ${savedBefore}` : null, peers: withRestartSteps(peers, input.toAccount) };
+      undo: savedBefore ? `rig auth switch --codex-home ${operatorShellWord(home)} ${operatorShellWord(savedBefore)}` : null, peers: withRestartSteps(peers, input.toAccount) };
     const activated = logins.activate(home, input.toAccount);
     if (!activated.ok) {
       return { outcome: "failed_safely", reasons: ["login_not_activated"], seat: report,

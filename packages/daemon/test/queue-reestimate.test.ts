@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -10,6 +8,7 @@ import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { recoveryId } from "../src/domain/queue-recovery.js";
 import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("accepted queue re-estimates (#2453)", () => {
   let db: Database.Database, repo: QueueRepository, app: Hono;
@@ -18,8 +17,7 @@ describe("accepted queue re-estimates (#2453)", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-03T12:00:00.000Z"));
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     const bus = new EventBus(db), outbox = new OutboxHandler(db);
     repo = new QueueRepository(db, bus, {
       validateRig: () => true, resolveOccupantGeneration: () => "estimate-generation",

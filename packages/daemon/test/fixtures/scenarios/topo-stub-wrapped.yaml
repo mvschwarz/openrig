@@ -1,0 +1,20 @@
+# #4314 fixture: two runtime:stub seats, one whose agent spec wraps a stock spec (`wraps:`) and one using the stock spec directly.
+# The relative closure matters: the wrapper's `wraps` ref and the member refs all resolve against the staged root.
+version: "0.2"
+name: scn-wrapped
+culture_file: culture.md
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: wrapped
+        agent_ref: "local:agents/wrapped-worker"
+        profile: default
+        runtime: stub
+        cwd: .
+      - id: plain
+        agent_ref: "local:agents/stock-worker"
+        profile: default
+        runtime: stub
+        cwd: .
+    edges: []

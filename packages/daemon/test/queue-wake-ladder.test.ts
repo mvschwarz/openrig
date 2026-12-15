@@ -16,7 +16,6 @@ import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach, vi } 
 import Database from "better-sqlite3";
 import { renderQueueHandoffNudge } from "../src/domain/queue-nudge-text.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
@@ -29,15 +28,8 @@ import { ProviderServiceImpl } from "../src/domain/provider/provider-service-imp
 import { CodexUsageWindows } from "../src/domain/provider/codex-usage-windows.js";
 import { codexUsageReader } from "../src/domain/provider/codex-usage-reader.js";
 import { ACCOUNT_ANSWER, makeFakeCodex, rateLimitsAnswer } from "./helpers/fake-codex-usage.js";
-import {
-  LADDER_ATTEMPT_PREFIX,
-  LADDER_RUNG_PREFIX,
-  LADDER_EXHAUSTED_PREFIX,
-  STUCK_SWEEP_FINDING_TAG,
-  runStuckSweep,
-  createStuckSweepStatus,
-} from "../src/domain/queue-stuck-sweep.js";
-
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { LADDER_ATTEMPT_PREFIX, LADDER_RUNG_PREFIX, LADDER_EXHAUSTED_PREFIX, STUCK_SWEEP_FINDING_TAG, runStuckSweep, createStuckSweepStatus } from "../src/domain/queue-stuck-sweep.js";
 // An ambient suspension window is an operator override. These tests drive their own windows, so clear it
 // for the file and restore it afterwards, including after a failed test.
 beforeAll(() => { vi.stubEnv("OPENRIG_WAKE_SUSPEND", undefined); });
@@ -58,8 +50,7 @@ describe("S01 wake-or-escalate — retry ladder, named rungs, derived suspension
   let outcomes: Record<string, string>;
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     calls = [];
     outcomes = {};
@@ -1185,8 +1176,7 @@ describe("S01 wake-or-escalate — retry ladder, named rungs, derived suspension
 
 describe("wake ladder retry — envelope sender", () => {
   it("a default ladder retry is sent as OpenRig and keeps the row's source visible in the body", async () => {
-    const db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    const db = cloneAllMigrationsTestDb();
     const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     const src = await repo.create({ sourceSession: "sender@r", destinationSession: "relay@r", body: "obligation" });
     const { created } = await repo.handoff({ qitemId: src.qitemId, fromSession: "relay@r", toSession: "worker@r", nudge: false });

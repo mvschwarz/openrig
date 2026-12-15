@@ -39,6 +39,14 @@ describe("statusIndicator", () => {
 });
 
 describe("addProgressRow", () => {
+  it("adds under an existing heading with closing hashes", () => {
+    const original = "## Acceptance ###\n\n- [ ] First\n\n## Next\n";
+    const opts = { section: "Acceptance", text: "Second", status: "done" } as const;
+    const expected = original.replace("First\n", "First\n- [x] Second\n");
+    expect(addProgressRow(original, opts).content).toBe(expected);
+    expect(addProgressRow(expected, opts).changed).toBe(false);
+  });
+
   it("appends a row under an existing section in UI-valid shape", () => {
     const { content, changed } = addProgressRow(SCAFFOLD, {
       section: "Acceptance",

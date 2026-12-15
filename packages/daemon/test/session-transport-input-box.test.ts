@@ -1119,8 +1119,6 @@ describe("transport.verify_input_box production wiring", () => {
       try { return await fn(); } finally { this.records.push({ site }); }
     }
   }
-  const pluginVendorUrl = "https://github.com/mvschwarz/openrig-plugins/releases/latest/download/openrig-core.tar.gz";
-
   it.each([
     ["W1 on", "1"],
     ["W2 off", "0"],
@@ -1137,8 +1135,7 @@ describe("transport.verify_input_box production wiring", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url !== pluginVendorUrl) throw new Error(`unexpected startup fetch: ${url}`);
-      return new Response(null, { status: 404 });
+      throw new Error(`unexpected startup fetch: ${url}`);
     };
     let daemon: Awaited<ReturnType<typeof createDaemon>>;
     try {

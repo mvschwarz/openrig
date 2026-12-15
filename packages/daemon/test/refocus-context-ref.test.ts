@@ -229,6 +229,22 @@ describe("openrig-core refocus hook — context library refs", () => {
     expect(file.payload?.hookSpecificOutput.additionalContext.endsWith("FILE CONTENT")).toBe(true);
     expect(file.payload?.hookSpecificOutput.additionalContext).not.toContain("INSTANCE MUST NOT WIN");
   });
+
+  it("opens with a header that guides the next action without asking for the checklist out loud; a ref failure keeps its own opening", () => {
+    const header = /^REFOCUS \([^\n]+\)\. Use these checks to guide your next action without reciting the checklist\. Report relevant findings, progress or blockers as usual\.$/;
+    for (const result of [runHook({}), runHook({ fileContent: "FILE CONTENT" }), runHook({ ref: REF, rigStdout: "ref bytes\n" })]) {
+      const context = result.payload?.hookSpecificOutput.additionalContext || "";
+      expect(context.split("\n")[0]).toMatch(header);
+      expect(context).not.toContain("Answer briefly, out loud");
+    }
+
+    const reason = `Context pack '${REF}' not found in library.`;
+    const failed = runHook({ ref: REF, rigStderr: `${reason}\n`, rigStatus: 1 }).payload?.hookSpecificOutput.additionalContext || "";
+    expect(failed.split("\n").slice(0, 3)).toEqual([
+      `REFOCUS CONTENT REF FAILED: ${REF} — ${reason}`, "", "The configured source failed; use the shipped default below for this turn.",
+    ]);
+    expect(failed).not.toMatch(/^REFOCUS \(/m);
+  });
 });
 
 describe("openrig-core refocus hook — S18 trigger and event contract", () => {

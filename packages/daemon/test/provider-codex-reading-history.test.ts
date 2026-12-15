@@ -4,13 +4,12 @@
 // in-memory database with every migration applied; nothing reads a real login.
 import { describe, it, expect } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { CodexUsageWindows } from "../src/domain/provider/codex-usage-windows.js";
 import { ClaudeUsageWindows } from "../src/domain/provider/claude-usage-windows.js";
 import { ProviderAccountReadingsStore } from "../src/domain/provider/provider-account-readings.js";
 import type { UsageReadOutcome } from "../src/domain/provider/usage-windows.js";
 import { ACCOUNT_ANSWER, rateLimitsAnswer } from "./helpers/fake-codex-usage.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const T0 = "2026-10-12T20:00:00.000Z";
 const at = (minutes: number) => new Date(Date.parse(T0) + minutes * 60_000).toISOString();
@@ -18,8 +17,7 @@ const epoch = (iso: string) => Date.parse(iso) / 1000;
 type Answer = UsageReadOutcome<{ account: unknown; rateLimits: unknown }>;
 
 function db() {
-  const d = new Database(":memory:");
-  migrate(d, ALL_MIGRATIONS);
+  const d = cloneAllMigrationsTestDb();
   return d;
 }
 /** A windows cache over a scripted reader, a settable clock and the given database. */

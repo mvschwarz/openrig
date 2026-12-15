@@ -71,7 +71,8 @@ describe.skipIf(!hasTmux || process.platform === "win32")("a typed launch and it
   const fixture = () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "unrun-launch-"));
     const socket = path.join(root, "tmux");
-    const env = { HOME: root, PATH: process.env.PATH!, TMPDIR: root, TERM: "xterm-256color" };
+    // Interactive fixture shells must not save history into a root being removed during teardown.
+    const env = { HOME: root, HISTFILE: "/dev/null", PATH: process.env.PATH!, TMPDIR: root, TERM: "xterm-256color" };
     const tm = async (args: string[]) => (await run("tmux", ["-S", socket, "-f", "/dev/null", ...args], { env, timeout: 5000 })).stdout;
     const exec = async (command: string) => {
       if (!command.startsWith("tmux ")) throw new Error("Unexpected fixture command");
@@ -126,7 +127,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("a typed launch and it
       // The unconfirmed launch script stays on disk by design; this fixture removes its own.
       const left = /'([^']+)'/.exec(transport.stagedLaunchTypedLine("asking") ?? "")?.[1];
       if (left) fs.rmSync(left, { force: true });
-      fs.rmSync(f.root, { recursive: true, force: true });
+      fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -159,7 +160,7 @@ describe.skipIf(!hasTmux || process.platform === "win32")("a typed launch and it
     } finally {
       fs.chmodSync(locked, 0o755);
       try { await f.tm(["kill-server"]); } catch { /* already gone */ }
-      fs.rmSync(f.root, { recursive: true, force: true });
+      fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

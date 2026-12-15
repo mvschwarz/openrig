@@ -62,7 +62,13 @@ export function resourceCommand(clientFactory: () => Pick<DaemonClient, "get"> =
     let names: string[];
     try { names = readdirSync(dir); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") names = []; else throw error; }
-    const links = names.filter((name) => /^[a-f0-9]{64}\.json$/.test(name)).sort().map((name) => JSON.parse(readFileSync(join(dir, name), "utf8")) as Link);
+    const links = names.filter((name) => /^[a-f0-9]{64}\.json$/.test(name)).sort().flatMap((name) => {
+      try { return [JSON.parse(readFileSync(join(dir, name), "utf8")) as Link]; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw error;
+      }
+    });
     console.log(opts.json ? JSON.stringify(links, null, 2) : links.map(({ kind, url, ref }) => `${kind}\t${url}\t${ref}`).join("\n"));
   });
   return cmd;

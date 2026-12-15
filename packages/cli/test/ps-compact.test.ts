@@ -846,6 +846,40 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // #4443: a ready Codex pane is the runtime, not the conversation it was asked to resume. The daemon's
+  // conversationUnverified shows beside the ready startup, and a proven seat's row stays as it was.
+  it("shows a ready Codex seat's unproven conversation beside its startup, and leaves a proven seat alone", async () => {
+    const since = "2026-12-04T15:00:20Z";
+    const detail = "Codex resume could not be proven within the resume window: no_log_row. The session was preserved; nothing was restarted.";
+    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.cdx"), runtime: "codex", storedSessionStatus: "running",
+      startupStatus: "ready", conversationUnverified: { since, detail } };
+    const proven = { ...makeFatNode("rig-a", "openrig-build", "ops.cdxok"), runtime: "codex", storedSessionStatus: "running", startupStatus: "ready" };
+    RIG_A_NODES.push(...([codex, proven] as unknown as typeof RIG_A_NODES));
+    try {
+      const run = async (...args: string[]) => (await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...args]);
+      })).logs.join("\n");
+      const row = (rows: Array<Record<string, any>>, id: string) => rows.find((r) => r.logicalId === id)!;
+      const compact = JSON.parse(await run("--json"));
+      expect(row(compact, "ops.cdx")).toMatchObject({ startupStatus: "ready", conversationUnverified: { since, detail } });
+      expect(row(compact, "ops.cdxok")).not.toHaveProperty("conversationUnverified");
+      for (const view of [[], ["--full"]]) {
+        const out = await run(...view);
+        const lines = out.split("\n");
+        const codexRow = lines.find((line) => line.includes("ops-cdx@openrig-build") && !line.startsWith("Conversation ("))!;
+        expect(codexRow).toContain("conversation unverified");
+        expect(out).toContain(`Conversation (ops-cdx@openrig-build): unverified since ${since}: the runtime is ready, but the `
+          + "conversation it was asked to resume isn't proven. A later match in Codex's own records marks it verified. "
+          + `Startup said: ${detail}`);
+        const provenRow = lines.find((line) => line.includes("ops-cdxok@openrig-build"))!;
+        expect(provenRow).not.toContain("conversation unverified");
+        expect(out).not.toContain("Conversation (ops-cdxok@");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 2);
+    }
+  });
+
   it("--full human table uses full-detail columns", async () => {
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--full"]);

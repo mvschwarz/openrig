@@ -6,6 +6,9 @@ import { SeatIdentityStore } from "./seat-identity-store.js";
 import { readProcessTable, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
 import { lstartToMinTs } from "./codex-thread-id.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
+import { isShellForeground } from "./shell-classifier.js";
+import type { Session } from "./types.js";
 
 export interface ReconcileResult {
   checked: number;
@@ -27,6 +30,10 @@ export interface ReconcileResult {
   /** #2940, with `absenceProof: "positive"` only: the sessions this reconcile proved gone (tmux reports them absent or
    *  no server running, and their seat's recorded process isn't running), whatever their status. */
   provenAbsent?: string[];
+  /** #888, with `absenceProof: "positive"` only: running sessions whose agent has exited into the shell it was started
+   *  from. The tmux session is still there, but the seat's bound pane holds nothing but that shell. The session is left as
+   *  it is. `pane` is the bound pane. */
+  agentExited?: { sessionId: string; sessionName: string; pane: string }[];
   errors: { sessionId: string; error: string }[];
 }
 
@@ -37,6 +44,8 @@ interface ReconcilerDeps {
   tmuxAdapter: TmuxAdapter;
   /** The OS process table; injectable for tests. */
   readProcesses?: () => Promise<ProcessTableRow[]>;
+  /** The process listing the empty-shell check reads (#888); injectable for tests. */
+  listPaneProcesses?: NativeProcessLister;
 }
 
 // Only an active/non-terminal session can become detached. In particular,
@@ -50,6 +59,7 @@ export class Reconciler {
   private eventBus: EventBus;
   private tmuxAdapter: TmuxAdapter;
   private readProcesses: () => Promise<ProcessTableRow[]>;
+  private listPaneProcesses?: NativeProcessLister;
 
   constructor(deps: ReconcilerDeps) {
     if (deps.db !== deps.sessionRegistry.db) {
@@ -64,6 +74,29 @@ export class Reconciler {
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.readProcesses = deps.readProcesses ?? readProcessTable;
+    this.listPaneProcesses = deps.listPaneProcesses;
+  }
+
+  /** #888: the bound pane of a running agent session whose agent has exited into its shell, else null. The session must be
+   *  the seat's latest, launched by OpenRig (not claimed or adopted), with its harness's startup completed, on an agent
+   *  runtime (a terminal seat is a shell by design), and bound to a pane in this tmux session. The pane must positively
+   *  hold nothing but its idle shell: two matching process-table samples with no child and no hidden process
+   *  (verifyPaneEmptyShell). A suspended or background job, a wrapper still running, or a listing that can't be read
+   *  isn't proof, and nothing is reported. */
+  private async exitedAgentPane(session: Session, latestId: string | undefined): Promise<string | null> {
+    if (session.id !== latestId || session.origin === "claimed" || session.startupStatus !== "ready") return null;
+    try {
+      const runtime = (this.db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(session.nodeId) as { runtime: string | null } | undefined)?.runtime;
+      if (!runtime || runtime === "terminal") return null;
+      const binding = this.sessionRegistry.getBindingForNode(session.nodeId);
+      if (!binding?.tmuxPane || binding.tmuxSession !== session.sessionName) return null;
+      // tmux's own reading first: a pane whose foreground isn't a shell needs no process census.
+      if (!isShellForeground((await this.tmuxAdapter.getPaneCommand(binding.tmuxPane) ?? "").trim().toLowerCase())) return null;
+      return await verifyPaneEmptyShell({ target: binding.tmuxPane, tmux: this.tmuxAdapter,
+        ...(this.listPaneProcesses ? { listProcesses: this.listPaneProcesses } : {}) }) ? binding.tmuxPane : null;
+    } catch {
+      return null;
+    }
   }
 
   /** The rig's seats whose binding is an external CLI (`rig attach`). An unreadable record reads as none, as before. */
@@ -102,6 +135,7 @@ export class Reconciler {
     const undetermined: NonNullable<ReconcileResult["undetermined"]> = [];
     const errors: { sessionId: string; error: string }[] = [];
     const provenAbsent: string[] = [];
+    const agentExited: NonNullable<ReconcileResult["agentExited"]> = [];
     const positive = opts?.absenceProof === "positive";
     let table: Promise<ProcessTableRow[] | null> | null = null;
     const processes = () => (table ??= this.readProcesses().catch(() => null));
@@ -192,6 +226,13 @@ export class Reconciler {
         continue;
       }
 
+      // #888: tmux showing the session proves the terminal, not the agent. With positive proof asked for, a running
+      // session whose agent has exited into its shell is reported; the session itself is left as it is.
+      if (alive && positive && session.status === "running") {
+        const pane = await this.exitedAgentPane(session, (latestOfNode.get(session.nodeId) as { id: string } | undefined)?.id);
+        if (pane) agentExited.push({ sessionId: session.id, sessionName: session.sessionName, pane });
+      }
+
       if (!alive) {
         // A session this server doesn't show isn't gone while its seat's recorded process still runs: the daemon is
         // looking at a different tmux server. Detaching it would have the kernel relaunch duplicates and supersede the
@@ -264,7 +305,7 @@ export class Reconciler {
 
     return {
       checked, detached, detachedSessionIds, ...(stopsConfirmed.length ? { stopsConfirmed } : {}), unseen,
-      ...(positive || undetermined.length ? { undetermined } : {}), ...(positive ? { provenAbsent } : {}), errors,
+      ...(positive || undetermined.length ? { undetermined } : {}), ...(positive ? { provenAbsent, agentExited } : {}), errors,
     };
   }
 }

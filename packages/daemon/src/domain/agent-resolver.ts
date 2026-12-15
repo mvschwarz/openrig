@@ -17,6 +17,15 @@ export interface ResolvedAgentSpec {
   hash: string;
   /** The spec's non-blocking validation advisories, when it has any; a launch shows them as warnings. */
   advisories?: string[];
+  /** #4314: present on a wrapper spec (`wraps:`). `spec` is then the stock spec's declaration whole (defaults, startup, profiles) under
+   *  the wrapper's name, with the wrapper's own resources and each profile's `adds`; the stock spec and the imports it brings stay
+   *  apart here so an inherited selection resolves exactly as it does for the stock spec alone. */
+  wrapped?: {
+    base: ResolvedAgentSpec;
+    baseImports: ResolvedAgentSpec[];
+    /** Every ref the wrapper's and the stock spec's own files carry, with the spec it resolved to, so packaging can rewrite them. */
+    refs: Array<{ file: "wrapper" | "base"; ref: string; spec: ResolvedAgentSpec }>;
+  };
 }
 
 /** One warning per advisory of a member's agent spec and of each spec it imports, naming the member and the spec.
@@ -24,6 +33,12 @@ export interface ResolvedAgentSpec {
 export function agentSpecAdvisoryWarnings(member: string, result: { resolved: ResolvedAgentSpec; imports: ResolvedAgentSpec[] }): string[] {
   return [result.resolved, ...result.imports].flatMap((agentSpec) =>
     (agentSpec.advisories ?? []).map((advisory) => `${member}: agent spec advisory (${agentSpec.spec.name}, ${agentSpec.sourcePath}): ${advisory}`));
+}
+
+/** The folder a spec's own relative paths, its startup files, are read from: the stock spec's for a wrapper (#4314),
+ *  whose startup the wrapper keeps whole. */
+export function specStartupRoot(resolved: ResolvedAgentSpec): string {
+  return resolved.wrapped?.base.sourcePath ?? resolved.sourcePath;
 }
 
 export interface ResourceCollision {
@@ -73,6 +88,7 @@ export function resolveAgentRef(
 
   const baseResult = loadSpec(dirPath, fsOps);
   if (!baseResult.ok) return baseResult;
+  if (baseResult.resolved.spec.wraps) return resolveWrapper(baseResult.resolved, fsOps);
 
   // Resolve flat imports — import local: refs resolve relative to the base spec's directory
   return resolveWithImports(baseResult.resolved, baseResult.resolved.sourcePath, fsOps, new Set([baseResult.resolved.sourcePath]));
@@ -89,6 +105,7 @@ export function resolveImports(
   resolved: ResolvedAgentSpec,
   fsOps: AgentResolverFsOps,
 ): ResolveResult {
+  if (resolved.spec.wraps && !resolved.wrapped) return resolveWrapper(resolved, fsOps);
   return resolveWithImports(resolved, resolved.sourcePath, fsOps, new Set([resolved.sourcePath]));
 }
 
@@ -235,6 +252,15 @@ function resolveWithImports(
 
     const importedSpec = importResult.resolved;
 
+    // #4314: a wrapper extends a stock spec and is used as a member's spec; it is not something another spec imports.
+    if (importedSpec.spec.wraps) {
+      return {
+        ok: false, code: "import_error",
+        error: `Imported spec "${importedSpec.spec.name}" declares wraps; a wrapper spec cannot be imported`,
+        importRef: imp.ref,
+      };
+    }
+
     // Version check
     if (imp.version && importedSpec.spec.version !== imp.version) {
       return {
@@ -278,6 +304,110 @@ function resolveWithImports(
   const collisions = detectCollisions(base, resolvedImports);
 
   return { ok: true, resolved: base, imports: resolvedImports, collisions };
+}
+
+// -- Wrapper specs (#4314) --
+
+/**
+ * Resolve a wrapper spec: the stock spec it wraps, that spec's own flat imports, and the wrapper's imports.
+ * The wrapper adds resources and profile selections; it takes nothing else from the stock declaration away.
+ */
+function resolveWrapper(wrapper: ResolvedAgentSpec, fsOps: AgentResolverFsOps): ResolveResult {
+  const wraps = wrapper.spec.wraps!;
+  const baseDir = resolveRefToAbsPath(wraps.ref, wrapper.sourcePath);
+  if (!baseDir) return { ok: false, code: "import_error", error: `Cannot resolve wraps ref "${wraps.ref}"`, importRef: wraps.ref };
+  if (baseDir === wrapper.sourcePath) {
+    return { ok: false, code: "cycle_detected", error: `Wrapper "${wrapper.spec.name}" wraps its own folder ${baseDir}` };
+  }
+
+  const baseLoad = loadSpec(baseDir, fsOps);
+  if (!baseLoad.ok) {
+    if (baseLoad.code === "validation_failed") {
+      return { ok: false, code: "import_error", error: `Wrapped spec at "${wraps.ref}" has validation errors: ${baseLoad.errors.join("; ")}`, importRef: wraps.ref };
+    }
+    return { ok: false, code: "import_error", error: baseLoad.error, importRef: wraps.ref };
+  }
+  const base = baseLoad.resolved;
+  if (wraps.version && base.spec.version !== wraps.version) {
+    return {
+      ok: false, code: "version_mismatch",
+      error: `Wrapper "${wrapper.spec.name}" requires version "${wraps.version}" of "${wraps.ref}" but the spec declares "${base.spec.version}"`,
+    };
+  }
+  if (base.spec.wraps) {
+    return { ok: false, code: "import_error", error: `Wrapped spec "${base.spec.name}" is itself a wrapper; a wrapper wraps a stock spec, not another wrapper`, importRef: wraps.ref };
+  }
+  if (base.spec.name === wrapper.spec.name) {
+    return { ok: false, code: "import_error", error: `Wrapper spec is named "${wrapper.spec.name}", like the spec it wraps; give it its own name`, importRef: wraps.ref };
+  }
+  if (base.spec.name.includes(":")) {
+    return { ok: false, code: "import_error", error: `Wrapped spec name "${base.spec.name}" contains colon, which conflicts with qualified ref syntax (namespace:id)`, importRef: wraps.ref };
+  }
+
+  const missing = Object.keys(wrapper.spec.profiles).filter((name) => !base.spec.profiles[name]);
+  if (missing.length > 0) {
+    return {
+      ok: false, code: "validation_failed",
+      errors: missing.map((name) => `Profile "${name}" not found in wrapped spec "${base.spec.name}". Available: ${Object.keys(base.spec.profiles).join(", ") || "(none)"}`),
+    };
+  }
+
+  // The stock spec brings its own imports as it always has: its local: refs resolve from its own folder.
+  const baseResult = resolveWithImports(base, base.sourcePath, fsOps, new Set([base.sourcePath, wrapper.sourcePath]));
+  if (!baseResult.ok) return baseResult;
+  const ownResult = resolveWithImports(wrapper, wrapper.sourcePath, fsOps, new Set([wrapper.sourcePath, base.sourcePath]));
+  if (!ownResult.ok) return ownResult;
+
+  const imports: ResolvedAgentSpec[] = [];
+  const seenPaths = new Set<string>();
+  const nameOwner = new Map<string, string>();
+  for (const spec of [base, ...baseResult.imports, ...ownResult.imports]) {
+    if (seenPaths.has(spec.sourcePath)) continue;
+    seenPaths.add(spec.sourcePath);
+    const owner = nameOwner.get(spec.spec.name);
+    if (owner !== undefined || spec.spec.name === wrapper.spec.name) {
+      return {
+        ok: false, code: "import_error",
+        error: `Duplicate import name: "${spec.spec.name}" is declared by ${owner ?? wrapper.sourcePath} and by ${spec.sourcePath}`,
+        importRef: spec.sourcePath,
+      };
+    }
+    nameOwner.set(spec.spec.name, spec.sourcePath);
+    imports.push(spec);
+  }
+
+  const profiles: AgentSpec["profiles"] = {};
+  for (const [name, profile] of Object.entries(base.spec.profiles)) {
+    const adds = wrapper.spec.profiles[name]?.adds;
+    profiles[name] = adds ? { ...profile, adds } : profile;
+  }
+  const spec: AgentSpec = {
+    ...base.spec,
+    name: wrapper.spec.name,
+    version: wrapper.spec.version,
+    ...(wrapper.spec.summary !== undefined ? { summary: wrapper.spec.summary } : {}),
+    imports: wrapper.spec.imports,
+    wraps,
+    resources: wrapper.spec.resources,
+    profiles,
+  };
+  const resolved: ResolvedAgentSpec = {
+    spec,
+    sourcePath: wrapper.sourcePath,
+    // Wrapper and stock spec together: either one changing is a different identity. An ordinary spec's hash is untouched.
+    hash: createHash("sha256").update(`wraps\n${wrapper.hash}\n${base.hash}`).digest("hex"),
+    ...(wrapper.advisories ? { advisories: wrapper.advisories } : {}),
+    wrapped: {
+      base,
+      baseImports: baseResult.imports,
+      refs: [
+        { file: "wrapper", ref: wraps.ref, spec: base },
+        ...wrapper.spec.imports.map((imp, i) => ({ file: "wrapper" as const, ref: imp.ref, spec: ownResult.imports[i]! })),
+        ...base.spec.imports.map((imp, i) => ({ file: "base" as const, ref: imp.ref, spec: baseResult.imports[i]! })),
+      ],
+    },
+  };
+  return { ok: true, resolved, imports, collisions: detectCollisions(resolved, imports) };
 }
 
 // -- Collision detection --

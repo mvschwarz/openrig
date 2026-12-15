@@ -10,7 +10,6 @@ import type { Hono } from "hono";
 import { createTestApp } from "./helpers/test-app.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
@@ -25,28 +24,13 @@ import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { QUIET_RELEASE_POLICY, runQuietRelease } from "../src/domain/policies/quiet-release.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { OUTBOUND_OP } from "../src/domain/gateway/slack/outbound-driver.js";
-import {
-  encodeRelayReplyRef,
-  hashRelayReplyRef,
-  prepareRelayDecision,
-  postRelayEnvelope,
-  validateRelayOutboundEnvelope,
-  type RelayOutboundEnvelope,
-  type RelayPayloadCarry,
-  relayStatePaths,
-  type RelayReplyRefPayload,
-} from "../src/domain/gateway/relay-outbound.js";
+import { encodeRelayReplyRef, hashRelayReplyRef, prepareRelayDecision, postRelayEnvelope, validateRelayOutboundEnvelope, type RelayOutboundEnvelope, type RelayPayloadCarry, relayStatePaths, type RelayReplyRefPayload } from "../src/domain/gateway/relay-outbound.js";
 import { startRecordingRelay } from "./fixtures/recording-relay.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { nodeSecretFs } from "../src/domain/gateway/slack/secrets.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
-import {
-  RELAY_INBOUND_SEEN_FILE,
-  computeRelayEventFingerprint,
-  computeRelayEventKey,
-  createRelayInboundHandler,
-} from "../src/domain/gateway/relay-inbound.js";
-
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RELAY_INBOUND_SEEN_FILE, computeRelayEventFingerprint, computeRelayEventKey, createRelayInboundHandler } from "../src/domain/gateway/relay-inbound.js";
 interface DaemonHandles {
   app: Hono;
   db: Database.Database;
@@ -210,8 +194,7 @@ async function createRelayFixture(opts?: {
     );
   }
 
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const eventBus = new EventBus(db);
   const queueRepo = new QueueRepository(db, eventBus, {
     validateRig: () => true,

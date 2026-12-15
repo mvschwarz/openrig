@@ -4,18 +4,18 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { formatIntakeNote, streamIntakeQitemId, streamIntakeRecord, StreamIntakeCoordinator, STREAM_INTAKE_TAG } from "../src/domain/stream-intake.js";
+import { readInboxWork } from "../src/domain/queue-inbox-wait.js";
+import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import type { StreamItem } from "../src/domain/stream-store.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { RUNNER_PERMIT_TAG } from "../src/domain/runner-permissions.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function setup() {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const streamStore = new StreamStore(db, bus);
   const queueRepo = new QueueRepository(db, bus);
@@ -193,10 +193,15 @@ describe("StreamIntakeCoordinator", () => {
       expect(rowBefore.priority).toBe("routine");
       expect(sends).toHaveLength(1);
 
+      const { cursor } = readInboxWork(queueRepo, "queue.worker", null);
+      const progress = lastMeaningfulTransition(db, rowBefore.qitemId);
       streamStore.emit({ sourceSession: "dev@s", body: "Urgent problem!", hintUrgency: "critical", hintDestination: "reviewer@kernel" });
       await new Promise((r) => setTimeout(r, 50));
       const rowAfter = queueRepo.getById(rowBefore.qitemId)!;
       expect(rowAfter.priority).toBe("urgent");
+      expect(readInboxWork(queueRepo, "queue.worker", cursor).items)
+        .toMatchObject([{ qitemId: rowBefore.qitemId, priority: "urgent" }]);
+      expect(lastMeaningfulTransition(db, rowBefore.qitemId)).toEqual(progress);
 
       // Verify re-wake was triggered with urgent admission
       expect(sends).toHaveLength(2);
@@ -247,6 +252,30 @@ describe("StreamIntakeCoordinator", () => {
       expect(sends).toHaveLength(2);
       expect(sends[1]!.target).toBe("queue.worker");
       expect(sends[1]!.opts.urgent).toEqual({ by: "OpenRig" });
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("returns an intake update after the cursor when the tagged task has an ordinary ID", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+    const destination = "queue.worker";
+    const row = await queueRepo.create({
+      sourceSession: "intake@team", destinationSession: destination, body: "Existing intake batch",
+      tags: [STREAM_INTAKE_TAG], nudge: false,
+    });
+    expect(row.qitemId).not.toMatch(/^qitem-stream-intake-/);
+    const { cursor } = readInboxWork(queueRepo, destination, null);
+    const progress = lastMeaningfulTransition(db, row.qitemId);
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination });
+    coordinator.start();
+    try {
+      streamStore.emit({ sourceSession: "dev@s", body: "Another routine observation" });
+      await vi.waitFor(() => expect(queueRepo.listTransitions(row.qitemId).at(-1)?.transitionNote)
+        .toContain("Stream observation added:"));
+      expect(readInboxWork(queueRepo, destination, cursor).items)
+        .toMatchObject([{ qitemId: row.qitemId, priority: "routine" }]);
+      expect(lastMeaningfulTransition(db, row.qitemId)).toEqual(progress);
     } finally {
       coordinator.stop();
     }
@@ -1236,4 +1265,39 @@ describe("streamIntakeRecord: where intake recorded an item (rig stream show)", 
     expect(streamIntakeRecord(db, { streamItemId: "obs-1", streamSortKey: "k-1" })).toBeNull();
     expect(streamIntakeRecord(db, { streamItemId: "obs-10", streamSortKey: "k-10" })).toEqual({ qitemId: id, how: "folded", state: "pending" });
   });
+  it("an urgent update that promotes a row found at the seat's other address still wakes the seat (the wake is checked against the row's own address)", async () => {
+    const db = cloneAllMigrationsTestDb();
+    const bus = new EventBus(db);
+    const streamStore = new StreamStore(db, bus);
+    const logical = "intake-worker@rig", physical = "rig-intake-worker-1@rig";
+    const sends: Array<{ to: string; current: boolean | undefined }> = [];
+    const transport = {
+      send: async (to: string, _text: string, opts?: { notificationCurrent?: () => boolean }) => {
+        sends.push({ to, current: opts?.notificationCurrent?.() });
+        return { ok: true, verified: true, sent: true, inputPhase: "written" as const, sessionName: to };
+      },
+    };
+    const queueRepo = new QueueRepository(db, bus, { transport, resolveSessionAddresses: (n) => [logical, physical].includes(n) ? [logical, physical] : [n] });
+    let configured = logical;
+    const coordinator = new StreamIntakeCoordinator({ db, eventBus: bus, streamStore, queueRepo, destination: () => configured });
+    coordinator.start();
+    try {
+      streamStore.emit({ sourceSession: "dev@rig", body: "Routine observation" });
+      await vi.waitFor(() => expect(queueRepo.list({ destinationSession: logical })).toHaveLength(1));
+      const id = queueRepo.list({ destinationSession: logical })[0]!.qitemId;
+      expect(queueRepo.getById(id)?.destinationSession).toBe(logical);
+      await vi.waitFor(() => expect(sends.length).toBeGreaterThan(0));
+      sends.length = 0;
+      // The setting now names the same seat by its other address; the pending row is found there and promoted.
+      configured = physical;
+      streamStore.emit({ sourceSession: "dev@rig", body: "Urgent update", hintUrgency: "critical" });
+      await vi.waitFor(() => expect(queueRepo.getById(id)?.priority).toBe("urgent"));
+      await vi.waitFor(() => expect(sends.length).toBeGreaterThan(0));
+      expect(sends.map((x) => x.current)).toEqual([true]);
+      expect(sends[0]!.to).toBe(logical);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
 });

@@ -21,6 +21,12 @@ export interface ExpectedConversation {
   runtime: "claude-code" | "codex";
   nativeId: string;
 }
+export interface ExpectedActivity {
+  eventSeq: number;
+  occupantGeneration: string;
+}
+export type ActivityCondition = "matched" | "superseded" | "unchecked";
+export const EXPECTED_ACTIVITY_SUPERSEDED = "expected_activity_superseded";
 const census = new ProcessCensus({ freshnessMs: 0 });
 const nativeDefaultThreads = new CodexThreadIdResolver();
 function unavailable(message: string): never { throw new DeliveryGuardError("expected_identity_unavailable", message); }
@@ -38,6 +44,20 @@ export function expectedConversation(value: unknown): ExpectedConversation {
 }
 export function sameConversation(a: ExpectedConversation, b: ExpectedConversation): boolean {
   return a.nodeId === b.nodeId && a.sessionName === b.sessionName && a.runtime === b.runtime && a.nativeId === b.nativeId;
+}
+
+export function expectedActivity(value: unknown): ExpectedActivity {
+  const fields = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  if (typeof fields.eventSeq !== "number" || !Number.isSafeInteger(fields.eventSeq) || fields.eventSeq <= 0
+    || typeof fields.occupantGeneration !== "string" || !fields.occupantGeneration.length
+    || fields.occupantGeneration.length > 256 || /\s/.test(fields.occupantGeneration)) {
+    throw new DeliveryGuardError("invalid_expected_activity", "Expected activity needs a positive eventSeq and a nonempty occupantGeneration without whitespace.");
+  }
+  return { eventSeq: fields.eventSeq, occupantGeneration: fields.occupantGeneration };
+}
+
+export function sameExpectedActivity(a: ExpectedActivity | undefined, b: ExpectedActivity | undefined): boolean {
+  return a?.eventSeq === b?.eventSeq && a?.occupantGeneration === b?.occupantGeneration;
 }
 
 /** Shared current-native proof for conditional consumers and the plain generation-record route. */

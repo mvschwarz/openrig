@@ -105,7 +105,8 @@ describe("parseFilePathArg — the explicit-or-local grammar", () => {
     const http = { id: "web.dev", transport: "http" as const, url: "http://h:7433" };
     const badUser = { ...VPS, id: "bad.dev", user: "invalid user" };
     const registryLoader = () => ({ ok: true as const, registry: { hosts: [ssh, http, badUser] } });
-    for (const [operand, code] of [["edge.dev:", "bad_operand"], ["edge.dev:relative", "denied_path"], ["edge.dev:/srv/a b", "denied_path"], ["edge.dev:/srv/.ssh/key", "denied_path"], ["web.dev:/srv/x", "unsupported_transport"], ["bad.dev:/srv/x", "invalid_registry_user"]]) {
+    const invalidPath = process.platform === "win32" ? "edge.dev:/srv/a\nb" : "edge.dev:/srv/a b";
+    for (const [operand, code] of [["edge.dev:", "bad_operand"], ["edge.dev:relative", "denied_path"], [invalidPath, "denied_path"], ["edge.dev:/srv/.ssh/key", "denied_path"], ["web.dev:/srv/x", "unsupported_transport"], ["bad.dev:/srv/x", "invalid_registry_user"]]) {
       for (const [src, dst] of [[operand, "./out.md"], ["./in.md", operand]]) {
         expect(planFileCopy(src!, dst!, { registryLoader })).toMatchObject({ ok: false, code });
       }
@@ -162,6 +163,30 @@ describe("parseFilePathArg — the explicit-or-local grammar", () => {
 // ── the deny wall (FR-4) ────────────────────────────────────────────────────
 
 describe("checkLocalPath — resolve-then-recheck deny wall", () => {
+  it.skipIf(process.platform !== "win32")("parses Windows drive, UNC and backslash operands as local", () => {
+    const registered = (id: string) => id === "C";
+    for (const operand of ["C:\\work\\a.md", "c:a.md", "\\\\server\\share\\a.md", ".\\a.md", "..\\a.md"]) {
+      expect(parseFilePathArg(operand, registered)).toEqual({ ok: true, arg: { kind: "local", path: operand } });
+    }
+    expect(parseFilePathArg("vps-a:/srv/a.md")).toMatchObject({ ok: true, arg: { kind: "remote", hostId: "vps-a" } });
+  });
+
+  it.skipIf(process.platform !== "win32")("applies the same local policy to namespace and ordinary spellings", () => {
+    for (const segment of DENIED_SEGMENTS) {
+      const candidate = path.join(os.homedir(), segment, "artifact.md");
+      expect(checkLocalPath(candidate).ok).toBe(false);
+      expect(checkLocalPath(path.toNamespacedPath(candidate)).ok).toBe(false);
+    }
+    const saved = process.env.OPENRIG_HOME;
+    try {
+      for (const home of [path.join(os.tmpdir(), "owned-transfer-policy"), "\\\\owned-server\\owned-share\\rig-state"]) {
+        process.env.OPENRIG_HOME = home;
+        expect(checkLocalPath(path.toNamespacedPath(path.join(home, "hosts.yaml"))).ok).toBe(false);
+        process.env.OPENRIG_HOME = path.toNamespacedPath(home);
+        expect(checkLocalPath(path.join(home, "state", "artifact.md")).ok).toBe(false);
+      }
+    } finally { if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved; }
+  });
   it("denies resolved paths under each short-closed-list root, incl. via traversal and ~", () => {
     const home = os.homedir();
     for (const seg of DENIED_SEGMENTS) {
@@ -190,6 +215,28 @@ describe("checkLocalPath — resolve-then-recheck deny wall", () => {
     } finally {
       if (saved === undefined) delete process.env["OPENRIG_HOME"];
       else process.env["OPENRIG_HOME"] = saved;
+    }
+  });
+
+  it("denies descendants when active OPENRIG_HOME is a filesystem root", () => {
+    const saved = process.env["OPENRIG_HOME"];
+    const root = path.parse(path.resolve(os.tmpdir())).root;
+    try {
+      process.env["OPENRIG_HOME"] = root;
+      const result = checkLocalPath(path.join(root, "owned-state-witness", "artifact.md"));
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toContain("active OPENRIG_HOME");
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_HOME"];
+      else process.env["OPENRIG_HOME"] = saved;
+    }
+  });
+
+  it("keeps the documented dir/ and dir/. contents-only meaning on every platform", () => {
+    for (const raw of ["./some/dir/", "./some/dir/."]) {
+      const res = checkLocalPath(raw);
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.normalizedPath.endsWith(path.sep)).toBe(true);
     }
   });
 
@@ -381,6 +428,18 @@ describe("buildRsyncArgv — closed-builder properties (every permutation)", () 
 // ── classification (executor taxonomy minus the daemon class) ───────────────
 
 describe("classifyRsyncResult / runFileCopy", () => {
+  it("does not take transfer counts from itemized filenames", () => {
+    const stdout = [
+      ">f+++++++++ Total transferred file size: 999 bytes",
+      ">f+++++++++ Number of regular files transferred: 99",
+      ">f+++++++++ notes\u2028Total transferred file size: 888 bytes",
+      ">f+++++++++ notes\u2029Number of regular files transferred: 88",
+      "Number of regular files transferred: 2",
+      "Total transferred file size: 17 bytes",
+    ].join("\n");
+    expect(classifyRsyncResult(0, stdout, "")).toMatchObject({ bytesTransferred: 17, filesTransferred: 2 });
+  });
+
   it("exit 0 → ok with --stats parsed", () => {
     const res = classifyRsyncResult(0, "Number of regular files transferred: 1\nTotal transferred file size: 2,048 bytes\n", "");
     expect(res).toMatchObject({ ok: true, failedStep: "none", bytesTransferred: 2048, filesTransferred: 1 });

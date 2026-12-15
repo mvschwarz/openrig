@@ -15,6 +15,7 @@ import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { SEAT_LAUNCH_DIR_ENV, launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "../src/domain/seat-launch-environment.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 
 // #3870: the tmux session's stored copy of the seat-folder variables (OPENRIG_SEAT_LAUNCH_DIR, OPENRIG_SEAT_PROJECT_DIR)
 // follows the seat's latest launch. A launch that respawns a pane gives the new process its values with `-e`, which tmux
@@ -179,7 +180,7 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     await seat.handover(b);
     // The Codex hooks run only with both; a project dir without the interpreter would leave them silently off.
     expect(await sessionValue(seat.session, SEAT_PROJECT_DIR_ENV)).toBe(`${SEAT_PROJECT_DIR_ENV}=${b}`);
-    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_NODE_ENV)).toBe(process.execPath);
+    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_NODE_ENV)).toBe(durableNodeExecutable());
   }, 60_000);
 
   it.runIf(available)("spec 2: with inherit_tmux_environment on, a handover with no saved folder takes both out of the session", async () => {

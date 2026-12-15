@@ -376,6 +376,12 @@ export class HerdrFollowView {
         if (!await viewers.forgetClosed(tile.member, tile.viewer)) throw new Error("Tile close remains unconfirmed; no second close was attempted.");
         state.tiles = state.tiles.filter(t => t.key !== tile.key); delete state.viewerFailures?.[tile.key]; delete state.closing; notice(`${tile.seat}: ${leaving.reason}`); save();
       }
+      // A tile's Herdr label is presentation only: one Herdr refused is said once in the strip and never holds the view
+      // (its departure label is sent once per reason, and a rejoin clears the reason whether or not Herdr took it).
+      const relabel = async (tile: Tile, display: string) => {
+        try { await this.deps.run(["pane", "report-metadata", tile.viewer.paneId, "--source", "openrig-follow", "--display-agent", display, "--seq", String(now())]); }
+        catch (error) { notice(`${tile.seat}: Herdr didn't take its tile label "${display}" (${error instanceof Error ? error.message : String(error)}); the tile may show an earlier one.`); }
+      };
       for (const retained of plan.retained) {
         const tile = state.tiles.find(t => t.key === retained.key);
         if (!tile) continue;
@@ -385,13 +391,12 @@ export class HerdrFollowView {
         tile.reason = retained.reason;
         if (changed) {
           notice(`${tile.seat}: ${retained.reason}`);
-          await this.deps.run(["pane", "report-metadata", tile.viewer.paneId, "--source", "openrig-follow",
-            "--display-agent", `${tile.seat} (no longer in this task)`, "--seq", String(now())]);
+          await relabel(tile, `${tile.seat} (no longer in this task)`);
         }
       }
       // Clear a previous departure marker when a member rejoins.
       for (const tile of state.tiles) if (members.some(m => m.key === tile.key)) {
-        if (tile.reason) await this.deps.run(["pane", "report-metadata", tile.viewer.paneId, "--source", "openrig-follow", "--display-agent", tile.seat, "--seq", String(now())]);
+        if (tile.reason) await relabel(tile, tile.seat);
         delete tile.departedAt; delete tile.focusRetainUntil; delete tile.inputRecheckAt; delete tile.reason;
       }
       for (const member of view.task.members) if (member.availability !== "available") notice(`${member.seat}: ${member.reason ?? member.availability}`);

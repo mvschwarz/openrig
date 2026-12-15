@@ -1,0 +1,24 @@
+[48;5;238m
+  [1m[38;5;216m## R14 c2 lost send DLV-c2M1-6e563e07[0m[48;5;238m
+
+  [1m[38;5;216m## ↩ Reply: rig send <unknown sender> "..."From: fixture@r14[0m[48;5;238m
+  [1m[38;5;216mTo: p-seat@r14[0m[48;5;238m
+  [1m[38;5;216mSent: 12-03 05:42Z[0m[48;5;238m
+
+  [1m[38;5;216m## Queue handoff: qitem-20261203054213-19081a90 - check your queue. Summary:[0m[48;5;238m
+  [1m[38;5;216mR14 c2 handoff DLV-c2M2-6e563e07[0m[48;5;238m
+
+  [38;5;255m↩ No reply by rig send: fixture@r14 has no session.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mok DLV-c2M1-6e563e07
+[2m  └ [0;1m[38;5;211mTip:[0m Use [1m[38;5;211m/feedback[0m to send logs to the maintainers when something looks off.
+
+[2m  Worked for <1s • 05:42
+[0m
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mgpt-5.1-codex default[39m · [38;5;151m~/i14/work[39m · [38;5;223mOpenRig-generated identity context (not a
+[39m  [38;5;223mproject task): p-…[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                       ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
