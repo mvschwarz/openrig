@@ -124,9 +124,9 @@ describe.skipIf(process.platform === "win32")("native tmux session launch enviro
       });
     });
 
-    // PR #4800 finding 2: unlike an ordinary name, a member's permission-policy override should never fall
-    // back to a value seeded on the tmux server globally (daemon startup, or a stray `set-environment -g`) -
-    // a later respawn or new pane with no override must come up with no policy set, not an unrelated global one.
+    // Unlike an ordinary name, a member's permission-policy override should never fall back to a value seeded
+    // on the tmux server globally (daemon startup, or a stray `set-environment -g`) - a later respawn or new
+    // pane with no override must come up with no policy set, not an unrelated global one.
     it(`${mode}: unsetting OPENRIG_PERMISSION_POLICY never reveals a server-global value`, async () => {
       await withServer(mode, async (adapter, home, tmux) => {
         await tmux(["set-environment", "-g", "OPENRIG_PERMISSION_POLICY", "global-leak"]);

@@ -1900,10 +1900,10 @@ export class SeatHandoverService {
     expectedPredecessor?: { pane: string; generation: string | undefined };
     /** #2861 item 2: records the failed attempt of a composer-launched successor (returns whether it was recorded). */
     recordFailure?: (failureCode: string) => boolean;
-    /** The staging session to copy the successor's seat-folder vars from (SEAT_FOLDER_ENV_NAMES), for the
-     *  staged-fork case only: its staging session's copy of these (including OPENRIG_PERMISSION_POLICY) is
-     *  the current one, but the commit below only writes runtime+occupantGeneration onto the canonical
-     *  session. Other call sites omit it and skip this copy. */
+    /** The staging session to copy the successor's seat-folder vars from (SEAT_FOLDER_ENV_NAMES) at commit,
+     *  for the staged-fork case only - its own commit otherwise only carries runtime+occupantGeneration onto
+     *  the canonical session, so a seat-folder change on the successor (a policy override, say) never reaches
+     *  it. Other call sites omit this and skip the copy. */
     copySeatFolderEnvFrom?: string;
     /** #2985: this finalization adopts the running successor of a failed handover (`--recover`). */
     recovered?: { attempt: SeatHandoverAttempt; continuity?: "resumed"; conversationUnconfirmed?: string };
@@ -2051,9 +2051,7 @@ export class SeatHandoverService {
         .catch((error: unknown) => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }));
       if (written && !written.ok) sessionEnvWarning = `The seat's session environment still names the previous occupant (${written.message}), so a later pane or relaunch in ${discovered.tmuxSession} may start as it.`;
     }
-    // PR #4800 finding 1: the above only carries runtime+occupantGeneration; a staged Claude fork's successor
-    // may also have a seat-folder env change (OPENRIG_PERMISSION_POLICY, say) that the canonical session's
-    // stored copy never saw. Copy it over now. Best-effort, same reasoning as sessionEnvWarning above.
+    // Best-effort, same reasoning as sessionEnvWarning above.
     let folderEnvWarning: string | undefined;
     if (input.copySeatFolderEnvFrom) {
       const stagingSession = input.copySeatFolderEnvFrom;

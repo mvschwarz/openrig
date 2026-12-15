@@ -538,10 +538,10 @@ describe("Claude fresh in-place handover readiness", () => {
     }
   });
 
-  // PR #4800 CodeRabbit finding 1: a staged Claude fork's commit only copies runtime+occupantGeneration
-  // onto the canonical session (seat-handover-service.ts's finalizeWithDiscovered commit block); it never
-  // copies the successor's seat-folder env (SEAT_FOLDER_ENV_NAMES, seat-launch-environment.ts:47), which
-  // includes OPENRIG_PERMISSION_POLICY. So a policy change A -> B right before a staged fork leaves the
+  // A staged Claude fork's commit only copies runtime+occupantGeneration onto the canonical session
+  // (seat-handover-service.ts's finalizeWithDiscovered commit block); it never copies the successor's
+  // seat-folder env (SEAT_FOLDER_ENV_NAMES, seat-launch-environment.ts:47), which includes
+  // OPENRIG_PERMISSION_POLICY. So a policy change A -> B right before a staged fork leaves the
   // canonical session's stored copy at A, and a later bare respawn/new pane in that session starts stale.
   it("carries the successor's OPENRIG_PERMISSION_POLICY onto the canonical session when a staged Claude fork commits", async () => {
     const { node, sessionId } = seedSeat({ runtime: "claude-code" });

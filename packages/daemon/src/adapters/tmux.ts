@@ -3489,8 +3489,8 @@ export class TmuxAdapter {
   async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session);
-    // PR #4800 finding 2: a member's permission-policy override is identity, not ordinary configuration - it must
-    // never fall back to a value seeded on the server globally (daemon startup, or a stray `set-environment -g`).
+    // A member's permission-policy override is identity, not ordinary configuration - it must never fall back to
+    // a value seeded on the server globally (daemon startup, or a stray `set-environment -g`).
     const mustNotInherit = isTmuxCredentialEnvKey(key) || key === "OPENRIG_PERMISSION_POLICY"
       || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
     const flag = mustNotInherit ? "-r" : "-u";
